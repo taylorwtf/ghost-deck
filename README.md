@@ -238,15 +238,3 @@ automatically and the armed alert rules activate. No reconfiguration required.
 ## License
 
 Code in this repository: **MIT**. Vendored components retain their own licenses.
-
----
-
-<div align="center">
-
-```
-   SENSING  //  DECODING  //  REPORTING
-```
-
-**RECON01 · ONLINE**
-
-</div>
