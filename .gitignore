@@ -1,0 +1,22 @@
+# runtime data
+rf.db
+rf.db-shm
+rf.db-wal
+watchdog.json
+watchdog.json.tmp
+*.log
+modem_log_state.json
+talk_ptt.lock
+*.pyc
+__pycache__/
+
+# captures
+lte/ring/
+lte/usb_ring/
+ld_test_ring/
+*.pcap
+*.dlf
+
+# device-local state
+ha_token
+deck_server.log
