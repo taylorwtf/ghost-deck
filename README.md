@@ -229,11 +229,11 @@ automatically and the armed alert rules activate. No reconfiguration required.
 
 ## Attribution
 
-- **qcsuper** — vendored under `deck/lte/qcsuper/`; see its own LICENSE / README
-- **LineageOS 18.1** — base ROM
-- **Magisk 27.0** — root
-- **Ubuntu 22.04 arm64** — chroot base
-- **JetBrains Mono** — UI typeface, served locally
+- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` (see its own LICENSE / README)
+- [LineageOS 18.1](https://lineageos.org) — base ROM
+- [Magisk 27.0](https://github.com/topjohnwu/Magisk/releases/tag/v27.0) — root
+- [Ubuntu 22.04 arm64 base](http://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/) — chroot rootfs
+- [JetBrains Mono](https://www.jetbrains.com/mono/) — UI typeface, served locally
 
 ## License
 
@@ -247,6 +247,6 @@ Code in this repository: **MIT**. Vendored components retain their own licenses.
    SENSING  //  DECODING  //  REPORTING
 ```
 
-**RECON01 · LIVE FEED**
+**RECON01 · ONLINE**
 
 </div>
