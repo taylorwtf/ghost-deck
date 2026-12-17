@@ -272,5 +272,88 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# --- Source boot/stage2-service.sh helpers without running main ---
+DECK_STAGE2_LIB_ONLY=1
+DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
+# shellcheck source=../boot/stage2-service.sh
+. "$REPO_ROOT/boot/stage2-service.sh"
+
+# 12. stage2_prepare_log creates 0700 logs dir and validates deck.log
+assert_pass "boot/stage2-service.sh stage2_prepare_log prepares 0700 logs dir" \
+  stage2_prepare_log "$FAKE_CH" "$CURRENT_UID"
+
+assert_fail "boot/stage2-service.sh stage2_prepare_log rejects symlinked chroot" \
+  stage2_prepare_log "$SYM_CH" "$CURRENT_UID"
+
+# 13. stage2_launch_daemon verifies chroot before calling chroot and falls back to /dev/null on symlinked log
+STAGE2_MOCK_BIN="$TMPDIR_ROOT/stage2_mock_bin"
+mkdir -p "$STAGE2_MOCK_BIN"
+CHROOT_MARKER="$TMPDIR_ROOT/chroot_called"
+cat > "$STAGE2_MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf 'CHROOT_CALLED %s\n' "\$*" >> "$CHROOT_MARKER"
+printf 'DAEMON_OUTPUT\n'
+EOF
+chmod 755 "$STAGE2_MOCK_BIN/chroot"
+
+PATH="$STAGE2_MOCK_BIN:$ORIG_PATH"
+
+# 13a. Symlinked chroot must be refused before invoking chroot
+rm -f "$CHROOT_MARKER"
+assert_fail "boot/stage2-service.sh stage2_launch_daemon refuses symlinked chroot" \
+  stage2_launch_daemon /root/deck/lte_decode.py "$SYM_CH" "$CURRENT_UID"
+if [ ! -e "$CHROOT_MARKER" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/stage2-service.sh never invokes chroot on untrusted path\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/stage2-service.sh invoked chroot despite untrusted path\n' >&2
+fi
+
+# 13b. Valid chroot and trusted log writes daemon output to $CH/root/deck/logs/deck.log
+rm -f "$CHROOT_MARKER" "$FAKE_CH/root/deck/logs/deck.log"
+assert_pass "boot/stage2-service.sh stage2_launch_daemon launches with trusted log" \
+  stage2_launch_daemon /root/deck/lte_decode.py "$FAKE_CH" "$CURRENT_UID"
+sleep 1
+if grep -q 'DAEMON_OUTPUT' "$FAKE_CH/root/deck/logs/deck.log" 2>/dev/null; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/stage2-service.sh appends daemon output to verified deck.log\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/stage2-service.sh did not append daemon output to verified deck.log\n' >&2
+fi
+
+# 13c. Symlinked deck.log falls back to /dev/null and leaves canary untouched
+STAGE2_CANARY="$TMPDIR_ROOT/stage2_canary.txt"
+printf 'STAGE2_CANARY_INTACT\n' > "$STAGE2_CANARY"
+chmod 600 "$STAGE2_CANARY"
+rm -f "$FAKE_CH/root/deck/logs/deck.log"
+ln -s "$STAGE2_CANARY" "$FAKE_CH/root/deck/logs/deck.log"
+
+assert_fail "boot/stage2-service.sh stage2_prepare_log rejects symlinked deck.log" \
+  stage2_prepare_log "$FAKE_CH" "$CURRENT_UID"
+
+assert_pass "boot/stage2-service.sh stage2_launch_daemon falls back to /dev/null on symlinked log" \
+  stage2_launch_daemon /root/deck/lte_decode.py "$FAKE_CH" "$CURRENT_UID"
+sleep 1
+if [ "$(cat "$STAGE2_CANARY")" = "STAGE2_CANARY_INTACT" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/stage2-service.sh leaves symlinked log canary untouched\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/stage2-service.sh modified symlinked log canary\n' >&2
+fi
+
+PATH="$ORIG_PATH"
+
+# 14. POSIX sh syntax checks on migrated scripts
+for _sh_script in \
+  "$REPO_ROOT/boot/stage2-service.sh" \
+  "$REPO_ROOT/deck/launch_keep.sh" \
+  "$REPO_ROOT/deck/launch_loggers.sh"
+do
+  assert_pass "POSIX sh -n passes for $(basename "$_sh_script")" sh -n "$_sh_script"
+done
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

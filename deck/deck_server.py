@@ -12,6 +12,7 @@ Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
+STAGE2_SERVICE_SH = "/data/adb/modules/tb-x704v-stage2/service.sh"
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
@@ -566,13 +567,28 @@ def do_action(p, auth_token=None):
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
+            sp = STAGE2_SERVICE_SH
+            with open(sp, "r", encoding="utf-8") as fh:
+                src = fh.read()
             if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
+                src += (
+                    '\npgrep -f lte_decode >/dev/null || {\n'
+                    '  if [ -f /data/adb/service.d/99-deck.sh ]; then\n'
+                    '    DECK_BOOT_LIB_ONLY=1\n'
+                    '    . /data/adb/service.d/99-deck.sh\n'
+                    '    if verify_chroot_paths "$CH" 0; then\n'
+                    '      if prepare_host_log; then\n'
+                    '        setsid sh -c \'chroot "$1" /usr/bin/python3 -u /root/deck/lte_decode.py >> "$2" 2>&1\' _ "$CH" "$HOST_LOG" </dev/null >/dev/null 2>&1 &\n'
+                    '      else\n'
+                    '        setsid sh -c \'chroot "$1" /usr/bin/python3 -u /root/deck/lte_decode.py >/dev/null 2>&1\' _ "$CH" </dev/null >/dev/null 2>&1 &\n'
+                    '      fi\n'
+                    '      echo "lte_decode launched pid=$!"\n'
+                    '    fi\n'
+                    '  fi\n'
+                    '}\n'
+                )
+                with open(sp, "w", encoding="utf-8") as fh:
+                    fh.write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
                 return {"ok": True, "updated": True}
             return {"ok": True, "updated": False}

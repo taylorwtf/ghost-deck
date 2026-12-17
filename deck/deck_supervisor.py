@@ -2,11 +2,57 @@
 # deck_supervisor.py — relaunch any dead deck daemon within ~20s.
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import os, subprocess, time
+import os, stat, subprocess, sys, time
 import urllib.request
 
 DECK = "/root/deck"
-LOG = "/data/local/deck.log"
+LOG = os.environ.get("DECK_LOG", "/root/deck/logs/deck.log")
+
+
+def open_trusted_log(log_path=None, expected_uid=0):
+    """Open log_path safely with O_NOFOLLOW and verify parent dir + fd ownership/mode."""
+    path = log_path or LOG
+    if not path:
+        raise ValueError("empty log path")
+    parent = os.path.dirname(path)
+    if not parent:
+        raise ValueError("empty log parent directory")
+
+    try:
+        st_dir = os.lstat(parent)
+    except FileNotFoundError:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        st_dir = os.lstat(parent)
+        if stat.S_ISDIR(st_dir.st_mode) and not stat.S_ISLNK(st_dir.st_mode) and st_dir.st_uid == expected_uid:
+            os.chmod(parent, 0o700)
+            st_dir = os.lstat(parent)
+
+    if stat.S_ISLNK(st_dir.st_mode):
+        raise PermissionError("log parent %s is a symlink" % parent)
+    if not stat.S_ISDIR(st_dir.st_mode):
+        raise PermissionError("log parent %s is not a directory" % parent)
+    if st_dir.st_uid != expected_uid:
+        raise PermissionError("log parent %s owned by uid %d (expected %d)" % (parent, st_dir.st_uid, expected_uid))
+    if (stat.S_IMODE(st_dir.st_mode) & 0o022) != 0:
+        raise PermissionError("log parent %s has unsafe mode %o" % (parent, stat.S_IMODE(st_dir.st_mode)))
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        st_file = os.fstat(fd)
+        if not stat.S_ISREG(st_file.st_mode):
+            raise PermissionError("log %s is not a regular file" % path)
+        if st_file.st_uid != expected_uid:
+            raise PermissionError("log %s owned by uid %d (expected %d)" % (path, st_file.st_uid, expected_uid))
+        if (stat.S_IMODE(st_file.st_mode) & 0o022) != 0:
+            raise PermissionError("log %s has unsafe mode %o" % (path, stat.S_IMODE(st_file.st_mode)))
+    except Exception:
+        os.close(fd)
+        raise
+
+    return os.fdopen(fd, "a", encoding="utf-8")
 
 
 def sntp():
@@ -20,8 +66,13 @@ def sntp():
         t = struct.unpack("!11I", d[40:84])[10] - 2208988800
         if abs(t - time.time()) > 2:
             subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
-            with open(LOG, "a") as lf:
-                lf.write("[SUP] NTP step to %d\n" % int(t))
+            msg = "[SUP] NTP step to %d\n" % int(t)
+            try:
+                with open_trusted_log() as lf:
+                    lf.write(msg)
+            except Exception as exc:
+                sys.stderr.write("[SUP] REFUSED log %s: %s\n" % (LOG, exc))
+                sys.stderr.write(msg)
     except Exception:
         pass
 
@@ -74,15 +125,28 @@ def alive(path):
     return False
 
 
-while True:
+def run_once(expected_uid=0):
+    global last_sntp, last_export_day
     for path in DAEMONS:
         if not alive(path):
-            with open(LOG, "a") as lf:
+            lf = None
+            try:
+                lf = open_trusted_log(expected_uid=expected_uid)
+            except Exception as exc:
+                sys.stderr.write("[SUP] REFUSED log %s: %s\n" % (LOG, exc))
+            if lf is not None:
+                with lf:
+                    p = subprocess.Popen(
+                        ["/usr/bin/python3", "-u", path],
+                        stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
+                        start_new_session=True)
+                    lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
+            else:
                 p = subprocess.Popen(
                     ["/usr/bin/python3", "-u", path],
-                    stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
-                    start_new_session=True)
-                lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+                sys.stderr.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
     now = time.time()
     if now - last_sntp > 1800:
         last_sntp = now
@@ -91,4 +155,13 @@ while True:
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         last_export_day = day
         daily_export()
-    time.sleep(20)
+
+
+def main_loop():
+    while True:
+        run_once()
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main_loop()
