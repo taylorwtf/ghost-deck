@@ -36,7 +36,10 @@ LOG_RRC_OTA, LOG_PHY_SERING = 0xB0C0, 0xB112
 PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
-sys.path.insert(0, "/root/deck")
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from atomic_io import atomic_write_json
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
@@ -361,9 +364,7 @@ def main():
 
         # state save
         try:
-            tmp = STATE_F + ".tmp"
-            json.dump(state, open(tmp, "w"))
-            os.replace(tmp, STATE_F)
+            atomic_write_json(STATE_F, state)
         except Exception:
             pass
 

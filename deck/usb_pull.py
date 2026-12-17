@@ -1,4 +1,9 @@
-import json, os, re, subprocess, time, urllib.request
+import json, os, re, subprocess, sys, time, urllib.request
+
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from atomic_io import atomic_write_bytes, atomic_write_json
 
 BASE = "http://127.0.0.1:8099/"          # adb-reversed i9 http.server
 OUT = "/root/deck/lte/usb_ring"
@@ -20,15 +25,12 @@ def sync():
     got = 0
     for f in files:
         if f.endswith((".pcap", ".dlf")) and not os.path.exists(os.path.join(OUT, f)):
-            tmp = os.path.join(OUT, f + ".part")
             try:
                 data = urllib.request.urlopen(BASE + f, timeout=60).read()
-                with open(tmp, "wb") as fh: fh.write(data)
-                os.rename(tmp, os.path.join(OUT, f))
+                atomic_write_bytes(os.path.join(OUT, f), data)
                 got += 1
             except Exception:
-                try: os.unlink(tmp)
-                except OSError: pass
+                pass
     # cap
     fs = sorted((os.path.join(OUT, x) for x in os.listdir(OUT)), key=os.path.getmtime, reverse=True)
     tot = 0
@@ -37,9 +39,9 @@ def sync():
         if tot > CAP:
             try: os.unlink(p)
             except OSError: pass
-    with open("/data/adb/edge-core/usb_pull_state.json", "w") as f:
-        json.dump({"ts": time.strftime("%FT%T%z"), "pulled": got,
-                   "files": len(os.listdir(OUT))}, f)
+    atomic_write_json("/data/adb/edge-core/usb_pull_state.json",
+                      {"ts": time.strftime("%FT%T%z"), "pulled": got,
+                       "files": len(os.listdir(OUT))})
     return got
 
 while True:

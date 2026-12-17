@@ -4,6 +4,11 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from atomic_io import atomic_write_json
+
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
@@ -250,10 +255,7 @@ def main():
         lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, OUT)
+        atomic_write_json(OUT, st)
         wpa("SCAN")
         time.sleep(max(1, SCAN_S - (time.time() - t0)))
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, sys, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +11,9 @@ B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+from atomic_io import atomic_write_bytes, atomic_write_json, atomic_write_text
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -43,6 +46,8 @@ DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+_ACKS_LOCK = threading.Lock()
+_OPERATOR_LOCK = threading.Lock()
 
 
 def is_loopback_host(host):
@@ -97,18 +102,7 @@ def init_auth_token(bind_host=None, token_file=None):
                 f"Refusing to bind non-loopback host {host!r} without DECK_AUTH_TOKEN or readable token file {tf}"
             )
         tok = secrets.token_urlsafe(32)
-        parent = os.path.dirname(tf)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(tf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, (tok + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(tf, 0o600)
-        except OSError:
-            pass
+        atomic_write_text(tf, tok + "\n", encoding="utf-8", mode=0o600)
         AUTH_TOKEN = tok
         return AUTH_TOKEN
 
@@ -495,21 +489,24 @@ def do_action(p, auth_token=None):
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"): return {"ok": False}
         for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
+            with open(c, "w") as f:
+                f.write(g)
         evt("CTRL", f"governor -> {g}")
         return {"ok": True, "gov": g}
     if a == "brightness":
         v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
         v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
+        with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+            f.write(str(v))
         evt("CTRL", f"brightness -> {v}/{mx}")
         return {"ok": True, "v": v}
     if a == "guard_toggle":
         pidf = f"{SENT}/guard-daemon.pid"
         pid = rd(pidf)
         if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
+            subprocess.run(["kill", pid])
+            atomic_write_text(pidf, "")
+            atomic_write_text(f"{SENT}/guard.state", "off 0 now")
             evt("CTRL", "guard OFF"); return {"ok": True}
         subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
                        start_new_session=True)
@@ -526,7 +523,7 @@ def do_action(p, auth_token=None):
         evt("CTRL", "kiosk reloaded"); return {"ok": True}
     if a == "baseline":
         try:
-            with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
+            atomic_write_text(f"{SENT}/wd_reset", str(time.time()))
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -542,24 +539,31 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
+            base = f"{SENT}/export"
+            os.makedirs(base, exist_ok=True)
+            d = os.path.join(base, f"{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}")
+            os.makedirs(d, exist_ok=False)
             c = s2_db()
             man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
-                try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
+            try:
+                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        rows = c.execute("select * from %s" % t).fetchall()
+                        fp = os.path.join(d, t + ".csv")
+                        buf = io.StringIO()
+                        w = _csv.writer(buf)
                         w.writerow(cols)
                         w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
-                    pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
+                        csv_bytes = buf.getvalue().encode("utf-8")
+                        atomic_write_bytes(fp, csv_bytes)
+                        man[t] = [len(rows),
+                                  hashlib.sha256(csv_bytes).hexdigest()[:32]]
+                    except Exception:
+                        pass
+            finally:
+                c.close()
+            atomic_write_json(os.path.join(d, "manifest.json"), man)
             return {"ok": True, "dir": d, "tables": len(man)}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -567,12 +571,13 @@ def do_action(p, auth_token=None):
         # idempotently add lte_decode loop launch to module service.sh
         try:
             sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
+            with open(sp, "r", encoding="utf-8") as sf:
+                src = sf.read()
             if "lte_decode" not in src:
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
                         "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
+                atomic_write_text(sp, src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
                 return {"ok": True, "updated": True}
             return {"ok": True, "updated": False}
@@ -581,13 +586,13 @@ def do_action(p, auth_token=None):
     if a == "selfpull":
         import urllib.request
         out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
+        for name in ("atomic_io.py", "lte_decode.py", "deck_server.py", "usb_pull.py",
                      "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
                      "index.html"):
             try:
                 d = urllib.request.urlopen(
                     "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                atomic_write_bytes("/root/deck/" + name, d)
                 out.append([name, len(d)])
             except Exception as e:
                 out.append([name, str(e)[:80]])
@@ -1216,8 +1221,7 @@ class H(BaseHTTPRequestHandler):
         api_key = (p.get('api_key') or '').strip()
         if api_key and p.get('save_key', True):
             try:
-                with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                os.chmod(key_file, 0o600)
+                atomic_write_text(key_file, api_key + chr(10), mode=0o600)
             except Exception:
                 pass
         if not api_key:
@@ -1264,11 +1268,10 @@ class H(BaseHTTPRequestHandler):
         ts = int(time.time())
         fn = f'grok_{ts}.png'
         fp = os.path.join(adir, fn)
-        with open(fp, 'wb') as out:
-            out.write(raw)
+        atomic_write_bytes(fp, raw)
         active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        with open(os.path.join(adir, 'active.json'), 'w') as af:
-            af.write(json.dumps(active))
+        with _OPERATOR_LOCK:
+            atomic_write_json(os.path.join(adir, 'active.json'), active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
@@ -1532,13 +1535,13 @@ class H(BaseHTTPRequestHandler):
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
-                cur = self._op_active()
-                if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
-                if 'name' in p: cur['name'] = p['name']
-                cur['source'] = p.get('source', 'local')
-                with open(os.path.join(adir, 'active.json'), 'w') as af:
-                    af.write(json.dumps(cur))
+                with _OPERATOR_LOCK:
+                    cur = self._op_active()
+                    if 'portrait' in p: cur['portrait'] = p['portrait']
+                    if 'video' in p: cur['video'] = p['video']
+                    if 'name' in p: cur['name'] = p['name']
+                    cur['source'] = p.get('source', 'local')
+                    atomic_write_json(os.path.join(adir, 'active.json'), cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
@@ -1554,11 +1557,10 @@ class H(BaseHTTPRequestHandler):
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
-                d = acks_get()
-                d[aid] = st
-                tmp = ACKS_FILE + '.tmp'
-                with open(tmp, 'w') as af: af.write(json.dumps(d))
-                os.replace(tmp, ACKS_FILE)
+                with _ACKS_LOCK:
+                    d = acks_get()
+                    d[aid] = st
+                    atomic_write_json(ACKS_FILE, d)
                 self._send(200, json.dumps({'ok': True, 'acks': d}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))

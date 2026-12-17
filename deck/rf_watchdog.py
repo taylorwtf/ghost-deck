@@ -3,7 +3,12 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, sqlite3, sys, time
+
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from atomic_io import atomic_write_json
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -183,17 +188,11 @@ def main():
         if _hb % 6 == 1:
             ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
         alerts = alerts[-200:]
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                       ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                        "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                       "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
-        os.replace(tmp, OUT)
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(base, f)
-        os.replace(tmp, BASE)
+        atomic_write_json(OUT, {"ts": now(), "watch": "LIVE", "rules_active":
+                                ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+                                 "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
+                                "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])})
+        atomic_write_json(BASE, base)
         time.sleep(CYCLE)
 
 if __name__ == "__main__":
