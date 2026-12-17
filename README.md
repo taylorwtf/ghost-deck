@@ -66,11 +66,11 @@ partition names) — audit them before transplanting to other hardware.
 │                                                                   │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
 │     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
-│     2. supervise watchdog       (relaunch if dead, every 20 s)    │
+│     2. supervise deck_supervisor (relaunch if dead, every 20 s)   │
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
 │                                                                   │
-│   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
+│   deck_supervisor.py ──> python3 daemons from /root/deck         │
 │                                                                   │
 │     deck_server      :8400   deck UI + telemetry API             │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
@@ -94,15 +94,15 @@ never bare `kill` / `pgrep`.
 | `deck_server.py` | Telemetry web server. Serves the deck UI on `:8400` and the `/api/stage2` state feed; CSV + GeoJSON export; one-click baseline reset. |
 | `rf_collector.py` | Fusion collector. Wifi / BLE / GNSS scans and LTE state land in a SQLite WAL database (`rf.db`). Absent sensors report `STANDBY`. |
 | `rf_watchdog.py` | Alert engine. `NEW_BSSID` / `EVIL_TWIN` / `OPEN_CIPHER` detection armed on the live feeds. |
-| `lte_watch.py` | LTE supervisor. Holds sole ownership of `/dev/diag`, launches qcsuper, enforces the ring-buffer cap. |
+| `lte/lte_watch.py` | LTE supervisor. Holds sole ownership of `/dev/diag`, launches qcsuper, enforces the ring-buffer cap. |
 | `qcsuper` | Vendored upstream tool. Captures DIAG traffic into rolling pcap + DLF ring files. |
 | `lte_decode.py` | Decodes DLF captures into SIB1 cell facts (MCC / MNC / TAC / cells) and writes them to `rf.db`. |
 | `modem_log.py` | Deep modem telemetry logger. |
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management. |
-| `deck_watchdog.sh` | Chroot-side loop — relaunch anything missing, every pass. |
+| `deck_supervisor.py` | Sole hardened chroot supervisor — enforces root trust checks, verifies real `/proc/*/cmdline` processes, relaunches missing daemons every 20 s, runs SNTP and daily export. |
+| `deck_cycle.py` | Safe single-daemon restart helper (stops exact interpreter PID; `deck_supervisor.py` relaunches within 20 s). |
 
 ---
 
@@ -179,7 +179,7 @@ ssh -p 2222 root@<tablet-ip>
 chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
 
 # watch what is happening
-cat /data/local/deck.log
+cat /data/local/linux/root/deck/logs/deck.log
 ```
 
 ---
@@ -192,8 +192,8 @@ cat /data/local/deck.log
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
 ├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
-│   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── 99-deck.sh             #   service.d boot hook: mounts + supervisor
+│   └── stage2-service.sh      #   stage2 module: one-shot device prep (wifi mount, hq_ftm eviction)
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)
@@ -205,7 +205,7 @@ cat /data/local/deck.log
     │   └── qcsuper/           #   vendored upstream capture tool
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
-    ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
+    ├── deck_supervisor.py · deck_cycle.py
     ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
     ├── assets/                #   operator portraits, splash video
