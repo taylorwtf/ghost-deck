@@ -623,14 +623,23 @@ def s2_db():
 def wr_db():
     return sqlite3.connect(RFDB)
 
-def wifi_rows(n=24):
+def wifi_rows(n=24, conn=None):
+    own = conn is None
+    c = conn
     try:
-        c = s2_db()
+        if own:
+            c = s2_db()
         return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
                 for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
                                    "from wifi order by last desc limit ?", (n,))]
     except Exception:
         return []
+    finally:
+        if own and c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def ring_files():
     out = []
@@ -675,8 +684,11 @@ def hist_bundle():
 def s2_bundle():
     b = {"ts": time.time()}
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
-        try: b[k] = json.load(open(f))
-        except Exception: b[k] = None
+        try:
+            with open(f) as fh:
+                b[k] = json.load(fh)
+        except Exception:
+            b[k] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
     try:
         fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
@@ -687,7 +699,8 @@ def s2_bundle():
         pass
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
-        dec = json.load(open(SENT + "/decoded_cells.json"))
+        with open(SENT + "/decoded_cells.json") as fh:
+            dec = json.load(fh)
         if isinstance(dec, list):
             cur = b.get("state") or {}
             have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
@@ -709,44 +722,109 @@ def s2_bundle():
     except Exception:
         pass
     try:
-        b["phy"] = json.load(open("/data/adb/edge-core/phy_rssi.json"))
+        with open("/data/adb/edge-core/phy_rssi.json") as fh:
+            b["phy"] = json.load(fh)
     except Exception as e:
         b["phy"] = None
         b["phy_err"] = repr(e)
     try:
-        b["mib"] = json.load(open("/data/adb/edge-core/mib_obs.json"))
+        with open("/data/adb/edge-core/mib_obs.json") as fh:
+            b["mib"] = json.load(fh)
     except Exception:
         b["mib"] = None
     try:
-        b["paging"] = json.load(open("/data/adb/edge-core/paging_obs.json"))
+        with open("/data/adb/edge-core/paging_obs.json") as fh:
+            b["paging"] = json.load(fh)
     except Exception:
         b["paging"] = None
     try:
         b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
     except Exception:
         b["ha_ts"] = None
-    try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
-        c1 = s2_db()
-        sibs = {}
-        for pci, data in c1.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
-            j = json.loads(data)
-            if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
-                sibs[pci] = j
-        for cc in ((b.get("state") or {}).get("lte_cells") or []):
-            j = sibs.get(cc.get("pci"))
-            if j:
-                cc.update({k: v for k, v in j.items() if v is not None})
-    except Exception:
-        pass
-    b["wifi"] = wifi_rows()
-    b["ring"] = ring_files()
+    c = None
     try:
-        c = s2_db()
-        b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
-        b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
-    except Exception:
-        b["cells_n"] = 0; b["gnss_n"] = 0
+        try:
+            c = s2_db()
+        except Exception:
+            c = None
+        if c is not None:
+            try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
+                sibs = {}
+                for pci, data in c.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
+                    j = json.loads(data)
+                    if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
+                        sibs[pci] = j
+                for cc in ((b.get("state") or {}).get("lte_cells") or []):
+                    j = sibs.get(cc.get("pci"))
+                    if j:
+                        cc.update({k: v for k, v in j.items() if v is not None})
+            except Exception:
+                pass
+            b["wifi"] = wifi_rows(conn=c)
+        else:
+            b["wifi"] = []
+        b["ring"] = ring_files()
+        if c is not None:
+            try:
+                b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
+                b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
+            except Exception:
+                b["cells_n"] = 0; b["gnss_n"] = 0
+        else:
+            b["cells_n"] = 0; b["gnss_n"] = 0
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
     return b
+
+
+S2_CACHE_TTL = 2.0
+WS_POLL_INTERVAL = 2.0
+WS_HEARTBEAT_INTERVAL = 10.0
+_S2_CACHE_LOCK = threading.Lock()
+_S2_CACHE = {
+    "built_at": 0.0,
+    "key": None,
+    "payload_bytes": None,
+    "content_hash": None,
+}
+
+
+def invalidate_s2_cache():
+    with _S2_CACHE_LOCK:
+        _S2_CACHE["built_at"] = 0.0
+        _S2_CACHE["key"] = None
+        _S2_CACHE["payload_bytes"] = None
+        _S2_CACHE["content_hash"] = None
+
+
+def _s2_content_hash(bundle):
+    stable = {k: v for k, v in bundle.items() if k != "ts"}
+    raw = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def get_s2_snapshot():
+    cache_key = (RFDB, SENT, RING_DIR, USB_RING)
+    with _S2_CACHE_LOCK:
+        now_mono = time.monotonic()
+        if (
+            _S2_CACHE["payload_bytes"] is not None
+            and _S2_CACHE["key"] == cache_key
+            and (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL
+        ):
+            return _S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"]
+        bundle = s2_bundle()
+        payload_bytes = json.dumps(bundle).encode("utf-8")
+        content_hash = _s2_content_hash(bundle)
+        _S2_CACHE["built_at"] = time.monotonic()
+        _S2_CACHE["key"] = cache_key
+        _S2_CACHE["payload_bytes"] = payload_bytes
+        _S2_CACHE["content_hash"] = content_hash
+        return payload_bytes, content_hash
 
 def csv_export(table):
     try:
@@ -1112,26 +1190,39 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
         self.wfile.flush()
         sock = self.connection
+        last_hash = None
+        last_sent_at = 0.0
         while True:
+            now_mono = time.monotonic()
+            msg = None
             try:
-                msg = json.dumps(s2_bundle()).encode()
+                payload_bytes, content_hash = get_s2_snapshot()
+                if content_hash != last_hash:
+                    msg = payload_bytes
+                    last_hash = content_hash
+                    last_sent_at = now_mono
+                elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
+                    msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
+                    last_sent_at = now_mono
             except Exception:
                 msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
-            try:
-                sock.sendall(hdr + msg)
-            except Exception:
-                return
-            r, _, _ = select.select([sock], [], [], 2.0)
+                last_sent_at = now_mono
+            if msg is not None:
+                n = len(msg)
+                if n < 126: hdr = b"\x81" + bytes([n])
+                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                try:
+                    sock.sendall(hdr + msg)
+                except Exception:
+                    return
+            r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
             if r:
                 try:
                     data = sock.recv(1024)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
+                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
                     return
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
@@ -1380,7 +1471,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(404, b"")
         elif path_only == "/api/stage2":
             try:
-                self._send(200, json.dumps(s2_bundle()))
+                payload_bytes, _ = get_s2_snapshot()
+                self._send(200, payload_bytes)
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
