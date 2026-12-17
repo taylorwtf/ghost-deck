@@ -71,7 +71,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 /* Utility Switch Bank (milled hardware recessed track + distinct keycaps) */
 #tbtns{flex:0 0 auto;display:flex;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin-right:16px;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
 #tbtns .tb{height:26px;padding:0 10px;margin-left:3px;display:flex;align-items:center;justify-content:center;
- border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;
+ border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;font-family:inherit;
  font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
 #tbtns .tb:first-child{margin-left:0}
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:#3c4863}
@@ -441,7 +441,7 @@ body.sleep .pulse{animation:none}
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
+  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -1163,15 +1163,46 @@ setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
+function isEditableTarget(el){
+ if(!el)return false;
+ var tag=(el.tagName||"").toUpperCase();
+ if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT")return true;
+ if(el.isContentEditable)return true;
+ var ce=el.getAttribute?el.getAttribute("contenteditable"):null;
+ return ce===""||ce==="true"||ce==="plaintext-only";}
+var SINGLE_KEYS=true;
+try{
+ var _skSaved=localStorage.getItem("deck_single_keys");
+ if(_skSaved==="0"||_skSaved==="false")SINGLE_KEYS=false;
+}catch(e){}
+function syncKeysBtn(){
+ var btn=$("keysBtn");
+ if(!btn)return;
+ btn.className="tb"+(SINGLE_KEYS?" on":"");
+ btn.setAttribute("aria-pressed",SINGLE_KEYS?"true":"false");
+ btn.title=SINGLE_KEYS?"Single-key shortcuts ON (click to require Alt+key)":"Single-key shortcuts OFF (use Alt+key)";}
+syncKeysBtn();
+if($("keysBtn")){
+ $("keysBtn").onclick=function(){
+  SINGLE_KEYS=!SINGLE_KEYS;
+  try{localStorage.setItem("deck_single_keys",SINGLE_KEYS?"1":"0");}catch(e){}
+  syncKeysBtn();
+  if(typeof sfx==="function")sfx("detent");};}
 document.addEventListener("keydown",function(ev){
  var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,tmMinAgo()+5));},"]":function(){tmSet(Math.max(0,tmMinAgo()-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
- if(ev.key==="/"&&$("pal").style.display!=="block"){$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
  if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";return;}
- if($("pal").style.display==="block"||document.activeElement===$("palI")||document.activeElement===$("dwN"))return;
- if(map[ev.key])setView(map[ev.key]);
- else if(ev.key==="n")$("nightBtn").click();
- else if(ev.key==="e")$("eyeBtn").click();
- else if(ev.key==="s")$("sndBtn").click();});
+ if(ev.ctrlKey||ev.metaKey||ev.isComposing)return;
+ if(isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
+ if(!SINGLE_KEYS&&!ev.altKey)return;
+ if(ev.key==="/"&&$("pal").style.display!=="block"){ev.preventDefault();$("pal").style.display="block";$("palI").value="";$("palI").focus();if(M)palList("");return;}
+ if($("pal").style.display==="block")return;
+ if(Object.prototype.hasOwnProperty.call(map,ev.key)){
+  if(ev.altKey)ev.preventDefault();
+  if(typeof map[ev.key]==="function")map[ev.key]();
+  else setView(map[ev.key]);}
+ else if(ev.key==="n"){if(ev.altKey)ev.preventDefault();$("nightBtn").click();}
+ else if(ev.key==="e"){if(ev.altKey)ev.preventDefault();$("eyeBtn").click();}
+ else if(ev.key==="s"){if(ev.altKey)ev.preventDefault();$("sndBtn").click();}});
 var swX=null,swY=null;
 document.addEventListener("touchstart",function(e){swX=e.touches[0].clientX;swY=e.touches[0].clientY;},{passive:true});
 document.addEventListener("touchend",function(e){if(swX==null)return;
