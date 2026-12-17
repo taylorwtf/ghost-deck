@@ -158,10 +158,12 @@ def rd(p, default=None):
 
 def cpu_snapshot():
     cores = []
-    for line in open("/proc/stat"):
-        if line.startswith("cpu"):
-            f = list(map(int, line.split()[1:]))
-            cores.append((line.split()[0], f[3] + f[4], sum(f)))   # idle+iowait, total
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("cpu"):
+                parts = line.split()
+                vals = list(map(int, parts[1:]))
+                cores.append((parts[0], vals[3] + vals[4], sum(vals)))   # idle+iowait, total
     return cores
 
 def thermal_zones():
@@ -204,11 +206,12 @@ def battery():
 
 def wifi():
     try:
-        for line in open("/proc/net/wireless"):
-            if not line.startswith("wlan"): continue
-            nums = line.split(":")[-1].split()
-            if len(nums) >= 3:
-                return {"link": float(nums[0]), "rssi": float(nums[1])}
+        with open("/proc/net/wireless") as f:
+            for line in f:
+                if not line.startswith("wlan"): continue
+                nums = line.split(":")[-1].split()
+                if len(nums) >= 3:
+                    return {"link": float(nums[0]), "rssi": float(nums[1])}
     except Exception: pass
     # ns fallback: binder path works everywhere
     try:
@@ -220,7 +223,7 @@ def wifi():
 
 def ips():
     try:
-        out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True).stdout
+        out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True, timeout=4).stdout
         return re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out)
     except Exception: return []
 
@@ -229,19 +232,225 @@ def sshd_up():
         for p in os.listdir("/proc"):
             if p.isdigit():
                 try:
-                    if "sshd" in open(f"/proc/{p}/cmdline", "rb").read().decode("utf8", "ignore"):
-                        return True
+                    with open(f"/proc/{p}/cmdline", "rb") as f:
+                        if "sshd" in f.read().decode("utf8", "ignore"):
+                            return True
                 except Exception: pass
     except Exception: pass
     return False
 
 PREV = {"cores": cpu_snapshot()}
+_TELEMETRY_COLLECT_LOCK = threading.Lock()
+_TELEMETRY_SNAPSHOT = None
+TELEMETRY_INTERVAL = 2.0
 
 ACKS_FILE = "/data/local/acks.json"
+GNSS_JSONL = "/data/local/gnss.jsonl"
+ALERTS_JSONL = "/data/local/alerts.jsonl"
+ACTLOG_JSONL = "/data/local/actlog.jsonl"
+RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
+TALK_DIR = "/data/local/talk"
+ESTATE_MAC_FILE = "/data/local/estate_mac.json"
 
 def acks_get():
-    try: return json.loads(open(ACKS_FILE).read())
-    except Exception: return {}
+    try:
+        with open(ACKS_FILE) as f:
+            return json.loads(f.read())
+    except Exception:
+        return {}
+
+
+class _JsonlTailer:
+    """Thread-safe incremental JSONL byte-offset tailer with inode/truncation detection."""
+
+    def __init__(self, on_reset, on_line):
+        self._lock = threading.Lock()
+        self._on_reset = on_reset
+        self._on_line = on_line
+        self._path = None
+        self._dev = None
+        self._ino = None
+        self._offset = 0
+        self._exists = False
+        self._version = 0
+
+    def reset(self):
+        with self._lock:
+            self._path = None
+            self._dev = None
+            self._ino = None
+            self._offset = 0
+            self._exists = False
+            self._version += 1
+            self._on_reset()
+
+    def sync(self, path, reader):
+        """Sync up to the latest complete newline-terminated line and invoke reader(exists, version) under lock."""
+        with self._lock:
+            if path != self._path:
+                self._path = path
+                self._dev = None
+                self._ino = None
+                self._offset = 0
+                self._exists = False
+                self._version += 1
+                self._on_reset()
+            try:
+                st = os.stat(path)
+            except OSError:
+                if self._exists or self._offset != 0 or self._ino is not None:
+                    self._dev = None
+                    self._ino = None
+                    self._offset = 0
+                    self._exists = False
+                    self._version += 1
+                    self._on_reset()
+                return reader(False, self._version)
+
+            if (not self._exists) or (st.st_dev != self._dev) or (st.st_ino != self._ino) or (st.st_size < self._offset):
+                self._dev = st.st_dev
+                self._ino = st.st_ino
+                self._offset = 0
+                self._exists = True
+                self._version += 1
+                self._on_reset()
+
+            if st.st_size > self._offset:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(self._offset)
+                        chunk = f.read()
+                except OSError:
+                    return reader(self._exists, self._version)
+                if chunk:
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl != -1:
+                        complete = chunk[:last_nl + 1]
+                        self._offset += last_nl + 1
+                        self._version += 1
+                        for raw_line in complete.splitlines():
+                            self._on_line(raw_line.decode("utf-8", "replace"))
+
+            return reader(self._exists, self._version)
+
+
+_GNSS_STATE = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
+
+def _gnss_reset():
+    _GNSS_STATE["fix_n"] = 0
+    _GNSS_STATE["nofix_n"] = 0
+    _GNSS_STATE["streak"] = 0
+    _GNSS_STATE["last_fix_ts"] = None
+
+def _gnss_line(line):
+    s = line.strip()
+    if not s:
+        return
+    try:
+        j = json.loads(s)
+    except Exception:
+        return
+    if j.get("fix"):
+        _GNSS_STATE["fix_n"] += 1
+        _GNSS_STATE["streak"] = 0
+        _GNSS_STATE["last_fix_ts"] = j.get("ts")
+    else:
+        _GNSS_STATE["nofix_n"] += 1
+        _GNSS_STATE["streak"] += 1
+
+_GNSS_TAILER = _JsonlTailer(_gnss_reset, _gnss_line)
+
+
+_ALERTS_STATE = {"line_count": 0, "alerts": []}
+_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None}
+_ALERTS_EXPORT_LOCK = threading.Lock()
+
+def _alerts_reset():
+    _ALERTS_STATE["line_count"] = 0
+    _ALERTS_STATE["alerts"].clear()
+
+def _alerts_line(line):
+    _ALERTS_STATE["line_count"] += 1
+    s = line.strip()
+    if not s:
+        return
+    try:
+        _ALERTS_STATE["alerts"].append(json.loads(s))
+    except Exception:
+        pass
+
+_ALERTS_TAILER = _JsonlTailer(_alerts_reset, _alerts_line)
+
+
+_ACTLOG_STATE = deque(maxlen=30)
+
+def _actlog_reset():
+    _ACTLOG_STATE.clear()
+
+def _actlog_line(line):
+    s = line.strip()
+    if not s:
+        return
+    try:
+        _ACTLOG_STATE.append(json.loads(s))
+    except Exception:
+        pass
+
+_ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
+
+
+def alerts_count():
+    return _ALERTS_TAILER.sync(
+        ALERTS_JSONL,
+        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else -1,
+    )
+
+
+def actlog_recent():
+    return _ACTLOG_TAILER.sync(
+        ACTLOG_JSONL,
+        lambda _exists, _ver: list(_ACTLOG_STATE),
+    )
+
+
+DAEMON_NAMES = {
+    "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
+    "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
+    "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
+    "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
+    "ble_poll": "ble_poll.sh",
+}
+DAEMON_SCAN_TTL = 5.0
+_DAEMON_CACHE_LOCK = threading.Lock()
+_DAEMON_CACHE = {"ts": 0.0, "alive": None}
+
+def _scan_daemons():
+    alive = dict((k, 0) for k in DAEMON_NAMES)
+    try:
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                with open("/proc/" + p + "/cmdline", "rb") as f:
+                    c = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            except Exception:
+                continue
+            for k, v in DAEMON_NAMES.items():
+                if v in c:
+                    alive[k] += 1
+    except Exception:
+        pass
+    return alive
+
+def _get_daemons():
+    now = time.monotonic()
+    with _DAEMON_CACHE_LOCK:
+        if _DAEMON_CACHE["alive"] is not None and (now - _DAEMON_CACHE["ts"]) < DAEMON_SCAN_TTL:
+            return dict(_DAEMON_CACHE["alive"])
+        alive = _scan_daemons()
+        _DAEMON_CACHE["alive"] = alive
+        _DAEMON_CACHE["ts"] = time.monotonic()
+        return dict(alive)
 
 def vault(n=40):
     out = []
@@ -269,41 +478,55 @@ def vault_verify(name, expect):
     return {"ok": ok, "sha": h, "name": name}
 
 def alerts_export():
-    out = {"alerts": [], "acks": acks_get()}
-    try:
-        for line in open("/data/local/alerts.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: out["alerts"].append(json.loads(line))
-            except Exception: pass
-    except Exception:
-        pass
-    out["sha256"] = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+    alerts, ver = _ALERTS_TAILER.sync(
+        ALERTS_JSONL,
+        lambda _exists, version: (list(_ALERTS_STATE["alerts"]), version),
+    )
+    acks = acks_get()
+    acks_json = json.dumps(acks, sort_keys=True)
+    out = {"alerts": alerts, "acks": acks}
+    with _ALERTS_EXPORT_LOCK:
+        if _ALERTS_EXPORT_CACHE["version"] == ver and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json:
+            sha = _ALERTS_EXPORT_CACHE["sha256"]
+        else:
+            sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+            _ALERTS_EXPORT_CACHE["version"] = ver
+            _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
+            _ALERTS_EXPORT_CACHE["sha256"] = sha
+    out["sha256"] = sha
     return out
 
 def field_prov():
-    d = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
+    d = _GNSS_TAILER.sync(
+        GNSS_JSONL,
+        lambda _exists, _ver: {
+            "fix_n": _GNSS_STATE["fix_n"],
+            "nofix_n": _GNSS_STATE["nofix_n"],
+            "streak": _GNSS_STATE["streak"],
+            "last_fix_ts": _GNSS_STATE["last_fix_ts"],
+        },
+    )
     try:
-        for line in open("/data/local/gnss.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: j = json.loads(line)
-            except Exception: continue
-            if j.get("fix"):
-                d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
-            else:
-                d["nofix_n"] += 1; d["streak"] += 1
+        with open(RING_MANIFEST) as f:
+            d["ring_n"] = sum(1 for _ in f)
     except Exception:
-        pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
-    except Exception:
+        c = None
         try:
-            c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
-        except Exception: d["ring_n"] = -1
-    try: d["talk_n"] = len([f for f in os.listdir("/data/local/talk") if f.endswith(".wav")])
-    except Exception: d["talk_n"] = -1
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
-    except Exception: d["alerts_n"] = -1
+            c = s2_db()
+            d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+        except Exception:
+            d["ring_n"] = -1
+        finally:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    try:
+        d["talk_n"] = len([f for f in os.listdir(TALK_DIR) if f.endswith(".wav")])
+    except Exception:
+        d["talk_n"] = -1
+    d["alerts_n"] = alerts_count()
     return d
 
 def estate():
@@ -312,33 +535,24 @@ def estate():
     except Exception: d["battery_pct"] = -1
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
-    names = {"deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
-             "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
-             "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
-             "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
-             "ble_poll": "ble_poll.sh"}
-    alive = dict((k, 0) for k in names)
-    for p in os.listdir("/proc"):
-        if not p.isdigit(): continue
-        try:
-            c = open("/proc/" + p + "/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
-        except Exception: continue
-        for k, v in names.items():
-            if v in c: alive[k] += 1
+    alive = _get_daemons()
     d["daemons"] = alive
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
-    d["daemons_total"] = len(names)
+    d["daemons_total"] = len(DAEMON_NAMES)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
     except Exception: d["rfdb_bytes"] = -1
     try:
         st = os.statvfs("/data")
         d["data_free_mb"] = (st.f_bavail * st.f_frsize) // 1048576
     except Exception: pass
-    try: d["uptime_s"] = float(open("/proc/uptime").read().split()[0])
+    try:
+        with open("/proc/uptime") as f:
+            d["uptime_s"] = float(f.read().split()[0])
     except Exception: pass
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
-    except Exception: d["alerts_n"] = -1
-    try: d["mac"] = json.loads(open("/data/local/estate_mac.json").read())
+    d["alerts_n"] = alerts_count()
+    try:
+        with open(ESTATE_MAC_FILE) as f:
+            d["mac"] = json.loads(f.read())
     except Exception: d["mac"] = None
     return d
 
@@ -423,32 +637,108 @@ def lte_truth(hours=24):
         pass
     return out
 
-def telemetry():
-    cur = cpu_snapshot()
-    per = []
-    for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-        dt = tot - p_tot; di = idle - p_idle
-        n = int(name[3:])
-        per.append({"core": n,
-                    "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                    "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-    PREV["cores"] = cur
-    mem = {}
-    for line in open("/proc/meminfo"):
-        k, v = line.split(":")[0], int(line.split()[1])
-        if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"): mem[k] = v >> 10
+def _empty_telemetry_snapshot():
+    return {
+        "ts": time.time(),
+        "utc": time.strftime("%H:%M:%S", time.gmtime()),
+        "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
+        "cpu": [],
+        "gov": None,
+        "load": None,
+        "mem": {},
+        "zram": None,
+        "thermal": [],
+        "battery": {},
+        "wifi": {},
+        "ips": [],
+        "minfree": None,
+        "nproc": 0,
+        "uptime": None,
+        "sshd": False,
+    }
+
+
+def collect_telemetry_once():
+    global _TELEMETRY_SNAPSHOT
+    with _TELEMETRY_COLLECT_LOCK:
+        cur = cpu_snapshot()
+        per = []
+        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
+            dt = tot - p_tot; di = idle - p_idle
+            n = int(name[3:])
+            per.append({"core": n,
+                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
+                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
+        PREV["cores"] = cur
+        mem = {}
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":")[0], int(line.split()[1])
+                    if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        mem[k] = v >> 10
+        except Exception:
+            pass
+        try:
+            with open("/proc/uptime") as f:
+                u = float(f.read().split()[0])
+            uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
+        except Exception:
+            uptime_str = None
+        try:
+            nproc = len([x for x in os.listdir("/proc") if x.isdigit()])
+        except Exception:
+            nproc = 0
+        snap = {
+            "ts": time.time(),
+            "utc": time.strftime("%H:%M:%S", time.gmtime()),
+            "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
+            "cpu": per,
+            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+            "load": rd("/proc/loadavg"),
+            "mem": mem,
+            "zram": zram_stats(),
+            "thermal": thermal_zones(),
+            "battery": battery(),
+            "wifi": wifi(),
+            "ips": ips(),
+            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "nproc": nproc,
+            "uptime": uptime_str,
+            "sshd": sshd_up(),
+        }
     with LOCK:
-        return {"ts": time.time(), "utc": time.strftime("%H:%M:%S", time.gmtime()),
-                "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
-                "cpu": per, "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-                "load": rd("/proc/loadavg"),
-                "mem": mem, "zram": zram_stats(), "thermal": thermal_zones(),
-                "battery": battery(), "wifi": wifi(), "ips": ips(),
-                "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
-                "nproc": len([x for x in __import__("os").listdir("/proc") if x.isdigit()]),
-                "uptime": (lambda u: f"{int(u)//3600}h{int(u)%3600//60}m")(float(open("/proc/uptime").read().split()[0])),
-                "sshd": sshd_up(), "hb_ok": STATE["hb_ok"], "hb_ms": STATE["hb_ms"],
-                "events": list(STATE["last_evt"])}
+        _TELEMETRY_SNAPSHOT = snap
+    return snap
+
+
+def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None):
+    while True:
+        try:
+            collect_telemetry_once()
+        except Exception:
+            pass
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                return
+        else:
+            time.sleep(interval)
+
+
+def telemetry():
+    with LOCK:
+        snap = _TELEMETRY_SNAPSHOT
+        hb_ok = STATE["hb_ok"]
+        hb_ms = STATE["hb_ms"]
+        events = list(STATE["last_evt"])
+    if snap is None:
+        out = _empty_telemetry_snapshot()
+    else:
+        out = dict(snap)
+    out["hb_ok"] = hb_ok
+    out["hb_ms"] = hb_ms
+    out["events"] = events
+    return out
 
 def evt(src, msg):
     with LOCK:
@@ -460,9 +750,14 @@ def heartbeat_loop():
         try:
             s = socket.socket(); s.settimeout(2); t0 = time.time()
             s.connect(HEARTBEAT_TARGET); s.close()
-            STATE["hb_ms"] = round((time.time() - t0) * 1000, 1); STATE["hb_ok"] = True
+            hb_ms = round((time.time() - t0) * 1000, 1)
+            with LOCK:
+                STATE["hb_ms"] = hb_ms
+                STATE["hb_ok"] = True
         except Exception:
-            STATE["hb_ok"] = False; STATE["hb_ms"] = None
+            with LOCK:
+                STATE["hb_ok"] = False
+                STATE["hb_ms"] = None
         time.sleep(10)
 
 def tail_logs():
@@ -1433,16 +1728,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/alerts_export":
             self._send(200, json.dumps(alerts_export()))
         elif path_only == "/api/actlog":
-            out = []
-            try:
-                for line in open("/data/local/actlog.jsonl"):
-                    line = line.strip()
-                    if line:
-                        try: out.append(json.loads(line))
-                        except Exception: pass
-            except Exception:
-                pass
-            self._send(200, json.dumps(out[-30:]))
+            self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
         elif path_only.startswith("/ring/"):
@@ -1666,7 +1952,7 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open("/data/local/actlog.jsonl", "a") as af:
+                with open(ACTLOG_JSONL, "a") as af:
                     af.write(json.dumps({"ts": time.time(),
                                          "action": p.get("action"),
                                          "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
@@ -1721,6 +2007,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    threading.Thread(target=telemetry_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
