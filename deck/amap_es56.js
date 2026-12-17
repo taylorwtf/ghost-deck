@@ -181,7 +181,9 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  drawer: ico('<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.6.6 1 1.4 1 2.2V16h6v-.3c0-.8.4-1.6 1-2.2A6 6 0 0 0 12 3z"/>'),
+  close: ico('<path d="M6 18 18 6M6 6l12 12"/>')
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -202,11 +204,13 @@ const STYLE = `
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
- display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+ background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;min-height:44px;
+ flex:0 0 auto;display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.amap button svg{width:16px;height:16px;flex:0 0 auto}
 .amap button:hover{border-color:${P.line2};background:${P.panel2}}
 .amap button:active{background:#16202d}
-.amap button.icon{width:44px;padding:0;justify-content:center}
+.amap button.icon{width:44px;min-width:44px;height:44px;min-height:44px;flex:0 0 44px;padding:0;justify-content:center}
+.amap button.icon svg{width:18px;height:18px;flex:0 0 auto}
 .amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
 .amap button.scene svg{width:18px;height:18px}
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
@@ -286,6 +290,10 @@ const STYLE = `
 .amap .coord{fill:${P.ui};font-size:11px;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
  display:flex;flex-direction:column;min-height:0}
+.amap .aside-hd{display:flex;align-items:center;justify-content:space-between;flex:0 0 auto;
+ border-bottom:1px solid ${P.line};padding:6px 8px 6px 14px;min-height:52px}
+.amap .aside-hd h2{padding:0;margin:0}
+.amap #bDrawer,.amap #bDrawerClose,.amap #drawerBackdrop{display:none}
 .amap aside h2{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
@@ -301,7 +309,7 @@ const STYLE = `
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
- padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
+ padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto;touch-action:pan-y}
 .amap #sheet.show{transform:translateY(0)}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
@@ -347,7 +355,53 @@ const STYLE = `
  border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
-@media (max-width:1100px){.amap aside{display:none}}
+.amap #connBanner{position:absolute;top:12px;left:12px;z-index:8;display:flex;align-items:center;
+ padding:6px 6px 6px 14px;border-radius:8px;background:rgba(13,19,28,.95);
+ border:1px solid rgba(242,179,61,.55);box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:calc(100% - 24px)}
+.amap #connBanner.bad{border-color:rgba(226,85,79,.7)}
+.amap #connBanner .cdot{width:8px;height:8px;border-radius:50%;flex:0 0 8px;background:${P.lamp};
+ margin-right:10px;animation:amapvp 1.4s ease-in-out infinite}
+.amap #connBanner.bad .cdot{background:${P.bad}}
+.amap #connBanner .cmsg{color:${P.lamp};font-size:12px;letter-spacing:.04em;margin-right:12px;white-space:nowrap}
+.amap #connBanner.bad .cmsg{color:${P.bad}}
+.amap #connBanner #bRetry{height:44px;min-height:44px;min-width:44px;flex:0 0 auto;padding:0 16px;
+ border-radius:6px;background:${P.lamp};border-color:${P.lamp};color:#05070B;font-weight:700;font-size:11.5px}
+.amap #connBanner #bRetry:hover{background:#F7C86A;border-color:#F7C86A}
+.amap #zoomCtl{position:absolute;left:16px;bottom:16px;z-index:7;display:flex;flex-direction:column}
+.amap #zoomCtl button{width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;padding:0;
+ justify-content:center;background:rgba(13,19,28,.92);border:1px solid ${P.line2};border-radius:6px;
+ font-size:19px;font-weight:500;color:${P.txt};box-shadow:0 4px 14px rgba(0,0,0,.45)}
+.amap #zoomCtl button+button{margin-top:6px}
+.amap #tray button[data-del],.amap #tray button[data-rm]{min-width:44px;height:44px;min-height:44px;
+ padding:0;justify-content:center;flex:0 0 44px}
+@media (max-width:1100px){
+ .amap header{padding:0 8px;gap:0}
+ .amap header>*+*{margin-left:5px}
+ .amap #sceneBtns button{margin-left:5px}
+ .amap .spacer{min-width:2px}
+ .amap .brand{letter-spacing:.12em;font-size:10px;flex:0 0 auto}
+ .amap .chips{gap:0;font-size:11px;letter-spacing:.03em;flex:0 1 auto;min-width:0}
+ .amap .chips>*+*{margin-left:8px}
+ .amap .chips b{font-size:12.5px}
+ .amap .chips .clk{font-size:19px;letter-spacing:.02em}
+ .amap header button{padding:0 8px;font-size:10.5px;letter-spacing:.06em}
+ .amap header button.scene{font-size:10.5px;letter-spacing:.06em;gap:0}
+ .amap header button.scene>*+*{margin-left:5px}
+ .amap header button.scene svg{width:14px;height:14px}
+ .amap header .hermes{padding:0 8px;font-size:10.5px;letter-spacing:.06em;gap:0}
+ .amap header .hermes>*+*{margin-left:5px}
+ .amap header button.icon{width:44px;min-width:44px;flex:0 0 44px;padding:0}
+ .amap #bDrawer{display:inline-flex}
+ .amap #bDrawer.on{background:rgba(86,199,245,.15);border-color:${P.ui};color:${P.ui}}
+ .amap #bDrawerClose{display:inline-flex;border-color:transparent}
+ .amap #drawerBackdrop{display:block;position:fixed;top:56px;right:0;bottom:0;left:0;
+  background:rgba(3,5,8,.55);z-index:14;opacity:0;pointer-events:none;transition:opacity .2s ease}
+ .amap.drawer-open #drawerBackdrop{opacity:1;pointer-events:auto}
+ .amap aside{display:flex;position:fixed;top:56px;right:0;bottom:0;width:320px;max-width:88vw;z-index:15;
+  transform:translateX(100%);transition:transform .22s cubic-bezier(.2,.7,.2,1),opacity .9s ease;
+  box-shadow:-8px 0 28px rgba(0,0,0,.55)}
+ .amap.drawer-open aside{transform:translateX(0)}
+}
 `;
 const SKELETON = `
 <header>
@@ -361,6 +415,7 @@ const SKELETON = `
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
+  <button id="bDrawer" class="icon" title="Lights &amp; rooms" aria-label="Toggle rooms drawer">${ICON.drawer}</button>
   <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
@@ -371,11 +426,24 @@ const SKELETON = `
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
+    <div id="connBanner" class="hide" role="status" aria-live="polite">
+      <span class="cdot"></span><span class="cmsg" id="connBannerMsg"></span>
+      <button id="bRetry" type="button">Retry</button>
+    </div>
+    <div id="zoomCtl" aria-label="Map zoom controls">
+      <button id="bZoomIn" class="icon" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+      <button id="bZoomOut" class="icon" type="button" title="Zoom out" aria-label="Zoom out">&minus;</button>
+      <button id="bZoomReset" class="icon" type="button" title="Reset zoom" aria-label="Reset zoom">${ICON.home}</button>
+    </div>
     <div id="toast"></div>
     <div id="sheet"></div>
   </div>
+  <div id="drawerBackdrop"></div>
   <aside id="aside">
-    <h2 id="trayTitle">Lights</h2>
+    <div class="aside-hd">
+      <h2 id="trayTitle">Lights</h2>
+      <button id="bDrawerClose" class="icon" type="button" title="Close drawer" aria-label="Close drawer">${ICON.close}</button>
+    </div>
     <div id="tray"></div>
     <div id="hint"></div>
   </aside>
@@ -616,10 +684,27 @@ class MapCore {
     this.el("#bGear").classList.toggle("hide", !(bridge && bridge.canSettings));
     this.setConn(bridge ? bridge.label : "no backend");
   }
-  setConn(t, warn) {
+  setConn(t, warn, bad) {
     this.connLabel = t;
     this.connWarn = !!warn;
+    this.connBad = !!bad;
+    const banner = this.el("#connBanner");
+    const msg = this.el("#connBannerMsg");
+    if (banner && msg) {
+      banner.classList.toggle("hide", !this.connWarn);
+      banner.classList.toggle("bad", this.connBad);
+      if (this.connWarn) msg.textContent = t || "";
+    }
     this.paintChips();
+  }
+  setDrawer(open) {
+    this.drawerOpen = !!open;
+    if (this.wrap) this.wrap.classList.toggle("drawer-open", this.drawerOpen);
+    const btn = this.el("#bDrawer");
+    if (btn) {
+      btn.classList.toggle("on", this.drawerOpen);
+      btn.setAttribute("aria-expanded", this.drawerOpen ? "true" : "false");
+    }
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
@@ -1284,7 +1369,7 @@ class MapCore {
         this._onPrev[l.e] = false;
       }
       const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
-      g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
+      g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 36, fill: "transparent", stroke: "none" }));
       g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
       if (on && !ur) {
         const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
@@ -1376,7 +1461,6 @@ class MapCore {
     out.push(`<span><b>${on}</b>/${this.L.lights.length} lights</span>`);
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
     if (ur) out.push(`<span class="warn">${ur} no link</span>`);
-    if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
     this.el("#chips").innerHTML = out.join("");
   }
   toast(t, bad) {
@@ -1397,8 +1481,22 @@ class MapCore {
   pxToUnit() {
     return this.VB.w / this.svg.clientWidth;
   }
+  zoomBy(k, center) {
+    const oldW = this.VB.w;
+    const newW = Math.max(320, Math.min(3200, oldW * k));
+    const ak = newW / oldW;
+    const cx = center ? center.x : this.VB.x + this.VB.w / 2;
+    const cy = center ? center.y : this.VB.y + this.VB.h / 2;
+    this.VB.w = newW;
+    this.VB.h = newW * this.BASE.h / this.BASE.w;
+    this.VB.x = cx - (cx - this.VB.x) * ak;
+    this.VB.y = cy - (cy - this.VB.y) * ak;
+    this.applyVB();
+  }
   bindPointer() {
     const svg = this.svg;
+    this.ptrs = /* @__PURE__ */ new Map();
+    this.pinch = null;
     svg.addEventListener("contextmenu", (ev) => {
       const lamp = ev.target.closest("g[data-light]");
       if (!lamp) return;
@@ -1407,17 +1505,42 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
+      this.ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      this.cap(svg, ev);
+      if (this.ptrs.size === 2) {
+        if (this.act && this.act.hold) clearTimeout(this.act.hold);
+        if (this.ringOn) {
+          this.ringOn = false;
+          this.ringPct = null;
+          this.paint();
+        }
+        this.act = null;
+        this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
+        const pts = Array.from(this.ptrs.values());
+        const dist0 = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const mx0 = (pts[0].x + pts[1].x) / 2;
+        const my0 = (pts[0].y + pts[1].y) / 2;
+        this.pinch = {
+          dist0,
+          mx0,
+          my0,
+          w0: this.toWorld({ clientX: mx0, clientY: my0 }),
+          vb0: Object.assign({}, this.VB)
+        };
+        return;
+      }
+      if (this.ptrs.size > 2) return;
       const vtx = ev.target.closest("rect.vtx");
       if (vtx) {
         const n = this.nodes().get(vtx.dataset.node);
-        this.act = { kind: "vtx", refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [] };
-        this.cap(svg, ev);
+        this.act = { kind: "vtx", pointerId: ev.pointerId, refs: n ? n.refs.map((r) => ({ room: r.room, i: r.i })) : [] };
         return;
       }
       const lamp = ev.target.closest("g[data-light]");
       const room = ev.target.closest("polygon.room");
       this.act = {
         kind: lamp ? "lamp" : room ? "room" : "bg",
+        pointerId: ev.pointerId,
         e: lamp ? lamp.dataset.light : null,
         room: room ? room.dataset.room : null,
         sx: ev.clientX,
@@ -1430,18 +1553,38 @@ class MapCore {
         lamp.classList.add("press");
         this.act.b0 = this.brightness(lamp.dataset.light) || 100;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
-          if (this.act && !this.act.moved) {
+          if (this.act && !this.act.moved && !this.pinch) {
             const e = this.act.e;
             this.act = null;
             this.openLightSheet(e);
           }
         }, 480);
       }
-      this.cap(svg, ev);
     });
     svg.addEventListener("pointermove", (ev) => {
+      if (this.ptrs.has(ev.pointerId)) {
+        this.ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+      }
+      if (this.pinch && this.ptrs.size >= 2) {
+        const pts = Array.from(this.ptrs.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const scale = this.pinch.dist0 / dist;
+        const newW = Math.max(320, Math.min(3200, this.pinch.vb0.w * scale));
+        const ak = newW / this.pinch.vb0.w;
+        const newH = newW * this.BASE.h / this.BASE.w;
+        const mx = (pts[0].x + pts[1].x) / 2;
+        const my = (pts[0].y + pts[1].y) / 2;
+        const rect = svg.getBoundingClientRect();
+        const unitPerPx = Math.max(newW / (rect.width || 1), newH / (rect.height || 1));
+        this.VB.w = newW;
+        this.VB.h = newH;
+        this.VB.x = this.pinch.w0.x - (this.pinch.w0.x - this.pinch.vb0.x) * ak - (mx - this.pinch.mx0) * unitPerPx;
+        this.VB.y = this.pinch.w0.y - (this.pinch.w0.y - this.pinch.vb0.y) * ak - (my - this.pinch.my0) * unitPerPx;
+        this.applyVB();
+        return;
+      }
       const a = this.act;
-      if (!a) return;
+      if (!a || (a.pointerId != null && ev.pointerId !== a.pointerId)) return;
       const dx = ev.clientX - a.sx, dy = ev.clientY - a.sy;
       if (!a.armed) {
         if (Math.hypot(dx, dy) < 8) return;
@@ -1490,7 +1633,13 @@ class MapCore {
       }
     });
     const finish = (ev) => {
+      this.ptrs.delete(ev.pointerId);
+      if (this.pinch) {
+        if (this.ptrs.size < 2) this.pinch = null;
+        return;
+      }
       const a = this.act;
+      if (a && a.pointerId != null && ev.pointerId !== a.pointerId) return;
       this.act = null;
       this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
       if (a && a.hold) clearTimeout(a.hold);
@@ -1537,11 +1686,7 @@ class MapCore {
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
       const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
-      this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
-      this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
-      this.VB.x = w.x - (w.x - this.VB.x) * k;
-      this.VB.y = w.y - (w.y - this.VB.y) * k;
-      this.applyVB();
+      this.zoomBy(k, w);
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
   }
@@ -1801,10 +1946,21 @@ class MapCore {
     this.gGuides.innerHTML = "";
     this.closeSheet();
     this.paint();
+    if (window.innerWidth <= 1100) this.setDrawer(on);
     this.toast(on ? "edit mode" : "editing done");
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
+    this.el("#bDrawer").onclick = () => this.setDrawer(!this.drawerOpen);
+    this.el("#bDrawerClose").onclick = () => this.setDrawer(false);
+    this.el("#drawerBackdrop").onclick = () => this.setDrawer(false);
+    this.el("#bZoomIn").onclick = () => this.zoomBy(0.8);
+    this.el("#bZoomOut").onclick = () => this.zoomBy(1.25);
+    this.el("#bZoomReset").onclick = () => this.homeVB();
+    this.el("#bRetry").onclick = () => {
+      if (this.ha && this.ha.retryNow) this.ha.retryNow();
+      else if (this.ha && this.ha.connect) this.ha.connect();
+    };
     this.el("#bAllOff").onclick = async () => {
       const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
       const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
@@ -1833,6 +1989,7 @@ class MapCore {
       }
       if (ev.key === "Escape") {
         if (this.EDIT) this.setEdit(false);
+        else if (this.drawerOpen) this.setDrawer(false);
         else this.closeSheet();
       }
       if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
@@ -1886,6 +2043,8 @@ class MapCore {
       if (!it || ["BUTTON", "INPUT"].includes(ev.target.tagName)) return;
       const l = this.L.lights.find((x) => x.e === it.dataset.light);
       let pushed = false;
+      const bd = this.el("#drawerBackdrop");
+      if (bd) bd.style.pointerEvents = "none";
       const move = (m) => {
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
@@ -1902,8 +2061,10 @@ class MapCore {
         }
       };
       const up = () => {
+        if (bd) bd.style.pointerEvents = "";
         document.removeEventListener("pointermove", move);
         document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointercancel", up);
         this.el("#hint").textContent = HINT_EDIT;
         if (pushed) {
           this.save();
@@ -1912,6 +2073,7 @@ class MapCore {
       };
       document.addEventListener("pointermove", move);
       document.addEventListener("pointerup", up);
+      document.addEventListener("pointercancel", up);
     });
   }
   /* ---------- edit tray ---------- */
@@ -2033,6 +2195,12 @@ class RestBridge {
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this._retryDelay = 5;
+    this._retryTimer = null;
+    this._countdownTimer = null;
+    this._retryRemaining = 0;
+    this._pollFails = 0;
+    this._connSeq = 0;
     this.init();
   }
   static tokenFromSession() {
@@ -2076,6 +2244,40 @@ class RestBridge {
       this.core.setConn("not connected (" + e.message + ")", true);
     });
   }
+  clearRetry() {
+    if (this._retryTimer) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
+    }
+    if (this._countdownTimer) {
+      clearInterval(this._countdownTimer);
+      this._countdownTimer = null;
+    }
+    this._retryRemaining = 0;
+  }
+  scheduleRetry() {
+    this.clearRetry();
+    const delaySec = this._retryDelay || 5;
+    this._retryDelay = Math.min(60, delaySec * 2);
+    this._retryRemaining = delaySec;
+    this.core.setConn("HA offline \xB7 retrying in " + this._retryRemaining + "s", true, false);
+    this._countdownTimer = setInterval(() => {
+      this._retryRemaining = Math.max(0, this._retryRemaining - 1);
+      if (this._retryRemaining > 0) {
+        this.core.setConn("HA offline \xB7 retrying in " + this._retryRemaining + "s", true, false);
+      }
+    }, 1e3);
+    this._retryTimer = setTimeout(() => {
+      this.clearRetry();
+      this.connect();
+    }, delaySec * 1e3);
+  }
+  retryNow() {
+    this.clearRetry();
+    this._retryDelay = 5;
+    this._pollFails = 0;
+    return this.connect();
+  }
   async api(path, opts) {
     const headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
@@ -2085,29 +2287,52 @@ class RestBridge {
       { headers },
       opts || {}
     ));
-    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (!r.ok) {
+      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+      err.status = r.status;
+      throw err;
+    }
     return r.json();
   }
   async connect() {
-    this.core.setConn("connecting\u2026");
+    this.clearRetry();
+    const seq = ++this._connSeq;
+    if (this.sim && this.core.connWarn && !this.core.connBad) {
+      this.core.setConn("HA offline \xB7 retrying\u2026", true, false);
+    } else {
+      this.core.setConn("connecting\u2026");
+    }
     try {
       const st = await this.api("/api/states");
+      if (seq !== this._connSeq) return;
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
       this.sim = false;
-      this.core.setConn("live");
+      this._retryDelay = 5;
+      this._pollFails = 0;
+      this.clearRetry();
+      this.core.setConn("live", false, false);
       this.core.setStates(map);
       clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
-      if (!this.isProxyBase() && !this.autoTried) {
+      if (seq !== this._connSeq) return;
+      const isAuth = !!(e && (e.status === 401 || e.status === 403));
+      if (isAuth && !this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
         return this.autoAuth();
       }
       this.sim = true;
-      this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true);
+      clearInterval(this._poll);
+      this._poll = null;
+      if (isAuth) {
+        this.clearRetry();
+        this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true, true);
+      } else {
+        this.scheduleRetry();
+      }
     }
   }
   wsConnect() {
@@ -2160,9 +2385,29 @@ class RestBridge {
       const st = await this.api("/api/states");
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
+      this._pollFails = 0;
+      this._retryDelay = 5;
+      if (this.core.connWarn) this.core.setConn("live", false, false);
       this.core.setStates(map);
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+      const isAuth = !!(e && (e.status === 401 || e.status === 403));
+      if (isAuth) {
+        this.sim = true;
+        clearInterval(this._poll);
+        this._poll = null;
+        this.clearRetry();
+        this.core.setConn("auth failed (" + e.message + ")", true, true);
+        return;
+      }
+      this._pollFails = (this._pollFails || 0) + 1;
+      if (this._pollFails >= 2) {
+        this.sim = true;
+        clearInterval(this._poll);
+        this._poll = null;
+        this._retryDelay = 5;
+        this.scheduleRetry();
+      }
     }
   }
   async refresh(eid) {
@@ -2305,6 +2550,9 @@ class RestBridge {
     localStorage.setItem("amap_bmode", s.bmode || "instant");
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
+    this.clearRetry();
+    this._retryDelay = 5;
+    this._pollFails = 0;
     this.connect();
   }
 }
