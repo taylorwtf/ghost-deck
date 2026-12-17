@@ -22,7 +22,11 @@
 import fcntl, json, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
+NOFIX_BACKOFF_S = (10, 30, 60, 300)
+NOFIX_HEARTBEAT_MIN_S = 60
+MAX_LOG_BYTES = 512 * 1024
 OUT = "/data/local/gnss.jsonl"
+LAST_STATUS = "/data/local/gnss_last.json"
 LOCK = "/tmp/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
@@ -91,10 +95,129 @@ def db_insert_fix(ts, f):
     except Exception:
         return False
 
+def backoff_interval(nofix_streak):
+    if nofix_streak <= 0:
+        return CADENCE_S
+    idx = min(nofix_streak - 1, len(NOFIX_BACKOFF_S) - 1)
+    return NOFIX_BACKOFF_S[idx]
+
+def nofix_heartbeat_interval(backoff_s):
+    return max(NOFIX_HEARTBEAT_MIN_S, backoff_s)
+
+def maybe_rotate(fh, path=None, max_bytes=None):
+    path = OUT if path is None else path
+    max_bytes = MAX_LOG_BYTES if max_bytes is None else max_bytes
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return open(path, "a")
+    except OSError:
+        return fh
+    try:
+        fst = os.fstat(fh.fileno())
+        if fst.st_ino != st.st_ino or fst.st_dev != st.st_dev:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            fh = open(path, "a")
+            st = os.stat(path)
+    except OSError:
+        pass
+    if st.st_size >= max_bytes:
+        fh.close()
+        os.replace(path, path + ".1")
+        fh = open(path, "a")
+    return fh
+
+def write_last_status(rec, path=None):
+    path = LAST_STATUS if path is None else path
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())
     fh.write(json.dumps(rec, sort_keys=True) + "\n")
     fh.flush()
+
+def make_state():
+    return {
+        "last_fix_key": None,
+        "last_fix_emit": 0.0,
+        "last_nofix_emit": 0.0,
+        "last_state": None,
+        "nofix_streak": 0,
+        "n_fix": 0,
+        "n_nofix": 0,
+        "last_status_err_logged": False,
+    }
+
+def run_cycle(fh, state, now=None):
+    t0 = time.time() if now is None else now
+    fixes = parse_fixes(dumpsys_location())
+    if fixes:
+        state["nofix_streak"] = 0
+        state["last_state"] = "fix"
+        sleep_s = backoff_interval(0)
+        # pick the freshest entry per provider; emit on change or >=60 s keepalive
+        best = {}
+        for f in fixes:
+            p = f.get("provider") or "?"
+            best[p] = f
+        latest_status = None
+        for p, f in best.items():
+            key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
+                   f.get("speed_mps"), f.get("reported_time"))
+            rec = {"type": "fix", "fix": 1, "src": "dumpsys_location", "ts": t0,
+                   "provider": p, "reported_time": f.get("reported_time"),
+                   "lat": f.get("lat"), "lon": f.get("lon"),
+                   "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                   "accuracy_m": f.get("accuracy_m"),
+                   "sats": None, "cn0": None}
+            latest_status = dict(rec, nofix_streak=0, backoff_s=sleep_s)
+            if key != state["last_fix_key"] or t0 - state["last_fix_emit"] >= 60:
+                fh = maybe_rotate(fh)
+                emit(fh, rec)
+                if db_insert_fix(t0, f):
+                    state["n_fix"] += 1
+                state["last_fix_key"] = key
+                state["last_fix_emit"] = t0
+    else:
+        state["nofix_streak"] += 1
+        state["n_nofix"] += 1
+        sleep_s = backoff_interval(state["nofix_streak"])
+        hb_s = nofix_heartbeat_interval(sleep_s)
+        if state["last_state"] != "nofix" or t0 - state["last_nofix_emit"] >= hb_s:
+            fh = maybe_rotate(fh)
+            emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location", "ts": t0})
+            state["last_nofix_emit"] = t0
+        state["last_state"] = "nofix"
+        latest_status = {
+            "type": "nofix",
+            "fix": 0,
+            "src": "dumpsys_location",
+            "ts": t0,
+            "nofix_streak": state["nofix_streak"],
+            "backoff_s": sleep_s,
+        }
+
+    if latest_status is not None:
+        try:
+            write_last_status(latest_status)
+            state["last_status_err_logged"] = False
+        except OSError as e:
+            if not state["last_status_err_logged"]:
+                print("[gnss_log] last status write error: %r" % e, flush=True)
+                state["last_status_err_logged"] = True
+
+    return fh, sleep_s
 
 def main():
     lf = open(LOCK, "w")
@@ -106,8 +229,10 @@ def main():
     lf.write(str(os.getpid()))
     lf.flush()
 
-    print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    print("[gnss_log] start pid=%d cadence=%ds backoff=%s max_bytes=%d out=%s"
+          % (os.getpid(), CADENCE_S, NOFIX_BACKOFF_S, MAX_LOG_BYTES, OUT), flush=True)
     fh = open(OUT, "a")
+    fh = maybe_rotate(fh)
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
               "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
@@ -116,49 +241,25 @@ def main():
                          "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
                          "(not exposed by dumpsys on this build)."})
 
-    last_fix_key = None
-    last_fix_emit = 0.0
-    n_fix = n_nofix = cycles = 0
+    state = make_state()
+    cycles = 0
     last_hb = time.time()
     while True:
         t0 = time.time()
+        sleep_s = backoff_interval(state["nofix_streak"])
         try:
-            fixes = parse_fixes(dumpsys_location())
-            if fixes:
-                # pick the freshest entry per provider; emit on change or >=60 s keepalive
-                best = {}
-                for f in fixes:
-                    p = f.get("provider") or "?"
-                    best[p] = f
-                for p, f in best.items():
-                    key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
-                           f.get("speed_mps"), f.get("reported_time"))
-                    if key != last_fix_key or t0 - last_fix_emit >= 60:
-                        rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
-                               "provider": p, "reported_time": f.get("reported_time"),
-                               "lat": f.get("lat"), "lon": f.get("lon"),
-                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
-                               "accuracy_m": f.get("accuracy_m"),
-                               "sats": None, "cn0": None}
-                        emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
-                        last_fix_key = key
-                        last_fix_emit = t0
-            else:
-                emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                n_nofix += 1
+            fh, sleep_s = run_cycle(fh, state, now=t0)
         except Exception as e:
             print("[gnss_log] cycle error: %r" % e, flush=True)
 
         cycles += 1
         if time.time() - last_hb >= HEARTBEAT_S:
-            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
-                  % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d backoff=%ds"
+                  % (os.getpid(), cycles, state["n_fix"], state["n_nofix"], sleep_s), flush=True)
             last_hb = time.time()
 
         dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+        time.sleep(max(1.0, sleep_s - dt))
 
 if __name__ == "__main__":
     main()
