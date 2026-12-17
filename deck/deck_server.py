@@ -262,9 +262,17 @@ def vault_verify(name, expect):
         if os.path.exists(p):
             fp = p; break
     if not fp: return {"ok": False, "err": "missing", "name": name}
-    blob = open(fp, "rb").read()
-    h = hashlib.sha256(blob).hexdigest()
-    m = hashlib.md5(blob).hexdigest()
+    sha = hashlib.sha256()
+    md5 = hashlib.md5()
+    with open(fp, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            sha.update(chunk)
+            md5.update(chunk)
+    h = sha.hexdigest()
+    m = md5.hexdigest()
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
@@ -541,25 +549,32 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "export":
         try:
-            import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
+            import csv as _csv
+            d = os.path.join(EXPORT_DIR, time.strftime("%Y%m%d_%H%M"))
             os.makedirs(d)
             c = s2_db()
-            man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
-                try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
-                        w.writerow(cols)
-                        w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
-                    pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
+            try:
+                man = {}
+                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        cur = c.execute("select * from %s" % t)
+                        fp = os.path.join(d, t + ".csv")
+                        sha = hashlib.sha256()
+                        n_rows = 0
+                        with open(fp, "w", encoding="utf-8") as fh:
+                            w = _csv.writer(_HashingTextWriter(fh, sha))
+                            w.writerow(cols)
+                            for row in cur:
+                                w.writerow(row)
+                                n_rows += 1
+                        man[t] = [n_rows, sha.hexdigest()[:32]]
+                    except Exception:
+                        pass
+            finally:
+                c.close()
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as mf:
+                json.dump(man, mf)
             return {"ok": True, "dir": d, "tables": len(man)}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -616,6 +631,17 @@ def do_action(p, auth_token=None):
 RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+EXPORT_DIR = "/data/adb/edge-core/export"
+
+
+class _HashingTextWriter:
+    def __init__(self, fh, hasher):
+        self._fh = fh
+        self._hasher = hasher
+
+    def write(self, s):
+        self._hasher.update(s.encode("utf-8"))
+        return self._fh.write(s)
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -748,17 +774,37 @@ def s2_bundle():
         b["cells_n"] = 0; b["gnss_n"] = 0
     return b
 
-def csv_export(table):
+def csv_export_iter(table, chunk_size=65536):
+    c = None
     try:
         c = s2_db()
         cur = c.execute("select * from %s" % table)
         cols = [d[0] for d in cur.description]
-        lines = [",".join(cols)]
+        buf = bytearray(",".join(cols).encode("utf-8"))
+        if len(buf) >= chunk_size:
+            for i in range(0, len(buf), chunk_size):
+                yield bytes(buf[i:i + chunk_size])
+            buf.clear()
         for r in cur:
-            lines.append(",".join(str(x).replace(",", ";") for x in r))
-        return "\n".join(lines)
+            line = ("\n" + ",".join(str(x).replace(",", ";") for x in r)).encode("utf-8")
+            if buf and len(buf) + len(line) > chunk_size:
+                yield bytes(buf)
+                buf.clear()
+            if len(line) >= chunk_size:
+                for i in range(0, len(line), chunk_size):
+                    yield line[i:i + chunk_size]
+            else:
+                buf.extend(line)
+        if buf:
+            yield bytes(buf)
     except Exception as e:
-        return "# export unavailable: %s" % e
+        yield ("# export unavailable: %s" % e).encode("utf-8")
+    finally:
+        if c is not None:
+            c.close()
+
+def csv_export(table):
+    return b"".join(csv_export_iter(table)).decode("utf-8")
 
 def geojson_export():
     try:
@@ -1144,38 +1190,52 @@ class H(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
-    def _send_file_range(self, fp):
+    def _send_file_range(self, fp, ctype=None, cache_control='public, max-age=3600',
+                         security_headers=False, missing_body=b'not found',
+                         missing_ctype='text/plain'):
         import mimetypes
         if not os.path.isfile(fp):
-            self._send(404, b'not found', 'text/plain'); return
-        sz = os.path.getsize(fp)
-        ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
-        rng = self.headers.get('Range')
-        start, end = 0, sz - 1
-        status = 200
-        if rng and rng.startswith('bytes='):
-            try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
-        self.send_response(status)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=3600')
-        if status == 206:
-            self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
-        self.send_header('Content-Length', str(length))
-        self.end_headers()
-        with open(fp, 'rb') as f:
+            self._send(404, missing_body, missing_ctype); return
+        try:
+            f = open(fp, 'rb')
+        except OSError:
+            self._send(404, missing_body, missing_ctype); return
+        with f:
+            sz = os.path.getsize(fp)
+            if ctype is None:
+                ext = os.path.splitext(fp)[1].lower()
+                ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+            rng = self.headers.get('Range')
+            start, end = 0, sz - 1
+            status = 200
+            if rng and rng.startswith('bytes='):
+                try:
+                    spec = rng.split('=', 1)[1].split(',')[0].strip()
+                    a, b = spec.split('-', 1)
+                    if a: start = int(a)
+                    if b: end = int(b)
+                    if start < 0: start = 0
+                    if end >= sz: end = sz - 1
+                    if start <= end:
+                        status = 206
+                except Exception:
+                    start, end, status = 0, sz - 1, 200
+            length = max(0, end - start + 1)
+            self.send_response(status)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', cache_control)
+            if security_headers:
+                if isinstance(security_headers, dict):
+                    for k, v in security_headers.items():
+                        self.send_header(k, v)
+                else:
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.send_header('X-Frame-Options', 'SAMEORIGIN')
+            if status == 206:
+                self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
+            self.send_header('Content-Length', str(length))
+            self.end_headers()
             f.seek(start)
             rem = length
             while rem > 0:
@@ -1183,9 +1243,28 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError):
                     break
                 rem -= len(chunk)
+
+    def _send_csv_stream(self, table):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        gen = csv_export_iter(table)
+        try:
+            for chunk in gen:
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            gen.close()
     def _op_active(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
@@ -1360,16 +1439,20 @@ class H(BaseHTTPRequestHandler):
                 fp = os.path.join(USB_RING, name[5:])
             else:
                 fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
-                self._send(404, b"{}")
+            self._send_file_range(
+                fp,
+                ctype="application/octet-stream",
+                cache_control="no-store",
+                security_headers=True,
+                missing_body=b"{}",
+                missing_ctype="application/json",
+            )
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
                 self._send(200, geojson_export(), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+                self._send_csv_stream(kind)
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -1385,14 +1468,15 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
                     try:
-                        m = json.load(open(os.path.join(base, d, "manifest.json")))
+                        with open(os.path.join(base, d, "manifest.json")) as mf:
+                            m = json.load(mf)
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
@@ -1409,8 +1493,15 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
-                self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
+                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+                self._send_file_range(
+                    fp,
+                    ctype="text/csv; charset=utf-8",
+                    cache_control="no-store",
+                    security_headers=True,
+                    missing_body=b"",
+                    missing_ctype="application/json",
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
