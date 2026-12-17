@@ -37,6 +37,7 @@ PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
 sys.path.insert(0, "/root/deck")
+from deck_common import emit
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
@@ -218,11 +219,6 @@ def evts_insert(kind, data):
         c.close()
     except Exception:
         pass
-
-def emit(fh, rec):
-    rec["ts"] = rec.get("ts", time.time())
-    fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    fh.flush()
 
 def main():
     lf = open(LOCK, "w")

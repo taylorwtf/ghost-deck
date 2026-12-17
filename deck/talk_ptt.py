@@ -10,12 +10,13 @@ On release: finalize the tinycap wav, append a talk.jsonl line and an
 """
 import os
 import sys
-import struct
 import time
 import json
 import fcntl
 import subprocess
 import signal
+
+from deck_common import EVT, open_node, read_ev
 
 LOCK = "/root/deck/talk_ptt.lock"
 TALK_DIR = "/data/local/talk"
@@ -35,22 +36,6 @@ except OSError:
     sys.exit(0)
 lock.write(str(os.getpid()))
 lock.flush()
-
-EVT = struct.Struct("<qqHHi")
-
-
-def read_ev(f):
-    b = f.read(24)
-    if not b or len(b) < 24:
-        return None
-    sec, usec, typ, code, val = EVT.unpack(b)
-    return (typ, code, val)
-
-
-def open_node(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    return os.fdopen(fd, "rb", buffering=0)
-
 
 nodes = {}
 for path in ("/dev/input/event1", "/dev/input/event2"):

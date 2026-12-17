@@ -272,5 +272,46 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# --- Fail-closed trust_lib.sh sourcing guards (missing, symlink, non-regular) ---
+SYM_TRUST_LIB="$TMPDIR_ROOT/sym_trust_lib.sh"
+ln -s "$REPO_ROOT/shared/trust_lib.sh" "$SYM_TRUST_LIB"
+DIR_TRUST_LIB="$TMPDIR_ROOT/dir_trust_lib.sh"
+mkdir -p "$DIR_TRUST_LIB"
+MISSING_TRUST_LIB="$TMPDIR_ROOT/missing_trust_lib.sh"
+
+# 12. deck/deck_watchdog.sh rejects missing, symlinked, and directory trust_lib.sh
+assert_fail "deck/deck_watchdog.sh fails closed when trust_lib.sh is missing" \
+  env DECK_WATCHDOG_LIB_ONLY=1 DECK_TRUST_LIB="$MISSING_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/deck/deck_watchdog.sh"
+
+assert_fail "deck/deck_watchdog.sh fails closed when trust_lib.sh is a symlink" \
+  env DECK_WATCHDOG_LIB_ONLY=1 DECK_TRUST_LIB="$SYM_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/deck/deck_watchdog.sh"
+
+assert_fail "deck/deck_watchdog.sh fails closed when trust_lib.sh is a directory" \
+  env DECK_WATCHDOG_LIB_ONLY=1 DECK_TRUST_LIB="$DIR_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/deck/deck_watchdog.sh"
+
+assert_fail "deck/deck_watchdog.sh fails closed in direct exec when trust_lib.sh is missing" \
+  env DECK_TRUST_LIB="$MISSING_TRUST_LIB" \
+  sh "$REPO_ROOT/deck/deck_watchdog.sh" 2>/dev/null
+
+# 13. boot/99-deck.sh rejects missing, symlinked, and directory trust_lib.sh
+assert_fail "boot/99-deck.sh fails closed when trust_lib.sh is missing" \
+  env DECK_BOOT_LIB_ONLY=1 DECK_TRUST_LIB="$MISSING_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/boot/99-deck.sh"
+
+assert_fail "boot/99-deck.sh fails closed when trust_lib.sh is a symlink" \
+  env DECK_BOOT_LIB_ONLY=1 DECK_TRUST_LIB="$SYM_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/boot/99-deck.sh"
+
+assert_fail "boot/99-deck.sh fails closed when trust_lib.sh is a directory" \
+  env DECK_BOOT_LIB_ONLY=1 DECK_TRUST_LIB="$DIR_TRUST_LIB" \
+  sh -c '. "$1" 2>/dev/null' _ "$REPO_ROOT/boot/99-deck.sh"
+
+assert_fail "boot/99-deck.sh fails closed in direct exec when trust_lib.sh is missing" \
+  env DECK_TRUST_LIB="$MISSING_TRUST_LIB" \
+  sh "$REPO_ROOT/boot/99-deck.sh" 2>/dev/null
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

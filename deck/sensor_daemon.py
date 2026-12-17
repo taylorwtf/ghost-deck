@@ -8,10 +8,11 @@ sensors.jsonl so the Mac export can pull it). Single instance via flock.
 """
 import os
 import sys
-import struct
 import time
 import json
 import fcntl
+
+from deck_common import EVT, open_node, read_ev
 
 LOCK = "/root/deck/sensor_daemon.lock"
 OUT = "/data/local/sensors.jsonl"
@@ -39,22 +40,6 @@ def input_map():
                     m[cur] = "/dev/input/" + tok
                     cur = None
     return m
-
-
-EVT = struct.Struct("<qqHHi")  # sec usec type code value (arm64, 24 bytes)
-
-
-def read_ev(f):
-    b = f.read(24)
-    if len(b) < 24:
-        return None
-    sec, usec, typ, code, val = EVT.unpack(b)
-    return (typ, code, val)
-
-
-def open_node(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    return os.fdopen(fd, "rb", buffering=0)
 
 
 m = input_map()

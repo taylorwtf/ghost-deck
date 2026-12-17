@@ -8,157 +8,30 @@ HOST_LOG="$LOG_DIR/deck.log"
 CHROOT_LOG="/root/deck/logs/deck.log"
 TRUST_ERR=""
 
-# Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
-# Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
-get_uid() {
-  _path="$1"
-  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-9]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-get_mode() {
-  _path="$1"
-  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
-  case "$_out" in
-    ''|*[!0-7]*) return 1 ;;
-  esac
-  printf '%s\n' "$_out"
-}
-
-verify_trusted_dir() {
-  _dir="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_dir" ]; then
-    TRUST_ERR="empty directory path"
-    return 1
-  fi
-  if [ -L "$_dir" ]; then
-    TRUST_ERR="directory $_dir is a symlink"
-    return 1
-  fi
-  if [ ! -d "$_dir" ]; then
-    TRUST_ERR="directory $_dir does not exist"
-    return 1
-  fi
-
-  _uid=$(get_uid "$_dir") || {
-    TRUST_ERR="failed to stat uid for directory $_dir"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
-    return 1
-  fi
-
-  _mode=$(get_mode "$_dir") || {
-    TRUST_ERR="failed to stat mode for directory $_dir"
-    return 1
-  }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
-
-  return 0
-}
-
-verify_trusted_script() {
-  _script="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_script" ]; then
-    TRUST_ERR="empty script path"
-    return 1
-  fi
-
-  _parent=$(dirname "$_script")
-  if ! verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_script" ]; then
-    TRUST_ERR="script $_script is a symlink"
-    return 1
-  fi
-  if [ ! -f "$_script" ]; then
-    TRUST_ERR="script $_script is not a regular file"
-    return 1
-  fi
-
-  _uid=$(get_uid "$_script") || {
-    TRUST_ERR="failed to stat uid for script $_script"
-    return 1
-  }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    TRUST_ERR="script $_script owned by uid $_uid (expected $_expected_uid)"
-    return 1
-  fi
-
-  _mode=$(get_mode "$_script") || {
-    TRUST_ERR="failed to stat mode for script $_script"
-    return 1
-  }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
-
-  return 0
-}
-
-verify_trusted_log() {
-  _log="$1"
-  _expected_uid="${2:-0}"
-  TRUST_ERR=""
-
-  if [ -z "$_log" ]; then
-    TRUST_ERR="empty log path"
-    return 1
-  fi
-
-  _parent=$(dirname "$_log")
-  if ! verify_trusted_dir "$_parent" "$_expected_uid"; then
-    TRUST_ERR="log parent $TRUST_ERR"
-    return 1
-  fi
-
-  if [ -L "$_log" ]; then
-    TRUST_ERR="log $_log is a symlink"
-    return 1
-  fi
-
-  if [ -e "$_log" ]; then
-    if [ ! -f "$_log" ]; then
-      TRUST_ERR="log $_log is not a regular file"
-      return 1
-    fi
-    _uid=$(get_uid "$_log") || {
-      TRUST_ERR="failed to stat uid for log $_log"
-      return 1
-    }
-    if [ "$_uid" != "$_expected_uid" ]; then
-      TRUST_ERR="log $_log owned by uid $_uid (expected $_expected_uid)"
-      return 1
-    fi
-    _mode=$(get_mode "$_log") || {
-      TRUST_ERR="failed to stat mode for log $_log"
-      return 1
-    }
-    if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-      TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-      return 1
+if [ -n "${DECK_TRUST_LIB:-}" ]; then
+  _trust_lib="$DECK_TRUST_LIB"
+else
+  _trust_lib="/data/adb/service.d/trust_lib.sh"
+  if [ "${DECK_BOOT_LIB_ONLY:-0}" = "1" ] && [ ! -e "$_trust_lib" ] && [ ! -L "$_trust_lib" ]; then
+    _script_dir=$(dirname -- "$0" 2>/dev/null)
+    if [ -f "$_script_dir/../shared/trust_lib.sh" ] && [ ! -L "$_script_dir/../shared/trust_lib.sh" ]; then
+      _trust_lib="$_script_dir/../shared/trust_lib.sh"
+    elif [ -f "./shared/trust_lib.sh" ] && [ ! -L "./shared/trust_lib.sh" ]; then
+      _trust_lib="./shared/trust_lib.sh"
     fi
   fi
+fi
 
-  return 0
-}
+# Minimal inline fail-closed guard before sourcing trust_lib.sh.
+if [ -z "$_trust_lib" ] || [ -L "$_trust_lib" ] || [ ! -f "$_trust_lib" ] || [ ! -r "$_trust_lib" ]; then
+  printf '[BOOT] REFUSED trust_lib.sh: %s is missing, a symlink, or not a regular file\n' "${_trust_lib:-<empty>}" >&2
+  if [ "${DECK_BOOT_LIB_ONLY:-0}" = "1" ]; then
+    return 1 2>/dev/null || exit 1
+  fi
+  exit 1
+fi
+# shellcheck source=../shared/trust_lib.sh
+. "$_trust_lib"
 
 # Verify $CH and $CH/root/deck are real root-owned directories before calling chroot.
 verify_chroot_paths() {

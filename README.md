@@ -154,7 +154,9 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 
 ```
 deck/                        ->  /root/deck                       (inside the chroot)
+shared/trust_lib.sh          ->  /root/deck/trust_lib.sh          (inside the chroot, root:root chmod 0600)
 boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
+shared/trust_lib.sh          ->  /data/adb/service.d/trust_lib.sh (root:root chmod 0600, non-executable)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
@@ -194,7 +196,10 @@ cat /data/local/deck.log
 ├── boot/                      # deployed under /data/adb  (Android side)
 │   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
 │   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+├── shared/                    # copied independently to Android host & chroot (0600)
+│   └── trust_lib.sh           #   POSIX shell trust verification helpers
 └── deck/                      # deployed to /root/deck    (inside the chroot)
+    ├── deck_common.py         #   shared stdlib helpers (evdev, JSONL emit)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
@@ -206,7 +211,7 @@ cat /data/local/deck.log
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
-    ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
+    ├── census.py · atdrv.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
     ├── assets/                #   operator portraits, splash video
     ├── fonts/                 #   JetBrains Mono woff2 (offline)

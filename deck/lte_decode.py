@@ -2,14 +2,28 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import json, os, re, struct, subprocess, sys, threading, time
+import argparse, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-RING = "/root/deck/lte/ring"
+DEFAULT_RING = "/root/deck/lte/ring"
+
+
+def resolve_ring(cli_ring=None, env=None):
+    """Resolve LTE DLF ring directory: CLI --ring > LTE_RING env > DEFAULT_RING."""
+    if cli_ring:
+        return cli_ring
+    env_map = os.environ if env is None else env
+    env_ring = env_map.get("LTE_RING")
+    if env_ring:
+        return env_ring
+    return DEFAULT_RING
+
+
+RING = resolve_ring()
 
 def ensure_pycrate():
     try:
@@ -423,9 +437,38 @@ def loop():
         decode_once()
         time.sleep(120)
 
-if __name__ == "__main__":
-    if "--once" in sys.argv:
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Decode LTE DLF captures into SIB1 cell facts and rf.db rows."
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single decode pass and exit.",
+    )
+    parser.add_argument(
+        "--ring",
+        default=None,
+        help="LTE DLF ring directory (overrides LTE_RING env var; default: %s)."
+        % DEFAULT_RING,
+    )
+    return parser
+
+
+def parse_args(argv=None):
+    return build_parser().parse_args(argv)
+
+
+def main(argv=None):
+    global RING
+    args = parse_args(argv)
+    RING = resolve_ring(args.ring)
+    if args.once:
         ensure_pycrate()
         decode_once()
     else:
         loop()
+
+
+if __name__ == "__main__":
+    main()

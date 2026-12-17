@@ -21,6 +21,8 @@
 #   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
 import fcntl, json, os, re, sqlite3, subprocess, sys, time
 
+from deck_common import emit
+
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
 LOCK = "/tmp/gnss_log.lock"
@@ -90,11 +92,6 @@ def db_insert_fix(ts, f):
         return True
     except Exception:
         return False
-
-def emit(fh, rec):
-    rec["ts"] = rec.get("ts", time.time())
-    fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    fh.flush()
 
 def main():
     lf = open(LOCK, "w")
