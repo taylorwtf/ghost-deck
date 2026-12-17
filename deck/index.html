@@ -72,9 +72,10 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #tbtns{flex:0 0 auto;display:flex;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin-right:16px;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
 #tbtns .tb{height:26px;padding:0 10px;margin-left:3px;display:flex;align-items:center;justify-content:center;
  border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;
- font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
+ font-family:inherit;font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
 #tbtns .tb:first-child{margin-left:0}
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:#3c4863}
+#tbtns .tb:focus-visible{outline:2px solid #2dccd3;outline-offset:1px}
 #tbtns .tb.on{background:#132636;color:#2dccd3;border-color:#2dccd3;box-shadow:inset 0 -2px 0 #2dccd3}
 
 #clockbox{min-width:138px;text-align:right;line-height:1.15;flex:0 0 auto}
@@ -431,6 +432,33 @@ body.sleep .pulse{animation:none}
 .bmsg-bar .bm-lbl{font-size:9px;letter-spacing:1.8px;color:#8e9ab0;margin-bottom:4px}
 .bmsg-bar #bootMsg{font-size:11px;font-weight:700;letter-spacing:1.4px;color:#2dccd3}
 
+/* ==== ACCESSIBILITY: SR-ONLY SUMMARIES, KEYBOARD EMITTER SELECTORS, REDUCED MOTION ==== */
+.sr-only{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden!important;clip:rect(0,0,0,0)!important;white-space:nowrap!important;border:0!important}
+canvas[tabindex="0"]:focus,canvas[tabindex="0"]:focus-visible,#cb .row:focus,#cb .row:focus-visible{outline:2px solid #2dccd3;outline-offset:-2px}
+.kbd-emitters{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;z-index:35}
+.kbd-emitters:focus-within{position:absolute;left:16px;right:16px;width:auto;height:auto;margin:0;overflow-x:auto;clip:auto;white-space:nowrap;
+ display:flex;align-items:center;gap:6px;padding:6px 10px;background:#080c17;border:1px solid #2dccd3;border-radius:2px;box-shadow:0 8px 24px rgba(0,0,0,.85)}
+#v-hud .kbd-emitters:focus-within{top:48px}
+#v-field .kbd-emitters:focus-within{top:88px}
+#v-graph .kbd-emitters:focus-within{top:42px}
+.kbd-emitters .ke-lbl{font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:10px;font-weight:700;letter-spacing:1.2px;color:#2dccd3;margin-right:6px;flex:0 0 auto}
+.kbd-emitters button.ke-btn{flex:0 0 auto;height:24px;padding:0 9px;border:1px solid #253048;border-radius:2px;background:#101728;color:#e8ecf4;
+ font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:10px;font-weight:700;letter-spacing:.6px;cursor:pointer}
+.kbd-emitters button.ke-btn:hover,.kbd-emitters button.ke-btn:focus{background:#132636;border-color:#2dccd3;color:#ffffff;outline:2px solid #2dccd3;outline-offset:1px}
+.kbd-emitters button.ke-btn.hot{border-color:#e21b79;color:#f57eb6}
+.kbd-emitters .ke-empty{font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:10px;color:#8c98b0}
+
+@media (prefers-reduced-motion: reduce){
+ #light.alert,#bootOpImg,#bootz .bootbar i.scan,.pulse{animation:none!important}
+ #bootz,#bootz *,#bootStageRow,#bootOpStage,#bootBezel,.bc-corner,#bootHero .logo-well,#bootHero .logo-beam,#bootHero .logo,.op-badge,#bootHero .brand-title,#bootHero .bglyph,#bootHero .brand-sub,#bootz #enterB,#bootHero .enter-hint{animation:none!important;transition:none!important}
+ .bc-corner,#bootHero .logo-well,#bootHero .logo,.op-badge,#bootHero .bglyph,#bootHero .brand-sub,#bootz #enterB,#bootHero .enter-hint,#bootBezel{opacity:1!important;transform:none!important}
+ #bootHero .logo-beam{opacity:0!important}
+}
+html.motion-paused #light.alert,html.motion-paused #bootOpImg,html.motion-paused #bootz .bootbar i.scan,html.motion-paused .pulse{animation:none!important}
+html.motion-paused #bootz,html.motion-paused #bootz *,html.motion-paused #bootStageRow,html.motion-paused #bootOpStage,html.motion-paused #bootBezel,html.motion-paused .bc-corner,html.motion-paused #bootHero .logo-well,html.motion-paused #bootHero .logo-beam,html.motion-paused #bootHero .logo,html.motion-paused .op-badge,html.motion-paused #bootHero .brand-title,html.motion-paused #bootHero .bglyph,html.motion-paused #bootHero .brand-sub,html.motion-paused #bootz #enterB,html.motion-paused #bootHero .enter-hint{animation:none!important;transition:none!important}
+html.motion-paused .bc-corner,html.motion-paused #bootHero .logo-well,html.motion-paused #bootHero .logo,html.motion-paused .op-badge,html.motion-paused #bootHero .bglyph,html.motion-paused #bootHero .brand-sub,html.motion-paused #bootz #enterB,html.motion-paused #bootHero .enter-hint,html.motion-paused #bootBezel{opacity:1!important;transform:none!important}
+html.motion-paused #bootHero .logo-beam{opacity:0!important}
+
 </style>
 </head>
 <body>
@@ -441,7 +469,7 @@ body.sleep .pulse{animation:none}
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
+  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span><button type="button" class="tb" id="pauseMotionBtn" aria-pressed="false" aria-label="Pause Motion">PAUSE MOTION</button></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -472,8 +500,10 @@ body.sleep .pulse{animation:none}
       <span class="sc-key"><i class="sk-c"></i>LIVE<i class="sk-h"></i>WATCH / LOCK</span>
       <div id="occ"></div>
      </div>
-     <canvas id="hudScopeC" width="1818" height="404"></canvas>
-     <div id="tlcWrap"><canvas id="tlc" width="1818" height="58"></canvas></div>
+     <canvas id="hudScopeC" width="1818" height="404" role="img" tabindex="0" aria-label="Live RF spectrum and emitter scope: awaiting telemetry" aria-describedby="sum-hudScopeC">Live RF spectrum and emitter scope. Awaiting telemetry.</canvas>
+     <div id="sum-hudScopeC" class="sr-only">Live RF spectrum and emitter scope. Awaiting telemetry.</div>
+     <div id="hudEmitterList" class="kbd-emitters" role="group" aria-label="HUD spectrum emitters"></div>
+     <div id="tlcWrap"><canvas id="tlc" width="1818" height="58" role="img" aria-label="24-hour alert and contact timeline: awaiting telemetry" aria-describedby="sum-tlc">24-hour alert and contact timeline. Awaiting telemetry.</canvas><div id="sum-tlc" class="sr-only">24-hour alert and contact timeline. Awaiting telemetry.</div></div>
     </div>
     <div id="estateBar">
       <span class="eb-t">ESTATE</span>
@@ -503,7 +533,7 @@ body.sleep .pulse{animation:none}
      </div>
      <div id="opDock">
       <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
-      <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
+      <div id="opStage"><canvas id="opCanvas" width="276" height="316" role="img" aria-label="Reactive operator telemetry display: standby" aria-describedby="sum-opCanvas">Reactive operator telemetry display. Standby.</canvas><div id="sum-opCanvas" class="sr-only">Reactive operator telemetry display. Standby.</div></div>
       <div id="opBio">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
        <div class="op-row"><span class="op-k">PEAK RX</span><span class="op-v" id="opPeak">-- dBm</span></div>
@@ -516,7 +546,7 @@ body.sleep .pulse{animation:none}
       <div id="phyMod">
        <div class="pan-hd"><span>PHY OSCILLOSCOPE &middot; 0xB112</span><span class="r">antenna RX &middot; dBm</span></div>
        <div id="pTiles"></div>
-       <div class="spkcard"><canvas id="spk" width="524" height="132"></canvas></div>
+       <div class="spkcard"><canvas id="spk" width="524" height="132" role="img" aria-label="PHY oscilloscope 0xB112 RSSI and DIAG kilobytes: awaiting samples" aria-describedby="sum-spk">PHY oscilloscope 0xB112 RSSI and DIAG kilobytes. Awaiting samples.</canvas><div id="sum-spk" class="sr-only">PHY oscilloscope 0xB112 RSSI and DIAG kilobytes. Awaiting samples.</div></div>
       </div>
       <div id="alrMod">
        <div class="pan-hd"><span>ANOMALY STREAM</span><span class="r">watchdog rules &middot; newest first</span></div>
@@ -529,7 +559,8 @@ body.sleep .pulse{animation:none}
    <div class="view" id="v-wifi">
     <div id="heatBay">
      <div class="h2">AIRSPACE OCCUPANCY HEATMAP <span class="r" id="heatMeta">6H · 5-MIN BUCKETS</span></div>
-     <canvas id="heatC" width="1818" height="240"></canvas>
+     <canvas id="heatC" width="1818" height="240" role="img" aria-label="6-hour airspace occupancy heatmap: awaiting channel data" aria-describedby="sum-heatC">6-hour airspace occupancy heatmap. Awaiting channel data.</canvas>
+     <div id="sum-heatC" class="sr-only">6-hour airspace occupancy heatmap. Awaiting channel data.</div>
     </div>
     <div class="grid3" id="sensorCards"></div>
     <div id="fpBay">
@@ -557,14 +588,16 @@ body.sleep .pulse{animation:none}
      </div>
      <div class="card">
       <div class="h2">PHY RSSI &middot; 24H <span class="r">0xB112 antenna RX level, dBm</span></div>
-      <canvas id="phyBig" width="820" height="230"></canvas>
+      <canvas id="phyBig" width="820" height="230" role="img" aria-label="24-hour PHY RSSI trace: awaiting samples" aria-describedby="sum-phyBig">24-hour PHY RSSI trace. Awaiting samples.</canvas>
+      <div id="sum-phyBig" class="sr-only">24-hour PHY RSSI trace. Awaiting samples.</div>
       <div class="h2" style="margin-top:16px">DECODE STATS</div>
       <div id="decStats" class="kv"></div>
       </div>
       </div>
       <div class="card" id="lteTruthBay">
       <div class="h2">MODEM TRUTH LEDGER <span class="r" id="lteTruthMeta">24H CELL TIMELINE · SIM HONESTY</span></div>
-      <canvas id="lteC" width="1818" height="190"></canvas>
+      <canvas id="lteC" width="1818" height="190" role="img" aria-label="24-hour LTE modem truth ledger timeline: awaiting cell data" aria-describedby="sum-lteC">24-hour LTE modem truth ledger timeline. Awaiting cell data.</canvas>
+      <div id="sum-lteC" class="sr-only">24-hour LTE modem truth ledger timeline. Awaiting cell data.</div>
       <div id="lteTruthKv" class="kv" style="margin-top:10px"></div>
       </div>
    </div>
@@ -585,11 +618,13 @@ body.sleep .pulse{animation:none}
    <div class="view" id="v-fx">
     <div class="card" style="margin-bottom:14px">
      <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; color = RSSI &middot; last 60 min</span></div>
-     <canvas id="wf" width="1660" height="300"></canvas>
+     <canvas id="wf" width="1660" height="300" role="img" aria-label="60-minute Wi-Fi band waterfall: awaiting BSS data" aria-describedby="sum-wf">60-minute Wi-Fi band waterfall. Awaiting BSS data.</canvas>
+     <div id="sum-wf" class="sr-only">60-minute Wi-Fi band waterfall. Awaiting BSS data.</div>
     </div>
     <div class="card" style="margin-bottom:14px">
      <div class="h2">PRESENCE HEAT <span class="r">7 days x 24 hours &middot; detections per hour</span></div>
-     <canvas id="heat" width="1660" height="160"></canvas>
+     <canvas id="heat" width="1660" height="160" role="img" aria-label="7-day by 24-hour presence heatmap: awaiting history" aria-describedby="sum-heat">7-day by 24-hour presence heatmap. Awaiting history.</canvas>
+     <div id="sum-heat" class="sr-only">7-day by 24-hour presence heatmap. Awaiting history.</div>
     </div>
     <div class="card" style="margin-bottom:14px">
      <div class="h2">CAPTURE EVIDENCE <span class="r">SHA256 manifest per completed ring file + nightly CSV export bundles</span></div>
@@ -613,7 +648,9 @@ body.sleep .pulse{animation:none}
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
-    <canvas id="field" width="1864" height="1010"></canvas>
+    <canvas id="field" width="1864" height="1010" role="img" tabindex="0" aria-label="24-hour RF spectrum field: awaiting field data" aria-describedby="sum-field">24-hour RF spectrum field. Awaiting field data.</canvas>
+    <div id="sum-field" class="sr-only">24-hour RF spectrum field. Awaiting field data.</div>
+    <div id="fieldEmitterList" class="kbd-emitters" role="group" aria-label="Spectrum field emitters"></div>
    </div>
    <div class="view" id="v-pres">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
@@ -624,10 +661,13 @@ body.sleep .pulse{animation:none}
    </div>
    <div class="view" id="v-graph">
     <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
-    <canvas id="graphC" width="1864" height="940"></canvas>
+    <canvas id="graphC" width="1864" height="940" role="img" tabindex="0" aria-label="Co-presence relationship graph: awaiting graph data" aria-describedby="sum-graphC">Co-presence relationship graph. Awaiting graph data.</canvas>
+    <div id="sum-graphC" class="sr-only">Co-presence relationship graph. Awaiting graph data.</div>
+    <div id="graphEmitterList" class="kbd-emitters" role="group" aria-label="Relationship graph contacts"></div>
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
     <select id="sigSel" style="background:#080c17;color:#e8ecf4;border:1px solid #22293b;font-size:11px;padding:4px;margin-bottom:8px"></select>
-    <canvas id="sigC" width="1864" height="260"></canvas>
+    <canvas id="sigC" width="1864" height="260" role="img" aria-label="Signal lab contact RSSI history: no contact selected" aria-describedby="sum-sigC">Signal lab contact RSSI history. No contact selected.</canvas>
+    <div id="sum-sigC" class="sr-only">Signal lab contact RSSI history. No contact selected.</div>
    </div>
    <div class="view" id="v-act">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
@@ -647,7 +687,8 @@ body.sleep .pulse{animation:none}
  <div id="drawer" class="ovl">
   <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
   <div id="dwB"></div>
-  <canvas id="dwC" width="860" height="160"></canvas>
+  <canvas id="dwC" width="860" height="160" role="img" aria-label="Contact dossier signal history: no contact selected" aria-describedby="sum-dwC">Contact dossier signal history. No contact selected.</canvas>
+  <div id="sum-dwC" class="sr-only">Contact dossier signal history. No contact selected.</div>
   <div class="dwrow"><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
  </div>
  <div id="pal" class="ovl narrow">
@@ -685,7 +726,7 @@ body.sleep .pulse{animation:none}
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.png?v=rig2" autoplay loop muted playsinline></video>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
   </div>
-  <canvas id="bootCanvas" width="1920" height="1200"></canvas>
+  <canvas id="bootCanvas" width="1920" height="1200" aria-hidden="true"></canvas>
   <div class="bc-corner bc-tl"><i class="bc-dot"></i><span class="bc-hi">TB-X704V</span><span class="bc-sep">/</span>RF SITUATIONAL DECK<span class="bc-sep">/</span>FW 1.0.0</div>
   <div class="bc-corner bc-tr"><span id="bootClk" class="bc-hi">SYNCING</span><span class="bc-sep">/</span>BUS USB-DIAG<span class="bc-sep">/</span>HW REV 1.0</div>
   <div id="bootStageRow">
@@ -812,6 +853,125 @@ function loadCache(){try{var raw=localStorage.getItem("deck_swr_v1");if(!raw)ret
 var NOW=Date.now();
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+var _canvasSumCache={};
+function setCanvasSummary(id,baseTitle,summary){
+ var cv=$(id),sumEl=$("sum-"+id);
+ var txt=summary?String(summary):"no data";
+ var label=baseTitle+": "+txt;
+ if(_canvasSumCache[id]===label)return;
+ _canvasSumCache[id]=label;
+ if(cv)cv.setAttribute("aria-label",label);
+ if(sumEl)sumEl.textContent=baseTitle+". "+txt;
+}
+var _kbdListSig={};
+function renderKbdEmitterList(listId,title,items,onFocusKey){
+ var el=$(listId);if(!el)return;
+ items=items||[];
+ var sig=items.map(function(it){return it.key+"|"+it.label+"|"+(it.meta||"")+"|"+(it.hot?1:0);}).join(";;");
+ if(_kbdListSig[listId]===sig)return;
+ _kbdListSig[listId]=sig;
+ var activeEl=document.activeElement,prevKey=null,hadFocus=false;
+ if(activeEl&&el.contains(activeEl)){hadFocus=true;prevKey=activeEl.getAttribute("data-k");}
+ var h='<span class="ke-lbl">'+esc(title)+'</span>';
+ if(!items.length){h+='<span class="ke-empty">No active emitters</span>';}
+ else{
+  for(var i=0;i<items.length;i++){
+   var it=items[i];
+   h+='<button type="button" class="ke-btn'+(it.hot?' hot':'')+'" data-k="'+esc(it.key)+'">'+esc(it.label)+(it.meta?(' · '+esc(it.meta)):'')+'</button>';
+  }
+ }
+ el.innerHTML=h;
+ if(!el._kbdWired){
+  el._kbdWired=true;
+  el.addEventListener("click",function(ev){
+   var b=ev.target;while(b&&b!==el&&b.tagName!=="BUTTON")b=b.parentNode;
+   if(b&&b.tagName==="BUTTON"&&b.getAttribute("data-k"))openDrawer(b.getAttribute("data-k"));
+  });
+  el.addEventListener("focusin",function(ev){
+   var b=ev.target;
+   if(b&&b.tagName==="BUTTON"&&b.getAttribute("data-k")&&el._onFocusKey)el._onFocusKey(b.getAttribute("data-k"));
+  });
+  el.addEventListener("keydown",function(ev){
+   var btns=el.querySelectorAll("button.ke-btn");if(!btns.length)return;
+   var idx=-1;for(var j=0;j<btns.length;j++)if(btns[j]===document.activeElement){idx=j;break;}
+   if(idx<0)return;
+   var next=-1;
+   if(ev.key==="ArrowRight"||ev.key==="ArrowDown")next=(idx+1)%btns.length;
+   else if(ev.key==="ArrowLeft"||ev.key==="ArrowUp")next=(idx-1+btns.length)%btns.length;
+   else if(ev.key==="Home")next=0;
+   else if(ev.key==="End")next=btns.length-1;
+   if(next>=0){ev.preventDefault();btns[next].focus();}
+  });
+ }
+ el._onFocusKey=onFocusKey||null;
+ if(hadFocus){
+  var btns2=el.querySelectorAll("button.ke-btn"),targetBtn=null;
+  if(prevKey){for(var j2=0;j2<btns2.length;j2++)if(btns2[j2].getAttribute("data-k")===prevKey){targetBtn=btns2[j2];break;}}
+  if(!targetBtn&&btns2.length)targetBtn=btns2[0];
+  if(targetBtn)try{targetBtn.focus();}catch(e){}
+ }
+}
+var MOTION_KEY="deck_motion_paused_v1";
+var _mqlReduce=(window.matchMedia?window.matchMedia("(prefers-reduced-motion: reduce)"):null);
+var MOTION_PAUSED=(function(){
+ var stored=null;
+ try{stored=localStorage.getItem(MOTION_KEY);}catch(e){}
+ if(stored==="1")return true;
+ if(stored==="0")return false;
+ return !!(_mqlReduce&&_mqlReduce.matches);
+})();
+function syncBootVidMotion(){
+ var bv=$("bootVid");if(!bv)return;
+ if(MOTION_PAUSED){
+  bv.removeAttribute("autoplay");
+  try{bv.pause();}catch(e){}
+ }else{
+  var bz=$("bootz");
+  if(bz&&bz.parentNode&&bv.style.display!=="none"){
+   try{var p=bv.play();if(p&&p.catch)p.catch(function(){});}catch(e){}
+  }
+ }
+}
+function applyMotionState(persist){
+ document.documentElement.classList.toggle("motion-paused",MOTION_PAUSED);
+ var btn=$("pauseMotionBtn");
+ if(btn){
+  btn.setAttribute("aria-pressed",MOTION_PAUSED?"true":"false");
+  btn.className="tb"+(MOTION_PAUSED?" on":"");
+ }
+ if(persist){try{localStorage.setItem(MOTION_KEY,MOTION_PAUSED?"1":"0");}catch(e){}}
+ syncBootVidMotion();
+ if(MOTION_PAUSED){
+  if(typeof HUD_RAF!=="undefined"&&HUD_RAF){cancelAnimationFrame(HUD_RAF);HUD_RAF=0;}
+  if(typeof FRAF!=="undefined"&&FRAF){cancelAnimationFrame(FRAF);FRAF=0;}
+  if(window._stopBootAnim)window._stopBootAnim();
+  if(window._stopOpRig)window._stopOpRig();
+  if(typeof VIEW!=="undefined"&&VIEW==="hud"&&typeof HUD_R!=="undefined"&&HUD_R&&HUD_R.length&&typeof hudScopeLoop==="function")hudScopeLoop();
+  if(typeof VIEW!=="undefined"&&VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG&&typeof fieldLoop==="function")fieldLoop();
+  if(window._opRenderFrame)window._opRenderFrame();
+  if(window._bootRenderFrame)window._bootRenderFrame();
+ }else{
+  if(typeof VIEW!=="undefined"&&VIEW==="hud"&&typeof hudScopeLoop==="function"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+  if(typeof VIEW!=="undefined"&&VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG&&typeof startFieldLoop==="function")startFieldLoop();
+  if(window._startOpRig)window._startOpRig();
+  if(window._startBootAnim)window._startBootAnim();
+ }
+}
+(function(){
+ var bv=$("bootVid");
+ if(bv){bv.addEventListener("play",function(){if(MOTION_PAUSED){try{bv.pause();}catch(e){}}});}
+ var pmb=$("pauseMotionBtn");
+ if(pmb){pmb.onclick=function(){MOTION_PAUSED=!MOTION_PAUSED;applyMotionState(true);if(typeof sfx==="function")sfx("detent");};}
+ if(_mqlReduce){
+  var onMql=function(ev){
+   var stored=null;try{stored=localStorage.getItem(MOTION_KEY);}catch(e){}
+   if(stored===null){MOTION_PAUSED=!!ev.matches;applyMotionState(false);}
+  };
+  if(_mqlReduce.addEventListener)_mqlReduce.addEventListener("change",onMql);
+  else if(_mqlReduce.addListener)_mqlReduce.addListener(onMql);
+ }
+ applyMotionState(false);
+})();
 function midMac(s){s=String(s||"");if(s.length===17&&s.charAt(2)===":"&&s.charAt(14)===":")return s.slice(0,6)+"…"+s.slice(12);return s;}
 function ago(ts){if(!ts)return "-";var d=NOW/1000-ts;if(d<0)d=0;
  if(d<90)return Math.round(d)+"s";if(d<5400)return Math.round(d/60)+"m";
@@ -918,7 +1078,7 @@ function render(){
   else sig='<span class="sigwrap"><span class="sigfill weak" style="width:0%"></span></span><span class="sigv dim" style="font-size:10px;letter-spacing:.6px">NO READ</span>';
   var idHtml=(c.id==="<hidden>")?'<span class="hidden-ssid">&lt;hidden&gt;</span>':esc(c.id);
   var hiCls=(HUD_HOVER&&HUD_HOVER===c.skey)?" hi":"";
-  outHtml+='<div class="row'+(isNew?" new":"")+hiCls+'"'+(c.skey?' data-k="'+c.skey+'"':'')+'>'+
+  outHtml+='<div class="row'+(isNew?" new":"")+hiCls+'"'+(c.skey?' data-k="'+c.skey+'" tabindex="0" role="button"':'')+'>'+
    '<div class="rt">'+c.type+'</div>'+
    '<div class="ri">'+(WATCH[c.skey]?'<span class="wk">★</span>':'')+idHtml+(c.id2?'<span class="dim" style="font-size:11px;font-weight:400"> '+esc(midMac(c.id2))+'</span>':'')+(isNew?'<span class="pulse">NEW</span>':'')+'</div>'+
    '<div class="rf">'+c.freq+'</div><div class="rs">'+sig+sparkSvg(c.skey)+trMark(c.skey||c.key)+'</div>'+
@@ -947,6 +1107,8 @@ function render(){
  hist.push([Math.round(nowS),(s.lte_diag_bytes||0)/1024,cons.length]);
  if(hist.length>240)hist.shift();
  spark();timeline(cons,alerts);updateHudScope(cons);
+ if(window._updateOpSummary)window._updateOpSummary();
+ if(MOTION_PAUSED&&window._opRenderFrame)window._opRenderFrame();
  renderWifi();renderLte();renderAlerts();renderFx();renderFoot(s);
 }
 function shortSt(x){x=String(x==null?"-":x);
@@ -997,7 +1159,16 @@ function spark(){var c=$("spk"),x=c.getContext("2d"),W=544,H=132;
  x.fillStyle="#e21b79";x.fillText("DIAG kB",372,14);
  x.fillStyle="#2dccd3";x.fillText("PHY RSSI",432,14);
  x.font="10px 'JetBrains Mono',monospace";x.fillStyle="#8c98b0";
- x.fillText("-40",W-36,yTop+3);x.fillText("-80",W-36,yMid+3);x.fillText("-120",W-38,yBot+3);}
+ x.fillText("-40",W-36,yTop+3);x.fillText("-80",W-36,yMid+3);x.fillText("-120",W-38,yBot+3);
+ var spkSum="";
+ var diagKb=hist.length?Math.round(hist[hist.length-1][1]):0;
+ if(rv.length){
+  var rLo=1e9,rHi=-1e9;for(i=0;i<rv.length;i++){if(rv[i]<rLo)rLo=rv[i];if(rv[i]>rHi)rHi=rv[i];}
+  spkSum=rv.length+" PHY samples, latest "+rv[rv.length-1]+" dBm, range "+rLo+" to "+rHi+" dBm, DIAG "+diagKb+" KB";
+ }else{
+  spkSum="no PHY samples yet, DIAG "+diagKb+" KB";
+ }
+ setCanvasSummary("spk","PHY oscilloscope 0xB112 RSSI and DIAG kilobytes",spkSum);}
 function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
  x.fillStyle="#050810";x.fillRect(0,0,W,H);
  var nowS=NOW/1000,tw=nowS-86400,i;
@@ -1019,7 +1190,10 @@ function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
  for(i=0;i<cons.length;i++){var p=px(seen[cons[i].key]);x.fillStyle="#2dccd3";x.fillRect(p-1,25,3,14);}
  if(HIST&&HIST.cellcounts){for(i=0;i<HIST.cellcounts.length;i++){var hc=HIST.cellcounts[i];
   var hq=px(hc[0]+1800);x.fillStyle="#009ca6";x.fillRect(hq-2,34,5,Math.min(7,2+hc[1]));}}
- var nx=px(nowS);x.strokeStyle="#ffffff";x.beginPath();x.moveTo(nx+0.5,4);x.lineTo(nx+0.5,42);x.stroke();}
+ var nx=px(nowS);x.strokeStyle="#ffffff";x.beginPath();x.moveTo(nx+0.5,4);x.lineTo(nx+0.5,42);x.stroke();
+ var alr24=0,peakBucket=0;
+ for(var slk2 in ab){alr24+=ab[slk2];if(ab[slk2]>peakBucket)peakBucket=ab[slk2];}
+ setCanvasSummary("tlc","24-hour alert and contact timeline",cons.length+" tracked contacts, "+alr24+" alerts in last 24 hours, peak "+peakBucket+" alerts per 15-minute bucket");}
 function renderWifi(){var s=M.state||{},i;
  var rEl=document.querySelector("#v-wifi .h2 .r");
  if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+(M.wifi||[]).length+" BSS observed";
@@ -1069,8 +1243,11 @@ function renderLte(){var s=M.state||{},i;
  if(rv.length>1){x.strokeStyle="#0a8a8e";x.lineWidth=2;x.beginPath();
   for(i=0;i<rv.length;i++){var rx=i*(810/Math.max(1,rv.length-1)),ry=220-Math.max(0,Math.min(200,(rv[i]+130)*1.8));
    i?x.lineTo(rx,ry):x.moveTo(rx,ry);}
-  x.stroke();}
- else{x.fillStyle="#3c7a7c";x.font="16px 'JetBrains Mono'";x.fillText("no PHY samples yet",10,30);}}
+  x.stroke();
+  var pLo=1e9,pHi=-1e9;for(i=0;i<rv.length;i++){if(rv[i]<pLo)pLo=rv[i];if(rv[i]>pHi)pHi=rv[i];}
+  setCanvasSummary("phyBig","24-hour PHY RSSI trace",rv.length+" samples, latest "+rv[rv.length-1]+" dBm, range "+pLo+" to "+pHi+" dBm");}
+ else{x.fillStyle="#3c7a7c";x.font="16px 'JetBrains Mono'";x.fillText("no PHY samples yet",10,30);
+  setCanvasSummary("phyBig","24-hour PHY RSSI trace","no PHY samples yet");}}
 function renderAlerts(){var w=M.watchdog||{},i;
  var rules=w.rules_active||[];
  var rl="";for(i=0;i<rules.length;i++)rl+='<span class="pill">'+esc(rules[i])+'</span>';
@@ -1138,7 +1315,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  for(i=0;i<tabs.length;i++)tabs[i].className="tab"+(tabs[i].getAttribute("data-v")===v?" on":"");
  var vs=document.querySelectorAll(".view");
  for(i=0;i<vs.length;i++)vs[i].className="view"+(vs[i].id==="v-"+v?" on":"");
- if(v==="hud"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+ if(v==="hud"){if(MOTION_PAUSED){hudScopeLoop();if(window._opRenderFrame)window._opRenderFrame();}else if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);}
  if(v==="fx"){loadExports();drawFx2();}
  if(v==="field"){loadField();} if(v==="pres"){loadPres();} if(v==="graph"){loadGraph();}}
 function connect(){
@@ -1225,7 +1402,8 @@ function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(f
  var cv=$("heatC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
  var chans=d.chans||[],grid=d.grid||{},nb=Math.max(1,Math.round((d.ts-d.t0)/(d.bucket||300)));
- if(!chans.length){var h0=$("heatMeta");if(h0)h0.textContent="NO CHANNEL DATA";return;}
+ if(!chans.length){var h0=$("heatMeta");if(h0)h0.textContent="NO CHANNEL DATA";
+  setCanvasSummary("heatC","6-hour airspace occupancy heatmap","no channel data available");return;}
  var labW=52,rowH=Math.floor((H-8)/chans.length),colW=Math.max(2,Math.floor((W-labW-10)/nb));
  var peak=1,ci,b,ci2;
  for(ci=0;ci<chans.length;ci++){var arr0=grid[chans[ci]]||[];for(b=0;b<arr0.length;b++)if(arr0[b]>peak)peak=arr0[b];}
@@ -1244,6 +1422,7 @@ function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(f
   }
  }
  var hm=$("heatMeta");if(hm)hm.textContent="6H · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
+ setCanvasSummary("heatC","6-hour airspace occupancy heatmap",chans.length+" channels across "+nb+" five-minute buckets, peak "+peak+" contacts per bucket");
 }).catch(function(){})}
 setInterval(drawHeat,60000);setTimeout(drawHeat,2500);
 function fmtDur(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
@@ -1267,7 +1446,8 @@ function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()
  var cells=d.cells||[];var nb=144;
  g.font="9px Menlo,monospace";
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
-  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b></div>";return;}
+  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b></div>";
+  setCanvasSummary("lteC","24-hour LTE modem truth ledger timeline","no cell data in 24 hours, SIM "+(d.sim||"ABSENT"));return;}
  var labW=110,rowH=Math.floor((H-26)/cells.length),colW=Math.max(2,Math.floor((W-labW-10)/nb));
  var t0=d.hours?d.hours*3600:86400; var now=(d.cells[0]?0:0);
  for(var ci=0;ci<cells.length;ci++){
@@ -1298,6 +1478,8 @@ function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()
   g.fillRect(labW+4+Math.min(startB,endB)*colW,y+2,Math.max(colW,Math.abs(endB-startB)*colW),rowH-4);
  }
  var m1=$("lteTruthMeta");if(m1)m1.textContent="24H · "+cells.length+" PCI TRACED · SIM "+(d.sim||"ABSENT");
+ var totalHits=0;for(var ti0=0;ti0<cells.length;ti0++)totalHits+=(cells[ti0].n||0);
+ setCanvasSummary("lteC","24-hour LTE modem truth ledger timeline",cells.length+" PCI cells traced, "+totalHits+" total hits, top PCI "+cells[0].pci+" EARFCN "+cells[0].earfcn+", SIM "+(d.sim||"ABSENT"));
  var kv=$("lteTruthKv");
  if(kv){var h="";var m=d.mib||{};
   h+="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b> · MIB: <b>"+(m.dl_bw||"?")+" / phich "+(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
@@ -1380,8 +1562,10 @@ function drawSigLab(refill){
  var g=cv.getContext("2d"),W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#030611";g.fillRect(0,0,W,H);
  if(!k||!(window.HISTS||{})[k]){
-  var m=$("sigMeta");if(m)m.textContent="pick a contact · full RSSI history";return;}
- var pts=window.HISTS[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";return;}
+  var m=$("sigMeta");if(m)m.textContent="pick a contact · full RSSI history";
+  setCanvasSummary("sigC","Signal lab contact RSSI history","no contact selected");return;}
+ var pts=window.HISTS[k];if(!pts||pts.length<2){var m2=$("sigMeta");if(m2)m2.textContent=k+" · no series";
+  setCanvasSummary("sigC","Signal lab contact RSSI history",k+", insufficient history samples");return;}
  var t0=pts[0][0],t1=pts[pts.length-1][0],rmin=0,rmax=-200,i,p;
  for(i=0;i<pts.length;i++){if(pts[i][1]<rmin)rmin=pts[i][1];if(pts[i][1]>rmax)rmax=pts[i][1];}
  if(rmax<=rmin)rmax=rmin+1;
@@ -1398,6 +1582,7 @@ function drawSigLab(refill){
  g.fillText(new Date(t1*1000).toISOString().slice(5,16),W-140,H-6);
  var lb3=(window.INS&&window.INS.contacts&&window.INS.contacts[k]&&window.INS.contacts[k].label)||k;
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
+ setCanvasSummary("sigC","Signal lab contact RSSI history",lb3+", "+pts.length+" samples, range "+rmin+" to "+rmax+" dBm, latest "+pts[pts.length-1][1]+" dBm");
 }
 setInterval(drawPresLedger,60000);
 setInterval(function(){if(VIEW==="graph")drawSigLab(false);},30000);
@@ -1437,10 +1622,29 @@ function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950))
  if(mhz<=2500){var t2=Math.max(0,Math.min(1,(mhz-2400)/85));return W*0.26+t2*(W*0.30);}
  var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
 function updateHudScope(cons){HUD_CONS=cons||[];
- var sm=$("scopeMeta"),pk=-120;
- for(var i=0;i<HUD_CONS.length;i++)if(HUD_CONS[i].sig!=null&&HUD_CONS[i].sig>pk)pk=HUD_CONS[i].sig;
+ var sm=$("scopeMeta"),pk=-120,topEm=null;
+ var emItems=[];
+ for(var i=0;i<HUD_CONS.length;i++){
+  var cc=HUD_CONS[i];
+  if(cc.sig!=null&&cc.sig>-200&&cc.sig>pk){pk=cc.sig;topEm=cc;}
+  if(cc.skey){
+   emItems.push({key:cc.skey,label:String(cc.id||cc.skey).slice(0,22),meta:(cc.sig!=null&&cc.sig>-200?(cc.sig+" dBm"):cc.freq),hot:!!WATCH[cc.skey],sig:(cc.sig!=null?cc.sig:-200)});
+  }
+ }
+ emItems.sort(function(a,b){return b.sig-a.sig;});
  if(sm)sm.innerHTML='700 MHz &ndash; 5.88 GHz &middot; <b>'+HUD_CONS.length+'</b> ACTIVE CARRIERS &middot; PEAK <b>'+(pk>-120?(pk+' dBm'):'FLOOR')+'</b>';
- if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);}
+ var scopeSum=HUD_CONS.length+" active carriers across 700 MHz to 5.88 GHz, peak "+(pk>-120?(pk+" dBm"):"noise floor")+
+  (topEm?(", strongest "+topEm.id+" at "+topEm.sig+" dBm"):"")+
+  ", bands 2.4G "+(OCC["2.4G"]||0)+", sub-5G "+(OCC["SUB5"]||0)+", 5G "+(OCC["5G"]||0);
+ setCanvasSummary("hudScopeC","Live RF spectrum and emitter scope",scopeSum);
+ renderKbdEmitterList("hudEmitterList","HUD EMITTERS",emItems.slice(0,30),function(k){
+  HUD_HOVER=k;
+  var rows=document.querySelectorAll("#cb .row");
+  for(var j=0;j<rows.length;j++)rows[j].classList.toggle("hi",rows[j].getAttribute("data-k")===k);
+  if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();
+ });
+ if(MOTION_PAUSED){if(VIEW==="hud")hudScopeLoop();}
+ else if(!HUD_RAF&&VIEW==="hud")HUD_RAF=requestAnimationFrame(hudScopeLoop);}
 var HUD_BINS=120,HUD_R=[],HUD_PK=[],HUD_FRM=0;
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<12;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
@@ -1549,18 +1753,67 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  x.strokeStyle="#1e273a";x.beginPath();x.moveTo(pL+0.5,SH+2);x.lineTo(pL+0.5,H);x.moveTo(bd1+0.5,SH+2);x.lineTo(bd1+0.5,H);x.moveTo(bd2+0.5,SH+2);x.lineTo(bd2+0.5,H);x.stroke();
  x.fillStyle="#c2cce0";x.font="700 9px 'JetBrains Mono',monospace";
  x.fillText("WF",10,SH+24);x.fillStyle="#7e8aa3";x.fillText("10s",10,SH+38);
- HUD_RAF=requestAnimationFrame(hudScopeLoop);}
+ if(!MOTION_PAUSED&&VIEW==="hud")HUD_RAF=requestAnimationFrame(hudScopeLoop);
+ else HUD_RAF=0;}
 (function(){var sc=$("hudScopeC");if(!sc)return;
+ var HUD_SEL_IDX=-1;
+ function syncHudRowHi(nk){
+  var rows=document.querySelectorAll("#cb .row");
+  for(var j=0;j<rows.length;j++){var rk=rows[j].getAttribute("data-k");rows[j].classList.toggle("hi",!!(nk&&rk===nk));}
+ }
+ function hudSelectable(){
+  if(HUD_PEAKS&&HUD_PEAKS.length)return HUD_PEAKS.map(function(p){return p.c;});
+  return (HUD_CONS||[]).filter(function(c){return !!c.skey;});
+ }
  sc.onmousemove=function(ev){var r=sc.getBoundingClientRect(),mx=(ev.clientX-r.left)*(1818/r.width),best=null,bd=24;
   for(var i=0;i<HUD_PEAKS.length;i++){var d=Math.abs(HUD_PEAKS[i].x-mx);if(d<bd){bd=d;best=HUD_PEAKS[i];}}
   var nk=best?best.c.skey:null;
-  if(nk!==HUD_HOVER){HUD_HOVER=nk;var rows=document.querySelectorAll("#cb .row");
-   for(var j=0;j<rows.length;j++){var rk=rows[j].getAttribute("data-k");rows[j].classList.toggle("hi",!!(nk&&rk===nk));}}};
- sc.onmouseleave=function(){HUD_HOVER=null;var rows=document.querySelectorAll("#cb .row.hi");for(var j=0;j<rows.length;j++)rows[j].classList.remove("hi");};
+  if(nk!==HUD_HOVER){HUD_HOVER=nk;syncHudRowHi(nk);if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();}};
+ sc.onmouseleave=function(){HUD_HOVER=null;syncHudRowHi(null);if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();};
  sc.onclick=function(){if(HUD_HOVER)openDrawer(HUD_HOVER);};
+ sc.addEventListener("keydown",function(ev){
+  var list=hudSelectable();
+  if(!list.length)return;
+  if(ev.key==="ArrowRight"||ev.key==="ArrowDown"){
+   ev.preventDefault();HUD_SEL_IDX=(HUD_SEL_IDX+1)%list.length;
+  }else if(ev.key==="ArrowLeft"||ev.key==="ArrowUp"){
+   ev.preventDefault();HUD_SEL_IDX=(HUD_SEL_IDX<=0?list.length-1:HUD_SEL_IDX-1);
+  }else if(ev.key==="Home"){
+   ev.preventDefault();HUD_SEL_IDX=0;
+  }else if(ev.key==="End"){
+   ev.preventDefault();HUD_SEL_IDX=list.length-1;
+  }else if(ev.key==="Enter"||ev.key===" "||ev.keyCode===32){
+   ev.preventDefault();
+   var target=list[HUD_SEL_IDX>=0&&HUD_SEL_IDX<list.length?HUD_SEL_IDX:0];
+   if(target&&target.skey)openDrawer(target.skey);
+   return;
+  }else{return;}
+  var sel=list[HUD_SEL_IDX];
+  if(sel&&sel.skey){
+   HUD_HOVER=sel.skey;syncHudRowHi(sel.skey);
+   setCanvasSummary("hudScopeC","Live RF spectrum and emitter scope",list.length+" active carriers, selected "+sel.id+" "+(sel.sig!=null?(sel.sig+" dBm"):"")+" ("+(HUD_SEL_IDX+1)+" of "+list.length+"), press Enter to open dossier");
+   if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();
+  }
+ });
  var cb=$("cb");if(cb){cb.onmouseover=function(ev){var t=ev.target;while(t&&t!==cb&&!t.getAttribute("data-k"))t=t.parentNode;
-  if(t&&t.getAttribute("data-k"))HUD_HOVER=t.getAttribute("data-k");};
-  cb.onmouseleave=function(){HUD_HOVER=null;};}})();
+  if(t&&t.getAttribute("data-k")){HUD_HOVER=t.getAttribute("data-k");if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();}};
+  cb.onmouseleave=function(){HUD_HOVER=null;if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();};
+  cb.addEventListener("focusin",function(ev){var t=ev.target;while(t&&t!==cb&&!t.getAttribute("data-k"))t=t.parentNode;
+   if(t&&t.getAttribute("data-k")){HUD_HOVER=t.getAttribute("data-k");syncHudRowHi(HUD_HOVER);if(MOTION_PAUSED&&VIEW==="hud")hudScopeLoop();}});
+  cb.addEventListener("keydown",function(ev){
+   var t=ev.target;while(t&&t!==cb&&!t.getAttribute("data-k"))t=t.parentNode;
+   if(!t||!t.getAttribute("data-k"))return;
+   if(ev.key==="Enter"||ev.key===" "||ev.keyCode===32){ev.preventDefault();openDrawer(t.getAttribute("data-k"));return;}
+   var rows=cb.querySelectorAll(".row[data-k]");if(!rows.length)return;
+   var idx=-1;for(var j=0;j<rows.length;j++)if(rows[j]===t){idx=j;break;}
+   if(idx<0)return;
+   var nxt=-1;
+   if(ev.key==="ArrowDown")nxt=(idx+1)%rows.length;
+   else if(ev.key==="ArrowUp")nxt=(idx-1+rows.length)%rows.length;
+   else if(ev.key==="Home")nxt=0;
+   else if(ev.key==="End")nxt=rows.length-1;
+   if(nxt>=0){ev.preventDefault();rows[nxt].focus();}
+  });}})();
 function chirp(n,f,dur){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;
  var ac=chirp.ac||(chirp.ac=new AC());
  for(var i=0;i<n;i++){var o=ac.createOscillator(),g=ac.createGain();o.type="square";o.frequency.value=f||880;
@@ -1611,15 +1864,20 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=DW.hist||[];
  x.fillStyle="#000";x.fillRect(0,0,860,160);
  x.strokeStyle="#0a3a3c";x.strokeRect(0.5,0.5,859,159);
- if(pts.length<2){x.fillStyle="#5fa8a6";x.font="14px 'JetBrains Mono'";x.fillText("NO HISTORY YET - COLLECTING",20,80);return;}
+ if(pts.length<2){x.fillStyle="#5fa8a6";x.font="14px 'JetBrains Mono'";x.fillText("NO HISTORY YET - COLLECTING",20,80);
+  var dwNm0=String((DW.facts&&(DW.facts.ssid||DW.facts.bssid))||DW.key||"contact");
+  setCanvasSummary("dwC","Contact dossier signal history",dwNm0+", no history samples yet");return;}
  var mn=-110,mx=-30,i,p0=null;x.strokeStyle="#FF4F00";x.beginPath();
  for(i=0;i<pts.length;i++){var px=20+(820*i/(pts.length-1));
   var v=Math.max(mn,Math.min(mx,pts[i][1]));var py=148-(120*(v-mn)/(mx-mn));
-  p0?x.lineTo(px,py):x.moveTo(px,py);}
+  p0?x.lineTo(px,py):x.moveTo(px,py);p0=1;}
  x.stroke();
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
- var lp=pts[pts.length-1];x.fillStyle="#00FFCC";x.fillText(lp[1]+" dBm "+ago(lp[0])+" ago",660,16);}
+ var lp=pts[pts.length-1];x.fillStyle="#00FFCC";x.fillText(lp[1]+" dBm "+ago(lp[0])+" ago",660,16);
+ var dLo=1e9,dHi=-1e9;for(i=0;i<pts.length;i++){if(pts[i][1]<dLo)dLo=pts[i][1];if(pts[i][1]>dHi)dHi=pts[i][1];}
+ var dwNm=String((DW.facts&&(DW.facts.ssid||DW.facts.bssid))||DW.key||"contact");
+ setCanvasSummary("dwC","Contact dossier signal history",dwNm+", "+pts.length+" samples, latest "+lp[1]+" dBm, range "+dLo+" to "+dHi+" dBm");}
 function closeDrawer(){$("drawer").style.display="none";DRAWK=null;}
 $("dwX").onclick=closeDrawer;
 $("dwS").onclick=function(){if(!DW)return;
@@ -1671,19 +1929,23 @@ function drawFx2(){if(!M)return;var rows=(M.wifi||[]).slice();rows.sort(function
    x.fillRect(W-1-mn2*(W/60),i*rh,Math.ceil(W/60)-1,Math.max(2,rh-1));}}
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("NOW",W-46,12);x.fillText("-60 MIN",4,12);
+ var wfPk=-200;for(var wi0=0;wi0<rows.length;wi0++)if(rows[wi0].rssi!=null&&rows[wi0].rssi>wfPk)wfPk=rows[wi0].rssi;
+ var wfSum=rows.length?(rows.length+" Wi-Fi BSS rows over last 60 minutes, "+rows[0].mhz+" to "+rows[rows.length-1].mhz+" MHz, peak "+(wfPk>-200?(wfPk+" dBm"):"unknown")):"no Wi-Fi BSS rows observed in last 60 minutes";
+ setCanvasSummary("wf","60-minute Wi-Fi band waterfall",wfSum);
  var c2=$("heat");if(!c2)return;var x2=c2.getContext("2d");
  x2.fillStyle="#000";x2.fillRect(0,0,1660,160);
- var days={},m3=1,k2;for(k2 in HISTS){var hp=HISTS[k2];
+ var days={},m3=1,k2,totDet=0,activeHrs=0;for(k2 in HISTS){var hp=HISTS[k2];
   for(var q=0;q<hp.length;q++){var dt=new Date(hp[q][0]*1000);
    var dd=Math.round((NOW/1000-hp[q][0])/86400);if(dd>6||dd<0)continue;
-   var bk=dd+"_"+dt.getHours();days[bk]=(days[bk]||0)+1;if(days[bk]>m3)m3=days[bk];}}
+   var bk=dd+"_"+dt.getHours();if(!days[bk])activeHrs++;days[bk]=(days[bk]||0)+1;totDet++;if(days[bk]>m3)m3=days[bk];}}
  var cw=1660/24,chh=160/7;
  for(var dd2=0;dd2<7;dd2++)for(var hr=0;hr<24;hr++){var cnt=days[dd2+"_"+hr]||0;
   if(!cnt)continue;
   x2.fillStyle="rgba(0,216,176,"+(0.15+0.85*cnt/m3).toFixed(2)+")";
   x2.fillRect(hr*cw+2,dd2*chh+2,cw-4,chh-4);}
  x2.fillStyle="#5fa8a6";x2.font="12px 'JetBrains Mono'";
- x2.fillText("TODAY",4,14);x2.fillText("-6 DAYS",4,152);}
+ x2.fillText("TODAY",4,14);x2.fillText("-6 DAYS",4,152);
+ setCanvasSummary("heat","7-day by 24-hour presence heatmap",totDet+" detections across "+activeHrs+" active hour buckets, peak "+(totDet?m3:0)+" detections per hour");}
 function occStrip(){var el=$("occ");if(!el)return;
  var tot=(OCC["2.4G"]||0)+(OCC["SUB5"]||0)+(OCC["5G"]||0)||1;
  function bar(nm,v){var pct=Math.min(100,Math.round(100*v/tot));
@@ -1700,10 +1962,11 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
 tickClock();setInterval(tickClock,1000);
 if(loadCache()){render();if(INS)narr();}
 renderActs();connect();
-if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+if(MOTION_PAUSED){if(VIEW==="hud")hudScopeLoop();}
+else if(!HUD_RAF&&VIEW==="hud")HUD_RAF=requestAnimationFrame(hudScopeLoop);
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
-var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
+var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FIELD_SEL_IDX=-1,FIELD_SEL_KEY=null;
 var F0=2400,F1=6000,FW=1864,FH=1010;
 var FSEG=[[2400,2485,0,0.38],[2485,5150,0.38,0.55],[5150,5900,0.55,1.0]];
 function fX(m){for(var i=0;i<3;i++){var g=FSEG[i];
@@ -1755,34 +2018,70 @@ function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.wi
   if(LABMAX[ke.k]||F.watch.indexOf(ke.k)>=0){
    x.fillStyle=fColor(-40,0.95);x.font="bold 13px monospace";
    x.fillText(String(ke.label).slice(0,18),fX(ke.mhz)+w/2+4,Math.max(12,fY(lm)-3));}}
- FIMG=oc;}
+ FIMG=oc;
+ var vis=visibleFieldKeys();
+ var fItems=[];
+ for(var fi0=0;fi0<vis.length&&fi0<36;fi0++){
+  var fk0=vis[fi0];
+  fItems.push({key:fk0.k,label:String(fk0.label||fk0.k).slice(0,20),meta:Math.round(fk0.mhz)+" MHz",hot:(F.watch&&F.watch.indexOf(fk0.k)>=0)});
+ }
+ renderKbdEmitterList("fieldEmitterList","FIELD EMITTERS",fItems,function(k){
+  FIELD_SEL_KEY=k;
+  if(VIEW==="field"&&FIMG&&MOTION_PAUSED)fieldLoop();
+ });
+ setCanvasSummary("field","24-hour RF spectrum field",vis.length+" visible emitters ("+F.keys.length+" total), "+(F.evts||[]).length+" events, "+(F.watch||[]).length+" watched, 2400 to 5900 MHz over 24 hours");}
+function visibleFieldKeys(){
+ if(!F||!F.keys)return [];
+ var out=[];
+ for(var i=0;i<F.keys.length;i++){
+  var ke=F.keys[i];
+  if(ke.kind==="wifi"&&!FL.wifi)continue;
+  if(ke.kind==="lte"&&!FL.lte)continue;
+  out.push(ke);
+ }
+ return out;
+}
 function fieldLoop(){if(VIEW!=="field"||!FIMG){FRAF=0;return;}
  var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
  x.clearRect(0,0,FW,FH);x.drawImage(FIMG,0,0);
  if(TM.on){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
   if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
    x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,ty+2,FW,FH-ty);}}
- var nowT=Date.now()/1000,i;
+ var nowT=MOTION_PAUSED?(F.t1||0):(Date.now()/1000),i;
  if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t;
   if(age>1200||age<0)continue;
-  var ph=((nowT-e.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
+  var ph=MOTION_PAUSED?0.25:(((nowT-e.t)%4)/4),r=5+24*ph,al=(1-ph)*0.8;
   var ey=fY(F.mins-1-age/60);
   x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";x.lineWidth=2;
   x.beginPath();x.arc(fX(e.mhz),ey,r*1.6,0,6.29);x.stroke();}
  if(FL.watch&&F.watch)for(i=0;i<F.watch.length;i++){var wk=F.watch[i],found=null;
   for(var q=0;q<F.keys.length;q++)if(F.keys[q].k===wk){found=F.keys[q];break;}
   if(!found)continue;
-  var pr=7+3*Math.sin(nowT*2.2);
-  x.strokeStyle="rgba(45,204,211,"+(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2)+")";x.lineWidth=2;
+  var pr=MOTION_PAUSED?8:(7+3*Math.sin(nowT*2.2));
+  x.strokeStyle="rgba(45,204,211,"+(MOTION_PAUSED?"0.75":(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2))+")";x.lineWidth=2;
   x.beginPath();x.arc(fX(found.mhz),Math.min(FH-10,fY(lastMi(found.row))),pr,0,6.29);x.stroke();}
- var sa=0.40+0.20*Math.sin(nowT*2);
+ if(FIELD_SEL_KEY&&F&&F.keys){
+  for(var sq=0;sq<F.keys.length;sq++){
+   if(F.keys[sq].k===FIELD_SEL_KEY){
+    var ske=F.keys[sq],sx0=fX(ske.mhz),sy0=Math.min(FH-14,Math.max(14,fY(lastMi(ske.row))));
+    x.strokeStyle="#ffffff";x.lineWidth=2;
+    x.beginPath();x.arc(sx0,sy0,14,0,6.29);x.stroke();
+    x.strokeStyle="#e21b79";x.lineWidth=1.5;
+    x.beginPath();x.moveTo(sx0-20,sy0);x.lineTo(sx0+20,sy0);x.moveTo(sx0,sy0-20);x.lineTo(sx0,sy0+20);x.stroke();
+    break;
+   }
+  }
+ }
+ var sa=MOTION_PAUSED?0.50:(0.40+0.20*Math.sin(nowT*2));
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
- FRAF=requestAnimationFrame(fieldLoop);}
-function startFieldLoop(){if(!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
+ if(!MOTION_PAUSED&&VIEW==="field")FRAF=requestAnimationFrame(fieldLoop);
+ else FRAF=0;}
+function startFieldLoop(){if(MOTION_PAUSED){if(VIEW==="field"&&FIMG)fieldLoop();}else if(!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
 function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
  FNEXT=Date.now();
  fetch("/api/field").then(function(r){return r.json()}).then(function(d){
-  if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");return;}
+  if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");
+   setCanvasSummary("field","24-hour RF spectrum field","field data unavailable");return;}
   F=d;buildField();
   if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+F.evts.length+" EVENTS - 24H DEEP";
   startFieldLoop();
@@ -1790,7 +2089,8 @@ function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte")buildField();};})(bs[i]);})();
+  if(k==="wifi"||k==="lte")buildField();
+  if(MOTION_PAUSED&&VIEW==="field"&&FIMG)fieldLoop();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
@@ -1803,6 +2103,25 @@ $("field").onclick=function(ev){if(!F)return;
   if(!hit)continue;if(d<bd){bd=d;best=ke;}}
  if(best)openDrawer(best.k);
  else toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+(F.mins-1-mi)+" MIN AGO");};
+$("field").addEventListener("keydown",function(ev){
+ var vis=visibleFieldKeys();if(!vis.length)return;
+ if(ev.key==="ArrowRight"||ev.key==="ArrowDown"){ev.preventDefault();FIELD_SEL_IDX=(FIELD_SEL_IDX+1)%vis.length;}
+ else if(ev.key==="ArrowLeft"||ev.key==="ArrowUp"){ev.preventDefault();FIELD_SEL_IDX=(FIELD_SEL_IDX<=0?vis.length-1:FIELD_SEL_IDX-1);}
+ else if(ev.key==="Home"){ev.preventDefault();FIELD_SEL_IDX=0;}
+ else if(ev.key==="End"){ev.preventDefault();FIELD_SEL_IDX=vis.length-1;}
+ else if(ev.key==="Enter"||ev.key===" "||ev.keyCode===32){
+  ev.preventDefault();
+  var target=vis[FIELD_SEL_IDX>=0&&FIELD_SEL_IDX<vis.length?FIELD_SEL_IDX:0];
+  if(target)openDrawer(target.k);
+  return;
+ }else{return;}
+ var sel=vis[FIELD_SEL_IDX];
+ if(sel){
+  FIELD_SEL_KEY=sel.k;
+  setCanvasSummary("field","24-hour RF spectrum field",vis.length+" visible emitters, selected "+sel.label+" at "+Math.round(sel.mhz)+" MHz ("+(FIELD_SEL_IDX+1)+" of "+vis.length+"), press Enter to open dossier");
+  if(MOTION_PAUSED&&VIEW==="field"&&FIMG)fieldLoop();
+ }
+});
 /* WTF OS 1.0 Next-Gen Choreographed Ignition + Sweep-Triggered Spring Physics + Spatial Morph (zero gradients) */
 var BOOT_RAF=0;
 (function(){
@@ -1814,8 +2133,11 @@ var BOOT_RAF=0;
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}}
+ window._stopBootAnim=stopAnim;
  function done(){if(exiting)return;exiting=true;setView("hud");morphing=true;morphStart=Date.now();relayTick(2400);
   if(bz)bz.className="morph";
+  var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}
+  if(MOTION_PAUSED){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);return;}
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
  eb.onclick=leave;
@@ -1831,10 +2153,11 @@ var BOOT_RAF=0;
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
   var x=cv.getContext("2d"),W=1920,H=1200,t0=Date.now(),frame=0;
-  function tick(){
-   frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
+  function tick(staticMode){
+   var isStatic=(staticMode===true)||MOTION_PAUSED;
+   frame++;var nowMs=Date.now(),t=isStatic?2.0:((nowMs-t0)*0.001);
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
-   if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
+   if(clk&&(frame%12===1||isStatic)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
    var initSweep=t<0.42?0:(t<1.48?easeOut3((t-0.42)/1.06):1);
    var su=t<1.48?initSweep:((t-1.48)*0.085)%1;
@@ -1847,12 +2170,15 @@ var BOOT_RAF=0;
     for(var dk=-5;dk<=5;dk++){var idx=em.bin+dk;if(idx>=0&&idx<BINS&&binArmed[idx]){target[idx]=Math.max(target[idx],em.amp*Math.exp(-(dk*dk)/5.2));}}}
    var dt=0.0167,stiff=210,damp=17;
    for(var sb=0;sb<BINS;sb++){
-    var acc=(target[sb]-binVal[sb])*stiff-binVel[sb]*damp;
-    binVel[sb]+=acc*dt;binVal[sb]=Math.max(0,binVal[sb]+binVel[sb]*dt);
-    if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
-    else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
+    if(isStatic){binVal[sb]=target[sb];binVel[sb]=0;binPeak[sb]=Math.max(binPeak[sb],target[sb]);}
+    else{
+     var acc=(target[sb]-binVal[sb])*stiff-binVel[sb]*damp;
+     binVel[sb]+=acc*dt;binVal[sb]=Math.max(0,binVal[sb]+binVel[sb]*dt);
+     if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
+     else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
+    }
    }
-   if(frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
+   if(isStatic||frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
    x.clearRect(0,0,W,H);
    var bgAlpha=morphing?Math.max(0,1-Math.max(0,(mU-0.38)/0.62)):1;
@@ -1978,16 +2304,22 @@ var BOOT_RAF=0;
      x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,pTop+35);
     }
    }
-   BOOT_RAF=requestAnimationFrame(tick);
+   if(!isStatic&&!MOTION_PAUSED&&!exiting)BOOT_RAF=requestAnimationFrame(tick);
+   else BOOT_RAF=0;
   }
-  BOOT_RAF=requestAnimationFrame(tick);
+  window._bootRenderFrame=function(){if(bz&&bz.parentNode&&!exiting)tick(true);};
+  window._startBootAnim=function(){if(!MOTION_PAUSED&&!BOOT_RAF&&bz&&bz.parentNode&&!exiting)BOOT_RAF=requestAnimationFrame(tick);};
+  if(MOTION_PAUSED)tick(true);
+  else BOOT_RAF=requestAnimationFrame(tick);
  }
  window.bootFeed=function(d){if(exiting||!bz||!bz.parentNode)return;if(d&&(d.state||d.wifi))loadBootData(d);};
  function countUp(el,target,suffix){
+  if(MOTION_PAUSED){el.innerHTML='<i></i>'+Math.round(target)+suffix;return;}
   var st0=Date.now(),dur=220;
   function step(){var u=Math.min(1,(Date.now()-st0)/dur);
    el.innerHTML='<i></i>'+Math.round(target*easeOut3(u))+suffix;
-   if(u<1)requestAnimationFrame(step);}
+   if(u<1&&!MOTION_PAUSED)requestAnimationFrame(step);
+   else if(u<1)el.innerHTML='<i></i>'+Math.round(target)+suffix;}
   step();}
  function loadBootData(d){
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
@@ -2000,6 +2332,7 @@ var BOOT_RAF=0;
   for(i=0;i<lc.length;i++){raw.push({bin:mapBin(1950),amp:68,sig:lc[i].rsrp||-82,lbl:"LTE PCI "+(lc[i].pci!=null?lc[i].pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
   EMIT=raw;
+  if(MOTION_PAUSED&&window._bootRenderFrame)window._bootRenderFrame();
   if(bootLoaded)return;
   bootLoaded=true;
   var bmEl=$("bootMods"),bays=bmEl?bmEl.querySelectorAll(".bb-bay"):[];
@@ -2071,7 +2404,7 @@ function loadPres(){if(!INS){fetchINS();}
   if(t&&t.getAttribute("data-k"))openDrawer(t.getAttribute("data-k"));};}
 
 // ================= W4 RELATIONSHIP GRAPH =================
-var GN=null;
+var GN=null,GRAPH_SEL_IDX=-1,GRAPH_SEL_KEY=null;
 function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
  var buck={},top=[],bmin=9e15,bmax=0;
  for(i=0;i<ks.length;i++){var pts=HISTS[ks[i]],bt={};
@@ -2116,15 +2449,52 @@ function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),i;
  for(i=0;i<GN.nodes.length;i++){var n=GN.nodes[i],r=6+Math.min(8,n.deg),hot=WATCH&&WATCH[n.k];
   x.fillStyle=hot?"#e21b79":(n.k.indexOf("w:")===0?"#2dccd3":"#b6bcc9");
   x.beginPath();x.arc(n.x,n.y,r,0,6.29);x.fill();
-  if(hot){x.strokeStyle="#e21b79";x.beginPath();x.arc(n.x,n.y,r+5,0,6.29);x.stroke();}}
- var i3;
+  if(hot){x.strokeStyle="#e21b79";x.beginPath();x.arc(n.x,n.y,r+5,0,6.29);x.stroke();}
+  if(GRAPH_SEL_KEY&&n.k===GRAPH_SEL_KEY){x.strokeStyle="#ffffff";x.lineWidth=2.5;x.beginPath();x.arc(n.x,n.y,r+9,0,6.29);x.stroke();x.lineWidth=1;}}
+ var i3,watchN=0,topNode=null,gItems=[];
  for(i3=0;i3<GN.nodes.length;i3++){var n2=GN.nodes[i3];
-  var big=(n2.deg>=1||(WATCH&&WATCH[n2.k]));
-  var lb=(INS&&INS.contacts[n2.k])?INS.contacts[n2.k].label:n2.k.slice(2,14);
-  lb=String(lb).slice(0,big?18:10);
+  var isHot=!!(WATCH&&WATCH[n2.k]);if(isHot)watchN++;
+  if(!topNode||n2.deg>topNode.deg)topNode=n2;
+  var big=(n2.deg>=1||isHot);
+  var lbFull=(INS&&INS.contacts&&INS.contacts[n2.k])?INS.contacts[n2.k].label:n2.k.slice(2,14);
+  var lb=String(lbFull).slice(0,big?18:10);
+  gItems.push({key:n2.k,label:String(lbFull).slice(0,20),meta:(n2.deg+" links"),hot:isHot});
   var tx=n2.x+12;if(tx+lb.length*8>1850)tx=n2.x-12-lb.length*8;
   x.font=big?"bold 14px monospace":"11px monospace";
-  x.fillStyle=big?"#f2f2f2":"#8a90a0";x.fillText(lb,tx,n2.y+4);}}
+  x.fillStyle=big?"#f2f2f2":"#8a90a0";x.fillText(lb,tx,n2.y+4);}
+ renderKbdEmitterList("graphEmitterList","GRAPH CONTACTS",gItems,function(k){
+  GRAPH_SEL_KEY=k;drawGraph();
+ });
+ var topLbl=topNode?((INS&&INS.contacts&&INS.contacts[topNode.k])?INS.contacts[topNode.k].label:topNode.k.slice(2,14)):"";
+ var gSum=GN.nodes.length+" contact nodes, "+GN.edges.length+" co-presence edges, "+watchN+" watched"+(topNode?(", most connected "+topLbl+" with "+topNode.deg+" links"):"");
+ if(GRAPH_SEL_KEY){
+  var selLbl=(INS&&INS.contacts&&INS.contacts[GRAPH_SEL_KEY])?INS.contacts[GRAPH_SEL_KEY].label:GRAPH_SEL_KEY;
+  gSum+=", selected "+selLbl+", press Enter to open dossier";
+ }
+ setCanvasSummary("graphC","Co-presence relationship graph",gSum);}
+(function(){var gc=$("graphC");if(!gc)return;
+ gc.onclick=function(ev){if(!GN||!GN.nodes||!GN.nodes.length)return;
+  var r=gc.getBoundingClientRect();
+  var px=(ev.clientX-r.left)*(1864/r.width),py=(ev.clientY-r.top)*(940/r.height);
+  var best=null,bd=28;
+  for(var i=0;i<GN.nodes.length;i++){var n=GN.nodes[i],d=Math.hypot(n.x-px,n.y-py);if(d<bd){bd=d;best=n;}}
+  if(best){GRAPH_SEL_KEY=best.k;drawGraph();openDrawer(best.k);}};
+ gc.addEventListener("keydown",function(ev){
+  if(!GN||!GN.nodes||!GN.nodes.length)return;
+  var ns=GN.nodes;
+  if(ev.key==="ArrowRight"||ev.key==="ArrowDown"){ev.preventDefault();GRAPH_SEL_IDX=(GRAPH_SEL_IDX+1)%ns.length;}
+  else if(ev.key==="ArrowLeft"||ev.key==="ArrowUp"){ev.preventDefault();GRAPH_SEL_IDX=(GRAPH_SEL_IDX<=0?ns.length-1:GRAPH_SEL_IDX-1);}
+  else if(ev.key==="Home"){ev.preventDefault();GRAPH_SEL_IDX=0;}
+  else if(ev.key==="End"){ev.preventDefault();GRAPH_SEL_IDX=ns.length-1;}
+  else if(ev.key==="Enter"||ev.key===" "||ev.keyCode===32){
+   ev.preventDefault();
+   var target=ns[GRAPH_SEL_IDX>=0&&GRAPH_SEL_IDX<ns.length?GRAPH_SEL_IDX:0];
+   if(target)openDrawer(target.k);
+   return;
+  }else{return;}
+  var sel=ns[GRAPH_SEL_IDX];
+  if(sel){GRAPH_SEL_KEY=sel.k;drawGraph();}
+ });})();
 // ================= W5 SCENES =================
 var SCENE=localStorage.getItem("deck_scene")||"patrol";
 function applyScene(sc){SCENE=sc;localStorage.setItem("deck_scene",sc);
@@ -2174,8 +2544,24 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
- window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
+ var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,alertPulse:0,lastBlink:0,blinkT:0,frame:0},OP_RAF=0;
+ window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);if(MOTION_PAUSED)drawOpRig(true);};
+ function updateOpSummary(){
+  var nm=(OP_STATE.active&&OP_STATE.active.name?OP_STATE.active.name:"RECON01").toUpperCase();
+  var peakDbm=-110,focusLbl="WIDEBAND SCAN",liveN=0;
+  if(typeof HUD_CONS!=="undefined"&&HUD_CONS.length){
+   liveN=HUD_CONS.length;
+   for(var i=0;i<HUD_CONS.length;i++){
+    var cc=HUD_CONS[i];
+    if(cc.sig!=null&&cc.sig>peakDbm)peakDbm=cc.sig;
+    if(HUD_HOVER&&cc.skey===HUD_HOVER)focusLbl=String(cc.id||cc.skey).toUpperCase().slice(0,18);
+   }
+  }
+  if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
+  var stTxt=OP_STATE.alertPulse>0.15?"ANOMALY LOCK":((HUD_HOVER||DRAWK)?"TARGET LOCK":(liveN>0?("TRACKING "+liveN+" emitters"):"STANDBY"));
+  setCanvasSummary("opCanvas","Reactive operator telemetry display","operator "+nm+", status "+stTxt+", peak RX "+(peakDbm>-109?(peakDbm+" dBm"):"none")+", focus "+focusLbl);
+ }
+ window._updateOpSummary=updateOpSummary;
 
  function applyOperator(op){
   if(!op)return;
@@ -2190,7 +2576,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   if(bv&&bi){
    if(op.video){
     bi.style.display="none";bv.style.display="block";
-    if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();bv.play();}catch(e){}}
+    if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();if(!MOTION_PAUSED){var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}}catch(e){}}
+    else if(MOTION_PAUSED){try{bv.pause();}catch(e){}}
    }else{
     try{bv.pause();}catch(e){}
     bv.style.display="none";bi.style.display="block";
@@ -2199,9 +2586,10 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   }
   if(op.portrait){
    var im=new Image();
-   im.onload=function(){OP_STATE.img=im;OP_STATE.imgReady=true;};
+   im.onload=function(){OP_STATE.img=im;OP_STATE.imgReady=true;if(MOTION_PAUSED)drawOpRig(true);};
    im.src=op.portrait+"?t="+Date.now();
   }
+  updateOpSummary();
  }
 
  function renderRoster(){
@@ -2302,13 +2690,17 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  };
 
  // Reactive 2D Canvas Operator Rig (ng13 - zero gradients, Chrome 56 safe)
- function drawOpRig(){
-  requestAnimationFrame(drawOpRig);
-  if(VIEW!=="hud")return;
+ function drawOpRig(singleFrame){
+  var isSingle=(singleFrame===true);
+  if(!isSingle)OP_RAF=0;
+  if(VIEW!=="hud"){
+   if(!isSingle&&!MOTION_PAUSED)OP_RAF=requestAnimationFrame(drawOpRig);
+   return;
+  }
   var c=$("opCanvas");if(!c)return;
   var x=c.getContext("2d"),W=c.width,H=c.height;
-  OP_STATE.frame++;
-  var t=OP_STATE.frame/60;
+  if(!MOTION_PAUSED)OP_STATE.frame++;
+  var t=MOTION_PAUSED?0:(OP_STATE.frame/60);
   x.clearRect(0,0,W,H);
 
   // Compute live peak dBm & focus emitter from HUD_CONS
@@ -2323,10 +2715,10 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   }
   if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
   var rfNorm=Math.max(0,Math.min(1,(peakDbm+105)/75));
-  if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
+  if(OP_STATE.alertPulse>0&&!MOTION_PAUSED)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
 
-  // Update operator bio every 15 frames
-  if(OP_STATE.frame%15===0){
+  // Update operator bio every 15 frames (or immediately on static frame)
+  if(OP_STATE.frame%15===0||MOTION_PAUSED||isSingle){
    var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
    var st=$("opState");
@@ -2379,8 +2771,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.moveTo(m,H-m-L);x.lineTo(m,H-m);x.lineTo(m+L,H-m);
   x.moveTo(W-m-L,H-m);x.lineTo(W-m,H-m);x.lineTo(W-m,H-m-L);
   x.stroke();
+  if(!isSingle&&!MOTION_PAUSED)OP_RAF=requestAnimationFrame(drawOpRig);
  }
- requestAnimationFrame(drawOpRig);
+ window._stopOpRig=function(){if(OP_RAF){cancelAnimationFrame(OP_RAF);OP_RAF=0;}};
+ window._startOpRig=function(){if(!MOTION_PAUSED&&!OP_RAF)OP_RAF=requestAnimationFrame(drawOpRig);};
+ window._opRenderFrame=function(){drawOpRig(true);};
+ updateOpSummary();
+ if(MOTION_PAUSED)drawOpRig(true);
+ else OP_RAF=requestAnimationFrame(drawOpRig);
 })();
 
 </script>
