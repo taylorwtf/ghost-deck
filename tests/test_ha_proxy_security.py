@@ -79,8 +79,13 @@ class TestHAProxySecurity(unittest.TestCase):
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL
+        self.orig_auth_token = deck_server.AUTH_TOKEN
+        self.orig_deck_token_file = deck_server.DECK_TOKEN_FILE
         self.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
         os.environ.pop("DECK_KIOSK_TOKEN", None)
+
+        self.deck_token = "test-deck-bearer-token-ha-proxy-001"
+        deck_server.AUTH_TOKEN = self.deck_token
 
         MockHAHandler.recorded_requests.clear()
         self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
@@ -108,6 +113,8 @@ class TestHAProxySecurity(unittest.TestCase):
 
         deck_server.HA_TOKEN_FILE = self.orig_token_file
         deck_server.HA_URL = self.orig_ha_url
+        deck_server.AUTH_TOKEN = self.orig_auth_token
+        deck_server.DECK_TOKEN_FILE = self.orig_deck_token_file
         if self.orig_kiosk_token is None:
             os.environ.pop("DECK_KIOSK_TOKEN", None)
         else:
@@ -119,10 +126,13 @@ class TestHAProxySecurity(unittest.TestCase):
             pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _request(self, port, method, path, body=None, headers=None):
+    def _request(self, port, method, path, body=None, headers=None, auth=True):
+        hdrs = dict(headers or {})
+        if auth:
+            hdrs.setdefault("X-Deck-Token", self.deck_token)
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            conn.request(method, path, body=body, headers=headers or {})
+            conn.request(method, path, body=body, headers=hdrs)
             resp = conn.getresponse()
             data = resp.read()
             return resp.status, dict(resp.getheaders()), data
