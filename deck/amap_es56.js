@@ -353,7 +353,7 @@ const SKELETON = `
 <header>
   <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
   <div class="chips" id="chips"></div>
-  <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
+  <button id="bHermes" class="hermes hide" title="Hermes voice relay \u2014 tap to toggle listening">
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
@@ -386,7 +386,7 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="Leave blank for same-origin /ham" autocapitalize="none">
   <label>Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
@@ -621,26 +621,118 @@ class MapCore {
     this.connWarn = !!warn;
     this.paintChips();
   }
-  /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
+  /* ---------- voice surface (hermes bridge, opt-in via localStorage.amap_voice) ---------- */
   voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+    let raw = "";
+    try {
+      raw = String(localStorage.getItem("amap_voice") || "").trim().replace(/\/+$/, "");
+    } catch (e) {
+      raw = "";
+    }
+    this.voiceUrl = raw;
     this._vReply = "";
     this._vState = "offline";
+    this._vErrs = 0;
+    this._vInFlight = false;
+    if (this._vTimer) {
+      clearTimeout(this._vTimer);
+      this._vTimer = null;
+    }
     const b = this.el("#bHermes");
     if (!b) return;
-    const art = localStorage.getItem("amap_icon");
+    if (!this.voiceUrl) {
+      b.classList.add("hide");
+      b.onclick = null;
+      return;
+    }
+    b.classList.remove("hide");
+    let art = "";
+    try {
+      art = localStorage.getItem("amap_icon") || "";
+    } catch (e) {
+      art = "";
+    }
     b.querySelector(".hico").innerHTML = art ? '<img src="' + art + '" alt="">' : "\u25C7";
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
+    b.onclick = () => {
+      if (!this.voiceUrl) return;
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).catch(() => {
+      });
+    };
+    if (!this._vVisBound) {
+      this._vVisBound = true;
+      document.addEventListener("visibilitychange", () => {
+        if (!this.voiceUrl) return;
+        if (document.hidden) {
+          if (this._vTimer) {
+            clearTimeout(this._vTimer);
+            this._vTimer = null;
+          }
+        } else if (!this._vInFlight && !this._vTimer) {
+          this.voicePoll();
+        }
+      });
+    }
+    if (!document.hidden) this.voicePoll();
+  }
+  voiceSchedule(delayMs) {
+    if (!this.voiceUrl || document.hidden) return;
+    if (this._vTimer) clearTimeout(this._vTimer);
+    this._vTimer = setTimeout(() => {
+      this._vTimer = null;
+      this.voicePoll();
+    }, delayMs);
+  }
+  voiceFetchStatus(url, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (ctrl) {
+          try { ctrl.abort(); } catch (e) {}
+        }
+        reject(new Error("voice poll timeout"));
+      }, timeoutMs);
+      const opts = ctrl ? { signal: ctrl.signal } : {};
+      fetch(url, opts).then((r) => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      }).then((st) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(st);
+      }, (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
     });
-    setInterval(() => this.voicePoll(), 1500);
   }
   voicePoll() {
     const b = this.el("#bHermes");
-    if (!b) return;
-    fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
+    if (!b || !this.voiceUrl || document.hidden || this._vInFlight) return;
+    this._vInFlight = true;
+    const baseMs = 1500;
+    const maxMs = 30000;
+    const timeoutMs = 2500;
+    this.voiceFetchStatus(this.voiceUrl + "/status", timeoutMs).then((st) => {
+      this._vInFlight = false;
+      this._vErrs = 0;
+      this.voiceState(b, st && st.state, st && st.reply);
+      this.voiceSchedule(baseMs);
+    }, () => {
+      this._vInFlight = false;
+      this._vErrs = Math.min(this._vErrs + 1, 8);
+      this.voiceState(b, "offline", null);
+      const backoff = Math.min(maxMs, baseMs * Math.pow(2, this._vErrs));
+      this.voiceSchedule(backoff);
+    });
   }
   voiceState(b, st, reply) {
     this._vState = st || "offline";

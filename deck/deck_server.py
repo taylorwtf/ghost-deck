@@ -1208,7 +1208,7 @@ class H(BaseHTTPRequestHandler):
         grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
-        import urllib.request, urllib.error
+        import socket, urllib.request, urllib.error
         prompt = (p.get('prompt') or '').strip()
         if not prompt:
             return {'ok': False, 'err': 'prompt required'}
@@ -1245,6 +1245,12 @@ class H(BaseHTTPRequestHandler):
                 res = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+        except (socket.timeout, TimeoutError):
+            return {'ok': False, 'err': 'xAI request timed out (WAN unreachable or slow)'}
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                return {'ok': False, 'err': 'xAI request timed out (WAN unreachable or slow)'}
+            return {'ok': False, 'err': f'xAI WAN unreachable (offline or network error): {e.reason}'}
         except Exception as e:
             return {'ok': False, 'err': f'xAI request failed: {e}'}
         data_list = res.get('data') or []
@@ -1255,8 +1261,15 @@ class H(BaseHTTPRequestHandler):
         if item.get('b64_json'):
             raw = base64.b64decode(item['b64_json'])
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                raw = ir.read()
+            try:
+                with urllib.request.urlopen(item['url'], timeout=30) as ir:
+                    raw = ir.read()
+            except (socket.timeout, TimeoutError):
+                return {'ok': False, 'err': 'xAI image download timed out (WAN unreachable or slow)'}
+            except urllib.error.URLError as e:
+                if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                    return {'ok': False, 'err': 'xAI image download timed out (WAN unreachable or slow)'}
+                return {'ok': False, 'err': f'xAI image download unreachable (offline or network error): {e.reason}'}
         if not raw:
             return {'ok': False, 'err': 'no image bytes returned'}
         adir = os.path.join(DECK_DIR, 'assets')

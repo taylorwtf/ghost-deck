@@ -260,8 +260,9 @@ a{color:#2dccd3;text-decoration:none}
 #dwN,#palI,#opPrompt,#opName,#opKey{flex:1;background:#020409;border:1px solid #253048;border-radius:2px;color:#e8ecf4;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:12px;padding:8px 10px}
 #opPrompt{width:100%;resize:none;line-height:1.45;margin-top:8px}
 /* Reactive HUD Operator Dock (ng13) + Grok Studio Drawer (ng14) */
-.op-hd-btns{display:flex;align-items:center}
-.op-mini{display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-left:5px;border:1px solid #26314a;border-radius:2px;background:#0d1322;color:#b2bdd2;font-size:9px;font-weight:800;letter-spacing:1.1px;cursor:pointer;user-select:none}
+#opTitle{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:6px}
+.op-hd-btns{display:flex;align-items:center;flex-shrink:0}
+.op-mini{display:inline-flex;align-items:center;height:20px;padding:0 6px;margin-left:5px;border:1px solid #26314a;border-radius:2px;background:#0d1322;color:#b2bdd2;font-size:9px;font-weight:800;letter-spacing:.9px;cursor:pointer;user-select:none;white-space:nowrap}
 .op-mini:hover{border-color:#2dccd3;color:#ffffff}
 .op-mini.hot{border-color:#e21b79;color:#e21b79;background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
@@ -289,6 +290,7 @@ a{color:#2dccd3;text-decoration:none}
 .op-chip:hover{border-color:#2dccd3;color:#ffffff}
 .btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0}
 .btn.op-go:hover{background:#f57eb6;color:#ffffff;border-color:#ffffff}
+.btn.op-go.disabled,.btn.op-go.disabled:hover{background:#202738;border-color:#333d54;color:#8c98b0;opacity:.55;cursor:not-allowed}
 #palI{width:100%;margin-bottom:10px}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:13px;cursor:pointer}
 .pr:hover{background:#121828}
@@ -502,7 +504,7 @@ body.sleep .pulse{animation:none}
       </div>
      </div>
      <div id="opDock">
-      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
+      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn" title="Requires WAN internet access (xAI Grok)">GROK &middot; WAN ONLY</span></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
       <div id="opBio">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
@@ -659,7 +661,7 @@ body.sleep .pulse{animation:none}
   <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><span class="x" id="opDrwX">CLOSE</span></div>
   <div class="op-sec-lbl">SAVED OPERATORS (HOT-SWAP)</div>
   <div id="opRoster"></div>
-  <div class="op-sec-lbl" style="margin-top:14px">SYNTHESIZE NEW OPERATOR (XAI GROK)</div>
+  <div class="op-sec-lbl" style="margin-top:14px">SYNTHESIZE NEW OPERATOR (XAI GROK &middot; WAN ONLY)</div>
   <div id="opPresets">
    <span class="op-chip" data-p="cybernetic netrunner woman with glowing cyan visor, dark indigo hair, tactical glossy black collar, holding holographic RF slate">NETRUNNER</span>
    <span class="op-chip" data-p="tactical anime mecha pilot woman, silver-cyan hair, sleek black plugsuit with magenta telemetry lines, focused gaze">MECHA PILOT</span>
@@ -2235,16 +2237,71 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   .catch(function(){});
  }
 
+ var opGenBusy=false;
+ function isGrokOnline(){
+  return typeof navigator==="undefined"||navigator.onLine!==false;
+ }
+ function syncGrokOnlineState(preserveStatus){
+  var go=$("opGoBtn"),gs=$("opGenStat");
+  var online=isGrokOnline();
+  if(go){
+   var disable=!online||opGenBusy;
+   go.classList.toggle("disabled",disable);
+   if(disable)go.setAttribute("aria-disabled","true");
+   else go.removeAttribute("aria-disabled");
+  }
+  if(gs){
+   if(!online){
+    gs.textContent="OFFLINE · WAN REQUIRED FOR GROK SYNTHESIS";
+   }else if(!opGenBusy&&!preserveStatus){
+    gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+   }
+  }
+  return online;
+ }
+ window.addEventListener("online",function(){syncGrokOnlineState(false);});
+ window.addEventListener("offline",function(){syncGrokOnlineState(false);});
+
+ function fetchWithTimeout(url,opts,timeoutMs){
+  return new Promise(function(resolve,reject){
+   var settled=false;
+   var ctrl=typeof AbortController==="function"?new AbortController():null;
+   var reqOpts=opts?Object.assign({},opts):{};
+   if(ctrl)reqOpts.signal=ctrl.signal;
+   var timer=setTimeout(function(){
+    if(settled)return;
+    settled=true;
+    if(ctrl){try{ctrl.abort();}catch(e){}}
+    var err=new Error("timeout");
+    err.isTimeout=true;
+    reject(err);
+   },timeoutMs);
+   fetch(url,reqOpts).then(function(r){
+    if(settled)return;
+    settled=true;
+    clearTimeout(timer);
+    resolve(r);
+   },function(e){
+    if(settled)return;
+    settled=true;
+    clearTimeout(timer);
+    reject(e);
+   });
+  });
+ }
+
  function loadOperators(){
+  syncGrokOnlineState(false);
   fetch("/api/operator/list").then(function(r){return r.json();}).then(function(d){
    if(!d)return;
    OP_STATE.items=d.items||[];
    OP_STATE.grok_ready=!!d.grok_ready;
    if(d.active)applyOperator(d.active);
    renderRoster();
-   var gs=$("opGenStat");
-   if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
-  }).catch(function(){});
+   syncGrokOnlineState(false);
+  }).catch(function(){
+   syncGrokOnlineState(false);
+  });
  }
  loadOperators();
 
@@ -2258,7 +2315,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
+ function openOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="block";syncGrokOnlineState(false);loadOperators();}
  function closeOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="none";}
  var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
  var og=$("opGenBtn");if(og)og.onclick=openOpDrawer;
@@ -2277,16 +2334,22 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  var go=$("opGoBtn");
  if(go)go.onclick=function(){
+  if(opGenBusy)return;
+  if(!syncGrokOnlineState(false)){sfx("alert");return;}
   var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat");
   var prompt=(pr&&pr.value||"").trim();
   if(!prompt){if(st)st.textContent="PROMPT REQUIRED";return;}
   sfx("lock");
+  opGenBusy=true;
+  syncGrokOnlineState(true);
   go.textContent="SYNTHESIZING...";
   if(st)st.textContent="CALLING XAI GROK IMAGINE...";
-  fetch("/api/operator/generate",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({prompt:prompt,name:(nm&&nm.value||"").trim(),api_key:(ky&&ky.value||"").trim(),save_key:true})})
+  var timeoutMs=(typeof window.__OP_GEN_TIMEOUT_MS==="number"&&window.__OP_GEN_TIMEOUT_MS>0)?window.__OP_GEN_TIMEOUT_MS:30000;
+  fetchWithTimeout("/api/operator/generate",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({prompt:prompt,name:(nm&&nm.value||"").trim(),api_key:(ky&&ky.value||"").trim(),save_key:true})},timeoutMs)
   .then(function(r){return r.json();})
   .then(function(d){
+   opGenBusy=false;
    go.textContent="GENERATE WITH GROK";
    if(d&&d.ok&&d.active){
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
@@ -2295,9 +2358,17 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     if(st)st.textContent=(d&&d.err)||"GENERATION FAILED";
     sfx("alert");
    }
-  }).catch(function(e){
+   syncGrokOnlineState(true);
+  },function(e){
+   opGenBusy=false;
    go.textContent="GENERATE WITH GROK";
-   if(st)st.textContent="NETWORK ERROR";
+   if(st){
+    if(!isGrokOnline())st.textContent="OFFLINE · WAN REQUIRED FOR GROK SYNTHESIS";
+    else if(e&&e.isTimeout)st.textContent="REQUEST TIMED OUT · CHECK WAN CONNECTION";
+    else st.textContent="NETWORK ERROR · WAN UNREACHABLE";
+   }
+   sfx("alert");
+   syncGrokOnlineState(true);
   });
  };
 
