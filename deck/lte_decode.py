@@ -5,6 +5,14 @@
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
+try:
+    from daemon_runner import DaemonRunner, RateLimitedFaultLogger, atomic_write_json
+except ImportError:
+    from deck.daemon_runner import DaemonRunner, RateLimitedFaultLogger, atomic_write_json
+
+_fault_log = RateLimitedFaultLogger("lte_decode")
+DB_TIMEOUT = 10
+
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -210,28 +218,31 @@ def sib1_facts(top):
 
 def load_state():
     try:
-        return json.load(open(STATE_F))
+        with open(STATE_F) as fh:
+            return json.load(fh)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    json.dump(st, open(tmp, "w"))
-    os.replace(tmp, STATE_F)
+    atomic_write_json(STATE_F, st)
 
 def db_upsert_obs(ts, sim, data):
-    c = sqlite3.connect(RFDB, timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
-    c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
-    c.commit(); c.close()
+    c = sqlite3.connect(RFDB, timeout=DB_TIMEOUT)
+    try:
+        c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
+        c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
+        c.commit()
+    finally:
+        c.close()
 
 def decode_once():
     try:
         st = load_state()
         known = {}
         try:
-            for r in json.load(open(CELLS_F)):
-                known[(r.get("pci"), r.get("earfcn"))] = r
+            with open(CELLS_F) as fh:
+                for r in json.load(fh):
+                    known[(r.get("pci"), r.get("earfcn"))] = r
         except Exception:
             pass
         cells = {}
@@ -244,80 +255,90 @@ def decode_once():
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(RING, path)
-            sz = os.path.getsize(p)
-            off = st["offsets"].get(path, 0)
-            if off >= sz:
-                continue
-            f = open(p, "rb")
-            f.seek(off)
-            while True:
-                h = f.read(12)
-                if len(h) < 12:
-                    break
-                ln, lt = struct.unpack("<HH", h[:4])
-                if ln < 12 or ln > 65535:
-                    off += 12
+            try:
+                sz = os.path.getsize(p)
+                off = st["offsets"].get(path, 0)
+                if off >= sz:
                     continue
-                body = f.read(ln - 12)
-                off += ln
-                if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                    q = struct.unpack("<Q", h[4:12])[0]
-                    rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                    if -140 <= rssi <= -20:
-                        phy_samples.append((qc_ts(q), rssi))
-                        if len(phy_samples) > 6000:
-                            del phy_samples[:4000]
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
-                if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                    pr = parse_ext(body)
-                    if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
+                with open(p, "rb") as f:
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or ln > 65535:
+                            off += 12
+                            continue
+                        body = f.read(ln - 12)
+                        off += ln
+                        if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                            q = struct.unpack("<Q", h[4:12])[0]
+                            rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                            if -140 <= rssi <= -20:
+                                phy_samples.append((qc_ts(q), rssi))
+                                if len(phy_samples) > 6000:
+                                    del phy_samples[:4000]
+                        if lt == LOG_PCCH_V9:
+                            v = _adec("PCCH_Message", body, 2)
                             if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
-                                if v:
-                                    pages += 1
-                                    page_recs += page_count(v)
-                                else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
-                                            except Exception:
-                                                pass
-                        cells[(phy, freq)] = rec
-                        n_parsed += 1
-            st["offsets"][path] = off
-            f.close()
+                                pages += 1
+                                page_recs += page_count(v)
+                        if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                            pr = parse_ext(body)
+                            if pr:
+                                phy, freq, sfn, chtype, msg = pr
+                                rec = {"pci": phy, "earfcn": freq, "src": "diag",
+                                       "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                       "t": time.time()}
+                                if msg:
+                                    # chtype unreliable in v0 logs; strict APER class-tries
+                                    v = _adec("BCCH_BCH_Message", msg, 2)
+                                    if v:
+                                        mfp = mib_facts(v)
+                                        if mfp:
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    else:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                        else:
+                                            f2 = dl_sch_facts(msg)
+                                            if f2:
+                                                rec.update(f2)
+                                                if f2.get("cell_id") is not None:
+                                                    try:
+                                                        c2 = sqlite3.connect(RFDB, timeout=DB_TIMEOUT)
+                                                        try:
+                                                            c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                                                            c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
+                                                                       (time.time(), phy, freq, json.dumps(f2)))
+                                                            c2.commit()
+                                                        finally:
+                                                            c2.close()
+                                                    except Exception:
+                                                        pass
+                                cells[(phy, freq)] = rec
+                                n_parsed += 1
+                st["offsets"][path] = off
+            except (FileNotFoundError, OSError) as exc:
+                _fault_log.log("ring_read", exc, extra={"path": p})
+                continue
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     import hashlib
-                    hsh = hashlib.sha256(open(p, "rb").read()).hexdigest()[:32]
-                    c2 = sqlite3.connect(RFDB, timeout=10)
-                    c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
-                               "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
-                    c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
-                               (path, sz, hsh, time.time()))
-                    c2.commit(); c2.close()
+                    with open(p, "rb") as fh:
+                        hsh = hashlib.sha256(fh.read()).hexdigest()[:32]
+                    c2 = sqlite3.connect(RFDB, timeout=DB_TIMEOUT)
+                    try:
+                        c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
+                                   "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
+                        c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                                   (path, sz, hsh, time.time()))
+                        c2.commit()
+                    finally:
+                        c2.close()
                     st["sha"][path] = sz
                 except Exception:
                     pass
@@ -332,54 +353,61 @@ def decode_once():
             except Exception:
                 pass
             try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)")
-                step = max(1, len(phy_samples) // 240)
-                c.executemany("INSERT INTO phy VALUES(?,?)",
-                              phy_samples[::step][-240:])
-                c.commit(); c.close()
+                c = sqlite3.connect(RFDB, timeout=DB_TIMEOUT)
+                try:
+                    c.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)")
+                    step = max(1, len(phy_samples) // 240)
+                    c.executemany("INSERT INTO phy VALUES(?,?)",
+                                  phy_samples[::step][-240:])
+                    c.commit()
+                finally:
+                    c.close()
                 tail = phy_samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                           "last_rssi": phy_samples[-1][1],
-                           "n": len(phy_samples)}, open(tmp, "w"))
-                os.replace(tmp, PHY_F)
+                atomic_write_json(PHY_F, {
+                    "ts": time.time(), "vals": [v for _, v in tail],
+                    "last_rssi": phy_samples[-1][1],
+                    "n": len(phy_samples),
+                })
             except Exception:
                 pass
         if mibs or pages:
             try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
-                c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
-                for t, f in mibs[-40:]:
-                    c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
-                if pages:
-                    c.execute("INSERT INTO paging VALUES(?,?,?)",
-                              (time.time(), pages, page_recs))
-                c.commit(); c.close()
+                c = sqlite3.connect(RFDB, timeout=DB_TIMEOUT)
+                try:
+                    c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
+                    c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
+                    for t, f in mibs[-40:]:
+                        c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
+                    if pages:
+                        c.execute("INSERT INTO paging VALUES(?,?,?)",
+                                  (time.time(), pages, page_recs))
+                    c.commit()
+                finally:
+                    c.close()
             except Exception:
                 pass
         if mibs:
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
-            os.replace(tmp, MIB_F)
+            try:
+                atomic_write_json(MIB_F, {
+                    "ts": time.time(), "last": fp,
+                    "fps": [f for _, f in mibs][-20:],
+                })
+            except OSError as exc:
+                _fault_log.log("mib_state_write", exc, extra={"path": MIB_F})
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
-            tmp = PAGE_F + ".tmp"
-            json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                      open(tmp, "w"))
-            os.replace(tmp, PAGE_F)
+            try:
+                atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
+            except OSError as exc:
+                _fault_log.log("page_state_write", exc, extra={"path": PAGE_F})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
-            tmp = CELLS_F + ".tmp"
-            json.dump(list(known.values())[-200:], open(tmp, "w"))
-            os.replace(tmp, CELLS_F)
+            atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
         save_state(st)
@@ -389,10 +417,13 @@ def decode_once():
         n_parsed = -1
         mibs = []
         pages = 0
-        print("decode_err", e, file=sys.stderr)
+        _fault_log.log("decode_once", e)
     if cells:
         latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-        db_upsert_obs(time.time(), "ABSENT", latest)
+        try:
+            db_upsert_obs(time.time(), "ABSENT", latest)
+        except Exception as exc:
+            _fault_log.log("db_upsert_obs", exc)
         upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
@@ -404,24 +435,32 @@ def decode_once():
     # merge into lte_state.json written by lte_watch; do not clobber its fields
     ls = {}
     try:
-        ls = json.load(open(LTE_STATE))
+        with open(LTE_STATE) as fh:
+            ls = json.load(fh)
     except Exception:
         pass
     if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
         pass  # nothing new decoded; keep prior decoded fields
     else:
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    json.dump(ls, open(tmp, "w"))
-    os.replace(tmp, LTE_STATE)
+    try:
+        atomic_write_json(LTE_STATE, ls)
+    except OSError as exc:
+        _fault_log.log("lte_state_write", exc, extra={"path": LTE_STATE})
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
-def loop():
+def loop(runner=None):
     print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
-        decode_once()
-        time.sleep(120)
+    if runner is None:
+        runner = DaemonRunner(
+            name="lte_decode",
+            cycle_fn=decode_once,
+            interval_s=120,
+            backoff_base_s=2.0,
+            backoff_max_s=60.0,
+        )
+    return runner.run()
 
 if __name__ == "__main__":
     if "--once" in sys.argv:

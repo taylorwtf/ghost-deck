@@ -4,8 +4,14 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
+try:
+    from daemon_runner import DaemonRunner, atomic_write_json
+except ImportError:
+    from deck.daemon_runner import DaemonRunner, atomic_write_json
+
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
+DB_TIMEOUT = 15
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/local/tmp/rf_state.json"
 
@@ -26,7 +32,7 @@ SCAN_S, POLL_S = 15, 5
 def log(*a): print("[collector]", *a, flush=True)
 
 def db_init():
-    c = sqlite3.connect(DB, timeout=15)
+    c = sqlite3.connect(DB, timeout=DB_TIMEOUT)
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
@@ -234,14 +240,25 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def main():
-    db = db_init()
-    oui = load_oui()
-    st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
-    while True:
-        t0 = time.time()
+def _reset_db(db_ref):
+    db = db_ref[0]
+    if db is not None:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        try:
+            db.close()
+        except Exception:
+            pass
+        db_ref[0] = None
+
+
+def collect_once(db_ref, oui):
+    try:
+        if db_ref[0] is None:
+            db_ref[0] = db_init()
+        db = db_ref[0]
         if not os.path.exists(SOCK):
             ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
@@ -250,12 +267,36 @@ def main():
         lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, OUT)
+        atomic_write_json(OUT, st)
         wpa("SCAN")
-        time.sleep(max(1, SCAN_S - (time.time() - t0)))
+        return st
+    except sqlite3.OperationalError:
+        _reset_db(db_ref)
+        raise
+    except sqlite3.Error:
+        _reset_db(db_ref)
+        raise
+
+
+def main(runner=None):
+    db_ref = [None]
+    oui = load_oui()
+    ensure_socks_mount()
+    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    if runner is None:
+        runner = DaemonRunner(
+            name="rf_collector",
+            cycle_fn=lambda: collect_once(db_ref, oui),
+            interval_s=SCAN_S,
+            min_interval_s=1.0,
+            fixed_rate=True,
+            backoff_base_s=1.0,
+            backoff_max_s=60.0,
+        )
+    try:
+        runner.run()
+    finally:
+        _reset_db(db_ref)
 
 if __name__ == "__main__":
     main()
