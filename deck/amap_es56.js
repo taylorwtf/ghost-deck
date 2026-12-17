@@ -185,7 +185,7 @@ const ICON = {
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
- font:13px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;letter-spacing:.02em;
+ font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}

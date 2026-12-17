@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RF SITUATIONAL DECK</title>
 <style>
+@font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
 
 /* ==== TAYLOR.WTF NEXT-GEN RF HARDWARE INSTRUMENT (V1.0 / ZERO GRADIENTS / CHROME 56 SAFE) ==== */
 /* True Black #000000 | Chassis #05080F | Recessed Well #080C17 | Milled Surface #0E1320 | Elevated #161C2C */
@@ -1701,6 +1703,18 @@ tickClock();setInterval(tickClock,1000);
 if(loadCache()){render();if(INS)narr();}
 renderActs();connect();
 if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+if(document.fonts&&document.fonts.ready){
+ document.fonts.ready.then(function(){
+  if(M){
+   spark();
+   timeline(_renderCons||normContacts(),(M.watchdog&&M.watchdog.alerts)||[]);
+   renderLte();
+   drawFx2();
+  }
+  if(DW)drawDW();
+  if(GN)drawGraph();
+ });
+}
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
 var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
