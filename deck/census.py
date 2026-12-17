@@ -1,5 +1,5 @@
 import os,glob,time
-needles=['lte_watch','lte_decode','qcsuper','usb_pull','deck_server','rf_collector','rf_watchdog','deck_watchdog']
+needles=['lte_watch','lte_decode','qcsuper','usb_pull','deck_server','rf_collector','rf_watchdog','deck_supervisor']
 procs={}; diag=[]; now=int(time.time())
 for p in glob.glob('/proc/[0-9]*'):
     pid=p.split('/')[-1]

@@ -1,9 +1,5 @@
 #!/bin/sh
-pkill -f 'deck_server[.]py'
-sleep 1
-mkdir -p /root/deck/logs && chmod 700 /root/deck/logs
-setsid /usr/bin/python3 -u /root/deck/deck_server.py >> /root/deck/logs/deck.log 2>&1 </dev/null &
-sleep 3
-echo RESTART-DONE
-netstat -ltn 2>/dev/null | grep -c ':8400'
-tail -2 /root/deck/logs/deck.log
+# rs.sh — cycle deck_server.py via deck_cycle.py; deck_supervisor.py relaunches it cleanly.
+/usr/bin/python3 /root/deck/deck_cycle.py /root/deck/deck_server.py
+echo RESTART-REQUESTED
+

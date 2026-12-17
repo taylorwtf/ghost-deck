@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 99-deck.sh - Magisk service.d boot hook: prepare chroot mounts, then supervise deck watchdog.
+# 99-deck.sh - Magisk service.d boot hook: prepare chroot mounts, then supervise deck_supervisor.py.
 
 CH=/data/local/linux
 DECK_DIR="$CH/root/deck"
@@ -203,7 +203,7 @@ main_loop() {
 
   prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
 
-  # --- supervise the deck watchdog ---
+  # --- supervise deck_supervisor.py ---
   while true; do
     if ! verify_chroot_paths "$CH" 0; then
       printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
@@ -213,16 +213,16 @@ main_loop() {
 
     prep
 
-    if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-      if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then
+    if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor\.py" >/dev/null 2>&1; then
+      if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
         if prepare_host_log; then
-          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
         else
-          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
         fi
-        boot_log "[BOOT] deck watchdog (re)launched"
+        boot_log "[BOOT] deck supervisor (re)launched"
       else
-        boot_log "[BOOT] REFUSED deck_watchdog.sh: $TRUST_ERR"
+        boot_log "[BOOT] REFUSED deck_supervisor.py: $TRUST_ERR"
       fi
     fi
 
