@@ -9,23 +9,6 @@ DECK = "/root/deck"
 LOG = "/data/local/deck.log"
 
 
-def sntp():
-    """Best-effort clock discipline: correct system time if >2s off."""
-    import struct, socket
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(5)
-        s.sendto(b"\x1b" + 47 * b"\0", ("129.6.1.1", 123))
-        d = s.recv(1024)
-        t = struct.unpack("!11I", d[40:84])[10] - 2208988800
-        if abs(t - time.time()) > 2:
-            subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
-            with open(LOG, "a") as lf:
-                lf.write("[SUP] NTP step to %d\n" % int(t))
-    except Exception:
-        pass
-
-
 def _read_deck_token():
     tok = os.environ.get("DECK_AUTH_TOKEN", "").strip()
     if tok:
@@ -53,7 +36,6 @@ def daily_export():
         pass
 
 
-last_sntp = 0.0
 last_export_day = None
 DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
            "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
@@ -83,10 +65,6 @@ while True:
                     stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
                     start_new_session=True)
                 lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
-    now = time.time()
-    if now - last_sntp > 1800:
-        last_sntp = now
-        sntp()
     day = time.strftime("%Y%m%d")
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         last_export_day = day

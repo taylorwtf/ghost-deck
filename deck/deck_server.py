@@ -879,7 +879,20 @@ def field_bundle():
             labels.setdefault(k, "PCI " + str(pci))
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
-                rows.setdefault(k, {})[mi] = -45
+                d = rows.setdefault(k, {})
+                raw_rsrp = cell.get("rsrp")
+                rsrp_val = None
+                if raw_rsrp is not None and not isinstance(raw_rsrp, bool):
+                    try:
+                        rsrp_val = float(raw_rsrp)
+                    except (TypeError, ValueError):
+                        rsrp_val = None
+                if rsrp_val is not None:
+                    cur = d.get(mi)
+                    if cur is None or rsrp_val > cur:
+                        d[mi] = rsrp_val
+                else:
+                    d.setdefault(mi, None)
             fp = mib_fp(cell.get("mib"))
             if fp:
                 if k in prev_fp and prev_fp[k] != fp:
@@ -906,7 +919,10 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
+        row = "".join(
+            "." if m not in d else ("~" if d[m] is None else chr(max(33, min(122, int(d[m]) + 140))))
+            for m in range(mins)
+        )
         keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
                          "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
     evts.sort(key=lambda x: x["t"])
@@ -1197,6 +1213,8 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
         return default
+    def _online_portraits_enabled(self):
+        return os.environ.get('DECK_ALLOW_ONLINE_PORTRAITS', '').strip().lower() in ('1', 'true', 'yes', 'on')
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
@@ -1204,10 +1222,16 @@ class H(BaseHTTPRequestHandler):
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
                 items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
+        online_enabled = self._online_portraits_enabled()
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
-        return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
+        has_key = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
+        grok_ready = bool(online_enabled and has_key)
+        return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready,
+                'offline_mode': not online_enabled, 'online_enabled': online_enabled}
     def _op_generate(self, p):
+        if not self._online_portraits_enabled():
+            return {'ok': False, 'offline': True,
+                    'err': 'offline mode active: outbound portrait generation to api.x.ai is disabled (set DECK_ALLOW_ONLINE_PORTRAITS=1 to opt in)'}
         import urllib.request, urllib.error
         prompt = (p.get('prompt') or '').strip()
         if not prompt:

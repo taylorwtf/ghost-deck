@@ -54,6 +54,7 @@ CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x3
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
             CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
 RFDB = "/root/deck/rf.db"
+SIM_SIDE = "/data/local/tmp/rf_state.json"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
@@ -218,6 +219,18 @@ def save_state(st):
     tmp = STATE_F + ".tmp"
     json.dump(st, open(tmp, "w"))
     os.replace(tmp, STATE_F)
+
+def probe_sim_state():
+    """Return verified SIM state from telephony sidecar, or UNKNOWN if unverified."""
+    try:
+        with open(SIM_SIDE, "r") as fh:
+            d = json.load(fh)
+        val = d.get("sim")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    except Exception:
+        pass
+    return "UNKNOWN"
 
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
@@ -392,8 +405,9 @@ def decode_once():
         print("decode_err", e, file=sys.stderr)
     if cells:
         latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-        db_upsert_obs(time.time(), "ABSENT", latest)
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        sim = probe_sim_state()
+        db_upsert_obs(time.time(), sim, latest)
+        upd = {"state": "DIAG_SIB_LIVE", "sim": sim, "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
                "diag_decode_ts": time.time()}
