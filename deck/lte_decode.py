@@ -2,44 +2,62 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import json, os, re, struct, subprocess, sys, threading, time
+import importlib, json, os, re, stat, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+PYLIBS_DIR = "/root/deck/pylibs"
+
+
+def _check_trusted_pylibs_dir(path, expected_uid=0):
+    norm_path = path.rstrip(os.sep) or os.sep
+    try:
+        st = os.lstat(norm_path)
+    except OSError as exc:
+        return False, f"cannot stat {norm_path}: {exc}"
+    if not stat.S_ISDIR(st.st_mode):
+        return False, f"{norm_path} is not a real directory"
+    if st.st_uid != expected_uid:
+        return False, f"{norm_path} owned by uid {st.st_uid} (expected {expected_uid})"
+    if st.st_mode & 0o022:
+        return False, f"{norm_path} has unsafe mode {oct(stat.S_IMODE(st.st_mode))} (group/world-writable)"
+    return True, None
+
+
+def _add_trusted_pylibs_path(pylibs_dir=None, expected_uid=0, warn=False):
+    target_dir = PYLIBS_DIR if pylibs_dir is None else pylibs_dir
+    norm_path = target_dir.rstrip(os.sep) or os.sep
+    if not os.path.lexists(norm_path):
+        return False
+    trusted, reason = _check_trusted_pylibs_dir(norm_path, expected_uid=expected_uid)
+    if not trusted:
+        if warn:
+            print(f"pylibs_dir_untrusted: {reason}", file=sys.stderr, flush=True)
+        return False
+    if norm_path not in sys.path:
+        sys.path.append(norm_path)
+        importlib.invalidate_caches()
+    return True
+
+
+_add_trusted_pylibs_path(PYLIBS_DIR)
 
 RING = "/root/deck/lte/ring"
 
-def ensure_pycrate():
+
+def ensure_pycrate(pylibs_dir=None, expected_uid=0):
+    target_dir = PYLIBS_DIR if pylibs_dir is None else pylibs_dir
+    _add_trusted_pylibs_path(target_dir, expected_uid=expected_uid, warn=True)
     try:
-        import pycrate_lte  # noqa
+        importlib.import_module("pycrate_lte")
         return True
-    except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
+    except Exception as exc:
+        print(
+            f"pycrate_lte not available ({exc}); install pycrate via root-owned "
+            f"provisioning into {target_dir} or system site-packages",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
-    return False
 
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
