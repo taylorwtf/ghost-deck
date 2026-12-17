@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, json, os, re, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, ipaddress, json, os, re, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -13,9 +13,26 @@ LOGTAIL = [f"{SENT}/guard.log", "/data/local/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
-HA_MAP_PATH = "/map/?kiosk=1&token="
+HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+
+def _is_loopback(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+def _read_ha_token():
+    try:
+        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
@@ -792,12 +809,28 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    def _is_ha_authorized(self):
+        peer = self.client_address[0] if self.client_address else ""
+        if _is_loopback(peer):
+            return True
+        expected = os.environ.get("DECK_KIOSK_TOKEN", "").strip()
+        if expected:
+            presented = (self.headers.get("X-Deck-Kiosk-Token") or "").strip()
+            if presented and hmac.compare_digest(presented, expected):
+                return True
+        return False
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
+        if not self._is_ha_authorized():
+            self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        tok = _read_ha_token()
+        if not tok:
+            self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
+            return
         url = HA_URL + self.path[4:]
-        hdrs = {}
-        if self.headers.get("Authorization"): hdrs["Authorization"] = self.headers["Authorization"]
+        hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
@@ -996,11 +1029,12 @@ class H(BaseHTTPRequestHandler):
         elif self.path.split('?')[0] == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif self.path.split("?")[0] == "/map":
-            try: tok = open(HA_TOKEN_FILE).read().strip()
-            except Exception: tok = ""
+            if not self._is_ha_authorized():
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Location", f"{HA_MAP_PATH}{tok}")
+            self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif self.path == "/ws":
             self._ws()
@@ -1119,6 +1153,9 @@ class H(BaseHTTPRequestHandler):
         elif self.path == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif self.path.startswith("/map/"):
+            if not self._is_ha_authorized():
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
             if self.path.split("?")[0] == "/map/apartment-map.js":
                 import urllib.request
                 try:
@@ -1133,6 +1170,9 @@ class H(BaseHTTPRequestHandler):
                 try: self._send(200, open(f"{DECK_DIR}/map_es56.html", "rb").read(), "text/html")
                 except Exception: self._send(500, b"map_es56.html missing")
         elif self.path.startswith("/ham/"):
+            if not self._is_ha_authorized():
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
             self.ha_proxy()
         else: self._send(404, b"{}")
     def contact_api(self):
@@ -1188,6 +1228,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         if self.path.startswith("/ham/"):
+            if not self._is_ha_authorized():
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
             self.ha_proxy(body=self.rfile.read(n) if n else None)
             return
         if self.path.split('?')[0] == '/api/operator/select':

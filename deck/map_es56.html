@@ -44,6 +44,7 @@ if (!Array.prototype.flatMap) {
   };
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
+localStorage.removeItem("amap_token");
 localStorage.setItem("amap_origin", location.origin + "/ham");
 fetch("apartment-map.js", { cache: "no-store" })
   .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })

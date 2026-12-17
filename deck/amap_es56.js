@@ -2043,16 +2043,18 @@ class RestBridge {
     }
     return null;
   }
+  isProxyBase() {
+    return this.base === location.origin + "/ham";
+  }
   init() {
     this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
-    this.token = localStorage.getItem("amap_token") || RestBridge.tokenFromSession();
-    const q = new URLSearchParams(location.search);
-    if (q.get("token")) {
-      this.token = q.get("token");
-      localStorage.setItem("amap_token", this.token);
+    try {
+      localStorage.removeItem("amap_token");
+    } catch (e) {
     }
+    this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
-    if (this.token) this.connect();
+    if (this.isProxyBase() || this.token) this.connect();
     else this.autoAuth();
   }
   /* No token in this browser and no HA login: pull the shared dashboard credential from the
@@ -2075,8 +2077,12 @@ class RestBridge {
     });
   }
   async api(path, opts) {
+    const headers = { "Content-Type": "application/json" };
+    if (this.token && !this.isProxyBase()) {
+      headers.Authorization = "Bearer " + this.token;
+    }
     const r = await fetch(this.base + path, Object.assign(
-      { headers: { Authorization: "Bearer " + this.token, "Content-Type": "application/json" } },
+      { headers },
       opts || {}
     ));
     if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
@@ -2096,15 +2102,16 @@ class RestBridge {
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
-      if (!this.autoTried) {
+      if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
         return this.autoAuth();
       }
       this.sim = true;
-      this.core.setConn(this.token ? "auth failed (" + e.message + ")" : "not connected", true);
+      this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true);
     }
   }
   wsConnect() {
+    if (this.isProxyBase() || !this.token) return;
     if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
     try {
       const tk = encodeURIComponent(this.token);
