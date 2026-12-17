@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +10,14 @@ from urllib.parse import parse_qs, urlparse
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+READF_ROOT = SENT
+READF_MAX_CHARS = 900
+READF_ALLOWLIST = {
+    "edge-core/lte_state.json": "/data/adb/edge-core/lte_state.json",
+    "edge-core/decoded_cells.json": "/data/adb/edge-core/decoded_cells.json",
+    "edge-core/decode_state.json": "/data/adb/edge-core/decode_state.json",
+    "edge-core/watchdog_state.json": "/data/adb/edge-core/watchdog_state.json",
+}
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -595,14 +603,26 @@ def do_action(p, auth_token=None):
         return {"ok": True, "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
-        f = p.get("file", "")
-        ok = ("edge-core/lte_state.json", "edge-core/decoded_cells.json",
-              "edge-core/decode_state.json", "edge-core/watchdog_state.json")
-        if not any(k in f and ".." not in f for k in ok):
+        f = p.get("file")
+        if not isinstance(f, str):
+            return {"ok": False, "err": "not whitelisted"}
+        mapped_path = READF_ALLOWLIST.get(f)
+        if not mapped_path:
+            return {"ok": False, "err": "not whitelisted"}
+        allowed_root = os.path.realpath(READF_ROOT)
+        target = os.path.realpath(mapped_path)
+        try:
+            if target == allowed_root or os.path.commonpath([allowed_root, target]) != allowed_root:
+                return {"ok": False, "err": "not whitelisted"}
+        except ValueError:
             return {"ok": False, "err": "not whitelisted"}
         try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
-            return {"ok": True, "len": len(d), "head": d[:900]}
+            st = os.stat(target)
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "err": "not a regular file"}
+            with open(target, "r", encoding="utf-8", errors="replace") as fh:
+                head = fh.read(READF_MAX_CHARS)
+            return {"ok": True, "len": st.st_size, "head": head}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "webhook":
