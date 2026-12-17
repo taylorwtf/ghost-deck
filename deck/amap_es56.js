@@ -556,6 +556,11 @@ class MapCore {
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
     this.BASE = { x: -25, y: -25, w: 1400, h: 850 };
+    this._lightSigs = {};
+    this._chipsHtml = "";
+    this._dragRaf = 0;
+    this._pendingDrag = null;
+    this._dirty = { grid: true, rooms: true, furn: true, doors: true, lamps: true, tray: true, scenes: true, chips: true };
     this.build();
     this.paint();
   }
@@ -665,14 +670,48 @@ class MapCore {
     this.paintChips();
   }
   /* ---------- state ---------- */
+  lightSig(e) {
+    const on = this.isOn(e) ? 1 : 0;
+    const ur = this.unreachable(e) ? 1 : 0;
+    const b = this.brightness(e);
+    const c = on ? (this.lampHex(e) || "") : "";
+    const nm = this.nameFor(e);
+    return on + "|" + ur + "|" + b + "|" + c + "|" + nm;
+  }
   setStates(states) {
+    const wasLoaded = !!this.statesLoaded;
+    const prevLightIds = this.L.lights.map((l) => l.e).join(",");
+    const prevSigs = this._lightSigs || {};
     this.states = states;
     this.statesLoaded = true;
     this.mergeEntities();
     const sun = this.states["sun.sun"];
     if (sun) this.setDay(sun.state === "above_horizon");
     if (this._animsPending) this.restoreAnims();
-    this.paint();
+    const nextLightIds = this.L.lights.map((l) => l.e).join(",");
+    const nextSigs = {};
+    const changedLights = [];
+    this.L.lights.forEach((l) => {
+      const sig = this.lightSig(l.e);
+      nextSigs[l.e] = sig;
+      if (!wasLoaded || prevSigs[l.e] !== sig) changedLights.push(l.e);
+    });
+    this._lightSigs = nextSigs;
+    if (!wasLoaded || prevLightIds !== nextLightIds) {
+      this.paintLayers({ rooms: true, lamps: true, tray: true, chips: true });
+      return;
+    }
+    if (changedLights.length) {
+      const affectedRooms = new Set();
+      changedLights.forEach((e) => {
+        this.patchLamp(e);
+        const r = this.roomFor(e);
+        if (r) affectedRooms.add(r.id);
+        this.patchTrayLight(e);
+      });
+      affectedRooms.forEach((rid) => this.patchRoom(rid));
+    }
+    this.paintChips();
   }
   /* a lamp the backend has never reported cannot be commanded — mass actions skip it
      (positions stay on the map so nothing is lost if the entity comes back) */
@@ -779,7 +818,6 @@ class MapCore {
         delete s.attributes.brightness;
       }
       this.paintEntity(data.entity_id);
-      this.paintTray();
       this.paintChips();
       return true;
     }
@@ -787,7 +825,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
       this.paintChips();
       return true;
     } catch (e) {
@@ -1056,15 +1093,52 @@ class MapCore {
     for (const k in a) n.setAttribute(k, a[k]);
     return n;
   }
+  markDirty(mask) {
+    if (!mask) {
+      this._dirty = { grid: true, rooms: true, furn: true, doors: true, lamps: true, tray: true, scenes: true, chips: true };
+      return;
+    }
+    for (const k in mask) if (mask[k]) this._dirty[k] = true;
+  }
+  paintLayers(mask) {
+    if (mask) this.markDirty(mask);
+    const d = this._dirty;
+    if (d.grid) {
+      this.paintGrid();
+      d.grid = false;
+    }
+    if (d.rooms) {
+      this.paintRooms();
+      d.rooms = false;
+    }
+    if (d.furn) {
+      this.paintFurn();
+      d.furn = false;
+    }
+    if (d.doors) {
+      this.paintDoors();
+      d.doors = false;
+    }
+    if (d.lamps) {
+      this.paintLamps();
+      d.lamps = false;
+    }
+    if (d.tray) {
+      this.paintTray();
+      d.tray = false;
+    }
+    if (d.scenes) {
+      this.paintScenes();
+      d.scenes = false;
+    }
+    if (d.chips) {
+      this.paintChips();
+      d.chips = false;
+    }
+  }
   paint() {
-    this.paintGrid();
-    this.paintRooms();
-    this.paintFurn();
-    this.paintDoors();
-    this.paintLamps();
-    this.paintTray();
-    this.paintScenes();
-    this.paintChips();
+    this.markDirty();
+    this.paintLayers();
   }
   roomColor(r) {
     return P.rooms[r.id] || "#3E5468";
@@ -1121,11 +1195,82 @@ class MapCore {
       }
     });
   }
+  _buildRoomGroup(r) {
+    const rg = this.el0("g", { "data-room-group": r.id });
+    const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+    const unreach = tot.filter((l) => this.unreachable(l.e));
+    const pts = r.p.map((p) => p.join(",")).join(" ");
+    rg.appendChild(this.el0("polygon", {
+      points: pts,
+      class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
+      fill: this.roomColor(r),
+      stroke: this.roomColor(r),
+      "data-room": r.id
+    }));
+    rg.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
+    const gi = lit.length ? this.roomBlend(r.id) : null;
+    if (gi) {
+      const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
+      rg.appendChild(this.el0("polygon", {
+        points: pts,
+        class: "gi",
+        fill: gi,
+        opacity: (0.05 + 0.1 * avgB).toFixed(3)
+      }));
+    }
+    const c = this.centroid(r.p);
+    const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+    const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
+    t.textContent = r.name;
+    const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
+    s.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+    rg.appendChild(t);
+    rg.appendChild(s);
+    return rg;
+  }
+  patchRoom(rid) {
+    const r = this.L.rooms.find((x) => x.id === rid);
+    if (!r) return;
+    const rg = this.gRooms.querySelector('g[data-room-group="' + window.CSS.escape(rid) + '"]');
+    if (!rg) {
+      this.paintRooms();
+      return;
+    }
+    const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+    const unreach = tot.filter((l) => this.unreachable(l.e));
+    const poly = rg.querySelector("polygon.room");
+    if (poly) {
+      poly.setAttribute("class", "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""));
+    }
+    const gi = lit.length ? this.roomBlend(r.id) : null;
+    let giEl = rg.querySelector("polygon.gi");
+    const labEl = rg.querySelector("text.roomlab");
+    if (gi) {
+      const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
+      if (!giEl) {
+        const pts = r.p.map((p) => p.join(",")).join(" ");
+        giEl = this.el0("polygon", { points: pts, class: "gi", fill: gi, opacity: (0.05 + 0.1 * avgB).toFixed(3) });
+        rg.insertBefore(giEl, labEl || null);
+      } else {
+        giEl.setAttribute("fill", gi);
+        giEl.setAttribute("opacity", (0.05 + 0.1 * avgB).toFixed(3));
+      }
+    } else if (giEl) {
+      rg.removeChild(giEl);
+    }
+    const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+    if (labEl) labEl.setAttribute("class", "roomlab" + (lit.length ? " lit" : ""));
+    const statEl = rg.querySelector("text.roomstat");
+    if (statEl) {
+      statEl.setAttribute("class", "roomstat" + (lit.length ? " lit" : ""));
+      statEl.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+    }
+  }
   paintRooms() {
     const g = this.gRooms;
     g.innerHTML = "";
     Array.from(this.gDefs.childNodes).forEach((n) => {
-      if (n.id.startsWith("clip-")) this.gDefs.removeChild(n);
+      if (n.id && n.id.startsWith("clip-")) this.gDefs.removeChild(n);
     });
     this.L.rooms.forEach((r) => {
       const cp = this.el0("clipPath", { id: "clip-" + r.id });
@@ -1133,35 +1278,7 @@ class MapCore {
       this.gDefs.appendChild(cp);
     });
     this.L.rooms.forEach((r) => {
-      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
-      const unreach = tot.filter((l) => this.unreachable(l.e));
-      const pts = r.p.map((p) => p.join(",")).join(" ");
-      g.appendChild(this.el0("polygon", {
-        points: pts,
-        class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
-        fill: this.roomColor(r),
-        stroke: this.roomColor(r),
-        "data-room": r.id
-      }));
-      g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
-      const gi = lit.length ? this.roomBlend(r.id) : null;
-      if (gi) {
-        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
-        g.appendChild(this.el0("polygon", {
-          points: pts,
-          class: "gi",
-          fill: gi,
-          opacity: (0.05 + 0.1 * avgB).toFixed(3)
-        }));
-      }
-      const c = this.centroid(r.p);
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
-      t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
-      s.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
-      g.appendChild(t);
-      g.appendChild(s);
+      g.appendChild(this._buildRoomGroup(r));
     });
     if (this.EDIT) {
       const ge = this.gEdit;
@@ -1192,121 +1309,186 @@ class MapCore {
       if (n) g.appendChild(n);
     });
   }
+  _buildLampElements(l) {
+    const on = this.isOn(l.e), b = this.brightness(l.e) / 100;
+    const ur = this.unreachable(l.e);
+    const c = on ? this.lampHex(l.e) : null;
+    const col = c || P.lamp;
+    const room = this.roomAt(l.x, l.y);
+    const clip = room ? { "clip-path": "url(#clip-" + room.id + ")" } : {};
+    let grad = null;
+    const haloGroup = this.el0("g", { "data-light-halo": l.e });
+    if (on && !ur) {
+      const gid = "glow-" + l.e;
+      grad = this.el0("radialGradient", { id: gid });
+      grad.appendChild(this.el0("stop", { offset: "0%", "stop-color": col, "stop-opacity": (0.26 + 0.3 * b).toFixed(3) }));
+      grad.appendChild(this.el0("stop", { offset: "55%", "stop-color": col, "stop-opacity": (0.1 + 0.13 * b).toFixed(3) }));
+      grad.appendChild(this.el0("stop", { offset: "100%", "stop-color": col, "stop-opacity": "0" }));
+      if (l.kind === "linear") {
+        haloGroup.appendChild(this.el0("ellipse", __spreadValues({
+          cx: l.x,
+          cy: l.y,
+          rx: (120 + 200 * b).toFixed(1),
+          ry: (45 + 70 * b).toFixed(1),
+          class: "halo",
+          fill: "url(#" + gid + ")"
+        }, clip)));
+        haloGroup.appendChild(this.el0("ellipse", __spreadValues({
+          cx: l.x,
+          cy: l.y,
+          rx: (34 + 34 * b).toFixed(1),
+          ry: (13 + 8 * b).toFixed(1),
+          class: "halo",
+          fill: col,
+          opacity: (0.14 + 0.14 * b).toFixed(3)
+        }, clip)));
+      } else {
+        haloGroup.appendChild(this.el0("circle", __spreadValues({
+          cx: l.x,
+          cy: l.y,
+          r: (60 + 190 * b).toFixed(1),
+          class: "halo",
+          fill: "url(#" + gid + ")"
+        }, clip)));
+        haloGroup.appendChild(this.el0("circle", __spreadValues({
+          cx: l.x,
+          cy: l.y,
+          r: (15 + 11 * b).toFixed(1),
+          class: "halo",
+          fill: col,
+          opacity: (0.16 + 0.16 * b).toFixed(3)
+        }, clip)));
+      }
+    }
+    let pulseAnims = null;
+    if (!!this._onPrev[l.e] !== !!on && !ur) {
+      this._onPrev[l.e] = on;
+      const pc = this.el0("circle", {
+        cx: l.x,
+        cy: l.y,
+        r: 12,
+        class: "pulse",
+        fill: "none",
+        stroke: on ? col : P.off,
+        "stroke-width": 3,
+        "stroke-opacity": 0
+      });
+      const ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
+      const ao = this.el0("animate", {
+        attributeName: "stroke-opacity",
+        from: on ? "0.7" : "0.5",
+        to: "0",
+        dur: "0.55s",
+        begin: "indefinite",
+        fill: "freeze"
+      });
+      pc.appendChild(ar);
+      pc.appendChild(ao);
+      haloGroup.appendChild(pc);
+      pulseAnims = [ar, ao];
+    } else if (ur) {
+      this._onPrev[l.e] = false;
+    }
+    const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
+    g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
+    g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
+    if (on && !ur) {
+      const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
+      g.appendChild(this.el0("circle", __spreadValues({
+        cx: l.x,
+        cy: l.y,
+        r: 19,
+        class: "arc",
+        transform: `rotate(-90 ${l.x} ${l.y})`,
+        "stroke-dasharray": dash + " " + C.toFixed(1)
+      }, c ? { style: "stroke:" + c } : {})));
+    }
+    g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
+    const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
+    t.textContent = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
+    g.appendChild(t);
+    return { grad, haloGroup, lampGroup: g, pulseAnims };
+  }
+  patchLamp(e) {
+    const l = this.L.lights.find((x) => x.e === e);
+    if (!l) return;
+    if (!this._onPrev) this._onPrev = {};
+    const escId = window.CSS.escape(e);
+    const oldLamp = this.gLamps.querySelector('g[data-light="' + escId + '"]');
+    if (!oldLamp) {
+      this.paintLamps();
+      return;
+    }
+    const built = this._buildLampElements(l);
+    const oldGrad = this.gDefs.querySelector('[id="glow-' + escId + '"]');
+    if (oldGrad && built.grad) this.gDefs.replaceChild(built.grad, oldGrad);
+    else if (oldGrad) this.gDefs.removeChild(oldGrad);
+    else if (built.grad) this.gDefs.appendChild(built.grad);
+    const oldHalo = this.gHalo.querySelector('g[data-light-halo="' + escId + '"]');
+    if (oldHalo) this.gHalo.replaceChild(built.haloGroup, oldHalo);
+    else this.gHalo.appendChild(built.haloGroup);
+    this.gLamps.replaceChild(built.lampGroup, oldLamp);
+    if (built.pulseAnims) {
+      try {
+        built.pulseAnims[0].beginElement();
+        built.pulseAnims[1].beginElement();
+      } catch (err) {
+      }
+    }
+    this._lightSigs[e] = this.lightSig(e);
+  }
   paintLamps() {
     const gh = this.gHalo, gl = this.gLamps;
     gh.innerHTML = "";
     gl.innerHTML = "";
     const defs = this.gDefs;
     Array.from(defs.childNodes).forEach((n) => {
-      if (n.id.startsWith("glow-")) defs.removeChild(n);
+      if (n.id && n.id.startsWith("glow-")) defs.removeChild(n);
     });
     if (!this._onPrev) this._onPrev = {};
     this.L.lights.forEach((l) => {
-      const on = this.isOn(l.e), b = this.brightness(l.e) / 100;
-      const ur = this.unreachable(l.e);
-      const c = on ? this.lampHex(l.e) : null;
-      const col = c || P.lamp;
-      const room = this.roomAt(l.x, l.y);
-      const clip = room ? { "clip-path": "url(#clip-" + room.id + ")" } : {};
-      if (on && !ur) {
-        const gid = "glow-" + l.e;
-        const grad = this.el0("radialGradient", { id: gid });
-        grad.appendChild(this.el0("stop", { offset: "0%", "stop-color": col, "stop-opacity": (0.26 + 0.3 * b).toFixed(3) }));
-        grad.appendChild(this.el0("stop", { offset: "55%", "stop-color": col, "stop-opacity": (0.1 + 0.13 * b).toFixed(3) }));
-        grad.appendChild(this.el0("stop", { offset: "100%", "stop-color": col, "stop-opacity": "0" }));
-        defs.appendChild(grad);
-        if (l.kind === "linear") {
-          gh.appendChild(this.el0("ellipse", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            rx: (120 + 200 * b).toFixed(1),
-            ry: (45 + 70 * b).toFixed(1),
-            class: "halo",
-            fill: "url(#" + gid + ")"
-          }, clip)));
-          gh.appendChild(this.el0("ellipse", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            rx: (34 + 34 * b).toFixed(1),
-            ry: (13 + 8 * b).toFixed(1),
-            class: "halo",
-            fill: col,
-            opacity: (0.14 + 0.14 * b).toFixed(3)
-          }, clip)));
-        } else {
-          gh.appendChild(this.el0("circle", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            r: (60 + 190 * b).toFixed(1),
-            class: "halo",
-            fill: "url(#" + gid + ")"
-          }, clip)));
-          gh.appendChild(this.el0("circle", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            r: (15 + 11 * b).toFixed(1),
-            class: "halo",
-            fill: col,
-            opacity: (0.16 + 0.16 * b).toFixed(3)
-          }, clip)));
-        }
-      }
-      if (!!this._onPrev[l.e] !== !!on && !ur) {
-        this._onPrev[l.e] = on;
-        const pc = this.el0("circle", {
-          cx: l.x,
-          cy: l.y,
-          r: 12,
-          class: "pulse",
-          fill: "none",
-          stroke: on ? col : P.off,
-          "stroke-width": 3,
-          "stroke-opacity": 0
-        });
-        const ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
-        const ao = this.el0("animate", {
-          attributeName: "stroke-opacity",
-          from: on ? "0.7" : "0.5",
-          to: "0",
-          dur: "0.55s",
-          begin: "indefinite",
-          fill: "freeze"
-        });
-        pc.appendChild(ar);
-        pc.appendChild(ao);
-        gh.appendChild(pc);
+      const built = this._buildLampElements(l);
+      if (built.grad) defs.appendChild(built.grad);
+      gh.appendChild(built.haloGroup);
+      gl.appendChild(built.lampGroup);
+      if (built.pulseAnims) {
         try {
-          ar.beginElement();
-          ao.beginElement();
-        } catch (e) {
+          built.pulseAnims[0].beginElement();
+          built.pulseAnims[1].beginElement();
+        } catch (err) {
         }
-      } else if (ur) {
-        this._onPrev[l.e] = false;
       }
-      const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
-      g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
-      if (on && !ur) {
-        const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
-        g.appendChild(this.el0("circle", __spreadValues({
-          cx: l.x,
-          cy: l.y,
-          r: 19,
-          class: "arc",
-          transform: `rotate(-90 ${l.x} ${l.y})`,
-          "stroke-dasharray": dash + " " + C.toFixed(1)
-        }, c ? { style: "stroke:" + c } : {})));
-      }
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
-      const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
-      t.textContent = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
-      g.appendChild(t);
-      gl.appendChild(g);
+      this._lightSigs[l.e] = this.lightSig(l.e);
     });
   }
   paintEntity(e) {
-    this.paintLamps();
-    this.paintRooms();
+    this.patchLamp(e);
+    const r = this.roomFor(e);
+    if (r) this.patchRoom(r.id);
+    this.patchTrayLight(e);
+  }
+  patchTrayLight(e) {
+    if (this.EDIT) return;
+    const l = this.L.lights.find((x) => x.e === e);
+    if (!l) return;
+    const d = this.el('#tray .item[data-light="' + window.CSS.escape(e) + '"]');
+    if (!d) {
+      this.paintTray();
+      return;
+    }
+    const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
+    d.innerHTML = `<span class="sw ${on ? "on" : ""}"${on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""}></span><span class="nm">${this.nameFor(l.e)}</span><span class="sub" style="${ur ? "color:" + P.lamp : ""}">${ur ? "no link" : on ? b + "%" : "off"}</span>` + (on ? `<span class="lvl" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
+    const r = this.roomAt(l.x, l.y);
+    const k = r ? r.name : "Unplaced";
+    const h = this.el('#tray h2[data-room-name="' + window.CSS.escape(k) + '"]');
+    if (h) {
+      const grp = this.L.lights.filter((x) => {
+        const xr = this.roomAt(x.x, x.y);
+        return (xr ? xr.name : "Unplaced") === k;
+      });
+      const glit = grp.filter((x) => this.isOn(x.e)).length;
+      h.textContent = k + " \xB7 " + glit + "/" + grp.length;
+    }
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -1323,6 +1505,7 @@ class MapCore {
       const grp = groups[k];
       const glit = grp.filter((l) => this.isOn(l.e)).length;
       const h = document.createElement("h2");
+      h.dataset.roomName = k;
       h.textContent = k + (this.EDIT ? "" : " \xB7 " + glit + "/" + grp.length);
       tray.appendChild(h);
       grp.forEach((l) => {
@@ -1377,7 +1560,11 @@ class MapCore {
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
     if (ur) out.push(`<span class="warn">${ur} no link</span>`);
     if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
-    this.el("#chips").innerHTML = out.join("");
+    const html = out.join("");
+    if (html !== this._chipsHtml) {
+      this._chipsHtml = html;
+      this.el("#chips").innerHTML = html;
+    }
   }
   toast(t, bad) {
     const e = this.el("#toast");
@@ -1396,6 +1583,24 @@ class MapCore {
   }
   pxToUnit() {
     return this.VB.w / this.svg.clientWidth;
+  }
+  scheduleDrag(fn) {
+    this._pendingDrag = fn;
+    if (!this._dragRaf) {
+      this._dragRaf = requestAnimationFrame(() => {
+        this._dragRaf = 0;
+        const task = this._pendingDrag;
+        this._pendingDrag = null;
+        if (task) task();
+      });
+    }
+  }
+  cancelDragRaf() {
+    if (this._dragRaf) {
+      cancelAnimationFrame(this._dragRaf);
+      this._dragRaf = 0;
+    }
+    this._pendingDrag = null;
   }
   bindPointer() {
     const svg = this.svg;
@@ -1461,7 +1666,8 @@ class MapCore {
         a.vy = this.VB.y;
       }
       if (a.kind === "vtx") {
-        this.dragVertex(a, this.toWorld(ev));
+        const w = this.toWorld(ev);
+        this.scheduleDrag(() => this.dragVertex(a, w));
         return;
       }
       if (a.mode === "move") {
@@ -1474,9 +1680,11 @@ class MapCore {
         }
         l.x = Math.round(w.x / g) * g;
         l.y = Math.round(w.y / g) * g;
-        this.paintLamps();
-        const r = this.roomAt(l.x, l.y);
-        this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(a.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+        this.scheduleDrag(() => {
+          this.patchLamp(l.e);
+          const r = this.roomAt(l.x, l.y);
+          this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(a.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+        });
         return;
       }
       if (a.mode === "bright") {
@@ -1492,6 +1700,7 @@ class MapCore {
     const finish = (ev) => {
       const a = this.act;
       this.act = null;
+      this.cancelDragRaf();
       this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
       if (a && a.hold) clearTimeout(a.hold);
       if (!a) return;
@@ -1500,7 +1709,7 @@ class MapCore {
         this.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
           this.save();
-          this.paint();
+          this.paintLayers({ rooms: true, lamps: true, tray: true });
         }
         return;
       }
@@ -1512,7 +1721,7 @@ class MapCore {
         this.el("#hint").textContent = HINT_EDIT;
         if (a.pushed) {
           this.save();
-          this.paint();
+          this.paintLayers({ rooms: true, lamps: true, tray: true });
         }
         return;
       }
@@ -1524,12 +1733,12 @@ class MapCore {
       } else if (a.kind === "room") {
         if (this.EDIT) {
           this.selected = a.room;
-          this.paint();
+          this.paintLayers({ rooms: true });
         } else this.openRoomSheet(a.room);
       } else if (!this.EDIT) this.closeSheet();
       else {
         this.selected = null;
-        this.paint();
+        this.paintLayers({ rooms: true });
       }
     };
     svg.addEventListener("pointerup", finish);
@@ -1614,7 +1823,7 @@ class MapCore {
     const ct = this.el0("text", { x, y: y - 14, class: "coord", "text-anchor": "middle" });
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
-    this.paint();
+    this.paintRooms();
     this.el("#hint").innerHTML = `<b style="color:${P.ui}">${x}, ${y}</b> \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform");
   }
   refLimits(refs, touched, g) {
@@ -1663,7 +1872,7 @@ class MapCore {
     const pct = this.ringPct;
     this.ringOn = false;
     this.ringPct = null;
-    this.paint();
+    this.patchLamp(e);
     this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
@@ -1800,7 +2009,7 @@ class MapCore {
     this.el("#hint").textContent = on ? HINT_EDIT : HINT_LIVE;
     this.gGuides.innerHTML = "";
     this.closeSheet();
-    this.paint();
+    this.paintLayers({ grid: true, rooms: true, furn: true, lamps: true, tray: true });
     this.toast(on ? "edit mode" : "editing done");
   }
   bindHeader() {
@@ -1896,22 +2105,27 @@ class MapCore {
           const w = this.toWorld(m);
           l.x = Math.round(w.x / this.grid()) * this.grid();
           l.y = Math.round(w.y / this.grid()) * this.grid();
-          this.paintLamps();
-          const r = this.roomAt(l.x, l.y);
-          this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(l.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+          this.scheduleDrag(() => {
+            this.patchLamp(l.e);
+            const r = this.roomAt(l.x, l.y);
+            this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(l.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+          });
         }
       };
-      const up = () => {
+      const cleanup = () => {
+        this.cancelDragRaf();
         document.removeEventListener("pointermove", move);
-        document.removeEventListener("pointerup", up);
+        document.removeEventListener("pointerup", cleanup);
+        document.removeEventListener("pointercancel", cleanup);
         this.el("#hint").textContent = HINT_EDIT;
         if (pushed) {
           this.save();
-          this.paint();
+          this.paintLayers({ rooms: true, lamps: true, tray: true });
         }
       };
       document.addEventListener("pointermove", move);
-      document.addEventListener("pointerup", up);
+      document.addEventListener("pointerup", cleanup);
+      document.addEventListener("pointercancel", cleanup);
     });
   }
   /* ---------- edit tray ---------- */
@@ -1997,10 +2211,12 @@ class MapCore {
   }
   exportJSON() {
     const blob = new Blob([JSON.stringify(this.L, null, 1)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = "apartment-layout.json";
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
     this.toast("layout exported");
   }
   /* ---------- unknown entities ---------- */

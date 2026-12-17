@@ -84,7 +84,17 @@ if (!Array.prototype.flatMap) {
     .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
     .then(function (t) {
       var s = document.createElement("script");
-      s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+      var blobUrl = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+      var revoked = false;
+      function revokeBlob() {
+        if (!revoked) {
+          revoked = true;
+          URL.revokeObjectURL(blobUrl);
+        }
+      }
+      s.onload = revokeBlob;
+      s.onerror = revokeBlob;
+      s.src = blobUrl;
       document.body.appendChild(s);
     })
     .catch(function (e) {
