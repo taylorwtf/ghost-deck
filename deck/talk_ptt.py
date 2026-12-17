@@ -14,6 +14,7 @@ import struct
 import time
 import json
 import fcntl
+import select
 import subprocess
 import signal
 
@@ -25,16 +26,6 @@ GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
 TRACKING_ID = 57   # ABS_MT_TRACKING_ID on goodix-ts (0x39)
-
-os.makedirs(TALK_DIR, exist_ok=True)
-
-lock = open(LOCK, "w")
-try:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    sys.exit(0)
-lock.write(str(os.getpid()))
-lock.flush()
 
 EVT = struct.Struct("<qqHHi")
 
@@ -51,17 +42,6 @@ def open_node(path):
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     return os.fdopen(fd, "rb", buffering=0)
 
-
-nodes = {}
-for path in ("/dev/input/event1", "/dev/input/event2"):
-    try:
-        nodes[path] = open_node(path)
-    except OSError:
-        pass
-
-with open(TALK_JSONL, "a") as f:
-    f.write(json.dumps({"ts": time.time(), "type": "init",
-                        "nodes": list(nodes), "gap": GAP}) + "\n")
 
 rec_proc = None
 rec_start = None
@@ -114,32 +94,82 @@ def start_rec(now):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-while True:
-    now = time.time()
-    for path, f in nodes.items():
-        ev = read_ev(f)
-        while ev is not None:
-            typ, code, val = ev
-            n_events += 1
-            if path == "/dev/input/event1":
-                if typ == 3:
-                    if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
-                        cur_slot = val
-                    elif code == TRACKING_ID:
-                        if val != -1:
-                            slots.add(cur_slot)
-                            if not active:
-                                start_rec(now)
-                        else:
-                            slots.discard(cur_slot)
-                            if not slots and active:
-                                stop_rec(now, "ts-up")
-            else:
-                touch_last = time.time()
-                if not active:
-                    start_rec(time.time())
+def run_loop(nodes, stop_fd=None, on_wake=None):
+    global n_events, cur_slot, touch_last
+    if not nodes:
+        return
+    fd_to_path = {f: path for path, f in nodes.items()}
+    rlist = list(nodes.values())
+    if stop_fd is not None:
+        rlist.append(stop_fd)
+    while True:
+        if active and not slots:
+            timeout = max(0.0, GAP - (time.time() - touch_last))
+        else:
+            timeout = None
+        ready, _, _ = select.select(rlist, [], [], timeout)
+        if stop_fd is not None and stop_fd in ready:
+            break
+        if on_wake is not None:
+            on_wake()
+        now = time.time()
+        for f in ready:
+            path = fd_to_path[f]
             ev = read_ev(f)
-    # release: not held by touchscreen, and fp silent past GAP
-    if active and not slots and (time.time() - touch_last) >= GAP:
-        stop_rec(time.time(), "fp-gap")
-    time.sleep(0.05)
+            while ev is not None:
+                typ, code, val = ev
+                n_events += 1
+                if path == "/dev/input/event1":
+                    if typ == 3:
+                        if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
+                            cur_slot = val
+                        elif code == TRACKING_ID:
+                            if val != -1:
+                                slots.add(cur_slot)
+                                if not active:
+                                    start_rec(now)
+                            else:
+                                slots.discard(cur_slot)
+                                if not slots and active:
+                                    stop_rec(now, "ts-up")
+                else:
+                    touch_last = time.time()
+                    if not active:
+                        start_rec(time.time())
+                ev = read_ev(f)
+        # release: not held by touchscreen, and fp silent past GAP
+        if active and not slots and (time.time() - touch_last) >= GAP:
+            stop_rec(time.time(), "fp-gap")
+
+
+def main():
+    os.makedirs(TALK_DIR, exist_ok=True)
+
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
+
+    nodes = {}
+    for path in ("/dev/input/event1", "/dev/input/event2"):
+        try:
+            nodes[path] = open_node(path)
+        except OSError:
+            pass
+
+    with open(TALK_JSONL, "a") as f:
+        f.write(json.dumps({"ts": time.time(), "type": "init",
+                            "nodes": list(nodes), "gap": GAP}) + "\n")
+
+    if not nodes:
+        signal.pause()
+        return
+
+    run_loop(nodes)
+
+
+if __name__ == "__main__":
+    main()

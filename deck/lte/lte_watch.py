@@ -3,7 +3,7 @@
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+import errno, fcntl, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -60,7 +60,19 @@ def open_diag():
 def pump(src, dst, st):
     try:
         while True:
-            data = os.read(src, 65536)
+            r, _, _ = select.select([src], [], [], 1.0)
+            if not r:
+                if hasattr(dst, "fileno") and dst.fileno() < 0:
+                    break
+                continue
+            try:
+                data = os.read(src, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
             if not data:
                 break
             dst.sendall(data)

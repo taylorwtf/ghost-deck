@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, queue, sqlite3, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -24,29 +24,71 @@ def fresh(rule, key, cool=900):
 
 def now(): return time.strftime("%FT%T%z")
 
+HA_URL = "http://172.20.10.8:8123"
+HA_TOKEN_FILE = "/root/deck/ha_token"
+HA_TIMEOUT = 5
+_ha_queue = queue.Queue(maxsize=64)
+_ha_worker = None
+_ha_worker_lock = threading.Lock()
+
+
+def _ha_send(entity, state, attrs):
+    with open(HA_TOKEN_FILE) as f:
+        tok = f.read().strip()
+    req = urllib.request.Request(
+        HA_URL + "/api/states/" + entity,
+        data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
+        headers={"Authorization": "Bearer " + tok,
+                 "Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=HA_TIMEOUT) as resp:
+        resp.read()
+
+
+def _ha_worker_loop():
+    while True:
+        entity, state, attrs = _ha_queue.get()
+        try:
+            _ha_send(entity, state, attrs)
+        except Exception:
+            pass
+        finally:
+            _ha_queue.task_done()
+
+
+def _ensure_ha_worker():
+    global _ha_worker
+    if _ha_worker is not None and _ha_worker.is_alive():
+        return _ha_worker
+    with _ha_worker_lock:
+        if _ha_worker is None or not _ha_worker.is_alive():
+            _ha_worker = threading.Thread(
+                target=_ha_worker_loop, name="ha-push-worker", daemon=True)
+            _ha_worker.start()
+    return _ha_worker
+
+
+_ensure_ha_worker()
+
+
 def ha_push(entity, state, attrs):
     # Home Assistant REST push; best-effort sink for phone-side alerting
+    _ensure_ha_worker()
     try:
-        import urllib.request
-        tok = open("/root/deck/ha_token").read().strip()
-        req = urllib.request.Request(
-            "http://172.20.10.8:8123/api/states/" + entity,
-            data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
-            headers={"Authorization": "Bearer " + tok,
-                     "Content-Type": "application/json"}, method="POST")
-        urllib.request.urlopen(req, timeout=5).read()
-    except Exception:
+        _ha_queue.put_nowait((entity, state, attrs))
+    except queue.Full:
         pass
 
 
-def main():
+def main(max_cycles=None):
     base = {"bssids": {}, "ssid_bss": {}}
     try:
         base = json.load(open(BASE))
     except Exception:
         pass
     alerts = []
-    while True:
+    cycles = 0
+    while max_cycles is None or cycles < max_cycles:
+        cycles += 1
         if os.path.exists("/data/adb/edge-core/wd_reset"):
             os.unlink("/data/adb/edge-core/wd_reset")
             base = {"bssids": {}, "ssid_bss": {}}
