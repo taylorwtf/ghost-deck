@@ -83,7 +83,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 
 /* ==== TIME MACHINE RAIL ==== */
 #tmrail{flex:0 0 auto;margin:0;padding:7px 20px;background:#0a0f1c;border-bottom:1px solid #1e2536;font-size:11px;align-items:center;position:relative;z-index:9}
-#tmrail #tmlbl{color:#2dccd3;font-weight:700;letter-spacing:1.6px;margin-right:16px}
+#tmrail #tmlbl{color:#2dccd3;font-weight:700;letter-spacing:1.6px;margin-right:16px;cursor:pointer}
 #tmrail #tmv{color:#ffffff;min-width:170px;margin-right:16px}
 #tmrail #tmsl{width:540px;margin-right:16px;vertical-align:middle}
 #tmrail .tmbtn{padding:3px 10px;border:1px solid #263047;border-radius:2px;background:#121826;color:#dcdcdc;cursor:pointer;margin-right:8px;font-weight:700;letter-spacing:1px}
@@ -257,8 +257,13 @@ a{color:#2dccd3;text-decoration:none}
 .ovh{display:flex;justify-content:space-between;align-items:center;color:#ffffff;font-size:12px;font-weight:700;letter-spacing:1.8px;border-bottom:1px solid #1e2536;padding-bottom:10px;margin-bottom:12px}
 .x{cursor:pointer;color:#e21b79;font-size:11px;letter-spacing:1.2px;font-weight:700}
 .dwrow{display:flex!important;align-items:center;margin-top:12px}.dwrow>*{margin-right:10px}.dwrow>*:last-child{margin-right:0}
-#dwN,#palI,#opPrompt,#opName,#opKey{flex:1;background:#020409;border:1px solid #253048;border-radius:2px;color:#e8ecf4;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:12px;padding:8px 10px}
-#opPrompt{width:100%;resize:none;line-height:1.45;margin-top:8px}
+.sigrow{display:flex;align-items:center;margin-bottom:8px}.sigrow>*{margin-right:10px}.sigrow>*:last-child{margin-right:0}
+.fld-lbl{flex:0 0 auto;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:10px;font-weight:700;letter-spacing:1.2px;color:#98a2b6;white-space:nowrap;cursor:pointer}
+.fld-lbl.blk{display:block;margin-bottom:6px}
+.dwfld{flex:1 1 0;min-width:0;display:flex;flex-direction:column}
+.dwfld input{flex:0 0 auto;width:100%}
+#dwN,#palI,#opPrompt,#opName,#opKey{flex:1;min-width:0;background:#020409;border:1px solid #253048;border-radius:2px;color:#e8ecf4;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:12px;padding:8px 10px}
+#opPrompt{width:100%;resize:none;line-height:1.45;margin-top:0}
 /* Reactive HUD Operator Dock (ng13) + Grok Studio Drawer (ng14) */
 .op-hd-btns{display:flex;align-items:center}
 .op-mini{display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-left:5px;border:1px solid #26314a;border-radius:2px;background:#0d1322;color:#b2bdd2;font-size:9px;font-weight:800;letter-spacing:1.1px;cursor:pointer;user-select:none}
@@ -445,9 +450,9 @@ body.sleep .pulse{animation:none}
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
-  <span id="tmlbl">TIME MACHINE</span>
+  <label id="tmlbl" for="tmsl">TIME MACHINE</label>
   <span id="tmv">LIVE</span>
-  <input id="tmsl" type="range" min="0" max="1440" value="0" step="1"/>
+  <input id="tmsl" type="range" min="0" max="1440" value="0" step="1" aria-valuetext="LIVE"/>
   <span id="tmpb" class="tmbtn">PLAY</span>
   <span id="tmlv" class="tmbtn hot">LIVE</span>
  </div>
@@ -626,7 +631,7 @@ body.sleep .pulse{animation:none}
     <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
     <canvas id="graphC" width="1864" height="940"></canvas>
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
-    <select id="sigSel" style="background:#080c17;color:#e8ecf4;border:1px solid #22293b;font-size:11px;padding:4px;margin-bottom:8px"></select>
+    <div class="sigrow"><label for="sigSel" class="fld-lbl">SIGNAL EMITTER</label><select id="sigSel" style="background:#080c17;color:#e8ecf4;border:1px solid #22293b;font-size:11px;padding:4px"></select></div>
     <canvas id="sigC" width="1864" height="260"></canvas>
    </div>
    <div class="view" id="v-act">
@@ -648,10 +653,11 @@ body.sleep .pulse{animation:none}
   <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160"></canvas>
-  <div class="dwrow"><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
+  <div class="dwrow"><label for="dwN" class="fld-lbl">OPERATOR NOTE</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
  </div>
  <div id="pal" class="ovl narrow">
   <div class="ovh"><span>CONTACT SEARCH</span><span class="x" id="palX">CLOSE</span></div>
+  <label for="palI" class="fld-lbl blk">FILTER CONTACTS</label>
   <input id="palI" placeholder="TYPE TO FILTER CONTACTS"/>
   <div id="palL"></div>
  </div>
@@ -666,10 +672,11 @@ body.sleep .pulse{animation:none}
    <span class="op-chip" data-p="neon cyberpunk ronin analyst woman, jet-black bob cut with teal highlights, armored high-collar jacket, glowing cyan eyes">NEON RONIN</span>
    <span class="op-chip" data-p="orbital SIGINT specialist anime woman, white-violet hair, matte black headset with cyan indicator LED, calm expression">ORBITAL SIGINT</span>
   </div>
+  <label for="opPrompt" class="fld-lbl blk" style="margin-top:8px">OPERATOR PROMPT</label>
   <textarea id="opPrompt" rows="3" placeholder="Describe your cyberpunk anime operator (automatically styled on pure #000000 with #2dccd3 cyan &amp; #e21b79 magenta rim lighting, zero text)..."></textarea>
   <div class="dwrow">
-   <input id="opName" maxlength="24" placeholder="CODENAME (e.g. RECON02)"/>
-   <input id="opKey" type="password" placeholder="XAI_API_KEY (saved once to /root/deck/xai.key)"/>
+   <div class="dwfld"><label for="opName" class="fld-lbl blk">CODENAME</label><input id="opName" maxlength="24" placeholder="CODENAME (e.g. RECON02)"/></div>
+   <div class="dwfld"><label for="opKey" class="fld-lbl blk">XAI API KEY</label><input id="opKey" type="password" placeholder="XAI_API_KEY (saved once to /root/deck/xai.key)"/></div>
   </div>
   <div class="dwrow" style="justify-content:space-between">
    <span id="opGenStat" class="dim" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
@@ -756,7 +763,7 @@ body.sleep .pulse{animation:none}
   ov.style.cssText="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
-   '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>'+
+   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
    '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:12px">'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
    '</div>';
@@ -847,6 +854,7 @@ function normContacts(){var out=[],i,s=M.state||{};
 
 var TM={on:false,t:0,play:false,iv:null};
 function tmMinAgo(){return Math.max(0,Math.min(1440,Math.round((Date.now()/1000-TM.t)/60)));}
+function tmValText(minAgo){return minAgo>0?(minAgo===1?"1 minute ago":minAgo+" minutes ago"):"LIVE";}
 function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  if(TM.on&&!TM.deep){TM.deep=true;
   fetch("/api/hists?mins=1440").then(function(r){return r.json()}).then(function(h){
@@ -854,10 +862,11 @@ function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  $("tmrail").style.display="flex";
  $("tmv").textContent=TM.on?("REPLAY -"+minAgo+"m  @ "+new Date(TM.t*1000).toTimeString().slice(0,5)):"LIVE";
  $("tmsl").value=minAgo;
+ $("tmsl").setAttribute("aria-valuetext",tmValText(minAgo));
  if(M)render();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG)fieldLoop();}
 function tmLive(){TM.on=false;TM.t=0;TM.play=false;clearInterval(TM.iv);
  $("tmrail").style.display="flex";$("tmv").textContent="LIVE";
- $("tmsl").value=0;if(M)render();}
+ $("tmsl").value=0;$("tmsl").setAttribute("aria-valuetext","LIVE");if(M)render();}
 $("tmsl").oninput=function(){tmSet(parseInt(this.value,10)||0);};
 $("tmlv").onclick=tmLive;
 $("tmpb").onclick=function(){if(TM.play){TM.play=false;clearInterval(TM.iv);this.textContent="PLAY";return;}
