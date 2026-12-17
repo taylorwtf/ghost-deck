@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, csv, glob, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +10,19 @@ from urllib.parse import parse_qs, urlparse
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+EXPORT_DIR = f"{SENT}/export"
+EXPORT_TABLES = (
+    "wifi",
+    "cells",
+    "events",
+    "gnss",
+    "sib1",
+    "mib",
+    "phy",
+    "paging",
+    "rssi_hist",
+    "ring_manifest",
+)
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -540,29 +553,34 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "export":
+        c = None
         try:
-            import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
+            d = os.path.join(EXPORT_DIR, time.strftime("%Y%m%d_%H%M%S"))
+            os.makedirs(d, exist_ok=True)
             c = s2_db()
             man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+            for t in EXPORT_TABLES:
                 try:
                     cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
+                    rows = c.execute("SELECT * FROM %s" % t).fetchall()
                     fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
+                    with open(fp, "w", newline="", encoding="utf-8") as fh:
+                        w = csv.writer(fh)
                         w.writerow(cols)
                         w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
+                    with open(fp, "rb") as rfh:
+                        digest = hashlib.sha256(rfh.read()).hexdigest()
+                    man[t] = [len(rows), digest]
                 except Exception:
                     pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as mfh:
+                json.dump(man, mfh)
             return {"ok": True, "dir": d, "tables": len(man)}
         except Exception as e:
             return {"ok": False, "err": str(e)}
+        finally:
+            if c is not None:
+                c.close()
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
@@ -749,16 +767,40 @@ def s2_bundle():
     return b
 
 def csv_export(table):
+    if table not in EXPORT_TABLES:
+        raise ValueError("unsupported export table: %r" % (table,))
+    c = None
     try:
         c = s2_db()
-        cur = c.execute("select * from %s" % table)
+        cur = c.execute("SELECT * FROM %s" % table)
         cols = [d[0] for d in cur.description]
-        lines = [",".join(cols)]
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cols)
         for r in cur:
-            lines.append(",".join(str(x).replace(",", ";") for x in r))
-        return "\n".join(lines)
+            w.writerow(r)
+        return buf.getvalue()
     except Exception as e:
         return "# export unavailable: %s" % e
+    finally:
+        if c is not None:
+            c.close()
+
+def jsonl_export(table):
+    if table not in EXPORT_TABLES:
+        raise ValueError("unsupported export table: %r" % (table,))
+    c = None
+    try:
+        c = s2_db()
+        cur = c.execute("SELECT * FROM %s" % table)
+        cols = [d[0] for d in cur.description]
+        lines = [json.dumps(dict(zip(cols, r))) for r in cur]
+        return "\n".join(lines) + ("\n" if lines else "")
+    except Exception:
+        return ""
+    finally:
+        if c is not None:
+            c.close()
 
 def geojson_export():
     try:
@@ -1365,11 +1407,18 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
-            kind = path_only.split("/")[-1]
+            kind = path_only[len("/api/export/"):]
             if kind == "geojson":
                 self._send(200, geojson_export(), "application/geo+json")
-            elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+            elif kind in EXPORT_TABLES:
+                q = parse_qs(urlparse(self.path).query)
+                fmt = (q.get("format", ["csv"])[0] or "csv").lower()
+                if fmt == "jsonl":
+                    self._send(200, jsonl_export(kind), "application/x-ndjson; charset=utf-8")
+                elif fmt == "csv":
+                    self._send(200, csv_export(kind), "text/csv; charset=utf-8")
+                else:
+                    self._send(400, json.dumps({"ok": False, "err": "unsupported format"}))
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -1385,14 +1434,15 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
                     try:
-                        m = json.load(open(os.path.join(base, d, "manifest.json")))
+                        with open(os.path.join(base, d, "manifest.json"), encoding="utf-8") as mf:
+                            m = json.load(mf)
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
@@ -1409,8 +1459,9 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
-                self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
+                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+                with open(fp, "rb") as ef:
+                    self._send(200, ef.read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
