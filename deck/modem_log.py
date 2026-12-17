@@ -22,13 +22,12 @@
 # Output: /data/local/modem.jsonl (chroot view; host path
 #   /data/local/linux/data/local/modem.jsonl; symlinked at /data/local/modem.jsonl
 #   for adb pull without chroot) + rf.db events(src='modem_log') for change lines.
-# Cadence: 30 s snapshots + event-driven change lines. Single instance: /tmp lockfile.
-import fcntl, json, os, sqlite3, struct, sys, time
+# Cadence: 30 s snapshots + event-driven change lines. Single instance: /root/deck/run lockfile.
+import json, os, sqlite3, struct, sys, time
 
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
 OUT = "/data/local/modem.jsonl"
-LOCK = "/tmp/modem_log.lock"
 STATE_F = "/root/deck/modem_log_state.json"
 RFDB = "/root/deck/rf.db"
 EDGE = "/data/adb/edge-core"
@@ -36,7 +35,10 @@ LOG_RRC_OTA, LOG_PHY_SERING = 0xB0C0, 0xB112
 PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
-sys.path.insert(0, "/root/deck")
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import daemon_util
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
@@ -225,14 +227,7 @@ def emit(fh, rec):
     fh.flush()
 
 def main():
-    lf = open(LOCK, "w")
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
+    lf = daemon_util.acquire_lock("modem_log")
 
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})
@@ -361,9 +356,7 @@ def main():
 
         # state save
         try:
-            tmp = STATE_F + ".tmp"
-            json.dump(state, open(tmp, "w"))
-            os.replace(tmp, STATE_F)
+            daemon_util.atomic_write_json(STATE_F, state)
         except Exception:
             pass
 

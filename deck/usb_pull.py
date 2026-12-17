@@ -1,9 +1,14 @@
-import json, os, re, subprocess, time, urllib.request
+import json, os, re, subprocess, sys, time, urllib.request
+
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import daemon_util
 
 BASE = "http://127.0.0.1:8099/"          # adb-reversed i9 http.server
 OUT = "/root/deck/lte/usb_ring"
+STATE_F = "/data/adb/edge-core/usb_pull_state.json"
 CAP = 250 * 1024 * 1024
-os.makedirs(OUT, exist_ok=True)
 
 def listing():
     try:
@@ -37,11 +42,21 @@ def sync():
         if tot > CAP:
             try: os.unlink(p)
             except OSError: pass
-    with open("/data/adb/edge-core/usb_pull_state.json", "w") as f:
-        json.dump({"ts": time.strftime("%FT%T%z"), "pulled": got,
-                   "files": len(os.listdir(OUT))}, f)
+    daemon_util.atomic_write_json(
+        STATE_F,
+        {"ts": time.strftime("%FT%T%z"), "pulled": got,
+         "files": len(os.listdir(OUT))},
+    )
     return got
 
-while True:
-    sync()
-    time.sleep(45)
+
+def main():
+    _lock = daemon_util.acquire_lock("usb_pull")
+    os.makedirs(OUT, exist_ok=True)
+    while True:
+        sync()
+        time.sleep(45)
+
+
+if __name__ == "__main__":
+    main()

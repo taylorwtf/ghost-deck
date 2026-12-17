@@ -5,9 +5,11 @@
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+for p in ("/root/deck/pylibs", _DECK_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
+import daemon_util
 
 RING = "/root/deck/lte/ring"
 
@@ -215,9 +217,7 @@ def load_state():
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    json.dump(st, open(tmp, "w"))
-    os.replace(tmp, STATE_F)
+    daemon_util.atomic_write_json(STATE_F, st)
 
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
@@ -339,11 +339,12 @@ def decode_once():
                               phy_samples[::step][-240:])
                 c.commit(); c.close()
                 tail = phy_samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                           "last_rssi": phy_samples[-1][1],
-                           "n": len(phy_samples)}, open(tmp, "w"))
-                os.replace(tmp, PHY_F)
+                daemon_util.atomic_write_json(
+                    PHY_F,
+                    {"ts": time.time(), "vals": [v for _, v in tail],
+                     "last_rssi": phy_samples[-1][1],
+                     "n": len(phy_samples)},
+                )
             except Exception:
                 pass
         if mibs or pages:
@@ -361,25 +362,24 @@ def decode_once():
                 pass
         if mibs:
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
-            os.replace(tmp, MIB_F)
+            daemon_util.atomic_write_json(
+                MIB_F,
+                {"ts": time.time(), "last": fp,
+                 "fps": [f for _, f in mibs][-20:]},
+            )
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
-            tmp = PAGE_F + ".tmp"
-            json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                      open(tmp, "w"))
-            os.replace(tmp, PAGE_F)
+            daemon_util.atomic_write_json(
+                PAGE_F,
+                {"ts": time.time(), "pages": pages, "recs": page_recs},
+            )
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
-            tmp = CELLS_F + ".tmp"
-            json.dump(list(known.values())[-200:], open(tmp, "w"))
-            os.replace(tmp, CELLS_F)
+            daemon_util.atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
         save_state(st)
@@ -411,9 +411,7 @@ def decode_once():
         pass  # nothing new decoded; keep prior decoded fields
     else:
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    json.dump(ls, open(tmp, "w"))
-    os.replace(tmp, LTE_STATE)
+    daemon_util.atomic_write_json(LTE_STATE, ls)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
@@ -424,6 +422,7 @@ def loop():
         time.sleep(120)
 
 if __name__ == "__main__":
+    _lock = daemon_util.acquire_lock("lte_decode")
     if "--once" in sys.argv:
         ensure_pycrate()
         decode_once()
