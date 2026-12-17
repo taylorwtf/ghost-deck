@@ -6,6 +6,9 @@ DECK_DIR="$CH/root/deck"
 LOG_DIR="$DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
 CHROOT_LOG="/root/deck/logs/deck.log"
+BRIDGE_HOST_DIR="${BRIDGE_HOST_DIR:-/data/adb/edge-core/host-bridge}"
+BRIDGE_CHROOT_DIR="$CH/run/host-bridge"
+BRIDGE_SCRIPT="${BRIDGE_SCRIPT:-$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)/host_bridge.sh}"
 TRUST_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
@@ -187,6 +190,46 @@ boot_log() {
   fi
 }
 
+verify_root_only_dir() {
+  _dir="$1"
+  _expected_uid="${2:-0}"
+  verify_trusted_dir "$_dir" "$_expected_uid" || return 1
+  _mode=$(get_mode "$_dir") || {
+    TRUST_ERR="failed to stat mode for directory $_dir"
+    return 1
+  }
+  if [ $(( (0$_mode) & 0077 )) -ne 0 ]; then
+    TRUST_ERR="directory $_dir has unsafe mode $_mode (expected 0700 root-only)"
+    return 1
+  fi
+  return 0
+}
+
+prep_bridge_dir() {
+  _host_dir="${1:-$BRIDGE_HOST_DIR}"
+  _chroot_dir="${2:-$BRIDGE_CHROOT_DIR}"
+  _expected_uid="${3:-0}"
+
+  for _d in "$_host_dir" "$_host_dir/requests" "$_host_dir/responses" "$_host_dir/snapshots" "$_chroot_dir"; do
+    if [ -L "$_d" ]; then
+      TRUST_ERR="bridge directory $_d is a symlink"
+      return 1
+    fi
+    if [ ! -d "$_d" ]; then
+      mkdir -p "$_d" 2>/dev/null || {
+        TRUST_ERR="failed to create bridge directory $_d"
+        return 1
+      }
+    fi
+    chmod 700 "$_d" 2>/dev/null || {
+      TRUST_ERR="failed to chmod 0700 on $_d"
+      return 1
+    }
+    verify_root_only_dir "$_d" "$_expected_uid" || return 1
+  done
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   verify_trusted_dir "$CH" 0 || return 1
@@ -195,6 +238,12 @@ prep() {
   grep -q " $CH/dev/pts " /proc/mounts 2>/dev/null || mount -t devpts devpts "$CH/dev/pts" 2>/dev/null
   mkdir -p "$CH/data/misc/wifi/sockets"
   grep -q "linux/data/misc/wifi/sockets" /proc/mounts 2>/dev/null || mount -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" 2>/dev/null
+  if prep_bridge_dir "$BRIDGE_HOST_DIR" "$BRIDGE_CHROOT_DIR" 0; then
+    grep -q " $BRIDGE_CHROOT_DIR " /proc/mounts 2>/dev/null || mount -o bind "$BRIDGE_HOST_DIR" "$BRIDGE_CHROOT_DIR" 2>/dev/null
+  else
+    boot_log "[BOOT] REFUSED host bridge dir: $TRUST_ERR"
+    return 1
+  fi
 }
 
 main_loop() {
@@ -203,7 +252,7 @@ main_loop() {
 
   prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
 
-  # --- supervise the deck watchdog ---
+  # --- supervise the host bridge and deck watchdog ---
   while true; do
     if ! verify_chroot_paths "$CH" 0; then
       printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
@@ -212,6 +261,19 @@ main_loop() {
     fi
 
     prep
+
+    if ! pgrep -f host_bridge.sh >/dev/null 2>&1; then
+      if verify_trusted_script "$BRIDGE_SCRIPT" 0; then
+        if prepare_host_log; then
+          BRIDGE_DIR="$BRIDGE_HOST_DIR" CH="$CH" setsid /system/bin/sh "$BRIDGE_SCRIPT" >> "$HOST_LOG" 2>&1 </dev/null &
+        else
+          BRIDGE_DIR="$BRIDGE_HOST_DIR" CH="$CH" setsid /system/bin/sh "$BRIDGE_SCRIPT" >/dev/null 2>&1 </dev/null &
+        fi
+        boot_log "[BOOT] host bridge (re)launched"
+      else
+        boot_log "[BOOT] REFUSED host_bridge.sh: $TRUST_ERR"
+      fi
+    fi
 
     if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
       if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then

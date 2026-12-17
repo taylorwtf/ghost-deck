@@ -272,5 +272,31 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# --- Host bridge directory (0700 root-only) and script checks ---
+BRIDGE_HOST_TEST="$TMPDIR_ROOT/bridge_host"
+BRIDGE_CHROOT_TEST="$FAKE_CH/run/host-bridge"
+assert_pass "boot/99-deck.sh prep_bridge_dir creates 0700 bridge dirs" \
+  prep_bridge_dir "$BRIDGE_HOST_TEST" "$BRIDGE_CHROOT_TEST" "$CURRENT_UID"
+
+chmod 755 "$BRIDGE_HOST_TEST"
+assert_fail "boot/99-deck.sh verify_root_only_dir rejects 0755 bridge dir" \
+  verify_root_only_dir "$BRIDGE_HOST_TEST" "$CURRENT_UID"
+chmod 700 "$BRIDGE_HOST_TEST"
+
+SYM_BRIDGE="$TMPDIR_ROOT/sym_bridge"
+ln -s "$BRIDGE_HOST_TEST" "$SYM_BRIDGE"
+assert_fail "boot/99-deck.sh prep_bridge_dir rejects symlinked bridge dir" \
+  prep_bridge_dir "$SYM_BRIDGE" "$BRIDGE_CHROOT_TEST" "$CURRENT_UID"
+
+BRIDGE_SCRIPT_COPY="$GOOD_DIR/host_bridge.sh"
+cp "$REPO_ROOT/boot/host_bridge.sh" "$BRIDGE_SCRIPT_COPY"
+chmod 700 "$BRIDGE_SCRIPT_COPY"
+assert_pass "boot/99-deck.sh verify_trusted_script accepts 0700 host_bridge.sh" \
+  verify_trusted_script "$BRIDGE_SCRIPT_COPY" "$CURRENT_UID"
+
+chmod 777 "$BRIDGE_SCRIPT_COPY"
+assert_fail "boot/99-deck.sh verify_trusted_script rejects world-writable host_bridge.sh" \
+  verify_trusted_script "$BRIDGE_SCRIPT_COPY" "$CURRENT_UID"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

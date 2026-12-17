@@ -16,10 +16,11 @@
 #      /api/export/gnss + /api/export/geojson (fixes only; no synthetic rows).
 #      sats/cn0 are NOT exposed by dumpsys on this build => NULL, not invented.
 #
-# Output: /data/local/gnss.jsonl (chroot view; host path
-#   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
-#   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
-import fcntl, json, os, re, sqlite3, subprocess, sys, time
+# Output: /data/local/gnss.jsonl (chroot view; host bridge publishes location
+#   snapshots into /run/host-bridge/snapshots/location.json).
+#   Cadence 10 s. Single instance: /tmp lockfile.
+import fcntl, json, os, re, sqlite3, sys, time
+import host_bridge_client
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -27,16 +28,11 @@ LOCK = "/tmp/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
 
-def dumpsys_location():
-    for cmd in (["/system/bin/dumpsys", "location"],
-                ["/system/bin/sh", "-c", "PATH=/system/bin:$PATH dumpsys location"]):
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-            if r.returncode == 0 and r.stdout:
-                return r.stdout
-        except Exception:
-            continue
-    return ""
+def read_location_snapshot():
+    snap, status = host_bridge_client.read_snapshot("location")
+    if snap is None:
+        return "", status
+    return str(snap.get("raw") or ""), "LIVE"
 
 def num(pat, s):
     m = re.search(pat, s)
@@ -96,6 +92,40 @@ def emit(fh, rec):
     fh.write(json.dumps(rec, sort_keys=True) + "\n")
     fh.flush()
 
+def poll_once(fh, state, now=None):
+    t0 = time.time() if now is None else now
+    raw, status = read_location_snapshot()
+    if status != "LIVE":
+        emit(fh, {"ts": t0, "type": "standby", "status": "STANDBY", "fix": 0,
+                  "src": "host_bridge", "reason": status})
+        state["n_standby"] = state.get("n_standby", 0) + 1
+        return "STANDBY"
+    fixes = parse_fixes(raw)
+    if fixes:
+        best = {}
+        for f in fixes:
+            p = f.get("provider") or "?"
+            best[p] = f
+        for p, f in best.items():
+            key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
+                   f.get("speed_mps"), f.get("reported_time"))
+            if key != state.get("last_fix_key") or t0 - state.get("last_fix_emit", 0.0) >= 60:
+                rec = {"ts": t0, "type": "fix", "fix": 1, "src": "host_bridge",
+                       "provider": p, "reported_time": f.get("reported_time"),
+                       "lat": f.get("lat"), "lon": f.get("lon"),
+                       "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                       "accuracy_m": f.get("accuracy_m"),
+                       "sats": None, "cn0": None}
+                emit(fh, rec)
+                if db_insert_fix(t0, f):
+                    state["n_fix"] = state.get("n_fix", 0) + 1
+                state["last_fix_key"] = key
+                state["last_fix_emit"] = t0
+        return "FIX"
+    emit(fh, {"ts": t0, "type": "nofix", "fix": 0, "src": "host_bridge"})
+    state["n_nofix"] = state.get("n_nofix", 0) + 1
+    return "NO_FIX"
+
 def main():
     lf = open(LOCK, "w")
     try:
@@ -109,52 +139,28 @@ def main():
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     fh = open(OUT, "a")
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
-              "source": "dumpsys_location",
+              "source": "host_bridge",
               "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
                          "engine delivered 0 fixes in 23+ h; no qmux_gps/NMEA path. "
-                         "NO_FIX rows until a fix appears; fixes also go to rf.db gnss "
+                         "NO_FIX rows until a fix appears; STANDBY when host bridge "
+                         "snapshot is missing or stale; fixes also go to rf.db gnss "
                          "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
                          "(not exposed by dumpsys on this build)."})
 
-    last_fix_key = None
-    last_fix_emit = 0.0
-    n_fix = n_nofix = cycles = 0
+    state = {"last_fix_key": None, "last_fix_emit": 0.0, "n_fix": 0, "n_nofix": 0, "n_standby": 0}
+    cycles = 0
     last_hb = time.time()
     while True:
         t0 = time.time()
         try:
-            fixes = parse_fixes(dumpsys_location())
-            if fixes:
-                # pick the freshest entry per provider; emit on change or >=60 s keepalive
-                best = {}
-                for f in fixes:
-                    p = f.get("provider") or "?"
-                    best[p] = f
-                for p, f in best.items():
-                    key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
-                           f.get("speed_mps"), f.get("reported_time"))
-                    if key != last_fix_key or t0 - last_fix_emit >= 60:
-                        rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
-                               "provider": p, "reported_time": f.get("reported_time"),
-                               "lat": f.get("lat"), "lon": f.get("lon"),
-                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
-                               "accuracy_m": f.get("accuracy_m"),
-                               "sats": None, "cn0": None}
-                        emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
-                        last_fix_key = key
-                        last_fix_emit = t0
-            else:
-                emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                n_nofix += 1
+            poll_once(fh, state, now=t0)
         except Exception as e:
             print("[gnss_log] cycle error: %r" % e, flush=True)
 
         cycles += 1
         if time.time() - last_hb >= HEARTBEAT_S:
-            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
-                  % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d standby=%d"
+                  % (os.getpid(), cycles, state["n_fix"], state["n_nofix"], state["n_standby"]), flush=True)
             last_hb = time.time()
 
         dt = time.time() - t0

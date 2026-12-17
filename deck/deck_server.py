@@ -6,6 +6,7 @@ from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+import host_bridge_client
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -210,13 +211,13 @@ def wifi():
             if len(nums) >= 3:
                 return {"link": float(nums[0]), "rssi": float(nums[1])}
     except Exception: pass
-    # ns fallback: binder path works everywhere
-    try:
-        out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
-        m = re.search(r"rssi\[(-?\d+)\]", out) or re.search(r"\blevel:\s*(-?\d+),", out) or re.search(r"Level:\s*(-?\d+)", out)
-        if m: return {"link": None, "rssi": int(m.group(1))}
-    except Exception: pass
-    return {}
+    snap, status = host_bridge_client.read_snapshot("wifi")
+    if snap is not None:
+        rssi = snap.get("rssi")
+        if rssi is not None:
+            return {"link": None, "rssi": int(rssi), "src": "host_bridge"}
+        return {"link": None, "rssi": None, "status": "STANDBY", "reason": "no_rssi"}
+    return {"link": None, "rssi": None, "status": "STANDBY", "reason": status}
 
 def ips():
     try:
@@ -295,7 +296,7 @@ def field_prov():
                 d["nofix_n"] += 1; d["streak"] += 1
     except Exception:
         pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
+    try: d["ring_n"] = sum(1 for _ in open("/root/deck/lte/ring_manifest.txt"))
     except Exception:
         try:
             c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
@@ -505,25 +506,27 @@ def do_action(p, auth_token=None):
         evt("CTRL", f"brightness -> {v}/{mx}")
         return {"ok": True, "v": v}
     if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        val = "off" if p.get("value") == "off" else "on"
+        res = host_bridge_client.enqueue_action("guard_toggle", {"value": val}, wait=True, timeout=12.0)
+        if res.get("ok"):
+            evt("CTRL", f"guard {val.upper()}")
+        else:
+            evt("CTRL", f"guard_toggle STANDBY: {res.get('err')}")
+        return res
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        res = host_bridge_client.enqueue_action("restart_chroot", wait=False)
+        if res.get("ok"):
+            evt("CTRL", "chroot+sshd restart queued")
+        else:
+            evt("CTRL", f"restart_chroot STANDBY: {res.get('err')}")
+        return res
     if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
-        evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        res = host_bridge_client.enqueue_action("reload_kiosk", wait=False)
+        if res.get("ok"):
+            evt("CTRL", "kiosk reload queued")
+        else:
+            evt("CTRL", f"reload_kiosk STANDBY: {res.get('err')}")
+        return res
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
@@ -564,20 +567,13 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
-        # idempotently add lte_decode loop launch to module service.sh
-        try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        # idempotently add lte_decode loop launch to module service.sh via host bridge
+        res = host_bridge_client.enqueue_action("persist_decode", wait=True, timeout=10.0)
+        if res.get("ok") and res.get("updated"):
+            evt("CTRL", "service.sh updated: lte_decode boot-launch added")
+        elif not res.get("ok"):
+            evt("CTRL", f"persist_decode STANDBY: {res.get('err')}")
+        return res
     if a == "selfpull":
         import urllib.request
         out = []
@@ -1588,10 +1584,7 @@ class H(BaseHTTPRequestHandler):
 LAST_KIOSK_TS = [0.0]
 
 def kiosk_watch_loop():
-    # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
-    env = dict(os.environ)
-    env["PATH"] = "/system/bin:" + env.get("PATH", "")
+    # hot-reload on index change; freeze detect via host bridge
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:
@@ -1605,13 +1598,11 @@ def kiosk_watch_loop():
                 need = True
                 evt("KIOSK", "auto-restart (silent 5m)")
             if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
-                LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
+                res = host_bridge_client.enqueue_action("kiosk_recover", wait=False)
+                if res.get("ok"):
+                    LAST_KIOSK_TS[0] = time.time()
+                else:
+                    evt("KIOSK", f"kiosk_recover STANDBY: {res.get('err')}")
         except Exception as e:
             evt("KIOSK", f"watch err: {e}")
         last = m

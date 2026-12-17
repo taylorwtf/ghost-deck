@@ -2,23 +2,13 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import glob, json, os, socket, sqlite3, sys, threading, time
+import host_bridge_client
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/local/tmp/rf_state.json"
-
-def ensure_socks_mount():
-    # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = b"/data/misc/wifi/sockets"
-        dst = b"/data/local/linux/data/misc/wifi/sockets"
-        os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
-        libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
-    except Exception:
-        pass
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -85,33 +75,21 @@ def wpa(cmd):
         except OSError: pass
 
 def dumpsys_bss():
-    # fallback when wpa_ctrl is unreachable: parse the framework scan table
-    try:
-        out = subprocess.run(
-            ["/system/bin/sh", "-c", "dumpsys wifi"],
-            capture_output=True, timeout=15).stdout.decode("utf8", "replace")
-    except Exception:
-        return []
+    # fallback when wpa_ctrl is unreachable: read fresh host bridge Wi-Fi snapshot
+    snap, status = host_bridge_client.read_snapshot("wifi")
+    if snap is None:
+        return [], status
     rows = []
-    started = False
-    for ln in out.splitlines():
-        if ln.strip().startswith("BSSID"):
-            started = True
-            continue
-        if not started:
-            continue
-        p = ln.split()
-        if len(p) < 5 or ":" not in p[0]:
-            if rows:
-                break
-            continue
+    for item in snap.get("bss") or []:
         try:
-            mhz = int(p[1]); rssi = int(p[2])
-        except ValueError:
+            bssid = str(item["bssid"])
+            mhz = int(item["mhz"])
+            rssi = int(item["rssi"])
+            ssid = str(item.get("ssid") or "<hidden>")
+            rows.append((bssid, mhz, rssi, ssid))
+        except Exception:
             continue
-        ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
-        rows.append((p[0], mhz, rssi, ssid))
-    return rows
+    return rows, "LIVE"
 
 HIST_T = {}
 def hist_add(db, key, v, now):
@@ -123,9 +101,14 @@ def hist_add(db, key, v, now):
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
-        rows = dumpsys_bss()
+        rows, bridge_status = dumpsys_bss()
+        if bridge_status != "LIVE":
+            st["wifi"] = "STANDBY"
+            st["wifi_src"] = bridge_status
+            return
         if not rows:
-            st["wifi"] = "STANDBY_CTRL_" + r[:20]
+            st["wifi"] = "STANDBY"
+            st["wifi_src"] = "host_bridge_empty"
             return
         now = time.time()
         n = 0
@@ -152,7 +135,7 @@ def wifi_poll(db, oui, st):
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
-        st["wifi_src"] = "dumpsys"
+        st["wifi_src"] = "host_bridge"
         return
     lines = r.splitlines()[1:]
     now = time.time()
@@ -238,12 +221,9 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     while True:
         t0 = time.time()
-        if not os.path.exists(SOCK):
-            ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
         wifi_poll(db, oui, st)
         usb_poll(db, st)
