@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, http.client, ipaddress, json, os, queue, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,12 +30,154 @@ def _is_loopback(addr):
         return False
 
 
+_HA_TOKEN_LOCK = threading.Lock()
+_HA_TOKEN_CACHE = {"key": None, "value": ""}
+
+
 def _read_ha_token():
+    path = HA_TOKEN_FILE
     try:
-        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
+        st = os.stat(path)
     except OSError:
+        with _HA_TOKEN_LOCK:
+            _HA_TOKEN_CACHE["key"] = None
+            _HA_TOKEN_CACHE["value"] = ""
         return ""
+    cache_key = (path, st.st_mtime_ns, st.st_size)
+    with _HA_TOKEN_LOCK:
+        if _HA_TOKEN_CACHE["key"] == cache_key:
+            return _HA_TOKEN_CACHE["value"]
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+        except OSError:
+            _HA_TOKEN_CACHE["key"] = None
+            _HA_TOKEN_CACHE["value"] = ""
+            return ""
+        _HA_TOKEN_CACHE["key"] = cache_key
+        _HA_TOKEN_CACHE["value"] = val
+        return val
+
+
+_HA_RETRY_ERRORS = (
+    http.client.RemoteDisconnected,
+    BrokenPipeError,
+    ConnectionResetError,
+    http.client.CannotSendRequest,
+    http.client.BadStatusLine,
+)
+
+
+class _HAConnectionPool:
+    """Thread-safe keep-alive HTTP/HTTPS connection pool keyed by (scheme, host, port)."""
+
+    def __init__(self, max_per_key=8, idle_ttl=30.0, timeout=10.0):
+        self._max_per_key = max_per_key
+        self._idle_ttl = idle_ttl
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._pools = {}
+
+    def _get_queue(self, key):
+        with self._lock:
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self._max_per_key)
+                self._pools[key] = q
+            return q
+
+    def _make_conn(self, scheme, host, port):
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self._timeout)
+        if scheme == "http":
+            return http.client.HTTPConnection(host, port, timeout=self._timeout)
+        raise ValueError(f"Unsupported HA_URL scheme: {scheme!r}")
+
+    @staticmethod
+    def _close_quietly(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _acquire(self, key):
+        scheme, host, port = key
+        q = self._get_queue(key)
+        now = time.monotonic()
+        while True:
+            try:
+                conn, last_used = q.get_nowait()
+            except queue.Empty:
+                return self._make_conn(scheme, host, port), False
+            if conn.sock is None or (now - last_used) > self._idle_ttl:
+                self._close_quietly(conn)
+                continue
+            return conn, True
+
+    def _release(self, key, conn):
+        if conn.sock is None:
+            self._close_quietly(conn)
+            return
+        q = self._get_queue(key)
+        try:
+            q.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            self._close_quietly(conn)
+
+    def request(self, ha_url, method, path, body=None, headers=None):
+        parsed = urlparse(ha_url)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid HA_URL: {ha_url!r}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key = (scheme, host, port)
+        base_path = parsed.path.rstrip("/")
+        target_path = base_path + path
+        req_headers = dict(headers or {})
+        req_headers.setdefault("Connection", "keep-alive")
+        send_body = b"" if (body is None and method in ("POST", "PUT", "PATCH")) else body
+
+        conn, reused = self._acquire(key)
+        for attempt in range(2):
+            try:
+                conn.request(method, target_path, body=send_body, headers=req_headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                status = resp.status
+                ctype = resp.getheader("Content-Type", "application/json")
+                will_close = resp.will_close
+            except _HA_RETRY_ERRORS:
+                self._close_quietly(conn)
+                if reused and attempt == 0:
+                    conn = self._make_conn(scheme, host, port)
+                    reused = False
+                    continue
+                raise
+            except Exception:
+                self._close_quietly(conn)
+                raise
+
+            if will_close:
+                self._close_quietly(conn)
+            else:
+                self._release(key, conn)
+            return status, data, ctype
+
+    def close_all(self):
+        with self._lock:
+            queues = list(self._pools.values())
+            self._pools.clear()
+        for q in queues:
+            while True:
+                try:
+                    conn, _ = q.get_nowait()
+                except queue.Empty:
+                    break
+                self._close_quietly(conn)
+
+
+_HA_POOL = _HAConnectionPool()
 
 
 DEFAULT_BIND_HOST = "127.0.0.1"
@@ -1076,7 +1218,6 @@ class H(BaseHTTPRequestHandler):
         )
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
         if not self._is_ha_authorized():
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
             return
@@ -1084,16 +1225,15 @@ class H(BaseHTTPRequestHandler):
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
-        hdrs = {"Authorization": f"Bearer {tok}"}
-        if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
-        req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
+        hdrs = {"Authorization": f"Bearer {tok}", "Connection": "keep-alive"}
+        if self.headers.get("Content-Type"):
+            hdrs["Content-Type"] = self.headers["Content-Type"]
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
-        except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            status, data, ctype = _HA_POOL.request(
+                HA_URL, self.command, self.path[4:], body=body, headers=hdrs
+            )
+            self._send(status, data, ctype)
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass

@@ -795,13 +795,136 @@ class MapCore {
       return false;
     }
   }
-  async turnOn(e, pct, kelvinV, colorV) {
-    if (pct <= 0) return this.call("turn_off", { entity_id: e });
+  _turnOnCmd(e, pct, kelvinV, colorV) {
+    if (pct <= 0) return { svc: "turn_off", data: { entity_id: e } };
     const d = { entity_id: e, brightness: Math.max(1, Math.round(pct * 2.55)) };
     if (kelvinV && this.canTemp(e)) d.kelvin = kelvinV;
     if (colorV && this.canColor(e)) d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
-    return this.call("turn_on", d);
+    return { svc: "turn_on", data: d };
+  }
+  async turnOn(e, pct, kelvinV, colorV) {
+    const cmd = this._turnOnCmd(e, pct, kelvinV, colorV);
+    return this.call(cmd.svc, cmd.data);
+  }
+  async callBatch(cmds, opts) {
+    const list = (cmds || []).filter((c) => c && c.data && c.data.entity_id);
+    const forceRefresh = !!(opts && opts.forceRefresh);
+    if (!list.length) {
+      if (forceRefresh && this.ha && !this.ha.sim) {
+        try {
+          if (this.ha.refreshAll) await this.ha.refreshAll();
+          else if (this.ha.refresh) await this.ha.refresh();
+        } catch (e) {
+        }
+        this.paintEntity();
+        this.paintTray();
+        this.paintChips();
+      }
+      return true;
+    }
+    let lastEid = null;
+    for (let i = 0; i < list.length; i++) {
+      const eid = list[i].data.entity_id;
+      lastEid = eid;
+      if (this.anims.has(eid)) this.stopAnim(eid);
+    }
+    if (!this.ha || this.ha.sim) {
+      for (let i = 0; i < list.length; i++) {
+        const svc = list[i].svc;
+        const data = list[i].data;
+        const eid = data.entity_id;
+        const s = this.states[eid] || (this.states[eid] = { entity_id: eid, state: "off", attributes: {} });
+        if (svc === "turn_on") {
+          s.state = "on";
+          s.attributes.brightness = data.brightness == null ? s.attributes.brightness || 200 : data.brightness;
+        }
+        if (svc === "turn_on" && data.hs_color) s.attributes.hs_color = data.hs_color;
+        if (svc === "turn_off") {
+          s.state = "off";
+          delete s.attributes.brightness;
+        }
+      }
+      this.paintEntity(lastEid);
+      this.paintTray();
+      this.paintChips();
+      return true;
+    }
+    const groupMap = {};
+    const groups = [];
+    for (let i = 0; i < list.length; i++) {
+      const svc = list[i].svc;
+      const d = list[i].data;
+      const eid = d.entity_id;
+      const dom = eid.split(".")[0];
+      const payload = {};
+      if (d.brightness !== undefined) payload.brightness = d.brightness;
+      if (d.kelvin !== undefined) payload.kelvin = d.kelvin;
+      if (d.hs_color !== undefined) payload.hs_color = d.hs_color;
+      if (d.transition !== undefined) payload.transition = d.transition;
+      const extraKeys = Object.keys(d).filter((k) => k !== "entity_id" && k !== "brightness" && k !== "kelvin" && k !== "hs_color" && k !== "transition").sort();
+      for (let j = 0; j < extraKeys.length; j++) payload[extraKeys[j]] = d[extraKeys[j]];
+      const key = dom + "\0" + svc + "\0" + JSON.stringify(payload);
+      let grp = groupMap[key];
+      if (!grp) {
+        grp = { dom, svc, payload, ids: [] };
+        groupMap[key] = grp;
+        groups.push(grp);
+      }
+      if (grp.ids.indexOf(eid) < 0) grp.ids.push(eid);
+    }
+    const results = await Promise.all(groups.map((grp) => {
+      const body = Object.assign({ entity_id: grp.ids.slice() }, grp.payload);
+      return Promise.resolve().then(() => this.ha.callService(grp.dom, grp.svc, body)).then(
+        (res) => ({ ok: true, grp, res }),
+        (e) => {
+          const label = grp.ids.length === 1 ? this.nameFor(grp.ids[0]) : grp.ids.length + " lamps";
+          this.toast(label + ": " + (e && e.message || e), true);
+          return { ok: false, grp, err: e };
+        }
+      );
+    }));
+    const applied = {};
+    let okCount = 0;
+    let missingState = forceRefresh;
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (!r.ok) continue;
+      okCount++;
+      if (Array.isArray(r.res)) {
+        for (let j = 0; j < r.res.length; j++) {
+          const st = r.res[j];
+          if (st && st.entity_id && typeof st.state === "string") {
+            this.states[st.entity_id] = st;
+            applied[st.entity_id] = true;
+          }
+        }
+      }
+    }
+    if (!missingState && okCount > 0) {
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (!r.ok) continue;
+        for (let j = 0; j < r.grp.ids.length; j++) {
+          if (!applied[r.grp.ids[j]]) {
+            missingState = true;
+            break;
+          }
+        }
+        if (missingState) break;
+      }
+    }
+    if (missingState && (okCount > 0 || forceRefresh)) {
+      try {
+        if (this.ha.refreshAll) await this.ha.refreshAll();
+        else if (this.ha.refresh) await this.ha.refresh();
+      } catch (e) {
+      }
+    }
+    this.paintEntity(lastEid);
+    this.paintTray();
+    this.paintChips();
+    return okCount === groups.length;
   }
   /* Paint the two bars + swatch selection from sheetH/sheetS. Kept separate from
      pickHs because opening a sheet must never send a command. */
@@ -849,10 +972,8 @@ class MapCore {
     const list = all.filter((e) => this.live(e) && !this.unreachable(e));
     const skipped = all.length - list.length;
     if (!list.length) return this.toast("no controllable lamps in " + r.name, true);
-    for (const e of list) {
-      if (what === "off") await this.call("turn_off", { entity_id: e });
-      else await this.turnOn(e, pct);
-    }
+    const cmds = list.map((e) => what === "off" ? { svc: "turn_off", data: { entity_id: e } } : this._turnOnCmd(e, pct));
+    await this.callBatch(cmds);
     this.toast(r.name + " \xB7 " + (what === "off" ? "off" : pct + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
   }
   async runScene(sc) {
@@ -862,13 +983,18 @@ class MapCore {
     const fading = [];
     for (const id in scripts) {
       const r = this.L.rooms.find((x) => x.id === id);
+      if (!this.ha || this.ha.sim) {
+        fading.push(r ? r.name : id);
+        continue;
+      }
       try {
         await this.ha.callService("script", scripts[id], {});
         fading.push(r ? r.name : id);
       } catch (e) {
-        this.toast("script " + scripts[id] + " failed: " + e.message, true);
+        this.toast("script " + scripts[id] + " failed: " + (e && e.message || e), true);
       }
     }
+    const cmds = [];
     for (const id in rooms) {
       const pct = rooms[id];
       for (const l of this.roomLights(id)) {
@@ -878,12 +1004,15 @@ class MapCore {
         }
         if (!pct) {
           off++;
-          await this.call("turn_off", { entity_id: l.e });
+          cmds.push({ svc: "turn_off", data: { entity_id: l.e } });
         } else {
           on++;
-          await this.turnOn(l.e, pct);
+          cmds.push(this._turnOnCmd(l.e, pct));
         }
       }
+    }
+    if (cmds.length || fading.length) {
+      await this.callBatch(cmds, { forceRefresh: fading.length > 0 });
     }
     this.toast(sc.name + " \xB7 " + on + " on / " + off + " off" + (skip ? " / " + skip + " unreachable skipped" : "") + (fading.length ? " / " + fading.join(",") + " fading out over 30 min" : "") + " \xB7 untouched rooms left alone");
   }
@@ -1809,7 +1938,7 @@ class MapCore {
       const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
       const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
       if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-      for (const l of onList) await this.call("turn_off", { entity_id: l.e });
+      await this.callBatch(onList.map((l) => ({ svc: "turn_off", data: { entity_id: l.e } })));
       this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
     };
     this.el("#bEdit").onclick = () => this.setEdit(true);
@@ -2166,13 +2295,22 @@ class RestBridge {
     }
   }
   async refresh(eid) {
+    if (!eid) return this.refreshAll();
     try {
       const s = await this.api("/api/states/" + eid);
       this.core.states[eid] = s;
     } catch (e) {
-      const st = await this.api("/api/states");
-      this.core.states = {};
-      st.forEach((s) => this.core.states[s.entity_id] = s);
+      return this.refreshAll();
+    }
+  }
+  async refreshAll() {
+    const st = await this.api("/api/states");
+    if (Array.isArray(st)) {
+      const map = {};
+      st.forEach((s) => {
+        if (s && s.entity_id) map[s.entity_id] = s;
+      });
+      this.core.states = map;
     }
   }
   callService(dom, svc, data) {
