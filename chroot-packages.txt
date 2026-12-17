@@ -1,0 +1,31 @@
+# Ubuntu 22.04 arm64 chroot apt packages required by ghost-deck runtime daemons
+# and boot/watchdog supervision scripts.
+#
+# Install inside a freshly provisioned Ubuntu 22.04 arm64 chroot:
+#   grep -Ev '^[[:space:]]*(#|$)' chroot-packages.txt | xargs apt-get install -y
+#
+# Chroot apt packages:
+#   python3         - /usr/bin/python3 runtime (with stdlib / sqlite3)
+#   python3-pip     - offline wheel installation (pip install --no-index --find-links)
+#   openssh-server  - /usr/sbin/sshd remote shell on :2222 (boot/99-deck.sh)
+#   procps          - pgrep / pkill process supervision (boot/99-deck.sh, deck_watchdog.sh)
+#   util-linux      - setsid / mount / chroot session & mount tools
+#   iproute2        - ip link/addr management (rndis_keep.py, rndis_keep.sh)
+#   net-tools       - netstat listener checks (boot/stage2-service.sh)
+#   coreutils       - /bin/date, stat, chmod, chown, mkdir, sleep
+python3
+python3-pip
+openssh-server
+procps
+util-linux
+iproute2
+net-tools
+coreutils
+
+# Required Android host binaries (provided by LineageOS 18.1 /system/bin;
+# NOT installed via apt in the chroot):
+#   /system/bin/dumpsys  - wifi, BLE, battery, and telephony telemetry
+#   /system/bin/am       - kiosk activity launch (com.local.deckkiosk/.MainActivity)
+#   /system/bin/tinycap  - push-to-talk audio capture (deck/talk_ptt.py)
+#   /system/bin/input    - display wake / input events
+#   /system/bin/wm       - display geometry / window manager queries

@@ -50,9 +50,38 @@ the pristine base):
 3. `/etc` — replace the broken `etc -> usr/etc` symlink with the real tree
    (passwd, group, shadow, ssh host keys, sshd_config).
 
-Tar format notes: macOS bsdtar does not support `--format=gnu`; default
-format works if symlink targets are <100 chars (ustar). Push tarballs to
-`/data/local/tmp` — `/data/media/0` is not writable for adb push under su.
+### Reproducible packages and offline deployment
+
+Do not install packages ad-hoc or copy `deck/` wholesale (which ships 28 MB of
+desktop `adb` binaries under `deck/lte/qcsuper/src/qcsuper/inputs/external/`
+and skips trust-check permissions). Use the root manifests and deploy script:
+
+1. **Chroot system packages (`chroot-packages.txt`)**: install the listed
+   Ubuntu 22.04 arm64 apt packages inside the chroot (`python3`, `python3-pip`,
+   `openssh-server`, `procps`, `util-linux`, `iproute2`, `net-tools`,
+   `coreutils`). `chroot-packages.txt` also documents the required Android host
+   binaries (`/system/bin/dumpsys`, `/system/bin/am`, `/system/bin/tinycap`,
+   `/system/bin/input`, `/system/bin/wm`).
+2. **Offline Python wheelhouse (`requirements.txt`)**: pre-download pinned
+   wheels (`crcmod`, `pycrate`, `pyserial`, `pyusb`) on a workstation:
+   `pip download -r requirements.txt -d wheelhouse/`
+3. **Manifest-driven deploy (`deploy-manifest.txt` + `scripts/deploy.sh`)**:
+   - Dry-run archive check: `scripts/deploy.sh --dry-run`
+   - Full offline bootstrap: `scripts/deploy.sh --wheelhouse wheelhouse/`
+   - Routine code update: `scripts/deploy.sh`
+
+`scripts/deploy.sh` packages only allowlisted runtime files in POSIX `ustar`
+format, stages through `/data/local/tmp`, preserves device-local state files
+(`rf.db`, `ha_token`, `deck_token`, `xai.key`, `assets/active.json`), installs
+wheels inside the chroot with `pip install --no-index --find-links`, enforces
+`uid 0` ownership and non-group/world-writable modes (`0755` dirs/scripts,
+`0644` data, `0700` `/root/deck/logs`), and verifies `boot/99-deck.sh` and
+`deck/deck_watchdog.sh` trust checks.
+
+Tar format notes: macOS bsdtar does not support `--format=gnu`; `scripts/deploy.sh`
+uses `COPYFILE_DISABLE=1 tar --format=ustar` which works on both Linux and macOS
+if symlink targets are <100 chars (ustar). Push tarballs to `/data/local/tmp` —
+`/data/media/0` is not writable for adb push under su.
 
 ## Chroot runtime requirements (the part that kills naive restores)
 

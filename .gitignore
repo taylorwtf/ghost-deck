@@ -6,9 +6,12 @@ watchdog.json
 watchdog.json.tmp
 *.log
 modem_log_state.json
+modem_log_state.json.tmp
 talk_ptt.lock
 *.pyc
 __pycache__/
+logs/
+pylibs/
 
 # captures
 lte/ring/
@@ -17,7 +20,10 @@ ld_test_ring/
 *.pcap
 *.dlf
 
-# device-local state
+# device-local state & generated assets
 ha_token
 deck_token
+xai.key
 deck_server.log
+**/assets/active.json
+**/assets/grok_*.png

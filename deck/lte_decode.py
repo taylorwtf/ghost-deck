@@ -5,41 +5,22 @@
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 RING = "/root/deck/lte/ring"
 
 def ensure_pycrate():
     try:
-        import pycrate_lte  # noqa
+        import pycrate_lte  # noqa: F401
+        import pycrate_asn1dir  # noqa: F401
         return True
-    except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
+    except ImportError as exc:
+        print(
+            "[lte_decode] STANDBY: pycrate is not installed in the chroot Python "
+            f"environment ({exc}). Install pinned dependencies offline from "
+            "requirements.txt via scripts/deploy.sh --wheelhouse.",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
-    return False
 
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
@@ -417,15 +398,45 @@ def decode_once():
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
+def write_standby_state(reason="pycrate_missing"):
+    ls = {}
+    try:
+        with open(LTE_STATE) as fh:
+            ls = json.load(fh)
+    except Exception:
+        pass
+    ls.update({
+        "state": "STANDBY",
+        "standby_reason": reason,
+        "ts": time.strftime("%FT%T%z"),
+    })
+    try:
+        tmp = LTE_STATE + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(ls, fh)
+        os.replace(tmp, LTE_STATE)
+    except Exception as exc:
+        print(f"[lte_decode] failed to write STANDBY state: {exc}",
+              file=sys.stderr, flush=True)
+
 def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
+    ready = ensure_pycrate()
+    print("pycrate_ready:", ready, flush=True)
     while True:
+        if not ready:
+            write_standby_state("pycrate_missing")
+            time.sleep(120)
+            ready = ensure_pycrate()
+            continue
         decode_once()
         time.sleep(120)
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
-        ensure_pycrate()
-        decode_once()
+        if not ensure_pycrate():
+            write_standby_state("pycrate_missing")
+            print(json.dumps({"state": "STANDBY", "reason": "pycrate_missing"}))
+        else:
+            decode_once()
     else:
         loop()

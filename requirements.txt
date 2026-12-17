@@ -1,0 +1,12 @@
+# Pinned Python dependencies for the Ubuntu 22.04 arm64 chroot environment.
+# Compatible with deck/lte/qcsuper/pyproject.toml (crcmod>=1.7, pycrate>=0.7.0,
+# pyserial>=3.5, pyusb>=1.2.1), deck/lte/qcsuper/uv.lock, and deck/lte_decode.py.
+#
+# Build an offline wheelhouse on a workstation with internet access:
+#   pip download -r requirements.txt -d wheelhouse/
+# Install offline inside the chroot:
+#   python3 -m pip install --no-index --find-links=/tmp/wheelhouse -r requirements.txt
+crcmod==1.7
+pycrate==0.7.11
+pyserial==3.5
+pyusb==1.3.1

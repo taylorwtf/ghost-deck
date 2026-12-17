@@ -1,0 +1,93 @@
+# Curated runtime deploy allowlist consumed by scripts/deploy.sh.
+# Only files listed here are packaged into the POSIX ustar deployment archive.
+#
+# Explicitly excluded from device deployments:
+#   - deck/lte/qcsuper/src/qcsuper/inputs/external/  (28 MB desktop adb binaries)
+#   - deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/
+#   - deck/lte/qcsuper/src/qcsuper/inputs/adb_wsl2_bridge/
+#   - deck/lte/qcsuper/src/qcsuper/modules/wireshark_plugin/
+#   - deck/lte/qcsuper/src/qcsuper/tests/
+#   - deck/STAGE2_REPORT.md, deck/STAGE2_5_REPORT.md
+#   - Ad-hoc diagnostic scripts (atdrv*.py, census.py, db_inspect.py,
+#     diag_check.py, direct2.py, ld_test.py, lte_dm.py, lte_restart.py,
+#     rfdb.py, rs.sh, soak_sample.py)
+
+# Android boot hooks (/data/adb)
+boot/99-deck.sh
+boot/stage2-service.sh
+
+# Core sensing daemons & lifecycle supervision (/root/deck)
+deck/deck_server.py
+deck/rf_collector.py
+deck/rf_watchdog.py
+deck/lte_decode.py
+deck/modem_log.py
+deck/gnss_log.py
+deck/talk_ptt.py
+deck/usb_pull.py
+deck/sensor_daemon.py
+deck/deck_supervisor.py
+deck/deck_cycle.py
+deck/deck_watchdog.sh
+deck/launch_keep.sh
+deck/launch_loggers.sh
+deck/rndis_keep.py
+deck/rndis_keep.sh
+
+# Deck UI & offline static assets
+deck/index.html
+deck/map_es56.html
+deck/amap_es56.js
+deck/oui.txt
+deck/fonts/JetBrainsMono-Bold.woff2
+deck/fonts/JetBrainsMono-Regular.woff2
+deck/assets/operator_hud.png
+deck/assets/operator_rig.png
+deck/assets/operator_splash.mp4
+
+# LTE DIAG supervisor & vendored qcsuper runtime modules (no desktop binaries)
+deck/lte/lte_watch.py
+deck/lte/qcsuper/qcsuper.py
+deck/lte/qcsuper/pyproject.toml
+deck/lte/qcsuper/src/qcsuper/__init__.py
+deck/lte/qcsuper/src/qcsuper/__main__.py
+deck/lte/qcsuper/src/qcsuper/main.py
+deck/lte/qcsuper/src/qcsuper/inputs/_base_input.py
+deck/lte/qcsuper/src/qcsuper/inputs/_hdlc_mixin.py
+deck/lte/qcsuper/src/qcsuper/inputs/adb.py
+deck/lte/qcsuper/src/qcsuper/inputs/adb_wsl2.py
+deck/lte/qcsuper/src/qcsuper/inputs/dlf_read.py
+deck/lte/qcsuper/src/qcsuper/inputs/json_geo_read.py
+deck/lte/qcsuper/src/qcsuper/inputs/tcp_connector.py
+deck/lte/qcsuper/src/qcsuper/inputs/usb_modem_argparser.py
+deck/lte/qcsuper/src/qcsuper/inputs/usb_modem_pyserial.py
+deck/lte/qcsuper/src/qcsuper/inputs/usb_modem_pyusb.py
+deck/lte/qcsuper/src/qcsuper/inputs/usb_modem_pyusb_devfinder.py
+deck/lte/qcsuper/src/qcsuper/modules/_enable_log_mixin.py
+deck/lte/qcsuper/src/qcsuper/modules/_utils.py
+deck/lte/qcsuper/src/qcsuper/modules/cli.py
+deck/lte/qcsuper/src/qcsuper/modules/decoded_sibs_dump.py
+deck/lte/qcsuper/src/qcsuper/modules/dlf_dump.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/_base_efs_shell_command.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/cat.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/chmod.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/device_info.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/get.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/ln.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/ls.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/md5sum.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/mkdir.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/mv.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/put.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/rm.py
+deck/lte/qcsuper/src/qcsuper/modules/efs_shell_commands/stat.py
+deck/lte/qcsuper/src/qcsuper/modules/info.py
+deck/lte/qcsuper/src/qcsuper/modules/json_geo_dump.py
+deck/lte/qcsuper/src/qcsuper/modules/memory_dump.py
+deck/lte/qcsuper/src/qcsuper/modules/pcap_dump.py
+deck/lte/qcsuper/src/qcsuper/protocol/efs2.py
+deck/lte/qcsuper/src/qcsuper/protocol/gsmtap.py
+deck/lte/qcsuper/src/qcsuper/protocol/log_types.py
+deck/lte/qcsuper/src/qcsuper/protocol/messages.py
+deck/lte/qcsuper/src/qcsuper/protocol/subsystems.py

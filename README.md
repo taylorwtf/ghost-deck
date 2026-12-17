@@ -139,8 +139,16 @@ LineageOS 18.1 (Android 11) for TB-X704   +   Magisk 27.0 rooted boot image
 
 ### 2 — Build the chroot
 
-Provision an Ubuntu 22.04 arm64 rootfs at `/data/local/linux`. Three directories are required beyond
-a stock rootfs and are the classic restore failure point:
+Provision an Ubuntu 22.04 arm64 rootfs at `/data/local/linux` and install the required system
+packages listed in [`chroot-packages.txt`](chroot-packages.txt) (which also documents the required
+Android `/system/bin` host binaries):
+
+```sh
+# inside the Ubuntu 22.04 arm64 chroot
+grep -Ev '^[[:space:]]*(#|$)' chroot-packages.txt | xargs apt-get install -y
+```
+
+Three directories are required beyond a stock rootfs and are the classic restore failure point:
 
 ```
 usr/lib/aarch64-linux-gnu    # libc + dynamic loader
@@ -150,12 +158,31 @@ etc/                         # real directory: passwd, group, ssh host keys
 
 A backup that skips any of these produces a chroot where every dynamic binary fails silently.
 
-### 3 — Deploy
+### 3 — Deploy (offline-first, manifest-driven)
 
-```
-deck/                        ->  /root/deck                       (inside the chroot)
-boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
-boot/stage2-service.sh       ->  stage2 module service.sh
+Pinned Python dependencies live in [`requirements.txt`](requirements.txt) and the curated runtime
+file allowlist lives in [`deploy-manifest.txt`](deploy-manifest.txt). Do **not** wholesale-copy
+`deck/` — that copies 28 MB of desktop `adb` binaries, phase reports, and ad-hoc diagnostic scripts
+without enforcing trust-check permissions.
+
+Use [`scripts/deploy.sh`](scripts/deploy.sh) instead. It packages only allowlisted runtime files
+into a POSIX `ustar` archive (compatible with Android toybox `tar`), stages via `/data/local/tmp`,
+preserves device-local state (`rf.db`, `ha_token`, `deck_token`, `xai.key`, `assets/active.json`),
+enforces `uid 0` ownership and safe modes (`0755` dirs/scripts, `0644` data, `0700` `/root/deck/logs`),
+and runs `boot/99-deck.sh` + `deck/deck_watchdog.sh` trust checks:
+
+```sh
+# 1. (First-time / clean chroot rebuild) build an offline wheelhouse on a workstation
+pip download -r requirements.txt -d wheelhouse/
+
+# 2. Dry-run locally to inspect the POSIX ustar archive before pushing
+scripts/deploy.sh --dry-run
+
+# 3. Deploy runtime files + install pinned Python dependencies offline in the chroot
+scripts/deploy.sh --wheelhouse wheelhouse/
+
+# 4. Routine code update (no wheelhouse reinstall needed)
+scripts/deploy.sh
 ```
 
 ### 4 — Reboot. Walk away.
@@ -189,6 +216,11 @@ cat /data/local/deck.log
 ```
 .
 ├── README.md
+├── requirements.txt           # pinned Python dependencies for chroot offline wheelhouse
+├── chroot-packages.txt        # Ubuntu 22.04 arm64 apt packages + Android host binaries
+├── deploy-manifest.txt        # allowlist of runtime files deployed to device
+├── scripts/
+│   └── deploy.sh              # POSIX ustar packager + adb deployer + trust verification
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
 ├── boot/                      # deployed under /data/adb  (Android side)
