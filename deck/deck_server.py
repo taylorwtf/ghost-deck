@@ -45,6 +45,12 @@ AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 
 
+def xai_cloud_enabled():
+    """Explicit opt-in gate for outbound xAI cloud calls (disabled by default for offline-first operation)."""
+    val = os.environ.get("DECK_ALLOW_CLOUD_XAI", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 def is_loopback_host(host):
     if not host:
         return False
@@ -1205,9 +1211,24 @@ class H(BaseHTTPRequestHandler):
             if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
                 items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
-        return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
+        cloud_enabled = xai_cloud_enabled()
+        has_key = bool(os.environ.get('XAI_API_KEY'))
+        if not has_key and os.path.isfile(key_file):
+            try:
+                with open(key_file, 'r', encoding='utf-8') as kf:
+                    has_key = bool(kf.read().strip())
+            except OSError:
+                has_key = False
+        grok_ready = bool(cloud_enabled and has_key)
+        return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready, 'cloud_xai_enabled': cloud_enabled}
     def _op_generate(self, p):
+        if not xai_cloud_enabled():
+            return {
+                'ok': False,
+                'status': 'OFFLINE_DISABLED',
+                'offline': True,
+                'err': 'xAI cloud image generation is disabled in offline-first mode (set DECK_ALLOW_CLOUD_XAI=1 to opt in)',
+            }
         import urllib.request, urllib.error
         prompt = (p.get('prompt') or '').strip()
         if not prompt:
@@ -1546,7 +1567,9 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
-                self._send(200, json.dumps(self._op_generate(p)))
+                res = self._op_generate(p)
+                status = 403 if res.get('offline') else 200
+                self._send(status, json.dumps(res))
             except Exception as e:
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
