@@ -72,7 +72,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #tbtns{flex:0 0 auto;display:flex;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin-right:16px;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
 #tbtns .tb{height:26px;padding:0 10px;margin-left:3px;display:flex;align-items:center;justify-content:center;
  border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;
- font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
+ font-family:inherit;font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
 #tbtns .tb:first-child{margin-left:0}
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:#3c4863}
 #tbtns .tb.on{background:#132636;color:#2dccd3;border-color:#2dccd3;box-shadow:inset 0 -2px 0 #2dccd3}
@@ -240,7 +240,7 @@ canvas{display:block}
 .kv .k:first-child{margin-top:0}
 .kv .v{color:#e8ecf4;margin-top:2px}
 .btn{display:inline-block;padding:9px 18px;border:1px solid #263047;border-radius:2px;background:#101624;color:#e8ecf4;
- font-size:11px;font-weight:700;letter-spacing:1.3px;cursor:pointer;user-select:none;margin:0 10px 10px 0;transition:border-color .12s,background .12s}
+ font-family:inherit;line-height:normal;font-size:11px;font-weight:700;letter-spacing:1.3px;cursor:pointer;user-select:none;margin:0 10px 10px 0;transition:border-color .12s,background .12s}
 .btn:hover{border-color:#2dccd3;color:#2dccd3}
 .btn.warn{border-color:#e21b79;color:#e21b79;background:#05080f}.btn.warn:hover{background:#e21b79;color:#ffffff}
 .btn.sm{padding:6px 12px;font-size:11px;margin:0 8px 8px 0}
@@ -255,13 +255,14 @@ a{color:#2dccd3;text-decoration:none}
  background:#0a0e1a;border:1px solid #263047;border-radius:3px;z-index:40;padding:16px 18px;box-shadow:0 28px 84px rgba(0,0,0,.85)}
 .ovl.narrow{width:680px}
 .ovh{display:flex;justify-content:space-between;align-items:center;color:#ffffff;font-size:12px;font-weight:700;letter-spacing:1.8px;border-bottom:1px solid #1e2536;padding-bottom:10px;margin-bottom:12px}
-.x{cursor:pointer;color:#e21b79;font-size:11px;letter-spacing:1.2px;font-weight:700}
+.x{cursor:pointer;color:#e21b79;font-size:11px;letter-spacing:1.2px;font-weight:700;background:transparent;border:0;padding:0;font-family:inherit}
+.ovl button:focus,.ovl input:focus,.ovl textarea:focus{outline:1px solid #2dccd3;outline-offset:1px}
 .dwrow{display:flex!important;align-items:center;margin-top:12px}.dwrow>*{margin-right:10px}.dwrow>*:last-child{margin-right:0}
 #dwN,#palI,#opPrompt,#opName,#opKey{flex:1;background:#020409;border:1px solid #253048;border-radius:2px;color:#e8ecf4;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:12px;padding:8px 10px}
 #opPrompt{width:100%;resize:none;line-height:1.45;margin-top:8px}
 /* Reactive HUD Operator Dock (ng13) + Grok Studio Drawer (ng14) */
 .op-hd-btns{display:flex;align-items:center}
-.op-mini{display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-left:5px;border:1px solid #26314a;border-radius:2px;background:#0d1322;color:#b2bdd2;font-size:9px;font-weight:800;letter-spacing:1.1px;cursor:pointer;user-select:none}
+.op-mini{display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-left:5px;border:1px solid #26314a;border-radius:2px;background:#0d1322;color:#b2bdd2;font-family:inherit;font-size:9px;font-weight:800;letter-spacing:1.1px;cursor:pointer;user-select:none}
 .op-mini:hover{border-color:#2dccd3;color:#ffffff}
 .op-mini.hot{border-color:#e21b79;color:#e21b79;background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
@@ -278,20 +279,21 @@ a{color:#2dccd3;text-decoration:none}
 .op-dot{width:6px;height:6px;border-radius:50%;background:#2dccd3}
 .op-sec-lbl{font-size:10px;font-weight:800;letter-spacing:1.6px;color:#9aa6bd;margin-bottom:8px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 #opRoster{display:flex;flex-wrap:wrap}
-.op-card{display:flex;align-items:center;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid #222c40;border-radius:2px;cursor:pointer;transition:border-color .12s}
+.op-card{display:flex;align-items:center;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid #222c40;border-radius:2px;cursor:pointer;transition:border-color .12s;font-family:inherit;color:inherit;text-align:left}
 .op-card:hover{border-color:#2dccd3}
 .op-card.on{border-color:#2dccd3;background:#0d1a26}
 .op-card img{width:34px;height:34px;object-fit:cover;border-radius:2px;margin-right:9px;background:#000000;border:1px solid #1e273a}
 .op-card .oc-n{font-size:11px;font-weight:700;color:#ffffff;letter-spacing:1px}
 .op-card .oc-s{font-size:9px;color:#8c98b0;letter-spacing:1px;margin-top:2px}
 #opPresets{display:flex;flex-wrap:wrap;margin-bottom:2px}
-.op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid #253048;border-radius:2px;color:#c2cce0;font-size:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
+.op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid #253048;border-radius:2px;color:#c2cce0;font-family:inherit;line-height:normal;font-size:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
 .op-chip:hover{border-color:#2dccd3;color:#ffffff}
 .btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0}
 .btn.op-go:hover{background:#f57eb6;color:#ffffff;border-color:#ffffff}
 #palI{width:100%;margin-bottom:10px}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:13px;cursor:pointer}
-.pr:hover{background:#121828}
+.pr:hover,.pr.active,.pr[aria-selected="true"]{background:#121828}
+.pr.active,.pr[aria-selected="true"]{outline:1px solid #2dccd3;outline-offset:-1px}
 .actcell{display:inline-block;width:540px;vertical-align:top;margin:0 18px 14px 0}
 .actcell .legend{margin-top:4px}
 #toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);background:#121828;border:1px solid #2dccd3;border-radius:2px;
@@ -441,7 +443,7 @@ body.sleep .pulse{animation:none}
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
+  <div id="tbtns"><button type="button" class="tb" id="findBtn">FIND</button><button type="button" class="tb" id="opBtn">OP</button><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -502,7 +504,7 @@ body.sleep .pulse{animation:none}
       </div>
      </div>
      <div id="opDock">
-      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
+      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><button type="button" class="op-mini hot" id="opGenBtn">GROK</button></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
       <div id="opBio">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
@@ -638,33 +640,33 @@ body.sleep .pulse{animation:none}
    </div>
   </div>
  </div>
- <div id="rep" class="ovl narrow">
-  <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
+ <div id="rep" class="ovl narrow" role="dialog" aria-modal="true" aria-labelledby="repT">
+  <div class="ovh"><span id="repT">SHIFT REPORT</span><button type="button" class="x" id="repX">CLOSE</button></div>
   <pre id="repB" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
-  <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
+  <button type="button" class="btn sm" id="repCopy" style="margin-top:12px">COPY</button>
  </div>
  <div id="toast"></div>
- <div id="drawer" class="ovl">
-  <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
+ <div id="drawer" class="ovl" role="dialog" aria-modal="true" aria-labelledby="dwT">
+  <div class="ovh"><span id="dwT">CONTACT</span><button type="button" class="x" id="dwX">CLOSE</button></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160"></canvas>
-  <div class="dwrow"><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
+  <div class="dwrow"><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/><button type="button" class="btn sm" id="dwNB">SAVE NOTE</button><button type="button" class="btn sm" id="dwS">WATCH</button></div>
  </div>
- <div id="pal" class="ovl narrow">
-  <div class="ovh"><span>CONTACT SEARCH</span><span class="x" id="palX">CLOSE</span></div>
-  <input id="palI" placeholder="TYPE TO FILTER CONTACTS"/>
-  <div id="palL"></div>
+ <div id="pal" class="ovl narrow" role="dialog" aria-modal="true" aria-labelledby="palT">
+  <div class="ovh"><span id="palT">CONTACT SEARCH</span><button type="button" class="x" id="palX">CLOSE</button></div>
+  <input id="palI" type="text" role="combobox" aria-autocomplete="list" aria-controls="palL" aria-expanded="true" placeholder="TYPE TO FILTER CONTACTS"/>
+  <div id="palL" role="listbox"></div>
  </div>
- <div id="opDrawer" class="ovl narrow">
-  <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><span class="x" id="opDrwX">CLOSE</span></div>
+ <div id="opDrawer" class="ovl narrow" role="dialog" aria-modal="true" aria-labelledby="opDrwT">
+  <div class="ovh"><span id="opDrwT">OPERATOR STUDIO &middot; GROK PIPELINE</span><button type="button" class="x" id="opDrwX">CLOSE</button></div>
   <div class="op-sec-lbl">SAVED OPERATORS (HOT-SWAP)</div>
   <div id="opRoster"></div>
   <div class="op-sec-lbl" style="margin-top:14px">SYNTHESIZE NEW OPERATOR (XAI GROK)</div>
   <div id="opPresets">
-   <span class="op-chip" data-p="cybernetic netrunner woman with glowing cyan visor, dark indigo hair, tactical glossy black collar, holding holographic RF slate">NETRUNNER</span>
-   <span class="op-chip" data-p="tactical anime mecha pilot woman, silver-cyan hair, sleek black plugsuit with magenta telemetry lines, focused gaze">MECHA PILOT</span>
-   <span class="op-chip" data-p="neon cyberpunk ronin analyst woman, jet-black bob cut with teal highlights, armored high-collar jacket, glowing cyan eyes">NEON RONIN</span>
-   <span class="op-chip" data-p="orbital SIGINT specialist anime woman, white-violet hair, matte black headset with cyan indicator LED, calm expression">ORBITAL SIGINT</span>
+   <button type="button" class="op-chip" data-p="cybernetic netrunner woman with glowing cyan visor, dark indigo hair, tactical glossy black collar, holding holographic RF slate">NETRUNNER</button>
+   <button type="button" class="op-chip" data-p="tactical anime mecha pilot woman, silver-cyan hair, sleek black plugsuit with magenta telemetry lines, focused gaze">MECHA PILOT</button>
+   <button type="button" class="op-chip" data-p="neon cyberpunk ronin analyst woman, jet-black bob cut with teal highlights, armored high-collar jacket, glowing cyan eyes">NEON RONIN</button>
+   <button type="button" class="op-chip" data-p="orbital SIGINT specialist anime woman, white-violet hair, matte black headset with cyan indicator LED, calm expression">ORBITAL SIGINT</button>
   </div>
   <textarea id="opPrompt" rows="3" placeholder="Describe your cyberpunk anime operator (automatically styled on pure #000000 with #2dccd3 cyan &amp; #e21b79 magenta rim lighting, zero text)..."></textarea>
   <div class="dwrow">
@@ -673,7 +675,7 @@ body.sleep .pulse{animation:none}
   </div>
   <div class="dwrow" style="justify-content:space-between">
    <span id="opGenStat" class="dim" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
-   <span class="btn op-go" id="opGoBtn">GENERATE WITH GROK</span>
+   <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
  <div id="foot">
@@ -1163,15 +1165,127 @@ setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
+var OVERLAY_STACK=[];
+function isVisibleEl(el){
+ if(!el||!el.getClientRects)return false;
+ if(!document.body||!document.body.contains(el))return false;
+ var st=window.getComputedStyle?window.getComputedStyle(el):null;
+ if(st&&(st.display==="none"||st.visibility==="hidden"))return false;
+ return el.getClientRects().length>0;
+}
+function getFocusable(container){
+ if(!container||!container.querySelectorAll)return [];
+ var nodes=container.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])');
+ var out=[],i;
+ for(i=0;i<nodes.length;i++){if(isVisibleEl(nodes[i]))out.push(nodes[i]);}
+ return out;
+}
+function getOverlayIndex(el){
+ for(var i=0;i<OVERLAY_STACK.length;i++){if(OVERLAY_STACK[i].el===el)return i;}
+ return -1;
+}
+function getTopOverlay(){
+ return OVERLAY_STACK.length?OVERLAY_STACK[OVERLAY_STACK.length-1]:null;
+}
+function hasOpenOverlay(){
+ return OVERLAY_STACK.length>0;
+}
+function focusOverlayTarget(el,initialFocusEl){
+ var target=null;
+ if(initialFocusEl&&isVisibleEl(initialFocusEl)){target=initialFocusEl;}
+ else{var f=getFocusable(el);if(f.length)target=f[0];}
+ if(!target){
+  if(!el.hasAttribute("tabindex"))el.setAttribute("tabindex","-1");
+  target=el;
+ }
+ try{target.focus();}catch(e){}
+}
+function openOverlay(el,initialFocusEl,openerEl){
+ if(!el)return;
+ var idx=getOverlayIndex(el);
+ var alreadyOpen=(idx!==-1);
+ var entry;
+ if(alreadyOpen){
+  entry=OVERLAY_STACK[idx];
+  if(openerEl&&!entry.opener)entry.opener=openerEl;
+  if(idx!==OVERLAY_STACK.length-1){
+   OVERLAY_STACK.splice(idx,1);
+   OVERLAY_STACK.push(entry);
+  }
+ }else{
+  var opener=openerEl||document.activeElement||null;
+  entry={el:el,opener:opener};
+  OVERLAY_STACK.push(entry);
+ }
+ el.style.display="block";
+ if(!alreadyOpen||!(el.contains&&el.contains(document.activeElement))){
+  focusOverlayTarget(el,initialFocusEl);
+ }
+}
+function closeOverlay(el,skipRestoreFocus){
+ if(!el)return;
+ var idx=getOverlayIndex(el);
+ var opener=null;
+ if(idx!==-1){
+  opener=OVERLAY_STACK[idx].opener;
+  OVERLAY_STACK.splice(idx,1);
+ }
+ el.style.display="none";
+ if(el===$("drawer"))DRAWK=null;
+ if(skipRestoreFocus)return;
+ if(OVERLAY_STACK.length>0){
+  var top=OVERLAY_STACK[OVERLAY_STACK.length-1];
+  if(top&&top.el&&!(top.el.contains&&top.el.contains(document.activeElement))){
+   focusOverlayTarget(top.el,null);
+  }
+ }else if(opener&&isVisibleEl(opener)){
+  try{opener.focus();}catch(e){}
+ }
+}
+function closeTopOverlay(){
+ var top=getTopOverlay();
+ if(!top)return false;
+ closeOverlay(top.el);
+ return true;
+}
+function isEditableTarget(el){
+ if(!el||!el.tagName)return false;
+ var tag=el.tagName.toUpperCase();
+ return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||!!el.isContentEditable;
+}
 document.addEventListener("keydown",function(ev){
+ var key=ev.key||"";
+ var code=ev.keyCode||ev.which||0;
+ if(key==="Tab"||code===9){
+  var top=getTopOverlay();
+  if(top&&top.el){
+   var list=getFocusable(top.el);
+   if(!list.length){
+    ev.preventDefault();
+    focusOverlayTarget(top.el,null);
+    return;
+   }
+   var first=list[0],last=list[list.length-1],active=document.activeElement;
+   if(ev.shiftKey){
+    if(active===first||!top.el.contains(active)){ev.preventDefault();try{last.focus();}catch(e){}}
+   }else{
+    if(active===last||!top.el.contains(active)){ev.preventDefault();try{first.focus();}catch(e){}}
+   }
+   return;
+  }
+ }
+ if(key==="Escape"||key==="Esc"||code===27){
+  if(hasOpenOverlay()){ev.preventDefault();closeTopOverlay();return;}
+ }
+ if(hasOpenOverlay()||isEditableTarget(ev.target)||isEditableTarget(document.activeElement))return;
+ if(ev.ctrlKey||ev.metaKey||ev.altKey)return;
+ if(key==="/"){ev.preventDefault();openPal(document.activeElement);return;}
  var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,tmMinAgo()+5));},"]":function(){tmSet(Math.max(0,tmMinAgo()-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
- if(ev.key==="/"&&$("pal").style.display!=="block"){$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
- if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";return;}
- if($("pal").style.display==="block"||document.activeElement===$("palI")||document.activeElement===$("dwN"))return;
- if(map[ev.key])setView(map[ev.key]);
- else if(ev.key==="n")$("nightBtn").click();
- else if(ev.key==="e")$("eyeBtn").click();
- else if(ev.key==="s")$("sndBtn").click();});
+ if(map[key]){if(typeof map[key]==="function")map[key]();else setView(map[key]);}
+ else if(key==="n")$("nightBtn").click();
+ else if(key==="e")$("eyeBtn").click();
+ else if(key==="s")$("sndBtn").click();
+});
 var swX=null,swY=null;
 document.addEventListener("touchstart",function(e){swX=e.touches[0].clientX;swY=e.touches[0].clientY;},{passive:true});
 document.addEventListener("touchend",function(e){if(swX==null)return;
@@ -1584,8 +1698,11 @@ function alertSound(alerts){var nowS=NOW/1000;
   if(isNaN(ats)||nowS-ats>150)continue;var k=a.ts+"|"+a.rule;if(ALKNOWN[k])continue;ALKNOWN[k]=1;
   if(window._opPulse)window._opPulse(1.0);
   var rt=RTONE[a.rule];if(rt)chirp(rt[0],rt[1],0.13);else if(a.sev==="HIGH")chirp(3,1180,0.13);else sfx("alert");}}
-function openDrawer(skey){if(!skey)return;DRAWK=skey;
+function openDrawer(skey,openerEl){if(!skey)return;
+ var opener=openerEl||document.activeElement||null;
+ DRAWK=skey;
  fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){return r.json()}).then(function(d){
+  if(DRAWK!==skey)return;
   DW=d;var f=d.facts||{};var rows=[["KEY",d.key]];
   if(f.ssid!==undefined)rows.push(["SSID",f.ssid||"<hidden>"]);
   if(f.bssid)rows.push(["BSSID",f.bssid]);
@@ -1607,7 +1724,7 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   $("dwB").innerHTML='<div class="kv">'+h+'</div>';
   $("dwN").value=d.note||"";
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
-  $("drawer").style.display="block";drawDW();}).catch(function(){});}
+  openOverlay($("drawer"),$("dwX"),opener);drawDW();}).catch(function(){});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=DW.hist||[];
  x.fillStyle="#000";x.fillRect(0,0,860,160);
  x.strokeStyle="#0a3a3c";x.strokeRect(0.5,0.5,859,159);
@@ -1620,7 +1737,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var 
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
  var lp=pts[pts.length-1];x.fillStyle="#00FFCC";x.fillText(lp[1]+" dBm "+ago(lp[0])+" ago",660,16);}
-function closeDrawer(){$("drawer").style.display="none";DRAWK=null;}
+function closeDrawer(){closeOverlay($("drawer"));DRAWK=null;}
 $("dwX").onclick=closeDrawer;
 $("dwS").onclick=function(){if(!DW)return;
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -1630,33 +1747,102 @@ $("dwNB").onclick=function(){if(!DW)return;
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:"note_set",key:DW.key,txt:$("dwN").value})}).then(function(){toast("note saved");});};
 var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
-function palList(q){var cons=normContacts(),out=[],i;
+var PAL_IDX=-1;
+function getPalOpts(){
+ var list=$("palL");
+ return list?list.querySelectorAll(".pr"):[];
+}
+function setPalActive(idx){
+ var opts=getPalOpts(),inp=$("palI"),i;
+ if(!opts.length){
+  PAL_IDX=-1;
+  if(inp)inp.removeAttribute("aria-activedescendant");
+  return;
+ }
+ if(idx<0)idx=opts.length-1;
+ if(idx>=opts.length)idx=0;
+ PAL_IDX=idx;
+ for(i=0;i<opts.length;i++){
+  var sel=(i===PAL_IDX);
+  opts[i].setAttribute("aria-selected",sel?"true":"false");
+  if(sel){opts[i].className="pr active";}
+  else{opts[i].className="pr";}
+ }
+ var cur=opts[PAL_IDX];
+ if(inp&&cur&&cur.id)inp.setAttribute("aria-activedescendant",cur.id);
+ if(cur&&cur.scrollIntoView){try{cur.scrollIntoView(false);}catch(e){}}
+}
+function activatePalEl(t){
+ if(!t)return;
+ var k=t.getAttribute("data-k"),c=t.getAttribute("data-c");
+ var palEl=$("pal");
+ var idx=getOverlayIndex(palEl);
+ var palOpener=(idx!==-1)?OVERLAY_STACK[idx].opener:null;
+ if(k){
+  closeOverlay(palEl,true);
+  openDrawer(k,palOpener);
+ }else if(c){
+  if(c==="rep"){
+   closeOverlay(palEl,true);
+   runCmd(c,palOpener);
+  }else{
+   closeOverlay(palEl);
+   runCmd(c);
+  }
+ }
+}
+function palList(q){var cons=normContacts(),out=[],i,optIdx=0;
  q=(q||"").toLowerCase();
  for(i=0;i<cons.length&&out.length<10;i++){var c=cons[i];
   var s=(c.id+" "+(c.id2||"")+" "+c.freq).toLowerCase();
-  if(!q||s.indexOf(q)!==-1)
-   out.push('<div class="pr" data-k="'+(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></div>');}
- var nc=out.length;
- for(i=0;i<PCMD.length;i++){if(!q||PCMD[i][0].toLowerCase().indexOf(q)!==-1)
-   out.push('<div class="pr" data-c="'+PCMD[i][1]+'"><b>'+PCMD[i][0]+'</b></div>');}
- $("palL").innerHTML=out.join("")||"";}
+  if(!q||s.indexOf(q)!==-1){
+   out.push('<div class="pr" role="option" id="palOpt-'+optIdx+'" aria-selected="false" data-k="'+(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></div>');
+   optIdx++;}}
+ for(i=0;i<PCMD.length;i++){if(!q||PCMD[i][0].toLowerCase().indexOf(q)!==-1){
+   out.push('<div class="pr" role="option" id="palOpt-'+optIdx+'" aria-selected="false" data-c="'+PCMD[i][1]+'"><b>'+PCMD[i][0]+'</b></div>');
+   optIdx++;}}
+ $("palL").innerHTML=out.join("")||"";
+ setPalActive(out.length?0:-1);}
+function openPal(openerEl){
+ $("palI").value="";
+ palList("");
+ openOverlay($("pal"),$("palI"),openerEl);
+}
+function closePal(){closeOverlay($("pal"));}
 $("palL").onclick=function(ev){var t=ev.target;
  while(t&&t!==$("palL")&&!t.getAttribute("data-k")&&!t.getAttribute("data-c"))t=t.parentNode;
- if(t&&t.getAttribute("data-k")){$("pal").style.display="none";openDrawer(t.getAttribute("data-k"));}
- else if(t&&t.getAttribute("data-c")){$("pal").style.display="none";runCmd(t.getAttribute("data-c"));}};
-$("findBtn").onclick=function(){$("pal").style.display="block";$("palI").value="";palList("");};
-$("palX").onclick=function(){$("pal").style.display="none";};
-$("palI").onkeyup=function(ev){palList(this.value);
- if(ev.key==="Enter"){var f=$("palL").querySelector(".pr");if(f)f.click();}};
+ if(t&&t!==$("palL"))activatePalEl(t);};
+$("findBtn").onclick=function(){openPal($("findBtn"));};
+$("palX").onclick=closePal;
+$("palI").oninput=function(){palList(this.value);};
+$("palI").onkeydown=function(ev){
+ var key=ev.key||"",code=ev.keyCode||ev.which||0;
+ var opts=getPalOpts();
+ if(key==="ArrowDown"||key==="Down"||code===40){
+  ev.preventDefault();
+  if(opts.length)setPalActive(PAL_IDX+1);
+ }else if(key==="ArrowUp"||key==="Up"||code===38){
+  ev.preventDefault();
+  if(opts.length)setPalActive(PAL_IDX<=0?opts.length-1:PAL_IDX-1);
+ }else if(key==="Home"||code===36){
+  if(opts.length){ev.preventDefault();setPalActive(0);}
+ }else if(key==="End"||code===35){
+  if(opts.length){ev.preventDefault();setPalActive(opts.length-1);}
+ }else if(key==="Enter"||code===13){
+  ev.preventDefault();
+  var target=(PAL_IDX>=0&&PAL_IDX<opts.length)?opts[PAL_IDX]:(opts.length?opts[0]:null);
+  if(target)activatePalEl(target);
+ }
+};
 $("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");if(SND)sfx("detent");};
 $("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");sfx("detent");};
 $("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.className=NIGHT?"night":"";this.className="tb"+(NIGHT?" on":"");sfx("detent");};
-function eyeTick(){if(!EYE||DRAWK)return;var cons=normContacts(),best=null,bd=0,i;
+function eyeTick(){if(!EYE||DRAWK||hasOpenOverlay())return;var cons=normContacts(),best=null,bd=0,i;
  for(i=0;i<cons.length;i++){var c=cons[i];if(!c.skey)continue;var pts=HISTS[c.skey]||[];
   if(pts.length<4)continue;var lo=1e9,hi=-1e9;
   for(var j=0;j<pts.length;j++){if(pts[j][1]<lo)lo=pts[j][1];if(pts[j][1]>hi)hi=pts[j][1];}
   if(hi-lo>bd){bd=hi-lo;best=c;}}
- if(best&&bd>=8)openDrawer(best.skey);}
+ if(best&&bd>=8&&!hasOpenOverlay())openDrawer(best.skey);}
 setInterval(eyeTick,20000);
 function drawFx2(){if(!M)return;var rows=(M.wifi||[]).slice();rows.sort(function(a,b){return a.mhz-b.mhz});
  var c=$("wf");if(!c)return;var x=c.getContext("2d");var W=1660,H=300;
@@ -2135,15 +2321,15 @@ function applyScene(sc){SCENE=sc;localStorage.setItem("deck_scene",sc);
 var sr=$("sceneRow");if(sr)sr.onclick=function(ev){var t=ev.target;
  while(t&&t!==sr&&!t.getAttribute("data-s"))t=t.parentNode;
  if(t){var m={"data-s":"patrol"};applyScene(t.getAttribute("data-s"));}};
-function runCmd(c){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene("hunt");
- else if(c==="ss")applyScene("sleep");else if(c==="rep")openReport();
+function runCmd(c,openerEl){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene("hunt");
+ else if(c==="ss")applyScene("sleep");else if(c==="rep")openReport(openerEl);
  else if(c==="tm60")tmSet(60);else if(c==="tm360")tmSet(360);
  else if(c==="live")tmLive();else if(c==="snd")$("sndBtn").click();
  else if(c==="night")$("nightBtn").click();
  else setView(c);}
 
 // ================= W6 SHIFT REPORT =================
-function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
+function openReport(openerEl){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
  var L=[],arr=(INS&&INS.arrivals)||[],ap=(INS&&INS.approaching)||[],rc=(INS&&INS.receding)||[];
  var silent=0;for(var k in cs)if(cs[k].last_ago>900&&cs[k].last_ago<5400)silent++;
  L.push("SHIFT REPORT — "+new Date().toString());
@@ -2166,8 +2352,8 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
  L.push("WATCHED: "+((M&&M.watch)||[]).join(", ")||"none");
- $("repB").textContent=L.join("\n");$("rep").style.display="block";}
-$("repX").onclick=function(){$("rep").style.display="none";};
+ $("repB").textContent=L.join("\n");openOverlay($("rep"),$("repX"),openerEl);}
+$("repX").onclick=function(){closeOverlay($("rep"));};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
  var sel=window.getSelection();sel.removeAllRanges();sel.addRange(t);
  try{document.execCommand("copy");toast("report copied");}catch(e){toast("select + copy manually");}};
@@ -2211,9 +2397,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var h="";
   for(var i=0;i<items.length;i++){
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
-   h+='<div class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
+   h+='<button type="button" class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
     +'<img src="'+esc(it.portrait)+'" alt="'+esc(it.name)+'"/>'
-    +'<div class="op-cn">'+esc(it.name)+'</div></div>';
+    +'<span class="op-cn">'+esc(it.name)+'</span></button>';
   }
   box.innerHTML=h;
   var cards=box.querySelectorAll(".op-card");
@@ -2258,10 +2444,10 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
- function closeOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="none";}
- var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
- var og=$("opGenBtn");if(og)og.onclick=openOpDrawer;
+ function openOpDrawer(openerEl){sfx("detent");var d=$("opDrawer");if(d)openOverlay(d,$("opDrwX"),openerEl);loadOperators();}
+ function closeOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)closeOverlay(d);}
+ var ob=$("opBtn");if(ob)ob.onclick=function(){openOpDrawer(ob);};
+ var og=$("opGenBtn");if(og)og.onclick=function(){openOpDrawer(og);};
  var ox=$("opDrwX");if(ox)ox.onclick=closeOpDrawer;
  var oc=$("opCycleBtn");
  if(oc)oc.onclick=function(){
