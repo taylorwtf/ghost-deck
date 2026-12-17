@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, errno, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -255,16 +255,71 @@ def vault(n=40):
         pass
     return out
 
+VAULT_VERIFY_CHUNK_SIZE = 65536
+VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
+
+
+def _is_valid_vault_name(name):
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if "\x00" in name or "/" in name or "\\" in name:
+        return False
+    return os.path.basename(name) == name
+
+
 def vault_verify(name, expect):
+    if not _is_valid_vault_name(name):
+        return {"ok": False, "err": "invalid_name", "name": name}
     fp = None
     for d in (RING_DIR, USB_RING):
-        p = os.path.join(d, name)
-        if os.path.exists(p):
-            fp = p; break
-    if not fp: return {"ok": False, "err": "missing", "name": name}
-    blob = open(fp, "rb").read()
-    h = hashlib.sha256(blob).hexdigest()
-    m = hashlib.md5(blob).hexdigest()
+        if not d or not os.path.isdir(d):
+            continue
+        base_real = os.path.realpath(d)
+        cand = os.path.join(base_real, name)
+        if os.path.islink(cand):
+            return {"ok": False, "err": "invalid_path", "name": name}
+        cand_real = os.path.realpath(cand)
+        try:
+            if os.path.commonpath([base_real, cand_real]) != base_real:
+                return {"ok": False, "err": "invalid_path", "name": name}
+        except ValueError:
+            continue
+        if os.path.isfile(cand_real):
+            fp = cand_real
+            break
+    if not fp:
+        return {"ok": False, "err": "missing", "name": name}
+    try:
+        fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return {"ok": False, "err": "invalid_path", "name": name}
+        if e.errno == errno.ENOENT:
+            return {"ok": False, "err": "missing", "name": name}
+        return {"ok": False, "err": "io_error", "name": name}
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            if st.st_size > VAULT_VERIFY_MAX_BYTES:
+                return {"ok": False, "err": "too_large", "name": name}
+            sha256 = hashlib.sha256()
+            md5 = hashlib.md5()
+            total = 0
+            while True:
+                chunk = f.read(VAULT_VERIFY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > VAULT_VERIFY_MAX_BYTES:
+                    return {"ok": False, "err": "too_large", "name": name}
+                sha256.update(chunk)
+                md5.update(chunk)
+    except OSError:
+        return {"ok": False, "err": "io_error", "name": name}
+    h = sha256.hexdigest()
+    m = md5.hexdigest()
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
@@ -1566,7 +1621,18 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/verify':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
-                self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                    return
+                res = vault_verify(p.get('name', ''), '' if p.get('sha') is None else str(p.get('sha')))
+                err = res.get('err')
+                if err in ('invalid_name', 'invalid_path'):
+                    status = 400
+                elif err == 'too_large':
+                    status = 413
+                else:
+                    status = 200
+                self._send(status, json.dumps(res))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
