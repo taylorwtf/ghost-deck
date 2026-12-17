@@ -71,7 +71,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 /* Utility Switch Bank (milled hardware recessed track + distinct keycaps) */
 #tbtns{flex:0 0 auto;display:flex;align-items:center;background:#020409;border:1px solid #3c4863;border-radius:3px;padding:3px;margin-right:16px;box-shadow:inset 0 1px 0 rgba(0,0,0,.8)}
 #tbtns .tb{height:26px;padding:0 10px;margin-left:3px;display:flex;align-items:center;justify-content:center;
- border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;
+ border:1px solid #253048;border-radius:2px;background:#101728;color:#bcc7db;font-family:inherit;
  font-size:10px;font-weight:700;letter-spacing:1.1px;cursor:pointer;user-select:none;transition:color .12s,background .12s}
 #tbtns .tb:first-child{margin-left:0}
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:#3c4863}
@@ -441,7 +441,7 @@ body.sleep .pulse{animation:none}
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
+  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -1163,15 +1163,43 @@ setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
+function isEditableTarget(el){
+ if(!el)return false;
+ if(el.nodeType===3)el=el.parentNode;
+ if(!el)return false;
+ if(el.isContentEditable)return true;
+ var tag=el.tagName?String(el.tagName).toUpperCase():"";
+ return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT";
+}
+function loadKeysEnabled(){
+ try{
+  var v=localStorage.getItem("deck_keys_enabled");
+  if(v==="false"||v==="0")return false;
+  if(v==="true"||v==="1")return true;
+ }catch(e){}
+ return true;
+}
+function saveKeysEnabled(on){
+ try{localStorage.setItem("deck_keys_enabled",on?"true":"false");}catch(e){}
+}
+var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
- var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,tmMinAgo()+5));},"]":function(){tmSet(Math.max(0,tmMinAgo()-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
- if(ev.key==="/"&&$("pal").style.display!=="block"){$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
- if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";return;}
- if($("pal").style.display==="block"||document.activeElement===$("palI")||document.activeElement===$("dwN"))return;
- if(map[ev.key])setView(map[ev.key]);
- else if(ev.key==="n")$("nightBtn").click();
- else if(ev.key==="e")$("eyeBtn").click();
- else if(ev.key==="s")$("sndBtn").click();});
+ var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
+ if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";return;}
+ if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
+ if(ev.ctrlKey||ev.metaKey)return;
+ if(!KEYS_ENABLED&&!ev.altKey)return;
+ if(ev.key==="/"){ev.preventDefault();$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
+ if(Object.prototype.hasOwnProperty.call(map,ev.key)){
+  if(ev.altKey)ev.preventDefault();
+  var entry=map[ev.key];
+  if(typeof entry==="function")entry();
+  else setView(entry);
+ }
+ else if(ev.key==="n"){if(ev.altKey)ev.preventDefault();$("nightBtn").click();}
+ else if(ev.key==="e"){if(ev.altKey)ev.preventDefault();$("eyeBtn").click();}
+ else if(ev.key==="s"){if(ev.altKey)ev.preventDefault();$("sndBtn").click();}
+});
 var swX=null,swY=null;
 document.addEventListener("touchstart",function(e){swX=e.touches[0].clientX;swY=e.touches[0].clientY;},{passive:true});
 document.addEventListener("touchend",function(e){if(swX==null)return;
@@ -1651,6 +1679,17 @@ $("palI").onkeyup=function(ev){palList(this.value);
 $("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");if(SND)sfx("detent");};
 $("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");sfx("detent");};
 $("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.className=NIGHT?"night":"";this.className="tb"+(NIGHT?" on":"");sfx("detent");};
+function syncKeysBtn(){
+ var kb=$("keysBtn");if(!kb)return;
+ kb.textContent=KEYS_ENABLED?"KEYS":"KEYS OFF";
+ kb.className="tb"+(KEYS_ENABLED?" on":"");
+ kb.setAttribute("aria-pressed",KEYS_ENABLED?"true":"false");
+ kb.title=KEYS_ENABLED?"Single-character shortcuts enabled (click to require Alt)":"Single-character shortcuts disabled (use Alt + key)";
+}
+if($("keysBtn")){
+ $("keysBtn").onclick=function(){KEYS_ENABLED=!KEYS_ENABLED;saveKeysEnabled(KEYS_ENABLED);syncKeysBtn();sfx("detent");};
+ syncKeysBtn();
+}
 function eyeTick(){if(!EYE||DRAWK)return;var cons=normContacts(),best=null,bd=0,i;
  for(i=0;i<cons.length;i++){var c=cons[i];if(!c.skey)continue;var pts=HISTS[c.skey]||[];
   if(pts.length<4)continue;var lo=1e9,hi=-1e9;
