@@ -238,6 +238,21 @@ def sshd_up():
 PREV = {"cores": cpu_snapshot()}
 
 ACKS_FILE = "/data/local/acks.json"
+VALID_ACK_STATES = ("ACK", "DIS")
+
+def _is_valid_asset_path(val, allow_empty=False):
+    if val is None:
+        return allow_empty
+    if not isinstance(val, str):
+        return False
+    if val == "":
+        return allow_empty
+    if not val.startswith("/assets/") or ".." in val or "\\" in val or "?" in val or "#" in val:
+        return False
+    rest = val[len("/assets/"):]
+    if not rest or "/" in rest:
+        return False
+    return bool(re.match(r"^[A-Za-z0-9._-]+$", rest))
 
 def acks_get():
     try: return json.loads(open(ACKS_FILE).read())
@@ -1193,9 +1208,14 @@ class H(BaseHTTPRequestHandler):
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.png','source':'local'}
         try:
             d = json.loads(open(ap).read())
-            default.update(d)
+            if isinstance(d, dict):
+                default.update(d)
         except Exception:
             pass
+        if not _is_valid_asset_path(default.get('portrait'), allow_empty=False):
+            default['portrait'] = '/assets/operator_hud.png'
+        if not _is_valid_asset_path(default.get('video'), allow_empty=True):
+            default['video'] = ''
         return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
@@ -1530,12 +1550,21 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                    return
+                if 'portrait' in p and not _is_valid_asset_path(p['portrait'], allow_empty=False):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid portrait path'}))
+                    return
+                if 'video' in p and not _is_valid_asset_path(p['video'], allow_empty=True):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid video path'}))
+                    return
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
                 if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
-                if 'name' in p: cur['name'] = p['name']
+                if 'video' in p: cur['video'] = p['video'] or ''
+                if 'name' in p: cur['name'] = str(p['name'])
                 cur['source'] = p.get('source', 'local')
                 with open(os.path.join(adir, 'active.json'), 'w') as af:
                     af.write(json.dumps(cur))
@@ -1553,7 +1582,17 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/ack':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
-                aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                    return
+                aid = p.get('id', '')
+                st = p.get('state', 'ACK')
+                if not isinstance(aid, str) or not aid:
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid ack id'}))
+                    return
+                if not isinstance(st, str) or st not in VALID_ACK_STATES:
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid ack state'}))
+                    return
                 d = acks_get()
                 d[aid] = st
                 tmp = ACKS_FILE + '.tmp'
