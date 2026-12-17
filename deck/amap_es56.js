@@ -16,6 +16,23 @@ var __spreadValues = (a, b) => {
 };
 const SVGNS = "http://www.w3.org/2000/svg";
 const $ = (s) => document.querySelector(s);
+const escHtml = (v) => (v == null ? "" : String(v)).replace(/[&<>"']/g, (ch) => ({
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;"
+}[ch]));
+const safeImageUrl = (u) => {
+  if (typeof u !== "string") return null;
+  const s = u.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null;
+  if (/^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=+-]+)*,/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(s)) return s;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
+  return null;
+};
 const P = {
   bg: "#05070B",
   stage: "#0B1220",
@@ -628,8 +645,17 @@ class MapCore {
     this._vState = "offline";
     const b = this.el("#bHermes");
     if (!b) return;
-    const art = localStorage.getItem("amap_icon");
-    b.querySelector(".hico").innerHTML = art ? '<img src="' + art + '" alt="">' : "\u25C7";
+    const hico = b.querySelector(".hico");
+    const safeArt = safeImageUrl(localStorage.getItem("amap_icon"));
+    hico.textContent = "";
+    if (safeArt) {
+      const img = document.createElement("img");
+      img.src = safeArt;
+      img.alt = "";
+      hico.appendChild(img);
+    } else {
+      hico.textContent = "\u25C7";
+    }
     b.onclick = () => fetch(
       this.voiceUrl + "/hold",
       { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
@@ -1067,7 +1093,7 @@ class MapCore {
     this.paintChips();
   }
   roomColor(r) {
-    return P.rooms[r.id] || "#3E5468";
+    return r && __hasOwnProp.call(P.rooms, r.id) ? P.rooms[r.id] : "#3E5468";
   }
   /* brightness-weighted RGB mean of what a room's lamps actually emit — drives the GI
      bounce fill and nothing else. Cheap: called once per room per paint. */
@@ -1330,7 +1356,30 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML = `<span class="sw ${on ? "on" : ""}"${on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""}></span><span class="nm">${this.nameFor(l.e)}</span><span class="sub" style="${ur ? "color:" + P.lamp : ""}">${ur ? "no link" : on ? b + "%" : "off"}</span>` + (on ? `<span class="lvl" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
+        const sw = document.createElement("span");
+        sw.className = "sw" + (on ? " on" : "");
+        if (on) {
+          const col = c || P.lamp;
+          sw.style.background = col;
+          sw.style.boxShadow = "0 0 9px " + col;
+        }
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = this.nameFor(l.e);
+        const sub = document.createElement("span");
+        sub.className = "sub";
+        if (ur) sub.style.color = P.lamp;
+        sub.textContent = ur ? "no link" : on ? b + "%" : "off";
+        d.appendChild(sw);
+        d.appendChild(nm);
+        d.appendChild(sub);
+        if (on) {
+          const lvl = document.createElement("span");
+          lvl.className = "lvl";
+          lvl.style.width = b + "%";
+          lvl.style.background = c || P.lamp;
+          d.appendChild(lvl);
+        }
         tray.appendChild(d);
       });
     });
@@ -1341,7 +1390,10 @@ class MapCore {
     (this.L.scenes || []).forEach((sc) => {
       const b = document.createElement("button");
       b.className = "scene";
-      b.innerHTML = (sc.name === "Goodnight" ? ICON.moon : ICON.film) + "<span>" + sc.name + "</span>";
+      b.innerHTML = sc.name === "Goodnight" ? ICON.moon : ICON.film;
+      const lbl = document.createElement("span");
+      lbl.textContent = sc.name == null ? "" : String(sc.name);
+      b.appendChild(lbl);
       b.onclick = () => this.runScene(sc);
       box.appendChild(b);
     });
@@ -1354,30 +1406,53 @@ class MapCore {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
   paintChips() {
-    if (!this.el("#chips")) return;
-    const out = [];
-    out.push(`<span class="clk">${this.clockText || ""}</span>`);
+    const chips = this.el("#chips");
+    if (!chips) return;
+    chips.textContent = "";
+    const addChip = (cls, parts) => {
+      const sp = document.createElement("span");
+      if (cls) sp.className = cls;
+      parts.forEach((p) => {
+        if (typeof p === "string") {
+          sp.appendChild(document.createTextNode(p));
+        } else if (p && p.b != null) {
+          const b = document.createElement("b");
+          b.textContent = String(p.b);
+          sp.appendChild(b);
+        }
+      });
+      chips.appendChild(sp);
+    };
+    addChip("clk", [this.clockText || ""]);
     const w = this.states["weather.home"];
     if (w && w.state && !w.state.startsWith("unavailable")) {
       const a = w.attributes || {};
-      const bits = [`${w.state} <b>${Math.round(a.temperature)}${a.temperature_unit || ""}</b>`];
-      if (a.humidity != null) bits.push(`hm <b>${Math.round(a.humidity)}%</b>`);
-      if (a.wind_speed != null) bits.push(`wind <b>${Math.round(a.wind_speed)}${a.wind_speed_unit || ""}</b>`);
-      out.push(`<span>${bits.join(" \xB7 ")}</span>`);
+      const parts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
+      if (a.humidity != null) parts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
+      if (a.wind_speed != null) parts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      addChip("", parts);
     }
     const dusk = this.hmOf("sensor.sun_next_dusk");
-    if (dusk) out.push(`<span>dusk <b>${dusk}</b></span>`);
+    if (dusk) addChip("", ["dusk ", { b: dusk }]);
     const list = this.states["todo.shopping_list"];
     if (list && /^\d+$/.test(list.state) && list.state !== "0")
-      out.push(`<span>list <b>${list.state}</b></span>`);
+      addChip("", ["list ", { b: list.state }]);
     const home = Object.keys(this.states).filter((k) => k.startsWith("person.")).filter((k) => this.states[k].state === "home").length;
-    if (home) out.push(`<span><b>${home}</b> home</span>`);
+    if (home) addChip("", [{ b: home }, " home"]);
     const on = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e)).length;
-    out.push(`<span><b>${on}</b>/${this.L.lights.length} lights</span>`);
+    addChip("", [{ b: on }, "/" + this.L.lights.length + " lights"]);
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (ur) out.push(`<span class="warn">${ur} no link</span>`);
-    if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
-    this.el("#chips").innerHTML = out.join("");
+    if (ur) addChip("warn", [ur + " no link"]);
+    if (this.connWarn) addChip("warn", [this.connLabel == null ? "" : String(this.connLabel)]);
+  }
+  setHint(boldText, boldColor, restText) {
+    const hint = this.el("#hint");
+    hint.textContent = "";
+    const b = document.createElement("b");
+    b.style.color = boldColor;
+    b.textContent = boldText == null ? "" : String(boldText);
+    hint.appendChild(b);
+    hint.appendChild(document.createTextNode(restText == null ? "" : String(restText)));
   }
   toast(t, bad) {
     const e = this.el("#toast");
@@ -1476,7 +1551,7 @@ class MapCore {
         l.y = Math.round(w.y / g) * g;
         this.paintLamps();
         const r = this.roomAt(l.x, l.y);
-        this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(a.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+        this.setHint(this.nameFor(a.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         return;
       }
       if (a.mode === "bright") {
@@ -1615,7 +1690,7 @@ class MapCore {
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
     this.paint();
-    this.el("#hint").innerHTML = `<b style="color:${P.ui}">${x}, ${y}</b> \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform");
+    this.setHint(`${x}, ${y}`, P.ui, ` \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
   }
   refLimits(refs, touched, g) {
     let x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
@@ -1657,7 +1732,7 @@ class MapCore {
     const C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.el("#hint").innerHTML = `<b style="color:${P.lamp}">${this.nameFor(e)} ${pct}%</b> \xB7 release to apply`;
+    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
   endRing(e) {
     const pct = this.ringPct;
@@ -1678,7 +1753,7 @@ class MapCore {
     this.sheetS = seed ? seed[1] : 0;
     const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
     const col = this.canColor(e);
-    s.innerHTML = `<div class="hd"><b>${this.nameFor(e)}</b><span>${this.roomFor(e) ? this.roomFor(e).name : "unplaced"} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
+    s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
@@ -1719,14 +1794,14 @@ class MapCore {
     const ls = this.roomLights(roomId), lit = ls.filter((l) => this.isOn(l.e));
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
-    s.innerHTML = `<div class="hd"><b>${r.name}</b><span>${lit.length}/${ls.length} on</span></div>
+    s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
       <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
         <button data-act="on">All on</button><button data-act="off">All off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
-        ${ls.map((l) => this.nameFor(l.e)).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+        ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -1898,7 +1973,7 @@ class MapCore {
           l.y = Math.round(w.y / this.grid()) * this.grid();
           this.paintLamps();
           const r = this.roomAt(l.x, l.y);
-          this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(l.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+          this.setHint(this.nameFor(l.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         }
       };
       const up = () => {
@@ -1930,20 +2005,30 @@ class MapCore {
     this.L.rooms.forEach((r) => {
       const d = document.createElement("div");
       d.className = "item";
-      d.innerHTML = `<span class="sw" style="background:${this.roomColor(r)}"></span>
-        <input style="flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit" value="${r.name.replace(/"/g, "&quot;")}">
-        <button data-del="${r.id}" title="Delete room">\u2715</button>`;
-      d.querySelector("input").addEventListener("change", (ev) => {
+      const sw = document.createElement("span");
+      sw.className = "sw";
+      sw.style.background = this.roomColor(r);
+      const inp = document.createElement("input");
+      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
+      inp.value = r.name == null ? "" : String(r.name);
+      inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
         this.paint();
       });
-      d.querySelector("[data-del]").addEventListener("click", () => {
+      const del = document.createElement("button");
+      del.setAttribute("data-del", r.id == null ? "" : String(r.id));
+      del.title = "Delete room";
+      del.textContent = "\u2715";
+      del.addEventListener("click", () => {
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((x) => x.id !== r.id);
         this.save();
         this.paint();
       });
+      d.appendChild(sw);
+      d.appendChild(inp);
+      d.appendChild(del);
       tray.appendChild(d);
     });
     const groups = {};
@@ -1965,13 +2050,24 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML = `<span class="sw ${this.isOn(l.e) ? "on" : ""}"></span><span class="nm">${this.nameFor(l.e)}</span><button data-rm="${l.e}" title="Remove from map">\u2715</button>`;
-        d.querySelector("[data-rm]").onclick = () => {
+        const sw = document.createElement("span");
+        sw.className = "sw" + (this.isOn(l.e) ? " on" : "");
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = this.nameFor(l.e);
+        const rm = document.createElement("button");
+        rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
+        rm.title = "Remove from map";
+        rm.textContent = "\u2715";
+        rm.onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           this.save();
           this.paint();
         };
+        d.appendChild(sw);
+        d.appendChild(nm);
+        d.appendChild(rm);
         tray.appendChild(d);
       });
     });
