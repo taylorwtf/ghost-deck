@@ -44,15 +44,19 @@ def db_init():
 def load_oui():
     m = {}
     try:
-        for ln in open(OUI):
-            if ln.startswith("#") or not ln.strip():
-                continue
-            p = ln.split(None, 2)
-            if len(p) >= 2:
-                hexs = p[0].replace("-", "").upper()
-                m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
-    except OSError:
-        pass
+        with open(OUI, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("#") or not ln.strip():
+                    continue
+                p = ln.split(None, 2)
+                if len(p) >= 2:
+                    hexs = p[0].replace("-", "").upper()
+                    m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
+    except OSError as e:
+        log("WARNING: OUI table %s missing or unreadable: %s" % (OUI, e))
+        return m
+    if not m:
+        log("WARNING: OUI table %s loaded 0 entries" % OUI)
     return m
 
 def wpa(cmd):

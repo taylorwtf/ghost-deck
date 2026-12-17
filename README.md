@@ -86,7 +86,7 @@ runtime — the chroot can be wiped and rebuilt while Android stays intact, and 
 
 ## The stack
 
-Every daemon below runs inside the chroot and is supervised. Use `deck_cycle.py` to restart things —
+Every daemon below runs inside the chroot and is supervised. Use `tools/deck_cycle.py` to restart things —
 never bare `kill` / `pgrep`.
 
 | Daemon | Role |
@@ -101,7 +101,7 @@ never bare `kill` / `pgrep`.
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management. |
+| `deck_supervisor.py` | Lifecycle management (restart individual daemons with `tools/deck_cycle.py`). |
 | `deck_watchdog.sh` | Chroot-side loop — relaunch anything missing, every pass. |
 
 ---
@@ -154,6 +154,7 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 
 ```
 deck/                        ->  /root/deck                       (inside the chroot)
+tools/                       ->  /root/tools                      (optional operator CLIs, inside the chroot)
 boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
@@ -176,7 +177,7 @@ ssh -p 2222 root@<tablet-ip>
 
 ```sh
 # safe daemon restart cycle (root, Android shell)
-chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
+chroot /data/local/linux /usr/bin/python3 /root/tools/deck_cycle.py /root/deck/<daemon>.py
 
 # watch what is happening
 cat /data/local/deck.log
@@ -190,28 +191,35 @@ cat /data/local/deck.log
 .
 ├── README.md
 ├── docs/
-│   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
+│   ├── reconstruction.md      # rebuild-from-dead-device notes + every device trap
+│   ├── STAGE2_REPORT.md       # measured phase-status report
+│   └── STAGE2_5_REPORT.md
 ├── boot/                      # deployed under /data/adb  (Android side)
 │   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
 │   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+├── tools/                     # optional operator CLIs (deployed to /root/tools)
+│   ├── census.py              #   process + /dev/diag holder census
+│   ├── db_inspect.py          #   rf.db table row counts
+│   ├── deck_cycle.py          #   safe single-daemon SIGTERM restart helper
+│   ├── diag_check.py          #   LTE DIAG byte-rate and ring check
+│   ├── lte_dm.py              #   lte_state.json summary dump
+│   └── rfdb.py                #   read-only rf.db table preview
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
     ├── rf_collector.py        #   sensor fusion -> rf.db
     ├── rf_watchdog.py         #   alert engine
+    ├── oui.txt                #   offline IEEE OUI prefix table for Wi-Fi vendor lookup
     ├── lte/
     │   ├── lte_watch.py       #   diag supervisor
     │   └── qcsuper/           #   vendored upstream capture tool
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
-    ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
-    ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
-    ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
+    ├── launch_keep.sh · rndis_keep.py
+    ├── deck_supervisor.py · deck_watchdog.sh
     ├── assets/                #   operator portraits, splash video
-    ├── fonts/                 #   JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md       #   measured phase-status report
-    └── STAGE2_5_REPORT.md
+    └── fonts/                 #   JetBrains Mono woff2 (offline)
 ```
 
 Runtime data — `rf.db`, capture rings, logs, tokens — is gitignored and regenerates on device.

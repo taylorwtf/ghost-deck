@@ -57,7 +57,7 @@ last_sntp = 0.0
 last_export_day = None
 DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
            "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
-           "/root/deck/rf_watchdog.py"]
+           "/root/deck/rf_watchdog.py", "/root/deck/modem_log.py"]
 
 
 def alive(path):
