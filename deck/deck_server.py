@@ -614,8 +614,14 @@ def do_action(p, auth_token=None):
 
 
 RFDB = "/root/deck/rf.db"
+SPATIAL_LAB_DB = os.path.join(DECK_DIR, "lab", "spatial_lab.db")
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+
+
+def _spatial_engine():
+    from lab.spatial import SpatialLabEngine
+    return SpatialLabEngine(lab_db_path=SPATIAL_LAB_DB, rf_db_path=RFDB)
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -1436,6 +1442,11 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
+        elif path_only == "/api/lab/spatial":
+            try:
+                self._send(200, json.dumps(_spatial_engine().get_spatial_state()))
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "err": str(e)}))
         elif path_only.startswith("/map/"):
             if not self._is_ha_authorized():
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
@@ -1567,6 +1578,22 @@ class H(BaseHTTPRequestHandler):
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
+            except Exception as e:
+                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            return
+        if path_only == '/api/lab/spatial/calibrate':
+            try:
+                raw_body = self.rfile.read(n) if n else b'{}'
+                p = json.loads(raw_body)
+                if not isinstance(p, dict):
+                    raise ValueError("JSON object required")
+                room_id = p.get("room_id")
+                scale = p.get("meters_per_grid_unit")
+                res = _spatial_engine().calibrate_room(room_id, meters_per_grid_unit=scale)
+                code = 200 if res.get("ok") else 409
+                self._send(code, json.dumps(res))
+            except ValueError as e:
+                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return

@@ -2,6 +2,9 @@
 rf.db
 rf.db-shm
 rf.db-wal
+spatial_lab.db
+spatial_lab.db-shm
+spatial_lab.db-wal
 watchdog.json
 watchdog.json.tmp
 *.log

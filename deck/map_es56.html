@@ -66,6 +66,7 @@ if (!Array.prototype.flatMap) {
         var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
         var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
           url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
+          url.indexOf(location.origin + "/api/lab/") === 0 || url.indexOf("/api/lab/") === 0 ||
           url === "apartment-map.js";
         if (isDeck) {
           init = init ? Object.assign({}, init) : {};

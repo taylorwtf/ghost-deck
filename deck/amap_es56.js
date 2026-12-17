@@ -181,7 +181,8 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  rf: ico('<path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="19.5" r="1"/>')
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -347,6 +348,22 @@ const STYLE = `
  border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
+.amap #bRfLab{white-space:nowrap;flex:0 0 auto}
+.amap #bRfLab svg{width:15px;height:15px;flex:0 0 auto}
+.amap #gRfLab{pointer-events:none}
+.amap .rflab-poly{fill:${P.ui};stroke:${P.ui};stroke-width:1.5;pointer-events:none}
+.amap .rflab-poly.match{fill:${P.ui};fill-opacity:.22;stroke:${P.ui};stroke-width:3;stroke-dasharray:8 5;stroke-opacity:.95}
+.amap .rflab-badge-bg{fill:rgba(5,12,20,.88);stroke:${P.ui};stroke-width:1.2}
+.amap .rflab-badge-tx{fill:${P.ui};font-size:12px;font-weight:600;letter-spacing:1.2px;text-transform:uppercase;pointer-events:none}
+.amap .rflab-bar{display:flex;align-items:center;flex:0 0 auto;min-height:44px;padding:6px 16px;background:rgba(13,19,28,.96);border-bottom:1px solid ${P.line};z-index:5}
+.amap .rflab-bar > * + *{margin-left:10px}
+.amap .rflab-bar .rflab-tag{font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};white-space:nowrap}
+.amap .rflab-bar .rf-chip{display:inline-flex;align-items:center;padding:4px 10px;border-radius:4px;border:1px solid ${P.line2};background:${P.bg};font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:${P.dim};white-space:nowrap}
+.amap .rflab-bar .rf-chip.active{border-color:${P.ui};color:${P.ui};font-weight:600}
+.amap .rflab-bar .rf-chip.standby{border-color:${P.lamp};color:${P.lamp};font-weight:600}
+.amap .rflab-bar .rflab-spacer{flex:1 1 auto;min-width:8px}
+.amap .rflab-bar select{background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:4px;height:32px;padding:0 10px;font:inherit;font-size:11.5px;touch-action:auto}
+.amap .rflab-bar button{height:32px;padding:0 12px;font-size:11px;white-space:nowrap}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
 const SKELETON = `
@@ -358,17 +375,25 @@ const SKELETON = `
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
   <span id="sceneBtns" style="display:contents"></span>
+  <button id="bRfLab" title="Toggle RF Lab Wi-Fi room fingerprinting overlay">${ICON.rf}<span>RF Lab</span></button>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
   <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
+<div id="rfLabBar" class="rflab-bar hide">
+  <span class="rflab-tag">RF Lab</span>
+  <span id="rfLabChip" class="rf-chip">LOADING</span>
+  <div class="rflab-spacer"></div>
+  <select id="rfLabRoom" aria-label="Room to calibrate"></select>
+  <button id="rfLabCal" class="solid" title="Capture live Wi-Fi RSSI fingerprint for selected room">Calibrate</button>
+</div>
 <main>
   <div id="stage">
     <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
       <defs id="gDefs"></defs>
-      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
+      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfLab"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
@@ -556,6 +581,10 @@ class MapCore {
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
     this.BASE = { x: -25, y: -25, w: 1400, h: 850 };
+    this.rfLabOn = false;
+    this.rfLabState = null;
+    this._rfLabTimer = null;
+    this._rfLabSeq = 0;
     this.build();
     this.paint();
   }
@@ -573,6 +602,7 @@ class MapCore {
     this.svg = this.el("#svg");
     this.gGrid = this.el("#gGrid");
     this.gRooms = this.el("#gRooms");
+    this.gRfLab = this.el("#gRfLab");
     this.gDoors = this.el("#gDoors");
     this.gHalo = this.el("#gHalo");
     this.gLamps = this.el("#gLamps");
@@ -1059,12 +1089,194 @@ class MapCore {
   paint() {
     this.paintGrid();
     this.paintRooms();
+    this.paintRfLab();
     this.paintFurn();
     this.paintDoors();
     this.paintLamps();
     this.paintTray();
     this.paintScenes();
     this.paintChips();
+  }
+  /* ---------- RF Lab spatial overlay (opt-in) ---------- */
+  setRfLab(on) {
+    const next = !!on;
+    if (this.rfLabOn === next) return;
+    this.rfLabOn = next;
+    this._rfLabSeq += 1;
+    const btn = this.el("#bRfLab");
+    const bar = this.el("#rfLabBar");
+    if (btn) btn.classList.toggle("on", next);
+    if (bar) bar.classList.toggle("hide", !next);
+    if (this._rfLabTimer) {
+      clearInterval(this._rfLabTimer);
+      this._rfLabTimer = null;
+    }
+    if (!next) {
+      this.rfLabState = null;
+      if (this.gRfLab) this.gRfLab.innerHTML = "";
+      this.paintChips();
+      return;
+    }
+    this.syncRfLabRooms();
+    this.pollRfLab();
+    this._rfLabTimer = setInterval(() => this.pollRfLab(), 4000);
+    this.paintChips();
+  }
+  syncRfLabRooms() {
+    const sel = this.el("#rfLabRoom");
+    if (!sel) return;
+    const prev = sel.value;
+    const counts = {};
+    if (this.rfLabState && Array.isArray(this.rfLabState.rooms)) {
+      this.rfLabState.rooms.forEach((rm) => {
+        counts[rm.id] = rm.samples || 0;
+      });
+    }
+    sel.innerHTML = "";
+    this.L.rooms.forEach((r) => {
+      const opt = document.createElement("option");
+      opt.value = r.id;
+      const n = counts[r.id] || 0;
+      opt.textContent = r.name + (n > 0 ? " (" + n + ")" : "");
+      sel.appendChild(opt);
+    });
+    if (prev && this.L.rooms.some((r) => r.id === prev)) sel.value = prev;
+  }
+  pollRfLab() {
+    if (!this.rfLabOn) return;
+    const seq = this._rfLabSeq;
+    fetch("/api/lab/spatial", { cache: "no-store" })
+      .then((r) => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then((data) => {
+        if (!this.rfLabOn || seq !== this._rfLabSeq) return;
+        this.rfLabState = data;
+        this.syncRfLabRooms();
+        this.paintRfLab();
+        this.paintChips();
+      })
+      .catch((e) => {
+        if (!this.rfLabOn || seq !== this._rfLabSeq) return;
+        this.rfLabState = { ok: false, status: "STANDBY_NO_SIGNAL", err: e.message };
+        this.paintRfLab();
+        this.paintChips();
+      });
+  }
+  calibrateRfLabRoom(roomId) {
+    if (!this.rfLabOn || !roomId) return;
+    const seq = this._rfLabSeq;
+    const calBtn = this.el("#rfLabCal");
+    if (calBtn) calBtn.disabled = true;
+    fetch("/api/lab/spatial/calibrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room_id: roomId })
+    })
+      .then((r) => r.json().then((j) => ({ ok: r.ok, status: r.status, data: j })))
+      .then((res) => {
+        if (calBtn) calBtn.disabled = false;
+        if (!this.rfLabOn || seq !== this._rfLabSeq) return;
+        const d = res.data || {};
+        if (!res.ok || !d.ok) {
+          this.toast("RF calibrate: " + (d.status || d.err || ("HTTP " + res.status)), true);
+          this.pollRfLab();
+          return;
+        }
+        if (d.spatial) {
+          this.rfLabState = d.spatial;
+          this.syncRfLabRooms();
+          this.paintRfLab();
+          this.paintChips();
+        } else {
+          this.pollRfLab();
+        }
+        const rm = this.L.rooms.find((x) => x.id === roomId);
+        this.toast("Calibrated " + (rm ? rm.name : roomId) + " \xB7 " + (d.bssid_count || 0) + " BSSIDs");
+      })
+      .catch((e) => {
+        if (calBtn) calBtn.disabled = false;
+        if (!this.rfLabOn || seq !== this._rfLabSeq) return;
+        this.toast("RF calibrate failed: " + e.message, true);
+      });
+  }
+  paintRfLab() {
+    const g = this.gRfLab;
+    if (!g) return;
+    g.innerHTML = "";
+    const chipEl = this.el("#rfLabChip");
+    if (!this.rfLabOn) return;
+    const st = this.rfLabState;
+    if (!st) {
+      if (chipEl) {
+        chipEl.textContent = "LOADING";
+        chipEl.className = "rf-chip";
+      }
+      return;
+    }
+    const status = st.status || "STANDBY_NO_SIGNAL";
+    if (chipEl) {
+      if (status === "ACTIVE" && st.matched_room) {
+        const pct = Math.round((st.confidence || 0) * 100);
+        chipEl.textContent = (st.matched_room_name || st.matched_room) + " \xB7 " + pct + "% \xB7 " + (st.matched_bssids || 0) + " BSSID";
+        chipEl.className = "rf-chip active";
+      } else if (status === "STANDBY_UNCALIBRATED") {
+        chipEl.textContent = "STANDBY_UNCALIBRATED (" + (st.calibrated_rooms || 0) + "/" + (st.min_calibrated_rooms || 2) + ")";
+        chipEl.className = "rf-chip standby";
+      } else {
+        chipEl.textContent = status;
+        chipEl.className = "rf-chip standby";
+      }
+    }
+    if (status !== "ACTIVE" || !st.matched_room) return;
+    const scoreMap = {};
+    if (Array.isArray(st.rooms)) {
+      st.rooms.forEach((rm) => {
+        scoreMap[rm.id] = rm;
+      });
+    }
+    this.L.rooms.forEach((r) => {
+      const info = scoreMap[r.id];
+      const pts = r.p.map((p) => p.join(",")).join(" ");
+      if (r.id === st.matched_room) {
+        g.appendChild(this.el0("polygon", {
+          points: pts,
+          class: "rflab-poly match",
+          "data-rf-room": r.id
+        }));
+        const c = this.centroid(r.p);
+        const pct = Math.round((st.confidence || 0) * 100);
+        const txt = "RF " + pct + "% \xB7 " + (st.matched_bssids || 0) + " BSSID";
+        const bw = Math.max(132, txt.length * 8.4 + 20);
+        const by = c.y + 30;
+        g.appendChild(this.el0("rect", {
+          x: (c.x - bw / 2).toFixed(1),
+          y: by.toFixed(1),
+          width: bw.toFixed(1),
+          height: "24",
+          rx: "4",
+          class: "rflab-badge-bg"
+        }));
+        const tx = this.el0("text", {
+          x: c.x.toFixed(1),
+          y: (by + 16).toFixed(1),
+          class: "rflab-badge-tx",
+          "text-anchor": "middle"
+        });
+        tx.textContent = txt;
+        g.appendChild(tx);
+      } else if (info && info.score > 0.05) {
+        const op = Math.min(0.14, info.score * 0.18).toFixed(3);
+        g.appendChild(this.el0("polygon", {
+          points: pts,
+          class: "rflab-poly",
+          "fill-opacity": op,
+          "stroke-opacity": "0.28",
+          "data-rf-room": r.id
+        }));
+      }
+    });
   }
   roomColor(r) {
     return P.rooms[r.id] || "#3E5468";
@@ -1805,6 +2017,15 @@ class MapCore {
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
+    const bRf = this.el("#bRfLab");
+    if (bRf) bRf.onclick = () => this.setRfLab(!this.rfLabOn);
+    const bCal = this.el("#rfLabCal");
+    if (bCal) {
+      bCal.onclick = () => {
+        const sel = this.el("#rfLabRoom");
+        if (sel && sel.value) this.calibrateRfLabRoom(sel.value);
+      };
+    }
     this.el("#bAllOff").onclick = async () => {
       const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
       const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
