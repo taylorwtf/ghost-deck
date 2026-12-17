@@ -21,3 +21,4 @@ ld_test_ring/
 ha_token
 deck_token
 deck_server.log
+deck/lab/state/

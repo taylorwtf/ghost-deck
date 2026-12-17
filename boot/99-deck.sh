@@ -187,10 +187,50 @@ boot_log() {
   fi
 }
 
+# Verify $CH/sys is a trusted non-symlink directory and mount sysfs idempotently
+# (read-write, with bind-mount fallback from /sys for Android 7.1.1 kernels).
+ensure_chroot_sysfs() {
+  _ch="${1:-$CH}"
+  _expected_uid="${2:-0}"
+  _mounts_file="${3:-${PROC_MOUNTS:-/proc/mounts}}"
+  _sys_dir="$_ch/sys"
+  TRUST_ERR=""
+
+  verify_trusted_dir "$_ch" "$_expected_uid" || return 1
+
+  if [ -L "$_sys_dir" ]; then
+    TRUST_ERR="sysfs mount point $_sys_dir is a symlink"
+    return 1
+  fi
+  if [ -e "$_sys_dir" ] && [ ! -d "$_sys_dir" ]; then
+    TRUST_ERR="sysfs mount point $_sys_dir is not a directory"
+    return 1
+  fi
+  if [ ! -e "$_sys_dir" ]; then
+    mkdir -p "$_sys_dir" 2>/dev/null && chmod 755 "$_sys_dir" 2>/dev/null || {
+      TRUST_ERR="failed to create sysfs mount point $_sys_dir"
+      return 1
+    }
+  fi
+
+  verify_trusted_dir "$_sys_dir" "$_expected_uid" || return 1
+
+  if grep -Fq " $_sys_dir " "$_mounts_file" 2>/dev/null; then
+    return 0
+  fi
+
+  mount -t sysfs sysfs "$_sys_dir" 2>/dev/null || mount -o bind /sys "$_sys_dir" 2>/dev/null || {
+    TRUST_ERR="failed to mount sysfs at $_sys_dir"
+    return 1
+  }
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   verify_trusted_dir "$CH" 0 || return 1
   grep -q " $CH/proc " /proc/mounts 2>/dev/null || { mkdir -p "$CH/proc"; mount -t proc proc "$CH/proc" 2>/dev/null; }
+  ensure_chroot_sysfs "$CH" 0 || boot_log "[BOOT] REFUSED sysfs mount: $TRUST_ERR"
   grep -q " $CH/dev " /proc/mounts 2>/dev/null || { mkdir -p "$CH/dev/pts"; mount -o bind /dev "$CH/dev" 2>/dev/null; }
   grep -q " $CH/dev/pts " /proc/mounts 2>/dev/null || mount -t devpts devpts "$CH/dev/pts" 2>/dev/null
   mkdir -p "$CH/data/misc/wifi/sockets"

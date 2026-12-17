@@ -12,7 +12,7 @@
 ### AN AUTONOMOUS RF / LTE RECONNAISSANCE NODE
 ### BUILT FROM A DEAD ANDROID TABLET
 
-`Lenovo Tab 4 10 Plus`  ·  `LineageOS 18.1`  ·  `Magisk 27.0`  ·  `Ubuntu 22.04 chroot`
+`Lenovo Tab 4 10 Plus (TB-X704V)`  ·  `Android 7.1.1`  ·  `MSM8953`  ·  `Magisk 27.0`  ·  `Ubuntu 22.04 chroot`
 
 *No laptop tether. No cloud. No SIM required.*
 
@@ -46,8 +46,9 @@ point of this repo — they capture every failure mode we hit and the exact fix 
 
 | Component | Detail |
 |---|---|
-| Device | Lenovo Tab 4 10 Plus — `TB-X704F` / `TB-X704V` |
-| SoC | Snapdragon 636 (MSM8953 family), arm64 |
+| Device | Lenovo Tab 4 10 Plus — `TB-X704V` (`TB-X704` family) |
+| SoC | Qualcomm `MSM8953` (Snapdragon 625), arm64 |
+| OS | Android `7.1.1` (stock) + Magisk `27.0` |
 | Radio | Qualcomm modem, DIAG exposed over USB |
 | Sensing | wifi scan · BLE scan · GNSS · modem telemetry · LTE signalling |
 | Power | USB-C (boot hook raises input current limit for sustained capture) |
@@ -62,10 +63,10 @@ partition names) — audit them before transplanting to other hardware.
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │  ANDROID HOST                                                     │
-│  LineageOS 18.1 (Android 11)  +  Magisk 27.0 root                │
+│  Android 7.1.1 (TB-X704V)  +  Magisk 27.0 root                    │
 │                                                                   │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
-│     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
+│     1. prepare chroot mounts  (proc · sys · /dev · devpts · sock)│
 │     2. supervise watchdog       (relaunch if dead, every 20 s)    │
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
@@ -129,7 +130,7 @@ This is the path a new operator should follow. Each step maps to a file or doc i
 ### 1 — Flash the base
 
 ```
-LineageOS 18.1 (Android 11) for TB-X704   +   Magisk 27.0 rooted boot image
+Android 7.1.1 (stock) for TB-X704V (MSM8953)   +   Magisk 27.0 rooted boot image
 ```
 
 > **Root gotcha.** If the on-device TWRP installer freezes during a Magisk flash — a known failure
@@ -210,6 +211,10 @@ cat /data/local/deck.log
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
     ├── assets/                #   operator portraits, splash video
     ├── fonts/                 #   JetBrains Mono woff2 (offline)
+    ├── lab/                   #   isolated hardware R&D probe & spike harness
+    │   ├── hw_probe.py        #     zero-mock runtime hardware capability probe
+    │   ├── lab_runner.py      #     timeout + RSS-capped spike runner
+    │   └── README.md          #     verification steps & graduation criteria
     ├── STAGE2_REPORT.md       #   measured phase-status report
     └── STAGE2_5_REPORT.md
 ```
@@ -230,7 +235,7 @@ automatically and the armed alert rules activate. No reconfiguration required.
 ## Attribution
 
 - [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` (see its own LICENSE / README)
-- [LineageOS 18.1](https://lineageos.org) — base ROM
+- Android 7.1.1 (stock Lenovo `TB-X704V` / `MSM8953`) — base OS
 - [Magisk 27.0](https://github.com/topjohnwu/Magisk/releases/tag/v27.0) — root
 - [Ubuntu 22.04 arm64 base](http://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/) — chroot rootfs
 - [JetBrains Mono](https://www.jetbrains.com/mono/) — UI typeface, served locally

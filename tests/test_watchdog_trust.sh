@@ -272,5 +272,101 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# 12. boot/99-deck.sh ensure_chroot_sysfs trust guards, idempotency, and bind fallback
+SYSFS_MOCK_BIN="$TMPDIR_ROOT/sysfs_mock_bin"
+mkdir -p "$SYSFS_MOCK_BIN"
+MOUNT_CALL_LOG="$TMPDIR_ROOT/mount_calls.log"
+FAKE_MOUNTS="$TMPDIR_ROOT/fake_mounts"
+: > "$FAKE_MOUNTS"
+
+# Mock mount that records invocations and succeeds for -t sysfs
+cat > "$SYSFS_MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MOUNT_CALL_LOG"
+exit 0
+EOF
+chmod 755 "$SYSFS_MOCK_BIN/mount"
+
+PATH="$SYSFS_MOCK_BIN:$ORIG_PATH"
+
+# 12a. Symlinked $CH/sys is rejected and mount is never invoked
+SYS_SYM_CH="$TMPDIR_ROOT/sys_sym_ch"
+mkdir -p "$SYS_SYM_CH"
+chmod 755 "$SYS_SYM_CH"
+ln -s /tmp "$SYS_SYM_CH/sys"
+: > "$MOUNT_CALL_LOG"
+assert_fail "ensure_chroot_sysfs rejects symlinked chroot/sys" \
+  ensure_chroot_sysfs "$SYS_SYM_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+assert_err_contains "symlinked chroot/sys error mentions symlink" "symlink"
+assert_pass "symlinked chroot/sys never invokes mount" \
+  test ! -s "$MOUNT_CALL_LOG"
+
+# 12b. Regular file at $CH/sys is rejected
+SYS_FILE_CH="$TMPDIR_ROOT/sys_file_ch"
+mkdir -p "$SYS_FILE_CH"
+chmod 755 "$SYS_FILE_CH"
+printf 'not a dir\n' > "$SYS_FILE_CH/sys"
+assert_fail "ensure_chroot_sysfs rejects regular file at chroot/sys" \
+  ensure_chroot_sysfs "$SYS_FILE_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+
+# 12c. World-writable $CH/sys is rejected
+SYS_WW_CH="$TMPDIR_ROOT/sys_ww_ch"
+mkdir -p "$SYS_WW_CH/sys"
+chmod 755 "$SYS_WW_CH"
+chmod 777 "$SYS_WW_CH/sys"
+assert_fail "ensure_chroot_sysfs rejects world-writable chroot/sys" \
+  ensure_chroot_sysfs "$SYS_WW_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+chmod 755 "$SYS_WW_CH/sys"
+
+# 12d. Unmounted $CH/sys is created and mounted via mount -t sysfs
+SYS_OK_CH="$TMPDIR_ROOT/sys_ok_ch"
+mkdir -p "$SYS_OK_CH"
+chmod 755 "$SYS_OK_CH"
+: > "$MOUNT_CALL_LOG"
+assert_pass "ensure_chroot_sysfs creates and mounts unmounted chroot/sys" \
+  ensure_chroot_sysfs "$SYS_OK_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+assert_pass "ensure_chroot_sysfs invokes mount -t sysfs" \
+  grep -Fq -- "-t sysfs sysfs $SYS_OK_CH/sys" "$MOUNT_CALL_LOG"
+
+# 12e. Already mounted $CH/sys is an idempotent no-op
+printf 'sysfs %s/sys sysfs rw,relatime 0 0\n' "$SYS_OK_CH" > "$FAKE_MOUNTS"
+: > "$MOUNT_CALL_LOG"
+assert_pass "ensure_chroot_sysfs is idempotent when already mounted" \
+  ensure_chroot_sysfs "$SYS_OK_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+assert_pass "already mounted chroot/sys does not invoke mount" \
+  test ! -s "$MOUNT_CALL_LOG"
+
+# 12f. Bind-mount fallback from /sys when mount -t sysfs fails (Android 7.1.1)
+: > "$FAKE_MOUNTS"
+: > "$MOUNT_CALL_LOG"
+cat > "$SYSFS_MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MOUNT_CALL_LOG"
+if [ "\$1" = "-t" ] && [ "\$2" = "sysfs" ]; then
+  exit 1
+fi
+if [ "\$1" = "-o" ] && [ "\$2" = "bind" ] && [ "\$3" = "/sys" ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$SYSFS_MOCK_BIN/mount"
+assert_pass "ensure_chroot_sysfs falls back to bind-mount /sys when sysfs mount fails" \
+  ensure_chroot_sysfs "$SYS_OK_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+assert_pass "bind fallback invoked mount -o bind /sys" \
+  grep -Fq -- "-o bind /sys $SYS_OK_CH/sys" "$MOUNT_CALL_LOG"
+
+# 12g. Fails closed when both sysfs mount and bind fallback fail
+cat > "$SYSFS_MOCK_BIN/mount" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$SYSFS_MOCK_BIN/mount"
+assert_fail "ensure_chroot_sysfs fails closed when both sysfs and bind mount fail" \
+  ensure_chroot_sysfs "$SYS_OK_CH" "$CURRENT_UID" "$FAKE_MOUNTS"
+assert_err_contains "mount failure sets descriptive TRUST_ERR" "failed to mount sysfs"
+
+PATH="$ORIG_PATH"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
