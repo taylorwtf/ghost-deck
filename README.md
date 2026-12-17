@@ -206,8 +206,14 @@ cat /data/local/deck.log
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
-    ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
+    ├── census.py · lte_dm.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
+    ├── lab/                   #   isolated RF/sensing lab sandbox + passive capability audit
+    │   ├── audit/             #     passive_audit.py -> rf_capabilities.json
+    │   ├── experiments/       #     active sensing prototypes
+    │   ├── legacy/            #     quarantined probes (direct2, ld_test, lte_restart, atdrv*)
+    │   ├── data/              #     gitignored raw audit logs & experiment outputs
+    │   └── lab_guard.py       #     production write-blocker & daemon PID guard
     ├── assets/                #   operator portraits, splash video
     ├── fonts/                 #   JetBrains Mono woff2 (offline)
     ├── STAGE2_REPORT.md       #   measured phase-status report

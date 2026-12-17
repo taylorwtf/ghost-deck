@@ -1,45 +1,30 @@
 #!/usr/bin/env python3
-# lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
-# Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
-# decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
+# QUARANTINED LEGACY PROBE — ld_test.py (moved from deck/ld_test.py)
+# Previously wrote test runs directly into production /root/deck/rf.db and
+# /data/adb/edge-core/*.json. Now guarded by lab_guard.assert_safe_output_path()
+# so any invocation targeting production paths fails closed.
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
+
+_LAB_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _LAB_DIR not in sys.path:
+    sys.path.insert(0, _LAB_DIR)
+
+import lab_guard  # noqa: E402
 
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-RING = "/root/deck/ld_test_ring"
+RING = os.environ.get("LD_TEST_RING", "/root/deck/ld_test_ring")
 
 def ensure_pycrate():
+    # Offline-first: never make network requests to download wheels.
     try:
         import pycrate_lte  # noqa
         return True
     except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
         return False
-    return False
 
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
@@ -53,13 +38,35 @@ def qc_ts(q):
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
             CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
-RFDB = "/root/deck/rf.db"
-LTE_STATE = "/data/adb/edge-core/lte_state.json"
-STATE_F = "/data/adb/edge-core/decode_state.json"
-CELLS_F = "/data/adb/edge-core/decoded_cells.json"
-MIB_F = "/data/adb/edge-core/mib_obs.json"
-PAGE_F = "/data/adb/edge-core/paging_obs.json"
+RFDB = os.environ.get("LD_TEST_RFDB", "/root/deck/rf.db")
+LTE_STATE = os.environ.get("LD_TEST_LTE_STATE", "/data/adb/edge-core/lte_state.json")
+STATE_F = os.environ.get("LD_TEST_STATE_F", "/data/adb/edge-core/decode_state.json")
+CELLS_F = os.environ.get("LD_TEST_CELLS_F", "/data/adb/edge-core/decoded_cells.json")
+MIB_F = os.environ.get("LD_TEST_MIB_F", "/data/adb/edge-core/mib_obs.json")
+PAGE_F = os.environ.get("LD_TEST_PAGE_F", "/data/adb/edge-core/paging_obs.json")
 LOG_PCCH_V9 = 0xB0CB
+
+
+def validate_output_paths():
+    """Fail closed if any output target points to a protected production path."""
+    for label, path in (
+        ("PHY_F", PHY_F),
+        ("RFDB", RFDB),
+        ("LTE_STATE", LTE_STATE),
+        ("STATE_F", STATE_F),
+        ("CELLS_F", CELLS_F),
+        ("MIB_F", MIB_F),
+        ("PAGE_F", PAGE_F),
+    ):
+        try:
+            lab_guard.assert_safe_output_path(path)
+        except lab_guard.LabGuardError as exc:
+            sys.stderr.write(
+                f"[LAB-GUARD] REFUSED ld_test.py: {label}={path!r} is a protected production path.\n"
+                f"{exc}\n"
+                "Set --lab-dir <isolated_dir> (inside deck/lab/data/) to run ld_test.py safely.\n"
+            )
+            raise SystemExit(2)
 
 import copy
 _rspec = None
@@ -424,6 +431,20 @@ def loop():
         time.sleep(120)
 
 if __name__ == "__main__":
+    if "--lab-dir" in sys.argv:
+        idx = sys.argv.index("--lab-dir")
+        if idx + 1 >= len(sys.argv):
+            sys.stderr.write("[LAB-GUARD] --lab-dir requires a directory path.\n")
+            raise SystemExit(2)
+        lab_out = sys.argv[idx + 1]
+        RFDB = os.path.join(lab_out, "rf.db")
+        LTE_STATE = os.path.join(lab_out, "lte_state.json")
+        PHY_F = os.path.join(lab_out, "phy_rssi.json")
+        STATE_F = os.path.join(lab_out, "decode_state.json")
+        CELLS_F = os.path.join(lab_out, "decoded_cells.json")
+        MIB_F = os.path.join(lab_out, "mib_obs.json")
+        PAGE_F = os.path.join(lab_out, "paging_obs.json")
+    validate_output_paths()
     if "--once" in sys.argv:
         ensure_pycrate()
         decode_once()
