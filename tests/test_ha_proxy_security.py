@@ -3,6 +3,8 @@ import io
 import json
 import os
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -10,6 +12,7 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
@@ -37,17 +40,22 @@ class MockHAHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
-        payload = json.dumps(
-            [
-                {
-                    "entity_id": "light.living_room",
-                    "state": "on",
-                    "attributes": {"friendly_name": "Living Room"},
-                }
-            ]
-        ).encode("utf-8")
+        if self.path == "/local/apartment-map/apartment-map.js":
+            payload = b"/* mock apartment-map.js */\n"
+            content_type = "text/javascript"
+        else:
+            payload = json.dumps(
+                [
+                    {
+                        "entity_id": "light.living_room",
+                        "state": "on",
+                        "attributes": {"friendly_name": "Living Room"},
+                    }
+                ]
+            ).encode("utf-8")
+            content_type = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -69,7 +77,94 @@ class RemoteClientH(deck_server.H):
         self.client_address = (self.forced_client_ip, self.client_address[1])
 
 
+def _generate_test_ca_and_server_certs(cert_dir):
+    """Generate an ephemeral local CA and a server cert signed by it for 127.0.0.1."""
+    ca_key = os.path.join(cert_dir, "ca.key")
+    ca_cert = os.path.join(cert_dir, "ca.pem")
+    srv_key = os.path.join(cert_dir, "server.key")
+    srv_csr = os.path.join(cert_dir, "server.csr")
+    srv_cert = os.path.join(cert_dir, "server.pem")
+    ext_file = os.path.join(cert_dir, "server.ext")
+
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key,
+            "-out",
+            ca_cert,
+            "-days",
+            "1",
+            "-subj",
+            "/CN=GhostDeckTestCA",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            srv_key,
+            "-out",
+            srv_csr,
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    with open(ext_file, "w", encoding="utf-8") as f:
+        f.write(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            srv_csr,
+            "-CA",
+            ca_cert,
+            "-CAkey",
+            ca_key,
+            "-CAcreateserial",
+            "-out",
+            srv_cert,
+            "-days",
+            "1",
+            "-extfile",
+            ext_file,
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca_cert, srv_cert, srv_key
+
+
 class TestHAProxySecurity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cert_dir = tempfile.mkdtemp(prefix="ghost_deck_certs_")
+        cls.ca_cert, cls.srv_cert, cls.srv_key = _generate_test_ca_and_server_certs(cls.cert_dir)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.cert_dir, ignore_errors=True)
+
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_test_")
         self.token_file = os.path.join(self.tmpdir, "ha_token")
@@ -79,21 +174,27 @@ class TestHAProxySecurity(unittest.TestCase):
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL
+        self.orig_map_core = deck_server.MAP_CORE
         self.orig_auth_token = deck_server.AUTH_TOKEN
         self.orig_deck_token_file = deck_server.DECK_TOKEN_FILE
         self.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
+        self.orig_ha_ca_bundle = os.environ.get("DECK_HA_CA_BUNDLE")
         os.environ.pop("DECK_KIOSK_TOKEN", None)
+        os.environ["DECK_HA_CA_BUNDLE"] = self.ca_cert
 
         self.deck_token = "test-deck-bearer-token-ha-proxy-001"
         deck_server.AUTH_TOKEN = self.deck_token
 
         MockHAHandler.recorded_requests.clear()
         self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(certfile=self.srv_cert, keyfile=self.srv_key)
+        self.mock_ha.socket = srv_ctx.wrap_socket(self.mock_ha.socket, server_side=True)
         self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
         self.mock_ha_thread.start()
 
         deck_server.HA_TOKEN_FILE = self.token_file
-        deck_server.HA_URL = f"http://127.0.0.1:{self.mock_ha.server_port}"
+        deck_server.HA_URL = f"https://127.0.0.1:{self.mock_ha.server_port}"
 
         self.deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.deck_thread = threading.Thread(target=self.deck_srv.serve_forever, daemon=True)
@@ -113,12 +214,17 @@ class TestHAProxySecurity(unittest.TestCase):
 
         deck_server.HA_TOKEN_FILE = self.orig_token_file
         deck_server.HA_URL = self.orig_ha_url
+        deck_server.MAP_CORE = self.orig_map_core
         deck_server.AUTH_TOKEN = self.orig_auth_token
         deck_server.DECK_TOKEN_FILE = self.orig_deck_token_file
         if self.orig_kiosk_token is None:
             os.environ.pop("DECK_KIOSK_TOKEN", None)
         else:
             os.environ["DECK_KIOSK_TOKEN"] = self.orig_kiosk_token
+        if self.orig_ha_ca_bundle is None:
+            os.environ.pop("DECK_HA_CA_BUNDLE", None)
+        else:
+            os.environ["DECK_HA_CA_BUNDLE"] = self.orig_ha_ca_bundle
 
         try:
             os.chmod(self.token_file, 0o600)
@@ -263,6 +369,116 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
         self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+    def test_default_ha_url_uses_https(self):
+        self.assertEqual(urlparse(self.orig_ha_url).scheme.lower(), "https")
+        self.assertEqual(urlparse(deck_server.DEFAULT_HA_URL).scheme.lower(), "https")
+
+    def _start_raw_tcp_listener(self):
+        captured = bytearray()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        srv.settimeout(0.5)
+        stop_evt = threading.Event()
+
+        def _accept_loop():
+            while not stop_evt.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(0.5)
+                    try:
+                        chunk = conn.recv(4096)
+                        if chunk:
+                            captured.extend(chunk)
+                    except OSError:
+                        pass
+
+        t = threading.Thread(target=_accept_loop, daemon=True)
+        t.start()
+        return srv, srv.getsockname()[1], captured, stop_evt, t
+
+    def test_ham_rejects_plaintext_http_ha_url_without_leaking_token(self):
+        canary = "CANARY_HA_TOKEN_VERIFY_001"
+        with open(self.token_file, "w", encoding="utf-8") as f:
+            f.write(canary + "\n")
+
+        srv, raw_port, captured, stop_evt, t = self._start_raw_tcp_listener()
+        try:
+            deck_server.HA_URL = f"http://127.0.0.1:{raw_port}"
+
+            status_get, _, body_get = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/ham/api/states",
+            )
+            self.assertEqual(status_get, 502)
+            self.assertNotIn(canary.encode("utf-8"), body_get)
+
+            status_post, _, body_post = self._request(
+                self.deck_srv.server_port,
+                "POST",
+                "/ham/api/services/light/turn_on",
+                body=b'{"entity_id":"light.living_room"}',
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status_post, 502)
+            self.assertNotIn(canary.encode("utf-8"), body_post)
+        finally:
+            stop_evt.set()
+            srv.close()
+            t.join(timeout=2)
+
+        self.assertEqual(len(captured), 0, f"Plaintext bytes sent on wire: {bytes(captured)!r}")
+        self.assertNotIn(canary.encode("utf-8"), bytes(captured))
+
+    def test_ham_rejects_untrusted_tls_certificate(self):
+        os.environ.pop("DECK_HA_CA_BUNDLE", None)
+
+        status, _, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/ham/api/states",
+        )
+        self.assertEqual(status, 502)
+        self.assertNotIn(self.marker_token.encode("utf-8"), body)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_map_fallback_rejects_plaintext_http_ha_url(self):
+        deck_server.MAP_CORE = os.path.join(self.tmpdir, "missing_amap_es56.js")
+        srv, raw_port, captured, stop_evt, t = self._start_raw_tcp_listener()
+        try:
+            deck_server.HA_URL = f"http://127.0.0.1:{raw_port}"
+            status, _, _ = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/map/apartment-map.js",
+            )
+            self.assertEqual(status, 502)
+        finally:
+            stop_evt.set()
+            srv.close()
+            t.join(timeout=2)
+
+        self.assertEqual(len(captured), 0, f"Plaintext bytes sent on wire: {bytes(captured)!r}")
+
+    def test_map_fallback_succeeds_over_verified_https(self):
+        deck_server.MAP_CORE = os.path.join(self.tmpdir, "missing_amap_es56.js")
+        status, _, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"mock apartment-map.js", body)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+        self.assertEqual(MockHAHandler.recorded_requests[0]["path"], "/local/apartment-map/apartment-map.js")
 
     def test_rest_bridge_proxy_mode_clears_stale_token_and_omits_auth_header(self):
         node = shutil.which("node")

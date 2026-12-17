@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, ssl, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,10 +14,34 @@ DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
-HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
+DEFAULT_HA_URL = "https://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
+HA_URL = (os.environ.get("DECK_HA_URL") or DEFAULT_HA_URL).strip() or DEFAULT_HA_URL
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+
+
+def _validated_ha_url(url=None):
+    raw = (HA_URL if url is None else url)
+    if not isinstance(raw, str):
+        raise ValueError("Home Assistant upstream requires HTTPS")
+    raw = raw.strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Home Assistant upstream requires HTTPS")
+    return raw.rstrip("/")
+
+
+def _ha_ssl_context():
+    ca_bundle = os.environ.get("DECK_HA_CA_BUNDLE", "").strip()
+    if ca_bundle:
+        ctx = ssl.create_default_context(cafile=ca_bundle)
+    else:
+        ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 def _is_loopback(addr):
     try:
@@ -1080,17 +1104,27 @@ class H(BaseHTTPRequestHandler):
         if not self._is_ha_authorized():
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
             return
+        try:
+            base_url = _validated_ha_url()
+        except ValueError:
+            self._send(502, json.dumps({"ok": False, "err": "Home Assistant upstream requires HTTPS"}))
+            return
+        try:
+            ssl_ctx = _ha_ssl_context()
+        except (OSError, ssl.SSLError):
+            self._send(502, json.dumps({"ok": False, "err": "Home Assistant TLS configuration error"}))
+            return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
+        url = base_url + self.path[4:]
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as r:
                 self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
@@ -1446,7 +1480,20 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
                 except Exception:
                     try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
+                        base_url = _validated_ha_url()
+                        ssl_ctx = _ha_ssl_context()
+                    except ValueError:
+                        self._send(502, b"Home Assistant upstream requires HTTPS")
+                        return
+                    except (OSError, ssl.SSLError):
+                        self._send(502, b"Home Assistant TLS configuration error")
+                        return
+                    try:
+                        with urllib.request.urlopen(
+                            base_url + "/local/apartment-map/apartment-map.js",
+                            timeout=10,
+                            context=ssl_ctx,
+                        ) as r:
                             self._send(200, r.read(), "text/javascript")
                     except Exception as e:
                         self._send(502, str(e).encode())
