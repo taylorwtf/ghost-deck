@@ -60,12 +60,15 @@ DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
            "/root/deck/rf_watchdog.py"]
 
 
+PROC = "/proc"
+
+
 def alive(path):
-    for pid in os.listdir("/proc"):
+    for pid in os.listdir(PROC):
         if not pid.isdigit():
             continue
         try:
-            with open("/proc/%s/cmdline" % pid, "rb") as f:
+            with open("%s/%s/cmdline" % (PROC, pid), "rb") as f:
                 c = f.read().replace(b"\0", b" ").decode("utf8", "replace")
         except Exception:
             continue
@@ -74,7 +77,8 @@ def alive(path):
     return False
 
 
-while True:
+def supervise_once():
+    global last_sntp, last_export_day
     for path in DAEMONS:
         if not alive(path):
             with open(LOG, "a") as lf:
@@ -91,4 +95,9 @@ while True:
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         last_export_day = day
         daily_export()
-    time.sleep(20)
+
+
+if __name__ == "__main__":
+    while True:
+        supervise_once()
+        time.sleep(20)

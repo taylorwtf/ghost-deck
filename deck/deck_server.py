@@ -542,7 +542,7 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
+            d = os.path.join(EXPORT_DIR, time.strftime("%Y%m%d_%H%M"))
             os.makedirs(d)
             c = s2_db()
             man = {}
@@ -616,6 +616,7 @@ def do_action(p, auth_token=None):
 RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+EXPORT_DIR = "/data/adb/edge-core/export"
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -1385,7 +1386,7 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
@@ -1409,7 +1410,7 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
+                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
                 self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
