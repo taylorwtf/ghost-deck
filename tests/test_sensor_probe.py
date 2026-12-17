@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for the isolated lab 9-DOF + barometer probe."""
+from __future__ import annotations
+
+import errno
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from deck.lab.sensor_probe import (  # noqa: E402
+    STATUS_LIVE,
+    STATUS_READY,
+    STATUS_STANDBY_NO_HARDWARE,
+    STATUS_STANDBY_READ_ERROR,
+    STATUS_STANDBY_SYSFS_UNAVAILABLE,
+    STATUS_STOPPED,
+)
+from deck.lab.sensor_probe.discovery import (  # noqa: E402
+    SensorActivator,
+    classify_sensor_name,
+    probe_hardware,
+    read_iio_sample,
+)
+from deck.lab.sensor_probe.evdev import (  # noqa: E402
+    ABS_PRESSURE,
+    ABS_X,
+    ABS_Y,
+    ABS_Z,
+    EV_ABS,
+    EV_SYN,
+    SYN_DROPPED,
+    SYN_REPORT,
+    EvdevScalarAssembler,
+    EvdevVectorAssembler,
+    pack_input_event,
+    unpack_input_events,
+)
+from deck.lab.sensor_probe.fusion import (  # noqa: E402
+    Complementary9DOFFilter,
+    accel_to_roll_pitch_rad,
+    pressure_to_altitude_m,
+    tilt_compensated_heading_rad,
+)
+from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon  # noqa: E402
+from deck.lab.sensor_probe.io_utils import (  # noqa: E402
+    LockBusyError,
+    SingleInstanceLock,
+    atomic_write_json,
+    is_lock_held,
+)
+from deck.lab.sensor_probe.probe import run_probe  # noqa: E402
+from deck.lab.sensor_probe.verify import (  # noqa: E402
+    verify_barometer,
+    verify_gravity,
+    verify_heading_sweep,
+    verify_run,
+)
+
+
+def _write_file(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+def _write_bytes(path: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
+def _rotate_body_vector(
+    vx: float, vy: float, vz: float, roll_rad: float, pitch_rad: float
+) -> tuple[float, float, float]:
+    """Compute R_x(roll) * R_y(pitch) * [vx, vy, vz]^T matching fusion.py convention."""
+    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
+    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
+    # R_y(pitch) * v
+    x1 = cp * vx - sp * vz
+    y1 = vy
+    z1 = sp * vx + cp * vz
+    # R_x(roll) * v1
+    x2 = x1
+    y2 = cr * y1 + sr * z1
+    z2 = -sr * y1 + cr * z1
+    return (x2, y2, z2)
+
+
+class TestClassificationAndDiscovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_lab_sensor_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        os.makedirs(self.proc_root, exist_ok=True)
+        os.makedirs(os.path.join(self.dev_root, "input"), exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _create_mounted_sysfs(self) -> None:
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"proc /proc proc rw 0 0\nsysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+    def test_classify_barometer_keywords_and_reject_proximity(self) -> None:
+        for name in (
+            "bmp280-pressure",
+            "lps22hb_baro",
+            "mpl3115a2",
+            "qti-pressure-sensor",
+            "Barometer Sensor",
+        ):
+            self.assertEqual(classify_sensor_name(name), "baro", msg=name)
+
+        # Proximity sensors must NOT be misclassified as barometer
+        for prox_name in ("proximity", "stk3x1x-prs", "apds9930_prox"):
+            self.assertIsNone(classify_sensor_name(prox_name), msg=prox_name)
+
+        self.assertEqual(classify_sensor_name("bmi160-accel"), "accel")
+        self.assertEqual(classify_sensor_name("bmi160-gyro"), "gyro")
+        self.assertEqual(classify_sensor_name("ak09911-compass"), "mag")
+        self.assertEqual(classify_sensor_name("mmc3416x_mag"), "mag")
+
+    def test_unmounted_sysfs_reports_standby_sysfs_unavailable(self) -> None:
+        # Simulate boot/99-deck.sh chroot where /proc and /dev are mounted, /sys is not
+        os.makedirs(self.sys_root, exist_ok=True)  # empty dir, not in /proc/mounts
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n",
+        )
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'I: Bus=0018 Vendor=0000 Product=0000 Version=0000\n'
+            'N: Name="bmi160-accel"\n'
+            'H: Handlers=event2\n\n',
+        )
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        self.assertFalse(inv.sysfs.mounted)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                inv.sensors[stype].status, STATUS_STANDBY_SYSFS_UNAVAILABLE
+            )
+
+    def test_discovery_with_evdev_sysfs_and_absent_barometer(self) -> None:
+        self._create_mounted_sysfs()
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\n'
+            'S: Sysfs=/class/input/input1\n'
+            'H: Handlers=event1\n\n'
+            'N: Name="bmi160-gyro"\n'
+            'S: Sysfs=/class/input/input2\n'
+            'H: Handlers=event2\n\n'
+            'N: Name="ak09911-compass"\n'
+            'S: Sysfs=/class/input/input3\n'
+            'H: Handlers=event3\n\n',
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-accel", "name"),
+            "bmi160-accel\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-accel", "enable"),
+            "0\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-accel", "resolution"),
+            "0.0023956\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-gyro", "enable"),
+            "0\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-gyro", "scale"),
+            "0.001065\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "ak09911-compass", "enable"),
+            "0\n",
+        )
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "ak09911-compass", "scale"),
+            "0.15\n",
+        )
+
+        report = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            test_enable=True,
+        )
+        self.assertTrue(report["sysfs"]["mounted"])
+        self.assertEqual(report["sensors"]["accel"]["status"], STATUS_READY)
+        self.assertAlmostEqual(report["sensors"]["accel"]["scale"], 0.0023956, places=6)
+        self.assertEqual(report["sensors"]["gyro"]["status"], STATUS_READY)
+        self.assertEqual(report["sensors"]["mag"]["status"], STATUS_READY)
+        # Barometer absent -> STANDBY_NO_HARDWARE
+        self.assertEqual(
+            report["sensors"]["baro"]["status"], STATUS_STANDBY_NO_HARDWARE
+        )
+        # test_enable enabled and cleanly restored every enable node to 0
+        self.assertEqual(len(report["activation_test"]), 3)
+        for item in report["activation_test"]:
+            self.assertTrue(item["enabled"])
+            self.assertTrue(item["disabled"])
+            with open(item["enable_path"], "r", encoding="ascii") as handle:
+                self.assertEqual(handle.read().strip(), "0")
+
+    def test_iio_discovery_and_si_scaling(self) -> None:
+        self._create_mounted_sysfs()
+        # IIO magnetometer (Gauss -> uT x100)
+        mag_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(mag_dir, "name"), "ak09911\n")
+        _write_file(os.path.join(mag_dir, "in_magn_x_raw"), "200\n")
+        _write_file(os.path.join(mag_dir, "in_magn_y_raw"), "0\n")
+        _write_file(os.path.join(mag_dir, "in_magn_z_raw"), "-400\n")
+        _write_file(os.path.join(mag_dir, "in_magn_scale"), "0.0015\n")  # Gauss/LSB
+
+        # IIO barometer (kPa -> hPa x10)
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device1")
+        _write_file(os.path.join(baro_dir, "name"), "bmp280\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_input"), "101.325\n")  # kPa
+
+        inv = probe_hardware(
+            sys_root=self.sys_root, proc_root=self.proc_root, dev_root=self.dev_root
+        )
+        self.assertEqual(inv.sensors["mag"].status, STATUS_READY)
+        self.assertEqual(inv.sensors["mag"].source_kind, "iio")
+        # 0.0015 Gauss/LSB * 100 = 0.15 uT/LSB -> 200 * 0.15 = 30.0 uT
+        mag_sample = read_iio_sample(inv.sensors["mag"])
+        self.assertIsNotNone(mag_sample)
+        self.assertAlmostEqual(mag_sample["x"], 30.0, places=4)
+        self.assertAlmostEqual(mag_sample["z"], -60.0, places=4)
+
+        self.assertEqual(inv.sensors["baro"].status, STATUS_READY)
+        baro_sample = read_iio_sample(inv.sensors["baro"])
+        self.assertIsNotNone(baro_sample)
+        self.assertAlmostEqual(baro_sample["value"], 1013.25, places=3)
+
+
+class TestEvdevFrameAssembly(unittest.TestCase):
+    def test_ev_abs_syn_report_vector_assembly_and_partial_updates(self) -> None:
+        # Recorded fixture: 2 frames (second frame only updates ABS_X, retaining Y and Z)
+        raw_bytes = b"".join(
+            [
+                pack_input_event(1000.1, EV_ABS, ABS_X, 10),
+                pack_input_event(1000.1, EV_ABS, ABS_Y, -20),
+                pack_input_event(1000.1, EV_ABS, ABS_Z, 4096),
+                pack_input_event(1000.1, EV_SYN, SYN_REPORT, 0),
+                pack_input_event(1000.2, EV_ABS, ABS_X, 15),
+                pack_input_event(1000.2, EV_SYN, SYN_REPORT, 0),
+            ]
+        )
+        events = unpack_input_events(raw_bytes)
+        self.assertEqual(len(events), 6)
+
+        scale = 9.80665 / 4096.0
+        assembler = EvdevVectorAssembler(scale=scale, unit="m/s^2")
+        samples = [s for s in (assembler.feed(ev) for ev in events) if s is not None]
+        self.assertEqual(len(samples), 2)
+        self.assertEqual((samples[0].raw_x, samples[0].raw_y, samples[0].raw_z), (10, -20, 4096))
+        self.assertAlmostEqual(samples[0].z, 9.80665, places=4)
+        self.assertEqual((samples[1].raw_x, samples[1].raw_y, samples[1].raw_z), (15, -20, 4096))
+
+    def test_syn_dropped_resets_until_full_frame(self) -> None:
+        assembler = EvdevVectorAssembler(scale=1.0, unit="m/s^2")
+        events = unpack_input_events(
+            b"".join(
+                [
+                    pack_input_event(1.0, EV_ABS, ABS_X, 1),
+                    pack_input_event(1.0, EV_ABS, ABS_Y, 2),
+                    pack_input_event(1.0, EV_ABS, ABS_Z, 3),
+                    pack_input_event(1.0, EV_SYN, SYN_REPORT, 0),
+                    pack_input_event(1.1, EV_SYN, SYN_DROPPED, 0),
+                    pack_input_event(1.2, EV_ABS, ABS_X, 9),
+                    pack_input_event(1.2, EV_SYN, SYN_REPORT, 0),  # incomplete after drop
+                    pack_input_event(1.3, EV_ABS, ABS_Y, 8),
+                    pack_input_event(1.3, EV_ABS, ABS_Z, 7),
+                    pack_input_event(1.3, EV_SYN, SYN_REPORT, 0),  # complete again
+                ]
+            )
+        )
+        samples = [s for s in (assembler.feed(ev) for ev in events) if s is not None]
+        self.assertEqual(len(samples), 2)
+        self.assertEqual((samples[1].raw_x, samples[1].raw_y, samples[1].raw_z), (9, 8, 7))
+
+    def test_pressure_scalar_assembly(self) -> None:
+        assembler = EvdevScalarAssembler(scale=0.01, unit="hPa")
+        events = unpack_input_events(
+            pack_input_event(5.0, EV_ABS, ABS_PRESSURE, 101325)
+            + pack_input_event(5.0, EV_SYN, SYN_REPORT, 0)
+        )
+        samples = [s for s in (assembler.feed(ev) for ev in events) if s is not None]
+        self.assertEqual(len(samples), 1)
+        self.assertAlmostEqual(samples[0].value, 1013.25, places=3)
+
+
+class TestFusionMath(unittest.TestCase):
+    def test_zero_mock_defaults_are_none(self) -> None:
+        flt = Complementary9DOFFilter()
+        snap = flt.snapshot()
+        self.assertIsNone(snap.pitch_deg)
+        self.assertIsNone(snap.roll_deg)
+        self.assertIsNone(snap.heading_deg)
+        self.assertIsNone(snap.gravity_mps2)
+        self.assertIsNone(snap.pressure_hpa)
+        self.assertIsNone(snap.altitude_m)
+
+    def test_accel_roll_pitch_recovery(self) -> None:
+        roll_true = math.radians(25.0)
+        pitch_true = math.radians(-18.0)
+        ax, ay, az = _rotate_body_vector(0.0, 0.0, 9.81, roll_true, pitch_true)
+        rp = accel_to_roll_pitch_rad(ax, ay, az)
+        self.assertIsNotNone(rp)
+        self.assertAlmostEqual(math.degrees(rp[0]), 25.0, places=3)
+        self.assertAlmostEqual(math.degrees(rp[1]), -18.0, places=3)
+
+    def test_tilt_compensated_heading_all_cardinals_while_tilted(self) -> None:
+        # Earth field in world frame (horizontal=25 uT, vertical=-40 uT dip)
+        b_h = 25.0
+        b_u = -40.0
+        roll_rad = math.radians(25.0)
+        pitch_rad = math.radians(-20.0)
+
+        for true_heading_deg in (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0):
+            psi = math.radians(true_heading_deg)
+            m_world = (b_h * math.cos(psi), b_h * math.sin(psi), b_u)
+            mx, my, mz = _rotate_body_vector(*m_world, roll_rad, pitch_rad)
+            computed = tilt_compensated_heading_rad(mx, my, mz, roll_rad, pitch_rad)
+            self.assertIsNotNone(computed)
+            computed_deg = math.degrees(computed) % 360.0
+            err = abs((computed_deg - true_heading_deg + 180.0) % 360.0 - 180.0)
+            self.assertLess(err, 0.01, msg=f"heading {true_heading_deg}: got {computed_deg}")
+
+    def test_360_rotation_with_gyro_wrap_smoothness(self) -> None:
+        flt = Complementary9DOFFilter(alpha=0.95, mag_alpha=0.90)
+        flt.update_accel(0.0, 0.0, 9.81)
+        # Rotate clockwise at 30 deg/s for 12 seconds (360 deg total)
+        rate_deg_s = 30.0
+        gz = -math.radians(rate_deg_s)
+        dt = 0.1
+        headings = []
+        for step in range(121):
+            t = step * dt
+            true_hdg = (step * dt * rate_deg_s) % 360.0
+            psi = math.radians(true_hdg)
+            flt.update_gyro(0.0, 0.0, gz, t)
+            flt.update_accel(0.0, 0.0, 9.81)
+            flt.update_mag(25.0 * math.cos(psi), 25.0 * math.sin(psi), -40.0)
+            headings.append(flt.snapshot().heading_deg)
+        # Check final heading wraps cleanly back near 0/360
+        err_end = abs((headings[-1] - 0.0 + 180.0) % 360.0 - 180.0)
+        self.assertLess(err_end, 2.0)
+
+    def test_pressure_altitude_delta(self) -> None:
+        alt_sea = pressure_to_altitude_m(1013.25)
+        alt_up = pressure_to_altitude_m(1012.05)  # ~10 m higher
+        self.assertAlmostEqual(alt_sea, 0.0, places=2)
+        self.assertGreater(alt_up - alt_sea, 9.0)
+        self.assertLess(alt_up - alt_sea, 11.0)
+
+
+class TestIOAndDaemonLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_lab_daemon_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        self.lab_dir = os.path.join(self.tmpdir, "lab")
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        os.makedirs(os.path.join(self.dev_root, "input"), exist_ok=True)
+        os.makedirs(self.lab_dir, exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_flock_single_instance_and_atomic_json(self) -> None:
+        lock_path = os.path.join(self.lab_dir, "test.lock")
+        lock1 = SingleInstanceLock(lock_path)
+        lock2 = SingleInstanceLock(lock_path)
+        lock1.acquire()
+        self.assertTrue(is_lock_held(lock_path))
+        with self.assertRaises(LockBusyError):
+            lock2.acquire()
+        lock1.release()
+        self.assertFalse(is_lock_held(lock_path))
+        lock2.acquire()
+        lock2.release()
+
+        state_path = os.path.join(self.lab_dir, "state.json")
+        atomic_write_json(state_path, {"status": "OK", "val": 42})
+        with open(state_path, "r", encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle), {"status": "OK", "val": 42})
+        leftover_tmps = [
+            f for f in os.listdir(self.lab_dir) if f.startswith(".tmp_sensor_state_")
+        ]
+        self.assertEqual(leftover_tmps, [])
+
+    def test_daemon_end_to_end_and_clean_disable_on_exit(self) -> None:
+        # Prepare evdev binary fixtures for accel + mag, plus IIO barometer
+        accel_ev = os.path.join(self.dev_root, "input", "event1")
+        mag_ev = os.path.join(self.dev_root, "input", "event2")
+        _write_bytes(
+            accel_ev,
+            pack_input_event(100.0, EV_ABS, ABS_X, 0)
+            + pack_input_event(100.0, EV_ABS, ABS_Y, 0)
+            + pack_input_event(100.0, EV_ABS, ABS_Z, 9810)
+            + pack_input_event(100.0, EV_SYN, SYN_REPORT, 0),
+        )
+        _write_bytes(
+            mag_ev,
+            pack_input_event(100.0, EV_ABS, ABS_X, 0)
+            + pack_input_event(100.0, EV_ABS, ABS_Y, 250)  # East -> 90 deg
+            + pack_input_event(100.0, EV_ABS, ABS_Z, -400)
+            + pack_input_event(100.0, EV_SYN, SYN_REPORT, 0),
+        )
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\nH: Handlers=event1\n\n'
+            'N: Name="ak09911-compass"\nH: Handlers=event2\n\n',
+        )
+        accel_enable = os.path.join(
+            self.sys_root, "class", "sensors", "bmi160-accel", "enable"
+        )
+        mag_enable = os.path.join(
+            self.sys_root, "class", "sensors", "ak09911-compass", "enable"
+        )
+        _write_file(accel_enable, "0\n")
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "bmi160-accel", "scale"),
+            "0.001\n",
+        )
+        _write_file(mag_enable, "0\n")
+        _write_file(
+            os.path.join(self.sys_root, "class", "sensors", "ak09911-compass", "scale"),
+            "0.1\n",
+        )
+        # IIO barometer
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(baro_dir, "name"), "bmp280\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_input"), "101.250\n")
+
+        state_file = os.path.join(self.lab_dir, "sensor_state.json")
+        jsonl_file = os.path.join(self.lab_dir, "sensor_fusion.jsonl")
+        lock_file = os.path.join(self.lab_dir, "sensor_probe.lock")
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            lock_file=lock_file,
+            poll_interval_s=0.01,
+            emit_interval_s=0.03,
+        )
+        rc = daemon.run(duration_s=0.12, install_signals=False)
+        self.assertEqual(rc, 0)
+
+        # Lock must be released and enable nodes must be disabled ('0')
+        self.assertFalse(is_lock_held(lock_file))
+        with open(accel_enable, "r", encoding="ascii") as h:
+            self.assertEqual(h.read().strip(), "0")
+        with open(mag_enable, "r", encoding="ascii") as h:
+            self.assertEqual(h.read().strip(), "0")
+
+        with open(state_file, "r", encoding="utf-8") as h:
+            state = json.load(h)
+        self.assertEqual(state["daemon_status"], STATUS_STOPPED)
+        self.assertAlmostEqual(state["orientation"]["gravity_mps2"], 9.81, places=2)
+        self.assertAlmostEqual(state["orientation"]["heading_deg"], 90.0, places=1)
+        self.assertAlmostEqual(state["barometer"]["pressure_hpa"], 1012.5, places=2)
+        self.assertEqual(state["sensors"]["gyro"]["status"], STATUS_STANDBY_NO_HARDWARE)
+
+    def test_self_healing_closes_fd_and_rescans_on_read_error(self) -> None:
+        accel_ev = os.path.join(self.dev_root, "input", "event1")
+        _write_bytes(accel_ev, b"")
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\nH: Handlers=event1\n\n',
+        )
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "s.json"),
+            jsonl_file=os.path.join(self.lab_dir, "f.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "l.lock"),
+        )
+        daemon.rescan()
+        handle = daemon.handles["accel"]
+        self.assertIsNotNone(handle.fd)
+        old_fd = handle.fd
+
+        with mock.patch(
+            "deck.lab.sensor_probe.fusion_daemon.read_nonblocking_events",
+            side_effect=OSError(errno.EIO, "transient I/O error"),
+        ):
+            daemon.poll_once()
+
+        # Broken fd closed immediately, marked STANDBY_READ_ERROR, rescan flagged
+        self.assertIsNone(handle.fd)
+        self.assertEqual(handle.status, STATUS_STANDBY_READ_ERROR)
+        self.assertTrue(daemon._need_rescan)
+        self.assertEqual(daemon._error_count, 1)
+        # Verify old_fd is genuinely closed (os.fstat raises EBADF)
+        with self.assertRaises(OSError):
+            os.fstat(old_fd)
+
+        # Rescan recovers without crashing
+        daemon.rescan()
+        self.assertIsNotNone(daemon.handles["accel"].fd)
+        daemon._close_all_handles()
+
+    def test_subprocess_sigterm_disables_sensors_and_releases_lock(self) -> None:
+        accel_ev = os.path.join(self.dev_root, "input", "event1")
+        _write_bytes(accel_ev, b"")
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\nH: Handlers=event1\n\n',
+        )
+        accel_enable = os.path.join(
+            self.sys_root, "class", "sensors", "bmi160-accel", "enable"
+        )
+        _write_file(accel_enable, "0\n")
+
+        state_file = os.path.join(self.lab_dir, "sig_state.json")
+        jsonl_file = os.path.join(self.lab_dir, "sig_fusion.jsonl")
+        lock_file = os.path.join(self.lab_dir, "sig.lock")
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "fusion_daemon.py"),
+                "--sys-root",
+                self.sys_root,
+                "--proc-root",
+                self.proc_root,
+                "--dev-root",
+                self.dev_root,
+                "--state-file",
+                state_file,
+                "--jsonl-file",
+                jsonl_file,
+                "--lock-file",
+                lock_file,
+                "--poll-interval",
+                "0.02",
+                "--emit-interval",
+                "0.05",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            enabled = False
+            while time.monotonic() < deadline:
+                with open(accel_enable, "r", encoding="ascii") as handle:
+                    if handle.read().strip() == "1":
+                        enabled = True
+                        break
+                time.sleep(0.02)
+            self.assertTrue(enabled, "Daemon did not enable sysfs sensor node")
+            self.assertTrue(is_lock_held(lock_file), "Daemon did not hold flock")
+
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5.0)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        with open(accel_enable, "r", encoding="ascii") as handle:
+            self.assertEqual(handle.read().strip(), "0")
+        self.assertFalse(is_lock_held(lock_file))
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["daemon_status"], STATUS_STOPPED)
+        self.assertEqual(len(state["disabled_on_exit"]), 1)
+        self.assertTrue(state["disabled_on_exit"][0]["disabled"])
+
+
+class TestVerificationScript(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_lab_verify_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _build_valid_ticks(self, with_baro: bool) -> list[dict]:
+        ticks = []
+        base_ts = 1700000000.0
+        # 36 seconds, 1 Hz, sweeping 0..360 deg smoothly (10 deg/s)
+        for i in range(37):
+            rec = {
+                "ts": base_ts + i,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81 + 0.02 * math.sin(i),
+                "heading_deg": (i * 10.0) % 360.0,
+                "pitch_deg": 0.5,
+                "roll_deg": -0.3,
+                "pressure_hpa": (1013.25 - 0.01 * i) if with_baro else None,
+                "status": {
+                    "accel": STATUS_LIVE,
+                    "gyro": STATUS_LIVE,
+                    "mag": STATUS_LIVE,
+                    "baro": STATUS_LIVE if with_baro else STATUS_STANDBY_NO_HARDWARE,
+                },
+            }
+            ticks.append(rec)
+        return ticks
+
+    def test_verify_run_passes_with_live_baro_and_standby_baro(self) -> None:
+        for with_baro in (True, False):
+            jsonl_path = os.path.join(self.tmpdir, f"fusion_{with_baro}.jsonl")
+            state_path = os.path.join(self.tmpdir, f"state_{with_baro}.json")
+            enable_path = os.path.join(self.tmpdir, f"enable_{with_baro}")
+            _write_file(enable_path, "0\n")
+
+            with open(jsonl_path, "w", encoding="utf-8") as handle:
+                for rec in self._build_valid_ticks(with_baro=with_baro):
+                    handle.write(json.dumps(rec) + "\n")
+            atomic_write_json(
+                state_path,
+                {
+                    "daemon_status": STATUS_STOPPED,
+                    "barometer": {
+                        "status": STATUS_LIVE
+                        if with_baro
+                        else STATUS_STANDBY_NO_HARDWARE
+                    },
+                    "disabled_on_exit": [
+                        {"enable_path": enable_path, "disabled": True}
+                    ],
+                },
+            )
+
+            report = verify_run(
+                jsonl_file=jsonl_path,
+                state_file=state_path,
+                lock_file=os.path.join(self.tmpdir, "nonexistent.lock"),
+            )
+            self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
+
+    def test_verify_fails_on_bad_gravity_or_zero_mock_violation(self) -> None:
+        bad_grav_ticks = [
+            {"ts": 100.0 + i, "type": "fusion_tick", "gravity_mps2": 4.2}
+            for i in range(40)
+        ]
+        self.assertFalse(verify_gravity(bad_grav_ticks)["passed"])
+
+        # Zero-mock violation: barometer status says STANDBY_NO_HARDWARE but emitted pressure
+        fake_baro_ticks = [
+            {
+                "ts": 100.0 + i,
+                "type": "fusion_tick",
+                "pressure_hpa": 1013.25 + 0.1 * i,
+                "status": {"baro": STATUS_STANDBY_NO_HARDWARE},
+            }
+            for i in range(5)
+        ]
+        baro_res = verify_barometer(fake_baro_ticks)
+        self.assertFalse(baro_res["passed"])
+        self.assertIn("zero_mock_violation", baro_res["reason"])
+
+        # Incomplete heading sweep fails
+        partial_hdg = [
+            {"ts": 100.0 + i, "type": "fusion_tick", "heading_deg": float(i * 5)}
+            for i in range(20)
+        ]
+        self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
