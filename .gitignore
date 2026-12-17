@@ -21,3 +21,11 @@ ld_test_ring/
 ha_token
 deck_token
 deck_server.log
+
+# lab swarm spike runtime data
+deck/lab/swarm_lab.db
+deck/lab/swarm_lab.db-shm
+deck/lab/swarm_lab.db-wal
+deck/lab/swarm_status.json
+deck/lab/swarm_status.json.tmp*
+deck/lab/swarm_token
