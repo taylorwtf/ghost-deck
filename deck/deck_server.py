@@ -2,10 +2,11 @@
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
 import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import urllib.error, urllib.request
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -17,6 +18,49 @@ WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
+HA_PROXY_MAX_REQ_BYTES = 65536
+HA_PROXY_MAX_RESP_BYTES = 2 * 1024 * 1024
+_HA_STATES_ENTITY_RE = re.compile(r"/api/states/[A-Za-z0-9_]+\.[A-Za-z0-9_]+")
+_HA_SERVICES_RE = re.compile(r"/api/services/[A-Za-z0-9_]+/[A-Za-z0-9_]+")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all upstream HTTP redirects so /ham/ cannot pivot to other hosts/ports."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HA_PROXY_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def validate_ha_proxy_target(method, request_path):
+    """Validate and return the allowlisted Home Assistant path for /ham/, or None if forbidden."""
+    if not request_path or not request_path.startswith("/ham/"):
+        return None
+    raw_target = request_path[4:]
+    if not raw_target.startswith("/"):
+        return None
+    decoded_target = unquote(raw_target)
+    for candidate in (raw_target, decoded_target):
+        if ".." in candidate or "\\" in candidate or "\r" in candidate or "\n" in candidate or "\x00" in candidate:
+            return None
+    if "%" in raw_target:
+        return None
+    parsed = urlsplit(raw_target)
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        return None
+    if parsed.path != raw_target:
+        return None
+    if method == "GET":
+        if parsed.path == "/api/states" or _HA_STATES_ENTITY_RE.fullmatch(parsed.path):
+            return parsed.path
+        return None
+    if method == "POST":
+        if _HA_SERVICES_RE.fullmatch(parsed.path):
+            return parsed.path
+        return None
+    return None
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
 
 def _is_loopback(addr):
@@ -1075,25 +1119,49 @@ class H(BaseHTTPRequestHandler):
             or path_only.startswith("/ham/")
         )
     def ha_proxy(self, body=None):
-        """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
+        """Same-origin bridge: /ham/<ha-path> -> allowlisted HA REST (no CORS from the WebView)."""
         if not self._is_ha_authorized():
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        validated_path = validate_ha_proxy_target(self.command, self.path)
+        if not validated_path:
+            self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        if body is not None and len(body) > HA_PROXY_MAX_REQ_BYTES:
+            self._send(413, json.dumps({"ok": False, "err": "payload too large"}))
             return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
+        url = HA_URL.rstrip("/") + validated_path
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
-        if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
+        if self.headers.get("Content-Type"):
+            hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
+            with _HA_PROXY_OPENER.open(req, timeout=10) as r:
+                if 300 <= r.status < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                resp_body = r.read(HA_PROXY_MAX_RESP_BYTES + 1)
+                if len(resp_body) > HA_PROXY_MAX_RESP_BYTES:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+                    return
+                self._send(r.status, resp_body, "application/json")
         except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            try:
+                if 300 <= e.code < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                err_body = e.read(HA_PROXY_MAX_RESP_BYTES + 1)
+                if len(err_body) > HA_PROXY_MAX_RESP_BYTES:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+                    return
+                self._send(e.code, err_body, "application/json")
+            finally:
+                e.close()
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
@@ -1519,13 +1587,30 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_cl.strip())
+            except ValueError:
+                self._send(400, json.dumps({"ok": False, "err": "invalid Content-Length"}))
+                return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized():
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
+            if not validate_ha_proxy_target(self.command, self.path):
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
+            if n < 0 or n > HA_PROXY_MAX_REQ_BYTES:
+                self._send(413, json.dumps({"ok": False, "err": "payload too large"}))
+                return
             self.ha_proxy(body=self.rfile.read(n) if n else None)
+            return
+        if n < 0:
+            self._send(400, json.dumps({"ok": False, "err": "invalid Content-Length"}))
             return
         if path_only == '/api/operator/select':
             try:

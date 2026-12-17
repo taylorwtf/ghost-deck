@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -357,6 +358,330 @@ setImmediate(() => {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
+
+
+class InternalCanaryHandler(BaseHTTPRequestHandler):
+    hits = []
+
+    def log_message(self, *args):
+        pass
+
+    def _handle(self):
+        InternalCanaryHandler.hits.append({"method": self.command, "path": self.path})
+        body = b"CANARY_REACHED"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+
+class HardeningMockHAHandler(BaseHTTPRequestHandler):
+    recorded_requests = []
+    canary_port = None
+
+    def log_message(self, *args):
+        pass
+
+    def _send_raw(self, code, body, ctype="application/json", extra_headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length) if length else b""
+        HardeningMockHAHandler.recorded_requests.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+                "body": body,
+            }
+        )
+        if self.path == "/api/states":
+            self._send_raw(200, json.dumps([{"entity_id": "light.living_room", "state": "on"}]).encode("utf-8"))
+        elif self.path == "/api/states/light.living_room":
+            self._send_raw(200, json.dumps({"entity_id": "light.living_room", "state": "on"}).encode("utf-8"))
+        elif self.path == "/api/services/light/turn_on":
+            self._send_raw(200, json.dumps([{"entity_id": "light.living_room", "state": "on"}]).encode("utf-8"))
+        elif self.path == "/api/states/sensor.html_test":
+            self._send_raw(200, b"<html><body><script>alert(1)</script></body></html>", "text/html; charset=utf-8")
+        elif self.path == "/api/states/sensor.missing":
+            self._send_raw(404, b"<html><body>Not Found</body></html>", "text/html")
+        elif self.path == "/api/states/sensor.unauth":
+            self._send_raw(401, b'{"message":"Unauthorized"}', "application/json")
+        elif self.path == "/api/states/sensor.redirect_test":
+            loc = f"http://127.0.0.1:{HardeningMockHAHandler.canary_port}/internal-canary"
+            self._send_raw(302, b"", "text/plain", extra_headers={"Location": loc})
+        elif self.path == "/api/states/sensor.redirect_307":
+            loc = f"http://127.0.0.1:{HardeningMockHAHandler.canary_port}/internal-canary"
+            self._send_raw(307, b"", "text/plain", extra_headers={"Location": loc})
+        elif self.path == "/api/states/sensor.huge":
+            self._send_raw(200, b"A" * (deck_server.HA_PROXY_MAX_RESP_BYTES + 1024), "application/json")
+        elif self.path == "/api/states/sensor.huge_err":
+            self._send_raw(500, b"E" * (deck_server.HA_PROXY_MAX_RESP_BYTES + 1024), "application/json")
+        elif self.path == "/admin/test_marker":
+            self._send_raw(200, b"<html><body>ADMIN_MARKER</body></html>", "text/html")
+        elif self.path == "/admin/post_marker":
+            self._send_raw(200, b'{"admin":true}', "application/json")
+        elif self.path == "/redirect_marker":
+            loc = f"http://127.0.0.1:{HardeningMockHAHandler.canary_port}/internal-canary"
+            self._send_raw(302, b"", "text/plain", extra_headers={"Location": loc})
+        else:
+            self._send_raw(404, b'{"err":"unknown"}', "application/json")
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+
+class TestHAProxyHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_hardening_")
+        self.token_file = os.path.join(self.tmpdir, "ha_token")
+        with open(self.token_file, "w", encoding="utf-8") as f:
+            f.write("HARDENING_HA_TOKEN\n")
+
+        self.orig_token_file = deck_server.HA_TOKEN_FILE
+        self.orig_ha_url = deck_server.HA_URL
+        self.orig_auth_token = deck_server.AUTH_TOKEN
+
+        self.deck_token = "test-deck-bearer-token-hardening-001"
+        deck_server.AUTH_TOKEN = self.deck_token
+
+        InternalCanaryHandler.hits.clear()
+        self.canary_srv = ThreadingHTTPServer(("127.0.0.1", 0), InternalCanaryHandler)
+        self.canary_thread = threading.Thread(target=self.canary_srv.serve_forever, daemon=True)
+        self.canary_thread.start()
+
+        HardeningMockHAHandler.recorded_requests.clear()
+        HardeningMockHAHandler.canary_port = self.canary_srv.server_port
+        self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), HardeningMockHAHandler)
+        self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
+        self.mock_ha_thread.start()
+
+        deck_server.HA_TOKEN_FILE = self.token_file
+        deck_server.HA_URL = f"http://127.0.0.1:{self.mock_ha.server_port}"
+
+        self.deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.deck_thread = threading.Thread(target=self.deck_srv.serve_forever, daemon=True)
+        self.deck_thread.start()
+
+    def tearDown(self):
+        self.deck_srv.shutdown()
+        self.deck_srv.server_close()
+        self.mock_ha.shutdown()
+        self.mock_ha.server_close()
+        self.canary_srv.shutdown()
+        self.canary_srv.server_close()
+
+        deck_server.HA_TOKEN_FILE = self.orig_token_file
+        deck_server.HA_URL = self.orig_ha_url
+        deck_server.AUTH_TOKEN = self.orig_auth_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _request(self, method, path, body=None, headers=None):
+        hdrs = dict(headers or {})
+        hdrs.setdefault("X-Deck-Token", self.deck_token)
+        conn = http.client.HTTPConnection("127.0.0.1", self.deck_srv.server_port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, data
+        finally:
+            conn.close()
+
+    def _raw_http(self, raw_request):
+        with socket.create_connection(("127.0.0.1", self.deck_srv.server_port), timeout=5) as sock:
+            sock.sendall(raw_request.encode("utf-8"))
+            sock.settimeout(2)
+            chunks = []
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\r\n\r\n" in b"".join(chunks):
+                        break
+            except socket.timeout:
+                pass
+            return b"".join(chunks).decode("utf-8", "replace")
+
+    def test_allowed_map_routes_succeed_with_safe_headers(self):
+        status, hdrs, body = self._request("GET", "/ham/api/states")
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(json.loads(body)[0]["entity_id"], "light.living_room")
+
+        status, hdrs, body = self._request("GET", "/ham/api/states/light.living_room")
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(json.loads(body)["entity_id"], "light.living_room")
+
+        status, hdrs, body = self._request(
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=b'{"entity_id":"light.living_room"}',
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(len(HardeningMockHAHandler.recorded_requests), 3)
+
+    def test_verification_checks_non_allowlisted_and_redirect_blocked(self):
+        # 1. GET /ham/admin/test_marker -> must return 403 (not 200 text/html)
+        status, hdrs, _ = self._request("GET", "/ham/admin/test_marker")
+        self.assertEqual(status, 403)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+
+        # 2. POST /ham/admin/post_marker -> must return 403 (not 200)
+        status, hdrs, _ = self._request(
+            "POST",
+            "/ham/admin/post_marker",
+            body=b"{}",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+
+        # 3. GET /ham/redirect_marker -> must return 403 or 502 and internal server must receive 0 hits
+        status, hdrs, _ = self._request("GET", "/ham/redirect_marker")
+        self.assertIn(status, (403, 502))
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(len(InternalCanaryHandler.hits), 0)
+        self.assertEqual(len(HardeningMockHAHandler.recorded_requests), 0)
+
+    def test_method_mismatch_and_traversal_variants_return_403(self):
+        disallowed = [
+            ("POST", "/ham/api/states"),
+            ("POST", "/ham/api/states/light.living_room"),
+            ("GET", "/ham/api/services/light/turn_on"),
+            ("GET", "/ham/api/config"),
+            ("GET", "/ham/api/states/../../etc/passwd"),
+            ("GET", "/ham/api/states/%2e%2e/config"),
+            ("GET", "/ham/api/states/light.living_room%2f..%2fconfig"),
+            ("GET", "/ham/api/states/light.living_room\\.."),
+            ("GET", "/ham//127.0.0.1/api/states"),
+            ("GET", "/ham/http://127.0.0.1/api/states"),
+            ("GET", "/ham/api/states?extra=1"),
+            ("GET", "/ham/api/states/light.living_room?foo=bar"),
+            ("GET", "/ham/api/states/invalid_no_dot"),
+            ("GET", "/ham/api/states/light.a.b"),
+            ("POST", "/ham/api/services/light/turn_on/extra"),
+            ("POST", "/ham/api/services/light/turn-on"),
+            ("POST", "/ham/api/services/light/turn_on?x=1"),
+        ]
+        for method, path in disallowed:
+            status, hdrs, _ = self._request(
+                method,
+                path,
+                body=b"{}" if method == "POST" else None,
+            )
+            self.assertEqual(status, 403, f"Expected 403 for {method} {path}, got {status}")
+            self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(len(HardeningMockHAHandler.recorded_requests), 0)
+
+    def test_upstream_redirect_on_allowlisted_route_blocked_with_502(self):
+        for path in ("/ham/api/states/sensor.redirect_test", "/ham/api/states/sensor.redirect_307"):
+            status, hdrs, body = self._request("GET", path)
+            self.assertEqual(status, 502, f"Expected 502 for upstream redirect on {path}, got {status}")
+            self.assertEqual(hdrs.get("content-type"), "application/json")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertFalse(json.loads(body)["ok"])
+        self.assertEqual(len(InternalCanaryHandler.hits), 0)
+
+    def test_upstream_html_never_reflected_on_200_or_http_error(self):
+        status, hdrs, _ = self._request("GET", "/ham/api/states/sensor.html_test")
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+
+        status, hdrs, _ = self._request("GET", "/ham/api/states/sensor.missing")
+        self.assertEqual(status, 404)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+
+        status, hdrs, body = self._request("GET", "/ham/api/states/sensor.unauth")
+        self.assertEqual(status, 401)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(json.loads(body)["message"], "Unauthorized")
+
+    def test_oversized_post_body_rejected_with_413(self):
+        oversized = b"x" * (deck_server.HA_PROXY_MAX_REQ_BYTES + 1)
+        status, hdrs, _ = self._request(
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 413)
+        self.assertEqual(hdrs.get("content-type"), "application/json")
+
+        # Also verify rejection happens before reading body via Content-Length header alone
+        raw = (
+            f"POST /ham/api/services/light/turn_on HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.deck_srv.server_port}\r\n"
+            f"X-Deck-Token: {self.deck_token}\r\n"
+            f"Content-Length: {deck_server.HA_PROXY_MAX_REQ_BYTES + 100}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp = self._raw_http(raw)
+        self.assertTrue(resp.startswith("HTTP/1.0 413") or resp.startswith("HTTP/1.1 413"), resp)
+        self.assertEqual(len(HardeningMockHAHandler.recorded_requests), 0)
+
+    def test_negative_and_malformed_content_length_handled_safely(self):
+        raw_neg = (
+            f"POST /ham/api/services/light/turn_on HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.deck_srv.server_port}\r\n"
+            f"X-Deck-Token: {self.deck_token}\r\n"
+            f"Content-Length: -1\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp_neg = self._raw_http(raw_neg)
+        self.assertTrue(resp_neg.startswith("HTTP/1.0 413") or resp_neg.startswith("HTTP/1.1 413"), resp_neg)
+
+        raw_bad = (
+            f"POST /ham/api/services/light/turn_on HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.deck_srv.server_port}\r\n"
+            f"X-Deck-Token: {self.deck_token}\r\n"
+            f"Content-Length: not-a-number\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp_bad = self._raw_http(raw_bad)
+        self.assertTrue(resp_bad.startswith("HTTP/1.0 400") or resp_bad.startswith("HTTP/1.1 400"), resp_bad)
+        self.assertEqual(len(HardeningMockHAHandler.recorded_requests), 0)
+
+        # Verify server remains healthy after malformed requests
+        status, _, _ = self._request("GET", "/ham/api/states")
+        self.assertEqual(status, 200)
+
+    def test_oversized_upstream_response_rejected_with_502(self):
+        for path in ("/ham/api/states/sensor.huge", "/ham/api/states/sensor.huge_err"):
+            status, hdrs, body = self._request("GET", path)
+            self.assertEqual(status, 502, f"Expected 502 for oversized upstream on {path}, got {status}")
+            self.assertEqual(hdrs.get("content-type"), "application/json")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertFalse(json.loads(body)["ok"])
 
 
 if __name__ == "__main__":
