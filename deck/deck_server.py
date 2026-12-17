@@ -1148,10 +1148,19 @@ class H(BaseHTTPRequestHandler):
         import mimetypes
         if not os.path.isfile(fp):
             self._send(404, b'not found', 'text/plain'); return
-        sz = os.path.getsize(fp)
+        st = os.stat(fp)
+        sz = st.st_size
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
+        if not rng and self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'public, max-age=86400')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            return
         start, end = 0, sz - 1
         status = 200
         if rng and rng.startswith('bytes='):
@@ -1169,8 +1178,10 @@ class H(BaseHTTPRequestHandler):
         length = max(0, end - start + 1)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('ETag', etag)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=3600')
+        self.send_header('Cache-Control', 'public, max-age=86400')
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
@@ -1190,12 +1201,21 @@ class H(BaseHTTPRequestHandler):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         ap = os.path.join(adir, 'active.json')
-        default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.png','source':'local'}
+        default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.webp','source':'local'}
         try:
-            d = json.loads(open(ap).read())
+            with open(ap) as af:
+                d = json.loads(af.read())
             default.update(d)
         except Exception:
             pass
+        portrait = default.get('portrait')
+        if isinstance(portrait, str):
+            p_path, _, p_qs = portrait.partition('?')
+            if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
+                old_fn = os.path.basename(p_path)
+                new_fn = os.path.splitext(old_fn)[0] + '.webp'
+                if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
+                    default['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
         return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
@@ -1203,9 +1223,13 @@ class H(BaseHTTPRequestHandler):
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
+                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''})
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
+        key_val = ''
+        if os.path.isfile(key_file):
+            with open(key_file) as kf:
+                key_val = kf.read().strip()
+        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_val)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
