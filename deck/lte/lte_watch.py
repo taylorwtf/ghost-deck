@@ -4,6 +4,12 @@
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
 import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+_DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.lte_watch", interval=60.0)
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -19,15 +25,18 @@ log = lambda *a: print("[lte_watch]", *a, flush=True)
 
 def sim_state():
     try:
-        d = json.load(open(SIDE))
+        with open(SIDE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
         return d.get("sim", "UNKNOWN")
-    except Exception:
+    except (OSError, json.JSONDecodeError) as exc:
+        _LOG.debug("sim_state", exc, context=SIDE)
         return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
 
 def write_state(st):
     # preserve diag-decoded fields from lte_decode if fresh
     try:
-        old = json.load(open(STATE))
+        with open(STATE, "r", encoding="utf-8") as fh:
+            old = json.load(fh)
         if time.time() - old.get("diag_decode_ts", 0) < 900:
             if old.get("cells") and not st.get("cells"):
                 st["cells"] = old["cells"]
@@ -35,8 +44,8 @@ def write_state(st):
                     st["state"] = old["state"]
             st["diag_decode_ts"] = old.get("diag_decode_ts")
             st["rrc_logs_total"] = old.get("rrc_logs_total")
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError) as exc:
+        _LOG.debug("write_state.read_old", exc, context=STATE)
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(st, f)
@@ -65,12 +74,12 @@ def pump(src, dst, st):
                 break
             dst.sendall(data)
             st["bytes"] = st.get("bytes", 0) + len(data)
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("pump", exc)
     try:
         dst.shutdown(socket.SHUT_WR)
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("pump.shutdown", exc)
 
 def serve_diag(fd, st):
     srv = socket.socket()
@@ -91,8 +100,8 @@ def pump2(sock, fd, st):
             if not data:
                 break
             os.write(fd, data)
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("pump2", exc)
 
 def ring_bytes():
     tot = 0

@@ -1,13 +1,20 @@
 import glob,os,signal,time,select,binascii
+from server.logging_util import RateLimitedLogger
+_LOG=RateLimitedLogger('deck.direct2',interval=60.0)
 me=os.getpid()
 for p in glob.glob('/proc/[0-9]*'):
     pid=int(p.split('/')[-1])
     if pid==me: continue
-    try: cl=open(p+'/cmdline','rb').read().replace(b'\0',b' ').decode()
-    except Exception: continue
+    try:
+        with open(p+'/cmdline','rb') as fh:
+            cl=fh.read().replace(b'\0',b' ').decode()
+    except OSError as exc:
+        _LOG.debug('cmdline',exc,context=str(pid))
+        continue
     if ('lte_watch.py' in cl or 'qcsuper' in cl) and 'python' in cl:
         try: os.kill(pid,signal.SIGKILL)
-        except Exception: pass
+        except OSError as exc:
+            _LOG.debug('kill',exc,context=str(pid))
 time.sleep(1)
 try:
     fd=os.open('/dev/diag',os.O_RDWR|os.O_NONBLOCK|os.O_NOCTTY)

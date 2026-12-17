@@ -4,6 +4,9 @@
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
 import os, subprocess, time
 import urllib.request
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.supervisor", interval=60.0)
 
 DECK = "/root/deck"
 LOG = "/data/local/deck.log"
@@ -22,8 +25,8 @@ def sntp():
             subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
             with open(LOG, "a") as lf:
                 lf.write("[SUP] NTP step to %d\n" % int(t))
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        _LOG.debug("sntp", exc)
 
 
 def _read_deck_token():
@@ -48,9 +51,10 @@ def daily_export():
             "http://127.0.0.1:8400/api/action",
             data=b'{"action":"export"}',
             headers=headers, method="POST")
-        urllib.request.urlopen(req, timeout=15).read()
-    except Exception:
-        pass
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+    except Exception as exc:
+        _LOG.warning("daily_export", exc)
 
 
 last_sntp = 0.0
@@ -67,7 +71,8 @@ def alive(path):
         try:
             with open("/proc/%s/cmdline" % pid, "rb") as f:
                 c = f.read().replace(b"\0", b" ").decode("utf8", "replace")
-        except Exception:
+        except OSError as exc:
+            _LOG.debug("alive.cmdline", exc, context=pid)
             continue
         if c.startswith("/usr/bin/python3 -u %s" % path):
             return True

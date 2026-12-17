@@ -20,6 +20,9 @@
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
 import fcntl, json, os, re, sqlite3, subprocess, sys, time
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.gnss_log", interval=60.0)
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -34,7 +37,8 @@ def dumpsys_location():
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
             if r.returncode == 0 and r.stdout:
                 return r.stdout
-        except Exception:
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOG.debug("dumpsys_location", exc)
             continue
     return ""
 
@@ -97,68 +101,68 @@ def emit(fh, rec):
     fh.flush()
 
 def main():
-    lf = open(LOCK, "w")
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
-
-    print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    fh = open(OUT, "a")
-    emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
-              "source": "dumpsys_location",
-              "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
-                         "engine delivered 0 fixes in 23+ h; no qmux_gps/NMEA path. "
-                         "NO_FIX rows until a fix appears; fixes also go to rf.db gnss "
-                         "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
-                         "(not exposed by dumpsys on this build)."})
-
-    last_fix_key = None
-    last_fix_emit = 0.0
-    n_fix = n_nofix = cycles = 0
-    last_hb = time.time()
-    while True:
-        t0 = time.time()
+    with open(LOCK, "w") as lf:
         try:
-            fixes = parse_fixes(dumpsys_location())
-            if fixes:
-                # pick the freshest entry per provider; emit on change or >=60 s keepalive
-                best = {}
-                for f in fixes:
-                    p = f.get("provider") or "?"
-                    best[p] = f
-                for p, f in best.items():
-                    key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
-                           f.get("speed_mps"), f.get("reported_time"))
-                    if key != last_fix_key or t0 - last_fix_emit >= 60:
-                        rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
-                               "provider": p, "reported_time": f.get("reported_time"),
-                               "lat": f.get("lat"), "lon": f.get("lon"),
-                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
-                               "accuracy_m": f.get("accuracy_m"),
-                               "sats": None, "cn0": None}
-                        emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
-                        last_fix_key = key
-                        last_fix_emit = t0
-            else:
-                emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                n_nofix += 1
-        except Exception as e:
-            print("[gnss_log] cycle error: %r" % e, flush=True)
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
+            sys.exit(0)
+        lf.write(str(os.getpid()))
+        lf.flush()
 
-        cycles += 1
-        if time.time() - last_hb >= HEARTBEAT_S:
-            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
-                  % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+        print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+        with open(OUT, "a") as fh:
+            emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
+                      "source": "dumpsys_location",
+                      "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
+                                 "engine delivered 0 fixes in 23+ h; no qmux_gps/NMEA path. "
+                                 "NO_FIX rows until a fix appears; fixes also go to rf.db gnss "
+                                 "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
+                                 "(not exposed by dumpsys on this build)."})
+
+            last_fix_key = None
+            last_fix_emit = 0.0
+            n_fix = n_nofix = cycles = 0
             last_hb = time.time()
+            while True:
+                t0 = time.time()
+                try:
+                    fixes = parse_fixes(dumpsys_location())
+                    if fixes:
+                        # pick the freshest entry per provider; emit on change or >=60 s keepalive
+                        best = {}
+                        for f in fixes:
+                            p = f.get("provider") or "?"
+                            best[p] = f
+                        for p, f in best.items():
+                            key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
+                                   f.get("speed_mps"), f.get("reported_time"))
+                            if key != last_fix_key or t0 - last_fix_emit >= 60:
+                                rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
+                                       "provider": p, "reported_time": f.get("reported_time"),
+                                       "lat": f.get("lat"), "lon": f.get("lon"),
+                                       "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                                       "accuracy_m": f.get("accuracy_m"),
+                                       "sats": None, "cn0": None}
+                                emit(fh, rec)
+                                if db_insert_fix(t0, f):
+                                    n_fix += 1
+                                last_fix_key = key
+                                last_fix_emit = t0
+                    else:
+                        emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
+                        n_nofix += 1
+                except Exception as e:
+                    print("[gnss_log] cycle error: %r" % e, flush=True)
 
-        dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+                cycles += 1
+                if time.time() - last_hb >= HEARTBEAT_S:
+                    print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
+                          % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+                    last_hb = time.time()
+
+                dt = time.time() - t0
+                time.sleep(max(1.0, CADENCE_S - dt))
 
 if __name__ == "__main__":
     main()

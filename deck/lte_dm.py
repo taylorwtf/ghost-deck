@@ -1,5 +1,6 @@
 import json
-d=json.load(open('/data/adb/edge-core/lte_state.json'))
+with open('/data/adb/edge-core/lte_state.json', 'r', encoding='utf-8') as fh:
+    d = json.load(fh)
 print('status',d.get('status'))
 print('note',d.get('note'))
 print('diag_open',d.get('diag_open'))

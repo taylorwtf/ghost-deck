@@ -1,8 +1,11 @@
 import json,time,os,glob
 P='/data/adb/edge-core/lte_state.json'
 def rd():
-    try: return json.load(open(P))
-    except Exception as e: return {'err':str(e)}
+    try:
+        with open(P, 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception as e:
+        return {'err': str(e)}
 d1=rd()
 if isinstance(d1,dict):
     print('keys',sorted(d1.keys()))

@@ -1,4 +1,6 @@
 import os,termios,tty,select,time,sys
+from server.logging_util import RateLimitedLogger
+_LOG=RateLimitedLogger('deck.atdrv',interval=60.0)
 PORT='/dev/at_usb0'
 CMDS=['AT','ATI','AT+GMR','AT+GSN','AT+CGSN','AT+CSQ','AT+CFUN?','AT+COPS?','AT+XCAP?','AT+QCFG?','AT+EMST?','AT+RB?','AT+XRES?','AT+DCAP?']
 try:
@@ -30,5 +32,5 @@ for c in CMDS:
     resp=ask(c).decode('utf8','replace').strip()
     print(resp if resp else '(no response)')
 try: os.close(fd)
-except Exception: pass
+except OSError as exc: _LOG.debug('close',exc)
 print('=== ATDRV DONE ===')

@@ -4,6 +4,9 @@
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import json, os, sqlite3, time
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.rf_watchdog", interval=60.0)
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -28,23 +31,26 @@ def ha_push(entity, state, attrs):
     # Home Assistant REST push; best-effort sink for phone-side alerting
     try:
         import urllib.request
-        tok = open("/root/deck/ha_token").read().strip()
+        with open("/root/deck/ha_token", "r", encoding="utf-8") as tf:
+            tok = tf.read().strip()
         req = urllib.request.Request(
             "http://172.20.10.8:8123/api/states/" + entity,
             data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
             headers={"Authorization": "Bearer " + tok,
                      "Content-Type": "application/json"}, method="POST")
-        urllib.request.urlopen(req, timeout=5).read()
-    except Exception:
-        pass
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+    except Exception as exc:
+        _LOG.debug("ha_push", exc, context=entity)
 
 
 def main():
     base = {"bssids": {}, "ssid_bss": {}}
     try:
-        base = json.load(open(BASE))
-    except Exception:
-        pass
+        with open(BASE, "r", encoding="utf-8") as fh:
+            base = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        _LOG.debug("load_base", exc, context=BASE)
     alerts = []
     while True:
         if os.path.exists("/data/adb/edge-core/wd_reset"):
@@ -52,12 +58,16 @@ def main():
             base = {"bssids": {}, "ssid_bss": {}}
             alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         try:
-            st = json.load(open(STATE))
-        except Exception:
+            with open(STATE, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            _LOG.debug("load_state", exc, context=STATE)
             st = {}
         try:
-            st["cells"] = json.load(open("/data/adb/edge-core/lte_state.json")).get("cells") or []
-        except Exception:
+            with open("/data/adb/edge-core/lte_state.json", "r", encoding="utf-8") as fh:
+                st["cells"] = json.load(fh).get("cells") or []
+        except (OSError, json.JSONDecodeError) as exc:
+            _LOG.debug("load_lte_state", exc)
             st["cells"] = []
         db = sqlite3.connect(DB)
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
@@ -80,8 +90,8 @@ def main():
                 wl[k] = {"last": r[0]}
             for k in list(wl):
                 if k not in wk: del wl[k]
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("watchlist_check", exc)
 
         ts = time.time()
         for bssid, ssid, mhz, rssi, cipher, last in rows:
@@ -130,7 +140,8 @@ def main():
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
-            mob = json.load(open("/data/adb/edge-core/mib_obs.json"))
+            with open("/data/adb/edge-core/mib_obs.json", "r", encoding="utf-8") as fh:
+                mob = json.load(fh)
             fp = mob.get("last")
             if fp:
                 prev = base.get("mib")
@@ -155,11 +166,12 @@ def main():
                                 (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     db2.commit(); db2.close()
                     base["mib"] = fp
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, sqlite3.Error) as exc:
+            _LOG.debug("mib_obs", exc)
         # --- paging volume: attach/paging traffic evidence per window
         try:
-            pob = json.load(open("/data/adb/edge-core/paging_obs.json"))
+            with open("/data/adb/edge-core/paging_obs.json", "r", encoding="utf-8") as fh:
+                pob = json.load(fh)
             if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
                     pob["recs"] > 5 * base.get("paging_recs", 0):
                 alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
@@ -167,8 +179,8 @@ def main():
                                "data": "paging records %s vs baseline %s" % (
                                    pob["recs"], base.get("paging_recs"))})
             base["paging_recs"] = pob.get("recs", base.get("paging_recs", 0))
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            _LOG.debug("paging_obs", exc)
         db.commit()
         db.close()
         # push alerts newer than last cursor; HA link heartbeat once a minute

@@ -24,6 +24,9 @@
 #   for adb pull without chroot) + rf.db events(src='modem_log') for change lines.
 # Cadence: 30 s snapshots + event-driven change lines. Single instance: /tmp lockfile.
 import fcntl, json, os, sqlite3, struct, sys, time
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.modem_log", interval=60.0)
 
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
@@ -75,8 +78,10 @@ def mhz_of(earfcn):
 
 def jload(p, default=None):
     try:
-        return json.load(open(p))
-    except Exception:
+        with open(p, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        _LOG.debug("jload", exc, context=p)
         return default
 
 def scan_ring_dirs(state):
@@ -104,50 +109,50 @@ def scan_ring_dirs(state):
             if off >= sz:
                 continue
             try:
-                f = open(path, "rb")
-                f.seek(off)
-                while True:
-                    h = f.read(12)
-                    if len(h) < 12:
-                        break
-                    ln, lt = struct.unpack("<HH", h[:4])
-                    if ln < 12 or off + ln > sz:
-                        break
-                    body = f.read(ln - 12)
-                    off += ln
-                    if len(body) < ln - 12:
-                        break
-                    if lt == LOG_RRC_OTA:
-                        try:
-                            pr = lte_decode.parse_ext(body)
-                        except Exception:
-                            pr = None
-                        if pr:
-                            phy, freq, sfn, chtype, msg = pr
-                            if isinstance(phy, int) and isinstance(freq, int):
-                                k = (phy, freq)
-                                e = cells_new.setdefault(k, {"ch": None, "recs": 0})
-                                e["recs"] += 1
-                                if e["ch"] is None:
-                                    e["ch"] = lte_decode.CH_NAMES.get(chtype, hex(chtype))
-                    elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
-                        try:
-                            q = struct.unpack("<Q", h[4:12])[0]
-                            t = lte_decode.qc_ts(q)
-                        except Exception:
-                            t = time.time()
-                        v = body[PHY_RSSI_OFF]
-                        rssi = v - 256 if v >= 128 else v
-                        if -140 <= rssi <= -20:
-                            rssis.append((t, rssi))
-                        v2 = body[PHY_RSSI2_OFF]
-                        r2 = v2 - 256 if v2 >= 128 else v2
-                        if -140 <= r2 <= -20:
-                            rssis2.append(r2)
-                f.close()
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or off + ln > sz:
+                            break
+                        body = f.read(ln - 12)
+                        off += ln
+                        if len(body) < ln - 12:
+                            break
+                        if lt == LOG_RRC_OTA:
+                            try:
+                                pr = lte_decode.parse_ext(body)
+                            except Exception as exc:
+                                _LOG.debug("scan_ring.parse_ext", exc)
+                                pr = None
+                            if pr:
+                                phy, freq, sfn, chtype, msg = pr
+                                if isinstance(phy, int) and isinstance(freq, int):
+                                    k = (phy, freq)
+                                    e = cells_new.setdefault(k, {"ch": None, "recs": 0})
+                                    e["recs"] += 1
+                                    if e["ch"] is None:
+                                        e["ch"] = lte_decode.CH_NAMES.get(chtype, hex(chtype))
+                        elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
+                            try:
+                                q = struct.unpack("<Q", h[4:12])[0]
+                                t = lte_decode.qc_ts(q)
+                            except Exception:
+                                t = time.time()
+                            v = body[PHY_RSSI_OFF]
+                            rssi = v - 256 if v >= 128 else v
+                            if -140 <= rssi <= -20:
+                                rssis.append((t, rssi))
+                            v2 = body[PHY_RSSI2_OFF]
+                            r2 = v2 - 256 if v2 >= 128 else v2
+                            if -140 <= r2 <= -20:
+                                rssis2.append(r2)
                 offs[path] = off
-            except Exception:
-                pass
+            except (OSError, struct.error) as exc:
+                _LOG.warning("scan_ring.read", exc, context=path)
     if not rssis and not rssis2:
         return cells_new, None
     vals = sorted(r for _, r in rssis)
@@ -189,23 +194,23 @@ def db_latest():
             r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
             if r:
                 out["phy_last"] = {"ts": r[0], "rssi": r[1]}
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            _LOG.debug("db_latest.phy", exc)
         try:
             r = c.execute("select ts,pci,earfcn,data from sib1 order by ts desc limit 1").fetchone()
             if r:
                 out["sib1_last"] = {"ts": r[0], "pci": r[1], "earfcn": r[2], "data": r[3]}
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            _LOG.debug("db_latest.sib1", exc)
         try:
             r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
             if r:
                 out["mib_last"] = {"ts": r[0], "facts": r[1]}
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            _LOG.debug("db_latest.mib", exc)
         c.close()
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        _LOG.warning("db_latest.connect", exc)
     return out
 
 def evts_insert(kind, data):
@@ -216,8 +221,8 @@ def evts_insert(kind, data):
                   (time.time(), "modem_log", kind, json.dumps(data)))
         c.commit()
         c.close()
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        _LOG.warning("evts_insert", exc, context=kind)
 
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())
@@ -225,156 +230,156 @@ def emit(fh, rec):
     fh.flush()
 
 def main():
-    lf = open(LOCK, "w")
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
-
-    print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    state = jload(STATE_F, {"off": {}, "cells_seen": {}})
-    state.setdefault("cells_seen", {})
-    fh = open(OUT, "a")
-
-    emit(fh, {"type": "init", "ts": time.time(), "pid": os.getpid(),
-              "cadence_s": CADENCE_S,
-              "sources": ["dlf_ring(0xB0C0,0xB112)", "lte_state.json",
-                          "decoded_cells.json", "phy_rssi.json", "rf.db(phy,sib1,mib)"],
-              "verdict_rsrp_rsrq": "UNREACHABLE: SIM ABSENT (no camping => no "
-                                   "measurementReport); no vendor 0xB112 field table; "
-                                   "only offset-17 RSSI field-verified",
-              "verdict_cell_ids": "REACHABLE via 0xB0C0 ext header (SIM-less)",
-              "verdict_band": "REACHABLE via EARFCN band table",
-              "verdict_dumpsys_telephony": "EMPTY on this build (bare mServiceState only)"})
-
-    cycles = 0
-    changes = 0
-    last_hb = time.time()
-    while True:
-        t0 = time.time()
+    with open(LOCK, "w") as lf:
         try:
-            cells_new, phy = scan_ring_dirs(state)
-            lt = jload(EDGE + "/lte_state.json", {}) or {}
-            dec = jload(EDGE + "/decoded_cells.json", []) or []
-            phyj = jload(EDGE + "/phy_rssi.json", {}) or {}
-            dbl = db_latest()
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
+            sys.exit(0)
+        lf.write(str(os.getpid()))
+        lf.flush()
 
-            # cell set changes (reselection tracking)
-            for k, e in cells_new.items():
-                key = "%d:%d" % k
-                if key not in state["cells_seen"]:
-                    band = band_of(k[1])
-                    rec = {"type": "cell_new", "pci": k[0], "earfcn": k[1],
-                           "band": band, "dl_mhz": mhz_of(k[1]),
-                           "ch": e["ch"], "recs": e["recs"],
-                           "first_seen_t": t0}
-                    emit(fh, rec)
-                    evts_insert("modem_cell_new", rec)
-                    changes += 1
-                    state["cells_seen"][key] = {"last": t0, "recs": e["recs"],
-                                                "first": t0}
-                cs = state["cells_seen"][key]
-                cs["last"] = t0
-                cs["recs"] = cs.get("recs", 0) + e["recs"]
-            for key in list(state["cells_seen"].keys()):
-                cs = state["cells_seen"][key]
-                if cs.get("seed"):
-                    continue        # artifact-seeded cells age out via the artifact, not here
-                fresh_keys = set("%d:%d" % k for k in cells_new)
-                if t0 - cs.get("last", 0) > GONE_AFTER_S and key not in fresh_keys:
-                    pci, earfcn = key.split(":")
-                    rec = {"type": "cell_gone", "pci": int(pci), "earfcn": int(earfcn),
-                           "band": band_of(int(earfcn)),
-                           "note": "not re-observed for >%ds" % GONE_AFTER_S}
-                    emit(fh, rec)
-                    evts_insert("modem_cell_gone", rec)
-                    del state["cells_seen"][key]
-                    changes += 1
-            # seed cells_seen from artifacts on first run so the set is complete
-            if not state["cells_seen"] and dec:
-                for r in dec[-40:]:
-                    if r.get("pci") is not None and r.get("earfcn") is not None:
-                        state["cells_seen"]["%s:%s" % (r["pci"], r["earfcn"])] = \
-                            {"last": t0, "recs": 0, "seed": True}
+        print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+        state = jload(STATE_F, {"off": {}, "cells_seen": {}})
+        state.setdefault("cells_seen", {})
+        with open(OUT, "a") as fh:
+            emit(fh, {"type": "init", "ts": time.time(), "pid": os.getpid(),
+                      "cadence_s": CADENCE_S,
+                      "sources": ["dlf_ring(0xB0C0,0xB112)", "lte_state.json",
+                                  "decoded_cells.json", "phy_rssi.json", "rf.db(phy,sib1,mib)"],
+                      "verdict_rsrp_rsrq": "UNREACHABLE: SIM ABSENT (no camping => no "
+                                           "measurementReport); no vendor 0xB112 field table; "
+                                           "only offset-17 RSSI field-verified",
+                      "verdict_cell_ids": "REACHABLE via 0xB0C0 ext header (SIM-less)",
+                      "verdict_band": "REACHABLE via EARFCN band table",
+                      "verdict_dumpsys_telephony": "EMPTY on this build (bare mServiceState only)"})
 
-            # new SIB1 facts
-            sib = dbl.get("sib1_last")
-            last_sib = state.get("last_sib1_ts", 0)
-            if sib and sib["ts"] > last_sib:
-                try:
-                    facts = json.loads(sib["data"]) if isinstance(sib["data"], str) else {}
-                except Exception:
-                    facts = {}
-                rec = {"type": "sib1", "pci": sib["pci"], "earfcn": sib["earfcn"],
-                       "cell_id": facts.get("cell_id"), "tac": facts.get("tac"),
-                       "mcc": facts.get("mcc"), "mnc": facts.get("mnc"),
-                       "band": band_of(sib["earfcn"]), "dl_mhz": mhz_of(sib["earfcn"])}
-                emit(fh, rec)
-                evts_insert("modem_sib1", rec)
-                state["last_sib1_ts"] = sib["ts"]
-                changes += 1
-
-            # phy change line (only when new samples arrived)
-            if phy and phy.get("n"):
-                emit(fh, {"type": "phy", "n": phy["n"], "last": phy.get("last"),
-                          "min": phy.get("min"), "max": phy.get("max"),
-                          "median": phy.get("median"),
-                          "n2_ant2": phy.get("n2"), "median2": phy.get("median2"),
-                          "note": "rssi=0xB112 off17 field-verified; *2=off22 plausible"})
-                changes += 1
-
-            # serving summary: most recently seen cells from artifacts
-            serving = []
-            for r in sorted(lt.get("cells", []), key=lambda x: x.get("t", 0), reverse=True)[:5]:
-                if r.get("pci") is None or r.get("earfcn") is None:
-                    continue
-                serving.append({"pci": r["pci"], "earfcn": r["earfcn"],
-                                "band": band_of(r["earfcn"]), "dl_mhz": mhz_of(r["earfcn"]),
-                                "age_s": round(t0 - r.get("t", 0), 1)})
-            band_usage = {}
-            for k in state["cells_seen"]:
-                b = band_of(int(k.split(":")[1]))
-                band_usage[b or "B?"] = band_usage.get(b or "B?", 0) + 1
-
-            emit(fh, {"type": "snapshot", "cadence_s": CADENCE_S,
-                      "status": lt.get("status"), "sim": lt.get("sim"),
-                      "diag_decode_ts": lt.get("diag_decode_ts"),
-                      "serving": serving,
-                      "cells_seen": len(state["cells_seen"]),
-                      "cells_decoded_file": len(dec),
-                      "band_usage": band_usage,
-                      "phy_new": phy,
-                      "phy_artifact": {"last_rssi": phyj.get("last_rssi"),
-                                       "n": phyj.get("n"),
-                                       "age_s": round(t0 - phyj["ts"], 1) if phyj.get("ts") else None},
-                      "phy_db": dbl.get("phy_last"),
-                      "mib": dbl.get("mib_last"),
-                      "rsrp": None, "rsrq": None,
-                      "rsrp_note": "unreachable: SIM ABSENT (no camping), no vendor "
-                                   "0xB112 field table; see init verdict",
-                      "feed": ring_feed_status()})
-        except Exception as e:
-            print("[modem_log] cycle error: %r" % e, flush=True)
-
-        # state save
-        try:
-            tmp = STATE_F + ".tmp"
-            json.dump(state, open(tmp, "w"))
-            os.replace(tmp, STATE_F)
-        except Exception:
-            pass
-
-        cycles += 1
-        if time.time() - last_hb >= 600:
-            print("[modem_log] heartbeat pid=%d cycles=%d changes=%d cells_seen=%d"
-                  % (os.getpid(), cycles, changes, len(state["cells_seen"])), flush=True)
+            cycles = 0
+            changes = 0
             last_hb = time.time()
+            while True:
+                t0 = time.time()
+                try:
+                    cells_new, phy = scan_ring_dirs(state)
+                    lt = jload(EDGE + "/lte_state.json", {}) or {}
+                    dec = jload(EDGE + "/decoded_cells.json", []) or []
+                    phyj = jload(EDGE + "/phy_rssi.json", {}) or {}
+                    dbl = db_latest()
 
-        dt = time.time() - t0
-        time.sleep(max(1.0, CADENCE_S - dt))
+                    # cell set changes (reselection tracking)
+                    for k, e in cells_new.items():
+                        key = "%d:%d" % k
+                        if key not in state["cells_seen"]:
+                            band = band_of(k[1])
+                            rec = {"type": "cell_new", "pci": k[0], "earfcn": k[1],
+                                   "band": band, "dl_mhz": mhz_of(k[1]),
+                                   "ch": e["ch"], "recs": e["recs"],
+                                   "first_seen_t": t0}
+                            emit(fh, rec)
+                            evts_insert("modem_cell_new", rec)
+                            changes += 1
+                            state["cells_seen"][key] = {"last": t0, "recs": e["recs"],
+                                                        "first": t0}
+                        cs = state["cells_seen"][key]
+                        cs["last"] = t0
+                        cs["recs"] = cs.get("recs", 0) + e["recs"]
+                    for key in list(state["cells_seen"].keys()):
+                        cs = state["cells_seen"][key]
+                        if cs.get("seed"):
+                            continue        # artifact-seeded cells age out via the artifact, not here
+                        fresh_keys = set("%d:%d" % k for k in cells_new)
+                        if t0 - cs.get("last", 0) > GONE_AFTER_S and key not in fresh_keys:
+                            pci, earfcn = key.split(":")
+                            rec = {"type": "cell_gone", "pci": int(pci), "earfcn": int(earfcn),
+                                   "band": band_of(int(earfcn)),
+                                   "note": "not re-observed for >%ds" % GONE_AFTER_S}
+                            emit(fh, rec)
+                            evts_insert("modem_cell_gone", rec)
+                            del state["cells_seen"][key]
+                            changes += 1
+                    # seed cells_seen from artifacts on first run so the set is complete
+                    if not state["cells_seen"] and dec:
+                        for r in dec[-40:]:
+                            if r.get("pci") is not None and r.get("earfcn") is not None:
+                                state["cells_seen"]["%s:%s" % (r["pci"], r["earfcn"])] = \
+                                    {"last": t0, "recs": 0, "seed": True}
+
+                    # new SIB1 facts
+                    sib = dbl.get("sib1_last")
+                    last_sib = state.get("last_sib1_ts", 0)
+                    if sib and sib["ts"] > last_sib:
+                        try:
+                            facts = json.loads(sib["data"]) if isinstance(sib["data"], str) else {}
+                        except Exception:
+                            facts = {}
+                        rec = {"type": "sib1", "pci": sib["pci"], "earfcn": sib["earfcn"],
+                               "cell_id": facts.get("cell_id"), "tac": facts.get("tac"),
+                               "mcc": facts.get("mcc"), "mnc": facts.get("mnc"),
+                               "band": band_of(sib["earfcn"]), "dl_mhz": mhz_of(sib["earfcn"])}
+                        emit(fh, rec)
+                        evts_insert("modem_sib1", rec)
+                        state["last_sib1_ts"] = sib["ts"]
+                        changes += 1
+
+                    # phy change line (only when new samples arrived)
+                    if phy and phy.get("n"):
+                        emit(fh, {"type": "phy", "n": phy["n"], "last": phy.get("last"),
+                                  "min": phy.get("min"), "max": phy.get("max"),
+                                  "median": phy.get("median"),
+                                  "n2_ant2": phy.get("n2"), "median2": phy.get("median2"),
+                                  "note": "rssi=0xB112 off17 field-verified; *2=off22 plausible"})
+                        changes += 1
+
+                    # serving summary: most recently seen cells from artifacts
+                    serving = []
+                    for r in sorted(lt.get("cells", []), key=lambda x: x.get("t", 0), reverse=True)[:5]:
+                        if r.get("pci") is None or r.get("earfcn") is None:
+                            continue
+                        serving.append({"pci": r["pci"], "earfcn": r["earfcn"],
+                                        "band": band_of(r["earfcn"]), "dl_mhz": mhz_of(r["earfcn"]),
+                                        "age_s": round(t0 - r.get("t", 0), 1)})
+                    band_usage = {}
+                    for k in state["cells_seen"]:
+                        b = band_of(int(k.split(":")[1]))
+                        band_usage[b or "B?"] = band_usage.get(b or "B?", 0) + 1
+
+                    emit(fh, {"type": "snapshot", "cadence_s": CADENCE_S,
+                              "status": lt.get("status"), "sim": lt.get("sim"),
+                              "diag_decode_ts": lt.get("diag_decode_ts"),
+                              "serving": serving,
+                              "cells_seen": len(state["cells_seen"]),
+                              "cells_decoded_file": len(dec),
+                              "band_usage": band_usage,
+                              "phy_new": phy,
+                              "phy_artifact": {"last_rssi": phyj.get("last_rssi"),
+                                               "n": phyj.get("n"),
+                                               "age_s": round(t0 - phyj["ts"], 1) if phyj.get("ts") else None},
+                              "phy_db": dbl.get("phy_last"),
+                              "mib": dbl.get("mib_last"),
+                              "rsrp": None, "rsrq": None,
+                              "rsrp_note": "unreachable: SIM ABSENT (no camping), no vendor "
+                                           "0xB112 field table; see init verdict",
+                              "feed": ring_feed_status()})
+                except Exception as e:
+                    print("[modem_log] cycle error: %r" % e, flush=True)
+
+                # state save
+                try:
+                    tmp = STATE_F + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as sf:
+                        json.dump(state, sf)
+                    os.replace(tmp, STATE_F)
+                except OSError as exc:
+                    _LOG.warning("save_state", exc, context=STATE_F)
+
+                cycles += 1
+                if time.time() - last_hb >= 600:
+                    print("[modem_log] heartbeat pid=%d cycles=%d changes=%d cells_seen=%d"
+                          % (os.getpid(), cycles, changes, len(state["cells_seen"])), flush=True)
+                    last_hb = time.time()
+
+                dt = time.time() - t0
+                time.sleep(max(1.0, CADENCE_S - dt))
 
 if __name__ == "__main__":
     main()

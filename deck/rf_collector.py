@@ -3,6 +3,9 @@
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+from server.logging_util import RateLimitedLogger
+
+_LOG = RateLimitedLogger("deck.rf_collector", interval=60.0)
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -17,8 +20,8 @@ def ensure_socks_mount():
         dst = b"/data/local/linux/data/misc/wifi/sockets"
         os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
         libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
-    except Exception:
-        pass
+    except OSError as exc:
+        _LOG.debug("ensure_socks_mount", exc)
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -44,15 +47,16 @@ def db_init():
 def load_oui():
     m = {}
     try:
-        for ln in open(OUI):
-            if ln.startswith("#") or not ln.strip():
-                continue
-            p = ln.split(None, 2)
-            if len(p) >= 2:
-                hexs = p[0].replace("-", "").upper()
-                m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
-    except OSError:
-        pass
+        with open(OUI, "r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("#") or not ln.strip():
+                    continue
+                p = ln.split(None, 2)
+                if len(p) >= 2:
+                    hexs = p[0].replace("-", "").upper()
+                    m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
+    except OSError as exc:
+        _LOG.debug("load_oui", exc, context=OUI)
     return m
 
 def wpa(cmd):
@@ -194,12 +198,14 @@ def usb_poll(db, st):
     found = []
     for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         try:
-            v = open(d).read().strip()
-            pid = open(d.replace("idVendor", "idProduct")).read().strip()
+            with open(d, "r", encoding="utf-8", errors="replace") as vf:
+                v = vf.read().strip()
+            with open(d.replace("idVendor", "idProduct"), "r", encoding="utf-8", errors="replace") as pf:
+                pid = pf.read().strip()
             if v == "0bda" and pid in ("2832", "2838", "b838", "b832"):
                 found.append(v + ":" + pid)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOG.debug("usb_poll", exc, context=d)
     if found:
         st["rtl_sdr"] = "PRESENT_NO_KERNEL_DRIVER"  # no dvb/rtl .ko in stock kernel (audit-verified)
         for f in found:
@@ -213,7 +219,8 @@ def usb_poll(db, st):
 
 def lte_poll(db, st):
     try:
-        d = json.load(open(LTE_STATE))
+        with open(LTE_STATE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
         st["lte"] = d.get("status")
         st["lte_diag_bytes"] = d.get("bytes")
         st["lte_sim"] = d.get("sim")
@@ -224,15 +231,17 @@ def lte_poll(db, st):
             st["lte_cells"] = cells[:20]
         else:
             st["lte_cells"] = []
-    except Exception:
+    except (OSError, json.JSONDecodeError) as exc:
+        _LOG.debug("lte_poll.state", exc, context=LTE_STATE)
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        s = json.load(open(SIDE))
+        with open(SIDE, "r", encoding="utf-8") as fh:
+            s = json.load(fh)
         db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
         db.commit()
-    except Exception:
-        pass
+    except (OSError, json.JSONDecodeError, sqlite3.Error) as exc:
+        _LOG.debug("lte_poll.side", exc, context=SIDE)
 
 def main():
     db = db_init()
