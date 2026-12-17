@@ -19,7 +19,8 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
-import fcntl, json, os, re, sqlite3, subprocess, sys, time
+import fcntl, json, os, re, subprocess, sys, time
+import db_util
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -80,15 +81,14 @@ def parse_fixes(text):
 
 def db_insert_fix(ts, f):
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-                  "sats INTEGER,cn0 REAL)")
-        c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                  (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
-        c.commit()
-        c.close()
+        with db_util.write_tx(RFDB) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
+                      "sats INTEGER,cn0 REAL)")
+            c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+                      (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
         return True
-    except Exception:
+    except Exception as e:
+        print("[gnss_log] db write error: %r" % e, file=sys.stderr, flush=True)
         return False
 
 def emit(fh, rec):

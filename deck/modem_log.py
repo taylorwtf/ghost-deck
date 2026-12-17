@@ -23,7 +23,8 @@
 #   /data/local/linux/data/local/modem.jsonl; symlinked at /data/local/modem.jsonl
 #   for adb pull without chroot) + rf.db events(src='modem_log') for change lines.
 # Cadence: 30 s snapshots + event-driven change lines. Single instance: /tmp lockfile.
-import fcntl, json, os, sqlite3, struct, sys, time
+import fcntl, json, os, struct, sys, time
+import db_util
 
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
@@ -184,40 +185,37 @@ def ring_feed_status():
 def db_latest():
     out = {}
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True, timeout=10)
-        try:
-            r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
-            if r:
-                out["phy_last"] = {"ts": r[0], "rssi": r[1]}
-        except Exception:
-            pass
-        try:
-            r = c.execute("select ts,pci,earfcn,data from sib1 order by ts desc limit 1").fetchone()
-            if r:
-                out["sib1_last"] = {"ts": r[0], "pci": r[1], "earfcn": r[2], "data": r[3]}
-        except Exception:
-            pass
-        try:
-            r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
-            if r:
-                out["mib_last"] = {"ts": r[0], "facts": r[1]}
-        except Exception:
-            pass
-        c.close()
+        with db_util.read_conn(RFDB) as c:
+            try:
+                r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
+                if r:
+                    out["phy_last"] = {"ts": r[0], "rssi": r[1]}
+            except Exception:
+                pass
+            try:
+                r = c.execute("select ts,pci,earfcn,data from sib1 order by ts desc limit 1").fetchone()
+                if r:
+                    out["sib1_last"] = {"ts": r[0], "pci": r[1], "earfcn": r[2], "data": r[3]}
+            except Exception:
+                pass
+            try:
+                r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
+                if r:
+                    out["mib_last"] = {"ts": r[0], "facts": r[1]}
+            except Exception:
+                pass
     except Exception:
         pass
     return out
 
 def evts_insert(kind, data):
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)")
-        c.execute("INSERT INTO events VALUES(?,?,?,?)",
-                  (time.time(), "modem_log", kind, json.dumps(data)))
-        c.commit()
-        c.close()
-    except Exception:
-        pass
+        with db_util.write_tx(RFDB) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)")
+            c.execute("INSERT INTO events VALUES(?,?,?,?)",
+                      (time.time(), "modem_log", kind, json.dumps(data)))
+    except Exception as e:
+        print("[modem_log] db write error: %r" % e, file=sys.stderr, flush=True)
 
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())

@@ -1,4 +1,5 @@
-import sqlite3,os,glob
+import os, glob
+import db_util
 cands=[]
 for base in ['/root/deck','/data/adb/edge-core','/data/local']:
     cands+=glob.glob(base+'/rf.db'); cands+=glob.glob(base+'/*/rf.db')
@@ -11,16 +12,16 @@ if not db:
 print('rf.db:',db)
 if db:
     try:
-        con=sqlite3.connect('file:%s?mode=ro'%db,uri=True,timeout=5)
-        cur=con.cursor()
-        tabs=[r[0] for r in cur.execute("select name from sqlite_master where type='table'").fetchall()]
-        print('tables:',tabs)
-        for t in tabs:
-            if any(k in t.lower() for k in ['cell','mib','sib','phy','rssi','lte','state','net','band']):
-                try:
-                    cols=[d[0] for d in cur.execute('select * from %s limit 1'%t).description]
-                    n=cur.execute('select count(*) from %s'%t).fetchone()[0]
-                    print('--- %s (rows=%d) cols=%s ---'%(t,n,cols))
-                    for r in cur.execute('select * from %s order by rowid desc limit 2'%t).fetchall(): print(r)
-                except Exception as e: print(t,'ERR',e)
+        with db_util.read_conn(db) as con:
+            cur=con.cursor()
+            tabs=[r[0] for r in cur.execute("select name from sqlite_master where type='table'").fetchall()]
+            print('tables:',tabs)
+            for t in tabs:
+                if any(k in t.lower() for k in ['cell','mib','sib','phy','rssi','lte','state','net','band']):
+                    try:
+                        cols=[d[0] for d in cur.execute('select * from %s limit 1'%t).description]
+                        n=cur.execute('select count(*) from %s'%t).fetchone()[0]
+                        print('--- %s (rows=%d) cols=%s ---'%(t,n,cols))
+                        for r in cur.execute('select * from %s order by rowid desc limit 2'%t).fetchall(): print(r)
+                    except Exception as e: print(t,'ERR',e)
     except Exception as e: print('DB ERR',repr(e))

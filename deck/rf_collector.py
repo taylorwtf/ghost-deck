@@ -2,7 +2,8 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, os, socket, subprocess, sys, threading, time
+import db_util
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -22,24 +23,26 @@ def ensure_socks_mount():
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+CHECKPOINT_INTERVAL_S = 600
 
 def log(*a): print("[collector]", *a, flush=True)
 
 def db_init():
-    c = sqlite3.connect(DB, timeout=15)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
-    """)
-    c.commit()
-    return c
+    db_util.ensure_schema(DB)
+
+def maybe_checkpoint(last_ckpt, now=None, db_path=DB):
+    if now is None:
+        now = time.time()
+    if now - last_ckpt < CHECKPOINT_INTERVAL_S:
+        return last_ckpt
+    try:
+        busy, log_frames, checkpointed = db_util.wal_checkpoint(db_path, mode="TRUNCATE")
+        if busy:
+            log("wal_checkpoint(TRUNCATE) busy=%d log=%d checkpointed=%d"
+                % (busy, log_frames, checkpointed))
+    except Exception as e:
+        log("wal_checkpoint(TRUNCATE) error: %r" % e)
+    return now
 
 def load_oui():
     m = {}
@@ -120,7 +123,7 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
-def wifi_poll(db, oui, st):
+def wifi_poll(oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
         rows = dumpsys_bss()
@@ -129,34 +132,33 @@ def wifi_poll(db, oui, st):
             return
         now = time.time()
         n = 0
-        for bssid, mhz, lvl, ssid in rows:
-            if mhz < 2500:
-                chan = 14 if mhz == 2484 else (mhz - 2407) // 5
-            else:
-                chan = (mhz - 5000) // 5
-            b6 = bssid.replace(":", "")[:6].upper()
-            vend = oui.get(b6, "")
-            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
-            if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
-                hist_add(db, "w:" + bssid, lvl, now)
-            else:
-                db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                           (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
-                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                           (now, "wifi", "new_bss", bssid + " " + ssid))
-            n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
-        db.commit()
+        with db_util.write_tx(DB) as db:
+            for bssid, mhz, lvl, ssid in rows:
+                if mhz < 2500:
+                    chan = 14 if mhz == 2484 else (mhz - 2407) // 5
+                else:
+                    chan = (mhz - 5000) // 5
+                b6 = bssid.replace(":", "")[:6].upper()
+                vend = oui.get(b6, "")
+                row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+                if row:
+                    db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
+                               (ssid, chan, mhz, lvl, now, bssid))
+                    hist_add(db, "w:" + bssid, lvl, now)
+                else:
+                    db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+                               (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
+                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                               (now, "wifi", "new_bss", bssid + " " + ssid))
+                n += 1
+            if int(st.get("cycles", 0)) % 600 == 0:
+                db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
         st["wifi_src"] = "dumpsys"
         return
     lines = r.splitlines()[1:]
-    now = time.time()
-    n = 0
+    parsed = []
     for ln in lines:
         p = ln.split("\t")
         if len(p) < 5:
@@ -164,6 +166,7 @@ def wifi_poll(db, oui, st):
         bssid, freq, q, lvl, ss_enc = p[0], p[1], p[2], p[3], p[4]
         try:
             mhz = int(freq)
+            rssi = int(lvl)
         except ValueError:
             continue
         enc = ss_enc.split()[0] if ss_enc else "?"
@@ -174,23 +177,27 @@ def wifi_poll(db, oui, st):
             chan = (mhz - 5000) // 5
         b6 = bssid.replace(":", "")[:6].upper()
         vend = oui.get(b6, "")
-        row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
-        if row:
-            db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, int(lvl), now)
-        else:
-            db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
-            db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
-        n += 1
-    db.commit()
-    band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
+        parsed.append((bssid, ssid, chan, mhz, rssi, enc, vend))
+    now = time.time()
+    n = 0
+    with db_util.write_tx(DB) as db:
+        for bssid, ssid, chan, mhz, rssi, enc, vend in parsed:
+            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+            if row:
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, rssi, enc, vend, now, bssid))
+                hist_add(db, "w:" + bssid, rssi, now)
+            else:
+                db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+                           (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
+                db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
+            n += 1
+        band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
     st["wifi"] = "LIVE"
     st["wifi_networks"] = n
     st["wifi_5ghz_seen"] = band5
 
-def usb_poll(db, st):
+def usb_poll(st):
     found = []
     for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         try:
@@ -202,16 +209,19 @@ def usb_poll(db, st):
             pass
     if found:
         st["rtl_sdr"] = "PRESENT_NO_KERNEL_DRIVER"  # no dvb/rtl .ko in stock kernel (audit-verified)
+        new_events = []
         for f in found:
             if not st.get("_sdr_" + f):
                 st["_sdr_" + f] = True
-                db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), "usb", "rtl_sdr_present", f))
-                db.commit()
+                new_events.append((time.time(), "usb", "rtl_sdr_present", f))
+        if new_events:
+            with db_util.write_tx(DB) as db:
+                db.executemany("INSERT INTO events VALUES(?,?,?,?)", new_events)
     else:
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"
 
-def lte_poll(db, st):
+def lte_poll(st):
     try:
         d = json.load(open(LTE_STATE))
         st["lte"] = d.get("status")
@@ -229,25 +239,31 @@ def lte_poll(db, st):
         st["lte_cells"] = []
     try:
         s = json.load(open(SIDE))
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
-        db.commit()
     except Exception:
-        pass
+        s = None
+    if s is not None:
+        try:
+            with db_util.write_tx(DB) as db:
+                db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
+        except Exception:
+            pass
 
 def main():
-    db = db_init()
+    db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    last_ckpt = time.time()
     while True:
         t0 = time.time()
         if not os.path.exists(SOCK):
             ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
-        wifi_poll(db, oui, st)
-        usb_poll(db, st)
-        lte_poll(db, st)
+        wifi_poll(oui, st)
+        usb_poll(st)
+        lte_poll(st)
+        last_ckpt = maybe_checkpoint(last_ckpt)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"
