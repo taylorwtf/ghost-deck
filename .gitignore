@@ -2,6 +2,11 @@
 rf.db
 rf.db-shm
 rf.db-wal
+datasets.db
+datasets.db-shm
+datasets.db-wal
+capture_daemon.lock
+capture_state.json
 watchdog.json
 watchdog.json.tmp
 *.log

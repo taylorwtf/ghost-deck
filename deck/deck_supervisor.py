@@ -57,10 +57,13 @@ last_sntp = 0.0
 last_export_day = None
 DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
            "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
-           "/root/deck/rf_watchdog.py"]
+           "/root/deck/rf_watchdog.py", "/root/deck/modem_log.py",
+           "/root/deck/gnss_log.py", "/root/deck/sensor_daemon.py",
+           "/root/deck/lab/capture_daemon.py"]
 
 
-def alive(path):
+def alive(path, python_bin="/usr/bin/python3"):
+    prefix = "%s -u %s" % (python_bin, path)
     for pid in os.listdir("/proc"):
         if not pid.isdigit():
             continue
@@ -69,26 +72,41 @@ def alive(path):
                 c = f.read().replace(b"\0", b" ").decode("utf8", "replace")
         except Exception:
             continue
-        if c.startswith("/usr/bin/python3 -u %s" % path):
+        if c.startswith(prefix):
             return True
     return False
 
 
-while True:
-    for path in DAEMONS:
-        if not alive(path):
-            with open(LOG, "a") as lf:
+def supervise_once(daemons=None, log_path=None, python_bin="/usr/bin/python3"):
+    """Ensure every daemon in daemons is running; relaunch any dead ones."""
+    launched = []
+    target_log = log_path or LOG
+    for path in (daemons if daemons is not None else DAEMONS):
+        if not alive(path, python_bin=python_bin):
+            with open(target_log, "a") as lf:
                 p = subprocess.Popen(
-                    ["/usr/bin/python3", "-u", path],
+                    [python_bin, "-u", path],
                     stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
                     start_new_session=True)
                 lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
-    now = time.time()
-    if now - last_sntp > 1800:
-        last_sntp = now
-        sntp()
-    day = time.strftime("%Y%m%d")
-    if time.strftime("%H%M") < "0010" and last_export_day != day:
-        last_export_day = day
-        daily_export()
-    time.sleep(20)
+                launched.append((path, p.pid))
+    return launched
+
+
+def main():
+    global last_sntp, last_export_day
+    while True:
+        supervise_once()
+        now = time.time()
+        if now - last_sntp > 1800:
+            last_sntp = now
+            sntp()
+        day = time.strftime("%Y%m%d")
+        if time.strftime("%H%M") < "0010" and last_export_day != day:
+            last_export_day = day
+            daily_export()
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()

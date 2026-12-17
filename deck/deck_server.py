@@ -11,6 +11,15 @@ B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+LAB_DB = os.environ.get("DECK_LAB_DB", "/root/deck/lab/datasets.db")
+
+
+def _lab_store():
+    import sys as _sys
+    if DECK_DIR not in _sys.path:
+        _sys.path.insert(0, DECK_DIR)
+    from lab import store as lab_store
+    return lab_store
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -1436,6 +1445,32 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
+        elif path_only == "/api/lab/session":
+            try:
+                ls = _lab_store()
+                conn = ls.init_db(LAB_DB)
+                try:
+                    active = ls.get_active_session(conn)
+                    sessions = ls.list_sessions(conn, limit=25)
+                    counts = ls.session_row_counts(conn, active["session_id"]) if active else None
+                finally:
+                    conn.close()
+                self._send(200, json.dumps({"ok": True, "active": active, "counts": counts, "sessions": sessions}))
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "err": str(e)}))
+        elif path_only == "/api/lab/label":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                sid = (q.get("session_id") or [None])[0]
+                ls = _lab_store()
+                conn = ls.init_db(LAB_DB)
+                try:
+                    labels = ls.list_label_events(conn, session_id=sid, limit=200)
+                finally:
+                    conn.close()
+                self._send(200, json.dumps({"ok": True, "labels": labels}))
+            except Exception as e:
+                self._send(500, json.dumps({"ok": False, "err": str(e)}))
         elif path_only.startswith("/map/"):
             if not self._is_ha_authorized():
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
@@ -1567,6 +1602,59 @@ class H(BaseHTTPRequestHandler):
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
+            except Exception as e:
+                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            return
+        if path_only == '/api/lab/session':
+            try:
+                p = json.loads(self.rfile.read(n) if n else b'{}')
+                action = str(p.get('action', '')).strip().lower()
+                ls = _lab_store()
+                conn = ls.init_db(LAB_DB)
+                try:
+                    if action == 'start':
+                        sess = ls.start_session(
+                            conn,
+                            name=p.get('name'),
+                            operator=p.get('operator'),
+                            note=p.get('note'),
+                            session_id=p.get('session_id'),
+                        )
+                        self._send(200, json.dumps({'ok': True, 'session': sess}))
+                    elif action == 'stop':
+                        sess = ls.stop_session(conn, session_id=p.get('session_id'))
+                        self._send(200, json.dumps({'ok': True, 'session': sess}))
+                    else:
+                        self._send(400, json.dumps({'ok': False, 'err': 'action must be start or stop'}))
+                finally:
+                    conn.close()
+            except RuntimeError as e:
+                self._send(409, json.dumps({'ok': False, 'err': str(e)}))
+            except LookupError as e:
+                self._send(404, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception as e:
+                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            return
+        if path_only == '/api/lab/label':
+            try:
+                p = json.loads(self.rfile.read(n) if n else b'{}')
+                ls = _lab_store()
+                conn = ls.init_db(LAB_DB)
+                try:
+                    ev = ls.add_label_event(
+                        conn,
+                        session_id=p.get('session_id'),
+                        room=p.get('room'),
+                        activity=p.get('activity'),
+                        boundary=p.get('boundary'),
+                        note=p.get('note'),
+                        source='api',
+                    )
+                    self._send(200, json.dumps({'ok': True, 'label': ev}))
+                finally:
+                    conn.close()
+            except LookupError as e:
+                self._send(404, json.dumps({'ok': False, 'err': str(e)}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
