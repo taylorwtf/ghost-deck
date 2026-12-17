@@ -45,6 +45,44 @@ AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 
 
+def _get_ws_max_connections():
+    try:
+        return max(1, int(os.environ.get("DECK_WS_MAX_CONNECTIONS", "8")))
+    except ValueError:
+        return 8
+
+
+WS_MAX_CONNECTIONS = _get_ws_max_connections()
+_WS_SEM = threading.BoundedSemaphore(WS_MAX_CONNECTIONS)
+
+
+def _normalize_origin(origin_str):
+    """Parse and normalize an HTTP(S) Origin header to (scheme, hostname, port) or None."""
+    if not origin_str:
+        return None
+    o = origin_str.strip()
+    if not o or o.lower() == "null":
+        return None
+    parsed = urlparse(o)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        return None
+    hostname = parsed.hostname
+    if not hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, hostname.lower(), port)
+
+
 def is_loopback_host(host):
     if not host:
         return False
@@ -1007,6 +1045,43 @@ class H(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _local_origin_allowlist(self):
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        for candidate in (get_bind_host(),):
+            h = (candidate or "").strip().lower()
+            if h.startswith("[") and h.endswith("]"):
+                h = h[1:-1]
+            if h and h not in ("0.0.0.0", "::"):
+                allowed.add(h)
+        try:
+            srv_host = (self.server.server_address[0] or "").strip().lower()
+            if srv_host.startswith("[") and srv_host.endswith("]"):
+                srv_host = srv_host[1:-1]
+            if srv_host and srv_host not in ("0.0.0.0", "::"):
+                allowed.add(srv_host)
+        except Exception:
+            pass
+        return allowed
+
+    def _is_allowed_origin(self, origin):
+        norm = _normalize_origin(origin)
+        if norm is None:
+            return False
+        o_scheme, o_host, o_port = norm
+        extra_origins = os.environ.get("DECK_ALLOWED_ORIGINS", "")
+        if extra_origins:
+            for item in extra_origins.split(","):
+                allowed_norm = _normalize_origin(item)
+                if allowed_norm is not None and allowed_norm == norm:
+                    return True
+        h_host, h_port = self._parse_host_header(self.headers.get("Host"))
+        if not h_host:
+            return False
+        effective_h_port = h_port if h_port is not None else (443 if o_scheme == "https" else 80)
+        if o_port != effective_h_port:
+            return False
+        return o_host == h_host or o_host in self._local_origin_allowlist()
+
     def _check_origin_and_host(self):
         if not self._check_host():
             return False
@@ -1016,13 +1091,7 @@ class H(BaseHTTPRequestHandler):
             return False
         origin = self.headers.get("Origin")
         if origin is not None:
-            o = origin.strip()
-            if not o or o.lower() == "null":
-                self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
-                return False
-            parsed = urlparse(o)
-            host_hdr = (self.headers.get("Host") or "").strip().lower()
-            if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() != host_hdr:
+            if not self._is_allowed_origin(origin):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
                 return False
         return True
@@ -1102,37 +1171,54 @@ class H(BaseHTTPRequestHandler):
             return
         if not self._require_auth(allow_query_token=True):
             return
+        if not (self.headers.get("Origin") or "").strip():
+            self._send(403, json.dumps({"ok": False, "err": "missing origin"}))
+            return
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send(400, "{}"); return
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
-        self.wfile.flush()
-        sock = self.connection
-        while True:
-            try:
-                msg = json.dumps(s2_bundle()).encode()
-            except Exception:
-                msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
-            try:
-                sock.sendall(hdr + msg)
-            except Exception:
-                return
-            r, _, _ = select.select([sock], [], [], 2.0)
-            if r:
+        sem = _WS_SEM
+        if not sem.acquire(blocking=False):
+            self._send(503, json.dumps({"ok": False, "err": "too many websocket connections"}))
+            return
+        try:
+            self.close_connection = True
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
+            self.wfile.flush()
+            sock = self.connection
+            while True:
                 try:
-                    data = sock.recv(1024)
+                    msg = json.dumps(s2_bundle()).encode()
+                except Exception:
+                    msg = b"{}"
+                n = len(msg)
+                if n < 126: hdr = b"\x81" + bytes([n])
+                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                try:
+                    sock.sendall(hdr + msg)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
-                    return
+                r, _, _ = select.select([sock], [], [], 2.0)
+                if r:
+                    try:
+                        data = sock.recv(1024)
+                    except Exception:
+                        return
+                    if not data:
+                        return
+                    if (data[0] & 0x0f) == 8:
+                        try:
+                            sock.sendall(b"\x88\x00")
+                        except Exception:
+                            pass
+                        return
+        finally:
+            sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
