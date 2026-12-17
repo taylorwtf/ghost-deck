@@ -44,20 +44,55 @@ if (!Array.prototype.flatMap) {
   };
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
-localStorage.setItem("amap_origin", location.origin + "/ham");
-fetch("apartment-map.js", { cache: "no-store" })
-  .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
-  .then(function (t) {
-    var s = document.createElement("script");
-    s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
-    document.body.appendChild(s);
-  })
-  .catch(function (e) {
-    var d = document.createElement("div");
-    d.style.cssText = "position:fixed;left:12px;bottom:12px;color:#E2554F;font:13px/1.5 monospace";
-    d.textContent = "apartment-map es56 load failed: " + e;
-    document.body.appendChild(d);
-  });
+(function () {
+  function getDeckToken() {
+    var m = document.querySelector('meta[name="deck-token"]');
+    if (m && m.getAttribute("content")) return m.getAttribute("content");
+    var s = location.search || "";
+    var match = s.match(/[?&]deck_token=([^&]+)/);
+    if (match) {
+      var qt = decodeURIComponent(match[1]);
+      try { sessionStorage.setItem("deck_token", qt); } catch (e) {}
+      return qt;
+    }
+    try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
+  }
+  var deckTok = getDeckToken();
+  if (deckTok) {
+    try { sessionStorage.setItem("deck_token", deckTok); } catch (e) {}
+    var origFetch = window.fetch;
+    if (origFetch) {
+      window.fetch = function (input, init) {
+        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+        var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
+          url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
+          url === "apartment-map.js";
+        if (isDeck) {
+          init = init ? Object.assign({}, init) : {};
+          var h = init.headers ? Object.assign({}, init.headers) : {};
+          h["X-Deck-Token"] = deckTok;
+          init.headers = h;
+        }
+        return origFetch.call(window, input, init);
+      };
+    }
+  }
+  localStorage.setItem("amap_origin", location.origin + "/ham");
+  var jsHdrs = deckTok ? { "X-Deck-Token": deckTok, "Authorization": "Bearer " + deckTok } : {};
+  fetch("apartment-map.js", { cache: "no-store", headers: jsHdrs })
+    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+    .then(function (t) {
+      var s = document.createElement("script");
+      s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+      document.body.appendChild(s);
+    })
+    .catch(function (e) {
+      var d = document.createElement("div");
+      d.style.cssText = "position:fixed;left:12px;bottom:12px;color:#E2554F;font:13px/1.5 monospace";
+      d.textContent = "apartment-map es56 load failed: " + e;
+      document.body.appendChild(d);
+    });
+})();
 </script>
 </body>
 </html>
