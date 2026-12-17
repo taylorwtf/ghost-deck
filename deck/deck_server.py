@@ -579,20 +579,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        import urllib.request
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
-            try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+        return {"ok": False, "err": "selfpull disabled"}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         f = p.get("file", "")

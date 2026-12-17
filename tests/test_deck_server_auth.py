@@ -2,6 +2,7 @@
 """Unit and integration tests for Ghost Deck bearer-token auth, Host/Origin validation, and localhost binding."""
 
 import base64
+import builtins
 import json
 import os
 import socket
@@ -15,7 +16,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
@@ -352,6 +354,93 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
+
+    def test_selfpull_action_is_disabled_and_does_not_overwrite_files(self):
+        target_names = (
+            "lte_decode.py",
+            "deck_server.py",
+            "usb_pull.py",
+            "rf_collector.py",
+            "rf_watchdog.py",
+            "lte_watch.py",
+            "index.html",
+        )
+        fake_deck_dir = os.path.join(self.tmpdir, "fake_root_deck")
+        os.makedirs(fake_deck_dir, exist_ok=True)
+        originals = {}
+        for name in target_names:
+            orig_bytes = f"# original-{name}\n".encode("utf-8")
+            originals[name] = orig_bytes
+            with open(os.path.join(fake_deck_dir, name), "wb") as fh:
+                fh.write(orig_bytes)
+
+        received_paths = []
+        canary = b"# selfpull-canary-marker\n"
+
+        class Stub8099Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(canary)))
+                self.end_headers()
+                self.wfile.write(canary)
+
+            def log_message(self, format, *args):
+                pass
+
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        stub_server = ReusableThreadingHTTPServer(("127.0.0.1", 8099), Stub8099Handler)
+        stub_thread = threading.Thread(target=stub_server.serve_forever, daemon=True)
+        stub_thread.start()
+
+        real_open = builtins.open
+
+        def redirected_open(file, *args, **kwargs):
+            if isinstance(file, str) and file.startswith("/root/deck/"):
+                rel = file[len("/root/deck/"):]
+                return real_open(os.path.join(fake_deck_dir, rel), *args, **kwargs)
+            return real_open(file, *args, **kwargs)
+
+        try:
+            with mock.patch("builtins.open", side_effect=redirected_open):
+                payload = json.dumps({"action": "selfpull"}).encode("utf-8")
+                post_req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/action",
+                    data=payload,
+                    method="POST",
+                    headers={
+                        "Host": f"127.0.0.1:{self.port}",
+                        "Origin": f"http://127.0.0.1:{self.port}",
+                        "Authorization": f"Bearer {self.token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with urllib.request.urlopen(post_req, timeout=5) as resp:
+                    status = resp.status
+                    body = json.loads(resp.read().decode("utf-8"))
+        finally:
+            stub_server.shutdown()
+            stub_server.server_close()
+
+        self.assertEqual(status, 200)
+        self.assertFalse(body.get("ok"))
+        self.assertEqual(body.get("err"), "selfpull disabled")
+        self.assertEqual(received_paths, [])
+        for name, expected in originals.items():
+            with open(os.path.join(fake_deck_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), expected, f"{name} was unexpectedly modified")
+
+    def test_do_action_direct_selfpull_disabled(self):
+        res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "selfpull disabled"})
+
+    def test_index_html_omits_selfpull_action(self):
+        code, body, _ = self._request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertNotIn(b'"selfpull"', body)
+        self.assertNotIn(b'"SELF-PULL"', body)
 
 
 if __name__ == "__main__":
