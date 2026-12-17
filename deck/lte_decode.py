@@ -222,6 +222,7 @@ def save_state(st):
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
     c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts)")
     c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
     c.commit(); c.close()
 
@@ -299,6 +300,7 @@ def decode_once():
                                             try:
                                                 c2 = sqlite3.connect(RFDB, timeout=10)
                                                 c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                                                c2.execute("CREATE INDEX IF NOT EXISTS idx_sib1_ts ON sib1(ts DESC)")
                                                 c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
                                                            (time.time(), phy, freq, json.dumps(f2)))
                                                 c2.commit(); c2.close()
@@ -315,6 +317,7 @@ def decode_once():
                     c2 = sqlite3.connect(RFDB, timeout=10)
                     c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
                                "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
+                    c2.execute("CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts DESC)")
                     c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
                                (path, sz, hsh, time.time()))
                     c2.commit(); c2.close()
@@ -334,6 +337,7 @@ def decode_once():
             try:
                 c = sqlite3.connect(RFDB, timeout=10)
                 c.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_phy_ts ON phy(ts)")
                 step = max(1, len(phy_samples) // 240)
                 c.executemany("INSERT INTO phy VALUES(?,?)",
                               phy_samples[::step][-240:])
@@ -350,7 +354,9 @@ def decode_once():
             try:
                 c = sqlite3.connect(RFDB, timeout=10)
                 c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_mib_ts ON mib(ts DESC)")
                 c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
+                c.execute("CREATE INDEX IF NOT EXISTS idx_paging_ts ON paging(ts)")
                 for t, f in mibs[-40:]:
                     c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
                 if pages:

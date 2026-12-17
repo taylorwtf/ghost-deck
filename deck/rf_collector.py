@@ -37,6 +37,15 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts_v ON rssi_hist(key, ts, v);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts_key_v ON rssi_hist(ts, key, v);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data);
+    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last DESC);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
+    CREATE INDEX IF NOT EXISTS idx_watch_key ON watch(key);
+    CREATE INDEX IF NOT EXISTS idx_notes_key ON notes(key);
     """)
     c.commit()
     return c
