@@ -3,7 +3,7 @@
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+import errno, fcntl, json, os, re, select, signal, socket, subprocess, sys, threading, time
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -19,7 +19,8 @@ log = lambda *a: print("[lte_watch]", *a, flush=True)
 
 def sim_state():
     try:
-        d = json.load(open(SIDE))
+        with open(SIDE) as f:
+            d = json.load(f)
         return d.get("sim", "UNKNOWN")
     except Exception:
         return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
@@ -27,7 +28,8 @@ def sim_state():
 def write_state(st):
     # preserve diag-decoded fields from lte_decode if fresh
     try:
-        old = json.load(open(STATE))
+        with open(STATE) as f:
+            old = json.load(f)
         if time.time() - old.get("diag_decode_ts", 0) < 900:
             if old.get("cells") and not st.get("cells"):
                 st["cells"] = old["cells"]
@@ -40,6 +42,7 @@ def write_state(st):
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
         json.dump(st, f)
+        f.flush()
     os.replace(tmp, STATE)
 
 def open_diag():
@@ -60,7 +63,22 @@ def open_diag():
 def pump(src, dst, st):
     try:
         while True:
-            data = os.read(src, 65536)
+            try:
+                rlist, _, _ = select.select([src], [], [], 1.0)
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+            if not rlist:
+                continue
+            try:
+                data = os.read(src, 65536)
+            except BlockingIOError:
+                continue
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    continue
+                raise
             if not data:
                 break
             dst.sendall(data)
@@ -87,10 +105,39 @@ def serve_diag(fd, st):
 def pump2(sock, fd, st):
     try:
         while True:
-            data = sock.recv(65536)
+            try:
+                data = sock.recv(65536)
+            except BlockingIOError:
+                time.sleep(0.01)
+                continue
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    time.sleep(0.01)
+                    continue
+                raise
             if not data:
                 break
-            os.write(fd, data)
+            view = memoryview(data)
+            while view:
+                try:
+                    _, wlist, _ = select.select([], [fd], [], 1.0)
+                except OSError as e:
+                    if e.errno == errno.EINTR:
+                        continue
+                    raise
+                if not wlist:
+                    continue
+                try:
+                    n = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                        continue
+                    raise
+                if n <= 0:
+                    break
+                view = view[n:]
     except Exception:
         pass
 
@@ -103,13 +150,40 @@ def ring_bytes():
             pass
     return tot
 
-def trim_ring(st):
+def _protected_ring_files(files, st, active_files=None):
+    protected = set()
+    for src in (active_files or (), st.get("active_files") or ()):
+        for f in src if isinstance(src, (list, tuple, set)) else (src,):
+            protected.add(os.path.basename(f))
+    if files:
+        def _mtime_key(name):
+            p = os.path.join(RING, name)
+            try:
+                return (os.path.getmtime(p), name)
+            except OSError:
+                return (0.0, name)
+        newest = max(files, key=_mtime_key)
+        protected.add(newest)
+        if newest.endswith(".pcap.dlf"):
+            protected.add(newest[:-4])
+        elif newest.endswith(".pcap"):
+            protected.add(newest + ".dlf")
+    return protected
+
+def trim_ring(st, active_files=None):
     while ring_bytes() > CAP_BYTES:
         files = sorted(os.listdir(RING))
         if not files:
             break
-        os.unlink(os.path.join(RING, files[0]))
-        st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        protected = _protected_ring_files(files, st, active_files=active_files)
+        candidates = [f for f in files if f not in protected]
+        if not candidates:
+            break
+        try:
+            os.unlink(os.path.join(RING, candidates[0]))
+            st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        except OSError:
+            break
 
 def capture_loop(fd, st):
     os.makedirs(RING, exist_ok=True)
@@ -118,6 +192,8 @@ def capture_loop(fd, st):
         seq += 1
         ts = time.strftime("%Y%m%d_%H%M%S")
         pcap = os.path.join(RING, "cap_%s.pcap" % ts)
+        active_pair = [os.path.basename(pcap), os.path.basename(pcap + ".dlf")]
+        st["active_files"] = active_pair
         cmd = [sys.executable, "qcsuper.py", "--tcp", "127.0.0.1:%d" % PORT,
                "--pcap-dump", pcap, "--dlf-dump", pcap + ".dlf"]
         st["capture_cmd"] = " ".join(cmd)
@@ -135,7 +211,7 @@ def capture_loop(fd, st):
             time.sleep(20)
         st["ring_files"] = len(os.listdir(RING))
         st["ring_bytes"] = ring_bytes()
-        trim_ring(st)
+        trim_ring(st, active_files=active_pair)
 
 def main():
     os.makedirs(RING, exist_ok=True)
