@@ -933,6 +933,8 @@ class H(BaseHTTPRequestHandler):
             presented = (self.headers.get("X-Deck-Kiosk-Token") or "").strip()
             if presented and hmac.compare_digest(presented, expected):
                 return True
+        if self._extract_auth_token(allow_query_token=False):
+            return True
         return False
 
     def _client_is_loopback(self):

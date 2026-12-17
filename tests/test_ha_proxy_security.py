@@ -207,7 +207,7 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertNotIn(self.token_file, body.decode("utf-8"))
         self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-    def test_unauthorized_remote_client_gets_403_on_map_and_ham(self):
+    def test_unauthorized_remote_client_fails_closed_on_map_and_ham(self):
         for method, path in [
             ("GET", "/map"),
             ("GET", "/map/?kiosk=1"),
@@ -221,23 +221,85 @@ class TestHAProxySecurity(unittest.TestCase):
                 path,
                 body=b"{}" if method == "POST" else None,
                 headers={"X-Forwarded-For": "127.0.0.1"},
+                auth=False,
             )
-            self.assertEqual(status, 403, f"Expected 403 for remote {method} {path}, got {status}")
+            self.assertIn(status, (401, 403), f"Expected 401/403 for unauth remote {method} {path}, got {status}")
             self.assertNotIn("Location", headers)
             self.assertNotIn(self.marker_token.encode("utf-8"), body)
         self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
+    def test_remote_client_with_valid_deck_token_cookie_or_bearer_is_authorized(self):
+        # Valid deck_token cookie on /map/?kiosk=1, /map/apartment-map.js, and /ham/
+        cookie_hdr = {"Cookie": f"deck_token={self.deck_token}"}
+        status, _, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/map/?kiosk=1",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(b"deckBackBtn", body)
+
+        status, _, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertGreater(len(body), 100)
+
+        status, _, _ = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/ham/api/states",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+        self.assertEqual(
+            MockHAHandler.recorded_requests[0]["authorization"],
+            f"Bearer {self.marker_token}",
+        )
+
+        # Valid Authorization: Bearer header on non-loopback LAN client
+        bearer_hdr = {"Authorization": f"Bearer {self.deck_token}"}
+        for path in ("/map/?kiosk=1", "/map/apartment-map.js", "/ham/api/states"):
+            status, _, _ = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                path,
+                headers=bearer_hdr,
+                auth=False,
+            )
+            self.assertEqual(status, 200, f"Expected 200 for LAN Bearer {path}, got {status}")
+
+        # Direct LAN load with ?deck_token= sets SameSite=Strict cookie and returns 200
+        status, headers, _ = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            f"/map/?kiosk=1&deck_token={self.deck_token}",
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(f"deck_token={self.deck_token}", headers.get("Set-Cookie", ""))
+        self.assertIn("SameSite=Strict", headers.get("Set-Cookie", ""))
+
     def test_remote_client_with_valid_kiosk_token_is_authorized(self):
         os.environ["DECK_KIOSK_TOKEN"] = "kiosk-secret-xyz"
 
-        # Wrong token still rejected
+        # Wrong kiosk token without valid deck_token is rejected
         status, _, _ = self._request(
             self.remote_srv.server_port,
             "GET",
             "/ham/api/states",
             headers={"X-Deck-Kiosk-Token": "wrong-token"},
+            auth=False,
         )
-        self.assertEqual(status, 403)
+        self.assertIn(status, (401, 403))
 
         # Valid token succeeds and injects HA token server-side
         status, _, _ = self._request(

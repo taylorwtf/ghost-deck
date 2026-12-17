@@ -7,7 +7,15 @@
 <title>Apartment</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#05070B}
-  #amap-root{position:fixed;inset:0}
+  #amap-root{position:fixed;top:0;right:0;bottom:0;left:0}
+  #deckBackBtn{position:fixed;top:6px;left:12px;z-index:20;display:inline-flex;align-items:center;justify-content:center;
+    min-width:64px;height:44px;padding:0 14px;box-sizing:border-box;
+    background:#0b1e2b;border:1px solid #2dccd3;border-radius:4px;color:#2dccd3;text-decoration:none;
+    font:700 12px/1 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;letter-spacing:1.4px;text-transform:uppercase;
+    cursor:pointer;user-select:none;-webkit-user-select:none;flex:0 0 auto}
+  #deckBackBtn:hover,#deckBackBtn:active{background:#133144;color:#ffffff;border-color:#2dccd3}
+  #deckBackBtn.in-hdr{position:static;top:auto;left:auto;z-index:auto;margin-right:10px}
+  #deckBackBtn svg{width:14px;height:14px;margin-right:6px;display:block;flex:0 0 auto}
 </style>
 </head>
 <body>
@@ -16,6 +24,7 @@
      HA REST goes through /ham (same-origin -> no CORS); the core's websocket has no
      proxy and falls back to REST polling (supported mode). Chrome 56 constraints:
      no dynamic import(), no flex `gap:`, no padStart/flatMap -> handled below. -->
+<a id="deckBackBtn" href="/" aria-label="Return to RF Deck"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>DECK</a>
 <div id="amap-root"></div>
 <style>
   .amap button.scene>*+*{margin-left:9px}
@@ -45,45 +54,90 @@ if (!Array.prototype.flatMap) {
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
 (function () {
-  function getDeckToken() {
-    var m = document.querySelector('meta[name="deck-token"]');
-    if (m && m.getAttribute("content")) return m.getAttribute("content");
+  function scrubQueryToken() {
     var s = location.search || "";
     var match = s.match(/[?&]deck_token=([^&]+)/);
-    if (match) {
-      var qt = decodeURIComponent(match[1]);
-      try { sessionStorage.setItem("deck_token", qt); } catch (e) {}
-      return qt;
-    }
+    if (!match) return "";
+    var qt = decodeURIComponent(match[1]);
+    try { sessionStorage.setItem("deck_token", qt); } catch (e) {}
+    try {
+      if (window.history && history.replaceState) {
+        var clean = s.replace(/([?&])deck_token=[^&]*&?/, "$1").replace(/[?&]$/, "");
+        history.replaceState(null, "", location.pathname + clean + (location.hash || ""));
+      }
+    } catch (e) {}
+    return qt;
+  }
+  function getDeckToken() {
+    var qt = scrubQueryToken();
+    var m = document.querySelector('meta[name="deck-token"]');
+    if (m && m.getAttribute("content")) return m.getAttribute("content");
+    if (qt) return qt;
     try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
+  }
+  function dockDeckButton() {
+    var btn = document.getElementById("deckBackBtn");
+    var hdr = document.querySelector("#amap-root .amap header");
+    if (btn && hdr) {
+      if (btn.parentNode !== hdr) {
+        hdr.insertBefore(btn, hdr.firstChild);
+      }
+      btn.className = "in-hdr";
+      return true;
+    }
+    return false;
   }
   var deckTok = getDeckToken();
   if (deckTok) {
     try { sessionStorage.setItem("deck_token", deckTok); } catch (e) {}
-    var origFetch = window.fetch;
-    if (origFetch) {
-      window.fetch = function (input, init) {
-        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-        var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
-          url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
-          url === "apartment-map.js";
-        if (isDeck) {
-          init = init ? Object.assign({}, init) : {};
-          var h = init.headers ? Object.assign({}, init.headers) : {};
-          h["X-Deck-Token"] = deckTok;
-          init.headers = h;
+  }
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
+        url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
+        url === "apartment-map.js";
+      if (isDeck) {
+        init = init ? Object.assign({}, init) : {};
+        init.credentials = "same-origin";
+        var h = {};
+        if (init.headers) {
+          if (typeof Headers !== "undefined" && init.headers instanceof Headers) {
+            init.headers.forEach(function (v, k) { h[k] = v; });
+          } else {
+            for (var k in init.headers) {
+              if (init.headers.hasOwnProperty(k)) h[k] = init.headers[k];
+            }
+          }
         }
-        return origFetch.call(window, input, init);
-      };
-    }
+        if (deckTok) {
+          h["X-Deck-Token"] = deckTok;
+          if (!h["Authorization"] && !h["authorization"]) {
+            h["Authorization"] = "Bearer " + deckTok;
+          }
+        }
+        init.headers = h;
+      }
+      return origFetch.call(window, input, init);
+    };
   }
   try { localStorage.removeItem("amap_token"); } catch (e) {}
   localStorage.setItem("amap_origin", location.origin + "/ham");
   var jsHdrs = deckTok ? { "X-Deck-Token": deckTok, "Authorization": "Bearer " + deckTok } : {};
-  fetch("apartment-map.js", { cache: "no-store", headers: jsHdrs })
+  fetch("apartment-map.js", { cache: "no-store", credentials: "same-origin", headers: jsHdrs })
     .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
     .then(function (t) {
       var s = document.createElement("script");
+      s.onload = function () {
+        if (!dockDeckButton()) {
+          var tries = 0;
+          var iv = setInterval(function () {
+            tries += 1;
+            if (dockDeckButton() || tries >= 25) clearInterval(iv);
+          }, 80);
+        }
+      };
       s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
       document.body.appendChild(s);
     })

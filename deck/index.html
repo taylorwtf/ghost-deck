@@ -76,6 +76,9 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #tbtns .tb:first-child{margin-left:0}
 #tbtns .tb:hover{color:#ffffff;background:#19233a;border-color:#3c4863}
 #tbtns .tb.on{background:#132636;color:#2dccd3;border-color:#2dccd3;box-shadow:inset 0 -2px 0 #2dccd3}
+#tbtns a.tb{text-decoration:none}
+#tbtns .tb.map-nav{background:#0b1e2b;color:#2dccd3;border-color:#2dccd3;box-shadow:inset 0 1px 0 rgba(45,204,211,.18)}
+#tbtns .tb.map-nav:hover{background:#133144;color:#ffffff;border-color:#2dccd3}
 
 #clockbox{min-width:138px;text-align:right;line-height:1.15;flex:0 0 auto}
 #clock{font-size:19px;font-weight:700;color:#ffffff;letter-spacing:1px}
@@ -441,7 +444,7 @@ body.sleep .pulse{animation:none}
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
+  <div id="tbtns"><a class="tb map-nav" id="mapBtn" href="/map/?kiosk=1" title="Open Apartment Map">MAP</a><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -1629,7 +1632,7 @@ $("dwS").onclick=function(){if(!DW)return;
 $("dwNB").onclick=function(){if(!DW)return;
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:"note_set",key:DW.key,txt:$("dwN").value})}).then(function(){toast("note saved");});};
-var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
+var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["GO MAP","map"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
 function palList(q){var cons=normContacts(),out=[],i;
  q=(q||"").toLowerCase();
  for(i=0;i<cons.length&&out.length<10;i++){var c=cons[i];
@@ -2140,6 +2143,7 @@ function runCmd(c){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene(
  else if(c==="tm60")tmSet(60);else if(c==="tm360")tmSet(360);
  else if(c==="live")tmLive();else if(c==="snd")$("sndBtn").click();
  else if(c==="night")$("nightBtn").click();
+ else if(c==="map")location.href="/map/?kiosk=1";
  else setView(c);}
 
 // ================= W6 SHIFT REPORT =================
@@ -2255,6 +2259,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");
  for(var ti=0;ti<tabs.length;ti++){tabs[ti].addEventListener("click",function(){sfx("tab");});}
+ var mb=$("mapBtn");if(mb)mb.addEventListener("click",function(){sfx("detent");});
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
