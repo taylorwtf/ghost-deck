@@ -26,12 +26,28 @@ def sntp():
         pass
 
 
+def _read_deck_token():
+    tok = os.environ.get("DECK_AUTH_TOKEN", "").strip()
+    if tok:
+        return tok
+    tf = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK, "deck_token"))
+    try:
+        with open(tf, "r") as fh:
+            return fh.read().strip()
+    except Exception:
+        return ""
+
+
 def daily_export():
     try:
+        headers = {"Content-Type": "application/json"}
+        tok = _read_deck_token()
+        if tok:
+            headers["Authorization"] = "Bearer " + tok
         req = urllib.request.Request(
             "http://127.0.0.1:8400/api/action",
             data=b'{"action":"export"}',
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers=headers, method="POST")
         urllib.request.urlopen(req, timeout=15).read()
     except Exception:
         pass

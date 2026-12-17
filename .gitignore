@@ -19,4 +19,5 @@ ld_test_ring/
 
 # device-local state
 ha_token
+deck_token
 deck_server.log

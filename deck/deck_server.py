@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, json, os, re, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -16,6 +18,115 @@ HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are b
 HA_MAP_PATH = "/map/?kiosk=1&token="
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_PORT = 8400
+DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
+AUTH_TOKEN = None
+_AUTH_LOCK = threading.Lock()
+
+
+def is_loopback_host(host):
+    if not host:
+        return False
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h == "localhost":
+        return True
+    if h.startswith("::ffff:"):
+        h = h[7:]
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def get_bind_host():
+    return (os.environ.get("DECK_BIND_HOST") or DEFAULT_BIND_HOST).strip() or DEFAULT_BIND_HOST
+
+
+def get_bind_port():
+    try:
+        return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
+    except ValueError:
+        return DEFAULT_PORT
+
+
+def init_auth_token(bind_host=None, token_file=None):
+    """Load or provision the shared bearer token. Fails closed on non-loopback if missing/unreadable."""
+    global AUTH_TOKEN
+    host = bind_host if bind_host is not None else get_bind_host()
+    tf = token_file if token_file is not None else os.environ.get("DECK_TOKEN_FILE", DECK_TOKEN_FILE)
+    with _AUTH_LOCK:
+        env_tok = os.environ.get("DECK_AUTH_TOKEN", "").strip()
+        if env_tok:
+            AUTH_TOKEN = env_tok
+            return AUTH_TOKEN
+        if os.path.exists(tf):
+            try:
+                with open(tf, "r", encoding="utf-8") as fh:
+                    tok = fh.read().strip()
+            except OSError as e:
+                raise RuntimeError(f"Deck auth token file {tf} is unreadable: {e}") from e
+            if not tok:
+                raise RuntimeError(f"Deck auth token file {tf} is empty")
+            AUTH_TOKEN = tok
+            return AUTH_TOKEN
+        if not is_loopback_host(host):
+            raise RuntimeError(
+                f"Refusing to bind non-loopback host {host!r} without DECK_AUTH_TOKEN or readable token file {tf}"
+            )
+        tok = secrets.token_urlsafe(32)
+        parent = os.path.dirname(tf)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(tf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (tok + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tf, 0o600)
+        except OSError:
+            pass
+        AUTH_TOKEN = tok
+        return AUTH_TOKEN
+
+
+def get_active_auth_token():
+    if AUTH_TOKEN:
+        return AUTH_TOKEN
+    env_tok = os.environ.get("DECK_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tf = os.environ.get("DECK_TOKEN_FILE", DECK_TOKEN_FILE)
+    if os.path.isfile(tf):
+        try:
+            with open(tf, "r", encoding="utf-8") as fh:
+                tok = fh.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            return None
+    return None
+
+
+def verify_auth_token(candidate):
+    expected = get_active_auth_token()
+    if not expected or not candidate or not isinstance(candidate, str):
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _inject_deck_token_meta(raw_html, token):
+    if not token:
+        return raw_html
+    meta = ('<meta name="deck-token" content="' + html.escape(token, quote=True) + '">').encode("utf-8")
+    idx = raw_html.lower().find(b"</head>")
+    if idx != -1:
+        return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
+    return meta + b"\n" + raw_html
 
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
@@ -344,7 +455,9 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
-def do_action(p):
+def do_action(p, auth_token=None):
+    if not verify_auth_token(auth_token):
+        return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
         c = wr_db(); c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time())); c.commit()
         evt("CTRL", "watch " + p["key"]); return {"ok": True}
@@ -792,12 +905,156 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    def _client_is_loopback(self):
+        try:
+            return is_loopback_host(self.client_address[0])
+        except Exception:
+            return False
+
+    def _allowed_hostnames(self):
+        allowed = set()
+        try:
+            local_ip = self.connection.getsockname()[0]
+            if local_ip.startswith("::ffff:"):
+                local_ip = local_ip[7:]
+            allowed.add(local_ip.lower())
+            if is_loopback_host(local_ip):
+                allowed.update(("127.0.0.1", "localhost", "::1"))
+        except Exception:
+            allowed.update(("127.0.0.1", "localhost", "::1"))
+        try:
+            srv_host = self.server.server_address[0]
+            if srv_host and srv_host not in ("0.0.0.0", "::"):
+                allowed.add(srv_host.lower())
+            if is_loopback_host(srv_host):
+                allowed.update(("127.0.0.1", "localhost", "::1"))
+        except Exception:
+            pass
+        extra = os.environ.get("DECK_ALLOWED_HOSTS", "")
+        for item in extra.split(","):
+            item = item.strip().lower()
+            if item:
+                allowed.add(item)
+        return allowed
+
+    def _parse_host_header(self, host_hdr):
+        if not host_hdr:
+            return None, None
+        h = host_hdr.strip()
+        if h.startswith("["):
+            end = h.find("]")
+            if end == -1:
+                return None, None
+            hostname = h[1:end].lower()
+            rest = h[end + 1:]
+            if not rest:
+                return hostname, None
+            if rest.startswith(":") and rest[1:].isdigit():
+                return hostname, int(rest[1:])
+            return None, None
+        if ":" in h:
+            hostname, port_s = h.rsplit(":", 1)
+            if not port_s.isdigit():
+                return None, None
+            return hostname.lower(), int(port_s)
+        return h.lower(), None
+
+    def _check_host(self):
+        host_hdr = self.headers.get("Host")
+        hostname, port = self._parse_host_header(host_hdr)
+        if not hostname:
+            self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
+            return False
+        try:
+            srv_port = self.server.server_address[1]
+        except Exception:
+            srv_port = DEFAULT_PORT
+        if port is not None and port != srv_port:
+            self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
+            return False
+        if hostname not in self._allowed_hostnames():
+            self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
+            return False
+        return True
+
+    def _check_origin_and_host(self):
+        if not self._check_host():
+            return False
+        sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_site == "cross-site":
+            self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None:
+            o = origin.strip()
+            if not o or o.lower() == "null":
+                self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
+                return False
+            parsed = urlparse(o)
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() != host_hdr:
+                self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
+                return False
+        return True
+
+    def _extract_auth_token(self, allow_query_token=False):
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            tok = auth[7:].strip()
+            if tok and verify_auth_token(tok):
+                return tok
+        hdr_tok = (self.headers.get("X-Deck-Token") or "").strip()
+        if hdr_tok and verify_auth_token(hdr_tok):
+            return hdr_tok
+        cookie_hdr = self.headers.get("Cookie")
+        if cookie_hdr:
+            try:
+                c = SimpleCookie()
+                c.load(cookie_hdr)
+                morsel = c.get("deck_token")
+                if morsel and verify_auth_token(morsel.value.strip()):
+                    return morsel.value.strip()
+            except Exception:
+                pass
+        q = parse_qs(urlparse(self.path).query)
+        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
+            vals = q.get(qk)
+            if vals and verify_auth_token(vals[0].strip()):
+                return vals[0].strip()
+        return None
+
+    def _require_auth(self, allow_query_token=False):
+        tok = self._extract_auth_token(allow_query_token=allow_query_token)
+        if tok:
+            return tok
+        self._send(
+            401,
+            json.dumps({"ok": False, "err": "unauthorized"}),
+            extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+        )
+        return None
+
+    @staticmethod
+    def _is_protected_path(path_only):
+        return (
+            path_only.startswith("/api/")
+            or path_only == "/ws"
+            or path_only.startswith("/ring/")
+            or path_only == "/map"
+            or path_only.startswith("/map/")
+            or path_only.startswith("/ham/")
+        )
+
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
         url = HA_URL + self.path[4:]
         hdrs = {}
-        if self.headers.get("Authorization"): hdrs["Authorization"] = self.headers["Authorization"]
+        auth_hdr = self.headers.get("Authorization")
+        if auth_hdr:
+            # Never forward the deck bearer token upstream to Home Assistant
+            if not (auth_hdr.lower().startswith("bearer ") and verify_auth_token(auth_hdr[7:].strip())):
+                hdrs["Authorization"] = auth_hdr
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
@@ -809,6 +1066,10 @@ class H(BaseHTTPRequestHandler):
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
     def _ws(self):
+        if not self._check_origin_and_host():
+            return
+        if not self._require_auth(allow_query_token=True):
+            return
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send(400, "{}"); return
@@ -840,10 +1101,16 @@ class H(BaseHTTPRequestHandler):
                     return
                 if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
                     return
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def _send_file_range(self, fp):
         import mimetypes
@@ -972,6 +1239,17 @@ class H(BaseHTTPRequestHandler):
             af.write(json.dumps(active))
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
+        path_only = self.path.split("?", 1)[0]
+        if not self._check_host():
+            return
+        if path_only == "/ws":
+            self._ws()
+            return
+        authed_tok = None
+        if self._is_protected_path(path_only):
+            authed_tok = self._require_auth(allow_query_token=False)
+            if not authed_tok:
+                return
         try:
             _ua = self.headers.get("User-Agent", "") or ""
             if "wv" in _ua or "deckkiosk" in _ua:
@@ -984,45 +1262,53 @@ class H(BaseHTTPRequestHandler):
             print("WEBVIEW-UA:", ua, flush=True)
         if "wv" in (ua or "") or "deckkiosk" in (ua or ""):
             LAST_KIOSK_TS[0] = time.time()
-        if self.path.split("?")[0] in ("/", "/index.html"):
+        if path_only in ("/", "/index.html"):
             try:
-                self._send(200, open(f"{DECK_DIR}/index.html", "rb").read(), "text/html")
+                body = open(f"{DECK_DIR}/index.html", "rb").read()
+                extra = {}
+                tok = self._extract_auth_token(allow_query_token=False)
+                if not tok and self._client_is_loopback():
+                    tok = get_active_auth_token()
+                if tok:
+                    body = _inject_deck_token_meta(body, tok)
+                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
-        elif self.path == "/api/telemetry":
+        elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
-        elif self.path.split('?')[0].startswith('/assets/'):
-            name = os.path.basename(self.path.split('?')[0])
+        elif path_only.startswith('/assets/'):
+            name = os.path.basename(path_only)
             self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
-        elif self.path.split('?')[0] == '/api/operator/list':
+        elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
-        elif self.path.split("?")[0] == "/map":
+        elif path_only == "/map":
             try: tok = open(HA_TOKEN_FILE).read().strip()
             except Exception: tok = ""
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
+            if authed_tok:
+                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
             self.send_header("Location", f"{HA_MAP_PATH}{tok}")
             self.end_headers()
-        elif self.path == "/ws":
-            self._ws()
-        elif self.path == "/api/wifi":
+        elif path_only == "/api/wifi":
             self._send(200, json.dumps(wifi_rows(40)))
-        elif self.path == "/api/ring":
+        elif path_only == "/api/ring":
             self._send(200, json.dumps(ring_files()))
-        elif self.path == "/api/estate":
+        elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
-        elif self.path == "/api/heat":
+        elif path_only == "/api/heat":
             self._send(200, json.dumps(heat()))
-        elif self.path == "/api/atlas":
+        elif path_only == "/api/atlas":
             self._send(200, json.dumps(atlas()))
-        elif self.path == "/api/lte_truth":
+        elif path_only == "/api/lte_truth":
             self._send(200, json.dumps(lte_truth()))
-        elif self.path == "/api/acks":
+        elif path_only == "/api/acks":
             self._send(200, json.dumps(acks_get()))
-        elif self.path == "/api/vault":
+        elif path_only == "/api/vault":
             self._send(200, json.dumps(vault()))
-        elif self.path == "/api/alerts_export":
+        elif path_only == "/api/alerts_export":
             self._send(200, json.dumps(alerts_export()))
-        elif self.path == "/api/actlog":
+        elif path_only == "/api/actlog":
             out = []
             try:
                 for line in open("/data/local/actlog.jsonl"):
@@ -1033,10 +1319,10 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._send(200, json.dumps(out[-30:]))
-        elif self.path == "/api/field_prov":
+        elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
-        elif self.path.startswith("/ring/"):
-            name = os.path.basename(self.path.split("?")[0])
+        elif path_only.startswith("/ring/"):
+            name = os.path.basename(path_only)
             if name.startswith("usb__"):
                 fp = os.path.join(USB_RING, name[5:])
             else:
@@ -1045,26 +1331,26 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, open(fp, "rb").read(), "application/octet-stream")
             except Exception:
                 self._send(404, b"{}")
-        elif self.path.startswith("/api/export/"):
-            kind = self.path.split("/")[-1]
+        elif path_only.startswith("/api/export/"):
+            kind = path_only.split("/")[-1]
             if kind == "geojson":
                 self._send(200, geojson_export(), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
                 self._send(200, csv_export(kind), "text/csv")
             else:
                 self._send(404, b"{}")
-        elif self.path.startswith("/fonts/"):
-            name = os.path.basename(self.path)
+        elif path_only.startswith("/fonts/"):
+            name = os.path.basename(path_only)
             try:
                 self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
             except Exception:
                 self._send(404, b"")
-        elif self.path == "/api/stage2":
+        elif path_only == "/api/stage2":
             try:
                 self._send(200, json.dumps(s2_bundle()))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
-        elif self.path == "/api/exports":
+        elif path_only == "/api/exports":
             try:
                 base = "/data/adb/edge-core/export"
                 out = []
@@ -1080,9 +1366,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"exports": out[:20]}))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
-        elif self.path.startswith("/api/exportfile"):
+        elif path_only.startswith("/api/exportfile"):
             try:
-                from urllib.parse import urlparse, parse_qs
                 q = parse_qs(urlparse(self.path).query)
                 d = q.get("dir", [""])[0]
                 t = q.get("table", [""])[0]
@@ -1095,31 +1380,31 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
-        elif self.path.startswith("/api/contact"):
+        elif path_only.startswith("/api/contact"):
             self.contact_api()
-        elif self.path.startswith("/api/hists"):
+        elif path_only.startswith("/api/hists"):
             self.hists_api()
-        elif self.path == "/api/field":
+        elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
-        elif self.path == "/api/insights":
+        elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
-        elif self.path == "/api/meta":
+        elif path_only == "/api/meta":
             self.meta_api()
-        elif self.path.startswith("/api/hist"):
+        elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
-        elif self.path == "/api/logs":
+        elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
-        elif self.path.startswith("/map/"):
-            if self.path.split("?")[0] == "/map/apartment-map.js":
+        elif path_only.startswith("/map/"):
+            if path_only == "/map/apartment-map.js":
                 import urllib.request
                 try:
                     self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
@@ -1130,9 +1415,13 @@ class H(BaseHTTPRequestHandler):
                     except Exception as e:
                         self._send(502, str(e).encode())
             else:
-                try: self._send(200, open(f"{DECK_DIR}/map_es56.html", "rb").read(), "text/html")
+                try:
+                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    body = _inject_deck_token_meta(body, authed_tok)
+                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
-        elif self.path.startswith("/ham/"):
+        elif path_only.startswith("/ham/"):
             self.ha_proxy()
         else: self._send(404, b"{}")
     def contact_api(self):
@@ -1186,11 +1475,17 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
     def do_POST(self):
+        if not self._check_origin_and_host():
+            return
+        authed_tok = self._require_auth(allow_query_token=False)
+        if not authed_tok:
+            return
         n = int(self.headers.get("Content-Length", 0))
-        if self.path.startswith("/ham/"):
+        path_only = self.path.split("?", 1)[0]
+        if path_only.startswith("/ham/"):
             self.ha_proxy(body=self.rfile.read(n) if n else None)
             return
-        if self.path.split('?')[0] == '/api/operator/select':
+        if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 adir = os.path.join(DECK_DIR, 'assets')
@@ -1206,14 +1501,14 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
-        if self.path.split('?')[0] == '/api/operator/generate':
+        if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 self._send(200, json.dumps(self._op_generate(p)))
             except Exception as e:
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
-        if self.path.split('?')[0] == '/api/ack':
+        if path_only == '/api/ack':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
@@ -1226,7 +1521,7 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
-        if self.path.split('?')[0] == '/api/verify':
+        if path_only == '/api/verify':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
@@ -1235,7 +1530,7 @@ class H(BaseHTTPRequestHandler):
             return
         try:
             p = json.loads(self.rfile.read(n))
-            res = do_action(p)
+            res = do_action(p, auth_token=authed_tok)
             try:
                 with open("/data/local/actlog.jsonl", "a") as af:
                     af.write(json.dumps({"ts": time.time(),
@@ -1281,10 +1576,18 @@ def kiosk_watch_loop():
         time.sleep(20)
 
 if __name__ == "__main__":
+    import sys
     try:
         with open("/proc/self/oom_score_adj", "w") as f: f.write("-16")
     except Exception: pass
+    bind_host = get_bind_host()
+    bind_port = get_bind_port()
+    try:
+        init_auth_token(bind_host=bind_host)
+    except Exception as e:
+        print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
-    print("DECK SERVER LISTENING ON :8400", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 8400), H).serve_forever()
+    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
+    ThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
