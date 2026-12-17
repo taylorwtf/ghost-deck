@@ -6,6 +6,11 @@ DECK_DIR="$CH/root/deck"
 LOG_DIR="$DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
 CHROOT_LOG="/root/deck/logs/deck.log"
+PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+ANDROID_SH="${ANDROID_SH:-/system/bin/sh}"
+ANDROID_AM="${ANDROID_AM:-/system/bin/am}"
+LEGACY_BLE_SCRIPT="${LEGACY_BLE_SCRIPT:-/data/local/ble_poll.sh}"
+KIOSK_RELAUNCH_SLEEP="${KIOSK_RELAUNCH_SLEEP:-2}"
 TRUST_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
@@ -187,32 +192,118 @@ boot_log() {
   fi
 }
 
-# --- prepare chroot kernel interfaces (idempotent) ---
-prep() {
-  verify_trusted_dir "$CH" 0 || return 1
-  grep -q " $CH/proc " /proc/mounts 2>/dev/null || { mkdir -p "$CH/proc"; mount -t proc proc "$CH/proc" 2>/dev/null; }
-  grep -q " $CH/dev " /proc/mounts 2>/dev/null || { mkdir -p "$CH/dev/pts"; mount -o bind /dev "$CH/dev" 2>/dev/null; }
-  grep -q " $CH/dev/pts " /proc/mounts 2>/dev/null || mount -t devpts devpts "$CH/dev/pts" 2>/dev/null
-  mkdir -p "$CH/data/misc/wifi/sockets"
-  grep -q "linux/data/misc/wifi/sockets" /proc/mounts 2>/dev/null || mount -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" 2>/dev/null
+# Validate ble_poll.sh target; refuse legacy /data/local/ble_poll.sh with a migration warning.
+check_ble_poll_target() {
+  _cbt_script="$1"
+  _cbt_legacy="${2:-$LEGACY_BLE_SCRIPT}"
+  _cbt_expected_uid="${3:-0}"
+  TRUST_ERR=""
+
+  if [ ! -e "$_cbt_script" ] && [ ! -L "$_cbt_script" ]; then
+    if [ -e "$_cbt_legacy" ] || [ -L "$_cbt_legacy" ]; then
+      TRUST_ERR="legacy $_cbt_legacy detected; migrate to $_cbt_script (root:root 0700) — refusing to execute from /data/local"
+    else
+      TRUST_ERR="script $_cbt_script does not exist"
+    fi
+    return 1
+  fi
+
+  verify_trusted_script "$_cbt_script" "$_cbt_expected_uid"
 }
 
-main_loop() {
-  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
-  export PATH=/system/bin:$PATH
-
-  prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
-
-  # --- supervise the deck watchdog ---
-  while true; do
-    if ! verify_chroot_paths "$CH" 0; then
-      printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
-      sleep 20
-      continue
+# Exact column-2 mountpoint match against /proc/mounts (POSIX sh, no substring matching).
+is_mounted() {
+  _im_target="$1"
+  _im_mounts_file="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  [ -n "$_im_target" ] && [ -r "$_im_mounts_file" ] || return 1
+  while IFS=' 	' read -r _im_src _im_mnt _im_rest || [ -n "$_im_mnt" ]; do
+    if [ "$_im_mnt" = "$_im_target" ]; then
+      return 0
     fi
+  done < "$_im_mounts_file"
+  return 1
+}
 
-    prep
+ensure_mount() {
+  _em_target="$1"
+  shift
+  if is_mounted "$_em_target"; then
+    return 0
+  fi
+  _em_err=$(mkdir -p "$_em_target" 2>&1) || {
+    boot_log "[BOOT] ERROR: mkdir -p $_em_target failed: $_em_err"
+    return 1
+  }
+  _em_err=$(mount "$@" "$_em_target" 2>&1) || {
+    boot_log "[BOOT] ERROR: mount $_em_target failed: $_em_err"
+    return 1
+  }
+  return 0
+}
 
+verify_chroot_mounts() {
+  _vcm_ch="${1:-$CH}"
+  _vcm_mounts_file="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  for _vcm_rel in proc sys dev dev/pts tmp data/misc/wifi/sockets; do
+    _vcm_target="$_vcm_ch/$_vcm_rel"
+    if ! is_mounted "$_vcm_target" "$_vcm_mounts_file"; then
+      boot_log "[BOOT] ERROR: required chroot mount missing: $_vcm_target"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# --- prepare chroot kernel interfaces (ordered, verified, fail-closed) ---
+prep() {
+  if ! verify_trusted_dir "$CH" 0; then
+    boot_log "[BOOT] REFUSED prep: $TRUST_ERR"
+    return 1
+  fi
+
+  ensure_mount "$CH/proc" -t proc proc || return 1
+  ensure_mount "$CH/sys" -t sysfs sysfs || return 1
+  ensure_mount "$CH/dev" -o bind /dev || return 1
+  # Create and mount $CH/dev/pts only after /dev is bind-mounted onto $CH/dev.
+  ensure_mount "$CH/dev/pts" -t devpts devpts || return 1
+  ensure_mount "$CH/tmp" -t tmpfs tmpfs || return 1
+  ensure_mount "$CH/data/misc/wifi/sockets" -o bind /data/misc/wifi/sockets || return 1
+
+  verify_chroot_mounts "$CH" || return 1
+  return 0
+}
+
+# --- supervise Android host-side services (ble_poll.sh and deckkiosk) ---
+supervise_host_services() {
+  if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
+    _shs_ble="$DECK_DIR/ble_poll.sh"
+    if check_ble_poll_target "$_shs_ble" "$LEGACY_BLE_SCRIPT" 0; then
+      if prepare_host_log; then
+        setsid "$ANDROID_SH" "$_shs_ble" >> "$HOST_LOG" 2>&1 </dev/null &
+      else
+        setsid "$ANDROID_SH" "$_shs_ble" >/dev/null 2>&1 </dev/null &
+      fi
+      boot_log "[BOOT] relaunched ble_poll pid=$!"
+    else
+      boot_log "[BOOT] REFUSED $_shs_ble: $TRUST_ERR"
+    fi
+  fi
+
+  if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
+    _shs_am_err=$("$ANDROID_AM" start -n com.local.deckkiosk/.MainActivity 2>&1) || {
+      boot_log "[BOOT] ERROR: kiosk relaunch failed: $_shs_am_err"
+    }
+    sleep "$KIOSK_RELAUNCH_SLEEP"
+    boot_log "[BOOT] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk 2>/dev/null | head -n 1)"
+  fi
+}
+
+supervise_once() {
+  if ! verify_chroot_paths "$CH" 0; then
+    printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
+  elif ! prep; then
+    boot_log "[BOOT] ERROR: chroot mounts unavailable; skipping chroot daemon launches"
+  else
     if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
       if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then
         if prepare_host_log; then
@@ -234,7 +325,18 @@ main_loop() {
         chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
       fi
     fi
+  fi
 
+  supervise_host_services
+}
+
+main_loop() {
+  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
+  export PATH=/system/bin:$PATH
+
+  # --- supervise chroot watchdog, sshd, and Android host services ---
+  while true; do
+    supervise_once
     sleep 20
   done
 }

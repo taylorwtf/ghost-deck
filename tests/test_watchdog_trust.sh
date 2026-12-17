@@ -272,5 +272,360 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# --- 12. Exact /proc/mounts column-2 matching (is_mounted) ---
+MOCK_MOUNTS="$TMPDIR_ROOT/proc_mounts"
+cat > "$MOCK_MOUNTS" <<EOF
+proc $FAKE_CH/proc proc rw,relatime 0 0
+devpts $FAKE_CH/dev/pts devpts rw,relatime 0 0
+none $FAKE_CH/data/misc/wifi/sockets_extra tmpfs rw 0 0
+$FAKE_CH/sys /other/mount sysfs rw 0 0
+none /other/tmp tmpfs rw,target=$FAKE_CH/tmp 0 0
+EOF
+
+assert_pass "is_mounted matches exact column-2 mountpoint" \
+  is_mounted "$FAKE_CH/proc" "$MOCK_MOUNTS"
+assert_fail "is_mounted does not match /dev/pts when checking /dev" \
+  is_mounted "$FAKE_CH/dev" "$MOCK_MOUNTS"
+assert_fail "is_mounted does not match sockets_extra when checking sockets" \
+  is_mounted "$FAKE_CH/data/misc/wifi/sockets" "$MOCK_MOUNTS"
+assert_fail "is_mounted does not match path appearing only in column 1" \
+  is_mounted "$FAKE_CH/sys" "$MOCK_MOUNTS"
+assert_fail "is_mounted does not match path appearing only in options column 4" \
+  is_mounted "$FAKE_CH/tmp" "$MOCK_MOUNTS"
+assert_fail "is_mounted fails closed on missing mounts file" \
+  is_mounted "$FAKE_CH/proc" "$TMPDIR_ROOT/no_such_mounts"
+
+# Also verify file without trailing newline
+NO_NL_MOUNTS="$TMPDIR_ROOT/proc_mounts_no_nl"
+printf 'tmpfs %s/tmp tmpfs rw 0 0' "$FAKE_CH" > "$NO_NL_MOUNTS"
+assert_pass "is_mounted handles last line without trailing newline" \
+  is_mounted "$FAKE_CH/tmp" "$NO_NL_MOUNTS"
+
+# --- 13. prep() mount order enforcement and all 6 mount targets ---
+PREP_CH="$TMPDIR_ROOT/prep_chroot"
+mkdir -p "$PREP_CH/root/deck"
+chmod 755 "$PREP_CH"
+chmod 700 "$PREP_CH/root" "$PREP_CH/root/deck"
+
+PREP_MOUNTS="$TMPDIR_ROOT/prep_proc_mounts"
+: > "$PREP_MOUNTS"
+CALL_LOG="$TMPDIR_ROOT/mount_call_log"
+: > "$CALL_LOG"
+MOCK_MOUNT_BIN="$TMPDIR_ROOT/mock_mount_bin"
+mkdir -p "$MOCK_MOUNT_BIN"
+
+cat > "$MOCK_MOUNT_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+
+REAL_MKDIR=$(command -v mkdir)
+cat > "$MOCK_MOUNT_BIN/mkdir" <<EOF
+#!/bin/sh
+printf 'mkdir %s\n' "\$*" >> "$CALL_LOG"
+exec "$REAL_MKDIR" "\$@"
+EOF
+
+cat > "$MOCK_MOUNT_BIN/mount" <<EOF
+#!/bin/sh
+printf 'mount %s\n' "\$*" >> "$CALL_LOG"
+_last=""
+for _arg in "\$@"; do
+  _last="\$_arg"
+done
+printf 'mocksrc %s mockfs rw 0 0\n' "\$_last" >> "$PREP_MOUNTS"
+exit 0
+EOF
+
+chmod 755 "$MOCK_MOUNT_BIN/stat" "$MOCK_MOUNT_BIN/mkdir" "$MOCK_MOUNT_BIN/mount"
+
+CH="$PREP_CH"
+DECK_DIR="$CH/root/deck"
+LOG_DIR="$DECK_DIR/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+PROC_MOUNTS="$PREP_MOUNTS"
+PATH="$MOCK_MOUNT_BIN:$ORIG_PATH"
+
+assert_pass "prep() mounts all 6 required targets and verifies /proc/mounts" \
+  prep
+assert_pass "verify_chroot_mounts passes after prep()" \
+  verify_chroot_mounts "$PREP_CH" "$PREP_MOUNTS"
+
+# Verify /dev is bind-mounted BEFORE mkdir -p $CH/dev/pts and BEFORE mount -t devpts
+DEV_MOUNT_LINE=$(grep -n "^mount -o bind /dev $PREP_CH/dev\$" "$CALL_LOG" | head -n 1 | cut -d: -f1)
+PTS_MKDIR_LINE=$(grep -n "^mkdir -p $PREP_CH/dev/pts\$" "$CALL_LOG" | head -n 1 | cut -d: -f1)
+PTS_MOUNT_LINE=$(grep -n "^mount -t devpts devpts $PREP_CH/dev/pts\$" "$CALL_LOG" | head -n 1 | cut -d: -f1)
+SYS_MOUNT_LINE=$(grep -n "^mount -t sysfs sysfs $PREP_CH/sys\$" "$CALL_LOG" | head -n 1 | cut -d: -f1)
+TMP_MOUNT_LINE=$(grep -n "^mount -t tmpfs tmpfs $PREP_CH/tmp\$" "$CALL_LOG" | head -n 1 | cut -d: -f1)
+
+if [ -n "$DEV_MOUNT_LINE" ] && [ -n "$PTS_MKDIR_LINE" ] && [ -n "$PTS_MOUNT_LINE" ] && \
+   [ "$DEV_MOUNT_LINE" -lt "$PTS_MKDIR_LINE" ] && [ "$PTS_MKDIR_LINE" -lt "$PTS_MOUNT_LINE" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: prep() bind-mounts /dev before creating and mounting $CH/dev/pts\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: prep() mount order wrong (dev=%s pts_mkdir=%s pts_mount=%s)\n' \
+    "${DEV_MOUNT_LINE:-missing}" "${PTS_MKDIR_LINE:-missing}" "${PTS_MOUNT_LINE:-missing}" >&2
+fi
+
+if [ -n "$SYS_MOUNT_LINE" ] && [ -n "$TMP_MOUNT_LINE" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: prep() mounts sysfs /sys and tmpfs /tmp\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: prep() missing /sys or /tmp mount (sys=%s tmp=%s)\n' \
+    "${SYS_MOUNT_LINE:-missing}" "${TMP_MOUNT_LINE:-missing}" >&2
+fi
+
+# --- 14. Fail-closed prep() on mount error logs stderr and skips chroot launches ---
+FAIL_MOUNTS="$TMPDIR_ROOT/fail_proc_mounts"
+: > "$FAIL_MOUNTS"
+PROC_MOUNTS="$FAIL_MOUNTS"
+CHROOT_LOG_CALLS="$TMPDIR_ROOT/chroot_calls"
+: > "$CHROOT_LOG_CALLS"
+mkdir -p "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+: > "$HOST_LOG"
+chmod 600 "$HOST_LOG"
+
+cat > "$MOCK_MOUNT_BIN/mount" <<EOF
+#!/bin/sh
+_last=""
+for _arg in "\$@"; do
+  _last="\$_arg"
+done
+case "\$_last" in
+  */sys)
+    printf 'mount: sysfs permission denied\n' >&2
+    exit 32
+    ;;
+esac
+printf 'mocksrc %s mockfs rw 0 0\n' "\$_last" >> "$FAIL_MOUNTS"
+exit 0
+EOF
+
+cat > "$MOCK_MOUNT_BIN/chroot" <<EOF
+#!/bin/sh
+printf 'chroot %s\n' "\$*" >> "$CHROOT_LOG_CALLS"
+exit 0
+EOF
+
+cat > "$MOCK_MOUNT_BIN/pgrep" <<'EOF'
+#!/bin/sh
+# Pretend host services are already running during chroot-skip test
+case "$*" in
+  *ble_poll.sh*|*com.local.deckkiosk*) exit 0 ;;
+esac
+exit 1
+EOF
+
+chmod 755 "$MOCK_MOUNT_BIN/mount" "$MOCK_MOUNT_BIN/chroot" "$MOCK_MOUNT_BIN/pgrep"
+
+assert_fail "prep() returns non-zero when a required mount fails" \
+  prep
+
+if grep -q "mount: sysfs permission denied" "$HOST_LOG" 2>/dev/null; then
+  PASS=$((PASS + 1))
+  printf 'PASS: prep() logs mount stderr to HOST_LOG\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: prep() did not log mount stderr to HOST_LOG\n' >&2
+fi
+
+supervise_once
+if [ ! -s "$CHROOT_LOG_CALLS" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: supervise_once() skips chroot launches when prep() fails\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: supervise_once() invoked chroot despite prep() failure: %s\n' "$(cat "$CHROOT_LOG_CALLS")" >&2
+fi
+
+# Verify stderr fallback when HOST_LOG is untrusted (symlink)
+ln -sf "$HOST_LOG" "$LOG_DIR/sym_deck.log"
+SAVED_HOST_LOG="$HOST_LOG"
+HOST_LOG="$LOG_DIR/sym_deck.log"
+STDERR_CAPTURE="$TMPDIR_ROOT/prep_stderr.txt"
+if prep 2>"$STDERR_CAPTURE"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: prep() should fail when mount fails with untrusted HOST_LOG\n' >&2
+elif grep -q "mount: sysfs permission denied" "$STDERR_CAPTURE"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: prep() falls back to stderr when HOST_LOG is untrusted\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: prep() did not write mount error to stderr fallback\n' >&2
+fi
+HOST_LOG="$SAVED_HOST_LOG"
+
+# Verify prep() fails closed if mount exits 0 without populating /proc/mounts
+SILENT_MOUNTS="$TMPDIR_ROOT/silent_proc_mounts"
+: > "$SILENT_MOUNTS"
+PROC_MOUNTS="$SILENT_MOUNTS"
+cat > "$MOCK_MOUNT_BIN/mount" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_MOUNT_BIN/mount"
+assert_fail "prep() fails closed when mount exits 0 but target is absent from /proc/mounts" \
+  prep
+
+# --- 15. Host-side supervision in boot/99-deck.sh and isolation in deck/deck_watchdog.sh ---
+PATH="$ORIG_PATH"
+
+assert_fail "boot/99-deck.sh check_ble_poll_target refuses legacy ble_poll without fallback" \
+  check_ble_poll_target "$GOOD_DIR/missing_ble_poll.sh" "$LEGACY_BLE" "$CURRENT_UID"
+assert_pass "boot/99-deck.sh check_ble_poll_target accepts valid 0700 ble_poll.sh" \
+  check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
+
+# Verify supervise_host_services launches ble_poll.sh via ANDROID_SH and kiosk via ANDROID_AM
+HOST_CALLS="$TMPDIR_ROOT/host_service_calls"
+: > "$HOST_CALLS"
+printf '#!/bin/sh\necho ble\n' > "$DECK_DIR/ble_poll.sh"
+chmod 700 "$DECK_DIR/ble_poll.sh"
+
+cat > "$MOCK_MOUNT_BIN/mock_android_sh" <<EOF
+#!/bin/sh
+printf 'android_sh %s\n' "\$*" >> "$HOST_CALLS"
+EOF
+cat > "$MOCK_MOUNT_BIN/mock_android_am" <<EOF
+#!/bin/sh
+printf 'android_am %s\n' "\$*" >> "$HOST_CALLS"
+EOF
+cat > "$MOCK_MOUNT_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_MOUNT_BIN/mock_android_sh" "$MOCK_MOUNT_BIN/mock_android_am" "$MOCK_MOUNT_BIN/pgrep"
+
+ANDROID_SH="$MOCK_MOUNT_BIN/mock_android_sh"
+ANDROID_AM="$MOCK_MOUNT_BIN/mock_android_am"
+KIOSK_RELAUNCH_SLEEP=0
+PATH="$MOCK_MOUNT_BIN:$ORIG_PATH"
+supervise_host_services
+sleep 1
+PATH="$ORIG_PATH"
+
+if grep -q "^android_sh $DECK_DIR/ble_poll.sh\$" "$HOST_CALLS" && \
+   grep -q "^android_am start -n com.local.deckkiosk/.MainActivity\$" "$HOST_CALLS"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/99-deck.sh supervises ble_poll.sh and com.local.deckkiosk on host\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/99-deck.sh host supervision did not invoke expected commands (%s)\n' "$(cat "$HOST_CALLS")" >&2
+fi
+
+if grep -q '/system/bin/sh\|/system/bin/am' "$REPO_ROOT/deck/deck_watchdog.sh"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck/deck_watchdog.sh still references /system/bin/sh or /system/bin/am\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: deck/deck_watchdog.sh contains no /system/bin/sh or /system/bin/am references\n'
+fi
+
+# --- 16. boot/stage2-service.sh mount + port 8400 readiness and timeout abort ---
+STAGE2_BIN="$TMPDIR_ROOT/stage2_bin"
+mkdir -p "$STAGE2_BIN"
+STAGE2_CHROOT_CALLS="$TMPDIR_ROOT/stage2_chroot_calls"
+STAGE2_LOG_FILE="$TMPDIR_ROOT/stage2.log"
+
+cat > "$STAGE2_BIN/chroot" <<EOF
+#!/bin/sh
+printf 'chroot %s\n' "\$*" >> "$STAGE2_CHROOT_CALLS"
+exit 0
+EOF
+cat > "$STAGE2_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp 0 0 127.0.0.1:8400 0.0.0.0:* LISTEN\n'
+EOF
+chmod 755 "$STAGE2_BIN/chroot" "$STAGE2_BIN/netstat"
+
+# 16a. All 6 mounts present + port 8400 listening -> wait_for_chroot_ready passes
+if (
+  DECK_STAGE2_LIB_ONLY=1
+  CH="$PREP_CH"
+  PROC_MOUNTS="$PREP_MOUNTS"
+  STAGE2_MAX_WAIT_ITERS=1
+  STAGE2_WAIT_SLEEP=0
+  PATH="$STAGE2_BIN:$ORIG_PATH"
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  wait_for_chroot_ready "$PREP_CH" "$PREP_MOUNTS"
+); then
+  PASS=$((PASS + 1))
+  printf 'PASS: stage2-service.sh wait_for_chroot_ready passes when mounts and port 8400 are ready\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: stage2-service.sh wait_for_chroot_ready failed despite ready mounts and port 8400\n' >&2
+fi
+
+# 16b. Port 8400 unreachable -> stage2-service.sh logs timeout, exits non-zero, skips chroot
+: > "$STAGE2_CHROOT_CALLS"
+: > "$STAGE2_LOG_FILE"
+cat > "$STAGE2_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp 0 0 127.0.0.1:2222 0.0.0.0:* LISTEN\n'
+EOF
+chmod 755 "$STAGE2_BIN/netstat"
+
+if (
+  CH="$PREP_CH" \
+  PROC_MOUNTS="$PREP_MOUNTS" \
+  STAGE2_LOG="$STAGE2_LOG_FILE" \
+  STAGE2_MAX_WAIT_ITERS=1 \
+  STAGE2_WAIT_SLEEP=0 \
+  PATH="$STAGE2_BIN:$ORIG_PATH" \
+  sh "$REPO_ROOT/boot/stage2-service.sh"
+); then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: stage2-service.sh should exit non-zero when port 8400 is unreachable\n' >&2
+elif grep -q "deck port 8400 unreachable" "$STAGE2_LOG_FILE" && [ ! -s "$STAGE2_CHROOT_CALLS" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: stage2-service.sh logs timeout and aborts without chroot when port 8400 is unreachable\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: stage2-service.sh port-8400 timeout behavior wrong (log=%s, chroot=%s)\n' \
+    "$(cat "$STAGE2_LOG_FILE")" "$(cat "$STAGE2_CHROOT_CALLS")" >&2
+fi
+
+# 16c. Port 8400 reachable but a required chroot mount is missing -> logs missing mount, exits non-zero, skips chroot
+: > "$STAGE2_CHROOT_CALLS"
+: > "$STAGE2_LOG_FILE"
+cat > "$STAGE2_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp 0 0 127.0.0.1:8400 0.0.0.0:* LISTEN\n'
+EOF
+chmod 755 "$STAGE2_BIN/netstat"
+
+PARTIAL_MOUNTS="$TMPDIR_ROOT/stage2_partial_mounts"
+grep -v " $PREP_CH/tmp " "$PREP_MOUNTS" > "$PARTIAL_MOUNTS"
+
+if (
+  CH="$PREP_CH" \
+  PROC_MOUNTS="$PARTIAL_MOUNTS" \
+  STAGE2_LOG="$STAGE2_LOG_FILE" \
+  STAGE2_MAX_WAIT_ITERS=1 \
+  STAGE2_WAIT_SLEEP=0 \
+  PATH="$STAGE2_BIN:$ORIG_PATH" \
+  sh "$REPO_ROOT/boot/stage2-service.sh"
+); then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: stage2-service.sh should exit non-zero when a required mount is missing\n' >&2
+elif grep -q "required chroot mount missing: $PREP_CH/tmp" "$STAGE2_LOG_FILE" && [ ! -s "$STAGE2_CHROOT_CALLS" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: stage2-service.sh logs missing mount and aborts without chroot on timeout\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: stage2-service.sh missing-mount timeout behavior wrong (log=%s, chroot=%s)\n' \
+    "$(cat "$STAGE2_LOG_FILE")" "$(cat "$STAGE2_CHROOT_CALLS")" >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

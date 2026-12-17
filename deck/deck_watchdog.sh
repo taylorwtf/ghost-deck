@@ -1,6 +1,6 @@
 #!/bin/sh
-# Deck supervisor v3: relaunch any dead daemon within 20s. Own log line, low cost.
-# v3: also supervises talk_ptt (push-to-talk) and ble_poll (BLE presence).
+# Deck supervisor v4: relaunch any dead chroot Python daemon within 20s. Own log line, low cost.
+# Android host recovery (ble_poll.sh and com.local.deckkiosk) is supervised by boot/99-deck.sh.
 DECK=/root/deck
 LOG_DIR="$DECK/logs"
 LOG="$LOG_DIR/deck.log"
@@ -222,25 +222,6 @@ main_loop() {
       fi
     done
 
-    if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
-      _ble_script="$DECK/ble_poll.sh"
-      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
-        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-          setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
-        else
-          setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
-        fi
-        log_msg "[SUP] relaunched ble_poll pid=$!"
-      else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
-      fi
-    fi
-
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
-    fi
     sleep 20
   done
 }
