@@ -184,18 +184,24 @@ const ICON = {
   undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
 };
 const STYLE = `
-.amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
+.amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
  font:13px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}
-.amap header{display:flex;align-items:center;gap:10px;padding:0 16px;height:56px;flex:0 0 auto;
+.amap header{display:flex;align-items:center;padding:0 16px;height:56px;flex:0 0 auto;
  background:${P.panel};border-bottom:1px solid ${P.line};z-index:6}
-.amap .brand{display:flex;align-items:center;gap:8px;color:${P.txt};font-weight:600;letter-spacing:.22em;
+.amap header>*+*{margin-left:10px}
+.amap #sceneBtns{display:inline-flex;align-items:center}
+.amap #sceneBtns:empty{display:none}
+.amap #sceneBtns>*+*{margin-left:10px}
+.amap .brand{display:flex;align-items:center;color:${P.txt};font-weight:600;letter-spacing:.22em;
  text-transform:uppercase;font-size:11px}
+.amap .brand>*+*{margin-left:8px}
 .amap .brand svg{width:14px;height:14px;color:${P.ui}}
-.amap .chips{display:flex;align-items:center;gap:18px;color:${P.dim};font-size:13px;letter-spacing:.06em;
+.amap .chips{display:flex;align-items:center;color:${P.dim};font-size:13px;letter-spacing:.06em;
  text-transform:uppercase;overflow:hidden;white-space:nowrap}
+.amap .chips>*+*{margin-left:18px}
 .amap .chips b{color:${P.txt};font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
 .amap .chips .clk{font-size:32px;font-weight:600;letter-spacing:.04em;color:${P.txt};
  font-variant-numeric:tabular-nums;text-transform:none}
@@ -203,11 +209,13 @@ const STYLE = `
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
  background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
- display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+ display:inline-flex;align-items:center;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.amap button>*+*{margin-left:7px}
 .amap button:hover{border-color:${P.line2};background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;padding:0;justify-content:center}
-.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
+.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600}
+.amap button.scene>*+*{margin-left:9px}
 .amap button.scene svg{width:18px;height:18px}
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
@@ -215,9 +223,9 @@ const STYLE = `
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
-.amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+.amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
-.amap svg.map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 .amap .grid path{stroke:${P.line2};stroke-width:1;fill:none;opacity:.42}
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}
@@ -254,10 +262,11 @@ const STYLE = `
 .amap.idle #gFurn{opacity:.25}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
-.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #2A3A4E;
+.amap .hermes{display:flex;align-items:center;background:transparent;border:1px solid #2A3A4E;
   border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+.amap .hermes>*+*{margin-left:8px}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
-.amap .hermes .hico{width:20px;height:20px;display:inline-grid;place-items:center;font-size:15px}
+.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:15px}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
 .amap .hermes.st-listening .hdot{background:#FFC85E;box-shadow:0 0 10px #FFC85E;animation:amapvp 1s ease-in-out infinite}
 .amap .hermes.st-transcribing .hdot,.amap .hermes.st-thinking .hdot{background:#FFC85E;box-shadow:0 0 6px #FFC85E}
@@ -267,7 +276,7 @@ const STYLE = `
 .amap .halo{pointer-events:none}
 .amap .pulse{pointer-events:none}
 .amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s;
- transform-box:fill-box;transform-origin:center}
+ transform-origin:0 0}
 .amap .core{stroke:none;fill:${P.off};transition:fill .18s}
 .amap .arc{fill:none;stroke:${P.lamp};stroke-width:2.5;stroke-linecap:round;pointer-events:none}
 .amap g.lit .ring{stroke:${P.lamp}}
@@ -289,8 +298,12 @@ const STYLE = `
 .amap aside h2{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
-.amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
+.amap .item{position:relative;display:flex;align-items:center;padding:0 14px;height:52px;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
+.amap .item>*+*:not(.lvl){margin-left:10px}
+.amap .item.edit-actions{height:auto;padding:4px 14px 10px 8px;flex-wrap:wrap}
+.amap .item.edit-actions>*{margin-left:6px;margin-top:6px}
+.amap .item.edit-actions>*+*:not(.lvl){margin-left:6px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
@@ -303,7 +316,8 @@ const STYLE = `
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0)}
-.amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+.amap #sheet .hd{display:flex;align-items:baseline;margin-top:-12px;margin-left:-12px;margin-bottom:16px;flex-wrap:wrap}
+.amap #sheet .hd>*{margin-top:12px;margin-left:12px}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
 .amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid ${P.line};border-radius:4px;
@@ -312,14 +326,16 @@ const STYLE = `
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
 .amap .bar .cap{position:absolute;left:14px;top:10px;font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.amap .row{display:flex;margin-top:4px;margin-left:-8px;flex-wrap:wrap}
+.amap .row>*{margin-top:8px;margin-left:8px}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
 .amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
-.amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.amap .swatches{display:flex;margin-top:3px;margin-left:-7px;flex-wrap:wrap}
+.amap .swatches>*{margin-top:7px;margin-left:7px}
 .amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid ${P.line};cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
@@ -327,8 +343,9 @@ const STYLE = `
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
+.amap .achips{display:flex;margin-top:3px;margin-left:-6px;flex-wrap:wrap}
+.amap .achips>*{margin-top:6px;margin-left:6px}
+.amap .achip{flex:1 1 calc(20% - 6px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
@@ -339,13 +356,14 @@ const STYLE = `
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
- min-width:min(520px,92vw);font-family:inherit}
+ width:520px;max-width:92vw;font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
-.amap .trow{display:flex;gap:8px;margin-top:16px}
+.amap .trow{display:flex;margin-top:16px}
+.amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
@@ -357,7 +375,7 @@ const SKELETON = `
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
-  <span id="sceneBtns" style="display:contents"></span>
+  <span id="sceneBtns"></span>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
@@ -1283,22 +1301,22 @@ class MapCore {
       } else if (ur) {
         this._onPrev[l.e] = false;
       }
-      const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
-      g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
+      const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e, transform: `translate(${l.x} ${l.y})` });
+      g.appendChild(this.el0("circle", { cx: 0, cy: 0, r: 30, fill: "transparent", stroke: "none" }));
+      g.appendChild(this.el0("circle", __spreadValues({ cx: 0, cy: 0, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
       if (on && !ur) {
         const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
         g.appendChild(this.el0("circle", __spreadValues({
-          cx: l.x,
-          cy: l.y,
+          cx: 0,
+          cy: 0,
           r: 19,
           class: "arc",
-          transform: `rotate(-90 ${l.x} ${l.y})`,
+          transform: "rotate(-90)",
           "stroke-dasharray": dash + " " + C.toFixed(1)
         }, c ? { style: "stroke:" + c } : {})));
       }
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
-      const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
+      g.appendChild(this.el0("circle", __spreadValues({ cx: 0, cy: 0, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
+      const t = this.el0("text", { x: 0, y: 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
       t.textContent = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
       g.appendChild(t);
       gl.appendChild(g);
@@ -1651,12 +1669,12 @@ class MapCore {
     let arc = g.querySelector(".dragarc");
     const l = this.L.lights.find((x) => x.e === e);
     if (!arc) {
-      arc = this.el0("circle", { class: "dragarc arc", cx: l.x, cy: l.y, r: 26 });
+      arc = this.el0("circle", { class: "dragarc arc", cx: 0, cy: 0, r: 26 });
       g.appendChild(arc);
     }
     const C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
-    arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
+    arc.setAttribute("transform", "rotate(-90)");
     this.el("#hint").innerHTML = `<b style="color:${P.lamp}">${this.nameFor(e)} ${pct}%</b> \xB7 release to apply`;
   }
   endRing(e) {
@@ -1862,7 +1880,17 @@ class MapCore {
     };
     this.el("#fileIn").onchange = async (ev) => {
       const f = ev.target.files[0];
-      if (f) this.el("#jsonIn").value = await f.text();
+      if (!f) return;
+      try {
+        this.el("#jsonIn").value = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(typeof r.result === "string" ? r.result : "");
+          r.onerror = () => reject(r.error || new Error("file read failed"));
+          r.readAsText(f);
+        });
+      } catch (e) {
+        this.toast("could not read file", true);
+      }
     };
     this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
     this.el("#saveSettings").onclick = () => {
@@ -1920,11 +1948,7 @@ class MapCore {
     this.el("#trayTitle").textContent = "Rooms";
     tray.innerHTML = "";
     const row = document.createElement("div");
-    row.className = "item";
-    row.style.gap = "6px";
-    row.style.height = "auto";
-    row.style.padding = "10px 14px";
-    row.style.flexWrap = "wrap";
+    row.className = "item edit-actions";
     row.innerHTML = `<button class="mini" id="addRoom">+ Room</button><button id="undoTray">Undo</button><button id="exp">Export</button><button id="imp">Import</button><button id="reset">Reset</button>`;
     tray.appendChild(row);
     this.L.rooms.forEach((r) => {

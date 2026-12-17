@@ -7,7 +7,7 @@
 <title>Apartment</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#05070B}
-  #amap-root{position:fixed;inset:0}
+  #amap-root{position:fixed;top:0;right:0;bottom:0;left:0}
 </style>
 </head>
 <body>
@@ -17,14 +17,6 @@
      proxy and falls back to REST polling (supported mode). Chrome 56 constraints:
      no dynamic import(), no flex `gap:`, no padStart/flatMap -> handled below. -->
 <div id="amap-root"></div>
-<style>
-  .amap button.scene>*+*{margin-left:9px}
-  .amap .item>*+*{margin-left:10px}
-  .amap #sheet .hd>*+*{margin-left:12px}
-  .amap .row>*+*{margin-left:8px}
-  .amap .swatches>*+*{margin-left:7px}
-  .amap .trow>*+*{margin-left:8px}
-</style>
 <script>
 if (!String.prototype.padStart) {
   String.prototype.padStart = function (max, pad) {
@@ -41,6 +33,17 @@ if (!Array.prototype.flat) {
 if (!Array.prototype.flatMap) {
   Array.prototype.flatMap = function (f, t) {
     return this.map(f, t).flat();
+  };
+}
+if (typeof Blob !== "undefined" && !Blob.prototype.text) {
+  Blob.prototype.text = function () {
+    var blob = this;
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () { resolve(typeof fr.result === "string" ? fr.result : ""); };
+      fr.onerror = function () { reject(fr.error || new Error("Blob text read failed")); };
+      fr.readAsText(blob);
+    });
   };
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
