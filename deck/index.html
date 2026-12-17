@@ -13,7 +13,7 @@
 /* Ink: #FFFFFF (hero) | #E8ECF4 (primary) | #98A2B6 (secondary) | #5F6A80 (metadata) */
 
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{width:100%;height:100%;background:#000000;overflow:hidden}
+html,body{width:100%;min-height:100%;background:#000000;overflow-x:hidden;overflow-y:auto}
 body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color:#e8ecf4;font-size:14px;-webkit-font-smoothing:antialiased}
 .mono,#clock,#date,#sub,.rb-item,.nav-num,.row .rt,.row .rf,.row .rs,.row .rd,.row .ro,.row .rc,.alr .at,.alr .ar,.kv .v,#foot,#tmrail,.pstat .n,.pstat .l,.hud-k,.hud-v,.bc-corner,.bb-bay,.bmsg-bar{font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
 
@@ -22,7 +22,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 ::-webkit-scrollbar-thumb{background:#22293b;border-radius:2px}
 ::-webkit-scrollbar-thumb:hover{background:#3a4560}
 
-#stage{position:absolute;left:0;top:0;width:1920px;height:1200px;background:#000000;display:flex;flex-direction:column;min-height:0;overflow:hidden}
+#stage{position:relative;width:100%;min-height:100vh;background:#000000;display:flex;flex-direction:column}
 #estateBar{display:flex;align-items:center;flex:0 0 30px;height:30px;background:#05080f;border-bottom:1px solid #1a202e;padding:0 14px}
 .eb-t{font-size:10px;font-weight:900;letter-spacing:1.2px;color:#2dccd3;margin-right:16px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .eb-c{font-size:10px;font-weight:700;letter-spacing:.6px;color:#98a2b6;margin-right:20px;white-space:nowrap;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
@@ -107,7 +107,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #main{flex:1 1 0;min-width:0;min-height:0;position:relative;overflow:hidden;background:#000000}
 .view{position:absolute;top:0;right:0;bottom:0;left:0;display:none;padding:14px 18px;overflow-y:auto}
 .view.on{display:block}
-#v-hud{overflow:hidden;padding:12px 16px}
+#v-hud{overflow-y:auto;padding:12px 16px}
+#v-hud.on{display:flex;flex-direction:column}
 
 /* ==== SECTION HEADINGS ==== */
 .h2{font-size:10px;color:#737e96;letter-spacing:1.8px;font-weight:700;margin:0 0 8px 0;text-transform:uppercase;display:flex;align-items:center}
@@ -130,12 +131,12 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .obar i{display:block;height:100%;background:#2dccd3}
 .ob .obv{color:#ffffff;font-weight:700;min-width:22px;text-align:right}
 .obn{color:#2dccd3;font-weight:700;font-size:11px}
-#hudScopeC{display:block;width:1818px;height:404px;cursor:crosshair;background:#000000}
+#hudScopeC{display:block;width:100%;max-width:100%;height:auto;cursor:crosshair;background:#000000}
 #tlcWrap{border-top:1px solid #1a2234;background:#000000;position:relative}
-#tlc{display:block;width:1818px;height:58px}
+#tlc{display:block;width:100%;max-width:100%;height:auto}
 
 /* ==== BOTTOM TACTICAL CONSOLE SPLIT (CONTACTS | REACTIVE OPERATOR | PHY + ALERTS) ==== */
-.hudsplit{display:flex;height:568px;min-height:0}
+.hudsplit{display:flex;flex:1 1 0;min-height:460px}
 .hudL{flex:1 1 0;min-width:0;margin-right:12px;display:flex;flex-direction:column}
 #opDock{flex:0 0 278px;width:278px;min-width:0;margin-right:12px;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
 .hudR{flex:0 0 546px;width:546px;min-width:0;display:flex;flex-direction:column}
@@ -151,6 +152,10 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 
 /* Tactical Contacts Table (Borderless Recessed Console) */
 #conWrap{flex:1 1 0;min-height:0;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
+.tbl-scroll{flex:1 1 0;min-height:0;overflow-x:auto;overflow-y:hidden;display:flex;flex-direction:column;width:100%}
+.tbl-inner{min-width:720px;flex:1 1 0;min-height:0;display:flex;flex-direction:column}
+#v-wifi .tbl-scroll{display:block;flex:0 0 auto;overflow-x:auto;overflow-y:visible}
+#v-wifi .tbl-inner{display:block;min-width:720px}
 #conHead,.conhead{display:flex!important;align-items:center;padding:8px 12px;background:#05080f;border-bottom:1px solid #1a2234}
 #conHead>div,.conhead>div{font-size:10px!important;font-weight:700;letter-spacing:1.3px;color:#b2bdd2!important;text-transform:uppercase}
 #cb{flex:1 1 0;min-height:0;overflow-y:auto;background:#000000}
@@ -224,7 +229,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .quiet{padding:24px 16px;color:#525d73;text-align:center;font-size:12px;letter-spacing:1.8px}
 
 /* ==== SECONDARY VIEWS, CARDS, TILES, CONTROLS, OVERLAYS ==== */
-canvas{display:block}
+canvas{display:block;max-width:100%;height:auto}
+#spk,#heatC,#phyBig,#lteC,#wf,#heat,#sigC,#dwC{width:100%;max-width:100%;height:auto}
 .tile{background:#0a0f1c;border:1px solid #1a202e;border-radius:2px;padding:12px 14px;min-width:0}
 .tile-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
 .tile-hd .l{font-size:10px;font-weight:700;color:#737e96;letter-spacing:1.4px}
@@ -265,8 +271,8 @@ a{color:#2dccd3;text-decoration:none}
 .op-mini:hover{border-color:#2dccd3;color:#ffffff}
 .op-mini.hot{border-color:#e21b79;color:#e21b79;background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
-#opStage{position:relative;flex:0 0 316px;height:316px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden}
-#opCanvas{display:block;width:276px;height:316px;background:#000000}
+#opStage{position:relative;flex:0 0 auto;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center}
+#opCanvas{display:block;width:276px;max-width:100%;height:auto;background:#000000}
 #opBio{flex:1 1 0;min-height:0;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .op-row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:10px}
 .op-row:last-of-type{border-bottom:none}
@@ -305,7 +311,7 @@ body.night{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
 #field{background:#020409;border:1px solid #1a202e;border-radius:2px;cursor:crosshair;max-width:100%;height:auto}
 #presNow .chip{display:inline-block;padding:5px 11px;margin:0 8px 8px 0;background:#0a0f1c;border:1px solid #1e2536;border-radius:2px;color:#e8ecf4;font-size:11px;cursor:pointer}
 #presNow .chip.hot{border-color:#2dccd3;color:#2dccd3}
-#presGrid{max-height:780px;overflow-y:auto;margin-top:10px;background:#050810;border:1px solid #1a202e;border-radius:2px;padding:4px 12px}
+#presGrid{max-height:780px;overflow-y:auto;overflow-x:auto;margin-top:10px;background:#050810;border:1px solid #1a202e;border-radius:2px;padding:4px 12px}
 .prow{display:flex;align-items:center;padding:6px 0;border-bottom:1px solid #101522;font-size:12px}
 .prow:last-child{border-bottom:none}
 .prow .pl{width:280px;color:#e8ecf4;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -313,7 +319,7 @@ body.night{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
 .prow .ph i{display:block;width:22px;height:13px;margin-right:3px;background:#121726;border-radius:1px}
 .prow .pw{width:150px;text-align:right;color:#737e96}
 .prow .pt{width:90px;text-align:right;color:#cfd6e4}
-#graphC{width:1816px;height:940px;background:#020409;border:1px solid #1a202e;border-radius:2px}
+#graphC{width:100%;max-width:100%;height:auto;background:#020409;border:1px solid #1a202e;border-radius:2px}
 #sceneRow{margin:0 0 14px 0}
 #sceneRow .btn{margin-right:10px}
 #repB{max-height:820px;overflow-y:auto}
@@ -325,9 +331,9 @@ body.sleep .pulse{animation:none}
 #foot .k{color:#e8ecf4;font-weight:700}
 
 /* ==== NEXT-GEN FULL-BLEED COLD-BOOT SPLASH (#bootz) — CHOREOGRAPHED IGNITION + SPATIAL MORPH ==== */
-#bootz{position:absolute;top:0;right:0;bottom:0;left:0;width:1920px;height:1200px;z-index:120;background:#000000;overflow:hidden}
+#bootz{position:fixed;top:0;right:0;bottom:0;left:0;width:100%;height:100%;z-index:120;background:#000000;overflow-x:hidden;overflow-y:auto}
 #bootz.morph{pointer-events:none}
-#bootCanvas{position:absolute;top:0;left:0;width:1920px;height:1200px;z-index:2;pointer-events:none}
+#bootCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none}
 
 /* Perimeter-Pinned Corner Telemetry (snaps in at t=0.32s) */
 .bc-corner{position:absolute;z-index:3;font-size:11px;letter-spacing:1.4px;color:#c2cce0;display:flex;align-items:center;
@@ -431,6 +437,111 @@ body.sleep .pulse{animation:none}
 .bmsg-bar .bm-lbl{font-size:9px;letter-spacing:1.8px;color:#8e9ab0;margin-bottom:4px}
 .bmsg-bar #bootMsg{font-size:11px;font-weight:700;letter-spacing:1.4px;color:#2dccd3}
 
+/* ==== RESPONSIVE FLEXBOX BREAKPOINTS (CHROME 56 SAFE: NO CSS GAP / NO GRID) ==== */
+@media (min-width:1280px){
+ #stage{height:100vh;overflow:hidden}
+}
+@media (max-width:1480px) and (min-width:1280px){
+ #opDock{flex:0 0 240px;width:240px}
+ .hudR{flex:0 0 420px;width:420px}
+}
+@media (max-width:1279px){
+ #stage{height:auto;min-height:100vh;overflow:visible}
+ #top{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:8px 12px}
+ #word{margin:2px 12px 2px 0}
+ #statpill{max-width:100%;margin:2px 10px 2px 0}
+ #ribbon{flex:1 1 100%;flex-wrap:wrap;overflow:visible;margin:6px 0 0 0}
+ .rb-item{margin:0 6px 6px 0}
+ #tbtns{flex-wrap:wrap;margin:6px 10px 0 0}
+ #tbtns .tb{margin:2px}
+ #tbtns .tb:first-child{margin-left:2px}
+ #clockbox{min-width:0;margin-left:auto}
+ #tmrail{flex-wrap:wrap;padding:7px 12px}
+ #tmrail #tmsl{width:100%;max-width:540px;margin:4px 0}
+ #workspace{flex:1 0 auto;overflow:visible}
+ #main{flex:1 0 auto;overflow:visible}
+ .view{position:static;overflow:visible;padding:10px 12px}
+ #v-hud,#v-field{overflow:visible;padding:10px 12px}
+ #scopeHead{height:auto;flex-wrap:wrap;padding:6px 10px}
+ .sc-title,.sc-meta{margin:2px 10px 2px 0}
+ .sc-key{border-left:none;padding-left:0;margin:2px 10px 2px 0}
+ #occ{flex-wrap:wrap;margin-left:0;margin-top:4px;width:100%}
+ .ob{margin:2px 12px 2px 0}
+ #estateBar{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:6px 10px}
+ .eb-t,.eb-c{margin:2px 12px 2px 0}
+ .hudsplit{flex-direction:column;flex:0 0 auto;height:auto;min-height:0}
+ .hudL{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
+ #opDock{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
+ .hudR{flex:0 0 auto;width:100%}
+ #conWrap{flex:0 0 auto;height:auto;max-height:420px}
+ #conWrap .tbl-scroll{flex:0 0 auto;overflow-x:auto;overflow-y:auto;max-height:360px}
+ #conWrap .tbl-inner{flex:0 0 auto}
+ #cb{flex:0 0 auto;overflow-y:visible}
+ #opBio{flex:0 0 auto}
+ #alrMod{flex:0 0 auto;height:auto;max-height:380px}
+ #alrBox{flex:0 0 auto;max-height:300px;overflow-y:auto}
+ .grid2,.grid3{flex-direction:column}
+ .grid2>*,.grid3>*{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
+ .grid2>*:last-child,.grid3>*:last-child{margin-bottom:0}
+ .ovl,.ovl.narrow{position:fixed;left:10px;right:10px;top:16px;width:auto;max-width:calc(100% - 20px);max-height:88vh}
+ #toast{max-width:calc(100% - 24px)}
+ #fbar{height:auto;flex-wrap:wrap}
+ #fbar .tb{margin:0 6px 6px 0}
+ #fbar .legend{margin-left:0!important;margin-top:4px;width:100%}
+ #foot{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:8px 12px}
+ #foot>*{margin:2px 12px 2px 0}
+ #bootOpStage{display:none}
+ #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:24px 20px}
+ #bootHero{padding:0}
+ #bootHero .brand-title{font-size:48px}
+ .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:8px 20px;flex-wrap:wrap}
+ #bootBezel{position:relative;margin-top:20px}
+ #bootBezelRow{height:auto;flex-direction:column}
+ #bootMods{flex-wrap:wrap}
+ .bb-bay{flex:1 1 33%;padding:8px 12px}
+ .bmsg-bar{flex:0 0 auto;padding:10px 20px;align-items:flex-start;border-left:none;border-top:1px solid #1e273a}
+}
+@media (max-width:767px){
+ #top{padding:8px 10px}
+ #word{font-size:15px;margin-right:8px}
+ #word .hw-sep{display:none}
+ #statpill{flex:1 1 100%;margin:4px 0 0 0}
+ #sub{white-space:normal;overflow:visible;text-overflow:clip}
+ #tbtns{width:100%;margin:6px 0 0 0;justify-content:flex-start}
+ #clockbox{width:100%;text-align:left;margin:6px 0 0 0}
+ #workspace{flex-direction:column}
+ #tabs{flex:0 0 auto;width:100%;flex-direction:row;flex-wrap:wrap;border-right:none;border-bottom:1px solid #1a202e;padding:4px}
+ .tab{flex:1 1 auto;min-width:60px;height:auto;padding:8px 6px;border-left:none;border-bottom:2px solid transparent}
+ .tab.on{border-left-color:transparent;border-bottom-color:#2dccd3}
+ .view,#v-hud,#v-field{padding:8px}
+ #narr{white-space:normal}
+ .pan-hd{height:auto;flex-wrap:wrap;padding:6px 10px}
+ #pTiles{flex-wrap:wrap;padding:6px 8px}
+ .pstat{flex:1 1 45%;margin:0 4px 6px 0}
+ #conFoot,#alrFoot{height:auto;flex:0 0 auto;flex-wrap:wrap;padding:6px 10px}
+ #alrBox .alr{height:auto;padding:8px 10px;flex-wrap:wrap}
+ #alrBox .alr .ar{width:auto!important;flex:0 1 auto;white-space:normal!important}
+ #alrBox .alr>div:last-child{flex:1 1 100%;white-space:normal!important;margin-top:3px}
+ .alr{flex-wrap:wrap;padding:8px 10px}
+ .alr .at,.alr .ar{width:auto!important;flex:0 1 auto}
+ .alr>div:last-child{flex:1 1 100%;margin-top:4px}
+ .fp-card{width:100%;max-width:100%;margin:0 0 8px 0}
+ .actcell{display:block;width:100%;max-width:100%;margin:0 0 12px 0}
+ .dwrow{flex-wrap:wrap}
+ .dwrow>*{margin:0 6px 6px 0}
+ #sigSel{max-width:100%}
+ .h2{flex-wrap:wrap}
+ .h2 .r{margin-left:0;margin-top:2px;width:100%}
+ #bootStageRow{padding:12px}
+ #bootHero .brand-title{font-size:28px;letter-spacing:.06em}
+ .boot-brand-row{flex-wrap:wrap}
+ #bootHero .logo-well{margin-bottom:8px}
+ #bootz #enterB{min-width:0;width:100%;padding:0 16px}
+ .bc-corner{padding:6px 12px;font-size:10px}
+ .bb-bay{flex:1 1 50%;padding:8px 10px}
+ .bmsg-bar{padding:8px 12px}
+}
+
 </style>
 </head>
 <body>
@@ -489,15 +600,17 @@ body.sleep .pulse{animation:none}
      <div class="hudL">
       <div id="narr"><span class="ni-tag">INTEL</span>CALIBRATING AIRSPACE TELEMETRY</div>
       <div id="conWrap">
-       <div id="conHead" class="row">
-        <div class="rt">TYPE</div><div class="ri">IDENTITY <span class="r" id="conCount" style="margin-left:8px;color:#94a0b8;font-weight:400;text-transform:none"></span></div>
-        <div class="rf">BAND / FREQ</div>
-        <div class="rs">SIGNAL &middot; 1H</div>
-        <div class="rd">FIRST</div>
-        <div class="ro">LAST</div>
-        <div class="rc">SRC</div>
-       </div>
-       <div id="cb"></div>
+       <div class="tbl-scroll"><div class="tbl-inner">
+        <div id="conHead" class="row">
+         <div class="rt">TYPE</div><div class="ri">IDENTITY <span class="r" id="conCount" style="margin-left:8px;color:#94a0b8;font-weight:400;text-transform:none"></span></div>
+         <div class="rf">BAND / FREQ</div>
+         <div class="rs">SIGNAL &middot; 1H</div>
+         <div class="rd">FIRST</div>
+         <div class="ro">LAST</div>
+         <div class="rc">SRC</div>
+        </div>
+        <div id="cb"></div>
+       </div></div>
        <div id="conFoot"><span>CLICK ROW OR SPECTRUM PEAK TO INSPECT DOSSIER</span><span id="conScrollHint">SCROLL TABLE</span></div>
       </div>
      </div>
@@ -537,15 +650,17 @@ body.sleep .pulse{animation:none}
      <div id="fpGrid"></div>
     </div>
     <div class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></div>
-    <div class="row conhead">
-     <div class="rt">BSSID</div><div class="ri">SSID</div>
-     <div class="rf">CH / MHz</div>
-     <div class="rs">RSSI</div>
-     <div class="rd">CIPHER</div>
-     <div class="ro">FIRST</div>
-     <div class="rc">LAST</div>
-    </div>
-    <div id="wifiRows"></div>
+    <div class="tbl-scroll"><div class="tbl-inner">
+     <div class="row conhead">
+      <div class="rt">BSSID</div><div class="ri">SSID</div>
+      <div class="rf">CH / MHz</div>
+      <div class="rs">RSSI</div>
+      <div class="rd">CIPHER</div>
+      <div class="ro">FIRST</div>
+      <div class="rc">LAST</div>
+     </div>
+     <div id="wifiRows"></div>
+    </div></div>
    </div>
    <div class="view" id="v-lte">
     <div class="grid2">
@@ -816,10 +931,7 @@ function midMac(s){s=String(s||"");if(s.length===17&&s.charAt(2)===":"&&s.charAt
 function ago(ts){if(!ts)return "-";var d=NOW/1000-ts;if(d<0)d=0;
  if(d<90)return Math.round(d)+"s";if(d<5400)return Math.round(d/60)+"m";
  if(d<172800)return (d/3600).toFixed(1)+"h";return Math.round(d/86400)+"d";}
-function fit(){var w=innerWidth,h=innerHeight,s=Math.min(w/1920,h/1200);
- var st=$("stage");st.style.transform="scale("+s+")";st.style.transformOrigin="0 0";
- st.style.left=Math.max(0,(w-1920*s)/2)+"px";st.style.top=Math.max(0,(h-1200*s)/2)+"px";}
-addEventListener("resize",fit);fit();
+function fit(){}
 function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1399,"B3"],[1400,1649,"B5"],[1650,1714,"B8"],[1750,1784,"B20"],[1850,1919,"B28"],[1950,1999,"B25"],[2000,2149,"B7"],[2150,2179,"B13"],[2180,2249,"B14"],[2250,2299,"B12"],[2300,2399,"B17"],[2600,2649,"B38"],[2650,2729,"B41"],[2730,2849,"B42"],[2850,2919,"B43"],[2920,3019,"B48"]];
  for(var i=0;i<r.length;i++)if(e>=r[i][0]&&e<=r[i][1])return r[i][2];return "?";}
 function bandFreq(band,e){var t={B1:[0,2110,55],B2:[600,1930,45],B3:[1200,1805,35],B4:[1300,1710,20],B5:[1400,869,25],B7:[2000,2620,65],B8:[2500,925,35],B12:[2300,729,30],B13:[2150,777,28],B14:[2180,788,28],B17:[2560,704,30],B20:[2400,791,30],B25:[2250,1900,45],B28:[2700,758,30],B66:[1250,2110,35],B71:[3150,703,40]};

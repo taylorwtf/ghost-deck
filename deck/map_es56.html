@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#05070B">
 <title>Apartment</title>
 <style>
@@ -93,6 +93,23 @@ if (!Array.prototype.flatMap) {
       d.textContent = "apartment-map es56 load failed: " + e;
       document.body.appendChild(d);
     });
+  /* ensure #tray scrollable region is keyboard-focusable once apartment-map.js mounts */
+  var amapRoot = document.getElementById("amap-root");
+  if (amapRoot) {
+    var ensureTrayFocusable = function () {
+      var tray = document.getElementById("tray");
+      if (tray && !tray.hasAttribute("tabindex")) {
+        tray.setAttribute("tabindex", "0");
+      }
+    };
+    ensureTrayFocusable();
+    if (typeof MutationObserver !== "undefined") {
+      var trayObserver = new MutationObserver(function () {
+        ensureTrayFocusable();
+      });
+      trayObserver.observe(amapRoot, { childList: true, subtree: true });
+    }
+  }
 })();
 </script>
 </body>
