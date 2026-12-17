@@ -202,7 +202,7 @@ cat /data/local/deck.log
     ├── rf_watchdog.py         #   alert engine
     ├── lte/
     │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool
+    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
@@ -229,7 +229,7 @@ automatically and the armed alert rules activate. No reconfiguration required.
 
 ## Attribution
 
-- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` (see its own LICENSE / README)
+- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` with unused cross-platform host ADB binaries stripped (see its own LICENSE / README)
 - [LineageOS 18.1](https://lineageos.org) — base ROM
 - [Magisk 27.0](https://github.com/topjohnwu/Magisk/releases/tag/v27.0) — root
 - [Ubuntu 22.04 arm64 base](http://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/) — chroot rootfs
