@@ -3,6 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
+from datetime import datetime
 import json, os, sqlite3, time
 
 DB = "/root/deck/rf.db"
@@ -10,7 +11,45 @@ STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
 CYCLE = 10
+STATE_MAX_AGE = 900
+LIVE_STATES = frozenset({
+    "LIVE", "OK", "DIAG_SIB_LIVE", "DIAG_LIVE_VIA_USB",
+    "WS LIVE", "MOUNTED", "CAPTURE_ARMED",
+})
+SENSOR_KEYS = ("wifi", "lte", "ble", "gnss", "rtl_sdr")
 _hb = 0
+
+
+def compute_link_state(state_path=STATE, now_ts=None, max_age=STATE_MAX_AGE):
+    """Return LIVE only if deck_state.json is fresh and at least one sensor is in LIVE_STATES."""
+    if now_ts is None:
+        now_ts = time.time()
+    try:
+        mtime = os.path.getmtime(state_path)
+        if now_ts - mtime > max_age:
+            return "STANDBY"
+        with open(state_path) as f:
+            st = json.load(f)
+    except Exception:
+        return "STANDBY"
+    if not isinstance(st, dict):
+        return "STANDBY"
+    raw_ts = st.get("ts")
+    if isinstance(raw_ts, (int, float)):
+        if now_ts - raw_ts > max_age:
+            return "STANDBY"
+    elif isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_ts.strip()).timestamp()
+            if now_ts - parsed > max_age:
+                return "STANDBY"
+        except ValueError:
+            pass
+    for key in SENSOR_KEYS:
+        val = st.get(key)
+        if isinstance(val, str) and val.strip().upper() in LIVE_STATES:
+            return "LIVE"
+    return "STANDBY"
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
@@ -181,7 +220,8 @@ def main():
         global _hb
         _hb += 1
         if _hb % 6 == 1:
-            ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
+            link_state = compute_link_state(STATE, now_ts=ts)
+            ha_push("sensor.rfdeck_link", link_state, {"deck": "tb-x704v", "cycle": ts})
         alerts = alerts[-200:]
         tmp = OUT + ".tmp"
         with open(tmp, "w") as f:

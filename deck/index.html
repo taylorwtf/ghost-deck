@@ -850,7 +850,7 @@ function tmMinAgo(){return Math.max(0,Math.min(1440,Math.round((Date.now()/1000-
 function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  if(TM.on&&!TM.deep){TM.deep=true;
   fetch("/api/hists?mins=1440").then(function(r){return r.json()}).then(function(h){
-   if(h&&!h.err){HISTS=h;if(M)render();}}).catch(function(){});}
+   if(h&&!h.err){HISTS=(h.status==="STANDBY")?{}:h;if(M)render();}}).catch(function(){});}
  $("tmrail").style.display="flex";
  $("tmv").textContent=TM.on?("REPLAY -"+minAgo+"m  @ "+new Date(TM.t*1000).toTimeString().slice(0,5)):"LIVE";
  $("tmsl").value=minAgo;
@@ -896,8 +896,8 @@ function render(){
  else{light.className="";}
  $("sub").textContent=word+" · TB-X704V · "+shortSt(s.lte);
  var ageS=s.ts?Date.parse(s.ts)/1000:null;
- function rbItem(k,st,sub){var live=(st||"").toUpperCase().indexOf("STANDBY")<0&&(st||"").toUpperCase().indexOf("DOWN")<0;
-  return '<div class="rb-item '+(live?'st-live':'st-sb')+'"><i class="led"></i><span class="rb-k">'+k+'</span><span class="rb-v">'+esc(shortSt(st))+'</span>'+(sub?'<span class="rb-sub">'+esc(sub)+'</span>':'')+'</div>';}
+ function rbItem(k,st,sub){var live=isLiveSt(st);
+  return '<div class="rb-item '+(live?'st-live':'st-sb')+'"><i class="led"></i><span class="rb-k">'+k+'</span><span class="rb-v">'+esc(live?shortSt(st):"STANDBY")+'</span>'+(sub?'<span class="rb-sub">'+esc(sub)+'</span>':'')+'</div>';}
  var html="";
  html+=rbItem("LTE",s.lte,((s.lte_diag_bytes||0)/1024).toFixed(0)+"K");
  html+=rbItem("WI-FI",s.wifi,(s.wifi_networks!=null?s.wifi_networks+" BSS":""));
@@ -949,14 +949,15 @@ function render(){
  spark();timeline(cons,alerts);updateHudScope(cons);
  renderWifi();renderLte();renderAlerts();renderFx();renderFoot(s);
 }
-function shortSt(x){x=String(x==null?"-":x);
- if(x.indexOf("STANDBY")===0)return "STANDBY";
- if(x==="DIAG_LIVE_VIA_USB")return "LIVE";
- if(x==="CAPTURE_STANDBY_NO_SIM")return "STANDBY";
- return x.length>18?x.slice(0,17)+"…":x;}
+var LIVE_STATES={"LIVE":1,"OK":1,"DIAG_SIB_LIVE":1,"DIAG_LIVE_VIA_USB":1,"WS LIVE":1,"MOUNTED":1,"CAPTURE_ARMED":1};
+function isLiveSt(x){var s=String(x==null?"":x).trim().toUpperCase();return !!LIVE_STATES[s];}
+function shortSt(x){if(!isLiveSt(x))return "STANDBY";
+ var s=String(x).trim().toUpperCase();
+ if(s==="DIAG_LIVE_VIA_USB")return "LIVE";
+ return s.length>18?s.slice(0,17)+"…":s;}
 function stTile(name,state,age,sub){
- var cls=(state||"").indexOf("STANDBY")>=0?"standby":"live";
- return '<div class="tile st-'+cls+'"><div class="tile-hd"><span class="l">'+name+'</span><span class="led '+cls+'"></span></div><div class="n '+cls+'">'+esc(shortSt(state))+'</div><div class="a">'+(age?("data "+ago(age)+" old"):"no data yet")+'</div><div class="a">'+esc(sub||"")+'</div></div>';}
+ var live=isLiveSt(state),cls=live?"live":"standby";
+ return '<div class="tile st-'+cls+'"><div class="tile-hd"><span class="l">'+name+'</span><span class="led '+cls+'"></span></div><div class="n '+cls+'">'+esc(live?shortSt(state):"STANDBY")+'</div><div class="a">'+(age?("data "+ago(age)+" old"):"no data yet")+'</div><div class="a">'+esc(sub||"")+'</div></div>';}
 function spark(){var c=$("spk"),x=c.getContext("2d"),W=544,H=132;
  x.fillStyle="#020409";x.fillRect(0,0,W,H);
  // Crisp calibrated oscilloscope graticule with 12px bottom breathing room
@@ -1205,7 +1206,7 @@ function fm(){fetch("/api/meta").then(function(r){return r.json()}).then(functio
  WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
  OCC=d.occ||{};PRES=d.presence_1h||0;
  if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK);}).catch(function(){});
- fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h;if(VIEW==="fx")drawFx2();if(M)render()}).catch(function(){});}
+ fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=(h&&h.status==="STANDBY")?{}:(h||{});if(VIEW==="fx")drawFx2();if(M)render()}).catch(function(){});}
 setTimeout(fetchINS,2200);
 function fetchEST(){fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
  if(!d)return;

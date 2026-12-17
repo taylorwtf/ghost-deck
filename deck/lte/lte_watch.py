@@ -3,7 +3,7 @@
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+import errno, fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -14,6 +14,7 @@ SIDE = "/data/local/tmp/rf_state.json"   # telephony sidecar (rfprobe phase; abs
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
+RETRY_S = 30
 PORT = 9999
 log = lambda *a: print("[lte_watch]", *a, flush=True)
 
@@ -52,6 +53,9 @@ def open_diag():
                 pass
             return fd
         except OSError as e:
+            if e.errno == errno.ENOENT:
+                log("diag device absent:", DIAG)
+                return None
             log("open diag fail", e, "attempt", attempt)
             subprocess.run(["pkill", "-f", "hq_ftm"])
             time.sleep(2)
@@ -143,10 +147,14 @@ def main():
           "sim": sim_state(), "diag_open": False}
     write_state(st)
     fd = open_diag()
-    if fd is None:
-        st["status"] = "DIAG_UNAVAILABLE"
+    while fd is None:
+        st["diag_open"] = False
+        st["sim"] = sim_state()
+        st["status"] = "STANDBY_DIAG_UNAVAILABLE"
+        st["ts"] = time.strftime("%FT%T%z")
         write_state(st)
-        sys.exit(1)
+        time.sleep(RETRY_S)
+        fd = open_diag()
     st["diag_open"] = True
     st["sim"] = sim_state()
     st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"

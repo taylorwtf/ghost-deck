@@ -677,35 +677,50 @@ def s2_bundle():
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
         try: b[k] = json.load(open(f))
         except Exception: b[k] = None
-    # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
+    # honest LTE: if USB-diag artifacts fresh and non-empty, diag stream is LIVE via i9/COM3
     try:
-        fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
+        now_t = time.time()
+        fresh = [p for p in glob.glob(USB_RING + "/*")
+                 if os.path.isfile(p) and now_t - os.path.getmtime(p) < 900]
         if fresh and isinstance(b.get("state"), dict):
-            b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
-            b["state"]["lte_diag_bytes"] = sum(os.path.getsize(p) for p in fresh)
+            total_bytes = sum(os.path.getsize(p) for p in fresh)
+            b["state"]["lte_diag_bytes"] = total_bytes
+            if total_bytes > 0:
+                b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
+            else:
+                b["state"]["lte"] = "STANDBY_IDLE"
     except Exception:
         pass
-    # HUD: merge decoded-cell cache so contacts persist across state churn
+    # HUD: merge decoded-cell cache so contacts persist across state churn (900s TTL)
     try:
-        dec = json.load(open(SENT + "/decoded_cells.json"))
-        if isinstance(dec, list):
-            cur = b.get("state") or {}
-            have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
-            by_key = {}
-            lst = cur.setdefault("lte_cells", [])
-            for c in lst:
-                by_key[(c.get("pci"), c.get("earfcn"))] = c
-            for c in dec:
-                k = (c.get("pci"), c.get("earfcn"))
-                if k not in have:
-                    lst.append(c)
-                else:
-                    tgt = by_key[k]
-                    for fld in ("mib", "mib_t", "paging_win", "paging_recs",
-                                "tac", "cell_id", "mcc", "mnc"):
-                        if fld in c and c[fld] is not None:
-                            tgt[fld] = c[fld]
-            b["state"] = cur
+        dec_path = SENT + "/decoded_cells.json"
+        now_t = time.time()
+        if now_t - os.path.getmtime(dec_path) < 900:
+            with open(dec_path) as df:
+                dec = json.load(df)
+            if isinstance(dec, list):
+                cur = b.get("state") or {}
+                have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
+                by_key = {}
+                lst = cur.setdefault("lte_cells", [])
+                for c in lst:
+                    by_key[(c.get("pci"), c.get("earfcn"))] = c
+                for c in dec:
+                    if not isinstance(c, dict):
+                        continue
+                    cell_ts = c.get("t") if isinstance(c.get("t"), (int, float)) else c.get("ts")
+                    if isinstance(cell_ts, (int, float)) and now_t - cell_ts >= 900:
+                        continue
+                    k = (c.get("pci"), c.get("earfcn"))
+                    if k not in have:
+                        lst.append(c)
+                    else:
+                        tgt = by_key[k]
+                        for fld in ("mib", "mib_t", "paging_win", "paging_recs",
+                                    "tac", "cell_id", "mcc", "mnc"):
+                            if fld in c and c[fld] is not None:
+                                tgt[fld] = c[fld]
+                b["state"] = cur
     except Exception:
         pass
     try:
@@ -791,137 +806,153 @@ def mib_fp(mib):
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
-    c = s2_db()
-    per = {}
-    for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-        d = per.setdefault(key, [])
-        d.append((ts, v))
-    names = {}
+    c = None
     try:
-        for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-            names["w:" + b] = nm or "<hidden>"
-    except Exception:
-        pass
-    out = {"now": now, "contacts": {}}
-    for key, pts in per.items():
-        n = len(pts)
-        if n < 5:
-            continue
-        pts.sort()
-        last = pts[-1][0]
-        sx = sy = sxx = sxy = 0.0
-        m60 = 0
-        for ts, v in pts:
-            if ts >= now - 3600:
-                x = (ts - now) / 3600.0
-                sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
-        slope = 0.0
-        if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
-            slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
-        ci = max(range(n), key=lambda i: pts[i][1])
-        out["contacts"][key] = {
-            "n": n, "last_ago": int(now - last),
-            "slope": round(slope, 2),
-            "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
-            "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
-            "label": names.get(key, key[:16]),
-        }
-    arr = []
-    for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
-        if mn and now - mn < 900 and key in out["contacts"]:
-            arr.append(key)
-    out["arrivals"] = arr[:50]
-    out["approaching"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
-        key=lambda k: -out["contacts"][k]["slope"])[:50]
-    out["receding"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
-        key=lambda k: out["contacts"][k]["slope"])[:50]
-    return out
+        c = s2_db()
+        per = {}
+        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+            d = per.setdefault(key, [])
+            d.append((ts, v))
+        names = {}
+        try:
+            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
+                names["w:" + b] = nm or "<hidden>"
+        except Exception:
+            pass
+        out = {"now": now, "contacts": {}}
+        for key, pts in per.items():
+            n = len(pts)
+            if n < 5:
+                continue
+            pts.sort()
+            last = pts[-1][0]
+            sx = sy = sxx = sxy = 0.0
+            m60 = 0
+            for ts, v in pts:
+                if ts >= now - 3600:
+                    x = (ts - now) / 3600.0
+                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+            slope = 0.0
+            if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
+                slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
+            ci = max(range(n), key=lambda i: pts[i][1])
+            out["contacts"][key] = {
+                "n": n, "last_ago": int(now - last),
+                "slope": round(slope, 2),
+                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "label": names.get(key, key[:16]),
+            }
+        arr = []
+        for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
+            if mn and now - mn < 900 and key in out["contacts"]:
+                arr.append(key)
+        out["arrivals"] = arr[:50]
+        out["approaching"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
+            key=lambda k: -out["contacts"][k]["slope"])[:50]
+        out["receding"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
+            key=lambda k: out["contacts"][k]["slope"])[:50]
+        return out
+    except (sqlite3.Error, OSError):
+        return {"status": "STANDBY", "now": now, "contacts": {},
+                "arrivals": [], "approaching": [], "receding": []}
+    finally:
+        if c is not None:
+            c.close()
 
 def field_bundle():
     import time as _t
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
-    c = s2_db()
-    mhz_map = {}
-    labels = {}
-    for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-        if mhz:
-            mhz_map["w:" + b] = float(mhz)
-            labels["w:" + b] = ssid or b
-    rows = {}
-    for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-        mi = int((ts - t0) // 60)
-        if 0 <= mi < mins:
-            d = rows.setdefault(k, {})
-            cur = d.get(mi)
-            if cur is None or v > cur:
-                d[mi] = v
-    evts = []
-    prev_fp = {}
-    for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-        try:
-            arr = json.loads(data)
-        except Exception:
-            continue
-        for cell in arr:
-            pci = cell.get("pci")
-            e = cell.get("earfcn")
-            if pci is None or e is None:
-                continue
-            mhz = earfcn_mhz(e)
-            if mhz is None:
-                continue
-            k = "L:%s:%s" % (pci, e)
-            mhz_map[k] = mhz
-            labels.setdefault(k, "PCI " + str(pci))
+    c = None
+    try:
+        c = s2_db()
+        mhz_map = {}
+        labels = {}
+        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+            if mhz:
+                mhz_map["w:" + b] = float(mhz)
+                labels["w:" + b] = ssid or b
+        rows = {}
+        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
-                rows.setdefault(k, {})[mi] = -45
-            fp = mib_fp(cell.get("mib"))
-            if fp:
-                if k in prev_fp and prev_fp[k] != fp:
-                    evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
-                prev_fp[k] = fp
-    import re as _re
-    for ts, kind, data in c.execute(
-            "select ts,kind,data from events where ts>=? and kind in "
-            "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-        mhz = None
-        if data:
-            m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
-            if m:
-                mhz = mhz_map.get("w:" + m.group(0).lower())
+                d = rows.setdefault(k, {})
+                cur = d.get(mi)
+                if cur is None or v > cur:
+                    d[mi] = v
+        evts = []
+        prev_fp = {}
+        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+            try:
+                arr = json.loads(data)
+            except Exception:
+                continue
+            for cell in arr:
+                pci = cell.get("pci")
+                e = cell.get("earfcn")
+                if pci is None or e is None:
+                    continue
+                mhz = earfcn_mhz(e)
+                if mhz is None:
+                    continue
+                k = "L:%s:%s" % (pci, e)
+                mhz_map[k] = mhz
+                labels.setdefault(k, "PCI " + str(pci))
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    rows.setdefault(k, {})[mi] = -45
+                fp = mib_fp(cell.get("mib"))
+                if fp:
+                    if k in prev_fp and prev_fp[k] != fp:
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                    prev_fp[k] = fp
+        import re as _re
+        for ts, kind, data in c.execute(
+                "select ts,kind,data from events where ts>=? and kind in "
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+            mhz = None
+            if data:
+                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                if m:
+                    mhz = mhz_map.get("w:" + m.group(0).lower())
+                if mhz is None:
+                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    if m2:
+                        mhz = earfcn_mhz(int(m2.group(1)))
             if mhz is None:
-                m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
-                if m2:
-                    mhz = earfcn_mhz(int(m2.group(1)))
-        if mhz is None:
-            continue
-        evts.append({"t": ts, "mhz": mhz, "rule": kind})
-    watch = [r[0] for r in c.execute("select key from watch")]
-    keys_out = []
-    for k, d in rows.items():
-        if len(d) < 3 or k not in mhz_map:
-            continue
-        row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
-    evts.sort(key=lambda x: x["t"])
-    dedup = []
-    seen_sig = {}
-    for e in evts:
-        sig = (e["rule"], round(e["mhz"]))
-        if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
-            continue
-        seen_sig[sig] = e["t"]
-        dedup.append(e)
-    evts = dedup[-400:]
-    return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
-            "watch": watch}
+                continue
+            evts.append({"t": ts, "mhz": mhz, "rule": kind})
+        watch = [r[0] for r in c.execute("select key from watch")]
+        keys_out = []
+        for k, d in rows.items():
+            if len(d) < 3 or k not in mhz_map:
+                continue
+            row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
+            keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                             "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+        evts.sort(key=lambda x: x["t"])
+        dedup = []
+        seen_sig = {}
+        for e in evts:
+            sig = (e["rule"], round(e["mhz"]))
+            if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
+                continue
+            seen_sig[sig] = e["t"]
+            dedup.append(e)
+        evts = dedup[-400:]
+        return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
+                "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
+                "watch": watch}
+    except (sqlite3.Error, OSError):
+        return {"status": "STANDBY", "t0": t0, "t1": now, "mins": mins,
+                "keys": [], "evts": [], "watch": []}
+    finally:
+        if c is not None:
+            c.close()
 
 class H(BaseHTTPRequestHandler):
     def _is_ha_authorized(self):
@@ -1469,21 +1500,28 @@ class H(BaseHTTPRequestHandler):
         key = (q.get("key") or [""])[0]
         if not key:
             self._send(400, '{"err":"key"}'); return
-        c = s2_db()
-        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        if key.startswith("w:"):
-            r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
-            if r:
-                out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-            out["hist"].append([round(ts), v])
-        n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-        if n: out["note"] = n[0]
-        if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-        days = set()
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-            days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-        out["active_days_7d"] = len(days)
+        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False, "active_days_7d": 0}
+        c = None
+        try:
+            c = s2_db()
+            if key.startswith("w:"):
+                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                if r:
+                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                out["hist"].append([round(ts), v])
+            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+            if n: out["note"] = n[0]
+            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+            days = set()
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+            out["active_days_7d"] = len(days)
+        except (sqlite3.Error, OSError):
+            out["status"] = "STANDBY"
+        finally:
+            if c is not None:
+                c.close()
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -1493,25 +1531,39 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        c = s2_db()
-        t0 = time.time() - mins * 60
-        keys = [r[0] for r in c.execute(
-            "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-        out = {}
-        for k in keys:
-            out[k] = [[round(ts), v] for ts, v in c.execute(
-                "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
-        self._send(200, json.dumps(out))
+        c = None
+        try:
+            c = s2_db()
+            t0 = time.time() - mins * 60
+            keys = [r[0] for r in c.execute(
+                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
+            out = {}
+            for k in keys:
+                out[k] = [[round(ts), v] for ts, v in c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
+            self._send(200, json.dumps(out))
+        except (sqlite3.Error, OSError):
+            self._send(200, json.dumps({"status": "STANDBY"}))
+        finally:
+            if c is not None:
+                c.close()
 
     def meta_api(self):
-        c = s2_db()
-        watch = [r[0] for r in c.execute("SELECT key FROM watch")]
-        occ = {}
-        for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
-            occ[b] = nn
-        pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-        hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
-        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+        c = None
+        try:
+            c = s2_db()
+            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+            occ = {}
+            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+                occ[b] = nn
+            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
+            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+            self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+        except (sqlite3.Error, OSError):
+            self._send(200, json.dumps({"status": "STANDBY", "watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0}))
+        finally:
+            if c is not None:
+                c.close()
 
     def do_POST(self):
         if not self._check_origin_and_host():
