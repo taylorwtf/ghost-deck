@@ -57,7 +57,7 @@ last_sntp = 0.0
 last_export_day = None
 DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
            "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
-           "/root/deck/rf_watchdog.py"]
+           "/root/deck/rf_watchdog.py", "/root/deck/lab/imu_bridge.py"]
 
 
 def alive(path):
@@ -74,21 +74,27 @@ def alive(path):
     return False
 
 
-while True:
-    for path in DAEMONS:
-        if not alive(path):
-            with open(LOG, "a") as lf:
-                p = subprocess.Popen(
-                    ["/usr/bin/python3", "-u", path],
-                    stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
-                    start_new_session=True)
-                lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
-    now = time.time()
-    if now - last_sntp > 1800:
-        last_sntp = now
-        sntp()
-    day = time.strftime("%Y%m%d")
-    if time.strftime("%H%M") < "0010" and last_export_day != day:
-        last_export_day = day
-        daily_export()
-    time.sleep(20)
+def main():
+    global last_sntp, last_export_day
+    while True:
+        for path in DAEMONS:
+            if not alive(path):
+                with open(LOG, "a") as lf:
+                    p = subprocess.Popen(
+                        ["/usr/bin/python3", "-u", path],
+                        stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
+                        start_new_session=True)
+                    lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
+        now = time.time()
+        if now - last_sntp > 1800:
+            last_sntp = now
+            sntp()
+        day = time.strftime("%Y%m%d")
+        if time.strftime("%H%M") < "0010" and last_export_day != day:
+            last_export_day = day
+            daily_export()
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()

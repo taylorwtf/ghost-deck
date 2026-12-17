@@ -169,6 +169,32 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
+# 10b. Verify repository deck/ble_poll.sh, deck/lab/ble_poll.sh, and deck/lab/imu_bridge.py
+#      pass trust checks when deployed as 0700 regular files under a 0700 deck directory
+DEPLOY_TEST_DECK="$TMPDIR_ROOT/deploy_deck"
+mkdir -p "$DEPLOY_TEST_DECK/lab"
+chmod 700 "$DEPLOY_TEST_DECK" "$DEPLOY_TEST_DECK/lab"
+cp "$REPO_ROOT/deck/ble_poll.sh" "$DEPLOY_TEST_DECK/ble_poll.sh"
+cp "$REPO_ROOT/deck/lab/ble_poll.sh" "$DEPLOY_TEST_DECK/lab/ble_poll.sh"
+cp "$REPO_ROOT/deck/lab/imu_bridge.py" "$DEPLOY_TEST_DECK/lab/imu_bridge.py"
+chmod 700 "$DEPLOY_TEST_DECK/ble_poll.sh" "$DEPLOY_TEST_DECK/lab/ble_poll.sh" "$DEPLOY_TEST_DECK/lab/imu_bridge.py"
+
+assert_pass "deployed deck/ble_poll.sh passes check_ble_poll_target" \
+  check_ble_poll_target "$DEPLOY_TEST_DECK/ble_poll.sh" "$LEGACY_BLE" "$CURRENT_UID"
+assert_pass "deployed deck/lab/imu_bridge.py passes verify_trusted_script" \
+  verify_trusted_script "$DEPLOY_TEST_DECK/lab/imu_bridge.py" "$CURRENT_UID"
+
+case " $FILES " in
+  *" lab/imu_bridge "*)
+    PASS=$((PASS + 1))
+    printf 'PASS: deck_watchdog.sh FILES includes lab/imu_bridge\n'
+    ;;
+  *)
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: deck_watchdog.sh FILES missing lab/imu_bridge (FILES=%s)\n' "$FILES" >&2
+    ;;
+esac
+
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"
 mkdir -p "$MOCK_BIN"

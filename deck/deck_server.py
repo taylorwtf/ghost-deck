@@ -316,7 +316,7 @@ def estate():
              "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
              "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
              "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
-             "ble_poll": "ble_poll.sh"}
+             "ble_poll": "ble_poll.sh", "imu_bridge": "lab/imu_bridge.py"}
     alive = dict((k, 0) for k in names)
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue

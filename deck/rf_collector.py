@@ -7,7 +7,11 @@ import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
+BLE_STATE = "/data/local/tmp/ble_state.json"
+IMU_STATE = "/data/adb/edge-core/imu_state.json"
 SIDE = "/data/local/tmp/rf_state.json"
+BLE_FRESH_S = 60
+IMU_FRESH_S = 15
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -37,6 +41,8 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE TABLE IF NOT EXISTS ble(mac TEXT,name TEXT,rssi INTEGER,vendor TEXT,
+      first REAL,last REAL,PRIMARY KEY(mac));
     """)
     c.commit()
     return c
@@ -234,6 +240,94 @@ def lte_poll(db, st):
     except Exception:
         pass
 
+def ble_poll(db, oui, st, now=None):
+    t_now = time.time() if now is None else now
+    try:
+        with open(BLE_STATE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        st["ble"] = "STANDBY_STACK_LOCKED"
+        st["ble_devices"] = 0
+        return
+    if not isinstance(d, dict):
+        st["ble"] = "STANDBY_STACK_LOCKED"
+        st["ble_devices"] = 0
+        return
+    ts = d.get("ts")
+    if not isinstance(ts, (int, float)) or (t_now - ts) > BLE_FRESH_S or (t_now - ts) < -5:
+        st["ble"] = "STANDBY_STACK_LOCKED"
+        st["ble_devices"] = 0
+        return
+    status = d.get("status")
+    if status != "LIVE":
+        st["ble"] = status if (isinstance(status, str) and status.startswith("STANDBY_")) else "STANDBY_STACK_LOCKED"
+        st["ble_devices"] = 0
+        return
+    devices = d.get("devices") or []
+    n = 0
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        mac = str(dev.get("mac") or "").strip().upper()
+        if not mac or ":" not in mac:
+            continue
+        name = str(dev.get("name") or "").strip()
+        raw_rssi = dev.get("rssi")
+        rssi = int(raw_rssi) if isinstance(raw_rssi, (int, float)) else None
+        seen_ts = dev.get("ts")
+        dev_ts = float(seen_ts) if isinstance(seen_ts, (int, float)) else t_now
+        b6 = mac.replace(":", "")[:6].upper()
+        vend = oui.get(b6, "")
+        row = db.execute("SELECT name, first FROM ble WHERE mac=?", (mac,)).fetchone()
+        if row:
+            keep_name = name or (row[0] or "")
+            db.execute("UPDATE ble SET name=?,rssi=?,vendor=?,last=? WHERE mac=?",
+                       (keep_name, rssi, vend, dev_ts, mac))
+            if rssi is not None:
+                hist_add(db, "b:" + mac, rssi, dev_ts)
+        else:
+            db.execute("INSERT INTO ble VALUES(?,?,?,?,?,?)",
+                       (mac, name, rssi, vend, dev_ts, dev_ts))
+            evt_txt = (mac + " " + name).strip()
+            db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                       (dev_ts, "ble", "new_ble", evt_txt))
+            if rssi is not None:
+                hist_add(db, "b:" + mac, rssi, dev_ts)
+        n += 1
+    db.commit()
+    st["ble"] = "LIVE"
+    st["ble_devices"] = n
+    st["ble_src"] = d.get("src", "ble_poll")
+
+def imu_poll(st, now=None):
+    t_now = time.time() if now is None else now
+    try:
+        with open(IMU_STATE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        st["imu"] = "STANDBY_NO_SLPI_FEED"
+        st["imu_stationary"] = None
+        return
+    if not isinstance(d, dict):
+        st["imu"] = "STANDBY_NO_SLPI_FEED"
+        st["imu_stationary"] = None
+        return
+    ts = d.get("ts")
+    if not isinstance(ts, (int, float)) or (t_now - ts) > IMU_FRESH_S or (t_now - ts) < -5:
+        st["imu"] = "STANDBY_NO_SLPI_FEED"
+        st["imu_stationary"] = None
+        return
+    status = d.get("status")
+    if status != "LIVE":
+        st["imu"] = status if (isinstance(status, str) and status.startswith("STANDBY_")) else "STANDBY_NO_SLPI_FEED"
+        st["imu_stationary"] = None
+        return
+    st["imu"] = "LIVE"
+    st["imu_stationary"] = d.get("stationary")
+    st["imu_accel_norm"] = d.get("accel_norm")
+    st["imu_accel_var"] = d.get("accel_var")
+    st["imu_gyro_mag"] = d.get("gyro_mag")
+
 def main():
     db = db_init()
     oui = load_oui()
@@ -248,7 +342,8 @@ def main():
         wifi_poll(db, oui, st)
         usb_poll(db, st)
         lte_poll(db, st)
-        st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+        ble_poll(db, oui, st)
+        imu_poll(st)
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"
         with open(tmp, "w") as f:

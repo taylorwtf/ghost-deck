@@ -4,7 +4,7 @@
 DECK=/root/deck
 LOG_DIR="$DECK/logs"
 LOG="$LOG_DIR/deck.log"
-FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt"
+FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt lab/imu_bridge"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
