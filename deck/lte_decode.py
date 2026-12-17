@@ -55,6 +55,7 @@ CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
             CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
+SIDE = "/data/local/tmp/rf_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
@@ -219,6 +220,25 @@ def save_state(st):
     json.dump(st, open(tmp, "w"))
     os.replace(tmp, STATE_F)
 
+def resolve_sim_state(existing_ls=None, side_path=None):
+    """Preserve live SIM state from sidecar or existing lte_state.json instead of hardcoding ABSENT."""
+    sp = SIDE if side_path is None else side_path
+    try:
+        with open(sp, "r") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            sim = d.get("sim")
+            if isinstance(sim, str) and sim.strip():
+                return sim.strip()
+    except Exception:
+        pass
+    if isinstance(existing_ls, dict):
+        sim = existing_ls.get("sim")
+        if isinstance(sim, str) and sim.strip():
+            return sim.strip()
+    return "ABSENT"
+
+
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
     c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
@@ -285,6 +305,8 @@ def decode_once():
                             if v:
                                 mfp = mib_facts(v)
                                 if mfp:
+                                    mfp["pci"] = phy
+                                    mfp["earfcn"] = freq
                                     mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
                             else:
                                 v = _adec("PCCH_Message", msg, 2)
@@ -361,13 +383,31 @@ def decode_once():
                 pass
         if mibs:
             fp = mibs[-1][1]
+            by_pci = {}
+            try:
+                with open(MIB_F, "r") as f_prev:
+                    prev_mob = json.load(f_prev)
+                if isinstance(prev_mob.get("by_pci"), dict):
+                    by_pci.update(prev_mob["by_pci"])
+            except Exception:
+                pass
+            for t_m, f_m in mibs:
+                pci_m = f_m.get("pci")
+                earfcn_m = f_m.get("earfcn")
+                if pci_m is not None:
+                    entry = dict(f_m)
+                    entry["t"] = t_m
+                    by_pci[str(pci_m)] = entry
+                    cell_rec = known.get((pci_m, earfcn_m))
+                    if cell_rec is not None:
+                        cell_rec["mib"] = f_m
+                        cell_rec["mib_t"] = t_m
             tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
+            with open(tmp, "w") as f_out:
+                json.dump({"ts": time.time(), "last": fp,
+                           "fps": [f for _, f in mibs][-20:],
+                           "by_pci": by_pci}, f_out)
             os.replace(tmp, MIB_F)
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
         if pages:
             tmp = PAGE_F + ".tmp"
             json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
@@ -390,10 +430,18 @@ def decode_once():
         mibs = []
         pages = 0
         print("decode_err", e, file=sys.stderr)
+    # merge into lte_state.json written by lte_watch; do not clobber its fields or live sim state
+    ls = {}
+    try:
+        with open(LTE_STATE, "r") as f_ls:
+            ls = json.load(f_ls)
+    except Exception:
+        pass
+    sim = resolve_sim_state(ls)
     if cells:
         latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-        db_upsert_obs(time.time(), "ABSENT", latest)
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        db_upsert_obs(time.time(), sim, latest)
+        upd = {"state": "DIAG_SIB_LIVE", "sim": sim, "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
                "diag_decode_ts": time.time()}
@@ -401,18 +449,13 @@ def decode_once():
         upd = {"state": "DIAG_SILENT", "cells": [],
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
-    # merge into lte_state.json written by lte_watch; do not clobber its fields
-    ls = {}
-    try:
-        ls = json.load(open(LTE_STATE))
-    except Exception:
-        pass
     if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
         pass  # nothing new decoded; keep prior decoded fields
     else:
         ls.update(upd)
     tmp = LTE_STATE + ".tmp"
-    json.dump(ls, open(tmp, "w"))
+    with open(tmp, "w") as f_out:
+        json.dump(ls, f_out)
     os.replace(tmp, LTE_STATE)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
