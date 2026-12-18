@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, datetime, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -342,8 +342,39 @@ def estate():
     except Exception: d["mac"] = None
     return d
 
-def heat(hours=6, bucket=300):
+def heat(hours=6, bucket=300, mode=""):
     now = time.time()
+    if mode == "presence7d":
+        lt_now = time.localtime(now)
+        today_date = datetime.date(lt_now.tm_year, lt_now.tm_mon, lt_now.tm_mday)
+        start_dt = datetime.datetime(lt_now.tm_year, lt_now.tm_mon, lt_now.tm_mday) - datetime.timedelta(days=6)
+        t0 = time.mktime(start_dt.timetuple())
+        grid = [[0] * 24 for _ in range(7)]
+        peak = 0
+        try:
+            c = s2_db()
+            rows = c.execute(
+                "SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime'), "
+                "CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER), "
+                "COUNT(*) FROM rssi_hist WHERE ts >= ? GROUP BY 1, 2",
+                (t0,),
+            ).fetchall()
+            c.close()
+        except Exception:
+            rows = []
+        for day_str, hr, cnt in rows:
+            if not day_str or hr is None:
+                continue
+            try:
+                y, m, d_day = (int(p) for p in day_str.split("-"))
+                dd = (today_date - datetime.date(y, m, d_day)).days
+            except Exception:
+                continue
+            if 0 <= dd < 7 and 0 <= hr < 24:
+                grid[dd][hr] += cnt
+                if grid[dd][hr] > peak:
+                    peak = grid[dd][hr]
+        return {"mode": "presence7d", "ts": now, "t0": t0, "days": 7, "hours": 24, "peak": peak, "grid": grid}
     t0 = now - hours * 3600
     rows = []
     try:
@@ -351,6 +382,7 @@ def heat(hours=6, bucket=300):
         rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
                          "join wifi w on w.bssid = substr(r.key,3) "
                          "where r.ts > ?", (t0,)).fetchall()
+        c.close()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -393,10 +425,11 @@ def atlas(n=24):
     return out
 
 def lte_truth(hours=24):
-    out = {"hours": hours}
+    now = time.time()
+    out = {"hours": hours, "ts": now}
     try:
         c = s2_db()
-        now = time.time(); t0 = now - hours * 3600
+        t0 = now - hours * 3600
         rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
         per = {}
         sim = None; sim_ts = None
@@ -1330,7 +1363,9 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
         elif path_only == "/api/heat":
-            self._send(200, json.dumps(heat()))
+            q = parse_qs(urlparse(self.path).query)
+            mode = (q.get("mode") or [""])[0]
+            self._send(200, json.dumps(heat(mode=mode)))
         elif path_only == "/api/atlas":
             self._send(200, json.dumps(atlas()))
         elif path_only == "/api/lte_truth":
