@@ -5,7 +5,9 @@ import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, sele
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlparse, urlsplit
+import urllib.error
+import urllib.request
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -28,6 +30,118 @@ def _is_loopback(addr):
         return ip.is_loopback
     except ValueError:
         return False
+
+
+HA_PROXY_MAX_BYTES = 4 * 1024 * 1024  # 4 MiB cap on upstream HA proxy responses
+_HA_ALLOWED_JSON_TYPES = frozenset({"application/json", "application/problem+json"})
+_HA_JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+_HA_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
+_HA_ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+_HA_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
+
+
+class _HARedirectBlocked(Exception):
+    pass
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _HARedirectBlocked(f"upstream redirect blocked ({code})")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise _HARedirectBlocked(f"upstream redirect blocked ({code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_HA_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _has_control_chars(s):
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+
+
+def _validate_ha_proxy_target(method, raw_path):
+    """Validate and normalize a /ham/* proxy target against the strict HA allowlist."""
+    if not raw_path or _has_control_chars(raw_path):
+        return None
+    split = urlsplit(raw_path)
+    if split.scheme or split.netloc:
+        return None
+    if not split.path.startswith("/ham/"):
+        return None
+    raw_subpath = split.path[4:]
+    if not raw_subpath.startswith("/"):
+        return None
+    if "\\" in raw_subpath or ".." in raw_subpath or _HA_ENCODED_TRAVERSAL_RE.search(raw_subpath):
+        return None
+    if any(seg == "" for seg in raw_subpath[1:].split("/")):
+        return None
+
+    decoded_subpath = unquote(raw_subpath)
+    if (
+        not decoded_subpath.startswith("/")
+        or _has_control_chars(decoded_subpath)
+        or "\\" in decoded_subpath
+        or ".." in decoded_subpath
+    ):
+        return None
+    segments = decoded_subpath[1:].split("/")
+    if any(seg == "" or seg in (".", "..") for seg in segments):
+        return None
+
+    normalized_path = None
+    if method == "GET":
+        if segments == ["api", "states"]:
+            normalized_path = "/api/states"
+        elif (
+            len(segments) == 3
+            and segments[0] == "api"
+            and segments[1] == "states"
+            and _HA_ENTITY_ID_RE.match(segments[2])
+        ):
+            normalized_path = f"/api/states/{segments[2]}"
+    elif method == "POST":
+        if (
+            len(segments) == 4
+            and segments[0] == "api"
+            and segments[1] == "services"
+            and _HA_IDENT_RE.match(segments[2])
+            and _HA_IDENT_RE.match(segments[3])
+        ):
+            normalized_path = f"/api/services/{segments[2]}/{segments[3]}"
+
+    if normalized_path is None:
+        return None
+
+    if split.query:
+        filtered_q = [
+            (k, v)
+            for k, v in parse_qsl(split.query, keep_blank_values=True)
+            if k != "deck_token"
+        ]
+        if filtered_q:
+            return f"{normalized_path}?{urlencode(filtered_q)}"
+    return normalized_path
+
+
+def _extract_media_type(headers):
+    if not headers:
+        return ""
+    raw = headers.get("Content-Type") or ""
+    return raw.split(";", 1)[0].strip().lower()
+
+
+def _read_bounded(stream, max_bytes=None):
+    limit = HA_PROXY_MAX_BYTES if max_bytes is None else max_bytes
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        return None
+    return data
 
 
 def _read_ha_token():
@@ -1076,26 +1190,61 @@ class H(BaseHTTPRequestHandler):
         )
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
         if not self._is_ha_authorized():
-            self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            self._send(403, json.dumps({"ok": False, "err": "forbidden"}), _HA_JSON_CONTENT_TYPE)
+            return
+        target = _validate_ha_proxy_target(self.command, self.path)
+        if target is None:
+            self._send(403, json.dumps({"ok": False, "err": "forbidden"}), _HA_JSON_CONTENT_TYPE)
             return
         tok = _read_ha_token()
         if not tok:
-            self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
+            self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}), _HA_JSON_CONTENT_TYPE)
             return
-        url = HA_URL + self.path[4:]
+        url = HA_URL.rstrip("/") + target
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
-        if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
+        if self.headers.get("Content-Type"):
+            hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
+            with _HA_OPENER.open(req, timeout=10) as r:
+                if 300 <= r.status < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}), _HA_JSON_CONTENT_TYPE)
+                    return
+                if _extract_media_type(r.headers) not in _HA_ALLOWED_JSON_TYPES:
+                    self._send(502, json.dumps({"ok": False, "err": "invalid upstream content-type"}), _HA_JSON_CONTENT_TYPE)
+                    return
+                data = _read_bounded(r)
+                if data is None:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}), _HA_JSON_CONTENT_TYPE)
+                    return
+                self._send(r.status, data, _HA_JSON_CONTENT_TYPE)
+        except _HARedirectBlocked:
+            self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}), _HA_JSON_CONTENT_TYPE)
         except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            try:
+                if 300 <= e.code < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}), _HA_JSON_CONTENT_TYPE)
+                    return
+                data = _read_bounded(e)
+                if data is None:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}), _HA_JSON_CONTENT_TYPE)
+                    return
+                media_type = _extract_media_type(e.headers)
+                if media_type in _HA_ALLOWED_JSON_TYPES and data:
+                    self._send(e.code, data, _HA_JSON_CONTENT_TYPE)
+                elif media_type in ("", "text/plain") or (media_type in _HA_ALLOWED_JSON_TYPES and not data):
+                    self._send(e.code, json.dumps({"ok": False, "err": f"upstream HTTP {e.code}"}), _HA_JSON_CONTENT_TYPE)
+                else:
+                    self._send(502, json.dumps({"ok": False, "err": "invalid upstream content-type"}), _HA_JSON_CONTENT_TYPE)
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
         except Exception as e:
-            self._send(502, json.dumps({"ok": False, "err": str(e)}))
+            self._send(502, json.dumps({"ok": False, "err": str(e)}), _HA_JSON_CONTENT_TYPE)
     def log_message(self, *a): pass
     def _ws(self):
         if not self._check_origin_and_host():

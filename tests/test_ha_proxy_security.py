@@ -21,6 +21,7 @@ import deck_server
 
 class MockHAHandler(BaseHTTPRequestHandler):
     recorded_requests = []
+    custom_routes = {}
 
     def log_message(self, *args):
         pass
@@ -37,6 +38,21 @@ class MockHAHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
+        route_path = self.path.split("?", 1)[0]
+        if route_path in MockHAHandler.custom_routes:
+            spec = MockHAHandler.custom_routes[route_path]
+            status = spec.get("status", 200)
+            headers = spec.get("headers", {})
+            payload = spec.get("body", b"")
+            if isinstance(payload, str):
+                payload = payload.encode("utf-8")
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         payload = json.dumps(
             [
                 {
@@ -57,6 +73,27 @@ class MockHAHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._handle()
+
+
+class RedirectTargetHandler(BaseHTTPRequestHandler):
+    hits = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        RedirectTargetHandler.hits.append(
+            {
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+            }
+        )
+        payload = b'{"redirected": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
 
 class RemoteClientH(deck_server.H):
@@ -88,9 +125,15 @@ class TestHAProxySecurity(unittest.TestCase):
         deck_server.AUTH_TOKEN = self.deck_token
 
         MockHAHandler.recorded_requests.clear()
+        MockHAHandler.custom_routes.clear()
+        RedirectTargetHandler.hits.clear()
         self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
         self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
         self.mock_ha_thread.start()
+
+        self.redirect_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTargetHandler)
+        self.redirect_thread = threading.Thread(target=self.redirect_srv.serve_forever, daemon=True)
+        self.redirect_thread.start()
 
         deck_server.HA_TOKEN_FILE = self.token_file
         deck_server.HA_URL = f"http://127.0.0.1:{self.mock_ha.server_port}"
@@ -110,6 +153,8 @@ class TestHAProxySecurity(unittest.TestCase):
         self.remote_srv.server_close()
         self.mock_ha.shutdown()
         self.mock_ha.server_close()
+        self.redirect_srv.shutdown()
+        self.redirect_srv.server_close()
 
         deck_server.HA_TOKEN_FILE = self.orig_token_file
         deck_server.HA_URL = self.orig_ha_url
@@ -357,6 +402,205 @@ setImmediate(() => {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_ham_rejects_disallowed_paths_traversal_and_methods(self):
+        disallowed = [
+            ("GET", "/ham/api/config"),
+            ("GET", "/ham/api/states/../config"),
+            ("GET", "/ham/api/states/%2e%2e/config"),
+            ("GET", "/ham/api/states/%2E%2E/config"),
+            ("GET", "/ham/api/states/sensor.foo%2fbar"),
+            ("GET", "/ham/api/states/sensor.foo%5cbar"),
+            ("GET", "/ham/api/states/sensor.foo\\bar"),
+            ("GET", "/ham/api/states/sensor.foo%00bar"),
+            ("GET", "/ham/api/states/"),
+            ("GET", "/ham//api/states"),
+            ("GET", "/ham/api/states/not_a_valid_entity"),
+            ("GET", "/ham/api/services/light/turn_on"),
+            ("POST", "/ham/api/states"),
+            ("POST", "/ham/api/states/light.living_room"),
+            ("POST", "/ham/api/services/light/turn_on/extra"),
+            ("POST", "/ham/api/services/light/turn-on"),
+        ]
+        for method, path in disallowed:
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=b"{}" if method == "POST" else None,
+            )
+            self.assertEqual(status, 403, f"Expected 403 for {method} {path}, got {status}")
+            self.assertIn("application/json", headers.get("Content-Type", "").lower())
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok"))
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_ham_allows_entity_state_and_strips_deck_token_query_param(self):
+        status, headers, _ = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            f"/ham/api/states/sensor.living_room_temp?deck_token={self.deck_token}&keep=1",
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+        upstream = MockHAHandler.recorded_requests[0]
+        self.assertEqual(upstream["path"], "/api/states/sensor.living_room_temp?keep=1")
+        self.assertNotIn(self.deck_token, upstream["path"])
+        self.assertEqual(upstream["authorization"], f"Bearer {self.marker_token}")
+
+    def test_ham_blocks_upstream_redirects_and_never_follows(self):
+        target_url = f"http://127.0.0.1:{self.redirect_srv.server_port}/stolen"
+        for code in (301, 302, 303, 307, 308):
+            MockHAHandler.custom_routes["/api/states/sensor.redirect_canary"] = {
+                "status": code,
+                "headers": {
+                    "Location": target_url,
+                    "Content-Type": "text/plain",
+                },
+                "body": b"redirecting",
+            }
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/ham/api/states/sensor.redirect_canary",
+            )
+            self.assertEqual(status, 502, f"Expected 502 for upstream {code}, got {status}")
+            self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok"))
+        self.assertEqual(len(RedirectTargetHandler.hits), 0)
+
+    def test_ham_enforces_json_content_type_and_blocks_html_svg(self):
+        MockHAHandler.custom_routes["/api/states/sensor.html_canary"] = {
+            "status": 200,
+            "headers": {"Content-Type": "text/html; charset=utf-8"},
+            "body": b"<html><body><script>alert(1)</script></body></html>",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.svg_canary"] = {
+            "status": 200,
+            "headers": {"Content-Type": "image/svg+xml"},
+            "body": b"<svg onload='alert(1)'/>",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.problem_canary"] = {
+            "status": 200,
+            "headers": {"Content-Type": "application/problem+json; charset=utf-8"},
+            "body": json.dumps({"entity_id": "sensor.problem_canary", "state": "ok"}),
+        }
+
+        st_html, hdrs_html, body_html = self._request(
+            self.deck_srv.server_port, "GET", "/ham/api/states/sensor.html_canary"
+        )
+        self.assertEqual(st_html, 502)
+        self.assertNotIn("text/html", hdrs_html.get("Content-Type", "").lower())
+        self.assertEqual(hdrs_html.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertNotIn(b"<script>", body_html)
+
+        st_svg, hdrs_svg, body_svg = self._request(
+            self.deck_srv.server_port, "GET", "/ham/api/states/sensor.svg_canary"
+        )
+        self.assertEqual(st_svg, 502)
+        self.assertEqual(hdrs_svg.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertNotIn(b"<svg", body_svg)
+
+        st_prob, hdrs_prob, body_prob = self._request(
+            self.deck_srv.server_port, "GET", "/ham/api/states/sensor.problem_canary"
+        )
+        self.assertEqual(st_prob, 200)
+        self.assertEqual(hdrs_prob.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(json.loads(body_prob.decode("utf-8"))["state"], "ok")
+
+    def test_ham_caps_oversized_responses_on_success_and_error(self):
+        oversized_payload = b'{"data":"' + (b"A" * deck_server.HA_PROXY_MAX_BYTES) + b'"}'
+        MockHAHandler.custom_routes["/api/states/sensor.oversized_ok"] = {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": oversized_payload,
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.oversized_err"] = {
+            "status": 500,
+            "headers": {"Content-Type": "application/json"},
+            "body": oversized_payload,
+        }
+
+        for path in ("/ham/api/states/sensor.oversized_ok", "/ham/api/states/sensor.oversized_err"):
+            status, headers, body = self._request(self.deck_srv.server_port, "GET", path)
+            self.assertEqual(status, 502, f"Expected 502 for oversized response at {path}, got {status}")
+            self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok"))
+
+    def test_ham_handles_upstream_http_errors_safely(self):
+        MockHAHandler.custom_routes["/api/states/sensor.not_found_text"] = {
+            "status": 404,
+            "headers": {"Content-Type": "text/plain"},
+            "body": b"404: Not Found",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.not_found_empty"] = {
+            "status": 404,
+            "headers": {},
+            "body": b"",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.error_html"] = {
+            "status": 500,
+            "headers": {"Content-Type": "text/html"},
+            "body": b"<h1>Internal Server Error</h1>",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.error_json"] = {
+            "status": 400,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"message": "bad request"}),
+        }
+
+        st1, h1, b1 = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.not_found_text")
+        self.assertEqual(st1, 404)
+        self.assertEqual(h1.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertFalse(json.loads(b1.decode("utf-8")).get("ok"))
+
+        st2, h2, b2 = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.not_found_empty")
+        self.assertEqual(st2, 404)
+        self.assertEqual(h2.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertFalse(json.loads(b2.decode("utf-8")).get("ok"))
+
+        st3, h3, b3 = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.error_html")
+        self.assertEqual(st3, 502)
+        self.assertEqual(h3.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertNotIn(b"<h1>", b3)
+
+        st4, h4, b4 = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.error_json")
+        self.assertEqual(st4, 400)
+        self.assertEqual(h4.get("Content-Type"), "application/json; charset=utf-8")
+        self.assertEqual(json.loads(b4.decode("utf-8")).get("message"), "bad request")
+
+    def test_proof_script_verification_checks(self):
+        """Exact verification assertions from the task specification."""
+        target_url = f"http://127.0.0.1:{self.redirect_srv.server_port}/canary"
+        MockHAHandler.custom_routes["/api/states/sensor.redirect_canary"] = {
+            "status": 302,
+            "headers": {"Location": target_url},
+            "body": b"",
+        }
+        MockHAHandler.custom_routes["/api/states/sensor.html_canary"] = {
+            "status": 200,
+            "headers": {"Content-Type": "text/html; charset=utf-8"},
+            "body": b"<html>canary</html>",
+        }
+
+        # 1. Disallowed path must not be forwarded with HA bearer token
+        st1, _, _ = self._request(self.deck_srv.server_port, "GET", "/ham/api/config")
+        self.assertEqual(st1, 403)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+        # 2. Upstream 302 redirect on an allowlisted path must not be followed
+        st2, _, _ = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.redirect_canary")
+        self.assertEqual(st2, 502)
+        self.assertEqual(len(RedirectTargetHandler.hits), 0)
+
+        # 3. Upstream text/html on an allowlisted path must not be relayed as HTML
+        st3, hdrs3, _ = self._request(self.deck_srv.server_port, "GET", "/ham/api/states/sensor.html_canary")
+        self.assertEqual(st3, 502)
+        self.assertNotIn("text/html", hdrs3.get("Content-Type", "").lower())
 
 
 if __name__ == "__main__":
