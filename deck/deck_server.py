@@ -774,13 +774,56 @@ def geojson_export():
 
 
 
+# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands:
+# (band, n_dl_low, n_dl_high, f_dl_low_mhz, n_offs_dl)
+LTE_EARFCN_BANDS = (
+    ("B1", 0, 599, 2110.0, 0),
+    ("B2", 600, 1199, 1930.0, 600),
+    ("B3", 1200, 1949, 1805.0, 1200),
+    ("B4", 1950, 2399, 2110.0, 1950),
+    ("B5", 2400, 2649, 869.0, 2400),
+    ("B7", 2750, 3449, 2620.0, 2750),
+    ("B8", 3450, 3799, 925.0, 3450),
+    ("B12", 5010, 5179, 729.0, 5010),
+    ("B13", 5180, 5279, 746.0, 5180),
+    ("B14", 5280, 5379, 758.0, 5280),
+    ("B17", 5730, 5849, 734.0, 5730),
+    ("B20", 6150, 6449, 791.0, 6150),
+    ("B25", 8040, 8689, 1930.0, 8040),
+    ("B26", 8690, 9039, 859.0, 8690),
+    ("B28", 9210, 9659, 758.0, 9210),
+    ("B30", 9770, 9869, 2350.0, 9770),
+    ("B38", 37750, 38249, 2570.0, 37750),
+    ("B41", 39650, 41589, 2496.0, 39650),
+    ("B42", 41590, 43589, 3400.0, 41590),
+    ("B43", 43590, 45589, 3600.0, 43590),
+    ("B48", 55240, 56739, 3550.0, 55240),
+    ("B66", 66436, 67335, 2110.0, 66436),
+    ("B71", 68586, 68935, 617.0, 68586),
+)
+
+def earfcn_band(e):
+    if e is None or isinstance(e, bool):
+        return "?"
+    try:
+        ei = int(e)
+    except (TypeError, ValueError):
+        return "?"
+    for band, lo, hi, _fdl, _offs in LTE_EARFCN_BANDS:
+        if lo <= ei <= hi:
+            return band
+    return "?"
+
 def earfcn_mhz(e):
-    if 2000 <= e <= 3419:
-        return 2620.0 + 0.1 * (e - 2000)
-    if 1650 <= e <= 1734:
-        return 1805.0 + 0.1 * (e - 1650)
-    if 9660 <= e <= 9939:
-        return 1930.0 + 0.1 * (e - 9660)
+    if e is None or isinstance(e, bool):
+        return None
+    try:
+        ei = int(e)
+    except (TypeError, ValueError):
+        return None
+    for _band, lo, hi, fdl, offs in LTE_EARFCN_BANDS:
+        if lo <= ei <= hi:
+            return round(fdl + 0.1 * (ei - offs), 1)
     return None
 
 def mib_fp(mib):
@@ -1471,17 +1514,86 @@ class H(BaseHTTPRequestHandler):
             self._send(400, '{"err":"key"}'); return
         c = s2_db()
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+        days = set()
+        cutoff_7d = time.time() - 7 * 86400
         if key.startswith("w:"):
             r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
             if r:
                 out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-            out["hist"].append([round(ts), v])
+        elif key.startswith("L:"):
+            parts = key.split(":")
+            if len(parts) == 3:
+                try:
+                    pci_q = int(parts[1])
+                    earfcn_q = int(parts[2])
+                except ValueError:
+                    pci_q = earfcn_q = None
+                if pci_q is not None and earfcn_q is not None:
+                    first_ts = None
+                    last_ts = None
+                    hits = 0
+                    latest_mib = None
+                    latest_rsrp = None
+                    extra = {}
+                    lte_hist = []
+                    try:
+                        for ts, data in c.execute("SELECT ts,data FROM cells ORDER BY ts ASC"):
+                            try:
+                                arr = json.loads(data)
+                            except Exception:
+                                continue
+                            if not isinstance(arr, list):
+                                continue
+                            for cell in arr:
+                                if not isinstance(cell, dict):
+                                    continue
+                                try:
+                                    cpci = int(cell.get("pci"))
+                                    ce = int(cell.get("earfcn"))
+                                except (TypeError, ValueError):
+                                    continue
+                                if cpci != pci_q or ce != earfcn_q:
+                                    continue
+                                hits += 1
+                                if first_ts is None or ts < first_ts:
+                                    first_ts = ts
+                                if last_ts is None or ts >= last_ts:
+                                    last_ts = ts
+                                if cell.get("mib") is not None:
+                                    latest_mib = cell.get("mib")
+                                rsrp = cell.get("rsrp")
+                                if rsrp is not None:
+                                    latest_rsrp = rsrp
+                                for ek in ("cell_id", "tac", "mcc", "mnc"):
+                                    if cell.get(ek) is not None:
+                                        extra[ek] = cell.get(ek)
+                                lte_hist.append([round(ts), rsrp if rsrp is not None else -45])
+                                if ts > cutoff_7d:
+                                    days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                    except Exception:
+                        pass
+                    if hits > 0:
+                        facts = {
+                            "pci": pci_q,
+                            "earfcn": earfcn_q,
+                            "band": earfcn_band(earfcn_q),
+                            "mhz": earfcn_mhz(earfcn_q),
+                            "first": first_ts,
+                            "last": last_ts,
+                            "hits": hits,
+                            "mib": latest_mib,
+                            "rsrp": latest_rsrp,
+                        }
+                        facts.update(extra)
+                        out["facts"] = facts
+                        out["hist"] = lte_hist[-720:]
+        if not out["hist"]:
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                out["hist"].append([round(ts), v])
         n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
         if n: out["note"] = n[0]
         if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-        days = set()
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, cutoff_7d)):
             days.add(time.strftime("%Y%m%d", time.localtime(ts)))
         out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))

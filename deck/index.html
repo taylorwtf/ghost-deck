@@ -610,7 +610,7 @@ body.sleep .pulse{animation:none}
     <div id="fpProv" class="kv" style="margin-bottom:10px"></div>
     <div id="fbar">
      <span class="tb on" data-l="wifi">WI-FI</span><span class="tb on" data-l="lte">LTE</span><span class="tb on" data-l="evt">EVENTS</span><span class="tb on" data-l="watch">WATCH</span>
-     <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
+     <span class="legend" style="margin-left:16px">X = FREQUENCY (MULTI-BAND 600M-5.9G) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
     <canvas id="field" width="1864" height="1010"></canvas>
@@ -820,9 +820,9 @@ function fit(){var w=innerWidth,h=innerHeight,s=Math.min(w/1920,h/1200);
  var st=$("stage");st.style.transform="scale("+s+")";st.style.transformOrigin="0 0";
  st.style.left=Math.max(0,(w-1920*s)/2)+"px";st.style.top=Math.max(0,(h-1200*s)/2)+"px";}
 addEventListener("resize",fit);fit();
-function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1399,"B3"],[1400,1649,"B5"],[1650,1714,"B8"],[1750,1784,"B20"],[1850,1919,"B28"],[1950,1999,"B25"],[2000,2149,"B7"],[2150,2179,"B13"],[2180,2249,"B14"],[2250,2299,"B12"],[2300,2399,"B17"],[2600,2649,"B38"],[2650,2729,"B41"],[2730,2849,"B42"],[2850,2919,"B43"],[2920,3019,"B48"]];
+function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1949,"B3"],[1950,2399,"B4"],[2400,2649,"B5"],[2750,3449,"B7"],[3450,3799,"B8"],[5010,5179,"B12"],[5180,5279,"B13"],[5280,5379,"B14"],[5730,5849,"B17"],[6150,6449,"B20"],[8040,8689,"B25"],[8690,9039,"B26"],[9210,9659,"B28"],[9770,9869,"B30"],[37750,38249,"B38"],[39650,41589,"B41"],[41590,43589,"B42"],[43590,45589,"B43"],[55240,56739,"B48"],[66436,67335,"B66"],[68586,68935,"B71"]];
  for(var i=0;i<r.length;i++)if(e>=r[i][0]&&e<=r[i][1])return r[i][2];return "?";}
-function bandFreq(band,e){var t={B1:[0,2110,55],B2:[600,1930,45],B3:[1200,1805,35],B4:[1300,1710,20],B5:[1400,869,25],B7:[2000,2620,65],B8:[2500,925,35],B12:[2300,729,30],B13:[2150,777,28],B14:[2180,788,28],B17:[2560,704,30],B20:[2400,791,30],B25:[2250,1900,45],B28:[2700,758,30],B66:[1250,2110,35],B71:[3150,703,40]};
+function bandFreq(band,e){var t={B1:[0,2110,190],B2:[600,1930,80],B3:[1200,1805,95],B4:[1950,2110,400],B5:[2400,869,45],B7:[2750,2620,120],B8:[3450,925,45],B12:[5010,729,30],B13:[5180,746,-31],B14:[5280,758,-30],B17:[5730,734,30],B20:[6150,791,-41],B25:[8040,1930,80],B26:[8690,859,45],B28:[9210,758,55],B30:[9770,2350,45],B38:[37750,2570,0],B41:[39650,2496,0],B42:[41590,3400,0],B43:[43590,3600,0],B48:[55240,3550,0],B66:[66436,2110,400],B71:[68586,617,-46]};
  var v=t[band];if(!v||e==null)return null;
  var fd=v[1]+0.1*(e-v[0]);return {dl:fd.toFixed(1),ul:(fd-v[2]).toFixed(1)};}
 function normContacts(){var out=[],i,s=M.state||{};
@@ -1589,8 +1589,14 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   DW=d;var f=d.facts||{};var rows=[["KEY",d.key]];
   if(f.ssid!==undefined)rows.push(["SSID",f.ssid||"<hidden>"]);
   if(f.bssid)rows.push(["BSSID",f.bssid]);
-  if(f.mhz)rows.push(["FREQ",f.mhz+" MHz  ch"+(f.chan||"?")]);
+  if(f.pci!==undefined&&f.pci!==null)rows.push(["PCI",f.pci]);
+  if(f.earfcn!==undefined&&f.earfcn!==null)rows.push(["EARFCN",f.earfcn]);
+  if(f.band)rows.push(["BAND",f.band]);
+  if(f.mhz)rows.push(["FREQ",f.chan!==undefined?(f.mhz+" MHz  ch"+(f.chan||"?")):(f.mhz+" MHz")]);
   if(f.rssi!==undefined&&f.rssi!==null)rows.push(["RSSI",f.rssi+" dBm"]);
+  if(f.rsrp!==undefined&&f.rsrp!==null)rows.push(["RSRP",f.rsrp+" dBm"]);
+  if(f.mib!==undefined){var mb=f.mib?(typeof f.mib==="object"?("dl-BW "+(f.mib.dl_bw||"?")+" / PHICH "+(f.mib.phich||"?")):String(f.mib)):"none";rows.push(["MIB",mb]);}
+  if(f.hits!==undefined&&f.hits!==null)rows.push(["HITS",f.hits]);
   if(f.cipher&&f.cipher!=="?")rows.push(["CIPHER",f.cipher]);
   if(f.cell_id!==undefined&&f.cell_id!==null)rows.push(["CELL ID",f.cell_id]);
   if(f.tac!==undefined&&f.tac!==null)rows.push(["TAC",f.tac]);
@@ -1603,7 +1609,8 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
    rows.push(["DWELL 24h",ik.dwell_h+" h active"]);
    rows.push(["CLOSEST",ik.close+" dBm ("+ago(Date.now()/1000-ik.close_ago)+" ago)"]);}
   var h="";for(var i=0;i<rows.length;i++)h+='<div class="k">'+esc(rows[i][0])+'</div><div class="v">'+esc(rows[i][1])+'</div>';
-  $("dwT").textContent=String(f.ssid||f.bssid||d.key).toUpperCase();
+  var title=f.ssid||f.bssid||(f.pci!==undefined&&f.pci!==null?("PCI "+f.pci+(f.band?" ("+f.band+")":"")):d.key);
+  $("dwT").textContent=String(title).toUpperCase();
   $("dwB").innerHTML='<div class="kv">'+h+'</div>';
   $("dwN").value=d.note||"";
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
@@ -1615,7 +1622,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var 
  var mn=-110,mx=-30,i,p0=null;x.strokeStyle="#FF4F00";x.beginPath();
  for(i=0;i<pts.length;i++){var px=20+(820*i/(pts.length-1));
   var v=Math.max(mn,Math.min(mx,pts[i][1]));var py=148-(120*(v-mn)/(mx-mn));
-  p0?x.lineTo(px,py):x.moveTo(px,py);}
+  i?x.lineTo(px,py):x.moveTo(px,py);}
  x.stroke();
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
@@ -1704,14 +1711,15 @@ if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
 var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
-var F0=2400,F1=6000,FW=1864,FH=1010;
-var FSEG=[[2400,2485,0,0.38],[2485,5150,0.38,0.55],[5150,5900,0.55,1.0]];
-function fX(m){for(var i=0;i<3;i++){var g=FSEG[i];
- if(m>=g[0]&&m<=g[1])return (g[2]+(m-g[0])/(g[1]-g[0])*(g[3]-g[2]))*FW;}
- return m<2400?0:FW;}
-function fInv(x){var fx=x/FW;for(var i=0;i<3;i++){var g=FSEG[i];
+var F0=600,F1=5900,FW=1864,FH=1010;
+var FSEG=[[600,960,0,0.14],[1700,2399,0.14,0.28],[2400,2485,0.28,0.56],[2485,5150,0.56,0.68],[5150,5900,0.68,1.0]];
+function fX(m){for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
+ if(m>=g[0]&&m<=g[1])return (g[2]+(m-g[0])/(g[1]-g[0])*(g[3]-g[2]))*FW;
+ if(m<g[0])return (i===0?0:FSEG[i-1][3])*FW;}
+ return FW;}
+function fInv(x){var fx=Math.max(0,Math.min(1,x/FW));for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
  if(fx>=g[2]&&fx<=g[3])return g[0]+(fx-g[2])/(g[3]-g[2])*(g[1]-g[0]);}
- return 0;}
+ return FSEG[0][0];}
 function fY(mi){return (F.mins-1-mi+0.5)/F.mins*FH;}
 function fColor(v,a){var t=(v+100)/70;if(t<0)t=0;if(t>1)t=1;
  var r=45+181*t,g=204-177*t,b=211-90*t;
@@ -1720,12 +1728,12 @@ function lastMi(row){for(var mi=row.length-1;mi>=0;mi--)if(row.charCodeAt(mi)!==
 function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.width=FW;oc.height=FH;
  var x=oc.getContext("2d");x.fillStyle="#05070f";x.fillRect(0,0,FW,FH);
  var i,gx;
- var FT=[2412,2437,2462,2620,5180,5500,5785,5885];
+ var FT=[700,850,1800,2110,2412,2437,2462,2620,3550,5180,5500,5785,5885];
  for(i=0;i<FT.length;i++){gx=fX(FT[i]);x.strokeStyle="#232838";x.globalAlpha=.6;
   x.beginPath();x.moveTo(gx,20);x.lineTo(gx,FH);x.stroke();x.globalAlpha=1;
   x.fillStyle="#b6bcc9";x.font="bold 12px monospace";
   var lb=FT[i]<3000?(FT[i]+""):((FT[i]/1000).toFixed(2)+"G");
-  x.fillText(lb,gx+3,15);}
+  x.fillText(lb,Math.min(gx+3,FW-44),15);}
  var mm,gy;
  for(mm=0;mm<=F.mins;mm+=120){gy=(F.mins-mm)/F.mins*FH;if(gy<8)gy=8;
   if(mm>0){x.strokeStyle="#1a1f2c";x.beginPath();x.moveTo(0,gy);x.lineTo(FW,gy);x.stroke();}
@@ -1790,7 +1798,7 @@ function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte")buildField();};})(bs[i]);})();
+  if(k==="wifi"||k==="lte"||k==="evt")buildField();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
