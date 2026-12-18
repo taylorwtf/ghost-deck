@@ -783,6 +783,36 @@ def earfcn_mhz(e):
         return 1930.0 + 0.1 * (e - 9660)
     return None
 
+def earfcn_band(e):
+    if e is None:
+        return None
+    for lo, hi, b in (
+        (0, 599, "B1"),
+        (600, 1199, "B2"),
+        (1200, 1949, "B3"),
+        (1950, 2399, "B4"),
+        (2400, 2649, "B5"),
+        (2750, 3449, "B7"),
+        (3450, 3799, "B8"),
+        (5010, 5179, "B12"),
+        (5180, 5279, "B13"),
+        (5280, 5379, "B14"),
+        (5730, 5849, "B17"),
+        (6150, 6449, "B20"),
+        (8040, 8689, "B25"),
+        (8690, 9039, "B26"),
+        (9210, 9659, "B28"),
+        (9660, 9939, "B2"),
+        (37750, 38249, "B38"),
+        (39650, 41589, "B41"),
+        (55240, 56739, "B48"),
+        (66436, 67335, "B66"),
+        (68586, 68935, "B71"),
+    ):
+        if lo <= e <= hi:
+            return b
+    return "?"
+
 def mib_fp(mib):
     if not mib:
         return ""
@@ -1466,24 +1496,110 @@ class H(BaseHTTPRequestHandler):
     def contact_api(self):
         import urllib.parse
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        key = (q.get("key") or [""])[0]
+        key = (q.get("key") or q.get("k") or [""])[0]
         if not key:
             self._send(400, '{"err":"key"}'); return
         c = s2_db()
-        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        if key.startswith("w:"):
-            r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
-            if r:
-                out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-            out["hist"].append([round(ts), v])
-        n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-        if n: out["note"] = n[0]
-        if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-        days = set()
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-            days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-        out["active_days_7d"] = len(days)
+        try:
+            out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+            days = set()
+            t7 = time.time() - 7 * 86400
+            if key.startswith("w:"):
+                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                if r:
+                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            elif key.startswith("L:"):
+                parts = key.split(":")
+                if len(parts) == 3 and parts[1] != "" and parts[2] != "":
+                    pci_s, earfcn_s = parts[1], parts[2]
+                    pci_v = int(pci_s) if pci_s.isdigit() else pci_s
+                    earfcn_v = int(earfcn_s) if earfcn_s.isdigit() else earfcn_s
+                    first_ts = None
+                    last_ts = None
+                    obs_n = 0
+                    latest_cell = None
+                    lte_hist = []
+                    for ts, data in c.execute("SELECT ts,data FROM cells ORDER BY ts ASC"):
+                        try:
+                            parsed = json.loads(data)
+                        except Exception:
+                            continue
+                        if isinstance(parsed, list):
+                            arr = parsed
+                        elif isinstance(parsed, dict):
+                            arr = parsed.get("cells") if isinstance(parsed.get("cells"), list) else [parsed]
+                        else:
+                            continue
+                        for cell in arr:
+                            if not isinstance(cell, dict):
+                                continue
+                            if str(cell.get("pci")) != pci_s or str(cell.get("earfcn")) != earfcn_s:
+                                continue
+                            obs_n += 1
+                            if first_ts is None:
+                                first_ts = ts
+                            last_ts = ts
+                            latest_cell = cell
+                            v = cell.get("rssi")
+                            if v is None:
+                                v = cell.get("rsrp")
+                            if v is None:
+                                v = cell.get("dbm")
+                            if v is None:
+                                v = -45
+                            lte_hist.append([round(ts), v])
+                            if ts > t7:
+                                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                    if obs_n > 0:
+                        mhz = earfcn_mhz(earfcn_v) if isinstance(earfcn_v, int) else None
+                        band = earfcn_band(earfcn_v) if isinstance(earfcn_v, int) else None
+                        rssi_val = None
+                        for rk in ("rssi", "rsrp", "dbm"):
+                            if latest_cell.get(rk) is not None:
+                                rssi_val = latest_cell.get(rk)
+                                break
+                        facts = {
+                            "pci": pci_v,
+                            "earfcn": earfcn_v,
+                            "band": band,
+                            "mhz": round(mhz, 1) if mhz is not None else None,
+                            "rssi": rssi_val,
+                            "cell_id": latest_cell.get("cell_id"),
+                            "tac": latest_cell.get("tac"),
+                            "mcc": latest_cell.get("mcc"),
+                            "mnc": latest_cell.get("mnc"),
+                            "first": first_ts,
+                            "last": last_ts,
+                            "obs": obs_n,
+                        }
+                        if facts["cell_id"] is None or facts["tac"] is None:
+                            try:
+                                sr = c.execute(
+                                    "SELECT data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 1",
+                                    (pci_v,),
+                                ).fetchone()
+                                if sr and sr[0]:
+                                    sj = json.loads(sr[0])
+                                    if isinstance(sj, dict):
+                                        for fld in ("cell_id", "tac", "mcc", "mnc"):
+                                            if facts.get(fld) is None and sj.get(fld) is not None:
+                                                facts[fld] = sj.get(fld)
+                            except Exception:
+                                pass
+                        out["facts"] = facts
+                        if lte_hist:
+                            out["hist"] = lte_hist[-720:][::-1]
+            rssi_rows = [[round(ts), v] for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,))]
+            if rssi_rows:
+                out["hist"] = rssi_rows
+            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+            if n: out["note"] = n[0]
+            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, t7)):
+                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+            out["active_days_7d"] = len(days)
+        finally:
+            c.close()
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
