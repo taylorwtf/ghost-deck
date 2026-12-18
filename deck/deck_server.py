@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, logging, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+LOGGER = logging.getLogger("deck_server")
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -1144,6 +1146,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_json_error(self, code, message, key="error"):
+        self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
         import mimetypes
         if not os.path.isfile(fp):
@@ -1381,8 +1385,9 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/stage2":
             try:
                 self._send(200, json.dumps(s2_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/exports":
             try:
                 base = "/data/adb/edge-core/export"
@@ -1397,8 +1402,9 @@ class H(BaseHTTPRequestHandler):
                         pass
                     out.append({"dir": d, "tables": m})
                 self._send(200, json.dumps({"exports": out[:20]}))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/exportfile"):
             try:
                 q = parse_qs(urlparse(self.path).query)
@@ -1420,20 +1426,23 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
@@ -1468,7 +1477,7 @@ class H(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         key = (q.get("key") or [""])[0]
         if not key:
-            self._send(400, '{"err":"key"}'); return
+            self._send_json_error(400, "key", key="err"); return
         c = s2_db()
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         if key.startswith("w:"):
