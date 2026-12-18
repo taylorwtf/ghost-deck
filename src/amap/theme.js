@@ -2,6 +2,26 @@ import { DEFAULT_ORIGIN_PLACEHOLDER } from "./config.js";
 
 export const SVGNS = "http://www.w3.org/2000/svg";
 
+export const escHtml = (v) =>
+  (v == null ? "" : String(v)).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[ch]));
+
+export const safeImageUrl = (u) => {
+  if (typeof u !== "string") return null;
+  const s = u.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null;
+  if (/^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=+-]+)*,/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(s)) return s;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
+  return null;
+};
+
 export const P = {
   bg: "#05070B",
   stage: "#0B1220",
@@ -45,7 +65,7 @@ export const ICON = {
 
 export const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
- font:13px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;letter-spacing:.02em;
+ font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}

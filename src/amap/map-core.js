@@ -1,6 +1,6 @@
 import { ANIMS, SWATCHES, hex, hsHex, rgbToHs } from "./animations.js";
 import { normalizeConfig } from "./config.js";
-import { HINT_EDIT, HINT_LIVE, ICON, P, STYLE, SVGNS, buildSkeleton } from "./theme.js";
+import { HINT_EDIT, HINT_LIVE, ICON, P, STYLE, SVGNS, buildSkeleton, escHtml, safeImageUrl } from "./theme.js";
 
 export class MapCore {
   constructor(root, opts) {
@@ -12,6 +12,8 @@ export class MapCore {
     this.voiceUrl = this.config.voiceUrl;
     this.EDIT = false;
     this.states = {};
+    this._prevSigs = null;
+    this._roomEls = {};
     this.L = JSON.parse(JSON.stringify(this.defaultLayout));
     this.ha = null;
     this.anims = new Map();
@@ -101,13 +103,24 @@ export class MapCore {
     this._vState = "offline";
     const b = this.el("#bHermes");
     if (!b) return;
+    const hico = b.querySelector(".hico");
+    if (hico) {
+      const safeArt = safeImageUrl(localStorage.getItem("amap_icon"));
+      hico.textContent = "";
+      if (safeArt) {
+        const img = document.createElement("img");
+        img.src = safeArt;
+        img.alt = "";
+        hico.appendChild(img);
+      } else {
+        hico.textContent = "\u25C7";
+      }
+    }
     if (!this.voiceUrl) {
       b.classList.add("hide");
       return;
     }
     b.classList.remove("hide");
-    const art = localStorage.getItem("amap_icon");
-    b.querySelector(".hico").innerHTML = art ? '<img src="' + art + '" alt="">' : "\u25C7";
     b.onclick = () =>
       fetch(this.voiceUrl + "/hold", {
         method: "POST",
@@ -153,14 +166,96 @@ export class MapCore {
   }
 
   /* ---------- state ---------- */
+  _stateSig(id, s) {
+    if (!s) return "";
+    const a = s.attributes || {};
+    if (id === "sun.sun" || id === "sensor.sun_next_dusk" || id === "todo.shopping_list" || id.startsWith("person.")) {
+      return String(s.state || "");
+    }
+    if (id === "weather.home") {
+      return [
+        s.state || "",
+        a.temperature != null ? a.temperature : "",
+        a.temperature_unit || "",
+        a.humidity != null ? a.humidity : "",
+        a.wind_speed != null ? a.wind_speed : "",
+        a.wind_speed_unit || ""
+      ].join("|");
+    }
+    if (id.startsWith("light.") || id.startsWith("switch.")) {
+      return JSON.stringify([
+        s.state || "",
+        a.friendly_name || "",
+        a.brightness != null ? a.brightness : null,
+        a.color_temp_kelvin != null ? a.color_temp_kelvin : null,
+        a.color_temp != null ? a.color_temp : null,
+        a.supported_color_modes || null,
+        a.hs_color || null,
+        a.rgb_color || null,
+        a.hs || null,
+        a.reachable !== undefined ? a.reachable : null,
+        a.available !== undefined ? a.available : null,
+        a.suggested_area || "",
+        a.area_id || ""
+      ]);
+    }
+    return null;
+  }
+
+  _syncStateSig(id) {
+    if (!this._prevSigs || !id) return;
+    const sig = this._stateSig(id, this.states[id]);
+    if (sig !== null) this._prevSigs[id] = sig;
+  }
+
   setStates(states) {
+    const prevSigs = this._prevSigs;
+    const firstLoad = !prevSigs;
+    const nextSigs = {};
+    const keys = Object.keys(states || {});
+    for (let i = 0; i < keys.length; i++) {
+      const id = keys[i];
+      const sig = this._stateSig(id, states[id]);
+      if (sig !== null) nextSigs[id] = sig;
+    }
+    let lightsChanged = firstLoad;
+    let chipsChanged = firstLoad;
+    let sunChanged = firstLoad;
+    if (!firstLoad) {
+      const allKeys = {};
+      const prevKeys = Object.keys(prevSigs);
+      for (let i = 0; i < prevKeys.length; i++) allKeys[prevKeys[i]] = true;
+      const nextKeys = Object.keys(nextSigs);
+      for (let i = 0; i < nextKeys.length; i++) allKeys[nextKeys[i]] = true;
+      const union = Object.keys(allKeys);
+      for (let i = 0; i < union.length; i++) {
+        const id = union[i];
+        if (prevSigs[id] === nextSigs[id]) continue;
+        if (id === "sun.sun") sunChanged = true;
+        else if (id.startsWith("light.") || id.startsWith("switch.")) lightsChanged = true;
+        else chipsChanged = true;
+      }
+    }
     this.states = states;
     this.statesLoaded = true;
-    this.mergeEntities();
-    const sun = this.states["sun.sun"];
-    if (sun) this.setDay(sun.state === "above_horizon");
+    this._prevSigs = nextSigs;
+    if (lightsChanged) {
+      this.mergeEntities();
+    }
+    if (sunChanged) {
+      const sun = this.states["sun.sun"];
+      if (sun) this.setDay(sun.state === "above_horizon");
+    }
     if (this._animsPending) this.restoreAnims();
-    this.paint();
+    if (!firstLoad && !lightsChanged && !chipsChanged) return;
+    if (lightsChanged) {
+      this.paintLamps();
+      this.paintRoomsDynamic();
+      this.paintTray();
+      this.paintChips();
+    } else if (chipsChanged) {
+      this.paintChips();
+    }
   }
 
   live(e) {
@@ -616,18 +711,27 @@ export class MapCore {
   }
 
   paint() {
+    this.paintStatic();
+    this.paintDynamic();
+  }
+
+  paintStatic() {
     this.paintGrid();
-    this.paintRooms();
+    this.paintRoomsStatic();
     this.paintFurn();
     this.paintDoors();
+    this.paintScenes();
+  }
+
+  paintDynamic() {
+    this.paintRoomsDynamic();
     this.paintLamps();
     this.paintTray();
-    this.paintScenes();
     this.paintChips();
   }
 
   roomColor(r) {
-    return P.rooms[r.id] || "#3E5468";
+    return r && Object.prototype.hasOwnProperty.call(P.rooms, r.id) ? P.rooms[r.id] : "#3E5468";
   }
 
   roomBlend(rid) {
@@ -699,8 +803,14 @@ export class MapCore {
   }
 
   paintRooms() {
+    this.paintRoomsStatic();
+    this.paintRoomsDynamic();
+  }
+
+  paintRoomsStatic() {
     const g = this.gRooms;
     g.innerHTML = "";
+    this._roomEls = {};
     Array.from(this.gDefs.childNodes).forEach((n) => {
       if (n.id && n.id.startsWith("clip-")) this.gDefs.removeChild(n);
     });
@@ -710,56 +820,39 @@ export class MapCore {
       this.gDefs.appendChild(cp);
     });
     this.L.rooms.forEach((r) => {
-      const tot = this.roomLights(r.id);
-      const lit = tot.filter((l) => this.isOn(l.e));
-      const unreach = tot.filter((l) => this.unreachable(l.e));
       const pts = r.p.map((p) => p.join(",")).join(" ");
-      g.appendChild(
-        this.el0("polygon", {
-          points: pts,
-          class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
-          fill: this.roomColor(r),
-          stroke: this.roomColor(r),
-          "data-room": r.id
-        })
-      );
+      const poly = this.el0("polygon", {
+        points: pts,
+        class: "room" + (this.EDIT && this.selected === r.id ? " sel" : ""),
+        fill: this.roomColor(r),
+        stroke: this.roomColor(r),
+        "data-room": r.id
+      });
+      g.appendChild(poly);
       g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
-      const gi = lit.length ? this.roomBlend(r.id) : null;
-      if (gi) {
-        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
-        g.appendChild(
-          this.el0("polygon", {
-            points: pts,
-            class: "gi",
-            fill: gi,
-            opacity: (0.05 + 0.1 * avgB).toFixed(3)
-          })
-        );
-      }
+      const gi = this.el0("polygon", {
+        points: pts,
+        class: "gi",
+        display: "none"
+      });
+      g.appendChild(gi);
       const c = this.centroid(r.p);
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
       const t = this.el0("text", {
         x: c.x,
         y: c.y - 6,
-        class: "roomlab" + (lit.length ? " lit" : ""),
+        class: "roomlab",
         "text-anchor": "middle"
       });
       t.textContent = r.name;
       const s = this.el0("text", {
         x: c.x,
         y: c.y + 18,
-        class: "roomstat" + (lit.length ? " lit" : ""),
+        class: "roomstat",
         "text-anchor": "middle"
       });
-      s.textContent = this.EDIT
-        ? tot.length + " lamps"
-        : lit.length
-          ? lit.length + "/" + tot.length + " \xB7 " + avg + "%"
-          : unreach.length && unreach.length === tot.length
-            ? tot.length + " no link"
-            : "0/" + tot.length;
       g.appendChild(t);
       g.appendChild(s);
+      this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
     });
     if (this.EDIT) {
       const ge = this.gEdit;
@@ -780,6 +873,48 @@ export class MapCore {
     } else {
       this.gEdit.innerHTML = "";
     }
+  }
+
+  paintRoomsDynamic() {
+    if (!this._roomEls) this._roomEls = {};
+    for (let i = 0; i < this.L.rooms.length; i++) {
+      if (!this._roomEls[this.L.rooms[i].id]) {
+        this.paintRoomsStatic();
+        break;
+      }
+    }
+    this.L.rooms.forEach((r) => {
+      const els = this._roomEls[r.id];
+      if (!els) return;
+      const tot = this.roomLights(r.id);
+      const lit = tot.filter((l) => this.isOn(l.e));
+      const unreach = tot.filter((l) => this.unreachable(l.e));
+      const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
+      if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
+      const gi = lit.length ? this.roomBlend(r.id) : null;
+      if (gi) {
+        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
+        const op = (0.05 + 0.1 * avgB).toFixed(3);
+        if (els.gi.getAttribute("fill") !== gi) els.gi.setAttribute("fill", gi);
+        if (els.gi.getAttribute("opacity") !== op) els.gi.setAttribute("opacity", op);
+        if (els.gi.getAttribute("display") !== null) els.gi.removeAttribute("display");
+      } else {
+        if (els.gi.getAttribute("display") !== "none") els.gi.setAttribute("display", "none");
+      }
+      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      const labCls = "roomlab" + (lit.length ? " lit" : "");
+      if (els.lab.getAttribute("class") !== labCls) els.lab.setAttribute("class", labCls);
+      const statCls = "roomstat" + (lit.length ? " lit" : "");
+      if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
+      const statTxt = this.EDIT
+        ? tot.length + " lamps"
+        : lit.length
+          ? lit.length + "/" + tot.length + " \xB7 " + avg + "%"
+          : unreach.length && unreach.length === tot.length
+            ? tot.length + " no link"
+            : "0/" + tot.length;
+      if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+    });
   }
 
   paintFurn() {
@@ -983,9 +1118,10 @@ export class MapCore {
     });
   }
 
-  paintEntity() {
+  paintEntity(e) {
+    this._syncStateSig(e);
     this.paintLamps();
-    this.paintRooms();
+    this.paintRoomsDynamic();
   }
 
   paintTray() {
@@ -1013,13 +1149,30 @@ export class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML =
-          `<span class="sw ${on ? "on" : ""}"${
-            on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""
-          }></span><span class="nm">${this.nameFor(l.e)}</span><span class="sub" style="${
-            ur ? "color:" + P.lamp : ""
-          }">${ur ? "no link" : on ? b + "%" : "off"}</span>` +
-          (on ? `<span class="lvl" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
+        const sw = document.createElement("span");
+        sw.className = "sw" + (on ? " on" : "");
+        if (on) {
+          const col = c || P.lamp;
+          sw.style.background = col;
+          sw.style.boxShadow = "0 0 9px " + col;
+        }
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = this.nameFor(l.e);
+        const sub = document.createElement("span");
+        sub.className = "sub";
+        if (ur) sub.style.color = P.lamp;
+        sub.textContent = ur ? "no link" : on ? b + "%" : "off";
+        d.appendChild(sw);
+        d.appendChild(nm);
+        d.appendChild(sub);
+        if (on) {
+          const lvl = document.createElement("span");
+          lvl.className = "lvl";
+          lvl.style.width = b + "%";
+          lvl.style.background = c || P.lamp;
+          d.appendChild(lvl);
+        }
         tray.appendChild(d);
       });
     });
@@ -1031,7 +1184,10 @@ export class MapCore {
     (this.L.scenes || []).forEach((sc) => {
       const b = document.createElement("button");
       b.className = "scene";
-      b.innerHTML = (sc.name === "Goodnight" ? ICON.moon : ICON.film) + "<span>" + sc.name + "</span>";
+      b.innerHTML = sc.name === "Goodnight" ? ICON.moon : ICON.film;
+      const lbl = document.createElement("span");
+      lbl.textContent = sc.name == null ? "" : String(sc.name);
+      b.appendChild(lbl);
       b.onclick = () => this.runScene(sc);
       box.appendChild(b);
     });
@@ -1046,33 +1202,57 @@ export class MapCore {
   }
 
   paintChips() {
-    if (!this.el("#chips")) return;
-    const out = [];
-    out.push(`<span class="clk">${this.clockText || ""}</span>`);
+    const chips = this.el("#chips");
+    if (!chips) return;
+    chips.textContent = "";
+    const addChip = (cls, parts) => {
+      const sp = document.createElement("span");
+      if (cls) sp.className = cls;
+      parts.forEach((p) => {
+        if (typeof p === "string") {
+          sp.appendChild(document.createTextNode(p));
+        } else if (p && p.b != null) {
+          const b = document.createElement("b");
+          b.textContent = String(p.b);
+          sp.appendChild(b);
+        }
+      });
+      chips.appendChild(sp);
+    };
+    addChip("clk", [this.clockText || ""]);
     const w = this.states["weather.home"];
     if (w && w.state && !w.state.startsWith("unavailable")) {
       const a = w.attributes || {};
-      const bits = [`${w.state} <b>${Math.round(a.temperature)}${a.temperature_unit || ""}</b>`];
-      if (a.humidity != null) bits.push(`hm <b>${Math.round(a.humidity)}%</b>`);
-      if (a.wind_speed != null) bits.push(`wind <b>${Math.round(a.wind_speed)}${a.wind_speed_unit || ""}</b>`);
-      out.push(`<span>${bits.join(" \xB7 ")}</span>`);
+      const parts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
+      if (a.humidity != null) parts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
+      if (a.wind_speed != null) parts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      addChip("", parts);
     }
     const dusk = this.hmOf("sensor.sun_next_dusk");
-    if (dusk) out.push(`<span>dusk <b>${dusk}</b></span>`);
+    if (dusk) addChip("", ["dusk ", { b: dusk }]);
     const list = this.states["todo.shopping_list"];
     if (list && /^\d+$/.test(list.state) && list.state !== "0") {
-      out.push(`<span>list <b>${list.state}</b></span>`);
+      addChip("", ["list ", { b: list.state }]);
     }
     const home = Object.keys(this.states)
       .filter((k) => k.startsWith("person."))
       .filter((k) => this.states[k].state === "home").length;
-    if (home) out.push(`<span><b>${home}</b> home</span>`);
+    if (home) addChip("", [{ b: home }, " home"]);
     const on = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e)).length;
-    out.push(`<span><b>${on}</b>/${this.L.lights.length} lights</span>`);
+    addChip("", [{ b: on }, "/" + this.L.lights.length + " lights"]);
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (ur) out.push(`<span class="warn">${ur} no link</span>`);
-    if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
-    this.el("#chips").innerHTML = out.join("");
+    if (ur) addChip("warn", [ur + " no link"]);
+    if (this.connWarn) addChip("warn", [this.connLabel == null ? "" : String(this.connLabel)]);
+  }
+
+  setHint(boldText, boldColor, restText) {
+    const hint = this.el("#hint");
+    hint.textContent = "";
+    const b = document.createElement("b");
+    b.style.color = boldColor;
+    b.textContent = boldText == null ? "" : String(boldText);
+    hint.appendChild(b);
+    hint.appendChild(document.createTextNode(restText == null ? "" : String(restText)));
   }
 
   toast(t, bad) {
@@ -1179,9 +1359,11 @@ export class MapCore {
         l.y = Math.round(w.y / g) * g;
         this.paintLamps();
         const r = this.roomAt(l.x, l.y);
-        this.el("#hint").innerHTML =
-          `<b style="color:${P.ui}">${this.nameFor(a.e)}</b> ${l.x}, ${l.y} \xB7 ` +
-          (r ? r.name : "outside every room \u2014 will show as unplaced");
+        this.setHint(
+          this.nameFor(a.e),
+          P.ui,
+          ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced")
+        );
         return;
       }
       if (a.mode === "bright") {
@@ -1331,10 +1513,13 @@ export class MapCore {
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
     this.paint();
-    this.el("#hint").innerHTML =
-      `<b style="color:${P.ui}">${x}, ${y}</b> \xB7 grid ${g} \xB7 ` +
-      (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") +
-      (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform");
+    this.setHint(
+      `${x}, ${y}`,
+      P.ui,
+      ` \xB7 grid ${g} \xB7 ` +
+        (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") +
+        (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform")
+    );
   }
 
   refLimits(refs, touched, g) {
@@ -1392,14 +1577,14 @@ export class MapCore {
     const C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", ((pct / 100) * C).toFixed(1) + " " + C.toFixed(1));
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.el("#hint").innerHTML = `<b style="color:${P.lamp}">${this.nameFor(e)} ${pct}%</b> \xB7 release to apply`;
+    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
 
   endRing(e) {
     const pct = this.ringPct;
     this.ringOn = false;
     this.ringPct = null;
-    this.paint();
+    this.paintLamps();
     this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
@@ -1417,9 +1602,9 @@ export class MapCore {
     const on = this.isOn(e);
     const b = this.brightness(e) || 100;
     const col = this.canColor(e);
-    s.innerHTML = `<div class="hd"><b>${this.nameFor(e)}</b><span>${
+    s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(
       this.roomFor(e) ? this.roomFor(e).name : "unplaced"
-    } \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
+    )} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${
         on ? b : 0
       }%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
@@ -1494,7 +1679,7 @@ export class MapCore {
     const lit = ls.filter((l) => this.isOn(l.e));
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
-    s.innerHTML = `<div class="hd"><b>${r.name}</b><span>${lit.length}/${ls.length} on</span></div>
+    s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
       <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${
       avg ? avg + "%" : "\u2014"
     }</div></div>
@@ -1503,7 +1688,7 @@ export class MapCore {
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
-        ${ls.map((l) => this.nameFor(l.e)).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+        ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -1695,9 +1880,11 @@ export class MapCore {
           l.y = Math.round(w.y / this.grid()) * this.grid();
           this.paintLamps();
           const r = this.roomAt(l.x, l.y);
-          this.el("#hint").innerHTML =
-            `<b style="color:${P.ui}">${this.nameFor(l.e)}</b> ${l.x}, ${l.y} \xB7 ` +
-            (r ? r.name : "outside every room \u2014 will show as unplaced");
+          this.setHint(
+            this.nameFor(l.e),
+            P.ui,
+            ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced")
+          );
         }
       };
       const up = () => {
@@ -1730,23 +1917,30 @@ export class MapCore {
     this.L.rooms.forEach((r) => {
       const d = document.createElement("div");
       d.className = "item";
-      d.innerHTML = `<span class="sw" style="background:${this.roomColor(r)}"></span>
-        <input style="flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit" value="${r.name.replace(
-        /"/g,
-        "&quot;"
-      )}">
-        <button data-del="${r.id}" title="Delete room">\u2715</button>`;
-      d.querySelector("input").addEventListener("change", (ev) => {
+      const sw = document.createElement("span");
+      sw.className = "sw";
+      sw.style.background = this.roomColor(r);
+      const inp = document.createElement("input");
+      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
+      inp.value = r.name == null ? "" : String(r.name);
+      inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
         this.paint();
       });
-      d.querySelector("[data-del]").addEventListener("click", () => {
+      const del = document.createElement("button");
+      del.setAttribute("data-del", r.id == null ? "" : String(r.id));
+      del.title = "Delete room";
+      del.textContent = "\u2715";
+      del.addEventListener("click", () => {
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((x) => x.id !== r.id);
         this.save();
         this.paint();
       });
+      d.appendChild(sw);
+      d.appendChild(inp);
+      d.appendChild(del);
       tray.appendChild(d);
     });
     const groups = {};
@@ -1768,15 +1962,24 @@ export class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML = `<span class="sw ${this.isOn(l.e) ? "on" : ""}"></span><span class="nm">${this.nameFor(
-          l.e
-        )}</span><button data-rm="${l.e}" title="Remove from map">\u2715</button>`;
-        d.querySelector("[data-rm]").onclick = () => {
+        const sw = document.createElement("span");
+        sw.className = "sw" + (this.isOn(l.e) ? " on" : "");
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = this.nameFor(l.e);
+        const rm = document.createElement("button");
+        rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
+        rm.title = "Remove from map";
+        rm.textContent = "\u2715";
+        rm.onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           this.save();
           this.paint();
         };
+        d.appendChild(sw);
+        d.appendChild(nm);
+        d.appendChild(rm);
         tray.appendChild(d);
       });
     });

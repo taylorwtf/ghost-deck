@@ -1,0 +1,669 @@
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+
+import deck_server
+
+
+def build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204, weather_temp=72):
+    """Fixed synthetic HA state fixture: 17 mapped lights, 4 status entities, 2 persons, 220 unrelated entities."""
+    states = []
+    mapped_lights = [
+        ("light.living_room_lr1", "Living 1", living_lr1_on, living_lr1_bri, [32, 65]),
+        ("light.living_room_lr2", "Living 2", False, None, None),
+        ("light.living_room_lr3", "Living 3", True, 180, [210, 40]),
+        ("light.living_room_hue_lightstrip_plus_1", "Strip", True, 255, [280, 80]),
+        ("light.kitchen_ki1", "Kitchen 1", True, 220, None),
+        ("light.kitchen_ki2", "Kitchen 2", False, None, None),
+        ("light.kitchen_ki3", "Kitchen 3", False, None, None),
+        ("light.kitchen_ki4", "Kitchen 4", False, None, None),
+        ("light.office_office_1", "Office 1", True, 190, [195, 35]),
+        ("light.office_office_2", "Office 2", False, None, None),
+        ("light.office_office_3", "Office 3", False, None, None),
+        ("light.office_office_4", "Office 4", False, None, None),
+        ("light.bedroom_be1", "Bed 1", False, None, None),
+        ("light.bedroom_be2", "Bed 2", False, None, None),
+        ("light.bedroom_be3", "Bed 3", False, None, None),
+        ("light.bedroom_be4", "Bed 4", False, None, None),
+        ("light.hallway_hall", "Hall", True, 77, None),
+    ]
+    for eid, name, on, bri, hs in mapped_lights:
+        attrs = {
+            "friendly_name": name,
+            "supported_color_modes": ["color_temp", "hs"] if hs else ["brightness"],
+            "supported_features": 44,
+            "min_color_temp_kelvin": 2000,
+            "max_color_temp_kelvin": 6535,
+            "icon": "mdi:ceiling-light",
+            "mode": "normal",
+            "dynamics": "none",
+            "effect_list": ["candle", "fire", "prism"],
+            "extra_noise_blob": "x" * 120,
+        }
+        if on:
+            attrs["brightness"] = bri
+            if hs:
+                attrs["hs_color"] = hs
+                attrs["rgb_color"] = [255, 190, 110]
+            else:
+                attrs["color_temp_kelvin"] = 2700
+        states.append({
+            "entity_id": eid,
+            "state": "on" if on else "off",
+            "attributes": attrs,
+            "last_changed": "2026-12-17T10:00:00+00:00",
+            "last_updated": "2026-12-17T10:00:00+00:00",
+            "context": {"id": "01JABCDEF1234567890", "parent_id": None, "user_id": None},
+        })
+
+    # Status entities read by MapCore
+    states.extend([
+        {
+            "entity_id": "sun.sun",
+            "state": "above_horizon",
+            "attributes": {
+                "friendly_name": "Sun",
+                "elevation": 38.4,
+                "azimuth": 152.1,
+                "rising": True,
+            },
+            "last_changed": "2026-12-17T07:00:00+00:00",
+        },
+        {
+            "entity_id": "weather.home",
+            "state": "partlycloudy",
+            "attributes": {
+                "friendly_name": "Home Weather",
+                "temperature": weather_temp,
+                "temperature_unit": "°F",
+                "humidity": 48,
+                "wind_speed": 6.4,
+                "wind_speed_unit": "mph",
+                "pressure": 1015.2,
+                "forecast": [{"datetime": "2026-12-18", "temperature": 70}] * 5,
+            },
+        },
+        {
+            "entity_id": "sensor.sun_next_dusk",
+            "state": "2026-12-17T17:42:00-08:00",
+            "attributes": {"friendly_name": "Sun Next Dusk", "device_class": "timestamp"},
+        },
+        {
+            "entity_id": "todo.shopping_list",
+            "state": "3",
+            "attributes": {"friendly_name": "Shopping List", "supported_features": 15},
+        },
+        {
+            "entity_id": "person.alex",
+            "state": "home",
+            "attributes": {
+                "friendly_name": "Alex",
+                "latitude": 37.7749,
+                "longitude": -122.4194,
+                "gps_accuracy": 12,
+                "source": "device_tracker.phone_alex",
+            },
+        },
+        {
+            "entity_id": "person.sam",
+            "state": "not_home",
+            "attributes": {
+                "friendly_name": "Sam",
+                "latitude": 37.78,
+                "longitude": -122.41,
+            },
+        },
+    ])
+
+    # 220 unrelated entities (sensors, binary_sensors, automations, media_players, etc.)
+    domains = ("sensor", "binary_sensor", "automation", "media_player", "device_tracker", "input_boolean")
+    for i in range(220):
+        dom = domains[i % len(domains)]
+        states.append({
+            "entity_id": f"{dom}.unrelated_entity_{i:03d}",
+            "state": str(i % 100),
+            "attributes": {
+                "friendly_name": f"Unrelated {dom} {i}",
+                "unit_of_measurement": "units",
+                "state_class": "measurement",
+                "extra_metadata": "padding-" + ("0123456789" * 10),
+            },
+            "last_changed": "2026-12-17T10:00:00+00:00",
+            "last_updated": "2026-12-17T10:00:00+00:00",
+            "context": {"id": f"ctx-{i:04d}", "parent_id": None, "user_id": None},
+        })
+    return states
+
+
+class SyntheticHAHandler(BaseHTTPRequestHandler):
+    states_payload = []
+    recorded_requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        SyntheticHAHandler.recorded_requests.append({
+            "method": "GET",
+            "path": self.path,
+            "authorization": self.headers.get("Authorization"),
+        })
+        body = json.dumps(SyntheticHAHandler.states_payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestMapStateProjectionServer(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_proj_")
+        self.token_file = os.path.join(self.tmpdir, "ha_token")
+        with open(self.token_file, "w", encoding="utf-8") as f:
+            f.write("TEST_HA_TOKEN_PROJ\n")
+
+        self.orig_token_file = deck_server.HA_TOKEN_FILE
+        self.orig_ha_url = deck_server.HA_URL
+        self.orig_auth_token = deck_server.AUTH_TOKEN
+        self.deck_token = "test-deck-token-projection"
+        deck_server.AUTH_TOKEN = self.deck_token
+
+        SyntheticHAHandler.states_payload = build_synthetic_ha_states()
+        SyntheticHAHandler.recorded_requests.clear()
+
+        self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), SyntheticHAHandler)
+        self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
+        self.mock_ha_thread.start()
+
+        deck_server.HA_TOKEN_FILE = self.token_file
+        deck_server.HA_URL = f"http://127.0.0.1:{self.mock_ha.server_port}"
+
+        self.deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.deck_thread = threading.Thread(target=self.deck_srv.serve_forever, daemon=True)
+        self.deck_thread.start()
+
+    def tearDown(self):
+        self.deck_srv.shutdown()
+        self.deck_srv.server_close()
+        self.mock_ha.shutdown()
+        self.mock_ha.server_close()
+        deck_server.HA_TOKEN_FILE = self.orig_token_file
+        deck_server.HA_URL = self.orig_ha_url
+        deck_server.AUTH_TOKEN = self.orig_auth_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _get(self, path, headers=None, auth=True):
+        hdrs = dict(headers or {})
+        if auth:
+            hdrs.setdefault("X-Deck-Token", self.deck_token)
+        conn = http.client.HTTPConnection("127.0.0.1", self.deck_srv.server_port, timeout=5)
+        try:
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, dict(resp.getheaders()), data
+        finally:
+            conn.close()
+
+    def test_scope_map_filters_entities_attributes_and_supports_etag_304(self):
+        status, headers, body = self._get("/ham/api/states?scope=map")
+        self.assertEqual(status, 200)
+        etag = headers.get("ETag")
+        self.assertTrue(etag, "ETag header must be present on scope=map response")
+        # Upstream should be called on /api/states without scope=map
+        self.assertEqual(SyntheticHAHandler.recorded_requests[-1]["path"], "/api/states")
+
+        items = json.loads(body.decode("utf-8"))
+        eids = [x["entity_id"] for x in items]
+        # Must be deterministically sorted and contain only 17 lights + 4 status + 2 persons = 23 entities
+        self.assertEqual(eids, sorted(eids))
+        self.assertEqual(len(items), 23)
+        self.assertIn("sun.sun", eids)
+        self.assertIn("weather.home", eids)
+        self.assertIn("sensor.sun_next_dusk", eids)
+        self.assertIn("todo.shopping_list", eids)
+        self.assertIn("person.alex", eids)
+        self.assertIn("light.living_room_lr1", eids)
+        for eid in eids:
+            self.assertFalse(eid.startswith("automation."), f"Unexpected entity {eid}")
+            self.assertFalse(eid.startswith("binary_sensor."), f"Unexpected entity {eid}")
+            self.assertFalse(eid.startswith("media_player."), f"Unexpected entity {eid}")
+
+        # Verify only projected top-level keys and allowed attributes remain
+        by_id = {x["entity_id"]: x for x in items}
+        for item in items:
+            self.assertEqual(set(item.keys()), {"entity_id", "state", "attributes"})
+            for attr_key in item["attributes"].keys():
+                self.assertIn(attr_key, deck_server.MAP_STATE_ATTRS)
+
+        self.assertNotIn("extra_noise_blob", by_id["light.living_room_lr1"]["attributes"])
+        self.assertNotIn("effect_list", by_id["light.living_room_lr1"]["attributes"])
+        self.assertEqual(by_id["light.living_room_lr1"]["attributes"]["brightness"], 204)
+        self.assertEqual(by_id["light.living_room_lr1"]["attributes"]["hs_color"], [32, 65])
+        self.assertNotIn("forecast", by_id["weather.home"]["attributes"])
+        self.assertEqual(by_id["weather.home"]["attributes"]["temperature"], 72)
+        self.assertNotIn("latitude", by_id["person.alex"]["attributes"])
+
+        # Conditional request with matching ETag returns 304 and empty body
+        status304, headers304, body304 = self._get(
+            "/ham/api/states?scope=map",
+            headers={"If-None-Match": etag},
+        )
+        self.assertEqual(status304, 304)
+        self.assertEqual(body304, b"")
+        self.assertEqual(headers304.get("ETag"), etag)
+
+        # Weak ETag prefix also matches per RFC 9110
+        status304w, _, body304w = self._get(
+            "/ham/api/states?scope=map",
+            headers={"If-None-Match": f"W/{etag}"},
+        )
+        self.assertEqual(status304w, 304)
+        self.assertEqual(body304w, b"")
+
+        # Changing an unrelated entity must NOT change the ETag
+        SyntheticHAHandler.states_payload[-1]["state"] = "99999"
+        status_still_304, _, body_still_304 = self._get(
+            "/ham/api/states?scope=map",
+            headers={"If-None-Match": etag},
+        )
+        self.assertEqual(status_still_304, 304)
+        self.assertEqual(body_still_304, b"")
+
+        # Changing a mapped light MUST change ETag and return 200
+        SyntheticHAHandler.states_payload = build_synthetic_ha_states(living_lr1_on=False)
+        status200, headers200, body200 = self._get(
+            "/ham/api/states?scope=map",
+            headers={"If-None-Match": etag},
+        )
+        self.assertEqual(status200, 200)
+        new_etag = headers200.get("ETag")
+        self.assertTrue(new_etag)
+        self.assertNotEqual(new_etag, etag)
+        updated = {x["entity_id"]: x for x in json.loads(body200.decode("utf-8"))}
+        self.assertEqual(updated["light.living_room_lr1"]["state"], "off")
+
+    def test_unfiltered_states_endpoint_remains_backward_compatible(self):
+        status, headers, body = self._get("/ham/api/states")
+        self.assertEqual(status, 200)
+        self.assertNotIn("ETag", headers)
+        items = json.loads(body.decode("utf-8"))
+        self.assertEqual(len(items), len(SyntheticHAHandler.states_payload))
+        by_id = {x["entity_id"]: x for x in items}
+        self.assertIn("automation.unrelated_entity_002", by_id)
+        self.assertIn("extra_noise_blob", by_id["light.living_room_lr1"]["attributes"])
+        self.assertIn("forecast", by_id["weather.home"]["attributes"])
+
+    def test_scope_map_requires_deck_auth(self):
+        status, _, _ = self._get("/ham/api/states?scope=map", auth=False)
+        self.assertEqual(status, 401)
+
+
+class TestClientRestBridgeAndLayeredSvg(unittest.TestCase):
+    def test_rest_bridge_visibility_inflight_etag_and_304(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+import assert from "node:assert";
+import { pathToFileURL } from "node:url";
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+globalThis.localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+
+const listeners = {};
+const doc = {
+  hidden: false,
+  addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+};
+globalThis.document = doc;
+globalThis.location = { origin: "http://127.0.0.1:8400", search: "?kiosk=1" };
+
+let fetchCalls = [];
+let nextResponse = null;
+let holdResolve = null;
+
+globalThis.fetch = (url, opts) => {
+  fetchCalls.push({ url, opts });
+  if (typeof nextResponse === "function") {
+    return nextResponse(url, opts);
+  }
+  return Promise.resolve(nextResponse);
+};
+globalThis.WebSocket = class {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+
+const { RestBridge } = await import(pathToFileURL(process.argv[1]).href);
+
+const statesReceived = [];
+const core = {
+  setBridge: () => {},
+  setConn: () => {},
+  setStates: (m) => statesReceived.push(m),
+  L: { rooms: [], lights: [] },
+  defaultLayout: { meta: { planRev: 0 }, rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+(async () => {
+  // 1. Initial connect fetches /api/states?scope=map and stores ETag
+  nextResponse = {
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => [{ entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 200 } }],
+  };
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(fetchCalls[0].url, "http://127.0.0.1:8400/ham/api/states?scope=map");
+  assert.strictEqual(fetchCalls[0].opts.headers["If-None-Match"], undefined);
+  assert.strictEqual(statesReceived.length, 1);
+
+  // 2. Idle poll sends If-None-Match and skips setStates on 304
+  nextResponse = {
+    ok: false,
+    status: 304,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => { throw new Error("should not parse json on 304"); },
+  };
+  await bridge.poll();
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.strictEqual(fetchCalls[1].opts.headers["If-None-Match"], '"etag-1"');
+  assert.strictEqual(statesReceived.length, 1, "304 must skip setStates()");
+
+  // 3. Poll while document.hidden === true skips network request
+  doc.hidden = true;
+  await bridge.poll();
+  assert.strictEqual(fetchCalls.length, 2, "Hidden document must skip poll fetch");
+
+  // 4. Returning to visible via visibilitychange triggers one immediate poll
+  nextResponse = {
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-2"' }),
+    json: async () => [{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }],
+  };
+  doc.hidden = false;
+  assert.ok(listeners.visibilitychange && listeners.visibilitychange.length === 1);
+  listeners.visibilitychange[0]();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(fetchCalls.length, 3, "visibilitychange to visible must trigger immediate poll");
+  assert.strictEqual(fetchCalls[2].opts.headers["If-None-Match"], '"etag-1"');
+  assert.strictEqual(statesReceived.length, 2);
+
+  // 5. In-flight guard blocks overlapping poll() calls
+  nextResponse = () => new Promise((resolve) => {
+    holdResolve = () => resolve({
+      ok: false,
+      status: 304,
+      headers: makeHeaders({ ETag: '"etag-2"' }),
+    });
+  });
+  const p1 = bridge.poll();
+  const p2 = bridge.poll();
+  assert.strictEqual(fetchCalls.length, 4, "Second overlapping poll must be skipped");
+  holdResolve();
+  await Promise.all([p1, p2]);
+  assert.strictEqual(bridge._polling, false, "In-flight flag must clear after poll completes");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", js_test, os.path.join(REPO_ROOT, "src", "amap", "rest-bridge.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_map_core_diffing_and_static_svg_layers_in_chromium(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        # Convert synthetic fixture to dict keyed by entity_id
+        s1_list = build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204, weather_temp=72)
+        s1_map = {x["entity_id"]: x for x in s1_list}
+
+        s2_list = build_synthetic_ha_states(living_lr1_on=False, living_lr1_bri=204, weather_temp=72)
+        s2_map = {x["entity_id"]: x for x in s2_list}
+
+        s3_list = build_synthetic_ha_states(living_lr1_on=False, living_lr1_bri=204, weather_temp=68)
+        s3_map = {x["entity_id"]: x for x in s3_list}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-map",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="amap-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.route(
+                    "http://127.0.0.1/amap.session",
+                    lambda route: route.fulfill(status=404, body=""),
+                )
+                page.goto("http://127.0.0.1/test-map")
+                page.evaluate(
+                    """() => {
+                      window.__AMAP_CONFIG__ = {
+                        layout: {
+                          meta: { name: "Test Apt", grid: 25, planRev: 1 },
+                          rooms: [
+                            { id: "living_room", name: "Living Room", p: [[0,0],[400,0],[400,300],[0,300]] },
+                            { id: "kitchen", name: "Kitchen", p: [[400,0],[700,0],[700,300],[400,300]] },
+                            { id: "bedroom", name: "Bedroom", p: [[0,300],[400,300],[400,600],[0,600]] },
+                            { id: "hallway", name: "Hallway", p: [[400,300],[700,300],[700,450],[400,450]] },
+                            { id: "dining_room", name: "Dining", p: [[700,0],[1000,0],[1000,300],[700,300]] },
+                            { id: "bathroom", name: "Bath", p: [[400,450],[700,450],[700,600],[400,600]] },
+                            { id: "closet", name: "Closet", p: [[700,300],[900,300],[900,450],[700,450]] },
+                            { id: "patio", name: "Patio", p: [[700,450],[1000,450],[1000,600],[700,600]] },
+                          ],
+                          lights: [
+                            { e: "light.living_room_lr1", x: 200, y: 150, kind: "spot" },
+                            { e: "light.kitchen_ki1", x: 550, y: 150, kind: "spot" },
+                          ],
+                          furn: [{ kind: "rect", x: 50, y: 50, w: 120, h: 60 }],
+                          doors: [{ p: [400, 100], q: [400, 180], side: 1 }],
+                          scenes: [{ name: "Evening", id: "scene.evening" }],
+                        },
+                        knownLights: { "light.living_room_lr1": "Living 1", "light.kitchen_ki1": "Kitchen 1" },
+                        voiceUrl: "",
+                      };
+                    }"""
+                )
+                page.add_script_tag(content=amap_src)
+
+                result = page.evaluate(
+                    """([s1, s2, s3]) => {
+                      const core = window.amap.core;
+                      core.setStates(s1);
+
+                      // Snapshot references to static elements
+                      const furnFirst = core.gFurn.firstChild;
+                      const doorsFirst = core.gDoors.firstChild;
+                      const sceneFirst = core.el("#sceneBtns").firstChild;
+                      const clipIds = Array.from(core.gDefs.querySelectorAll("clipPath")).map(n => n.id);
+                      const clipFirst = core.gDefs.querySelector("clipPath");
+                      const roomPoly = core.gRooms.querySelector('polygon.room[data-room="living_room"]');
+
+                      // Helper to count DOM mutations on key containers
+                      function measure(fn) {
+                        const counts = { svg: 0, furn: 0, doors: 0, scenes: 0, clips: 0, tray: 0, chips: 0 };
+                        const obs = [];
+                        function watch(el, key, opts) {
+                          const mo = new MutationObserver((recs) => { counts[key] += recs.length; });
+                          mo.observe(el, opts || { childList: true, subtree: true, attributes: true, characterData: true });
+                          obs.push(mo);
+                        }
+                        watch(core.svg, "svg");
+                        watch(core.gFurn, "furn");
+                        watch(core.gDoors, "doors");
+                        watch(core.el("#sceneBtns"), "scenes");
+                        watch(core.gDefs, "clips", { childList: true });
+                        watch(core.el("#tray"), "tray");
+                        watch(core.el("#chips"), "chips");
+                        fn();
+                        obs.forEach((mo) => {
+                          const recs = mo.takeRecords();
+                          // Flush synchronous records
+                        });
+                        // Disconnect after flushing via a microtask-safe direct takeRecords
+                        return counts;
+                      }
+
+                      // Better synchronous mutation recorder:
+                      function runObserved(fn) {
+                        const counts = { svg: 0, furn: 0, doors: 0, scenes: 0, defsClips: 0, tray: 0, chips: 0 };
+                        const watchers = [
+                          [core.svg, "svg", { childList: true, subtree: true, attributes: true, characterData: true }],
+                          [core.gFurn, "furn", { childList: true, subtree: true, attributes: true }],
+                          [core.gDoors, "doors", { childList: true, subtree: true, attributes: true }],
+                          [core.el("#sceneBtns"), "scenes", { childList: true, subtree: true, attributes: true }],
+                          [core.gDefs, "defsClips", { childList: true }],
+                          [core.el("#tray"), "tray", { childList: true, subtree: true, attributes: true }],
+                          [core.el("#chips"), "chips", { childList: true, subtree: true, attributes: true }],
+                        ].map(([el, key, opts]) => {
+                          const mo = new MutationObserver(() => {});
+                          mo.observe(el, opts);
+                          return { mo, key };
+                        });
+                        fn();
+                        for (const w of watchers) {
+                          const recs = w.mo.takeRecords();
+                          if (w.key === "defsClips") {
+                            for (const r of recs) {
+                              for (const n of Array.from(r.addedNodes).concat(Array.from(r.removedNodes))) {
+                                if (n.id && n.id.startsWith("clip-")) counts.defsClips++;
+                              }
+                            }
+                          } else {
+                            counts[w.key] += recs.length;
+                          }
+                          w.mo.disconnect();
+                        }
+                        return counts;
+                      }
+
+                      // 1. Unchanged setStates() -> zero mutations everywhere
+                      const unchanged = runObserved(() => core.setStates(JSON.parse(JSON.stringify(s1))));
+
+                      // 2. Single light change -> updates lamps/roomstat/tray/chips, zero static rebuilds
+                      const singleLight = runObserved(() => core.setStates(s2));
+                      const staticPreserved = {
+                        furnSame: core.gFurn.firstChild === furnFirst,
+                        doorsSame: core.gDoors.firstChild === doorsFirst,
+                        sceneSame: core.el("#sceneBtns").firstChild === sceneFirst,
+                        clipSame: core.gDefs.querySelector("clipPath") === clipFirst,
+                        roomPolySame: core.gRooms.querySelector('polygon.room[data-room="living_room"]') === roomPoly,
+                        clipCount: core.gDefs.querySelectorAll("clipPath").length,
+                      };
+
+                      // 3. Weather-only change -> updates chips only, zero SVG or tray mutations
+                      const weatherOnly = runObserved(() => core.setStates(s3));
+
+                      // 4. Optimistic toggle in sim mode + edit mode + undo
+                      const beforeToggle = core.isOn("light.living_room_lr1");
+                      core.toggle("light.living_room_lr1");
+                      const afterToggle = core.isOn("light.living_room_lr1");
+                      core.setEdit(true);
+                      const editHasVtx = core.gEdit.querySelectorAll("rect.vtx").length > 0;
+                      core.pushUndo();
+                      const origRoomCount = core.L.rooms.length;
+                      core.L.rooms.pop();
+                      core.paint();
+                      const afterPopCount = core.L.rooms.length;
+                      core.undo();
+                      const afterUndoCount = core.L.rooms.length;
+                      core.setEdit(false);
+
+                      return {
+                        unchanged,
+                        singleLight,
+                        staticPreserved,
+                        weatherOnly,
+                        beforeToggle,
+                        afterToggle,
+                        editHasVtx,
+                        origRoomCount,
+                        afterPopCount,
+                        afterUndoCount,
+                      };
+                    }""",
+                    [s1_map, s2_map, s3_map],
+                )
+
+                # 1. Unchanged setStates: 0 mutations everywhere
+                for k, v in result["unchanged"].items():
+                    self.assertEqual(v, 0, f"Expected 0 mutations for {k} on unchanged setStates, got {v}")
+
+                # 2. Single light change: dynamic updated, static untouched
+                self.assertGreater(result["singleLight"]["svg"], 0)
+                self.assertGreater(result["singleLight"]["tray"], 0)
+                self.assertGreater(result["singleLight"]["chips"], 0)
+                self.assertEqual(result["singleLight"]["furn"], 0)
+                self.assertEqual(result["singleLight"]["doors"], 0)
+                self.assertEqual(result["singleLight"]["scenes"], 0)
+                self.assertEqual(result["singleLight"]["defsClips"], 0)
+                self.assertTrue(result["staticPreserved"]["furnSame"])
+                self.assertTrue(result["staticPreserved"]["doorsSame"])
+                self.assertTrue(result["staticPreserved"]["sceneSame"])
+                self.assertTrue(result["staticPreserved"]["clipSame"])
+                self.assertTrue(result["staticPreserved"]["roomPolySame"])
+                self.assertEqual(result["staticPreserved"]["clipCount"], 8)
+
+                # 3. Weather-only change: chips updated, 0 SVG and 0 tray mutations
+                self.assertEqual(result["weatherOnly"]["svg"], 0)
+                self.assertEqual(result["weatherOnly"]["tray"], 0)
+                self.assertGreater(result["weatherOnly"]["chips"], 0)
+
+                # 4. Optimistic toggle, edit mode, undo
+                self.assertFalse(result["beforeToggle"])
+                self.assertTrue(result["afterToggle"])
+                self.assertTrue(result["editHasVtx"])
+                self.assertEqual(result["afterPopCount"], result["origRoomCount"] - 1)
+                self.assertEqual(result["afterUndoCount"], result["origRoomCount"])
+            finally:
+                browser.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

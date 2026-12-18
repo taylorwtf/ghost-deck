@@ -10,6 +10,9 @@ export class RestBridge {
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this._etag = null;
+    this._polling = false;
+    this._visBound = false;
     this.init();
   }
 
@@ -68,17 +71,56 @@ export class RestBridge {
     return r.json();
   }
 
+  statesPath() {
+    return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
+  }
+
+  async fetchStates(useEtag) {
+    const headers = { "Content-Type": "application/json" };
+    if (this.token && !this.isProxyBase()) {
+      headers.Authorization = "Bearer " + this.token;
+    }
+    if (useEtag && this._etag) {
+      headers["If-None-Match"] = this._etag;
+    }
+    const path = this.statesPath();
+    const r = await fetch(this.base + path, { headers });
+    if (r.status === 304) {
+      if (r.headers && typeof r.headers.get === "function") {
+        const et = r.headers.get("ETag") || r.headers.get("etag");
+        if (et) this._etag = et;
+      }
+      return null;
+    }
+    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (r.headers && typeof r.headers.get === "function") {
+      const et = r.headers.get("ETag") || r.headers.get("etag");
+      if (et) this._etag = et;
+    }
+    return r.json();
+  }
+
   async connect() {
     this.core.setConn("connecting\u2026");
+    this._etag = null;
     try {
-      const st = await this.api("/api/states");
+      const st = await this.fetchStates(false);
       const map = {};
-      st.forEach((s) => (map[s.entity_id] = s));
+      if (st) st.forEach((s) => (map[s.entity_id] = s));
       this.sim = false;
       this.core.setConn("live");
       this.core.setStates(map);
       clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
+      if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
+        this._visBound = true;
+        this._onVis = () => {
+          if (typeof document !== "undefined" && !document.hidden) {
+            this.poll();
+          }
+        };
+        document.addEventListener("visibilitychange", this._onVis);
+      }
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
@@ -146,13 +188,20 @@ export class RestBridge {
 
   async poll() {
     if (this.sim) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._polling) return;
+    this._polling = true;
     try {
-      const st = await this.api("/api/states");
-      const map = {};
-      st.forEach((s) => (map[s.entity_id] = s));
-      this.core.setStates(map);
+      const st = await this.fetchStates(true);
+      if (st !== null) {
+        const map = {};
+        st.forEach((s) => (map[s.entity_id] = s));
+        this.core.setStates(map);
+      }
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+    } finally {
+      this._polling = false;
     }
   }
 
@@ -161,7 +210,7 @@ export class RestBridge {
       const s = await this.api("/api/states/" + eid);
       this.core.states[eid] = s;
     } catch (e) {
-      const st = await this.api("/api/states");
+      const st = await this.api(this.statesPath());
       this.core.states = {};
       st.forEach((s) => (this.core.states[s.entity_id] = s));
     }

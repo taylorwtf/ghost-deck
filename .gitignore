@@ -25,3 +25,8 @@ deck_server.log
 
 # build tooling (host only; tablet chroot runs offline with committed deck/amap_es56.js)
 node_modules/
+
+# lab runtime outputs
+deck/lab/wifi_motion_state.json
+deck/lab/wifi_motion_state.json.tmp*
+deck/lab/wifi_motion_events.jsonl*
