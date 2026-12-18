@@ -542,26 +542,64 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
-            c = s2_db()
-            man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+            os.makedirs(EXPORT_DIR, exist_ok=True)
+            base_name = time.strftime("%Y%m%d_%H%M%S")
+            d = None
+            for seq in range(1, 1000):
+                name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
+                cand = os.path.join(EXPORT_DIR, name)
                 try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
-                        w.writerow(cols)
-                        w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
+                    os.makedirs(cand, exist_ok=False)
+                    d = cand
+                    break
+                except FileExistsError:
+                    continue
+            if d is None:
+                evt("EXPORT", "export failed: could not allocate unique export directory")
+                return {"ok": False, "err": "could not allocate unique export directory"}
+            c = None
+            man = {}
+            errors = {}
+            try:
+                c = s2_db()
+                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        rows = c.execute("select * from %s" % t).fetchall()
+                        fp = os.path.join(d, t + ".csv")
+                        with open(fp, "w", newline="") as fh:
+                            w = _csv.writer(fh)
+                            w.writerow(cols)
+                            w.writerows(rows)
+                        with open(fp, "rb") as fh:
+                            digest = hashlib.sha256(fh.read()).hexdigest()[:32]
+                        man[t] = [len(rows), digest]
+                    except Exception as te:
+                        errors[t] = str(te)
+            finally:
+                if c is not None:
+                    c.close()
+            man_path = os.path.join(d, "manifest.json")
+            tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+            try:
+                with open(tmp_path, "w") as mf:
+                    json.dump(man, mf)
+                os.replace(tmp_path, man_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
                     pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
-            return {"ok": True, "dir": d, "tables": len(man)}
+                raise
+            if errors:
+                err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
+                evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
+            if not man:
+                return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
+            return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
         except Exception as e:
+            evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
@@ -616,6 +654,7 @@ def do_action(p, auth_token=None):
 RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+EXPORT_DIR = "/data/adb/edge-core/export"
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -1385,14 +1424,15 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
                     try:
-                        m = json.load(open(os.path.join(base, d, "manifest.json")))
+                        with open(os.path.join(base, d, "manifest.json")) as mf:
+                            m = json.load(mf)
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
@@ -1409,8 +1449,9 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
-                self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
+                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+                with open(fp, "rb") as fh:
+                    self._send(200, fh.read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):

@@ -1117,7 +1117,13 @@ var ACTS=[
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
 function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
- toast(label+": "+(d.ok!==false?(d.msg||d.dir||"ok"):("ERR "+(d.err||"unknown"))));}).catch(function(e){toast(label+": network error "+e);});}
+ var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
+ var ok=d&&d.ok!==false;
+ var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
+ toast(label+": "+msg);
+ if(typeof drawACTLog==="function")drawACTLog();
+ if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
+}).catch(function(e){toast(label+": network error "+e);});}
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  setTimeout(function(){el.style.display="none";},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
