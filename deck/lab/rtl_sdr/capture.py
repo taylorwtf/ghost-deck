@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Offline real-signal RTL-SDR capture runner (433 MHz ISM or 1090 MHz ADS-B).
+
+Enforces:
+- Zero-mock: reports STANDBY and writes zero frame records whenever no RTL2832U
+  dongle is attached or preflight checks fail. Never synthesizes frames.
+- Offline-first: invokes only local rtl_433 or dump1090/readsb binaries with no
+  network flags or outbound calls.
+- Self-healing: cleanly terminates child processes to release libusb handles on
+  USB disconnect/brownout, logs disconnect events to out/events.jsonl, transitions
+  to STANDBY, and retries with capped exponential backoff.
+- Memory guardrail: monitors combined production + lab RSS against the 350 MB
+  budget and halts capture cleanly if the safety ceiling is exceeded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from . import (
+        DEFAULT_OUT_DIR,
+        DEFAULT_RSS_CEILING_MB,
+        RSS_BUDGET_MB,
+        STATE_CAPTURING,
+        STATE_RECOVERING,
+        STATE_STANDBY,
+    )
+    from .usb_env import discover_rtl_devices, sample_pipeline_rss
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from __init__ import (  # type: ignore
+        DEFAULT_OUT_DIR,
+        DEFAULT_RSS_CEILING_MB,
+        RSS_BUDGET_MB,
+        STATE_CAPTURING,
+        STATE_RECOVERING,
+        STATE_STANDBY,
+    )
+    from usb_env import discover_rtl_devices, sample_pipeline_rss  # type: ignore
+
+
+DEFAULT_FREQS = {
+    "ism433": 433_920_000,
+    "adsb1090": 1_090_000_000,
+}
+
+ADSB_CANDIDATE_BINS = ("dump1090", "dump1090-fa", "dump1090-mutability", "readsb")
+
+_AVR_FRAME_RE = re.compile(r"^\*([0-9A-Fa-f]{14}|[0-9A-Fa-f]{28});$")
+
+_DISCONNECT_PATTERNS = re.compile(
+    r"(LIBUSB_ERROR_NO_DEVICE|LIBUSB_ERROR_IO|LIBUSB_ERROR_PIPE|"
+    r"usb_claim_interface\s+error|Failed to open rtlsdr device|"
+    r"No supported devices found|cb transfer status:\s*[1-9]|"
+    r"rtlsdr_read_async|USB device disconnected|Error opening the RTLSDR)",
+    re.IGNORECASE,
+)
+
+
+def compute_backoff_delay(
+    attempt: int,
+    base_sec: float = 2.0,
+    factor: float = 2.0,
+    cap_sec: float = 60.0,
+) -> float:
+    """Compute capped exponential backoff delay (attempt >= 1)."""
+    exp = max(0, int(attempt) - 1)
+    delay = base_sec * (factor ** exp)
+    return float(min(cap_sec, max(0.0, delay)))
+
+
+def parse_ism433_line(line: str, ts_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Parse one authentic JSON line emitted by rtl_433 -F json."""
+    text = line.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return {
+        "ts": ts_utc or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "ism433",
+        "source": "rtl_433",
+        "model": obj.get("model"),
+        "id": obj.get("id"),
+        "channel": obj.get("channel"),
+        "rssi": obj.get("rssi"),
+        "snr": obj.get("snr"),
+        "freq_mhz": obj.get("freq"),
+        "frame": obj,
+    }
+
+
+def parse_adsb1090_avr_line(line: str, ts_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Parse one authentic Mode-S / ADS-B AVR hex frame (*...;) from dump1090 --raw."""
+    text = line.strip()
+    m = _AVR_FRAME_RE.match(text)
+    if not m:
+        return None
+    raw_hex = m.group(1).upper()
+    first_byte = int(raw_hex[0:2], 16)
+    df = (first_byte >> 3) & 0x1F
+    # Downlink Formats 11 (All-Call Reply), 17 (ADS-B ES), 18 (TIS-B/ADS-R) carry plain ICAO in bytes 1..3.
+    icao = raw_hex[2:8] if df in (11, 17, 18) and len(raw_hex) >= 8 else None
+    tc: Optional[int] = None
+    if df in (17, 18) and len(raw_hex) == 28:
+        tc = (int(raw_hex[8:10], 16) >> 3) & 0x1F
+    return {
+        "ts": ts_utc or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "mode": "adsb1090",
+        "source": "dump1090",
+        "df": df,
+        "tc": tc,
+        "icao": icao,
+        "bits": len(raw_hex) * 4,
+        "raw_hex": raw_hex,
+    }
+
+
+def find_capture_binary(mode: str, explicit_bin: Optional[str] = None) -> Optional[str]:
+    if explicit_bin:
+        return explicit_bin if os.path.exists(explicit_bin) else shutil.which(explicit_bin)
+    if mode == "ism433":
+        return shutil.which("rtl_433")
+    if mode == "adsb1090":
+        for name in ADSB_CANDIDATE_BINS:
+            found = shutil.which(name)
+            if found:
+                return found
+        return None
+    return None
+
+
+def build_capture_command(
+    mode: str,
+    binary: str,
+    device_index: int = 0,
+    freq_hz: Optional[int] = None,
+    gain: Optional[str] = None,
+) -> List[str]:
+    """Build strictly offline capture command (zero network listeners or uplinks)."""
+    if mode == "ism433":
+        freq = freq_hz or DEFAULT_FREQS["ism433"]
+        cmd = [
+            binary,
+            "-d",
+            str(device_index),
+            "-f",
+            str(freq),
+            "-F",
+            "json",
+            "-M",
+            "time:iso",
+            "-M",
+            "level",
+        ]
+        if gain is not None:
+            cmd.extend(["-g", str(gain)])
+        return cmd
+
+    if mode == "adsb1090":
+        cmd = [
+            binary,
+            "--device-index",
+            str(device_index),
+            "--raw",
+            "--quiet",
+        ]
+        if gain is not None:
+            cmd.extend(["--gain", str(gain)])
+        return cmd
+
+    raise ValueError(f"unsupported capture mode: {mode}")
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+
+
+def _reap_subprocess_cleanly(proc: subprocess.Popen[str], grace_sec: float = 3.0) -> int:
+    """Terminate capture worker cleanly so libusb device handles are released."""
+    if proc.poll() is not None:
+        return proc.returncode
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=grace_sec)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return proc.returncode if proc.returncode is not None else -9
+
+
+class RtlCaptureRunner:
+    """Self-healing offline RTL-SDR capture harness with zero-mock STANDBY."""
+
+    def __init__(
+        self,
+        mode: str = "ism433",
+        out_dir: Path = DEFAULT_OUT_DIR,
+        device_index: int = 0,
+        freq_hz: Optional[int] = None,
+        gain: Optional[str] = None,
+        binary: Optional[str] = None,
+        poll_interval_sec: float = 5.0,
+        backoff_base_sec: float = 2.0,
+        backoff_cap_sec: float = 60.0,
+        stability_reset_sec: float = 30.0,
+        rss_ceiling_mb: float = DEFAULT_RSS_CEILING_MB,
+        rss_check_interval_sec: float = 10.0,
+        max_output_bytes: int = 50 * 1024 * 1024,
+        dev_bus_usb_root: str = "/dev/bus/usb",
+        sys_usb_root: str = "/sys/bus/usb/devices",
+        use_libusb: bool = True,
+        discover_fn: Optional[Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = None,
+        rss_fn: Optional[Callable[[Sequence[int]], Dict[str, Any]]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if mode not in DEFAULT_FREQS:
+            raise ValueError(f"mode must be one of {tuple(DEFAULT_FREQS)}")
+        self.mode = mode
+        self.out_dir = Path(out_dir)
+        self.device_index = device_index
+        self.freq_hz = freq_hz or DEFAULT_FREQS[mode]
+        self.gain = gain
+        self.explicit_binary = binary
+        self.poll_interval_sec = poll_interval_sec
+        self.backoff_base_sec = backoff_base_sec
+        self.backoff_cap_sec = backoff_cap_sec
+        self.stability_reset_sec = stability_reset_sec
+        self.rss_ceiling_mb = rss_ceiling_mb
+        self.rss_check_interval_sec = rss_check_interval_sec
+        self.max_output_bytes = max_output_bytes
+        self.dev_bus_usb_root = dev_bus_usb_root
+        self.sys_usb_root = sys_usb_root
+        self.use_libusb = use_libusb
+        self._discover_fn = discover_fn
+        self._rss_fn = rss_fn
+        self._sleep = sleep_fn
+
+        self.stop_requested = False
+        self.state = STATE_STANDBY
+        self.reason = "INITIALIZING"
+        self.frames_captured = 0
+        self.disconnect_count = 0
+        self.consecutive_failures = 0
+        self.backoff_history: List[float] = []
+        self.active_output_file: Optional[Path] = None
+        self.last_rss_mb: Optional[float] = None
+        self.active_proc: Optional[subprocess.Popen[str]] = None
+
+    @property
+    def status_file(self) -> Path:
+        return self.out_dir / "status.json"
+
+    @property
+    def events_file(self) -> Path:
+        return self.out_dir / "events.jsonl"
+
+    def request_stop(self) -> None:
+        self.stop_requested = True
+        if self.active_proc is not None:
+            _reap_subprocess_cleanly(self.active_proc)
+
+    def _discover(self) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        if self._discover_fn is not None:
+            return self._discover_fn()
+        return discover_rtl_devices(
+            dev_bus_usb_root=self.dev_bus_usb_root,
+            sys_usb_root=self.sys_usb_root,
+            use_libusb=self.use_libusb,
+        )
+
+    def _sample_rss(self, extra_pids: Sequence[int] = ()) -> Dict[str, Any]:
+        if self._rss_fn is not None:
+            return self._rss_fn(extra_pids)
+        return sample_pipeline_rss(extra_pids=extra_pids)
+
+    def _write_status(self, devices: Optional[List[Dict[str, Any]]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
+        payload: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "state": self.state,
+            "reason": self.reason,
+            "mode": self.mode,
+            "freq_hz": self.freq_hz,
+            "frames_captured": self.frames_captured,
+            "disconnect_count": self.disconnect_count,
+            "consecutive_failures": self.consecutive_failures,
+            "output_file": str(self.active_output_file) if self.active_output_file else None,
+            "total_rss_mb": self.last_rss_mb,
+            "rss_budget_mb": RSS_BUDGET_MB,
+            "devices_present": len(devices) if devices is not None else 0,
+        }
+        if extra:
+            payload.update(extra)
+        _atomic_write_json(self.status_file, payload)
+
+    def _log_event(self, event_type: str, detail: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        rec: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event": event_type,
+            "mode": self.mode,
+            "detail": detail,
+        }
+        if extra:
+            rec.update(extra)
+        _append_jsonl(self.events_file, rec)
+
+    def _preflight(self) -> Tuple[bool, str, List[Dict[str, Any]], Optional[str]]:
+        devices, _ = self._discover()
+        if not devices:
+            return False, "NO_DONGLE_ATTACHED", [], None
+
+        if self.device_index >= len(devices):
+            return False, f"DEVICE_INDEX_{self.device_index}_UNAVAILABLE", devices, None
+
+        target = devices[self.device_index]
+        if target.get("devnode") and (not target.get("devnode_readable") or not target.get("devnode_writable")):
+            return False, f"USB_PERMISSION_DENIED:{target.get('devnode')}", devices, None
+
+        binary = find_capture_binary(self.mode, self.explicit_binary)
+        if not binary:
+            return False, f"BINARY_NOT_FOUND:{self.mode}", devices, None
+
+        rss = self._sample_rss()
+        self.last_rss_mb = rss.get("total_rss_mb")
+        if self.last_rss_mb is not None and self.last_rss_mb >= self.rss_ceiling_mb:
+            return False, f"RSS_BUDGET_EXCEEDED:{self.last_rss_mb}MB", devices, None
+
+        return True, "READY", devices, binary
+
+    def _open_capture_output_path(self) -> Path:
+        ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        return self.out_dir / f"capture_{self.mode}_{ts_slug}.jsonl"
+
+    def _parse_line(self, line: str) -> Optional[Dict[str, Any]]:
+        if self.mode == "ism433":
+            return parse_ism433_line(line)
+        return parse_adsb1090_avr_line(line)
+
+    def _run_capture_session(self, binary: str, devices: List[Dict[str, Any]], max_runtime_sec: Optional[float] = None) -> Tuple[str, str]:
+        """Run one capture session until disconnect, error, RSS ceiling, or stop."""
+        cmd = build_capture_command(
+            mode=self.mode,
+            binary=binary,
+            device_index=self.device_index,
+            freq_hz=self.freq_hz,
+            gain=self.gain,
+        )
+        session_start = time.monotonic()
+        last_rss_check = session_start
+        stderr_tail: List[str] = []
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            return "ERROR", f"failed to launch {binary}: {exc}"
+
+        self.active_proc = proc
+        self.state = STATE_CAPTURING
+        self.reason = "LIVE"
+        output_path = self._open_capture_output_path()
+        self.active_output_file = output_path
+        self._write_status(devices=devices, extra={"pid": proc.pid, "cmd": cmd})
+
+        exit_reason = "PROCESS_EXITED"
+        exit_detail = ""
+        try:
+            fds = [fh for fh in (proc.stdout, proc.stderr) if fh is not None]
+            while not self.stop_requested:
+                now = time.monotonic()
+                if max_runtime_sec is not None and (now - session_start) >= max_runtime_sec:
+                    exit_reason = "STOPPED"
+                    exit_detail = "max runtime reached"
+                    break
+
+                if (now - last_rss_check) >= self.rss_check_interval_sec:
+                    last_rss_check = now
+                    rss = self._sample_rss(extra_pids=[proc.pid])
+                    self.last_rss_mb = rss.get("total_rss_mb")
+                    if self.last_rss_mb is not None and self.last_rss_mb >= self.rss_ceiling_mb:
+                        exit_reason = "RSS_BUDGET_EXCEEDED"
+                        exit_detail = f"combined RSS {self.last_rss_mb} MB >= ceiling {self.rss_ceiling_mb} MB"
+                        break
+                    self._write_status(devices=devices, extra={"pid": proc.pid})
+
+                ready, _, _ = select.select(fds, [], [], 0.25)
+                got_eof = False
+                for stream in ready:
+                    line = stream.readline()
+                    if line == "":
+                        got_eof = True
+                        continue
+                    if stream is proc.stdout:
+                        rec = self._parse_line(line)
+                        if rec is not None:
+                            if not output_path.exists() or output_path.stat().st_size < self.max_output_bytes:
+                                _append_jsonl(output_path, rec)
+                                self.frames_captured += 1
+                    else:
+                        stripped = line.strip()
+                        if stripped:
+                            stderr_tail.append(stripped)
+                            stderr_tail = stderr_tail[-20:]
+                            if _DISCONNECT_PATTERNS.search(stripped):
+                                exit_reason = "USB_DISCONNECT"
+                                exit_detail = stripped
+                                break
+
+                if exit_reason == "USB_DISCONNECT":
+                    break
+
+                if proc.poll() is not None:
+                    # Drain any remaining lines after process exit
+                    if proc.stdout:
+                        for rem in proc.stdout.read().splitlines():
+                            rec = self._parse_line(rem)
+                            if rec is not None:
+                                _append_jsonl(output_path, rec)
+                                self.frames_captured += 1
+                    if proc.stderr:
+                        for rem in proc.stderr.read().splitlines():
+                            s = rem.strip()
+                            if s:
+                                stderr_tail.append(s)
+                                if _DISCONNECT_PATTERNS.search(s):
+                                    exit_reason = "USB_DISCONNECT"
+                                    exit_detail = s
+                    if exit_reason != "USB_DISCONNECT":
+                        rc = proc.returncode
+                        exit_reason = "USB_DISCONNECT" if rc != 0 else "PROCESS_EXITED"
+                        exit_detail = f"exit_code={rc}" + (f" stderr={stderr_tail[-1]}" if stderr_tail else "")
+                    break
+
+                if got_eof and proc.poll() is not None:
+                    break
+        finally:
+            _reap_subprocess_cleanly(proc)
+            self.active_proc = None
+
+        elapsed = time.monotonic() - session_start
+        if elapsed >= self.stability_reset_sec and exit_reason == "STOPPED":
+            self.consecutive_failures = 0
+
+        return exit_reason, exit_detail
+
+    def run(
+        self,
+        once: bool = False,
+        max_cycles: Optional[int] = None,
+        max_session_sec: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Main self-healing supervision loop."""
+        cycles = 0
+        while not self.stop_requested:
+            cycles += 1
+            ok, reason, devices, binary = self._preflight()
+            if not ok:
+                self.state = STATE_STANDBY
+                self.reason = reason
+                self._write_status(devices=devices)
+                if once or (max_cycles is not None and cycles >= max_cycles):
+                    break
+                self._sleep(self.poll_interval_sec)
+                continue
+
+            assert binary is not None
+            session_start = time.monotonic()
+            exit_reason, exit_detail = self._run_capture_session(
+                binary=binary,
+                devices=devices,
+                max_runtime_sec=max_session_sec,
+            )
+            session_elapsed = time.monotonic() - session_start
+
+            if self.stop_requested or exit_reason == "STOPPED":
+                self.state = STATE_STANDBY
+                self.reason = "STOPPED"
+                self._write_status(devices=devices)
+                break
+
+            if session_elapsed >= self.stability_reset_sec:
+                self.consecutive_failures = 0
+
+            self.consecutive_failures += 1
+            if exit_reason == "USB_DISCONNECT":
+                self.disconnect_count += 1
+
+            delay = compute_backoff_delay(
+                self.consecutive_failures,
+                base_sec=self.backoff_base_sec,
+                cap_sec=self.backoff_cap_sec,
+            )
+            self.backoff_history.append(delay)
+            self.state = STATE_STANDBY
+            self.reason = f"{exit_reason}:{STATE_RECOVERING}"
+            self._log_event(
+                event_type=exit_reason.lower(),
+                detail=exit_detail,
+                extra={
+                    "consecutive_failures": self.consecutive_failures,
+                    "backoff_sec": delay,
+                },
+            )
+            self._write_status(
+                devices=[],
+                extra={"last_disconnect": exit_detail, "next_retry_sec": delay},
+            )
+
+            if once or (max_cycles is not None and cycles >= max_cycles):
+                break
+
+            self._sleep(delay)
+
+        return {
+            "state": self.state,
+            "reason": self.reason,
+            "mode": self.mode,
+            "frames_captured": self.frames_captured,
+            "disconnect_count": self.disconnect_count,
+            "backoff_history": self.backoff_history,
+            "output_file": str(self.active_output_file) if self.active_output_file else None,
+            "status_file": str(self.status_file),
+        }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Offline real-signal RTL-SDR capture runner (433 MHz ISM / 1090 MHz ADS-B)."
+    )
+    p.add_argument(
+        "--mode",
+        choices=("ism433", "adsb1090"),
+        default="ism433",
+        help="Capture mode: ism433 (rtl_433) or adsb1090 (dump1090/readsb).",
+    )
+    p.add_argument(
+        "--freq",
+        type=int,
+        default=None,
+        help="Center frequency in Hz (defaults: 433920000 for ism433, 1090000000 for adsb1090).",
+    )
+    p.add_argument(
+        "--gain",
+        default=None,
+        help="Optional tuner gain value passed to rtl_433/dump1090.",
+    )
+    p.add_argument(
+        "--device-index",
+        type=int,
+        default=0,
+        help="RTL-SDR device index (default: 0).",
+    )
+    p.add_argument(
+        "--binary",
+        default=None,
+        help="Optional explicit path to local rtl_433 or dump1090 binary.",
+    )
+    p.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Output directory for timestamped JSONL and status.json.",
+    )
+    p.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single check/session and exit cleanly (useful for smoke checks).",
+    )
+    p.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Optional maximum capture session duration in seconds.",
+    )
+    p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=5.0,
+        help="Hot-plug wait interval in seconds while in STANDBY (default: 5.0).",
+    )
+    p.add_argument(
+        "--backoff-base",
+        type=float,
+        default=2.0,
+        help="Initial exponential backoff delay in seconds on disconnect (default: 2.0).",
+    )
+    p.add_argument(
+        "--backoff-cap",
+        type=float,
+        default=60.0,
+        help="Maximum capped exponential backoff delay in seconds (default: 60.0).",
+    )
+    p.add_argument(
+        "--rss-limit-mb",
+        type=float,
+        default=DEFAULT_RSS_CEILING_MB,
+        help=f"Combined production+lab RSS ceiling in MB (default: {DEFAULT_RSS_CEILING_MB}).",
+    )
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    runner = RtlCaptureRunner(
+        mode=args.mode,
+        out_dir=args.out_dir,
+        device_index=args.device_index,
+        freq_hz=args.freq,
+        gain=args.gain,
+        binary=args.binary,
+        poll_interval_sec=args.poll_interval,
+        backoff_base_sec=args.backoff_base,
+        backoff_cap_sec=args.backoff_cap,
+        rss_ceiling_mb=args.rss_limit_mb,
+    )
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        runner.request_stop()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    summary = runner.run(once=args.once, max_session_sec=args.duration)
+    print(
+        f"[RTL-LAB CAPTURE] state={summary['state']} reason={summary['reason']} "
+        f"mode={summary['mode']} frames={summary['frames_captured']} "
+        f"disconnects={summary['disconnect_count']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
