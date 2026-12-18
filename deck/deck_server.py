@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, contextlib, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -284,25 +284,31 @@ def alerts_export():
 def field_prov():
     d = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
     try:
-        for line in open("/data/local/gnss.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: j = json.loads(line)
-            except Exception: continue
-            if j.get("fix"):
-                d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
-            else:
-                d["nofix_n"] += 1; d["streak"] += 1
+        with open("/data/local/gnss.jsonl") as f:
+            for line in f:
+                line = line.strip()
+                if not line: continue
+                try: j = json.loads(line)
+                except Exception: continue
+                if j.get("fix"):
+                    d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
+                else:
+                    d["nofix_n"] += 1; d["streak"] += 1
     except Exception:
         pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
+    try:
+        with open(os.path.join(DECK_DIR, "lte", "ring_manifest.txt")) as f:
+            d["ring_n"] = sum(1 for _ in f)
     except Exception:
         try:
-            c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+            with contextlib.closing(s2_db()) as c:
+                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception: d["ring_n"] = -1
     try: d["talk_n"] = len([f for f in os.listdir("/data/local/talk") if f.endswith(".wav")])
     except Exception: d["talk_n"] = -1
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
+    try:
+        with open("/data/local/alerts.jsonl") as f:
+            d["alerts_n"] = sum(1 for _ in f)
     except Exception: d["alerts_n"] = -1
     return d
 
@@ -844,64 +850,64 @@ def field_bundle():
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
-    c = s2_db()
-    mhz_map = {}
-    labels = {}
-    for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-        if mhz:
-            mhz_map["w:" + b] = float(mhz)
-            labels["w:" + b] = ssid or b
-    rows = {}
-    for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-        mi = int((ts - t0) // 60)
-        if 0 <= mi < mins:
-            d = rows.setdefault(k, {})
-            cur = d.get(mi)
-            if cur is None or v > cur:
-                d[mi] = v
-    evts = []
-    prev_fp = {}
-    for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-        try:
-            arr = json.loads(data)
-        except Exception:
-            continue
-        for cell in arr:
-            pci = cell.get("pci")
-            e = cell.get("earfcn")
-            if pci is None or e is None:
-                continue
-            mhz = earfcn_mhz(e)
-            if mhz is None:
-                continue
-            k = "L:%s:%s" % (pci, e)
-            mhz_map[k] = mhz
-            labels.setdefault(k, "PCI " + str(pci))
+    with contextlib.closing(s2_db()) as c:
+        mhz_map = {}
+        labels = {}
+        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+            if mhz:
+                mhz_map["w:" + b] = float(mhz)
+                labels["w:" + b] = ssid or b
+        rows = {}
+        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
-                rows.setdefault(k, {})[mi] = -45
-            fp = mib_fp(cell.get("mib"))
-            if fp:
-                if k in prev_fp and prev_fp[k] != fp:
-                    evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
-                prev_fp[k] = fp
-    import re as _re
-    for ts, kind, data in c.execute(
-            "select ts,kind,data from events where ts>=? and kind in "
-            "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-        mhz = None
-        if data:
-            m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
-            if m:
-                mhz = mhz_map.get("w:" + m.group(0).lower())
+                d = rows.setdefault(k, {})
+                cur = d.get(mi)
+                if cur is None or v > cur:
+                    d[mi] = v
+        evts = []
+        prev_fp = {}
+        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+            try:
+                arr = json.loads(data)
+            except Exception:
+                continue
+            for cell in arr:
+                pci = cell.get("pci")
+                e = cell.get("earfcn")
+                if pci is None or e is None:
+                    continue
+                mhz = earfcn_mhz(e)
+                if mhz is None:
+                    continue
+                k = "L:%s:%s" % (pci, e)
+                mhz_map[k] = mhz
+                labels.setdefault(k, "PCI " + str(pci))
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    rows.setdefault(k, {})[mi] = -45
+                fp = mib_fp(cell.get("mib"))
+                if fp:
+                    if k in prev_fp and prev_fp[k] != fp:
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                    prev_fp[k] = fp
+        import re as _re
+        for ts, kind, data in c.execute(
+                "select ts,kind,data from events where ts>=? and kind in "
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+            mhz = None
+            if data:
+                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                if m:
+                    mhz = mhz_map.get("w:" + m.group(0).lower())
+                if mhz is None:
+                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    if m2:
+                        mhz = earfcn_mhz(int(m2.group(1)))
             if mhz is None:
-                m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
-                if m2:
-                    mhz = earfcn_mhz(int(m2.group(1)))
-        if mhz is None:
-            continue
-        evts.append({"t": ts, "mhz": mhz, "rule": kind})
-    watch = [r[0] for r in c.execute("select key from watch")]
+                continue
+            evts.append({"t": ts, "mhz": mhz, "rule": kind})
+        watch = [r[0] for r in c.execute("select key from watch")]
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
@@ -1382,7 +1388,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 self._send(200, json.dumps(s2_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send(500, json.dumps({"error": str(e)}))
         elif path_only == "/api/exports":
             try:
                 base = "/data/adb/edge-core/export"
@@ -1398,7 +1404,7 @@ class H(BaseHTTPRequestHandler):
                     out.append({"dir": d, "tables": m})
                 self._send(200, json.dumps({"exports": out[:20]}))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send(500, json.dumps({"error": str(e)}))
         elif path_only.startswith("/api/exportfile"):
             try:
                 q = parse_qs(urlparse(self.path).query)
@@ -1421,19 +1427,19 @@ class H(BaseHTTPRequestHandler):
             try:
                 self._send(200, json.dumps(field_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send(500, json.dumps({"error": str(e)}))
         elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send(500, json.dumps({"error": str(e)}))
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send(500, json.dumps({"error": str(e)}))
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):

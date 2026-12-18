@@ -747,6 +747,7 @@ body.sleep .pulse{animation:none}
   if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}return t;}
   try{return sessionStorage.getItem("deck_token")||"";}catch(e){return "";}
  };
+ var _origFetch=window.fetch;
  var _authPromptOpen=false;
  window.showDeckAuthPrompt=function(){
   if(_authPromptOpen||document.getElementById("deckAuthOverlay"))return;
@@ -757,23 +758,52 @@ body.sleep .pulse{animation:none}
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
    '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>'+
-   '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:12px">'+
+   '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:8px;box-sizing:border-box">'+
+   '<div id="deckAuthErr" role="alert" style="color:#ff5c77;font-size:12px;margin-bottom:10px;min-height:16px"></div>'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
    '</div>';
   document.body.appendChild(ov);
   var inp=document.getElementById("deckAuthInput");
+  var errEl=document.getElementById("deckAuthErr");
   var btn=document.getElementById("deckAuthBtn");
+  function setErr(msg){
+   errEl.textContent=msg||"";
+   btn.disabled=false;
+   btn.textContent="AUTHENTICATE";
+   btn.style.opacity="1";
+   btn.style.cursor="pointer";
+   try{inp.focus();}catch(e){}
+  }
   function submit(){
+   if(btn.disabled)return;
    var v=(inp.value||"").trim();
    if(!v)return;
-   try{sessionStorage.setItem("deck_token",v);}catch(e){}
-   location.reload();
+   if(!_origFetch){setErr("Fetch API unavailable");return;}
+   errEl.textContent="";
+   btn.disabled=true;
+   btn.textContent="VERIFYING...";
+   btn.style.opacity="0.6";
+   btn.style.cursor="wait";
+   _origFetch.call(window,"/api/meta",{headers:{"Authorization":"Bearer "+v}}).then(function(resp){
+    if(resp&&resp.status===200){
+     try{sessionStorage.setItem("deck_token",v);}catch(e){}
+     document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";
+     location.reload();
+     return;
+    }
+    if(resp&&resp.status===401){
+     setErr("Invalid token — check /root/deck/deck_token");
+    }else{
+     setErr("Authentication failed (HTTP "+(resp?resp.status:"?")+")");
+    }
+   }).catch(function(){
+    setErr("Server unreachable — check connection and retry");
+   });
   }
   btn.onclick=submit;
   inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
   setTimeout(function(){try{inp.focus();}catch(e){}},50);
  };
- var _origFetch=window.fetch;
  if(_origFetch){
   window.fetch=function(input,init){
    var url=typeof input==="string"?input:(input&&input.url?input.url:"");
