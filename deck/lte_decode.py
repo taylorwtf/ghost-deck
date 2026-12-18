@@ -210,28 +210,81 @@ def sib1_facts(top):
 
 def load_state():
     try:
-        return json.load(open(STATE_F))
+        with open(STATE_F) as sf:
+            return json.load(sf)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
     tmp = STATE_F + ".tmp"
-    json.dump(st, open(tmp, "w"))
+    with open(tmp, "w") as sf:
+        json.dump(st, sf)
     os.replace(tmp, STATE_F)
 
+_RFDB_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
+    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
+    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
+    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
+    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
+    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+)
+
+def _open_rfdb():
+    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
+    try:
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        c.close()
+        raise
+    return c
+
+def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
+                mib_rows=(), paging_rows=(), cells_rows=()):
+    batches = (
+        ("INSERT INTO sib1 VALUES(?,?,?,?)", sib1_rows),
+        ("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)", manifest_rows),
+        ("INSERT INTO phy VALUES(?,?)", phy_rows),
+        ("INSERT INTO mib VALUES(?,?)", mib_rows),
+        ("INSERT INTO paging VALUES(?,?,?)", paging_rows),
+        ("INSERT INTO cells VALUES(?,?,?)", cells_rows),
+    )
+    if not any(rows for _, rows in batches):
+        return False
+    c = _open_rfdb()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        for ddl in _RFDB_SCHEMA:
+            c.execute(ddl)
+        for sql, rows in batches:
+            if rows:
+                c.executemany(sql, rows)
+        c.execute("COMMIT")
+        return True
+    except Exception:
+        if c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+    finally:
+        c.close()
+
 def db_upsert_obs(ts, sim, data):
-    c = sqlite3.connect(RFDB, timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
-    c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
-    c.commit(); c.close()
+    _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
 
 def decode_once():
+    latest = []
     try:
         st = load_state()
         known = {}
         try:
-            for r in json.load(open(CELLS_F)):
-                known[(r.get("pci"), r.get("earfcn"))] = r
+            with open(CELLS_F) as cf:
+                for r in json.load(cf):
+                    known[(r.get("pci"), r.get("earfcn"))] = r
         except Exception:
             pass
         cells = {}
@@ -240,6 +293,13 @@ def decode_once():
         mibs = []
         pages = 0
         page_recs = 0
+        sib1_rows = []
+        manifest_rows = []
+        manifest_shas = {}
+        phy_rows = []
+        mib_rows = []
+        paging_rows = []
+        cells_rows = []
         for path in sorted(os.listdir(RING)):
             if not path.endswith(".dlf"):
                 continue
@@ -296,14 +356,7 @@ def decode_once():
                                     if f2:
                                         rec.update(f2)
                                         if f2.get("cell_id") is not None:
-                                            try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
-                                            except Exception:
-                                                pass
+                                            sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                         cells[(phy, freq)] = rec
                         n_parsed += 1
             st["offsets"][path] = off
@@ -311,14 +364,10 @@ def decode_once():
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     import hashlib
-                    hsh = hashlib.sha256(open(p, "rb").read()).hexdigest()[:32]
-                    c2 = sqlite3.connect(RFDB, timeout=10)
-                    c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
-                               "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
-                    c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
-                               (path, sz, hsh, time.time()))
-                    c2.commit(); c2.close()
-                    st["sha"][path] = sz
+                    with open(p, "rb") as hf:
+                        hsh = hashlib.sha256(hf.read()).hexdigest()[:32]
+                    manifest_rows.append((path, sz, hsh, time.time()))
+                    manifest_shas[path] = sz
                 except Exception:
                     pass
         if n_parsed > 0:
@@ -331,68 +380,67 @@ def decode_once():
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
             except Exception:
                 pass
+            step = max(1, len(phy_samples) // 240)
+            phy_rows = phy_samples[::step][-240:]
             try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)")
-                step = max(1, len(phy_samples) // 240)
-                c.executemany("INSERT INTO phy VALUES(?,?)",
-                              phy_samples[::step][-240:])
-                c.commit(); c.close()
                 tail = phy_samples[::step][-180:]
                 tmp = PHY_F + ".tmp"
-                json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                           "last_rssi": phy_samples[-1][1],
-                           "n": len(phy_samples)}, open(tmp, "w"))
+                with open(tmp, "w") as out_f:
+                    json.dump({"ts": time.time(), "vals": [v for _, v in tail],
+                               "last_rssi": phy_samples[-1][1],
+                               "n": len(phy_samples)}, out_f)
                 os.replace(tmp, PHY_F)
             except Exception:
                 pass
-        if mibs or pages:
-            try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
-                c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
-                for t, f in mibs[-40:]:
-                    c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
-                if pages:
-                    c.execute("INSERT INTO paging VALUES(?,?,?)",
-                              (time.time(), pages, page_recs))
-                c.commit(); c.close()
-            except Exception:
-                pass
         if mibs:
+            mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
             tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
+            with open(tmp, "w") as out_f:
+                json.dump({"ts": time.time(), "last": fp,
+                           "fps": [f for _, f in mibs][-20:]}, out_f)
             os.replace(tmp, MIB_F)
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
+            paging_rows = [(time.time(), pages, page_recs)]
             tmp = PAGE_F + ".tmp"
-            json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                      open(tmp, "w"))
+            with open(tmp, "w") as out_f:
+                json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
+                          out_f)
             os.replace(tmp, PAGE_F)
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
             tmp = CELLS_F + ".tmp"
-            json.dump(list(known.values())[-200:], open(tmp, "w"))
+            with open(tmp, "w") as out_f:
+                json.dump(list(known.values())[-200:], out_f)
             os.replace(tmp, CELLS_F)
         except Exception:
             pass
+        if cells:
+            latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
+            cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
+        try:
+            if _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                           phy_rows=phy_rows, mib_rows=mib_rows,
+                           paging_rows=paging_rows, cells_rows=cells_rows):
+                if manifest_shas:
+                    st.setdefault("sha", {}).update(manifest_shas)
+        except Exception as e:
+            print("db_err", e, file=sys.stderr)
         save_state(st)
     except Exception as e:
         st = None
         cells = {}
+        latest = []
         n_parsed = -1
         mibs = []
         pages = 0
         print("decode_err", e, file=sys.stderr)
     if cells:
-        latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-        db_upsert_obs(time.time(), "ABSENT", latest)
         upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
@@ -404,7 +452,8 @@ def decode_once():
     # merge into lte_state.json written by lte_watch; do not clobber its fields
     ls = {}
     try:
-        ls = json.load(open(LTE_STATE))
+        with open(LTE_STATE) as lf:
+            ls = json.load(lf)
     except Exception:
         pass
     if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
@@ -412,7 +461,8 @@ def decode_once():
     else:
         ls.update(upd)
     tmp = LTE_STATE + ".tmp"
-    json.dump(ls, open(tmp, "w"))
+    with open(tmp, "w") as lf:
+        json.dump(ls, lf)
     os.replace(tmp, LTE_STATE)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
