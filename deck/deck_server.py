@@ -811,7 +811,11 @@ def insights_bundle():
         last = pts[-1][0]
         sx = sy = sxx = sxy = 0.0
         m60 = 0
+        hours = [0] * 24
         for ts, v in pts:
+            idx = 23 - int((now - ts) // 3600)
+            if 0 <= idx < 24:
+                hours[idx] += 1
             if ts >= now - 3600:
                 x = (ts - now) / 3600.0
                 sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
@@ -825,6 +829,7 @@ def insights_bundle():
             "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
             "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
             "label": names.get(key, key[:16]),
+            "hours": hours,
         }
     arr = []
     for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):

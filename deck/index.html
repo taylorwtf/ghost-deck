@@ -1183,7 +1183,7 @@ document.addEventListener("touchend",function(e){if(swX==null)return;
 var WATCH={},OCC={},PRES=0,HISTS={},SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null;
 var INS=null;
 function fetchINS(){fetch("/api/insights").then(function(r){return r.json()}).then(function(d){
- if(d&&d.contacts){INS=d;narr();if(M)render();}}).catch(function(){});}
+ if(d&&d.contacts){INS=d;narr();if(M)render();if(VIEW==="pres"){loadPres();drawPresLedger();}}}).catch(function(){});}
 function narr(){if(!INS)return;var cs=INS.contacts,sent=[];
  var i,k;
  for(i=0;i<INS.arrivals.length&&i<4;i++){k=INS.arrivals[i];
@@ -2041,22 +2041,27 @@ var BOOT_RAF=0;
 
 
 // ================= W3 PRESENCE =================
-var PRES=null;
 function loadPres(){if(!INS){fetchINS();}
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
  for(i=0;i<keys.length;i++){var k=keys[i],d=cs[k];
   if(d.last_ago<=120)here.push([k,d]);}
- here.sort(function(a,b){return a[1].close-b[1].close;});
+ here.sort(function(a,b){return b[1].close-a[1].close;});
  var hh="";for(i=0;i<here.length&&i<20;i++){
   hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
  keys.sort(function(a,b){return cs[a].last_ago-cs[b].last_ago;});
  var rh="";
- for(i=0;i<keys.length&&i<36;i++){var k2=keys[i],d2=cs[k2],pts=HISTS[k2]||[];
-  var bk={};for(j=0;j<pts.length;j++){var h=Math.floor(pts[j][0]/3600);bk[h]=(bk[h]||0)+1;}
-  var cells="";for(j=0;j<24;j++){var hb=Math.floor(now/3600)-(23-j),n=bk[hb]||0;
-   cells+='<i style="background:rgba(45,204,211,'+Math.min(0.85,0.10+n*0.12).toFixed(2)+')"></i>';}
+ for(i=0;i<keys.length&&i<36;i++){var k2=keys[i],d2=cs[k2],hrs=d2.hours,cells="";
+  if(hrs&&hrs.length===24){
+   for(j=0;j<24;j++){var n=hrs[j]||0;
+    cells+='<i style="background:rgba(45,204,211,'+Math.min(0.85,0.10+n*0.12).toFixed(2)+')"></i>';}
+  }else{
+   var pts=HISTS[k2]||[],bk={};
+   for(j=0;j<pts.length;j++){var h=Math.floor(pts[j][0]/3600);bk[h]=(bk[h]||0)+1;}
+   for(j=0;j<24;j++){var hb=Math.floor(now/3600)-(23-j),n2=bk[hb]||0;
+    cells+='<i style="background:rgba(45,204,211,'+Math.min(0.85,0.10+n2*0.12).toFixed(2)+')"></i>';}
+  }
   var tr=trMark(k2);
   rh+='<div class="prow" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
    '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
@@ -2149,7 +2154,7 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
  L.push("SHIFT REPORT — "+new Date().toString());
  L.push("window: last 60 min · source: live rf.db (zero synthetic)");
  L.push("");
- L.push("AIRSPACE: "+(M&&M.state?Object.keys(M.state).length:0)+" subsystems · presence_1h "+PRES+" · occupancy "+JSON.stringify(OCC));
+ L.push("AIRSPACE: "+(M&&M.state?Object.keys(M.state).length:0)+" subsystems · presence_1h "+(PRES||0)+" · occupancy "+JSON.stringify(OCC));
  L.push("CONTACTS tracked: "+Object.keys(cs).length+" · here now: "+(function(){var n=0;for(var k2 in cs)if(cs[k2].last_ago<=120)n++;return n;})());
  L.push("");
  L.push("ARRIVALS (first seen <15m): "+(arr.length?arr.map(function(k){return cs[k].label;}).join(", "):"none"));
@@ -2165,7 +2170,8 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   L.push("FIELD events 24h: "+F.evts.length);
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
- L.push("WATCHED: "+((M&&M.watch)||[]).join(", ")||"none");
+ var wkeys=[],wk=Object.keys(WATCH||{});for(i=0;i<wk.length;i++){if(WATCH[wk[i]])wkeys.push(wk[i]);}
+ L.push("WATCHED: "+(wkeys.length?wkeys.join(", "):"none"));
  $("repB").textContent=L.join("\n");$("rep").style.display="block";}
 $("repX").onclick=function(){$("rep").style.display="none";};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
