@@ -9,6 +9,10 @@ DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
+DEFAULT_HA_URL = "http://192.168.137.1:8123"
+HA_URL = (os.environ.get("DECK_HA_URL") or DEFAULT_HA_URL).strip().rstrip("/") or DEFAULT_HA_URL
+HA_TOKEN_FILE = "/root/deck/ha_token"
+HA_OK = "/data/adb/edge-core/ha_ok"
 CYCLE = 10
 _hb = 0
 
@@ -28,13 +32,29 @@ def ha_push(entity, state, attrs):
     # Home Assistant REST push; best-effort sink for phone-side alerting
     try:
         import urllib.request
-        tok = open("/root/deck/ha_token").read().strip()
+        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
+        if not tok:
+            return
+        base_url = (os.environ.get("DECK_HA_URL") or "").strip().rstrip("/") or HA_URL.strip().rstrip("/")
         req = urllib.request.Request(
-            "http://172.20.10.8:8123/api/states/" + entity,
+            base_url + "/api/states/" + entity,
             data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
             headers={"Authorization": "Bearer " + tok,
                      "Content-Type": "application/json"}, method="POST")
-        urllib.request.urlopen(req, timeout=5).read()
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            status = getattr(resp, "status", None)
+            if status is None:
+                status = resp.getcode()
+            resp.read()
+        if status is not None and 200 <= status < 300:
+            parent = os.path.dirname(HA_OK)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = HA_OK + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(str(int(time.time())) + "\n")
+            os.replace(tmp, HA_OK)
     except Exception:
         pass
 

@@ -904,7 +904,9 @@ function render(){
  html+=rbItem("BLE",s.ble,"");
  html+=rbItem("GNSS",s.gnss,"");
  html+=rbItem("SDR",s.rtl_sdr,"");
- html+=rbItem("LINK",staleSec<20?"WS LIVE":"WS DOWN",M.ha_ts?("HA "+ago(M.ha_ts)):"");
+ var haSub=M.ha_ts?("HA "+ago(M.ha_ts)):"HA OFF";
+ var hbSub=M.hb_ok?("HB "+(M.hb_ms!=null?(Math.round(M.hb_ms)+"ms"):"OK")):"HB OFF";
+ html+=rbItem("LINK",staleSec<20?"WS LIVE":"WS DOWN",haSub+" · "+hbSub);
  $("ribbon").innerHTML=html;
  _renderCons=cons;
  var outHtml="";
@@ -1075,8 +1077,10 @@ function renderAlerts(){var w=M.watchdog||{},i;
  var rules=w.rules_active||[];
  var rl="";for(i=0;i<rules.length;i++)rl+='<span class="pill">'+esc(rules[i])+'</span>';
  $("rulesList").innerHTML=rl||'<div class="quiet dim">rules not reported</div>';
- $("haBox").innerHTML='<div class="k">last successful push</div><div class="v">'+
-  (M.ha_ts?(ago(M.ha_ts)+" ago ("+new Date(M.ha_ts*1000).toISOString().slice(0,19)+"Z)"):"never")+'</div>'+
+ var haSt=M.ha_ts?(ago(M.ha_ts)+" ago ("+new Date(M.ha_ts*1000).toISOString().slice(0,19)+"Z)"):"offline (no push yet)";
+ var hbSt=M.hb_ok?("online ("+(M.hb_ms!=null?(M.hb_ms+" ms"):"ok")+")"):"offline";
+ $("haBox").innerHTML='<div class="k">last successful push</div><div class="v">'+esc(haSt)+'</div>'+
+  '<div class="k">brain heartbeat</div><div class="v">'+esc(hbSt)+'</div>'+
   '<div class="k">entities</div><div class="v">sensor.rfdeck_link (60s heartbeat) / sensor.rfdeck_alert (per alert)</div>';
  var alerts=w.alerts||[];
  var ah="";
@@ -1154,6 +1158,7 @@ function poll(){window.pollOn=1;
  fetch("/api/stage2").then(function(r){return r.json()}).then(function(d){
   M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ring:d.ring||[],mib:d.mib||null,
      paging:d.paging||null,phy:d.phy||null,ha_ts:d.ha_ts||null,
+     hb_ok:d.hb_ok===true,hb_ms:(d.hb_ms!=null?d.hb_ms:null),
      cells_n:d.cells_n||0,gnss_n:d.gnss_n||0};
   lastMsg=Date.now();render();
   fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;render()});

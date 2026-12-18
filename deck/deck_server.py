@@ -722,9 +722,12 @@ def s2_bundle():
     except Exception:
         b["paging"] = None
     try:
-        b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
+        b["ha_ts"] = os.path.getmtime(os.path.join(SENT, "ha_ok"))
     except Exception:
         b["ha_ts"] = None
+    with LOCK:
+        b["hb_ok"] = STATE["hb_ok"]
+        b["hb_ms"] = STATE["hb_ms"]
     try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
         c1 = s2_db()
         sibs = {}
