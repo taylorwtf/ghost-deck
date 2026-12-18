@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, ssl, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1046,12 +1046,28 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
-        q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
-            vals = q.get(qk)
-            if vals and verify_auth_token(vals[0].strip()):
-                return vals[0].strip()
+        if allow_query_token:
+            q = parse_qs(urlparse(self.path).query)
+            for qk in ("deck_token", "token"):
+                vals = q.get(qk)
+                if vals and verify_auth_token(vals[0].strip()):
+                    return vals[0].strip()
         return None
+
+    def _is_https_request(self):
+        if isinstance(getattr(self, "connection", None), ssl.SSLSocket):
+            return True
+        if self._client_is_loopback():
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if xfp == "https":
+                return True
+        return False
+
+    def _format_auth_cookie(self, token):
+        cookie = f"deck_token={token}; Path=/; SameSite=Strict; HttpOnly"
+        if self._is_https_request():
+            cookie += "; Secure"
+        return cookie
 
     def _require_auth(self, allow_query_token=False):
         tok = self._extract_auth_token(allow_query_token=allow_query_token)
@@ -1303,7 +1319,7 @@ class H(BaseHTTPRequestHandler):
                     tok = get_active_auth_token()
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
-                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                    extra["Set-Cookie"] = self._format_auth_cookie(tok)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -1320,7 +1336,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
             if authed_tok:
-                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
+                self.send_header("Set-Cookie", self._format_auth_cookie(authed_tok))
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
@@ -1454,7 +1470,7 @@ class H(BaseHTTPRequestHandler):
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {"Set-Cookie": self._format_auth_cookie(authed_tok)} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
