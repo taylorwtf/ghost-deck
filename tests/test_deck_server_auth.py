@@ -2,6 +2,9 @@
 """Unit and integration tests for Ghost Deck bearer-token auth, Host/Origin validation, and localhost binding."""
 
 import base64
+import contextlib
+import http.client
+import io
 import json
 import os
 import socket
@@ -216,8 +219,6 @@ class TestDeckServerAuth(unittest.TestCase):
             "/api/export/geojson",
             "/api/stage2",
             "/ring/sample.pcap",
-            "/map",
-            "/map/",
             "/map/apartment-map.js",
             "/ham/api/states",
             "/ws",
@@ -225,6 +226,46 @@ class TestDeckServerAuth(unittest.TestCase):
         for path in endpoints:
             code, _, _ = self._request("GET", path)
             self.assertEqual(code, 401, f"Expected 401 for unauthenticated GET {path}, got {code}")
+
+    def test_loopback_direct_map_and_map_slash_bootstrap_token(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/map")
+            resp = conn.getresponse()
+            resp.read()
+            hdrs = dict(resp.getheaders())
+            self.assertEqual(resp.status, 302)
+            self.assertEqual(hdrs.get("Location"), "/map/?kiosk=1")
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+        finally:
+            conn.close()
+
+        code, body, hdrs = self._request("GET", "/map/")
+        self.assertEqual(code, 200)
+        self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+
+    def test_non_loopback_unauth_map_and_ham_return_401(self):
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            for path in ("/map", "/map/", "/map/apartment-map.js", "/ham/api/states"):
+                code, body, hdrs = self._request(
+                    "GET",
+                    path,
+                    headers={"X-Forwarded-For": "127.0.0.1"},
+                )
+                self.assertEqual(code, 401, f"Expected 401 for unauthenticated LAN GET {path}, got {code}")
+                self.assertNotIn(self.token.encode("utf-8"), body)
+                self.assertNotIn("deck_token=", hdrs.get("Set-Cookie", ""))
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
 
     def test_wrong_token_returns_401(self):
         code, _, _ = self._request(
@@ -493,6 +534,96 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
+
+    def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
+        deck_server.STATE.pop("_uas", None)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for i in range(300):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/nonexistent",
+                        headers={
+                            "Host": f"127.0.0.1:{self.port}",
+                            "User-Agent": f"ua-canary-{i}",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 404)
+                finally:
+                    conn.close()
+        self.assertIsNone(deck_server.STATE.get("_uas"))
+        self.assertNotIn("WEBVIEW-UA", buf.getvalue())
+
+    def test_concurrent_unique_user_agents_no_mutation_errors(self):
+        deck_server.STATE.pop("_uas", None)
+        errors = []
+
+        def worker(worker_id):
+            try:
+                for i in range(40):
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/nonexistent",
+                            headers={
+                                "Host": f"127.0.0.1:{self.port}",
+                                "User-Agent": f"concurrent-ua-{worker_id}-{i}",
+                            },
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        if resp.status != 404:
+                            errors.append(f"unexpected status {resp.status}")
+                    finally:
+                        conn.close()
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertIsNone(deck_server.STATE.get("_uas"))
+
+    def test_kiosk_user_agent_updates_last_kiosk_ts(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        try:
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+
+            # Missing User-Agent header should not error or update LAST_KIOSK_TS
+            raw_no_ua = f"GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+            resp = self._raw_http(raw_no_ua)
+            self.assertTrue(resp.startswith(b"HTTP/1.0 404") or resp.startswith(b"HTTP/1.1 404"), resp[:80])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Empty and non-kiosk User-Agent headers should not update LAST_KIOSK_TS
+            for ua in ("", "Mozilla/5.0 (X11; Linux x86_64)"):
+                code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": ua})
+                self.assertEqual(code, 404)
+                self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Kiosk User-Agent containing "wv" should update LAST_KIOSK_TS
+            before_wv = time.time()
+            code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": "Mozilla/5.0 (Linux; Android 10; wv)"})
+            self.assertEqual(code, 404)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_wv)
+
+            # Kiosk User-Agent containing "deckkiosk" should update LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            before_kiosk = time.time()
+            code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": "deckkiosk/1.0"})
+            self.assertEqual(code, 404)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
 
 
 if __name__ == "__main__":
