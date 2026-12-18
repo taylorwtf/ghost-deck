@@ -802,6 +802,20 @@ body.sleep .pulse{animation:none}
  }
 })();
 
+var _ETAG_CACHE={};
+function isPageVisible(){return typeof document==="undefined"||document.visibilityState!=="hidden";}
+function fetchJSONIfChanged(url,onData,onErr,onNotModified){
+ var hdrs={};
+ if(_ETAG_CACHE[url])hdrs["If-None-Match"]=_ETAG_CACHE[url];
+ return fetch(url,{headers:hdrs}).then(function(r){
+  if(!r)return;
+  if(r.status===304){if(onNotModified)onNotModified();return;}
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  var et=r.headers&&r.headers.get?r.headers.get("ETag"):null;
+  if(et)_ETAG_CACHE[url]=et;
+  return r.json().then(function(d){if(onData)onData(d);});
+ }).catch(function(e){if(onErr)onErr(e);});
+}
 var M=null,ws=null,lastMsg=0,t0=null,hist=[],seen={},HIST=null,VIEW="hud",IS_CACHED=false,CACHE_TS=0,_lastSave=0;
 function saveCache(){if(!M||IS_CACHED)return;var now=Date.now();if(now-_lastSave<4000)return;_lastSave=now;
  try{localStorage.setItem("deck_swr_v1",JSON.stringify({ts:now,M:M,OCC:OCC||{},PRES:PRES||0,WATCH:WATCH||{},INS:INS||null}));}catch(e){}}
@@ -849,8 +863,8 @@ var TM={on:false,t:0,play:false,iv:null};
 function tmMinAgo(){return Math.max(0,Math.min(1440,Math.round((Date.now()/1000-TM.t)/60)));}
 function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  if(TM.on&&!TM.deep){TM.deep=true;
-  fetch("/api/hists?mins=1440").then(function(r){return r.json()}).then(function(h){
-   if(h&&!h.err){HISTS=h;if(M)render();}}).catch(function(){});}
+  fetchJSONIfChanged("/api/hists?mins=1440",function(h){
+   if(h&&!h.err){HISTS=h;if(M)render();}});}
  $("tmrail").style.display="flex";
  $("tmv").textContent=TM.on?("REPLAY -"+minAgo+"m  @ "+new Date(TM.t*1000).toTimeString().slice(0,5)):"LIVE";
  $("tmsl").value=minAgo;
@@ -1159,7 +1173,7 @@ function poll(){window.pollOn=1;
   fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;render()});
   setTimeout(poll,3000);
  }).catch(function(){setTimeout(poll,3000)});}
-setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then(function(h){HIST=h;if(M)render()}).catch(function(){});},1600);
+setTimeout(function(){fetchJSONIfChanged("/api/hist",function(h){HIST=h;if(M)render();});},1600);
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
@@ -1182,8 +1196,8 @@ document.addEventListener("touchend",function(e){if(swX==null)return;
 // ===== Stage3 pro layer =====
 var WATCH={},OCC={},PRES=0,HISTS={},SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null;
 var INS=null;
-function fetchINS(){fetch("/api/insights").then(function(r){return r.json()}).then(function(d){
- if(d&&d.contacts){INS=d;narr();if(M)render();}}).catch(function(){});}
+function fetchINS(){fetchJSONIfChanged("/api/insights",function(d){
+ if(d&&d.contacts){INS=d;narr();if(M)render();}});}
 function narr(){if(!INS)return;var cs=INS.contacts,sent=[];
  var i,k;
  for(i=0;i<INS.arrivals.length&&i<4;i++){k=INS.arrivals[i];
@@ -1201,12 +1215,12 @@ function trMark(k){if(!INS||!INS.contacts[k])return "";var d=INS.contacts[k];
  if(d.slope>=0.4)return '<span class="tr tru">&#9650;'+d.slope+'</span>';
  if(d.slope<=-0.4)return '<span class="tr trd">&#9660;'+d.slope+'</span>';
  return '';}
-function fm(){fetch("/api/meta").then(function(r){return r.json()}).then(function(d){
+function fm(){fetchJSONIfChanged("/api/meta",function(d){
  WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
  OCC=d.occ||{};PRES=d.presence_1h||0;
- if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK);}).catch(function(){});
- fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h;if(VIEW==="fx")drawFx2();if(M)render()}).catch(function(){});}
-setTimeout(fetchINS,2200);
+ if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK);});
+ fetchJSONIfChanged("/api/hists",function(h){HISTS=h;if(VIEW==="fx")drawFx2();if(M)render();});}
+setTimeout(function(){if(isPageVisible())fetchINS();},2200);
 function fetchEST(){fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
  if(!d)return;
  var b=d.battery_pct||0,bb=$("ebBatt");bb.textContent="BATT "+b+"%";bb.className="eb-c"+(b<=20?" warn":" ok");
@@ -1221,7 +1235,7 @@ function fetchEST(){fetch("/api/estate").then(function(r){return r.json()}).then
  else{mc.textContent="MAC --";mc.className="eb-c warn";}
 }).catch(function(){})}
 setInterval(fetchEST,10000);fetchEST();
-function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(function(d){
+function drawHeat(){fetchJSONIfChanged("/api/heat",function(d){
  var cv=$("heatC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
  var chans=d.chans||[],grid=d.grid||{},nb=Math.max(1,Math.round((d.ts-d.t0)/(d.bucket||300)));
@@ -1244,8 +1258,8 @@ function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(f
   }
  }
  var hm=$("heatMeta");if(hm)hm.textContent="6H · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
-}).catch(function(){})}
-setInterval(drawHeat,60000);setTimeout(drawHeat,2500);
+});}
+setInterval(function(){if(isPageVisible())drawHeat();},60000);setTimeout(function(){if(isPageVisible())drawHeat();},2500);
 function fmtDur(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
 function drawFP(){fetch("/api/atlas").then(function(r){return r.json()}).then(function(rows){
  var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
@@ -1261,7 +1275,7 @@ function drawFP(){fetch("/api/atlas").then(function(r){return r.json()}).then(fu
  var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · probe-only outlined hot";
 }).catch(function(){})}
 setInterval(drawFP,60000);setTimeout(drawFP,3000);
-function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){
+function drawLTETruth(){fetchJSONIfChanged("/api/lte_truth",function(d){
  var cv=$("lteC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
  var cells=d.cells||[];var nb=144;
@@ -1303,8 +1317,8 @@ function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()
   h+="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b> · MIB: <b>"+(m.dl_bw||"?")+" / phich "+(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
   for(var i=0;i<cells.length;i++)h+="<div>PCI <b>"+cells[i].pci+"</b> EARFCN <b>"+cells[i].earfcn+"</b> HITS <b>"+cells[i].n+"</b> FIRST "+new Date(cells[i].first*1000).toISOString().slice(5,16).replace("T"," ")+" LAST "+new Date(cells[i].last*1000).toISOString().slice(5,16).replace("T"," ")+"</div>";
   kv.innerHTML=h;}
-}).catch(function(){})}
-setInterval(drawLTETruth,60000);setTimeout(drawLTETruth,3500);
+});}
+setInterval(function(){if(isPageVisible())drawLTETruth();},60000);setTimeout(function(){if(isPageVisible())drawLTETruth();},3500);
 window.ACKS={};
 function fetchACKS(){fetch("/api/acks").then(function(r){return r.json()}).then(function(d){window.ACKS=d||{};if(window.M)render();}).catch(function(){})}
 function postAck(id,st){fetch("/api/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,state:st})}).then(function(r){return r.json()}).then(function(d){if(d.ok){window.ACKS=d.acks||window.ACKS;if(window.M)render();}}).catch(function(){})}
@@ -1425,7 +1439,8 @@ function drawFPProv(){fetch("/api/field_prov").then(function(r){return r.json()}
  var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
 }).catch(function(){})}
 setInterval(drawFPProv,60000);setTimeout(drawFPProv,3000);
-setInterval(fm,30000);fm();setInterval(fetchINS,60000);
+setInterval(function(){if(isPageVisible())fm();},30000);if(isPageVisible())fm();setInterval(function(){if(isPageVisible())fetchINS();},60000);
+document.addEventListener("visibilitychange",function(){if(isPageVisible()){fm();fetchINS();drawHeat();drawLTETruth();}});
 function sparkSvg(k){if(!k)return '';var pts=HISTS[k]||[];
  if(pts.length<2)return '<svg class="spkg" viewBox="0 0 60 16"><line x1="0" y1="12" x2="60" y2="12" stroke="#1d2436" stroke-width="1"/></svg>';
  var n=pts.length,step=Math.max(1,Math.floor(n/20)),coords=[],mn=-105,mx=-35,lastV=-90;
@@ -1585,7 +1600,9 @@ function alertSound(alerts){var nowS=NOW/1000;
   if(window._opPulse)window._opPulse(1.0);
   var rt=RTONE[a.rule];if(rt)chirp(rt[0],rt[1],0.13);else if(a.sev==="HIGH")chirp(3,1180,0.13);else sfx("alert");}}
 function openDrawer(skey){if(!skey)return;DRAWK=skey;
- fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){return r.json()}).then(function(d){
+ var url="/api/contact?key="+encodeURIComponent(skey);
+ if(!DW||DW.key!==skey)delete _ETAG_CACHE[url];
+ fetchJSONIfChanged(url,function(d){
   DW=d;var f=d.facts||{};var rows=[["KEY",d.key]];
   if(f.ssid!==undefined)rows.push(["SSID",f.ssid||"<hidden>"]);
   if(f.bssid)rows.push(["BSSID",f.bssid]);
@@ -1607,7 +1624,8 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   $("dwB").innerHTML='<div class="kv">'+h+'</div>';
   $("dwN").value=d.note||"";
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
-  $("drawer").style.display="block";drawDW();}).catch(function(){});}
+  $("drawer").style.display="block";drawDW();},null,function(){
+  if(DW&&DW.key===skey&&$("drawer").style.display!=="block")$("drawer").style.display="block";});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=DW.hist||[];
  x.fillStyle="#000";x.fillRect(0,0,860,160);
  x.strokeStyle="#0a3a3c";x.strokeRect(0.5,0.5,859,159);
@@ -1781,12 +1799,12 @@ function fieldLoop(){if(VIEW!=="field"||!FIMG){FRAF=0;return;}
 function startFieldLoop(){if(!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
 function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
  FNEXT=Date.now();
- fetch("/api/field").then(function(r){return r.json()}).then(function(d){
+ fetchJSONIfChanged("/api/field",function(d){
   if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");return;}
   F=d;buildField();
   if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+F.evts.length+" EVENTS - 24H DEEP";
   startFieldLoop();
- }).catch(function(){if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;});}
+ },function(){if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;},function(){if(F)startFieldLoop();});}
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
