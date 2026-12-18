@@ -793,6 +793,10 @@ int main(void)
         for(int i = 0; i < number_fds; i++) {
             struct pollfd some_fd = fds[i];
             
+            if(some_fd.fd != server && (some_fd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                goto remove_fd;
+            }
+
             if(!(some_fd.revents & POLLIN)) {
                 continue;
             }
@@ -805,15 +809,17 @@ int main(void)
                 
                 if (client < 0) error("read");
                 
-                if(number_fds > FDS_LEN) {
-                    fprintf(stderr, "Error: too much clients\n");
-                    exit(1);
+                if(number_fds >= FDS_LEN) {
+                    fprintf(stderr, "Error: too many clients\n");
+                    close(client);
+                    continue;
                 }
         
                 pthread_mutex_lock(&fdset_mutex);
         
                 fds[number_fds].fd = client;
                 fds[number_fds].events = POLLIN;
+                fds[number_fds].revents = 0;
                 number_fds++;
         
                 pthread_mutex_unlock(&fdset_mutex);
@@ -856,10 +862,14 @@ int main(void)
 
 remove_fd:
                 pthread_mutex_lock(&fdset_mutex);
-                
-                memcpy(&fds[i], &fds[i + 1], sizeof(fds[0]) * (FDS_LEN - number_fds));
+
+                close(some_fd.fd);
+                if (i < number_fds - 1) {
+                    memmove(&fds[i], &fds[i + 1], sizeof(fds[0]) * (number_fds - i - 1));
+                }
                 number_fds--;
-        
+                i--;
+
                 pthread_mutex_unlock(&fdset_mutex);
             }
         }

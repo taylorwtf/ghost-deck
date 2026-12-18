@@ -3,7 +3,7 @@
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+import errno, fcntl, json, os, re, select, selectors, signal, socket, subprocess, sys, threading, time
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -57,42 +57,152 @@ def open_diag():
             time.sleep(2)
     return None
 
-def pump(src, dst, st):
-    try:
-        while True:
-            data = os.read(src, 65536)
-            if not data:
-                break
-            dst.sendall(data)
-            st["bytes"] = st.get("bytes", 0) + len(data)
-    except Exception:
-        pass
-    try:
-        dst.shutdown(socket.SHUT_WR)
-    except Exception:
-        pass
+def _write_all_fd(fd, data):
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write to diag fd")
+            written += n
+        except BlockingIOError:
+            _, w, _ = select.select([], [fd], [], 1.0)
+            if not w:
+                raise TimeoutError("timed out writing to diag fd")
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                _, w, _ = select.select([], [fd], [], 1.0)
+                if not w:
+                    raise TimeoutError("timed out writing to diag fd")
+            elif e.errno == errno.EINTR:
+                continue
+            else:
+                raise
 
-def serve_diag(fd, st):
-    srv = socket.socket()
+
+def serve_diag(fd, st, stop_event=None):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", PORT))
     srv.listen(1)
-    while True:
-        c, _ = srv.accept()
-        st["bridge_clients"] = st.get("bridge_clients", 0) + 1
-        t1 = threading.Thread(target=pump, args=(fd, c, st), daemon=True)
-        t2 = threading.Thread(target=pump2, args=(c, fd, st), daemon=True)
-        t1.start(); t2.start()
+    srv.setblocking(False)
+    st["bridge_port"] = srv.getsockname()[1]
 
-def pump2(sock, fd, st):
+    sel = selectors.PollSelector()
+    sel.register(srv, selectors.EVENT_READ, data="server")
+
+    client = None
+    diag_registered = False
+
+    def close_client():
+        nonlocal client, diag_registered
+        if diag_registered:
+            try:
+                sel.unregister(fd)
+            except Exception:
+                pass
+            diag_registered = False
+        if client is not None:
+            try:
+                sel.unregister(client)
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+            client = None
+
     try:
-        while True:
-            data = sock.recv(65536)
-            if not data:
-                break
-            os.write(fd, data)
-    except Exception:
-        pass
+        while not (stop_event is not None and stop_event.is_set()):
+            try:
+                events = sel.select(timeout=0.5)
+            except InterruptedError:
+                continue
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                raise
+
+            for key, _ in events:
+                kind = key.data
+                if kind == "server":
+                    try:
+                        new_client, _ = srv.accept()
+                    except BlockingIOError:
+                        continue
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            continue
+                        raise
+
+                    # Single-client ownership: cleanly close any prior client before attaching new one
+                    close_client()
+                    client = new_client
+                    client.settimeout(5.0)
+                    sel.register(client, selectors.EVENT_READ, data="client")
+                    sel.register(fd, selectors.EVENT_READ, data="diag")
+                    diag_registered = True
+                    st["bridge_clients"] = st.get("bridge_clients", 0) + 1
+
+                elif kind == "diag":
+                    if client is None:
+                        continue
+                    try:
+                        data = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            continue
+                        log("diag read error", e)
+                        close_client()
+                        continue
+
+                    if not data:
+                        close_client()
+                        continue
+
+                    try:
+                        client.sendall(data)
+                        st["bytes"] = st.get("bytes", 0) + len(data)
+                    except OSError:
+                        close_client()
+
+                elif kind == "client":
+                    if key.fileobj is not client:
+                        continue
+                    try:
+                        data = client.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError as e:
+                        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            continue
+                        close_client()
+                        continue
+
+                    if not data:
+                        close_client()
+                        continue
+
+                    try:
+                        _write_all_fd(fd, data)
+                    except (OSError, TimeoutError) as e:
+                        log("diag write error", e)
+                        close_client()
+    finally:
+        close_client()
+        try:
+            sel.unregister(srv)
+        except Exception:
+            pass
+        try:
+            srv.close()
+        except Exception:
+            pass
+        sel.close()
 
 def ring_bytes():
     tot = 0

@@ -43,6 +43,14 @@ class TcpConnector(HdlcMixin, BaseInput):
 
                 socket_read = self.socket.recv(1024 * 1024 * 10)
 
+                if not socket_read:
+                    error(
+                        '\nThe connection to the TCP DIAG server was closed, or '
+                        + 'preempted by another QCSuper instance'
+                    )
+
+                    return
+
                 self.packet_buffer += socket_read
 
             while self.TRAILER_CHAR in self.packet_buffer:
