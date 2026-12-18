@@ -66,11 +66,11 @@ partition names) — audit them before transplanting to other hardware.
 │                                                                   │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
 │     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
-│     2. supervise watchdog       (relaunch if dead, every 20 s)    │
+│     2. supervise deck_supervisor.py (relaunch if dead, every 20 s)│
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
 │                                                                   │
-│   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
+│   deck_supervisor.py ──> python3 daemons from /root/deck         │
 │                                                                   │
 │     deck_server      :8400   deck UI + telemetry API             │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
@@ -101,8 +101,7 @@ never bare `kill` / `pgrep`.
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management. |
-| `deck_watchdog.sh` | Chroot-side loop — relaunch anything missing, every pass. |
+| `deck_supervisor.py` / `deck_cycle.py` | Chroot-side supervisor (relaunches all core daemons, `ble_poll.sh`, and kiosk within 20s) and safe lifecycle cycling. |
 
 ---
 
@@ -179,7 +178,7 @@ ssh -p 2222 root@<tablet-ip>
 chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
 
 # watch what is happening
-cat /data/local/deck.log
+cat /data/local/linux/root/deck/logs/deck.log
 ```
 
 ---
@@ -205,7 +204,7 @@ cat /data/local/deck.log
     │   └── qcsuper/           #   vendored upstream capture tool
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
-    ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
+    ├── deck_supervisor.py · deck_cycle.py
     ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
     ├── assets/                #   operator portraits, splash video
