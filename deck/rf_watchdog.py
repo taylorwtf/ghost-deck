@@ -2,7 +2,7 @@
 # rf_watchdog.py - STAGE2 alert engine. Reads live feeds; never invents.
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
-# RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
+# RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule (active when ble=LIVE): BLE_TRACKER.
 import json, os, sqlite3, time
 
 DB = "/root/deck/rf.db"
@@ -10,6 +10,9 @@ STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
 CYCLE = 10
+BLE_TRACKER_DWELL_S = int(os.environ.get("BLE_TRACKER_DWELL_S", "300"))
+BLE_TRACKER_MIN_HITS = int(os.environ.get("BLE_TRACKER_MIN_HITS", "3"))
+BLE_ACTIVE_WINDOW_S = int(os.environ.get("BLE_ACTIVE_WINDOW_S", "600"))
 _hb = 0
 
 ALERT_T = {}
@@ -39,8 +42,84 @@ def ha_push(entity, state, attrs):
         pass
 
 
+def classify_ble_tracker(company_id="", mfr_data="", service_uuids="", name="", tracker_hint=""):
+    hint = (tracker_hint or "").strip()
+    if hint:
+        return hint
+    cids = {c.strip().upper().replace("0X", "").zfill(4) for c in str(company_id or "").split(",") if c.strip()}
+    mfr = {}
+    if isinstance(mfr_data, dict):
+        mfr = {str(k).upper().replace("0X", "").zfill(4): str(v).lower() for k, v in mfr_data.items()}
+    elif isinstance(mfr_data, str) and mfr_data.strip():
+        try:
+            parsed = json.loads(mfr_data)
+            if isinstance(parsed, dict):
+                mfr = {str(k).upper().replace("0X", "").zfill(4): str(v).lower() for k, v in parsed.items()}
+        except Exception:
+            pass
+    uuids = [u.strip().lower() for u in str(service_uuids or "").split(",") if u.strip()]
+    lname = str(name or "").lower()
+
+    apple_payload = mfr.get("004C", "")
+    if "004C" in cids or "004C" in mfr:
+        if apple_payload.startswith(("1219", "0719")) or (apple_payload.startswith("12") and len(apple_payload) >= 20):
+            return "AirTag/FindMy"
+    if any("feed" in u or "feec" in u for u in uuids) or "067C" in cids or "067C" in mfr or "tile" in lname:
+        return "Tile"
+    if any("fd5a" in u for u in uuids) or ("0075" in cids and "smarttag" in lname) or "smarttag" in lname:
+        return "SmartTag"
+    if any("fcb2" in u or "fe2c" in u for u in uuids):
+        return "FMDN"
+    if any("fe33" in u or "fe65" in u for u in uuids) or "chipolo" in lname:
+        return "Chipolo"
+    return ""
+
+
+def evaluate_ble_trackers(db, st, base, alerts, ts=None,
+                          dwell_s=BLE_TRACKER_DWELL_S,
+                          min_sightings=BLE_TRACKER_MIN_HITS,
+                          active_window_s=BLE_ACTIVE_WINDOW_S):
+    if st.get("ble") != "LIVE":
+        return False
+    now_ts = time.time() if ts is None else ts
+    try:
+        ble_rows = db.execute(
+            "SELECT addr,name,rssi,vendor,company_id,mfr_data,service_uuids,tracker_hint,first,last,seen_count FROM ble"
+        ).fetchall()
+    except Exception:
+        return True
+
+    tracked = base.setdefault("ble_trackers", {})
+    for addr, name, rssi, vendor, company_id, mfr_data, service_uuids, tracker_hint, first, last, seen_count in ble_rows:
+        if last is None or (now_ts - float(last)) > active_window_s:
+            continue
+        kind = classify_ble_tracker(company_id, mfr_data, service_uuids, name, tracker_hint)
+        if not kind:
+            continue
+        dwell = max(0.0, float(last) - float(first if first is not None else last))
+        hits = int(seen_count or 1)
+        if dwell >= dwell_s and hits >= min_sightings:
+            key = f"BLE_TRACKER:{addr}"
+            rssi_str = f"{rssi} dBm" if rssi is not None else "n/a"
+            msg = f"{kind} {addr} dwell {int(dwell)}s ({hits} hits, {rssi_str})"
+            if fresh("BLE_TRACKER", addr):
+                alerts.append({
+                    "ts": now(),
+                    "sev": "HIGH",
+                    "rule": "BLE_TRACKER",
+                    "key": key,
+                    "data": msg,
+                })
+                db.execute(
+                    "INSERT INTO events VALUES(?,?,?,?)",
+                    (now_ts, "ble", "BLE_TRACKER", msg),
+                )
+            tracked[addr] = {"kind": kind, "last": last, "dwell": int(dwell), "hits": hits}
+    return True
+
+
 def main():
-    base = {"bssids": {}, "ssid_bss": {}}
+    base = {"bssids": {}, "ssid_bss": {}, "ble_trackers": {}}
     try:
         base = json.load(open(BASE))
     except Exception:
@@ -49,7 +128,7 @@ def main():
     while True:
         if os.path.exists("/data/adb/edge-core/wd_reset"):
             os.unlink("/data/adb/edge-core/wd_reset")
-            base = {"bssids": {}, "ssid_bss": {}}
+            base = {"bssids": {}, "ssid_bss": {}, "ble_trackers": {}}
             alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         try:
             st = json.load(open(STATE))
@@ -169,6 +248,7 @@ def main():
             base["paging_recs"] = pob.get("recs", base.get("paging_recs", 0))
         except Exception:
             pass
+        ble_active = evaluate_ble_trackers(db, st, base, alerts, ts=ts)
         db.commit()
         db.close()
         # push alerts newer than last cursor; HA link heartbeat once a minute
@@ -187,7 +267,8 @@ def main():
         with open(tmp, "w") as f:
             json.dump({"ts": now(), "watch": "LIVE", "rules_active":
                        ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                        "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
+                        "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+                        "BLE:TRACKER_ACTIVE" if ble_active else "BLE:STANDBY_STACK_LOCKED"],
                        "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
         os.replace(tmp, OUT)
         tmp = BASE + ".tmp"

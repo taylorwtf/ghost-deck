@@ -546,6 +546,16 @@ body.sleep .pulse{animation:none}
      <div class="rc">LAST</div>
     </div>
     <div id="wifiRows"></div>
+    <div class="h2" style="margin-top:16px">BLE ADVERTISEMENTS <span class="r" id="bleMeta">standby</span></div>
+    <div class="row conhead">
+     <div class="rt">ADDRESS</div><div class="ri">NAME / VENDOR</div>
+     <div class="rf">TAG / SIG</div>
+     <div class="rs">RSSI</div>
+     <div class="rd">HITS</div>
+     <div class="ro">FIRST</div>
+     <div class="rc">LAST</div>
+    </div>
+    <div id="bleRows"></div>
    </div>
    <div class="view" id="v-lte">
     <div class="grid2">
@@ -901,7 +911,7 @@ function render(){
  var html="";
  html+=rbItem("LTE",s.lte,((s.lte_diag_bytes||0)/1024).toFixed(0)+"K");
  html+=rbItem("WI-FI",s.wifi,(s.wifi_networks!=null?s.wifi_networks+" BSS":""));
- html+=rbItem("BLE",s.ble,"");
+ html+=rbItem("BLE",s.ble,(s.ble==="LIVE"&&s.ble_devices!=null)?(s.ble_devices+" DEV"):"");
  html+=rbItem("GNSS",s.gnss,"");
  html+=rbItem("SDR",s.rtl_sdr,"");
  html+=rbItem("LINK",staleSec<20?"WS LIVE":"WS DOWN",M.ha_ts?("HA "+ago(M.ha_ts)):"");
@@ -1023,20 +1033,40 @@ function timeline(cons,alerts){var c=$("tlc"),x=c.getContext("2d"),W=1818,H=58;
 function renderWifi(){var s=M.state||{},i;
  var rEl=document.querySelector("#v-wifi .h2 .r");
  if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+(M.wifi||[]).length+" BSS observed";
- var cards=[["BLE",s.ble,"tracker rules armed"],["GNSS",s.gnss,"schema ready in rf.db"],["RTL-SDR",s.rtl_sdr,"hot-plug poll live"]];
- var ch="";for(i=0;i<cards.length;i++)ch+=stTile(cards[i][0],cards[i][1],null,cards[i][2]);
+ var bleList=M.ble||[];
+ var wdAlerts=(M.watchdog&&M.watchdog.alerts)||[];
+ var bleTrackerN=0;for(i=0;i<wdAlerts.length;i++)if(wdAlerts[i]&&wdAlerts[i].rule==="BLE_TRACKER")bleTrackerN++;
+ var bleLive=(s.ble==="LIVE");
+ var bleDevN=(s.ble_devices!=null)?s.ble_devices:bleList.length;
+ var bleSub=bleLive?(bleDevN+" dev · "+(bleTrackerN?(bleTrackerN+" tracker alert"+(bleTrackerN===1?"":"s")):"tracker rules active")):"tracker rules armed · standby";
+ var cards=[["BLE",s.ble,bleLive?(s.ble_ts||null):null,bleSub],["GNSS",s.gnss,null,"schema ready in rf.db"],["RTL-SDR",s.rtl_sdr,null,"hot-plug poll live"]];
+ var ch="";for(i=0;i<cards.length;i++)ch+=stTile(cards[i][0],cards[i][1],cards[i][2],cards[i][3]);
  $("sensorCards").innerHTML=ch;
  var w=M.wifi||[];
  var rows="";
  for(i=0;i<w.length;i++){var wf=w[i];
   var rss=(wf.rssi!=null)?wf.rssi:"-";
   var fq=(wf.mhz!=null?((wf.mhz>=3000?(wf.mhz/1000).toFixed(2)+" GHz":wf.mhz+" MHz")):"-")+" ch"+(wf.chan!=null?wf.chan:"?");
-  rows+='<div class="row"><div class="ri">'+esc(wf.bssid)+'</div><div>'+esc(wf.ssid||"<hidden>")+'</div>'+
+  var vendHtml=wf.vendor?' <span class="dim" style="font-size:10px">'+esc(wf.vendor)+'</span>':"";
+  rows+='<div class="row"><div class="ri">'+esc(wf.bssid)+vendHtml+'</div><div>'+esc(wf.ssid||"<hidden>")+'</div>'+
    '<div class="rf">'+fq+'</div><div class="rs">'+rss+(wf.rssi!=null?" dBm":"")+'</div>'+
    '<div class="dim">'+esc(wf.cipher||"-")+'</div><div class="rd">'+ago(wf.first)+'</div>'+
    '<div class="ro">'+ago(wf.last)+'</div></div>';}
  if(!rows)rows='<div class="quiet">NO BSS OBSERVED - ENVIRONMENT QUIET</div>';
- $("wifiRows").innerHTML=rows;}
+ $("wifiRows").innerHTML=rows;
+ var bm=$("bleMeta");
+ if(bm)bm.textContent=bleLive?((s.ble_src||"android_ble_bridge")+" - "+bleList.length+" devices"+(bleTrackerN?" · "+bleTrackerN+" TRACKER ALERT":"")):"STANDBY_STACK_LOCKED";
+ var brows="";
+ for(i=0;i<bleList.length;i++){var bd=bleList[i];
+  var brss=(bd.rssi!=null)?(bd.rssi+" dBm"):"-";
+  var bname=(bd.name?esc(bd.name):'<span class="hidden-ssid">&lt;unnamed&gt;</span>')+(bd.vendor?' <span class="dim" style="font-size:10px">· '+esc(bd.vendor)+'</span>':"");
+  var bsig=bd.tracker_hint?('<span class="sevchip sev-HIGHchip">'+esc(bd.tracker_hint)+'</span>'):esc(bd.company_id||"-");
+  brows+='<div class="row"><div class="rt" title="'+esc(bd.addr)+'">'+esc(midMac(bd.addr))+'</div><div class="ri">'+bname+'</div>'+
+   '<div class="rf">'+bsig+'</div><div class="rs">'+brss+'</div>'+
+   '<div class="rd">'+esc(bd.seen_count||1)+'</div><div class="ro">'+ago(bd.first)+'</div>'+
+   '<div class="rc">'+ago(bd.last)+'</div></div>';}
+ if(!brows)brows='<div class="quiet">'+(bleLive?"NO BLE DEVICES OBSERVED - ENVIRONMENT QUIET":"BLE STANDBY - ADAPTER LOCKED")+'</div>';
+ if($("bleRows"))$("bleRows").innerHTML=brows;}
 function renderLte(){var s=M.state||{},i;
  var cells=s.lte_cells||[];
  var html="";
@@ -1152,7 +1182,8 @@ function connect(){
   if(window.WCL>=2){window.WCL=0;poll();return;}setTimeout(connect,2000)};}
 function poll(){window.pollOn=1;
  fetch("/api/stage2").then(function(r){return r.json()}).then(function(d){
-  M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ring:d.ring||[],mib:d.mib||null,
+  M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ble:d.ble||[],ble_n:d.ble_n||0,
+     ble_tracker_alerts:d.ble_tracker_alerts||0,ring:d.ring||[],mib:d.mib||null,
      paging:d.paging||null,phy:d.phy||null,ha_ts:d.ha_ts||null,
      cells_n:d.cells_n||0,gnss_n:d.gnss_n||0};
   lastMsg=Date.now();render();

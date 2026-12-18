@@ -546,7 +546,7 @@ def do_action(p, auth_token=None):
             os.makedirs(d)
             c = s2_db()
             man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "ble", "gnss"):
                 try:
                     cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
                     rows = c.execute("select * from %s" % t).fetchall()
@@ -629,6 +629,15 @@ def wifi_rows(n=24):
         return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
                 for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
                                    "from wifi order by last desc limit ?", (n,))]
+    except Exception:
+        return []
+
+def ble_rows(n=40):
+    try:
+        c = s2_db()
+        return [dict(zip(("addr","name","rssi","vendor","company_id","mfr_data","service_uuids","tracker_hint","first","last","seen_count"), r))
+                for r in c.execute("select addr,name,rssi,vendor,company_id,mfr_data,service_uuids,tracker_hint,first,last,seen_count "
+                                   "from ble order by last desc limit ?", (n,))]
     except Exception:
         return []
 
@@ -739,6 +748,7 @@ def s2_bundle():
     except Exception:
         pass
     b["wifi"] = wifi_rows()
+    b["ble"] = ble_rows()
     b["ring"] = ring_files()
     try:
         c = s2_db()
@@ -746,6 +756,13 @@ def s2_bundle():
         b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
     except Exception:
         b["cells_n"] = 0; b["gnss_n"] = 0
+    try:
+        c = s2_db()
+        b["ble_n"] = c.execute("select count(*) from ble").fetchone()[0]
+    except Exception:
+        b["ble_n"] = len(b["ble"])
+    wd_alerts = (b.get("watchdog") or {}).get("alerts") or []
+    b["ble_tracker_alerts"] = sum(1 for a in wd_alerts if a.get("rule") == "BLE_TRACKER")
     return b
 
 def csv_export(table):
@@ -1325,6 +1342,8 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
         elif path_only == "/api/wifi":
             self._send(200, json.dumps(wifi_rows(40)))
+        elif path_only == "/api/ble":
+            self._send(200, json.dumps(ble_rows(40)))
         elif path_only == "/api/ring":
             self._send(200, json.dumps(ring_files()))
         elif path_only == "/api/estate":
@@ -1368,7 +1387,7 @@ class H(BaseHTTPRequestHandler):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
                 self._send(200, geojson_export(), "application/geo+json")
-            elif kind in ("wifi", "cells", "events", "gnss"):
+            elif kind in ("wifi", "ble", "cells", "events", "gnss"):
                 self._send(200, csv_export(kind), "text/csv")
             else:
                 self._send(404, b"{}")
@@ -1475,6 +1494,19 @@ class H(BaseHTTPRequestHandler):
             r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
             if r:
                 out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+        elif key.startswith("b:"):
+            try:
+                r = c.execute(
+                    "SELECT addr,name,rssi,vendor,company_id,mfr_data,service_uuids,tracker_hint,first,last,seen_count FROM ble WHERE addr=?",
+                    (key[2:],),
+                ).fetchone()
+                if r:
+                    out["facts"] = dict(zip(
+                        ("addr", "name", "rssi", "vendor", "company_id", "mfr_data", "service_uuids", "tracker_hint", "first", "last", "seen_count"),
+                        r,
+                    ))
+            except Exception:
+                pass
         for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
             out["hist"].append([round(ts), v])
         n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()

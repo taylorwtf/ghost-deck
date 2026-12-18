@@ -169,6 +169,15 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
+# 10b. Shipped deck/ble_poll.sh exists and passes check_ble_poll_target when staged 0700
+STAGED_REPO_BLE="$GOOD_DIR/repo_ble_poll.sh"
+if [ -f "$REPO_ROOT/deck/ble_poll.sh" ]; then
+  cp "$REPO_ROOT/deck/ble_poll.sh" "$STAGED_REPO_BLE"
+  chmod 700 "$STAGED_REPO_BLE"
+fi
+assert_pass "shipped deck/ble_poll.sh staged 0700 passes check_ble_poll_target" \
+  check_ble_poll_target "$STAGED_REPO_BLE" "$LEGACY_BLE" "$CURRENT_UID"
+
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"
 mkdir -p "$MOCK_BIN"
