@@ -255,11 +255,38 @@ S2_KMSG="$S2_ROOT/kmsg"
 S2_MOUNTS="$S2_ROOT/mounts"
 S2_BIN="$S2_ROOT/bin"
 S2_CALLS="$S2_ROOT/chroot_calls.log"
-mkdir -p "$S2_CH/root/deck" "$S2_BIN"
+mkdir -p "$S2_CH/root/deck/lte" "$S2_BIN"
+chmod 755 "$S2_CH"
+chmod 700 "$S2_CH/root" "$S2_CH/root/deck" "$S2_CH/root/deck/lte"
+for _s2_script in \
+  "$S2_CH/root/deck/lte/lte_watch.py" \
+  "$S2_CH/root/deck/rf_collector.py" \
+  "$S2_CH/root/deck/rf_watchdog.py" \
+  "$S2_CH/root/deck/usb_pull.py" \
+  "$S2_CH/root/deck/lte_decode.py" \
+  "$S2_CH/root/deck/deck_supervisor.py" \
+  "$S2_CH/root/deck/launch_keep.sh"; do
+  printf '#!/bin/sh\n' > "$_s2_script"
+  chmod 700 "$_s2_script"
+done
 : > "$S2_KMSG"
-printf 'tmpfs /data/local/linux/data/misc/wifi/sockets tmpfs rw 0 0\n' > "$S2_MOUNTS"
+cat > "$S2_MOUNTS" <<EOF
+proc $S2_CH/proc proc rw 0 0
+tmpfs $S2_CH/dev tmpfs rw 0 0
+devpts $S2_CH/dev/pts devpts rw 0 0
+tmpfs $S2_CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
 
 # Mock tools so stage2-service.sh executes completely without Android hardware or sleeping
+REAL_STAT=$(command -v stat)
+cat > "$S2_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+exec "$REAL_STAT" "\$@"
+EOF
 cat > "$S2_BIN/netstat" <<'EOF'
 #!/bin/sh
 printf 'tcp 0 0 127.0.0.1:8400 0.0.0.0:* LISTEN\n'
@@ -285,7 +312,7 @@ cat > "$S2_BIN/chroot" <<EOF
 printf 'CHROOT:%s\n' "\$*" >> "$S2_CALLS"
 printf 'DAEMON_OUT:%s\n' "\$*"
 EOF
-chmod 755 "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/chroot"
+chmod 755 "$S2_BIN/stat" "$S2_BIN/netstat" "$S2_BIN/pgrep" "$S2_BIN/pkill" "$S2_BIN/am" "$S2_BIN/setsid" "$S2_BIN/chroot"
 
 # Run stage2-service.sh when EDGE_CORE_DIR does NOT exist yet
 PATH="$S2_BIN:$PATH" \
@@ -293,6 +320,7 @@ EDGE_CORE_DIR="$S2_EDGE" \
 STAGE2_LOG="$S2_EDGE/stage2-boot.log" \
 STAGE2_LOG_MAX_BYTES=64 \
 STAGE2_LOG_MAX_BACKUPS=3 \
+DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
 CH="$S2_CH" \
 DECK_LOG_DIR="$S2_CH/root/deck/logs" \
 HOST_DECK_LOG="$S2_CH/root/deck/logs/deck.log" \
@@ -324,6 +352,7 @@ EDGE_CORE_DIR="$S2_EDGE" \
 STAGE2_LOG="$S2_EDGE/stage2-boot.log" \
 STAGE2_LOG_MAX_BYTES=64 \
 STAGE2_LOG_MAX_BACKUPS=3 \
+DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
 CH="$S2_CH" \
 DECK_LOG_DIR="$S2_CH/root/deck/logs" \
 HOST_DECK_LOG="$S2_CH/root/deck/logs/deck.log" \
