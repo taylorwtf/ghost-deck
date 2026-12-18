@@ -923,6 +923,163 @@ def field_bundle():
             "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
             "watch": watch}
 
+
+def graph_bundle(mins=240):
+    try:
+        mins = max(40, min(1440, int(mins)))
+    except Exception:
+        mins = 240
+    now = time.time()
+    t0 = now - mins * 60
+    empty = {"mins": mins, "nb": 0, "nodes": [], "edges": []}
+    try:
+        c = s2_db()
+    except Exception:
+        return empty
+    try:
+        buck = {}
+        pts_cnt = {}
+        bmin = None
+        bmax = None
+        try:
+            for key, ts in c.execute("SELECT key,ts FROM rssi_hist WHERE ts>=?", (t0,)):
+                if not key or ts is None:
+                    continue
+                b = int(ts // 300)
+                s = buck.get(key)
+                if s is None:
+                    s = set()
+                    buck[key] = s
+                s.add(b)
+                pts_cnt[key] = pts_cnt.get(key, 0) + 1
+                if bmin is None or b < bmin:
+                    bmin = b
+                if bmax is None or b > bmax:
+                    bmax = b
+        except Exception:
+            return empty
+
+        if not buck:
+            return empty
+
+        nb = max(1, bmax - bmin + 1)
+        bcnt = {k: len(bs) for k, bs in buck.items()}
+        min_w = max(2, min(6, int(nb * 0.35)))
+
+        ssid_of = {}
+        labels = {}
+        try:
+            for bssid, ssid in c.execute("SELECT bssid,ssid FROM wifi"):
+                if not bssid:
+                    continue
+                k_exact = "w:" + bssid
+                k_lower = "w:" + bssid.lower()
+                s_clean = (ssid or "").strip()
+                valid_ssid = bool(s_clean and s_clean != "?" and s_clean.lower() != "<hidden>")
+                lbl = s_clean if valid_ssid else bssid
+                labels[k_exact] = lbl
+                labels.setdefault(k_lower, lbl)
+                if valid_ssid:
+                    ssid_of[k_exact] = s_clean
+                    ssid_of.setdefault(k_lower, s_clean)
+        except Exception:
+            pass
+
+        watch_set = set()
+        try:
+            for (wk,) in c.execute("SELECT key FROM watch"):
+                watch_set.add(wk)
+        except Exception:
+            pass
+
+        ranked = sorted(pts_cnt.keys(), key=lambda k: (-pts_cnt[k], -bcnt[k], k))
+        sel = []
+        picked = set()
+        for k in ranked:
+            if len(sel) >= 24:
+                break
+            if pts_cnt[k] >= 2 and bcnt[k] < 0.5 * nb:
+                sel.append(k)
+                picked.add(k)
+        for k in ranked:
+            if len(sel) >= 30:
+                break
+            if k not in picked and bcnt[k] >= 0.5 * nb:
+                sel.append(k)
+                picked.add(k)
+        for k in ranked:
+            if len(sel) >= 30:
+                break
+            if k not in picked:
+                sel.append(k)
+                picked.add(k)
+
+        nodes = []
+        for k in sel:
+            lbl = labels.get(k) or labels.get(k.lower()) or (k[2:14] if k.startswith("w:") else k[:16])
+            nodes.append({
+                "k": k,
+                "label": lbl,
+                "deg": 0,
+                "transient": bool(bcnt[k] < 0.5 * nb),
+                "watched": bool(k in watch_set),
+            })
+
+        edges = []
+        edge_pairs = set()
+        best = {}
+        n_nodes = len(nodes)
+        for i in range(n_nodes):
+            ki = nodes[i]["k"]
+            ai = buck[ki]
+            ca = bcnt[ki]
+            si = ssid_of.get(ki) or ssid_of.get(ki.lower())
+            ti = nodes[i]["transient"]
+            for j in range(i + 1, n_nodes):
+                kj = nodes[j]["k"]
+                bj = buck[kj]
+                w = len(ai & bj)
+                cb = bcnt[kj]
+                lift = (w * nb / (ca * cb)) if (ca and cb) else 0.0
+                sj = ssid_of.get(kj) or ssid_of.get(kj.lower())
+                same_ss = bool(si and sj and si == sj)
+                if same_ss:
+                    edges.append({"a": i, "b": j, "w": max(w, 10), "kind": "ssid"})
+                    edge_pairs.add((i, j))
+                    nodes[i]["deg"] += 1
+                    nodes[j]["deg"] += 1
+                elif w >= min_w and lift >= 1.4:
+                    edges.append({"a": i, "b": j, "w": w, "kind": "copres"})
+                    edge_pairs.add((i, j))
+                    nodes[i]["deg"] += 1
+                    nodes[j]["deg"] += 1
+                elif w >= 2 and (ti or nodes[j]["transient"]):
+                    if ti:
+                        prev = best.get(i)
+                        if prev is None or lift > prev[2]:
+                            best[i] = (j, w, lift)
+                    if nodes[j]["transient"]:
+                        prev = best.get(j)
+                        if prev is None or lift > prev[2]:
+                            best[j] = (i, w, lift)
+
+        for i in range(n_nodes):
+            if nodes[i]["deg"] == 0 and i in best:
+                j, w, _ = best[i]
+                pair = (i, j) if i < j else (j, i)
+                if pair not in edge_pairs:
+                    edges.append({"a": pair[0], "b": pair[1], "w": w, "kind": "copres"})
+                    edge_pairs.add(pair)
+                    nodes[i]["deg"] += 1
+                    nodes[j]["deg"] += 1
+
+        return {"mins": mins, "nb": nb, "nodes": nodes, "edges": edges}
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
 class H(BaseHTTPRequestHandler):
     def _is_ha_authorized(self):
         peer = self.client_address[0] if self.client_address else ""
@@ -1427,6 +1584,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps(insights_bundle()))
             except Exception as e:
                 self._send(200, '{"error": "%s"}' % e)
+        elif path_only == "/api/graph":
+            try:
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    mins = max(40, min(1440, int((q.get("mins") or [240])[0])))
+                except Exception:
+                    mins = 240
+                self._send(200, json.dumps(graph_bundle(mins=mins)))
+            except Exception as e:
+                self._send(200, json.dumps({"error": str(e)}))
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
