@@ -1,0 +1,26 @@
+# TB-X704V (MSM8953 / Adreno 506) a506_zap PIL firmware SHA-256 manifest template.
+#
+# Do NOT commit proprietary Qualcomm binary blobs to git.
+# On your workstation or device (using regular files, NEVER `adb shell dd`),
+# generate /data/adb/a506_zap/a506_zap.sha256 from your verified msm-variant
+# a506_zap segments:
+#
+#   sha256sum a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02 > a506_zap.sha256
+#
+# Then stage all four segments and this manifest on the tablet:
+#   /data/adb/a506_zap/a506_zap.mdt
+#   /data/adb/a506_zap/a506_zap.b00
+#   /data/adb/a506_zap/a506_zap.b01
+#   /data/adb/a506_zap/a506_zap.b02
+#   /data/adb/a506_zap/a506_zap.sha256
+#
+# Permissions on device (required by boot/10-a506-zap-pil.sh):
+#   chown -R 0:0 /data/adb/a506_zap
+#   chmod 0700 /data/adb/a506_zap
+#   chmod 0644 /data/adb/a506_zap/a506_zap.*
+#
+# Replace the placeholder lines below with real 64-character SHA-256 digests:
+<REPLACE_WITH_64_HEX_SHA256_FOR_MDT>  a506_zap.mdt
+<REPLACE_WITH_64_HEX_SHA256_FOR_B00>  a506_zap.b00
+<REPLACE_WITH_64_HEX_SHA256_FOR_B01>  a506_zap.b01
+<REPLACE_WITH_64_HEX_SHA256_FOR_B02>  a506_zap.b02
