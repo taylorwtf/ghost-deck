@@ -3,10 +3,14 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, sqlite3, sys, time
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
+LTE_STATE = "/data/adb/edge-core/lte_state.json"
+MIB_OBS = "/data/adb/edge-core/mib_obs.json"
+PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
+WD_RESET = "/data/adb/edge-core/wd_reset"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
 CYCLE = 10
@@ -39,27 +43,27 @@ def ha_push(entity, state, attrs):
         pass
 
 
-def main():
-    base = {"bssids": {}, "ssid_bss": {}}
+def run_cycle(base, alerts):
+    if os.path.exists(WD_RESET):
+        os.unlink(WD_RESET)
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
     try:
-        base = json.load(open(BASE))
+        with open(STATE) as f:
+            st = json.load(f)
     except Exception:
-        pass
-    alerts = []
-    while True:
-        if os.path.exists("/data/adb/edge-core/wd_reset"):
-            os.unlink("/data/adb/edge-core/wd_reset")
-            base = {"bssids": {}, "ssid_bss": {}}
-            alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
-        try:
-            st = json.load(open(STATE))
-        except Exception:
-            st = {}
-        try:
-            st["cells"] = json.load(open("/data/adb/edge-core/lte_state.json")).get("cells") or []
-        except Exception:
-            st["cells"] = []
-        db = sqlite3.connect(DB)
+        st = {}
+    try:
+        with open(LTE_STATE) as f:
+            st["cells"] = json.load(f).get("cells") or []
+    except Exception:
+        st["cells"] = []
+    cells = st.get("cells") or []
+    ts = time.time()
+    db = sqlite3.connect(DB, timeout=15)
+    try:
+        db.execute("PRAGMA busy_timeout=15000")
+        db.execute("PRAGMA journal_mode=WAL")
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
@@ -112,7 +116,6 @@ def main():
                     _ce[bssid + "|" + cipher] = _day
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -130,7 +133,8 @@ def main():
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
-            mob = json.load(open("/data/adb/edge-core/mib_obs.json"))
+            with open(MIB_OBS) as f:
+                mob = json.load(f)
             fp = mob.get("last")
             if fp:
                 prev = base.get("mib")
@@ -150,16 +154,19 @@ def main():
                                        prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     base["mib"] = fp
-        except Exception:
+        except FileNotFoundError:
             pass
+        except sqlite3.Error as e:
+            print(f"[watchdog] mib db error: {e}", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"[watchdog] mib check error: {e}", file=sys.stderr, flush=True)
         # --- paging volume: attach/paging traffic evidence per window
         try:
-            pob = json.load(open("/data/adb/edge-core/paging_obs.json"))
+            with open(PAGING_OBS) as f:
+                pob = json.load(f)
             if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
                     pob["recs"] > 5 * base.get("paging_recs", 0):
                 alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
@@ -169,31 +176,52 @@ def main():
             base["paging_recs"] = pob.get("recs", base.get("paging_recs", 0))
         except Exception:
             pass
-        db.commit()
+        try:
+            db.commit()
+        except sqlite3.Error as e:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+            print(f"[watchdog] db commit error: {e}", file=sys.stderr, flush=True)
+    finally:
         db.close()
-        # push alerts newer than last cursor; HA link heartbeat once a minute
-        for a in alerts:
-            if "_pushed" not in a:
-                a["_pushed"] = ts
-                ha_push("sensor.rfdeck_alert", a.get("rule"),
-                        {"sev": a.get("sev"), "data": a.get("data"),
-                         "key": a.get("key", ""), "ts": a.get("ts")})
-        global _hb
-        _hb += 1
-        if _hb % 6 == 1:
-            ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
-        alerts = alerts[-200:]
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                       ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                        "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                       "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
-        os.replace(tmp, OUT)
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(base, f)
-        os.replace(tmp, BASE)
+    # push alerts newer than last cursor; HA link heartbeat once a minute
+    for a in alerts:
+        if "_pushed" not in a:
+            a["_pushed"] = ts
+            ha_push("sensor.rfdeck_alert", a.get("rule"),
+                    {"sev": a.get("sev"), "data": a.get("data"),
+                     "key": a.get("key", ""), "ts": a.get("ts")})
+    global _hb
+    _hb += 1
+    if _hb % 6 == 1:
+        ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
+    alerts = alerts[-200:]
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
+                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
+                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
+    os.replace(tmp, OUT)
+    tmp = BASE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(base, f)
+    os.replace(tmp, BASE)
+    return base, alerts
+
+
+def main():
+    base = {"bssids": {}, "ssid_bss": {}}
+    try:
+        with open(BASE) as f:
+            base = json.load(f)
+    except Exception:
+        pass
+    alerts = []
+    while True:
+        base, alerts = run_cycle(base, alerts)
         time.sleep(CYCLE)
 
 if __name__ == "__main__":
