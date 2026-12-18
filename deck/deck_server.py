@@ -672,11 +672,87 @@ def hist_bundle():
     return out
 
 
+COLLECTOR_STALE_S = 60
+
+
+def _ws_encode_frame(opcode, payload=b""):
+    n = len(payload)
+    first = 0x80 | (opcode & 0x0f)
+    if n < 126:
+        hdr = bytes([first, n])
+    elif n < 65536:
+        hdr = bytes([first, 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([first, 127]) + n.to_bytes(8, "big")
+    return hdr + payload
+
+
+def _ws_parse_frames(buf, max_payload=65536):
+    """Parse complete RFC 6455 frames from bytearray buf in-place.
+
+    Returns (frames, protocol_error) where frames is a list of (opcode, payload)
+    tuples with client masking removed. Incomplete trailing bytes remain in buf.
+    """
+    frames = []
+    while len(buf) >= 2:
+        b0, b1 = buf[0], buf[1]
+        opcode = b0 & 0x0f
+        masked = bool(b1 & 0x80)
+        plen = b1 & 0x7f
+        off = 2
+        if plen == 126:
+            if len(buf) < 4:
+                break
+            plen = int.from_bytes(buf[2:4], "big")
+            off = 4
+        elif plen == 127:
+            if len(buf) < 10:
+                break
+            plen = int.from_bytes(buf[2:10], "big")
+            off = 10
+        if (opcode & 0x08) and plen > 125:
+            return frames, True
+        if plen > max_payload:
+            return frames, True
+        mask_len = 4 if masked else 0
+        total = off + mask_len + plen
+        if len(buf) < total:
+            break
+        if masked:
+            mask = buf[off:off + 4]
+            raw = buf[off + 4:total]
+            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(raw))
+        else:
+            payload = bytes(buf[off:total])
+        del buf[:total]
+        frames.append((opcode, payload))
+    return frames, False
+
+
 def s2_bundle():
     b = {"ts": time.time()}
-    for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
-        try: b[k] = json.load(open(f))
-        except Exception: b[k] = None
+    state_path = f"{SENT}/deck_state.json"
+    try:
+        with open(state_path) as fh:
+            state_obj = json.load(fh)
+        if isinstance(state_obj, dict):
+            b["state"] = state_obj
+            age = max(0.0, round(b["ts"] - os.path.getmtime(state_path), 1))
+            b["state_age_s"] = age
+            b["collector_stale"] = age > COLLECTOR_STALE_S
+        else:
+            b["state"] = None
+            b["state_age_s"] = None
+            b["collector_stale"] = True
+    except Exception:
+        b["state"] = None
+        b["state_age_s"] = None
+        b["collector_stale"] = True
+    try:
+        with open(f"{SENT}/watchdog_state.json") as fh:
+            b["watchdog"] = json.load(fh)
+    except Exception:
+        b["watchdog"] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
     try:
         fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
@@ -1112,26 +1188,50 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
         self.wfile.flush()
         sock = self.connection
+        rx_buf = bytearray()
         while True:
             try:
                 msg = json.dumps(s2_bundle()).encode()
             except Exception:
                 msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
             try:
-                sock.sendall(hdr + msg)
+                sock.sendall(_ws_encode_frame(0x1, msg))
             except Exception:
                 return
-            r, _, _ = select.select([sock], [], [], 2.0)
-            if r:
+            next_push = time.monotonic() + 2.0
+            while True:
+                wait = next_push - time.monotonic()
+                if wait <= 0:
+                    break
+                r, _, _ = select.select([sock], [], [], wait)
+                if not r:
+                    break
                 try:
-                    data = sock.recv(1024)
+                    data = sock.recv(4096)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
+                if not data:
+                    return
+                rx_buf.extend(data)
+                frames, proto_err = _ws_parse_frames(rx_buf)
+                for opcode, payload in frames:
+                    if opcode == 0x8:
+                        close_body = payload[:2] if len(payload) >= 2 else b""
+                        try:
+                            sock.sendall(_ws_encode_frame(0x8, close_body))
+                        except Exception:
+                            pass
+                        return
+                    if opcode == 0x9:
+                        try:
+                            sock.sendall(_ws_encode_frame(0xA, payload[:125]))
+                        except Exception:
+                            return
+                if proto_err:
+                    try:
+                        sock.sendall(_ws_encode_frame(0x8, b"\x03\xea"))
+                    except Exception:
+                        pass
                     return
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
