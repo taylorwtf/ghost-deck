@@ -39,12 +39,70 @@ def ha_push(entity, state, attrs):
         pass
 
 
+def _is_valid_mhz(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def normalize_ssid_bss(raw):
+    if not isinstance(raw, dict):
+        return {}
+    normalized = {}
+    for ssid, entries in raw.items():
+        if not isinstance(ssid, str) or not ssid:
+            continue
+        peers = {}
+        if isinstance(entries, dict):
+            for bssid, mhz in entries.items():
+                if isinstance(bssid, str) and bssid and (mhz is None or _is_valid_mhz(mhz)):
+                    peers[bssid] = mhz
+        elif isinstance(entries, list):
+            for item in entries:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    continue
+                bssid, mhz = item
+                if isinstance(bssid, str) and bssid and (mhz is None or _is_valid_mhz(mhz)):
+                    peers[bssid] = mhz
+        else:
+            continue
+        if peers:
+            normalized[ssid] = peers
+    return normalized
+
+
+def check_and_update_ssid_bss(base, alerts, ssid, bssid, mhz):
+    if not bssid or not ssid or ssid == "<hidden>":
+        return
+    ssid_bss = base.setdefault("ssid_bss", {})
+    peers = ssid_bss.get(ssid)
+    if peers is None:
+        peers = {}
+    elif not isinstance(peers, dict):
+        peers = normalize_ssid_bss({ssid: peers}).get(ssid, {})
+        ssid_bss[ssid] = peers
+    if _is_valid_mhz(mhz):
+        for b2, m2 in peers.items():
+            if b2 != bssid and _is_valid_mhz(m2) and abs(m2 - mhz) <= 25:
+                key = f"EVIL_TWIN:{ssid}:{bssid}"
+                if not any(a.get("key") == key for a in alerts):
+                    _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
+                          "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                    if fresh("EVIL_TWIN", _d.get("data", "")):
+                        alerts.append(_d)
+    ssid_bss.setdefault(ssid, {})[bssid] = mhz
+
+
 def main():
     base = {"bssids": {}, "ssid_bss": {}}
     try:
-        base = json.load(open(BASE))
+        with open(BASE) as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            base = loaded
     except Exception:
         pass
+    if not isinstance(base.get("bssids"), dict):
+        base["bssids"] = {}
+    base["ssid_bss"] = normalize_ssid_bss(base.get("ssid_bss"))
     alerts = []
     while True:
         if os.path.exists("/data/adb/edge-core/wd_reset"):
@@ -94,17 +152,7 @@ def main():
                                    "data": f"{ssid} {bssid} ch{mhz}"})
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
-            peers = base["ssid_bss"].get(ssid, [])
-            if ssid and ssid != "<hidden>":
-                for (b2, m2) in peers:
-                    if b2 != bssid and abs(m2 - mhz) <= 25:
-                        key = f"EVIL_TWIN:{ssid}:{bssid}"
-                        if not any(a.get("key") == key for a in alerts):
-                            _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                           "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", _d.get("data", "")):
-                                alerts.append(_d)
-                base["ssid_bss"].setdefault(ssid, []).append([bssid, mhz])
+            check_and_update_ssid_bss(base, alerts, ssid, bssid, mhz)
             if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
                 _day = int(ts // 86400)
                 _ce = base.setdefault("cipher_evt", {})
