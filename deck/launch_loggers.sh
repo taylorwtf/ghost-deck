@@ -1,6 +1,6 @@
 #!/bin/sh
 # launch_loggers.sh — idempotent launch of modem_log + gnss_log inside the chroot.
-# Daemons also self-guard via /tmp lockfiles, so double-launch is safe.
+# Daemons also self-guard via /root/deck lockfiles, so double-launch is safe.
 # Watchdog FILES line to add (deck_watchdog.sh, NOT edited by this deploy):
 #   FILES="deck_server rf_collector lte_watch lte_decode usb_pull modem_log gnss_log"
 export PATH=/usr/bin:/bin:/sbin

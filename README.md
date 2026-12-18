@@ -136,6 +136,13 @@ LineageOS 18.1 (Android 11) for TB-X704   +   Magisk 27.0 rooted boot image
 > mode on this hardware — skip the phone entirely. Patch the stock `boot.img` offline with
 > `magiskboot` on any x86_64 Linux box and `fastboot flash boot` the result. Full procedure in
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch).
+>
+> **Boot recovery runbooks.** Before wiping `/data` or reflashing partitions, check the post-Dec-18
+> recovery procedures in `docs/reconstruction.md`:
+> - [GPU firmware recovery (`a506_zap` logo hang)](docs/reconstruction.md#gpu-firmware-recovery-a506_zap-logo-hang) — fix modem-reflash GPU firmware mismatches in `/firmware/image`
+> - [Recovery bootloop (`misc` and BCB)](docs/reconstruction.md#recovery-bootloop-misc-and-bcb) — inspect, back up, and clear stale `boot-recovery` flags
+> - [ADB key survival (`adb_keys`)](docs/reconstruction.md#adb-key-survival-adb_keys) — back up and restore `/data/misc/adb/adb_keys` across `/data` wipes
+> - [Boot-log and `pstore` triage](docs/reconstruction.md#boot-log-and-pstore-triage) — pull `console-ramoops`, `last_kmsg`, `dmesg`, `logcat`, and host boot logs
 
 ### 2 — Build the chroot
 
@@ -208,7 +215,7 @@ ls -la /root/deck/logs/pstore/
     ├── rf_watchdog.py         #   alert engine
     ├── lte/
     │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool
+    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
@@ -235,7 +242,7 @@ automatically and the armed alert rules activate. No reconfiguration required.
 
 ## Attribution
 
-- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` (see its own LICENSE / README)
+- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` with unused cross-platform host ADB binaries stripped (see its own LICENSE / README)
 - [LineageOS 18.1](https://lineageos.org) — base ROM
 - [Magisk 27.0](https://github.com/topjohnwu/Magisk/releases/tag/v27.0) — root
 - [Ubuntu 22.04 arm64 base](http://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/) — chroot rootfs

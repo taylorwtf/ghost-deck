@@ -1,5 +1,4 @@
 #!/bin/sh
-mkdir /tmp/rndis_keep.lock 2>/dev/null || exit 0
 LOG_DIR="/root/deck/logs"
 LOG="$LOG_DIR/deck.log"
 if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then

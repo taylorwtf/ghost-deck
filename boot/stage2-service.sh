@@ -11,6 +11,9 @@ LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 KMSG="${KMSG:-/dev/kmsg}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+DECK_BOOT_LIB="${DECK_BOOT_LIB:-/data/adb/service.d/99-deck.sh}"
+WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-/data/misc/wifi/sockets}"
+WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-$CH/data/misc/wifi/sockets}"
 
 kmsg_log() {
   _msg="$1"
@@ -76,34 +79,88 @@ stage2_log() {
 }
 
 stage2_main() {
-  if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
-    mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
-  fi
+  if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
+    if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
+      mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
+    fi
 
-  if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
-    rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS"
-    exec >>"$STAGE2_LOG" 2>&1
-  else
-    kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+    if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
+      rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS"
+      exec >>"$STAGE2_LOG" 2>&1
+    else
+      kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+    fi
   fi
 
   stage2_log "==== stage2 service $(date -u '+%F %T') ===="
   sync 2>/dev/null || true
+
+  _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
+  _s2_mkdir_rc=$?
+  if [ "$_s2_mkdir_rc" -ne 0 ]; then
+    _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
+    stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
+  elif [ -r "$DECK_BOOT_LIB" ]; then
+    DECK_BOOT_LIB_ONLY=1
+    # shellcheck source=./99-deck.sh
+    . "$DECK_BOOT_LIB"
+    if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
+      stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+    fi
+  else
+    _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
+    _s2_mounted=0
+    if [ -r "$_s2_mounts" ]; then
+      _s2_mnt=""
+      while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+        if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+          _s2_mounted=1
+          break
+        fi
+        _s2_mnt=""
+      done < "$_s2_mounts"
+    fi
+    if [ "$_s2_mounted" -eq 0 ]; then
+      _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
+      _s2_rc=$?
+      if [ "$_s2_rc" -ne 0 ]; then
+        _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
+        stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
+      else
+        _s2_mounted=0
+        if [ -r "$_s2_mounts" ]; then
+          _s2_mnt=""
+          while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+            if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+              _s2_mounted=1
+              break
+            fi
+            _s2_mnt=""
+          done < "$_s2_mounts"
+        fi
+        if [ "$_s2_mounted" -eq 0 ]; then
+          stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+        fi
+      fi
+    fi
+  fi
+
+  if [ "${STAGE2_MOUNT_ONLY:-0}" = "1" ]; then
+    return 0
+  fi
 
   if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
     mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
   fi
   rotate_log "$HOST_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
 
-  mkdir -p "$CH/data/misc/wifi/sockets"
-  grep -q 'linux/data/misc/wifi/sockets' "$PROC_MOUNTS" 2>/dev/null || mount -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets"
   i=0; while [ $i -lt 90 ] && ! netstat -tln 2>/dev/null | grep -q ':8400 '; do sleep 2; i=$((i+1)); done
   pkill -f hq_ftm 2>/dev/null
-  if ! netstat -tln 2>/dev/null | grep -q ':9999 '; then
+  if ! pgrep -f lte_watch.py >/dev/null; then
     setsid sh -c "chroot \"$CH\" /usr/bin/python3 -u /root/deck/lte/lte_watch.py >> \"$HOST_DECK_LOG\" 2>&1" </dev/null >/dev/null 2>&1 &
     stage2_log "lte_watch launched pid=$!"
   else
-    stage2_log "lte_watch already up (9999 listening)"
+    stage2_log "lte_watch already up"
   fi
   pgrep -f rf_collector >/dev/null || {
     setsid sh -c "chroot \"$CH\" /usr/bin/python3 -u /root/deck/rf_collector.py >> \"$HOST_DECK_LOG\" 2>&1" </dev/null >/dev/null 2>&1 &
