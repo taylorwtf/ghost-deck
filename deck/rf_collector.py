@@ -22,6 +22,9 @@ def ensure_socks_mount():
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+HIST_RETENTION_S = 7 * 86400
+HIST_PRUNE_INTERVAL_S = 3600
+HIST_T_TTL_S = 86400
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -37,6 +40,8 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     """)
     c.commit()
     return c
@@ -114,17 +119,34 @@ def dumpsys_bss():
     return rows
 
 HIST_T = {}
+_LAST_HIST_MAINT_MONO = None
 def hist_add(db, key, v, now):
     last = HIST_T.get(key, 0)
     if now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
+def hist_maintain(db, now=None, mono=None):
+    global _LAST_HIST_MAINT_MONO
+    mono_now = time.monotonic() if mono is None else mono
+    if _LAST_HIST_MAINT_MONO is not None and (mono_now - _LAST_HIST_MAINT_MONO) < HIST_PRUNE_INTERVAL_S:
+        return False
+    ts_now = time.time() if now is None else now
+    db.execute("DELETE FROM rssi_hist WHERE ts < ?", (ts_now - HIST_RETENTION_S,))
+    evict_cutoff = ts_now - HIST_T_TTL_S
+    stale_keys = [k for k, ts in HIST_T.items() if ts < evict_cutoff]
+    for k in stale_keys:
+        del HIST_T[k]
+    db.commit()
+    _LAST_HIST_MAINT_MONO = mono_now
+    return True
+
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
         rows = dumpsys_bss()
         if not rows:
+            hist_maintain(db)
             st["wifi"] = "STANDBY_CTRL_" + r[:20]
             return
         now = time.time()
@@ -147,8 +169,7 @@ def wifi_poll(db, oui, st):
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
             n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
+        hist_maintain(db, now=now)
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
@@ -184,6 +205,7 @@ def wifi_poll(db, oui, st):
                        (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
         n += 1
+    hist_maintain(db, now=now)
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
     st["wifi"] = "LIVE"
