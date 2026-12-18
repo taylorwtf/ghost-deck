@@ -237,6 +237,68 @@ assert_fail "failing stat is rejected (fail-closed)" \
 
 PATH="$ORIG_PATH"
 
+# 12. deck/deck_watchdog.sh must contain zero /system/bin/ references
+assert_fail "deck/deck_watchdog.sh contains zero /system/bin/ references" \
+  grep -q '/system/bin/' "$REPO_ROOT/deck/deck_watchdog.sh"
+
+# 13. supervise_ble_poll launches trusted ble_poll.sh via /bin/sh and deduplicates notices
+BLE_MOCK_BIN="$TMPDIR_ROOT/ble_mock_bin"
+mkdir -p "$BLE_MOCK_BIN"
+SETSID_ARGS="$TMPDIR_ROOT/setsid_ble.args"
+
+cat > "$BLE_MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$BLE_MOCK_BIN/pgrep"
+
+cat > "$BLE_MOCK_BIN/setsid" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$SETSID_ARGS"
+exit 0
+EOF
+chmod 755 "$BLE_MOCK_BIN/setsid"
+
+DECK="$GOOD_DIR"
+LOG_DIR="$GOOD_DIR/logs"
+LOG="$LOG_DIR/deck.log"
+: > "$LOG"
+chmod 600 "$LOG"
+LAST_BLE_NOTICE=""
+PATH="$BLE_MOCK_BIN:$ORIG_PATH"
+
+assert_pass "supervise_ble_poll launches trusted ble_poll.sh" \
+  supervise_ble_poll "$GOOD_SCRIPT" "$TMPDIR_ROOT/no_legacy_ble.sh" "$CURRENT_UID"
+wait
+assert_pass "supervise_ble_poll invokes /bin/sh for ble_poll.sh" \
+  grep -qx "/bin/sh $GOOD_SCRIPT" "$SETSID_ARGS"
+assert_pass "supervise_ble_poll logs relaunch to deck.log" \
+  grep -q '\[SUP\] relaunched ble_poll pid=' "$LOG"
+
+# Missing ble_poll.sh logs standby once and deduplicates repeated checks
+: > "$LOG"
+LAST_BLE_NOTICE=""
+assert_fail "supervise_ble_poll returns standby when ble_poll.sh is absent (1st)" \
+  supervise_ble_poll "$GOOD_DIR/absent_ble_poll.sh" "$TMPDIR_ROOT/no_legacy_ble.sh" "$CURRENT_UID"
+assert_fail "supervise_ble_poll returns standby when ble_poll.sh is absent (2nd)" \
+  supervise_ble_poll "$GOOD_DIR/absent_ble_poll.sh" "$TMPDIR_ROOT/no_legacy_ble.sh" "$CURRENT_UID"
+STANDBY_COUNT=$(grep -c '\[SUP\] ble_poll standby:' "$LOG" || true)
+assert_pass "missing ble_poll.sh standby notice is deduplicated to 1 line" \
+  test "$STANDBY_COUNT" -eq 1
+
+# Legacy /data/local/ble_poll.sh refusal is logged once and deduplicated
+: > "$LOG"
+LAST_BLE_NOTICE=""
+assert_fail "supervise_ble_poll refuses legacy ble_poll.sh (1st)" \
+  supervise_ble_poll "$GOOD_DIR/absent_ble_poll.sh" "$LEGACY_BLE" "$CURRENT_UID"
+assert_fail "supervise_ble_poll refuses legacy ble_poll.sh (2nd)" \
+  supervise_ble_poll "$GOOD_DIR/absent_ble_poll.sh" "$LEGACY_BLE" "$CURRENT_UID"
+LEGACY_COUNT=$(grep -c 'migrate to' "$LOG" || true)
+assert_pass "legacy ble_poll.sh refusal notice is deduplicated to 1 line" \
+  test "$LEGACY_COUNT" -eq 1
+
+PATH="$ORIG_PATH"
+
 # --- Source boot/99-deck.sh helpers without starting main_loop ---
 DECK_BOOT_LIB_ONLY=1
 # shellcheck source=../boot/99-deck.sh
@@ -271,6 +333,73 @@ chmod 755 "$SYM_DECK_CH" "$SYM_DECK_CH/root"
 ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
+
+# 14. boot/99-deck.sh prep() does not bind-mount /system into the chroot
+assert_fail "boot/99-deck.sh prep() does not mount /system" \
+  sh -c 'awk "/^prep\(\)/,/^}/" "$1" | grep -q "/system"' _ "$REPO_ROOT/boot/99-deck.sh"
+
+# 15. boot/99-deck.sh supervise_kiosk relaunches com.local.deckkiosk via am and logs to deck.log
+KIOSK_MOCK_BIN="$TMPDIR_ROOT/kiosk_mock_bin"
+mkdir -p "$KIOSK_MOCK_BIN"
+AM_ARGS="$TMPDIR_ROOT/am.args"
+KIOSK_STATE="$TMPDIR_ROOT/kiosk.running"
+
+cat > "$KIOSK_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ -d "$3" ]; then
+    printf '700\n'
+  else
+    printf '600\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$KIOSK_MOCK_BIN/stat"
+
+cat > "$KIOSK_MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+if [ -f "$KIOSK_STATE" ]; then
+  printf '4242\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$KIOSK_MOCK_BIN/pgrep"
+
+cat > "$KIOSK_MOCK_BIN/am" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$AM_ARGS"
+: > "$KIOSK_STATE"
+exit 0
+EOF
+chmod 755 "$KIOSK_MOCK_BIN/am"
+
+CH="$FAKE_CH"
+DECK_DIR="$CH/root/deck"
+LOG_DIR="$DECK_DIR/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+PATH="$KIOSK_MOCK_BIN:$ORIG_PATH"
+
+assert_pass "boot/99-deck.sh supervise_kiosk relaunches absent kiosk" \
+  supervise_kiosk "$KIOSK_MOCK_BIN/am" 0
+assert_pass "supervise_kiosk invokes am start -n com.local.deckkiosk/.MainActivity" \
+  grep -qx 'start -n com.local.deckkiosk/.MainActivity' "$AM_ARGS"
+assert_pass "supervise_kiosk logs relaunch pid via boot_log to deck.log" \
+  grep -q '\[BOOT\] kiosk check relaunch pid=4242' "$HOST_LOG"
+
+rm -f "$AM_ARGS"
+assert_pass "supervise_kiosk succeeds without invoking am when kiosk is already running" \
+  supervise_kiosk "$KIOSK_MOCK_BIN/am" 0
+assert_fail "supervise_kiosk does not call am when kiosk is already running" \
+  test -e "$AM_ARGS"
+
+PATH="$ORIG_PATH"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

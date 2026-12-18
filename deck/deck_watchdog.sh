@@ -165,18 +165,20 @@ verify_trusted_log() {
 }
 
 prepare_log_dir() {
-  if ! verify_trusted_dir "$DECK" 0; then
+  _expected_uid="${1:-0}"
+  if ! verify_trusted_dir "$DECK" "$_expected_uid"; then
     return 1
   fi
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
   fi
-  verify_trusted_dir "$LOG_DIR" 0
+  verify_trusted_dir "$LOG_DIR" "$_expected_uid"
 }
 
 log_msg() {
   _msg="$1"
-  if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+  _expected_uid="${2:-0}"
+  if prepare_log_dir "$_expected_uid" && verify_trusted_log "$LOG" "$_expected_uid"; then
     printf '%s\n' "$_msg" >> "$LOG"
   else
     printf '%s\n' "$_msg" >&2
@@ -202,6 +204,41 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+LAST_BLE_NOTICE=""
+
+supervise_ble_poll() {
+  _ble_script="${1:-$DECK/ble_poll.sh}"
+  _legacy_ble="${2:-/data/local/ble_poll.sh}"
+  _expected_uid="${3:-0}"
+
+  if pgrep -f ble_poll.sh >/dev/null 2>&1; then
+    LAST_BLE_NOTICE=""
+    return 0
+  fi
+
+  if check_ble_poll_target "$_ble_script" "$_legacy_ble" "$_expected_uid"; then
+    LAST_BLE_NOTICE=""
+    if prepare_log_dir "$_expected_uid" && verify_trusted_log "$LOG" "$_expected_uid"; then
+      setsid /bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
+    else
+      setsid /bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
+    fi
+    log_msg "[SUP] relaunched ble_poll pid=$!" "$_expected_uid"
+    return 0
+  fi
+
+  if [ "$TRUST_ERR" = "script $_ble_script does not exist" ]; then
+    _notice="[SUP] ble_poll standby: $_ble_script not deployed"
+  else
+    _notice="[SUP] REFUSED $_ble_script: $TRUST_ERR"
+  fi
+  if [ "$_notice" != "$LAST_BLE_NOTICE" ]; then
+    log_msg "$_notice" "$_expected_uid"
+    LAST_BLE_NOTICE="$_notice"
+  fi
+  return 1
+}
+
 main_loop() {
   prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
 
@@ -222,25 +259,8 @@ main_loop() {
       fi
     done
 
-    if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
-      _ble_script="$DECK/ble_poll.sh"
-      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
-        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-          setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
-        else
-          setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
-        fi
-        log_msg "[SUP] relaunched ble_poll pid=$!"
-      else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
-      fi
-    fi
+    supervise_ble_poll "$DECK/ble_poll.sh" "/data/local/ble_poll.sh" 0
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
-    fi
     sleep 20
   done
 }

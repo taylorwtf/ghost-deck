@@ -2,16 +2,55 @@
 # deck_supervisor.py — relaunch any dead deck daemon within ~20s.
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import os, subprocess, time
+import os, subprocess, sys, time
 import urllib.request
 
 DECK = "/root/deck"
-LOG = "/data/local/deck.log"
+LOG_DIR = os.path.join(DECK, "logs")
+LOG = os.path.join(LOG_DIR, "deck.log")
+
+
+def open_log(log_path=None):
+    """Safely open the supervisor log for appending.
+
+    Creates the parent directory with mode 0700 if missing and rejects
+    symlinked log directories or symlinked/non-regular log paths.
+    """
+    path = LOG if log_path is None else log_path
+    log_dir = os.path.dirname(path)
+    if log_dir:
+        if os.path.islink(log_dir):
+            raise PermissionError("Refusing symlinked log directory: %s" % log_dir)
+        if not os.path.exists(log_dir):
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            os.chmod(log_dir, 0o700)
+        if os.path.islink(log_dir) or not os.path.isdir(log_dir):
+            raise PermissionError("Refusing non-directory log path: %s" % log_dir)
+
+    if os.path.islink(path):
+        raise PermissionError("Refusing symlinked log path: %s" % path)
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise PermissionError("Refusing non-regular log path: %s" % path)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, "a")
+
+
+def sntp_enabled():
+    """Return True only when explicit opt-in DECK_ENABLE_SNTP=1 is set."""
+    return os.environ.get("DECK_ENABLE_SNTP", "").strip() == "1"
 
 
 def sntp():
-    """Best-effort clock discipline: correct system time if >2s off."""
+    """Best-effort clock discipline: correct system time if >2s off.
+
+    Disabled by default to preserve offline-first operation; requires DECK_ENABLE_SNTP=1.
+    """
+    if not sntp_enabled():
+        return False
     import struct, socket
+    s = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(5)
@@ -20,10 +59,17 @@ def sntp():
         t = struct.unpack("!11I", d[40:84])[10] - 2208988800
         if abs(t - time.time()) > 2:
             subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
-            with open(LOG, "a") as lf:
+            with open_log() as lf:
                 lf.write("[SUP] NTP step to %d\n" % int(t))
+        return True
     except Exception:
-        pass
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 def _read_deck_token():
@@ -74,21 +120,39 @@ def alive(path):
     return False
 
 
-while True:
+def supervise_once(now=None):
+    global last_sntp, last_export_day
     for path in DAEMONS:
         if not alive(path):
-            with open(LOG, "a") as lf:
-                p = subprocess.Popen(
+            try:
+                with open_log() as lf:
+                    p = subprocess.Popen(
+                        ["/usr/bin/python3", "-u", path],
+                        stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
+                        start_new_session=True)
+                    lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
+            except OSError as exc:
+                sys.stderr.write("[SUP] refusing unsafe log path %s: %s\n" % (LOG, exc))
+                subprocess.Popen(
                     ["/usr/bin/python3", "-u", path],
-                    stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
-                    start_new_session=True)
-                lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
-    now = time.time()
-    if now - last_sntp > 1800:
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+    if now is None:
+        now = time.time()
+    if sntp_enabled() and now - last_sntp > 1800:
         last_sntp = now
         sntp()
     day = time.strftime("%Y%m%d")
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         last_export_day = day
         daily_export()
-    time.sleep(20)
+
+
+def main():
+    while True:
+        supervise_once()
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()
