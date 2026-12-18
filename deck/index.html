@@ -854,7 +854,7 @@ function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  $("tmrail").style.display="flex";
  $("tmv").textContent=TM.on?("REPLAY -"+minAgo+"m  @ "+new Date(TM.t*1000).toTimeString().slice(0,5)):"LIVE";
  $("tmsl").value=minAgo;
- if(M)render();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG)fieldLoop();}
+ if(M)render();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG)startFieldLoop();}
 function tmLive(){TM.on=false;TM.t=0;TM.play=false;clearInterval(TM.iv);
  $("tmrail").style.display="flex";$("tmv").textContent="LIVE";
  $("tmsl").value=0;if(M)render();}
@@ -1756,7 +1756,8 @@ function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.wi
    x.fillStyle=fColor(-40,0.95);x.font="bold 13px monospace";
    x.fillText(String(ke.label).slice(0,18),fX(ke.mhz)+w/2+4,Math.max(12,fY(lm)-3));}}
  FIMG=oc;}
-function fieldLoop(){if(VIEW!=="field"||!FIMG){FRAF=0;return;}
+function fieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}
+ if(VIEW!=="field"||!FIMG){FRAF=0;return;}
  var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
  x.clearRect(0,0,FW,FH);x.drawImage(FIMG,0,0);
  if(TM.on){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
