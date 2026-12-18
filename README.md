@@ -201,8 +201,14 @@ ssh -p 2222 root@<tablet-ip>
 # safe daemon restart cycle (root, Android shell)
 chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
 
-# watch what is happening
-cat /data/local/deck.log
+# watch what is happening (Android host)
+tail -f /data/local/linux/root/deck/logs/deck.log
+
+# watch what is happening (inside the chroot)
+tail -f /root/deck/logs/deck.log
+
+# inspect harvested kernel panic / ramoops captures (inside the chroot)
+ls -la /root/deck/logs/pstore/
 ```
 
 ---
