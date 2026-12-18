@@ -2033,6 +2033,11 @@ class RestBridge {
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this._poll = null;
+    this._pollFailures = 0;
+    this._reconnectTimer = null;
+    this._reconnectAttempts = 0;
+    this._connGen = 0;
     this.init();
   }
   static tokenFromSession() {
@@ -2057,23 +2062,47 @@ class RestBridge {
     if (this.isProxyBase() || this.token) this.connect();
     else this.autoAuth();
   }
+  clearReconnect() {
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
+  }
+  scheduleReconnect() {
+    this.clearReconnect();
+    const attempt = this._reconnectAttempts++;
+    const baseDelay = Math.min(3e4, 2e3 * Math.pow(2, Math.min(attempt, 4)));
+    const jitter = Math.floor(Math.random() * 500);
+    const delay = Math.min(3e4, baseDelay + jitter);
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      if (this.isProxyBase() || this.token) this.connect();
+      else this.autoAuth();
+    }, delay);
+  }
   /* No token in this browser and no HA login: pull the shared dashboard credential from the
      same origin instead of asking a human to paste one. Relative path follows the server when
      its IP moves; no-store means a rotated credential lands on the next load. */
   autoAuth() {
-    this.core.setConn("connecting\u2026");
+    this.clearReconnect();
+    const gen = ++this._connGen;
+    const retrying = this._reconnectAttempts > 0;
+    this.core.setConn(retrying ? "reconnecting\u2026" : "connecting\u2026", retrying);
     fetch("amap.session", { cache: "no-store" }).then((r) => {
       if (!r.ok) throw new Error("credential HTTP " + r.status);
       return r.text();
     }).then((t) => {
+      if (gen !== this._connGen) return;
       const tok = (t || "").trim();
       if (!tok) throw new Error("credential empty");
       this.token = tok;
       localStorage.setItem("amap_token", tok);
       return this.connect();
     }).catch((e) => {
+      if (gen !== this._connGen) return;
       this.sim = true;
-      this.core.setConn("not connected (" + e.message + ")", true);
+      this.core.setConn("reconnecting (" + e.message + ")", true);
+      this.scheduleReconnect();
     });
   }
   async api(path, opts) {
@@ -2089,25 +2118,34 @@ class RestBridge {
     return r.json();
   }
   async connect() {
-    this.core.setConn("connecting\u2026");
+    this.clearReconnect();
+    const gen = ++this._connGen;
+    const retrying = this._reconnectAttempts > 0;
+    this.core.setConn(retrying ? "reconnecting\u2026" : "connecting\u2026", retrying);
     try {
       const st = await this.api("/api/states");
+      if (gen !== this._connGen) return;
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
+      this.clearReconnect();
+      this._reconnectAttempts = 0;
+      this._pollFailures = 0;
       this.sim = false;
-      this.core.setConn("live");
+      this.core.setConn("live", false);
       this.core.setStates(map);
-      clearInterval(this._poll);
+      if (this._poll) clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
+      if (gen !== this._connGen) return;
       if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
         return this.autoAuth();
       }
       this.sim = true;
-      this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true);
+      this.core.setConn(this.token || this.isProxyBase() ? "reconnecting (" + e.message + ")" : "not connected", true);
+      this.scheduleReconnect();
     }
   }
   wsConnect() {
@@ -2160,9 +2198,16 @@ class RestBridge {
       const st = await this.api("/api/states");
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
+      if (this._pollFailures > 0) {
+        this._pollFailures = 0;
+        this.core.setConn("live", false);
+      }
       this.core.setStates(map);
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+      this._pollFailures = (this._pollFailures || 0) + 1;
+      const m = e && e.message ? String(e.message).match(/HTTP\s+(\d+)/) : null;
+      this.core.setConn(m ? "poll " + m[1] : "poll error", true);
     }
   }
   async refresh(eid) {
@@ -2305,6 +2350,14 @@ class RestBridge {
     localStorage.setItem("amap_bmode", s.bmode || "instant");
     this.token = s.token || RestBridge.tokenFromSession();
     this.base = (s.origin || location.origin).replace(/\/$/, "");
+    this.clearReconnect();
+    if (this._poll) {
+      clearInterval(this._poll);
+      this._poll = null;
+    }
+    this._reconnectAttempts = 0;
+    this._pollFailures = 0;
+    this.autoTried = false;
     this.connect();
   }
 }
