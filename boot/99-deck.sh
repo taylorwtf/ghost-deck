@@ -6,6 +6,8 @@ DECK_DIR="$CH/root/deck"
 LOG_DIR="$DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
 CHROOT_LOG="/root/deck/logs/deck.log"
+BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
+BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 TRUST_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
@@ -197,11 +199,33 @@ prep() {
   grep -q "linux/data/misc/wifi/sockets" /proc/mounts 2>/dev/null || mount -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" 2>/dev/null
 }
 
+# --- one-shot boot-time BCB hygiene (runs asynchronously after sys.boot_completed=1) ---
+run_bcb_hygiene_once() {
+  if ! verify_trusted_script "$BCB_HELPER" "$BCB_EXPECTED_UID"; then
+    boot_log "[BOOT] REFUSED bcb_hygiene.sh: $TRUST_ERR"
+    return 1
+  fi
+  _sh="${BCB_SHELL:-/system/bin/sh}"
+  if [ ! -x "$_sh" ]; then
+    _sh="sh"
+  fi
+  "$_sh" "$BCB_HELPER"
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    boot_log "[BOOT] bcb_hygiene.sh exited with rc=$_rc"
+  fi
+  return "$_rc"
+}
+
 main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
 
   prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
+
+  # Run BCB inspection/clearing once per boot in the background so waiting for
+  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   # --- supervise the deck watchdog ---
   while true; do
