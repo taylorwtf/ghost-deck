@@ -1,12 +1,48 @@
 #!/system/bin/sh
 # Stage2 boot hook: wait for chroot deck, evict factory diag holder, start lte_watch
-STAGE2_LOG="/data/adb/edge-core/stage2-boot.log"
-DECK_LOG="/data/local/deck.log"
-LOG_MAX_BYTES="${DECK_LOG_MAX_BYTES:-5242880}"
+
+EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
+STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
+STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
+CH="${CH:-/data/local/linux}"
+DECK_LOG_DIR="${DECK_LOG_DIR:-$CH/root/deck/logs}"
+HOST_DECK_LOG="${HOST_DECK_LOG:-$DECK_LOG_DIR/deck.log}"
+STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-$HOST_DECK_LOG}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-${DECK_LOG_MAX_BYTES:-2097152}}"
+LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-2}"
+KMSG="${KMSG:-/dev/kmsg}"
+PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+DECK_BOOT_LIB="${DECK_BOOT_LIB:-/data/adb/service.d/99-deck.sh}"
+WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-/data/misc/wifi/sockets}"
+WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-$CH/data/misc/wifi/sockets}"
+STAGE2_WAIT_MAX_ATTEMPTS="${STAGE2_WAIT_MAX_ATTEMPTS:-90}"
+case "$STAGE2_WAIT_MAX_ATTEMPTS" in
+  ''|*[!0-9]*) STAGE2_WAIT_MAX_ATTEMPTS=90 ;;
+esac
+STAGE2_WAIT_INTERVAL="${STAGE2_WAIT_INTERVAL:-2}"
+case "$STAGE2_WAIT_INTERVAL" in
+  ''|*[!0-9]*) STAGE2_WAIT_INTERVAL=2 ;;
+esac
+
+stage2_kmsg_log() {
+  _msg="$1"
+  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
+    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  fi
+  return 0
+}
+
+kmsg_log() {
+  stage2_kmsg_log "$1"
+}
 
 get_size() {
   _path="$1"
-  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || return 1
+  if [ ! -f "$_path" ] || [ -L "$_path" ]; then
+    return 1
+  fi
+  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || _out=$(wc -c < "$_path" 2>/dev/null | tr -d '[:space:]') || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -14,10 +50,12 @@ get_size() {
 }
 
 # Copy-truncate rotate a log file when size >= max_bytes.
-# Preserves open O_APPEND file descriptors and keeps at most .1 and .2 archives.
-rotate_log() {
+# Preserves open O_APPEND file descriptors and keeps at most max_backups archives.
+# Refuses symlinks and non-regular files.
+stage2_rotate_log() {
   _log="$1"
   _max_bytes="${2:-$LOG_MAX_BYTES}"
+  _max_backups="${3:-$LOG_MAX_BACKUPS}"
 
   if [ -z "$_log" ] || [ -L "$_log" ]; then
     return 1
@@ -28,73 +66,218 @@ rotate_log() {
   if [ ! -f "$_log" ]; then
     return 1
   fi
+  case "$_max_bytes" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_max_bytes" -gt 0 ] || return 0
+  case "$_max_backups" in
+    ''|*[!0-9]*) _max_backups=2 ;;
+  esac
 
   _size=$(get_size "$_log") || return 1
   if [ "$_size" -lt "$_max_bytes" ]; then
     return 0
   fi
 
-  if [ -L "${_log}.1" ] || [ -L "${_log}.2" ]; then
-    return 1
-  fi
-  if [ -e "${_log}.1" ] && [ ! -f "${_log}.1" ]; then
-    return 1
-  fi
-  if [ -e "${_log}.2" ] && [ ! -f "${_log}.2" ]; then
-    return 1
-  fi
+  _i=1
+  while [ "$_i" -le "$_max_backups" ]; do
+    if [ -L "${_log}.${_i}" ]; then
+      return 1
+    fi
+    if [ -e "${_log}.${_i}" ] && [ ! -f "${_log}.${_i}" ]; then
+      return 1
+    fi
+    _i=$((_i + 1))
+  done
 
-  if [ -e "${_log}.1" ]; then
-    mv -f "${_log}.1" "${_log}.2" || return 1
+  if [ "$_max_backups" -gt 0 ]; then
+    rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+    _i=$((_max_backups - 1))
+    while [ "$_i" -ge 1 ]; do
+      _next=$((_i + 1))
+      if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+        mv -f "${_log}.${_i}" "${_log}.${_next}" || return 1
+      fi
+      _i=$((_i - 1))
+    done
+    rm -f "${_log}.1" 2>/dev/null || true
+    cp "${_log}" "${_log}.1" || return 1
+    chmod 600 "${_log}.1" 2>/dev/null || true
   fi
-  cp "$_log" "${_log}.1" || return 1
-  chmod 600 "${_log}.1" 2>/dev/null || true
-  : > "$_log" || return 1
+  : > "${_log}" || return 1
+  return 0
+}
+
+rotate_log() {
+  stage2_rotate_log "$@"
+}
+
+stage2_log() {
+  _msg="$1"
+  stage2_kmsg_log "[STAGE2] $_msg"
+  printf '%s\n' "$_msg"
+}
+
+_s2_log() {
+  stage2_log "$1"
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ] && prepare_host_log; then
+    printf '%s\n' "$1" >> "$HOST_LOG"
+  fi
+}
+
+_s2_launch_py() {
+  _lp_name="$1"
+  _lp_rel="$2"
+  _lp_echo_pid="${3:-1}"
+  if ! verify_trusted_script "$CH$_lp_rel" 0; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    return 1
+  fi
+  stage2_rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
+  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$STAGE2_DECK_LOG" </dev/null >/dev/null 2>&1 &
+  if [ "$_lp_echo_pid" = "1" ]; then
+    stage2_log "$_lp_name launched pid=$!"
+  fi
   return 0
 }
 
 stage2_main() {
-  rotate_log "$STAGE2_LOG" "$LOG_MAX_BYTES" || true
-  exec >>"$STAGE2_LOG" 2>&1
-  echo "==== stage2 service $(date -u '+%F %T') ===="
-  mkdir -p /data/local/linux/data/misc/wifi/sockets
-  grep -q 'linux/data/misc/wifi/sockets' /proc/mounts || mount -o bind /data/misc/wifi/sockets /data/local/linux/data/misc/wifi/sockets
-  i=0; while [ $i -lt 90 ] && ! netstat -tln 2>/dev/null | grep -q ':8400 '; do sleep 2; i=$((i+1)); done
-  pkill -f hq_ftm 2>/dev/null
-  rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-  if ! netstat -tln 2>/dev/null | grep -q ':9999 '; then
-    setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte/lte_watch.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-    echo "lte_watch launched pid=$!"
-  else
-    echo "lte_watch already up (9999 listening)"
+  if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
+    if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
+      mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
+    fi
+
+    if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
+      stage2_rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS" || true
+      exec >>"$STAGE2_LOG" 2>&1
+    else
+      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+    fi
   fi
-  pgrep -f rf_collector >/dev/null || {
-    rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-    setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/rf_collector.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-    echo "rf_collector launched pid=$!"
-  }
-  pgrep -f rf_watchdog >/dev/null || {
-    rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-    setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/rf_watchdog.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-    echo "rf_watchdog launched pid=$!"
-  }
-  pgrep -f usb_pull >/dev/null || {
-    rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-    setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/usb_pull.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-    echo "usb_pull launched pid=$!"
-  }
 
-  pgrep -f lte_decode >/dev/null || {
-    rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-    setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-    echo "lte_decode launched pid=$!"
-  }
+  stage2_log "==== stage2 service $(date -u '+%F %T') ===="
+  sync 2>/dev/null || true
 
-  rotate_log "$DECK_LOG" "$LOG_MAX_BYTES" || true
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/deck_supervisor.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
+  _s2_lib_loaded=0
+  if [ -r "$DECK_BOOT_LIB" ]; then
+    DECK_BOOT_LIB_ONLY=1
+    # shellcheck source=./99-deck.sh
+    . "$DECK_BOOT_LIB"
+    _s2_lib_loaded=1
+  fi
 
-  chroot /data/local/linux sh /root/deck/launch_keep.sh
+  _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
+  _s2_mkdir_rc=$?
+  if [ "$_s2_mkdir_rc" -ne 0 ]; then
+    _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
+    stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
+  elif [ "$_s2_lib_loaded" -eq 1 ]; then
+    if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
+      stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+    fi
+  else
+    _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
+    _s2_mounted=0
+    if [ -r "$_s2_mounts" ]; then
+      _s2_mnt=""
+      while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+        if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+          _s2_mounted=1
+          break
+        fi
+        _s2_mnt=""
+      done < "$_s2_mounts"
+    fi
+    if [ "$_s2_mounted" -eq 0 ]; then
+      _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
+      _s2_rc=$?
+      if [ "$_s2_rc" -ne 0 ]; then
+        _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
+        stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
+      else
+        _s2_mounted=0
+        if [ -r "$_s2_mounts" ]; then
+          _s2_mnt=""
+          while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+            if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+              _s2_mounted=1
+              break
+            fi
+            _s2_mnt=""
+          done < "$_s2_mounts"
+        fi
+        if [ "$_s2_mounted" -eq 0 ]; then
+          stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+        fi
+      fi
+    fi
+  fi
+
+  if [ "${STAGE2_MOUNT_ONLY:-0}" = "1" ]; then
+    return 0
+  fi
+
+  _s2_ready=0
+  _s2_i=0
+  while [ "$_s2_i" -lt "$STAGE2_WAIT_MAX_ATTEMPTS" ]; do
+    if netstat -tln 2>/dev/null | grep -q ':8400 '; then
+      _s2_ready=1
+      break
+    fi
+    sleep "$STAGE2_WAIT_INTERVAL"
+    _s2_i=$((_s2_i + 1))
+  done
+  if [ "$_s2_ready" -ne 1 ] && netstat -tln 2>/dev/null | grep -q ':8400 '; then
+    _s2_ready=1
+  fi
+  if [ "$_s2_ready" -ne 1 ]; then
+    _s2_log "[STAGE2] ERROR: timed out waiting for :8400 after $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval); refusing chroot launches"
+    return 1
+  fi
+
+  if [ "$_s2_lib_loaded" -ne 1 ]; then
+    _s2_log "[STAGE2] ERROR: boot library unavailable ($DECK_BOOT_LIB); refusing chroot launches"
+    return 1
+  fi
+
+  if ! verify_chroot_paths "$CH" 0; then
+    _s2_log "[STAGE2] ERROR: REFUSED chroot launch: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+    return 1
+  fi
+
+  for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
+    if ! is_mounted "$_s2_req_mnt"; then
+      _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
+      return 1
+    fi
+  done
+
+  if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
+    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+  fi
+  stage2_rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
+
+  pkill -f hq_ftm 2>/dev/null
+  if ! pgrep -f lte_watch.py >/dev/null; then
+    _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1
+  else
+    stage2_log "lte_watch already up"
+  fi
+  pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1
+  pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1
+  pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
+  pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
+
+  _s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 1
+
+  if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
+    chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
+  else
+    _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+  fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
+  stage2_log "stage2 service complete"
+  sync 2>/dev/null || true
 }
 
 if [ "${DECK_STAGE2_LIB_ONLY:-0}" != "1" ]; then

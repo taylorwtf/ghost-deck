@@ -1,13 +1,15 @@
 #!/bin/sh
 # Deck supervisor v3: relaunch any dead daemon within 20s. Own log line, low cost.
 # v3: also supervises talk_ptt (push-to-talk) and ble_poll (BLE presence).
-DECK=/root/deck
-LOG_DIR="$DECK/logs"
-LOG="$LOG_DIR/deck.log"
-LOG_MAX_BYTES="${DECK_LOG_MAX_BYTES:-5242880}"
-BACKOFF_INITIAL=20
-BACKOFF_MAX=300
-BACKOFF_STABILITY=120
+DECK="${DECK:-/root/deck}"
+LOG_DIR="${LOG_DIR:-$DECK/logs}"
+LOG="${LOG:-$LOG_DIR/deck.log}"
+KMSG="${KMSG:-/dev/kmsg}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-${DECK_LOG_MAX_BYTES:-2097152}}"
+LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-2}"
+BACKOFF_INITIAL="${BACKOFF_INITIAL:-20}"
+BACKOFF_MAX="${BACKOFF_MAX:-300}"
+BACKOFF_STABILITY="${BACKOFF_STABILITY:-120}"
 FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt"
 TRUST_ERR=""
 
@@ -33,7 +35,10 @@ get_mode() {
 
 get_size() {
   _path="$1"
-  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || return 1
+  if [ ! -f "$_path" ] || [ -L "$_path" ]; then
+    return 1
+  fi
+  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || _out=$(wc -c < "$_path" 2>/dev/null | tr -d '[:space:]') || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -177,27 +182,45 @@ verify_trusted_log() {
   return 0
 }
 
+kmsg_log() {
+  _msg="$1"
+  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
+    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  fi
+  return 0
+}
+
 prepare_log_dir() {
-  if ! verify_trusted_dir "$DECK" 0; then
+  _expected_uid="${1:-0}"
+  if ! verify_trusted_dir "$DECK" "$_expected_uid"; then
     return 1
   fi
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
   fi
-  verify_trusted_dir "$LOG_DIR" 0
+  verify_trusted_dir "$LOG_DIR" "$_expected_uid"
 }
 
 # Copy-truncate rotate a trusted log file when size >= max_bytes.
-# Preserves open O_APPEND file descriptors and keeps at most .1 and .2 archives.
+# Preserves open O_APPEND file descriptors and keeps at most max_backups archives.
 rotate_log() {
   _rlog="$1"
   _ruid="${2:-0}"
   _rmax="${3:-$LOG_MAX_BYTES}"
+  _rbackups="${4:-$LOG_MAX_BACKUPS}"
 
   verify_trusted_log "$_rlog" "$_ruid" || return 1
   if [ ! -e "$_rlog" ]; then
     return 0
   fi
+
+  case "$_rmax" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_rmax" -gt 0 ] || return 0
+  case "$_rbackups" in
+    ''|*[!0-9]*) _rbackups=2 ;;
+  esac
 
   _rsize=$(get_size "$_rlog") || {
     TRUST_ERR="failed to stat size for log $_rlog"
@@ -207,24 +230,37 @@ rotate_log() {
     return 0
   fi
 
-  verify_trusted_log "${_rlog}.1" "$_ruid" || return 1
-  verify_trusted_log "${_rlog}.2" "$_ruid" || return 1
+  _idx=1
+  while [ "$_idx" -le "$_rbackups" ]; do
+    verify_trusted_log "${_rlog}.${_idx}" "$_ruid" || return 1
+    _idx=$((_idx + 1))
+  done
 
-  if [ -e "${_rlog}.1" ]; then
-    mv -f "${_rlog}.1" "${_rlog}.2" || return 1
+  if [ "$_rbackups" -gt 0 ]; then
+    rm -f "${_rlog}.${_rbackups}" 2>/dev/null || true
+    _idx=$((_rbackups - 1))
+    while [ "$_idx" -ge 1 ]; do
+      _next=$((_idx + 1))
+      if [ -e "${_rlog}.${_idx}" ]; then
+        mv -f "${_rlog}.${_idx}" "${_rlog}.${_next}" || return 1
+      fi
+      _idx=$((_idx - 1))
+    done
+    cp "$_rlog" "${_rlog}.1" || return 1
+    chmod 600 "${_rlog}.1" 2>/dev/null || true
   fi
-  cp "$_rlog" "${_rlog}.1" || return 1
-  chmod 600 "${_rlog}.1" 2>/dev/null || true
   : > "$_rlog" || return 1
   return 0
 }
 
 log_msg() {
   _msg="$1"
-  if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-    rotate_log "$LOG" 0 "$LOG_MAX_BYTES" || true
+  _expected_uid="${2:-0}"
+  if prepare_log_dir "$_expected_uid" && verify_trusted_log "$LOG" "$_expected_uid"; then
+    rotate_log "$LOG" "$_expected_uid" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
     printf '%s\n' "$_msg" >> "$LOG"
   else
+    kmsg_log "$_msg"
     printf '%s\n' "$_msg" >&2
   fi
 }
@@ -310,10 +346,31 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+# Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks.
+check_wifi_motion_lab_target() {
+  _lab_script="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_lab_script" ]; then
+    TRUST_ERR="empty lab script path"
+    return 1
+  fi
+
+  _lab_dir=$(dirname "$_lab_script")
+  _deck_dir=$(dirname "$_lab_dir")
+  if ! verify_trusted_dir "$_deck_dir" "$_expected_uid"; then
+    TRUST_ERR="deck $TRUST_ERR"
+    return 1
+  fi
+
+  verify_trusted_script "$_lab_script" "$_expected_uid"
+}
+
 watchdog_tick() {
   _now="${1:-$(date +%s)}"
   if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-    rotate_log "$LOG" 0 "$LOG_MAX_BYTES" || true
+    rotate_log "$LOG" 0 "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
   fi
 
   for f in $FILES; do
@@ -323,7 +380,7 @@ watchdog_tick() {
       _script="$DECK/$f.py"
       if verify_trusted_script "$_script" 0; then
         if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-          rotate_log "$LOG" 0 "$LOG_MAX_BYTES" || true
+          rotate_log "$LOG" 0 "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
           setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &
         else
           setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null &
@@ -336,13 +393,36 @@ watchdog_tick() {
     fi
   done
 
+  # Optional lab daemon supervision: enabled only when explicitly opted in
+  # via DECK_ENABLE_WIFI_MOTION_LAB=1 or a trusted root-owned flag file.
+  _lab_enable_flag="$DECK/lab/.enable_wifi_motion_lab"
+  if [ "${DECK_ENABLE_WIFI_MOTION_LAB:-0}" = "1" ] || verify_trusted_script "$_lab_enable_flag" 0; then
+    if pgrep -f "wifi_motion_lab.py" >/dev/null 2>&1; then
+      backoff_mark_alive "wifi_motion_lab" "$_now"
+    elif backoff_can_launch "wifi_motion_lab" "$_now"; then
+      _lab_script="$DECK/lab/wifi_motion_lab.py"
+      if check_wifi_motion_lab_target "$_lab_script" 0; then
+        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+          rotate_log "$LOG" 0 "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
+          setsid /usr/bin/python3 -u "$_lab_script" >> "$LOG" 2>&1 </dev/null &
+        else
+          setsid /usr/bin/python3 -u "$_lab_script" >/dev/null 2>&1 </dev/null &
+        fi
+        backoff_record_launch "wifi_motion_lab" "$_now"
+        log_msg "[SUP] relaunched wifi_motion_lab pid=$!"
+      else
+        log_msg "[SUP] REFUSED $_lab_script: $TRUST_ERR"
+      fi
+    fi
+  fi
+
   if pgrep -f ble_poll.sh >/dev/null 2>&1; then
     backoff_mark_alive "ble_poll" "$_now"
   elif backoff_can_launch "ble_poll" "$_now"; then
     _ble_script="$DECK/ble_poll.sh"
     if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
       if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-        rotate_log "$LOG" 0 "$LOG_MAX_BYTES" || true
+        rotate_log "$LOG" 0 "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" || true
         setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
       else
         setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
@@ -365,7 +445,10 @@ watchdog_tick() {
 }
 
 main_loop() {
-  prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
+  if ! prepare_log_dir; then
+    kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
+    printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
+  fi
 
   while true; do
     watchdog_tick
