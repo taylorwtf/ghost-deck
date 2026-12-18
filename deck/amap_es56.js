@@ -1,3 +1,20 @@
+/* Local accessibility patches on top of upstream Home Assistant apartment-map.js
+   (preserve or upstream before re-transpiling deck/amap_es56.js for Chrome 56):
+   - Decorative inline SVG icons carry aria-hidden="true" focusable="false"; icon-only
+     header buttons (#bUndo, #bGear, #bHome) carry explicit aria-label and type="button".
+   - #dlgSettings and #dlgImport use Chrome 56-compatible div[role="dialog"][aria-modal="true"]
+     overlays with aria-labelledby headings, associated <label for="..."> form controls,
+     background aria-hidden toggling, Tab/Shift+Tab focus trapping, Escape close, and
+     trigger focus restoration (no native <dialog>.showModal() or inert).
+   - #tray is a focusable scroll region (tabindex="0") with native <button type="button">
+     light items and labeled edit-mode inputs/buttons.
+   - #sheet bars (#barB, #barK, #barH, #barS, #barR) expose role="slider" with ARIA value
+     attributes and Arrow/PageUp/PageDown/Home/End keyboard controls; .swatch and .achip
+     controls are native <button type="button"> elements with aria-pressed.
+   - <svg id="svg"> exposes role="group", aria-label, <title>, tabindex="0", keyboard
+     pan/zoom/reset (Arrows, +/-, 0), and focusable room <polygon> and lamp <g> buttons.
+   - #toast exposes role="status" aria-live="polite" aria-atomic="true".
+*/
 var __defProp = Object.defineProperty;
 var __getOwnPropSymbols = Object.getOwnPropertySymbols;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
@@ -172,7 +189,7 @@ const DEFAULT = {
     { name: "Movie", rooms: { living_room: 20, dining_room: 0, kitchen: 0, hallway: 4, bedroom: 0 } }
   ]
 };
-const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ico = (d, extra) => `<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICON = {
   home: ico('<path d="M3 21h18M6 21V9l6-5 6 5v12"/>'),
   power: ico('<path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/>'),
@@ -291,7 +308,10 @@ const STYLE = `
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
 .amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
-.amap .item:hover{background:${P.panel2}}
+.amap button.item{width:100%;border:0;border-bottom:1px solid #0E141D;border-radius:0;height:52px;padding:0 14px;
+ display:flex;align-items:center;text-align:left;text-transform:none;letter-spacing:.02em;font-size:13px;
+ background:transparent;color:${P.txt}}
+.amap .item:hover,.amap button.item:hover{background:${P.panel2};border-color:#0E141D}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
@@ -323,81 +343,99 @@ const STYLE = `
 .amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid ${P.line};cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
-.amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
+.amap button.swatch{height:46px;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;align-items:flex-end;justify-content:center;color:#05080C}
+.amap .swatch.w,.amap button.swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
- display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
+.amap .achip,.amap button.achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
+ display:flex;align-items:center;justify-content:center;padding:0 6px;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
-.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
+.amap .achip.stop,.amap button.achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
  border:1px solid ${P.line2};color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
-.amap dialog{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
- min-width:min(520px,92vw);font-family:inherit}
-.amap dialog::backdrop{background:rgba(3,5,8,.7)}
-.amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
-.amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
-.amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
+.amap .amap-modal{position:fixed;top:0;right:0;bottom:0;left:0;z-index:30;display:flex;align-items:center;
+ justify-content:center;background:rgba(3,5,8,.7);padding:16px}
+.amap .amap-modal-card{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
+ width:520px;max-width:92vw;max-height:92vh;overflow-y:auto;font-family:inherit}
+.amap .amap-modal-card .dlg-title{margin:0;letter-spacing:.16em;text-transform:uppercase;font-size:12px;font-weight:700;color:${P.txt}}
+.amap .amap-modal-card label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
+.amap .amap-modal-card input,.amap .amap-modal-card select,.amap .amap-modal-card textarea{width:100%;background:${P.bg};color:${P.txt};
  border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .bar:focus,.amap #tray:focus{outline:2px solid ${P.ui};outline-offset:2px}
+.amap button.item:focus{outline:2px solid ${P.ui};outline-offset:-2px}
+.amap svg.map:focus{outline:2px solid ${P.ui};outline-offset:-2px}
+.amap polygon.room:focus{outline:none;stroke:${P.ui};stroke-width:3;stroke-opacity:1;fill-opacity:.22}
+.amap g.lamp:focus{outline:none}
+.amap g.lamp:focus .ring{stroke:${P.ui}!important;stroke-width:3}
+.amap g.lamp:focus .lbl{opacity:1}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
+function escAttr(s) {
+  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
 const SKELETON = `
 <header>
-  <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
+  <div class="brand"><svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
   <div class="chips" id="chips"></div>
-  <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
-    <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
+  <button type="button" id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
+    <span class="hdot" aria-hidden="true"></span><span class="hico" aria-hidden="true"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
-  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
+  <button type="button" id="bUndo" class="icon hide" aria-label="Undo" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
   <span id="sceneBtns" style="display:contents"></span>
-  <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
-  <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
-  <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <button type="button" id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
+  <button type="button" id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
+  <button type="button" id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
+  <button type="button" id="bGear" class="icon hide" aria-label="Connection" title="Connection">${ICON.gear}</button>
+  <button type="button" id="bHome" class="icon" aria-label="Reset view" title="Reset view">${ICON.home}</button>
 </header>
 <main>
   <div id="stage">
-    <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
+    <svg class="map" id="svg" role="group" aria-label="Apartment floorplan" tabindex="0" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
+      <title>Apartment floorplan</title>
       <defs id="gDefs"></defs>
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
-    <div id="toast"></div>
-    <div id="sheet"></div>
+    <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="sheet" role="region" aria-label="Light controls" aria-hidden="true"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
-    <div id="tray"></div>
+    <div id="tray" tabindex="0" role="region" aria-labelledby="trayTitle"></div>
     <div id="hint"></div>
   </aside>
 </main>
-<dialog id="dlgSettings">
-  <b>Connection</b>
-  <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
-  <label>Access token (blank = reuse the HA browser session)</label>
-  <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
-  <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
-  <label>Brightness mode</label>
-  <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
-  <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
-</dialog>
-<dialog id="dlgImport">
-  <b>Import layout</b>
-  <label>Paste layout JSON, or load a file</label>
-  <input id="fileIn" type="file" accept=".json,application/json">
-  <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
-  <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
-</dialog>`;
+<div id="dlgSettings" class="amap-modal hide" role="dialog" aria-modal="true" aria-labelledby="dlgSettingsTitle" tabindex="-1">
+  <div class="amap-modal-card">
+    <h2 id="dlgSettingsTitle" class="dlg-title">Connection</h2>
+    <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
+    <label for="tok">Access token (blank = reuse the HA browser session)</label>
+    <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
+    <label for="origin">Origin (blank = same server as this page)</label>
+    <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+    <label for="bmode">Brightness mode</label>
+    <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
+    <div class="trow"><button type="button" id="saveSettings" class="solid">Save</button><button type="button" id="closeSettings">Close</button></div>
+  </div>
+</div>
+<div id="dlgImport" class="amap-modal hide" role="dialog" aria-modal="true" aria-labelledby="dlgImportTitle" tabindex="-1">
+  <div class="amap-modal-card">
+    <h2 id="dlgImportTitle" class="dlg-title">Import layout</h2>
+    <label for="fileIn">Load layout JSON file</label>
+    <input id="fileIn" type="file" accept=".json,application/json">
+    <label for="jsonIn">Paste layout JSON</label>
+    <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
+    <div class="trow"><button type="button" id="doImport" class="solid">Import</button><button type="button" id="closeImport">Cancel</button></div>
+  </div>
+</div>`;
 const HINT_LIVE = "Tap a lamp to toggle. Drag up or down on a lamp for brightness. Tap a room for room controls. Right-click or long-press a lamp for full control.";
 const HINT_EDIT = "Solid handle = corner shared by several rooms (moves them all, walls stay square). Drag a lamp to reposition it, or drag a lamp out of the side list onto the map. Cmd/Ctrl+Z undoes; Esc or Done exits.";
 function hsToRgb(h, s, v) {
@@ -599,6 +637,7 @@ class MapCore {
     setInterval(() => this.clock(), 1e4);
     this.lastAct = Date.now();
     this.wrap.addEventListener("pointerdown", () => this.wake(), true);
+    this.wrap.addEventListener("keydown", () => this.wake(), true);
     setInterval(() => {
       this.wrap.classList.toggle("idle", Date.now() - this.lastAct > 5 * 60 * 1e3);
     }, 3e4);
@@ -811,21 +850,28 @@ class MapCore {
       const t = barH.querySelector(".thumb");
       if (t) t.style.left = (this.sheetH / 3.6).toFixed(2) + "%";
       const p = barH.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetH) + "\xB0";
+      const hVal = Math.round(this.sheetH);
+      if (p) p.textContent = hVal + "\xB0";
+      barH.setAttribute("aria-valuenow", String(hVal));
+      barH.setAttribute("aria-valuetext", hVal + "\xB0");
     }
     if (barS) {
       const t = barS.querySelector(".thumb");
       if (t) t.style.left = this.sheetS.toFixed(1) + "%";
       const p = barS.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetS) + "%";
+      const sVal = Math.round(this.sheetS);
+      if (p) p.textContent = sVal + "%";
+      barS.setAttribute("aria-valuenow", String(sVal));
+      barS.setAttribute("aria-valuetext", sVal + "%");
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
     }
     const sh = this.el("#sheet");
-    if (sh) sh.querySelectorAll(".swatch").forEach((b) => b.classList.toggle(
-      "sel",
-      +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS)
-    ));
+    if (sh) sh.querySelectorAll(".swatch").forEach((b) => {
+      const sel = +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS);
+      b.classList.toggle("sel", sel);
+      b.setAttribute("aria-pressed", sel ? "true" : "false");
+    });
   }
   /* One colour command, from either bar or a swatch. Picking a colour on an off lamp
      turns it on: a slider that does nothing until you also press On reads as broken. */
@@ -993,13 +1039,21 @@ class MapCore {
   }
   animSectionHtml(e) {
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
-    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</div></div></div>`;
+    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => {
+      const active = this.anims.has(e) && this.anims.get(e).pr.id === a.id;
+      return `<button type="button" class="achip${active ? " sel" : ""}" data-anim="${a.id}" aria-pressed="${active ? "true" : "false"}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${escAttr(a.n)}</button>`;
+    }).join("") + `<button type="button" class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</button></div></div>`;
   }
   refreshAnimChips() {
     const s = this.el("#sheet");
     if (!s || !s.classList.contains("show") || !this.sheetE) return;
     const j = this.anims.get(this.sheetE);
-    s.querySelectorAll(".achip").forEach((c) => c.classList.toggle("sel", !!j && c.dataset.anim === j.pr.id));
+    s.querySelectorAll(".achip").forEach((c) => {
+      if (c.dataset.anim === "stop") return;
+      const active = !!j && c.dataset.anim === j.pr.id;
+      c.classList.toggle("sel", active);
+      c.setAttribute("aria-pressed", active ? "true" : "false");
+    });
     const st = s.querySelector(".achip.stop");
     if (st) st.classList.toggle("hide", !j);
   }
@@ -1123,6 +1177,8 @@ class MapCore {
   }
   paintRooms() {
     const g = this.gRooms;
+    const ae = document.activeElement;
+    const focusRoom = ae && g.contains(ae) && ae.getAttribute ? ae.getAttribute("data-room") : null;
     g.innerHTML = "";
     Array.from(this.gDefs.childNodes).forEach((n) => {
       if (n.id.startsWith("clip-")) this.gDefs.removeChild(n);
@@ -1136,13 +1192,24 @@ class MapCore {
       const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
       const unreach = tot.filter((l) => this.unreachable(l.e));
       const pts = r.p.map((p) => p.join(",")).join(" ");
-      g.appendChild(this.el0("polygon", {
+      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      const roomAria = r.name + ", " + (
+        tot.length === 0 ? "no lights" :
+        lit.length ? lit.length + " of " + tot.length + " lights on, " + avg + "%" :
+        unreach.length && unreach.length === tot.length ? tot.length + " lights unreachable" :
+        "0 of " + tot.length + " lights on"
+      );
+      const poly = this.el0("polygon", {
         points: pts,
         class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
         fill: this.roomColor(r),
         stroke: this.roomColor(r),
-        "data-room": r.id
-      }));
+        "data-room": r.id,
+        tabindex: "0",
+        role: "button",
+        "aria-label": roomAria
+      });
+      g.appendChild(poly);
       g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
       const gi = lit.length ? this.roomBlend(r.id) : null;
       if (gi) {
@@ -1155,14 +1222,17 @@ class MapCore {
         }));
       }
       const c = this.centroid(r.p);
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
+      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle", "aria-hidden": "true" });
       t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
+      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle", "aria-hidden": "true" });
       s.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
       g.appendChild(t);
       g.appendChild(s);
     });
+    if (focusRoom) {
+      const match = g.querySelector('polygon[data-room="' + window.CSS.escape(focusRoom) + '"]');
+      if (match) match.focus();
+    }
     if (this.EDIT) {
       const ge = this.gEdit;
       ge.innerHTML = "";
@@ -1194,6 +1264,8 @@ class MapCore {
   }
   paintLamps() {
     const gh = this.gHalo, gl = this.gLamps;
+    const ae = document.activeElement;
+    const focusLight = ae && gl.contains(ae) && ae.getAttribute ? ae.getAttribute("data-light") : null;
     gh.innerHTML = "";
     gl.innerHTML = "";
     const defs = this.gDefs;
@@ -1283,7 +1355,17 @@ class MapCore {
       } else if (ur) {
         this._onPrev[l.e] = false;
       }
-      const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
+      const lampName = this.nameFor(l.e);
+      const roomName = room ? room.name : "Unplaced";
+      const lampAria = lampName + (ur ? " no link, " + roomName + ", unreachable" : on ? " " + this.brightness(l.e) + "%, " + roomName + ", on" : ", " + roomName + ", off");
+      const g = this.el0("g", {
+        class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""),
+        "data-light": l.e,
+        tabindex: "0",
+        role: "button",
+        "aria-label": lampAria,
+        "aria-pressed": on && !ur ? "true" : "false"
+      });
       g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
       g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
       if (on && !ur) {
@@ -1298,11 +1380,15 @@ class MapCore {
         }, c ? { style: "stroke:" + c } : {})));
       }
       g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
-      const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
-      t.textContent = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
+      const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle", "aria-hidden": "true" });
+      t.textContent = lampName + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
       g.appendChild(t);
       gl.appendChild(g);
     });
+    if (focusLight) {
+      const match = gl.querySelector('g[data-light="' + window.CSS.escape(focusLight) + '"]');
+      if (match) match.focus();
+    }
   }
   paintEntity(e) {
     this.paintLamps();
@@ -1311,6 +1397,8 @@ class MapCore {
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
     const tray = this.el("#tray");
+    const ae = document.activeElement;
+    const focusLight = ae && tray.contains(ae) && ae.getAttribute ? ae.getAttribute("data-light") : null;
     tray.innerHTML = "";
     this.el("#trayTitle").textContent = "Lights";
     const groups = {};
@@ -1327,21 +1415,31 @@ class MapCore {
       tray.appendChild(h);
       grp.forEach((l) => {
         const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
-        const d = document.createElement("div");
+        const nm = this.nameFor(l.e);
+        const visibleSub = ur ? "no link" : on ? b + "%" : "off";
+        const ariaTxt = nm + " " + visibleSub + ", " + k + (ur ? ", unreachable" : on ? ", on" : "");
+        const d = document.createElement("button");
+        d.type = "button";
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML = `<span class="sw ${on ? "on" : ""}"${on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""}></span><span class="nm">${this.nameFor(l.e)}</span><span class="sub" style="${ur ? "color:" + P.lamp : ""}">${ur ? "no link" : on ? b + "%" : "off"}</span>` + (on ? `<span class="lvl" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
+        d.setAttribute("aria-label", ariaTxt);
+        d.innerHTML = `<span class="sw ${on ? "on" : ""}" aria-hidden="true"${on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""}></span><span class="nm">${escAttr(nm)}</span> <span class="sub" style="${ur ? "color:" + P.lamp : ""}">${visibleSub}</span>` + (on ? `<span class="lvl" aria-hidden="true" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
         tray.appendChild(d);
       });
     });
+    if (focusLight) {
+      const match = tray.querySelector('button.item[data-light="' + window.CSS.escape(focusLight) + '"]');
+      if (match) match.focus();
+    }
   }
   paintScenes() {
     const box = this.el("#sceneBtns");
     box.innerHTML = "";
     (this.L.scenes || []).forEach((sc) => {
       const b = document.createElement("button");
+      b.type = "button";
       b.className = "scene";
-      b.innerHTML = (sc.name === "Goodnight" ? ICON.moon : ICON.film) + "<span>" + sc.name + "</span>";
+      b.innerHTML = (sc.name === "Goodnight" ? ICON.moon : ICON.film) + "<span>" + escAttr(sc.name) + "</span>";
       b.onclick = () => this.runScene(sc);
       box.appendChild(b);
     });
@@ -1544,6 +1642,74 @@ class MapCore {
       this.applyVB();
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
+    svg.addEventListener("keydown", (ev) => {
+      const key = ev.key;
+      const lamp = ev.target && ev.target.closest ? ev.target.closest("g[data-light]") : null;
+      const room = ev.target && ev.target.closest ? ev.target.closest("polygon[data-room]") : null;
+      if (lamp) {
+        if (key === "s" || key === "S" || (key === "Enter" && ev.shiftKey)) {
+          ev.preventDefault();
+          this.openLightSheet(lamp.dataset.light, lamp);
+          return;
+        }
+        if (key === "Enter" || key === " ") {
+          ev.preventDefault();
+          if (this.EDIT) this.openLightSheet(lamp.dataset.light, lamp);
+          else this.toggle(lamp.dataset.light);
+          return;
+        }
+      }
+      if (room) {
+        if (key === "Enter" || key === " ") {
+          ev.preventDefault();
+          if (this.EDIT) {
+            this.selected = room.dataset.room;
+            this.paint();
+          } else {
+            this.openRoomSheet(room.dataset.room, room);
+          }
+          return;
+        }
+      }
+      const panStep = Math.max(25, Math.round(this.VB.w * 0.08));
+      if (key === "ArrowLeft") {
+        ev.preventDefault();
+        this.VB.x -= panStep;
+        this.applyVB();
+      } else if (key === "ArrowRight") {
+        ev.preventDefault();
+        this.VB.x += panStep;
+        this.applyVB();
+      } else if (key === "ArrowUp") {
+        ev.preventDefault();
+        this.VB.y -= panStep;
+        this.applyVB();
+      } else if (key === "ArrowDown") {
+        ev.preventDefault();
+        this.VB.y += panStep;
+        this.applyVB();
+      } else if (key === "+" || key === "=") {
+        ev.preventDefault();
+        this.zoomCenter(0.89);
+      } else if (key === "-" || key === "_") {
+        ev.preventDefault();
+        this.zoomCenter(1.12);
+      } else if (key === "0") {
+        ev.preventDefault();
+        this.homeVB();
+      }
+    });
+  }
+  zoomCenter(k) {
+    const cx = this.VB.x + this.VB.w / 2;
+    const cy = this.VB.y + this.VB.h / 2;
+    const nextW = Math.max(320, Math.min(3200, this.VB.w * k));
+    const ratio = nextW / this.VB.w;
+    this.VB.w = nextW;
+    this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
+    this.VB.x = cx - (cx - this.VB.x) * ratio;
+    this.VB.y = cy - (cy - this.VB.y) * ratio;
+    this.applyVB();
   }
   cap(node, ev) {
     try {
@@ -1670,7 +1836,27 @@ class MapCore {
     else this.turnOn(e, pct);
   }
   /* ---------- sheets ---------- */
-  openLightSheet(e) {
+  _captureSheetTrigger(triggerEl) {
+    const sh = this.el("#sheet");
+    const el = triggerEl || document.activeElement;
+    if (!el || (sh && sh.contains(el))) return;
+    if (el.getAttribute && el.getAttribute("data-light")) {
+      const inTray = this.el("#tray") && this.el("#tray").contains(el);
+      this._sheetTrigger = { kind: inTray ? "tray" : "lamp", id: el.getAttribute("data-light"), el };
+    } else if (el.getAttribute && el.getAttribute("data-room")) {
+      this._sheetTrigger = { kind: "room", id: el.getAttribute("data-room"), el };
+    } else {
+      this._sheetTrigger = { kind: "el", el };
+    }
+  }
+  _focusSheetFirst() {
+    const sh = this.el("#sheet");
+    if (!sh) return;
+    const first = sh.querySelector('[role="slider"], button:not([disabled]), [tabindex="0"]');
+    if (first && first.focus) first.focus();
+  }
+  openLightSheet(e, triggerEl) {
+    this._captureSheetTrigger(triggerEl);
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
@@ -1678,30 +1864,43 @@ class MapCore {
     this.sheetS = seed ? seed[1] : 0;
     const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
     const col = this.canColor(e);
-    s.innerHTML = `<div class="hd"><b>${this.nameFor(e)}</b><span>${this.roomFor(e) ? this.roomFor(e).name : "unplaced"} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
+    const bNow = on ? b : 0;
+    const kNow = this.sheetK || Math.round(2e3 + 4535 * 0.6);
+    const hNow = Math.round(this.sheetH);
+    const sNow = Math.round(this.sheetS);
+    const lampName = this.nameFor(e);
+    s.setAttribute("aria-label", lampName + " controls");
+    s.setAttribute("aria-hidden", "false");
+    s.innerHTML = `<div class="hd"><b>${escAttr(lampName)}</b><span>${escAttr(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
+      <div class="bar" id="barB" role="slider" tabindex="0" aria-label="Brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bNow}" aria-valuetext="${on ? b + "%" : "Off"}"><div class="cap">Brightness</div><div class="fill" style="width:${bNow}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" role="slider" tabindex="0" aria-label="Color temperature" aria-valuemin="2000" aria-valuemax="6535" aria-valuenow="${kNow}" aria-valuetext="${kNow}K" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" role="slider" tabindex="0" aria-label="Hue" aria-valuemin="0" aria-valuemax="360" aria-valuenow="${hNow}" aria-valuetext="${hNow}\xB0" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${hNow}\xB0</div></div>
+      <div class="bar sat" id="barS" role="slider" tabindex="0" aria-label="Saturation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${sNow}" aria-valuetext="${sNow}%" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${sNow}%</div></div>
+      <div class="swatches">${SWATCHES.map((w) => `<button type="button" class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" aria-pressed="false" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${escAttr(w.n)}</button>`).join("")}</div>` : ""}
       <div class="row">
-        <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">On</button><button type="button" data-act="off">Off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
-    this.bindBar("#barB", on ? b : 0, (v) => {
+    this.bindBar("#barB", bNow, (v) => {
       if (v <= 0) this.call("turn_off", { entity_id: e });
       else this.turnOn(e, v, this.sheetK, col ? [this.sheetH, this.sheetS] : null);
-    });
+    }, null, null, (v) => ({ now: v, text: v <= 0 ? "Off" : v + "%" }));
     if (this.canTemp(e)) this.bindBar("#barK", this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60, (v) => {
       this.sheetK = Math.round(2e3 + 4535 * v / 100);
       this.sheetS = 0;
       if (this.isOn(e)) this.call("turn_on", { entity_id: e, kelvin: this.sheetK });
+    }, null, null, (v) => {
+      const kv = Math.round(2e3 + 4535 * v / 100);
+      return { now: kv, text: kv + "K" };
     });
     if (col) {
-      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
-      this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
+      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0", (v) => {
+        const hv = Math.round(v * 3.6);
+        return { now: hv, text: hv + "\xB0" };
+      });
+      this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%", (v) => ({ now: Math.round(v), text: Math.round(v) + "%" }));
       s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => this.pickHs(e, +w.dataset.hue, +w.dataset.sat));
       this.paintHs();
     }
@@ -1712,21 +1911,25 @@ class MapCore {
       else this.startAnim(e, id);
     });
     this.paintLamps();
+    this._focusSheetFirst();
   }
-  openRoomSheet(roomId) {
+  openRoomSheet(roomId, triggerEl) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
+    this._captureSheetTrigger(triggerEl);
     const ls = this.roomLights(roomId), lit = ls.filter((l) => this.isOn(l.e));
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
-    s.innerHTML = `<div class="hd"><b>${r.name}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
+    s.setAttribute("aria-label", r.name + " controls");
+    s.setAttribute("aria-hidden", "false");
+    s.innerHTML = `<div class="hd"><b>${escAttr(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
+      <div class="bar" id="barR" role="slider" tabindex="0" aria-label="${escAttr(r.name)} brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${avg}" aria-valuetext="${avg}%"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
-        <button data-act="on">All on</button><button data-act="off">All off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">All on</button><button type="button" data-act="off">All off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
-        ${ls.map((l) => this.nameFor(l.e)).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+        ${ls.map((l) => escAttr(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -1735,9 +1938,12 @@ class MapCore {
         const p = this.el("#pR");
         if (p) p.textContent = v + "%";
       },
-      (v) => this.roomAction(roomId, v <= 0 ? "off" : "on", v)
+      (v) => this.roomAction(roomId, v <= 0 ? "off" : "on", v),
+      null,
+      (v) => ({ now: v, text: v + "%" })
     );
     this.bindSheetButtons("room", roomId);
+    this._focusSheetFirst();
   }
   bindSheetButtons(kind, id) {
     this.el("#sheet").querySelectorAll("[data-act]").forEach((b) => {
@@ -1755,25 +1961,47 @@ class MapCore {
       };
     });
   }
-  closeSheet() {
-    this.el("#sheet").classList.remove("show");
+  closeSheet(restoreFocus) {
+    const sh = this.el("#sheet");
+    const wasOpen = sh.classList.contains("show");
+    sh.classList.remove("show");
+    sh.setAttribute("aria-hidden", "true");
+    sh.innerHTML = "";
     this.sheetE = null;
     this.paintLamps();
+    if (wasOpen && restoreFocus !== false && this._sheetTrigger) {
+      const trig = this._sheetTrigger;
+      this._sheetTrigger = null;
+      let target = null;
+      if (trig.kind === "lamp") target = this.gLamps.querySelector('g[data-light="' + window.CSS.escape(trig.id) + '"]');
+      else if (trig.kind === "room") target = this.gRooms.querySelector('polygon[data-room="' + window.CSS.escape(trig.id) + '"]');
+      else if (trig.kind === "tray") target = this.el("#tray").querySelector('button.item[data-light="' + window.CSS.escape(trig.id) + '"]');
+      else if (trig.el && trig.el.isConnected) target = trig.el;
+      if (target && target.focus) target.focus();
+    } else if (restoreFocus === false) {
+      this._sheetTrigger = null;
+    }
   }
-  bindBar(sel, start, cb, cbUp, fmt) {
+  bindBar(sel, start, cb, cbUp, fmt, toAria) {
     const bar = this.el(sel);
     if (!bar) return;
-    let last = start, fired = 0;
+    let last = Math.max(0, Math.min(100, Math.round(start || 0))), fired = 0;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
-    const set = (ev) => {
-      const r = bar.getBoundingClientRect();
-      const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
+    const updateVisual = (v) => {
       last = v;
       if (thumb) thumb.style.left = v + "%";
       else if (fill) fill.style.width = v + "%";
       if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
         pctEl.textContent = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
+      const av = toAria ? toAria(v) : { now: v, text: v + "%" };
+      bar.setAttribute("aria-valuenow", String(av.now));
+      bar.setAttribute("aria-valuetext", String(av.text));
+    };
+    const set = (ev) => {
+      const r = bar.getBoundingClientRect();
+      const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
+      updateVisual(v);
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
@@ -1788,6 +2016,20 @@ class MapCore {
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("keydown", (ev) => {
+      let next = null;
+      if (ev.key === "ArrowRight" || ev.key === "ArrowUp") next = Math.min(100, last + 5);
+      else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") next = Math.max(0, last - 5);
+      else if (ev.key === "PageUp") next = Math.min(100, last + 10);
+      else if (ev.key === "PageDown") next = Math.max(0, last - 10);
+      else if (ev.key === "Home") next = 0;
+      else if (ev.key === "End") next = 100;
+      if (next === null) return;
+      ev.preventDefault();
+      updateVisual(next);
+      cb(next);
+      if (cbUp) cbUp(next);
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
@@ -1799,9 +2041,52 @@ class MapCore {
     this.el("#bUndo").classList.toggle("hide", on ? !this.undoStack.length : true);
     this.el("#hint").textContent = on ? HINT_EDIT : HINT_LIVE;
     this.gGuides.innerHTML = "";
-    this.closeSheet();
+    this.closeSheet(false);
     this.paint();
     this.toast(on ? "edit mode" : "editing done");
+  }
+  /* ---------- modal focus management (Chrome 56 ES5 compatible) ---------- */
+  _focusablesIn(container) {
+    const sel = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+    const list = container.querySelectorAll(sel);
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      if (!n.classList.contains("hide") && n.offsetParent !== null) out.push(n);
+    }
+    return out;
+  }
+  openDialog(id, triggerEl) {
+    const dlg = this.el(id);
+    if (!dlg) return;
+    if (this._activeDialog && this._activeDialog !== dlg) this.closeDialog("#" + this._activeDialog.id, false);
+    this._dialogTrigger = triggerEl || document.activeElement;
+    this._activeDialog = dlg;
+    const kids = this.wrap.children;
+    for (let i = 0; i < kids.length; i++) {
+      if (kids[i] !== dlg) kids[i].setAttribute("aria-hidden", "true");
+    }
+    dlg.classList.remove("hide");
+    dlg.removeAttribute("aria-hidden");
+    const focusables = this._focusablesIn(dlg);
+    if (focusables.length) focusables[0].focus();
+    else dlg.focus();
+  }
+  closeDialog(id, restoreFocus) {
+    const dlg = id ? this.el(id) : this._activeDialog;
+    if (!dlg) return;
+    dlg.classList.add("hide");
+    dlg.setAttribute("aria-hidden", "true");
+    if (this._activeDialog === dlg) {
+      this._activeDialog = null;
+      const kids = this.wrap.children;
+      for (let i = 0; i < kids.length; i++) {
+        if (!kids[i].classList.contains("amap-modal")) kids[i].removeAttribute("aria-hidden");
+      }
+      const trig = this._dialogTrigger;
+      this._dialogTrigger = null;
+      if (restoreFocus !== false && trig && trig.isConnected && trig.focus) trig.focus();
+    }
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
@@ -1822,20 +2107,51 @@ class MapCore {
       this.el("#origin").value = s.origin || "";
       this.el("#bmode").value = s.bmode || "instant";
       this.el("#connState").textContent = s.status;
-      this.el("#dlgSettings").showModal();
+      this.openDialog("#dlgSettings", this.el("#bGear"));
     };
     document.addEventListener("keydown", (ev) => {
-      if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+      if (!this.root.isConnected) return;
+      if (this._activeDialog) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          this.closeDialog("#" + this._activeDialog.id);
+          return;
+        }
+        if (ev.key === "Tab") {
+          const focusables = this._focusablesIn(this._activeDialog);
+          if (!focusables.length) {
+            ev.preventDefault();
+            this._activeDialog.focus();
+            return;
+          }
+          const first = focusables[0], last = focusables[focusables.length - 1];
+          if (ev.shiftKey) {
+            if (document.activeElement === first || !this._activeDialog.contains(document.activeElement)) {
+              ev.preventDefault();
+              last.focus();
+            }
+          } else {
+            if (document.activeElement === last || !this._activeDialog.contains(document.activeElement)) {
+              ev.preventDefault();
+              first.focus();
+            }
+          }
+          return;
+        }
+        return;
+      }
+      if (!this.wrap.contains(document.activeElement) && document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
         this.undo();
         return;
       }
       if (ev.key === "Escape") {
-        if (this.EDIT) this.setEdit(false);
-        else this.closeSheet();
+        if (this.el("#sheet").classList.contains("show")) this.closeSheet();
+        else if (this.EDIT) this.setEdit(false);
       }
       if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
+        if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((r) => r.id !== this.selected);
         this.selected = null;
@@ -1845,7 +2161,13 @@ class MapCore {
     });
   }
   bindDialogs() {
-    this.el("#closeImport").onclick = () => this.el("#dlgImport").close();
+    this.el("#dlgImport").addEventListener("click", (ev) => {
+      if (ev.target === this.el("#dlgImport")) this.closeDialog("#dlgImport");
+    });
+    this.el("#dlgSettings").addEventListener("click", (ev) => {
+      if (ev.target === this.el("#dlgSettings")) this.closeDialog("#dlgSettings");
+    });
+    this.el("#closeImport").onclick = () => this.closeDialog("#dlgImport");
     this.el("#doImport").onclick = () => {
       try {
         const j = JSON.parse(this.el("#jsonIn").value);
@@ -1854,7 +2176,7 @@ class MapCore {
         this.L = j;
         this.save();
         this.paint();
-        this.el("#dlgImport").close();
+        this.closeDialog("#dlgImport");
         this.toast("layout imported");
       } catch (e) {
         this.toast("invalid layout JSON", true);
@@ -1864,7 +2186,7 @@ class MapCore {
       const f = ev.target.files[0];
       if (f) this.el("#jsonIn").value = await f.text();
     };
-    this.el("#closeSettings").onclick = () => this.el("#dlgSettings").close();
+    this.el("#closeSettings").onclick = () => this.closeDialog("#dlgSettings");
     this.el("#saveSettings").onclick = () => {
       if (!this.ha || !this.ha.applySettings) return;
       this.ha.applySettings({
@@ -1872,13 +2194,13 @@ class MapCore {
         origin: this.el("#origin").value.trim(),
         bmode: this.el("#bmode").value
       });
-      this.el("#dlgSettings").close();
+      this.closeDialog("#dlgSettings");
     };
   }
   bindTray() {
     this.el("#tray").addEventListener("click", (ev) => {
       const it = ev.target.closest(".item[data-light]");
-      if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
+      if (it && !this.EDIT) this.openLightSheet(it.dataset.light, it);
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
       if (!this.EDIT) return;
@@ -1925,14 +2247,15 @@ class MapCore {
     row.style.height = "auto";
     row.style.padding = "10px 14px";
     row.style.flexWrap = "wrap";
-    row.innerHTML = `<button class="mini" id="addRoom">+ Room</button><button id="undoTray">Undo</button><button id="exp">Export</button><button id="imp">Import</button><button id="reset">Reset</button>`;
+    row.innerHTML = `<button type="button" class="mini" id="addRoom">+ Room</button><button type="button" id="undoTray">Undo</button><button type="button" id="exp">Export</button><button type="button" id="imp">Import</button><button type="button" id="reset">Reset</button>`;
     tray.appendChild(row);
     this.L.rooms.forEach((r) => {
       const d = document.createElement("div");
       d.className = "item";
-      d.innerHTML = `<span class="sw" style="background:${this.roomColor(r)}"></span>
-        <input style="flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit" value="${r.name.replace(/"/g, "&quot;")}">
-        <button data-del="${r.id}" title="Delete room">\u2715</button>`;
+      const safeName = escAttr(r.name);
+      d.innerHTML = `<span class="sw" aria-hidden="true" style="background:${this.roomColor(r)}"></span>
+        <input aria-label="Room name for ${safeName}" style="flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit" value="${safeName}">
+        <button type="button" data-del="${escAttr(r.id)}" aria-label="Delete room ${safeName}" title="Delete room"><span aria-hidden="true">\u2715</span></button>`;
       d.querySelector("input").addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
@@ -1965,7 +2288,8 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        d.innerHTML = `<span class="sw ${this.isOn(l.e) ? "on" : ""}"></span><span class="nm">${this.nameFor(l.e)}</span><button data-rm="${l.e}" title="Remove from map">\u2715</button>`;
+        const safeLampName = escAttr(this.nameFor(l.e));
+        d.innerHTML = `<span class="sw ${this.isOn(l.e) ? "on" : ""}" aria-hidden="true"></span><span class="nm">${safeLampName}</span><button type="button" data-rm="${escAttr(l.e)}" aria-label="Remove ${safeLampName} from map" title="Remove from map"><span aria-hidden="true">\u2715</span></button>`;
         d.querySelector("[data-rm]").onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
@@ -1985,7 +2309,7 @@ class MapCore {
     };
     this.el("#undoTray").onclick = () => this.undo();
     this.el("#exp").onclick = () => this.exportJSON();
-    this.el("#imp").onclick = () => this.el("#dlgImport").showModal();
+    this.el("#imp").onclick = () => this.openDialog("#dlgImport", this.el("#imp"));
     this.el("#reset").onclick = () => {
       if (confirm("Reset rooms and lamp positions to the default plan?")) {
         this.pushUndo();
