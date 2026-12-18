@@ -19,11 +19,11 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
-import fcntl, json, os, re, sqlite3, subprocess, sys, time
+import json, os, re, sqlite3, subprocess, sys, time
+from daemon_lock import acquire_daemon_lock
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
-LOCK = "/tmp/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
 
@@ -97,14 +97,7 @@ def emit(fh, rec):
     fh.flush()
 
 def main():
-    lf = open(LOCK, "w")
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
+    _daemon_lock = acquire_daemon_lock("gnss_log")
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     fh = open(OUT, "a")

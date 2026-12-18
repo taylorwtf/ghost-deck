@@ -3,10 +3,14 @@
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+import errno, fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+
+_DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from daemon_lock import acquire_daemon_lock
 
 DIAG = "/dev/diag"
-LOCKFILE = "/dev/diag"           # flock on the diag fd itself
 BASE = "/root/deck/lte"
 RING = BASE + "/ring"
 STATE = "/data/adb/edge-core/lte_state.json"
@@ -48,8 +52,16 @@ def open_diag():
             fd = os.open(DIAG, os.O_RDWR | os.O_NONBLOCK)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                pass
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    os.close(fd)
+                    log("diag lock busy:", e)
+                    return None
+                if e.errno in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOLCK):
+                    log("diag flock unsupported:", e)
+                else:
+                    os.close(fd)
+                    raise
             return fd
         except OSError as e:
             log("open diag fail", e, "attempt", attempt)
@@ -138,6 +150,7 @@ def capture_loop(fd, st):
         trim_ring(st)
 
 def main():
+    _daemon_lock = acquire_daemon_lock("lte_watch")
     os.makedirs(RING, exist_ok=True)
     st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
           "sim": sim_state(), "diag_open": False}

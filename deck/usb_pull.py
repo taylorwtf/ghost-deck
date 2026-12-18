@@ -1,9 +1,9 @@
 import json, os, re, subprocess, time, urllib.request
+from daemon_lock import acquire_daemon_lock
 
 BASE = "http://127.0.0.1:8099/"          # adb-reversed i9 http.server
 OUT = "/root/deck/lte/usb_ring"
 CAP = 250 * 1024 * 1024
-os.makedirs(OUT, exist_ok=True)
 
 def listing():
     try:
@@ -42,6 +42,12 @@ def sync():
                    "files": len(os.listdir(OUT))}, f)
     return got
 
-while True:
-    sync()
-    time.sleep(45)
+def main():
+    _daemon_lock = acquire_daemon_lock("usb_pull")
+    os.makedirs(OUT, exist_ok=True)
+    while True:
+        sync()
+        time.sleep(45)
+
+if __name__ == "__main__":
+    main()

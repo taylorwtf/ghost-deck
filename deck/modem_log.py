@@ -23,12 +23,12 @@
 #   /data/local/linux/data/local/modem.jsonl; symlinked at /data/local/modem.jsonl
 #   for adb pull without chroot) + rf.db events(src='modem_log') for change lines.
 # Cadence: 30 s snapshots + event-driven change lines. Single instance: /tmp lockfile.
-import fcntl, json, os, sqlite3, struct, sys, time
+import json, os, sqlite3, struct, sys, time
+from daemon_lock import acquire_daemon_lock
 
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
 OUT = "/data/local/modem.jsonl"
-LOCK = "/tmp/modem_log.lock"
 STATE_F = "/root/deck/modem_log_state.json"
 RFDB = "/root/deck/rf.db"
 EDGE = "/data/adb/edge-core"
@@ -225,14 +225,7 @@ def emit(fh, rec):
     fh.flush()
 
 def main():
-    lf = open(LOCK, "w")
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
+    _daemon_lock = acquire_daemon_lock("modem_log")
 
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})

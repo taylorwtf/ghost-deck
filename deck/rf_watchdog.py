@@ -4,6 +4,7 @@
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import json, os, sqlite3, time
+from daemon_lock import acquire_daemon_lock
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -40,6 +41,7 @@ def ha_push(entity, state, attrs):
 
 
 def main():
+    _daemon_lock = acquire_daemon_lock("rf_watchdog")
     base = {"bssids": {}, "ssid_bss": {}}
     try:
         base = json.load(open(BASE))

@@ -3,6 +3,7 @@
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+from daemon_lock import acquire_daemon_lock
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -235,6 +236,7 @@ def lte_poll(db, st):
         pass
 
 def main():
+    _daemon_lock = acquire_daemon_lock("rf_collector")
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}

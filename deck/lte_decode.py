@@ -4,6 +4,7 @@
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
+from daemon_lock import acquire_daemon_lock
 
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
@@ -418,6 +419,7 @@ def decode_once():
                       "mibs": len(mibs), "pages": pages}))
 
 def loop():
+    _daemon_lock = acquire_daemon_lock("lte_decode")
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
         decode_once()
@@ -425,6 +427,7 @@ def loop():
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
+        _daemon_lock = acquire_daemon_lock("lte_decode")
         ensure_pycrate()
         decode_once()
     else:
