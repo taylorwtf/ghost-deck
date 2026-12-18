@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, csv, glob, hashlib, hmac, html, io, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +10,8 @@ from urllib.parse import parse_qs, urlparse
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+EXPORT_DIR = f"{SENT}/export"
+EXPORT_TABLES = ("wifi", "cells", "events", "gnss", "phy", "mib", "paging", "sib1")
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -541,25 +543,29 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "export":
         try:
-            import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
+            d = os.path.join(EXPORT_DIR, time.strftime("%Y%m%d_%H%M"))
             os.makedirs(d)
             c = s2_db()
-            man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
-                try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
-                        w.writerow(cols)
-                        w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
-                    pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
+            try:
+                man = {}
+                for t in EXPORT_TABLES:
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        rows = c.execute("select * from %s" % t).fetchall()
+                        fp = os.path.join(d, t + ".csv")
+                        with open(fp, "w", newline="", encoding="utf-8") as fh:
+                            w = csv.writer(fh)
+                            w.writerow(cols)
+                            w.writerows(rows)
+                        with open(fp, "rb") as rfh:
+                            digest = hashlib.sha256(rfh.read()).hexdigest()[:32]
+                        man[t] = [len(rows), digest]
+                    except Exception:
+                        pass
+            finally:
+                c.close()
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as mfh:
+                json.dump(man, mfh)
             return {"ok": True, "dir": d, "tables": len(man)}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -749,28 +755,31 @@ def s2_bundle():
     return b
 
 def csv_export(table):
+    if table not in EXPORT_TABLES:
+        raise ValueError(f"unsupported export table: {table}")
+    c = s2_db()
     try:
-        c = s2_db()
-        cur = c.execute("select * from %s" % table)
+        cur = c.execute(f"SELECT * FROM {table}")
         cols = [d[0] for d in cur.description]
-        lines = [",".join(cols)]
-        for r in cur:
-            lines.append(",".join(str(x).replace(",", ";") for x in r))
-        return "\n".join(lines)
-    except Exception as e:
-        return "# export unavailable: %s" % e
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(cols)
+        w.writerows(cur)
+        return buf.getvalue()
+    finally:
+        c.close()
 
 def geojson_export():
+    c = s2_db()
     try:
-        c = s2_db()
         feats = []
         for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
             feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
                           "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
         return json.dumps({"type": "FeatureCollection", "features": feats,
                            "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
-    except Exception as e:
-        return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+    finally:
+        c.close()
 
 
 
@@ -1365,13 +1374,33 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
-            kind = path_only.split("/")[-1]
+            kind = path_only[len("/api/export/"):]
             if kind == "geojson":
-                self._send(200, geojson_export(), "application/geo+json")
-            elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+                try:
+                    payload = geojson_export()
+                except Exception as e:
+                    self._send(500, json.dumps({"ok": False, "err": str(e)}), "application/json")
+                    return
+                self._send(
+                    200,
+                    payload,
+                    "application/geo+json; charset=utf-8",
+                    extra_headers={"Content-Disposition": 'attachment; filename="gnss.geojson"'},
+                )
+            elif kind in EXPORT_TABLES:
+                try:
+                    payload = csv_export(kind)
+                except Exception as e:
+                    self._send(500, json.dumps({"ok": False, "err": str(e)}), "application/json")
+                    return
+                self._send(
+                    200,
+                    payload,
+                    "text/csv; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{kind}.csv"'},
+                )
             else:
-                self._send(404, b"{}")
+                self._send(404, json.dumps({"ok": False, "err": "unknown export"}), "application/json")
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
@@ -1385,14 +1414,15 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
                     try:
-                        m = json.load(open(os.path.join(base, d, "manifest.json")))
+                        with open(os.path.join(base, d, "manifest.json"), "r", encoding="utf-8") as mfh:
+                            m = json.load(mfh)
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
@@ -1407,12 +1437,19 @@ class H(BaseHTTPRequestHandler):
                 okd = d and all(c.isalnum() or c in "_-" for c in d)
                 okt = t and all(c.isalnum() or c in "_-" for c in t)
                 if not (okd and okt):
-                    self._send(404, b"")
+                    self._send(404, json.dumps({"ok": False, "err": "invalid export path"}), "application/json")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
-                self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
+                fp = os.path.join(EXPORT_DIR, d, f"{t}.csv")
+                with open(fp, "rb") as fh:
+                    data = fh.read()
+                self._send(
+                    200,
+                    data,
+                    "text/csv; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{d}_{t}.csv"'},
+                )
             except Exception:
-                self._send(404, b"")
+                self._send(404, json.dumps({"ok": False, "err": "export file not found"}), "application/json")
         elif path_only.startswith("/api/contact"):
             self.contact_api()
         elif path_only.startswith("/api/hists"):

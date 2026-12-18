@@ -240,7 +240,7 @@ canvas{display:block}
 .kv .k:first-child{margin-top:0}
 .kv .v{color:#e8ecf4;margin-top:2px}
 .btn{display:inline-block;padding:9px 18px;border:1px solid #263047;border-radius:2px;background:#101624;color:#e8ecf4;
- font-size:11px;font-weight:700;letter-spacing:1.3px;cursor:pointer;user-select:none;margin:0 10px 10px 0;transition:border-color .12s,background .12s}
+ font-family:inherit;font-size:11px;font-weight:700;letter-spacing:1.3px;cursor:pointer;user-select:none;margin:0 10px 10px 0;transition:border-color .12s,background .12s}
 .btn:hover{border-color:#2dccd3;color:#2dccd3}
 .btn.warn{border-color:#e21b79;color:#e21b79;background:#05080f}.btn.warn:hover{background:#e21b79;color:#ffffff}
 .btn.sm{padding:6px 12px;font-size:11px;margin:0 8px 8px 0}
@@ -596,7 +596,21 @@ body.sleep .pulse{animation:none}
      <div class="legend" style="margin-bottom:10px" id="fxLegend"></div>
      <div class="btn" id="btnExport">EXPORT NOW (CSV + HASH MANIFEST)</div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:14px">
+     <div class="h2">DIRECT EXPORTS <span class="r">live RFC-4180 CSV tables + GNSS GeoJSON from rf.db</span></div>
+     <div id="directExports">
+      <button type="button" class="btn sm" data-export-kind="wifi">WIFI CSV</button>
+      <button type="button" class="btn sm" data-export-kind="cells">CELLS CSV</button>
+      <button type="button" class="btn sm" data-export-kind="events">EVENTS CSV</button>
+      <button type="button" class="btn sm" data-export-kind="gnss">GNSS CSV</button>
+      <button type="button" class="btn sm" data-export-kind="phy">PHY CSV</button>
+      <button type="button" class="btn sm" data-export-kind="mib">MIB CSV</button>
+      <button type="button" class="btn sm" data-export-kind="paging">PAGING CSV</button>
+      <button type="button" class="btn sm" data-export-kind="sib1">SIB1 CSV</button>
+      <button type="button" class="btn sm" data-export-kind="geojson">GEOJSON</button>
+     </div>
+    </div>
+    <div class="card" style="margin-bottom:14px">
      <div class="h2">EXPORT BUNDLES <span class="r">click a table to download its CSV</span></div>
      <div id="exportsList"></div>
     </div>
@@ -1087,6 +1101,40 @@ function renderAlerts(){var w=M.watchdog||{},i;
    '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
  if(!ah)ah='<div class="quiet">NO ALERTS</div>';
  $("alertRows").innerHTML=ah;}
+function escAttr(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function parseDownloadFilename(resp,fallback){
+ var cd=resp&&resp.headers?resp.headers.get("Content-Disposition"):"";
+ if(cd){
+  var m=cd.match(/filename="([^"]+)"/i)||cd.match(/filename=([^;\s]+)/i);
+  if(m&&m[1])return m[1];
+ }
+ return fallback;
+}
+function downloadExport(url,fallbackName,label){
+ fetch(url).then(function(resp){
+  if(!resp.ok){
+   return resp.text().then(function(txt){
+    var msg="HTTP "+resp.status;
+    try{var j=JSON.parse(txt);if(j&&j.err)msg+=": "+j.err;}catch(e){}
+    toast((label||"EXPORT")+" FAILED ("+msg+")");
+   });
+  }
+  var fname=parseDownloadFilename(resp,fallbackName);
+  return resp.blob().then(function(blob){
+   var objUrl=URL.createObjectURL(blob);
+   var a=document.createElement("a");
+   a.href=objUrl;
+   a.download=fname;
+   a.style.display="none";
+   document.body.appendChild(a);
+   a.click();
+   document.body.removeChild(a);
+   setTimeout(function(){URL.revokeObjectURL(objUrl);},1000);
+  });
+ }).catch(function(err){
+  toast((label||"EXPORT")+" FAILED: "+err);
+ });
+}
 function renderFx(){var s=M.state||{},i;
  $("fxLegend").innerHTML='ring files SHA256-manifested in rf.db; nightly 00:00 CSV bundle with per-table hashes under /data/adb/edge-core/export/';
  if(!FXLOADED){loadExports();return;}
@@ -1095,10 +1143,9 @@ function renderFx(){var s=M.state||{},i;
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
-  var _dt=window.deckToken?window.deckToken():"";
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
-   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+t.toUpperCase()+
-    ' ('+tabs[t][0]+')</a>';}}
+   links+='<button type="button" class="btn sm" data-exp-dir="'+escAttr(e.dir)+'" data-exp-table="'+escAttr(t)+'">'+esc(t.toUpperCase())+
+    ' ('+esc(tabs[t][0])+')</button>';}}
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
  $("exportsList").innerHTML=html;}
@@ -1130,7 +1177,31 @@ function renderActs(){if($("actGrid").childNodes.length)return;
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
   if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent);};
- $("btnExport").onclick=function(){act("export","EXPORT");};}
+ $("btnExport").onclick=function(){act("export","EXPORT");};
+ var de=$("directExports");
+ if(de&&!de._wired){
+  de._wired=true;
+  de.onclick=function(ev){
+   var b=ev.target;
+   while(b&&b!==de&&!b.getAttribute("data-export-kind"))b=b.parentNode;
+   if(!b||b===de)return;
+   var kind=b.getAttribute("data-export-kind");
+   var fname=(kind==="geojson")?"gnss.geojson":(kind+".csv");
+   downloadExport("/api/export/"+encodeURIComponent(kind),fname,"EXPORT "+kind.toUpperCase());
+  };
+ }
+ var el=$("exportsList");
+ if(el&&!el._wired){
+  el._wired=true;
+  el.onclick=function(ev){
+   var b=ev.target;
+   while(b&&b!==el&&!b.getAttribute("data-exp-table"))b=b.parentNode;
+   if(!b||b===el)return;
+   var d=b.getAttribute("data-exp-dir"),t=b.getAttribute("data-exp-table");
+   if(!d||!t)return;
+   downloadExport("/api/exportfile?dir="+encodeURIComponent(d)+"&table="+encodeURIComponent(t),d+"_"+t+".csv","BUNDLE "+t.toUpperCase());
+  };
+ }}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
  Object.keys(seen).length+' &nbsp; <span class="k">MODE</span> '+esc(s.lte||"?");}
