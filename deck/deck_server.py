@@ -202,14 +202,28 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi():
+def wifi(proc_path="/proc/net/wireless"):
     try:
-        for line in open("/proc/net/wireless"):
-            if not line.startswith("wlan"): continue
-            nums = line.split(":")[-1].split()
-            if len(nums) >= 3:
-                return {"link": float(nums[0]), "rssi": float(nums[1])}
-    except Exception: pass
+        with open(proc_path) as f:
+            for line in f:
+                stripped = line.lstrip()
+                if not stripped.startswith("wlan") or ":" not in stripped:
+                    continue
+                nums = stripped.split(":", 1)[1].split()
+                if len(nums) < 3:
+                    continue
+                try:
+                    res = {"link": float(nums[1]), "rssi": float(nums[2])}
+                except ValueError:
+                    continue
+                if len(nums) >= 4:
+                    try:
+                        res["noise"] = float(nums[3])
+                    except ValueError:
+                        pass
+                return res
+    except Exception:
+        pass
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
