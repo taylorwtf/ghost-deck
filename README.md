@@ -178,6 +178,14 @@ Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_z
 > next boot. Full procedure in
 > [`docs/reconstruction.md`](docs/reconstruction.md#modem-partition-reflash-trap-a506_zap-gpu-firmware--pil).
 
+> **Surviving `/data` wipes.** Everything above lives on `/data` and vanishes on a wipe, along with
+> `/data/misc/adb/adb_keys`. To keep unattended USB ADB working on the first boot after a wipe,
+> bundle your local `~/.android/adbkey.pub` into the boot image `overlay.d` ramdisk with
+> `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
+> [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
+> During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
+> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+
 ### 4 — Reboot. Walk away.
 
 The early-boot `post-fs-data.d` hook verifies `/firmware/image` and `/vendor/firmware` before KGSL
@@ -223,9 +231,14 @@ ls -la /root/deck/logs/pstore/
 ├── boot/                      # deployed under /data/adb  (Android side)
 │   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
 │   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
+│   ├── bcb_hygiene.sh         #   one-shot BCB inspection + surgical clearing
 │   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
 │   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
-│   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
+│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── overlay.d/
+│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)
