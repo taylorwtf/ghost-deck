@@ -16,10 +16,10 @@ class TestContactReconciliation(unittest.TestCase):
         self.assertNotIn("function sparkSvg(", self.html)
 
     def test_persistent_svg_createelementns_and_points_diffing(self):
-        self.assertIn('var SVG_NS="http://www.w3.org/2000/svg";', self.html)
-        self.assertIn('document.createElementNS(SVG_NS,"svg")', self.html)
-        self.assertIn('document.createElementNS(SVG_NS,"polyline")', self.html)
-        self.assertIn('document.createElementNS(SVG_NS,"line")', self.html)
+        self.assertIn('var _HUD_SVG_NS="http://www.w3.org/2000/svg";', self.html)
+        self.assertIn('document.createElementNS(_HUD_SVG_NS,"svg")', self.html)
+        self.assertIn('document.createElementNS(_HUD_SVG_NS,"polyline")', self.html)
+        self.assertIn('document.createElementNS(_HUD_SVG_NS,"line")', self.html)
         self.assertIn('setAttribute("points",ptsStr)', self.html)
         self.assertIn('setAttribute("stroke",col)', self.html)
 
@@ -28,8 +28,8 @@ class TestContactReconciliation(unittest.TestCase):
         self.assertGreaterEqual(self.html.count("HISTS_REV++"), 2)
 
     def test_reconciliation_helpers_are_strictly_es5(self):
-        start = self.html.index('var SVG_NS="http://www.w3.org/2000/svg";')
-        end = self.html.index("var HUD_CONS=[]")
+        start = self.html.index('var _HUD_SVG_NS="http://www.w3.org/2000/svg";')
+        end = self.html.index("function shortSt(")
         block = self.html[start:end]
         for pattern, label in [
             (r"\bconst\b", "const"),
