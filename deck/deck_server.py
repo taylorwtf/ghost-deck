@@ -38,6 +38,86 @@ def _read_ha_token():
         return ""
 
 
+MAP_STATE_PREFIXES = ("light.", "switch.", "person.")
+MAP_STATE_EXACT = frozenset((
+    "sun.sun",
+    "weather.home",
+    "sensor.sun_next_dusk",
+    "todo.shopping_list",
+))
+MAP_STATE_ATTRS = frozenset((
+    "friendly_name",
+    "brightness",
+    "color_temp_kelvin",
+    "color_temp",
+    "supported_color_modes",
+    "hs_color",
+    "rgb_color",
+    "hs",
+    "reachable",
+    "available",
+    "suggested_area",
+    "area_id",
+    "temperature",
+    "temperature_unit",
+    "humidity",
+    "wind_speed",
+    "wind_speed_unit",
+))
+
+
+def project_map_states(raw_states):
+    """Filter upstream HA states to map-relevant entities and read attributes."""
+    projected = []
+    for item in raw_states:
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("entity_id")
+        if not isinstance(eid, str):
+            continue
+        if eid not in MAP_STATE_EXACT and not eid.startswith(MAP_STATE_PREFIXES):
+            continue
+        raw_attrs = item.get("attributes")
+        attrs = {}
+        if isinstance(raw_attrs, dict):
+            for k in MAP_STATE_ATTRS:
+                if k in raw_attrs:
+                    attrs[k] = raw_attrs[k]
+        projected.append({
+            "entity_id": eid,
+            "state": item.get("state"),
+            "attributes": attrs,
+        })
+    projected.sort(key=lambda x: x["entity_id"])
+    return projected
+
+
+def serialize_map_states(projected):
+    """Return deterministic compact JSON bytes and strong ETag for projected states."""
+    payload = json.dumps(projected, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(payload).hexdigest()}"'
+    return payload, etag
+
+
+def _etag_matches(if_none_match, etag):
+    if not if_none_match or not etag:
+        return False
+    norm_target = etag.strip()
+    if norm_target.startswith("W/"):
+        norm_target = norm_target[2:].strip()
+    for part in if_none_match.split(","):
+        tag = part.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == norm_target:
+            return True
+    return False
+
+
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
@@ -1512,14 +1592,38 @@ class H(BaseHTTPRequestHandler):
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
+        parsed = urlparse(self.path)
+        ha_path = parsed.path[4:]
+        qs = parse_qs(parsed.query)
+        is_map_scope = (
+            self.command == "GET"
+            and ha_path == "/api/states"
+            and "map" in qs.get("scope", [])
+        )
+        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
-                self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
+                raw = r.read()
+                ctype = r.headers.get("Content-Type", "application/json")
+                if is_map_scope and r.status == 200:
+                    try:
+                        data = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        data = None
+                    if isinstance(data, list):
+                        projected = project_map_states(data)
+                        payload, etag = serialize_map_states(projected)
+                        inm = self.headers.get("If-None-Match")
+                        if _etag_matches(inm, etag):
+                            self._send(304, b"", ctype, extra_headers={"ETag": etag})
+                            return
+                        self._send(200, payload, "application/json", extra_headers={"ETag": etag})
+                        return
+                self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
         except Exception as e:
@@ -1576,13 +1680,18 @@ class H(BaseHTTPRequestHandler):
                     return
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
-        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_response(code)
+        if code != 304:
+            self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
+        if code == 304:
+            self.end_headers()
+            return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def _send_file_range(self, fp):

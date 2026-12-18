@@ -565,6 +565,8 @@ class MapCore {
     this.kiosk = !!opts.kiosk;
     this.EDIT = false;
     this.states = {};
+    this._prevSigs = null;
+    this._roomEls = {};
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -691,14 +693,94 @@ class MapCore {
     this.paintChips();
   }
   /* ---------- state ---------- */
+  _stateSig(id, s) {
+    if (!s) return "";
+    const a = s.attributes || {};
+    if (id === "sun.sun" || id === "sensor.sun_next_dusk" || id === "todo.shopping_list" || id.startsWith("person.")) {
+      return String(s.state || "");
+    }
+    if (id === "weather.home") {
+      return [
+        s.state || "",
+        a.temperature != null ? a.temperature : "",
+        a.temperature_unit || "",
+        a.humidity != null ? a.humidity : "",
+        a.wind_speed != null ? a.wind_speed : "",
+        a.wind_speed_unit || ""
+      ].join("|");
+    }
+    if (id.startsWith("light.") || id.startsWith("switch.")) {
+      return JSON.stringify([
+        s.state || "",
+        a.friendly_name || "",
+        a.brightness != null ? a.brightness : null,
+        a.color_temp_kelvin != null ? a.color_temp_kelvin : null,
+        a.color_temp != null ? a.color_temp : null,
+        a.supported_color_modes || null,
+        a.hs_color || null,
+        a.rgb_color || null,
+        a.hs || null,
+        a.reachable !== undefined ? a.reachable : null,
+        a.available !== undefined ? a.available : null,
+        a.suggested_area || "",
+        a.area_id || ""
+      ]);
+    }
+    return null;
+  }
+  _syncStateSig(id) {
+    if (!this._prevSigs || !id) return;
+    const sig = this._stateSig(id, this.states[id]);
+    if (sig !== null) this._prevSigs[id] = sig;
+  }
   setStates(states) {
+    const prevSigs = this._prevSigs;
+    const firstLoad = !prevSigs;
+    const nextSigs = {};
+    const keys = Object.keys(states || {});
+    for (let i = 0; i < keys.length; i++) {
+      const id = keys[i];
+      const sig = this._stateSig(id, states[id]);
+      if (sig !== null) nextSigs[id] = sig;
+    }
+    let lightsChanged = firstLoad;
+    let chipsChanged = firstLoad;
+    let sunChanged = firstLoad;
+    if (!firstLoad) {
+      const allKeys = {};
+      const prevKeys = Object.keys(prevSigs);
+      for (let i = 0; i < prevKeys.length; i++) allKeys[prevKeys[i]] = true;
+      const nextKeys = Object.keys(nextSigs);
+      for (let i = 0; i < nextKeys.length; i++) allKeys[nextKeys[i]] = true;
+      const union = Object.keys(allKeys);
+      for (let i = 0; i < union.length; i++) {
+        const id = union[i];
+        if (prevSigs[id] === nextSigs[id]) continue;
+        if (id === "sun.sun") sunChanged = true;
+        else if (id.startsWith("light.") || id.startsWith("switch.")) lightsChanged = true;
+        else chipsChanged = true;
+      }
+    }
     this.states = states;
     this.statesLoaded = true;
-    this.mergeEntities();
-    const sun = this.states["sun.sun"];
-    if (sun) this.setDay(sun.state === "above_horizon");
+    this._prevSigs = nextSigs;
+    if (lightsChanged) {
+      this.mergeEntities();
+    }
+    if (sunChanged) {
+      const sun = this.states["sun.sun"];
+      if (sun) this.setDay(sun.state === "above_horizon");
+    }
     if (this._animsPending) this.restoreAnims();
-    this.paint();
+    if (!firstLoad && !lightsChanged && !chipsChanged) return;
+    if (lightsChanged) {
+      this.paintLamps();
+      this.paintRoomsDynamic();
+      this.paintTray();
+      this.paintChips();
+    } else if (chipsChanged) {
+      this.paintChips();
+    }
   }
   /* a lamp the backend has never reported cannot be commanded — mass actions skip it
      (positions stay on the map so nothing is lost if the entity comes back) */
@@ -1083,13 +1165,20 @@ class MapCore {
     return n;
   }
   paint() {
+    this.paintStatic();
+    this.paintDynamic();
+  }
+  paintStatic() {
     this.paintGrid();
-    this.paintRooms();
+    this.paintRoomsStatic();
     this.paintFurn();
     this.paintDoors();
+    this.paintScenes();
+  }
+  paintDynamic() {
+    this.paintRoomsDynamic();
     this.paintLamps();
     this.paintTray();
-    this.paintScenes();
     this.paintChips();
   }
   roomColor(r) {
@@ -1148,10 +1237,15 @@ class MapCore {
     });
   }
   paintRooms() {
+    this.paintRoomsStatic();
+    this.paintRoomsDynamic();
+  }
+  paintRoomsStatic() {
     const g = this.gRooms;
     g.innerHTML = "";
+    this._roomEls = {};
     Array.from(this.gDefs.childNodes).forEach((n) => {
-      if (n.id.startsWith("clip-")) this.gDefs.removeChild(n);
+      if (n.id && n.id.startsWith("clip-")) this.gDefs.removeChild(n);
     });
     this.L.rooms.forEach((r) => {
       const cp = this.el0("clipPath", { id: "clip-" + r.id });
@@ -1159,35 +1253,29 @@ class MapCore {
       this.gDefs.appendChild(cp);
     });
     this.L.rooms.forEach((r) => {
-      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
-      const unreach = tot.filter((l) => this.unreachable(l.e));
       const pts = r.p.map((p) => p.join(",")).join(" ");
-      g.appendChild(this.el0("polygon", {
+      const poly = this.el0("polygon", {
         points: pts,
-        class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
+        class: "room" + (this.EDIT && this.selected === r.id ? " sel" : ""),
         fill: this.roomColor(r),
         stroke: this.roomColor(r),
         "data-room": r.id
-      }));
+      });
+      g.appendChild(poly);
       g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
-      const gi = lit.length ? this.roomBlend(r.id) : null;
-      if (gi) {
-        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
-        g.appendChild(this.el0("polygon", {
-          points: pts,
-          class: "gi",
-          fill: gi,
-          opacity: (0.05 + 0.1 * avgB).toFixed(3)
-        }));
-      }
+      const gi = this.el0("polygon", {
+        points: pts,
+        class: "gi",
+        display: "none"
+      });
+      g.appendChild(gi);
       const c = this.centroid(r.p);
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
+      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab", "text-anchor": "middle" });
       t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle" });
-      s.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat", "text-anchor": "middle" });
       g.appendChild(t);
       g.appendChild(s);
+      this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
     });
     if (this.EDIT) {
       const ge = this.gEdit;
@@ -1204,6 +1292,40 @@ class MapCore {
     } else {
       this.gEdit.innerHTML = "";
     }
+  }
+  paintRoomsDynamic() {
+    if (!this._roomEls) this._roomEls = {};
+    for (let i = 0; i < this.L.rooms.length; i++) {
+      if (!this._roomEls[this.L.rooms[i].id]) {
+        this.paintRoomsStatic();
+        break;
+      }
+    }
+    this.L.rooms.forEach((r) => {
+      const els = this._roomEls[r.id];
+      if (!els) return;
+      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+      const unreach = tot.filter((l) => this.unreachable(l.e));
+      const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
+      if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
+      const gi = lit.length ? this.roomBlend(r.id) : null;
+      if (gi) {
+        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
+        const op = (0.05 + 0.1 * avgB).toFixed(3);
+        if (els.gi.getAttribute("fill") !== gi) els.gi.setAttribute("fill", gi);
+        if (els.gi.getAttribute("opacity") !== op) els.gi.setAttribute("opacity", op);
+        if (els.gi.getAttribute("display") !== null) els.gi.removeAttribute("display");
+      } else {
+        if (els.gi.getAttribute("display") !== "none") els.gi.setAttribute("display", "none");
+      }
+      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      const labCls = "roomlab" + (lit.length ? " lit" : "");
+      if (els.lab.getAttribute("class") !== labCls) els.lab.setAttribute("class", labCls);
+      const statCls = "roomstat" + (lit.length ? " lit" : "");
+      if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
+      const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+    });
   }
   paintFurn() {
     const g = this.gFurn;
@@ -1331,8 +1453,9 @@ class MapCore {
     });
   }
   paintEntity(e) {
+    this._syncStateSig(e);
     this.paintLamps();
-    this.paintRooms();
+    this.paintRoomsDynamic();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -1738,7 +1861,7 @@ class MapCore {
     const pct = this.ringPct;
     this.ringOn = false;
     this.ringPct = null;
-    this.paint();
+    this.paintLamps();
     this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
@@ -2129,6 +2252,9 @@ class RestBridge {
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this._etag = null;
+    this._polling = false;
+    this._visBound = false;
     this.init();
   }
   static tokenFromSession() {
@@ -2184,17 +2310,54 @@ class RestBridge {
     if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
     return r.json();
   }
+  statesPath() {
+    return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
+  }
+  async fetchStates(useEtag) {
+    const headers = { "Content-Type": "application/json" };
+    if (this.token && !this.isProxyBase()) {
+      headers.Authorization = "Bearer " + this.token;
+    }
+    if (useEtag && this._etag) {
+      headers["If-None-Match"] = this._etag;
+    }
+    const path = this.statesPath();
+    const r = await fetch(this.base + path, { headers });
+    if (r.status === 304) {
+      if (r.headers && typeof r.headers.get === "function") {
+        const et = r.headers.get("ETag") || r.headers.get("etag");
+        if (et) this._etag = et;
+      }
+      return null;
+    }
+    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (r.headers && typeof r.headers.get === "function") {
+      const et = r.headers.get("ETag") || r.headers.get("etag");
+      if (et) this._etag = et;
+    }
+    return r.json();
+  }
   async connect() {
     this.core.setConn("connecting\u2026");
+    this._etag = null;
     try {
-      const st = await this.api("/api/states");
+      const st = await this.fetchStates(false);
       const map = {};
-      st.forEach((s) => map[s.entity_id] = s);
+      if (st) st.forEach((s) => map[s.entity_id] = s);
       this.sim = false;
       this.core.setConn("live");
       this.core.setStates(map);
       clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
+      if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
+        this._visBound = true;
+        this._onVis = () => {
+          if (typeof document !== "undefined" && !document.hidden) {
+            this.poll();
+          }
+        };
+        document.addEventListener("visibilitychange", this._onVis);
+      }
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
@@ -2252,13 +2415,20 @@ class RestBridge {
   }
   async poll() {
     if (this.sim) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._polling) return;
+    this._polling = true;
     try {
-      const st = await this.api("/api/states");
-      const map = {};
-      st.forEach((s) => map[s.entity_id] = s);
-      this.core.setStates(map);
+      const st = await this.fetchStates(true);
+      if (st !== null) {
+        const map = {};
+        st.forEach((s) => map[s.entity_id] = s);
+        this.core.setStates(map);
+      }
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+    } finally {
+      this._polling = false;
     }
   }
   async refresh(eid) {
@@ -2266,7 +2436,7 @@ class RestBridge {
       const s = await this.api("/api/states/" + eid);
       this.core.states[eid] = s;
     } catch (e) {
-      const st = await this.api("/api/states");
+      const st = await this.api(this.statesPath());
       this.core.states = {};
       st.forEach((s) => this.core.states[s.entity_id] = s);
     }

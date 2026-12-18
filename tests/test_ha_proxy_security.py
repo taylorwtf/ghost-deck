@@ -343,8 +343,8 @@ setImmediate(() => {
   assert.strictEqual(bridge.token, null, "Proxy mode must not hold a bearer token");
   assert.strictEqual(autoAuthFetched, false, "Proxy mode must not call autoAuth()");
   assert.strictEqual(wsCreated, false, "Proxy mode must not open unauthenticated WebSocket");
-  assert.strictEqual(fetchCalls.length, 1, "Should fetch /api/states once");
-  assert.strictEqual(fetchCalls[0].url, "http://127.0.0.1:8400/ham/api/states");
+  assert.strictEqual(fetchCalls.length, 1, "Should fetch /api/states?scope=map once");
+  assert.strictEqual(fetchCalls[0].url, "http://127.0.0.1:8400/ham/api/states?scope=map");
   assert.strictEqual(fetchCalls[0].opts.headers.Authorization, undefined, "Must not send Authorization header to proxy");
   assert.strictEqual(statesReceived.length, 1, "States should be populated from proxy");
   assert.ok(connStatuses.includes("live"), "Connection status should reach live");
