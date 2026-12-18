@@ -158,6 +158,14 @@ boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
+> **Surviving `/data` wipes.** Everything above lives on `/data` and vanishes on a wipe, along with
+> `/data/misc/adb/adb_keys`. To keep unattended USB ADB working on the first boot after a wipe,
+> bundle your local `~/.android/adbkey.pub` into the boot image `overlay.d` ramdisk with
+> `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
+> [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
+> During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
+> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+
 ### 4 — Reboot. Walk away.
 
 The boot hook prepares every chroot mount and relaunches every daemon with no manual steps.
@@ -191,9 +199,13 @@ cat /data/local/deck.log
 ├── README.md
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
-├── boot/                      # deployed under /data/adb  (Android side)
+├── boot/                      # Android host boot hooks & offline boot.img patcher
 │   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
-│   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
+│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── overlay.d/
+│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)

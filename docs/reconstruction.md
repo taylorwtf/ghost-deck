@@ -28,12 +28,34 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
    - `lib/arm64-v8a/libmagiskinit.so`, `lib/arm64-v8a/libmagisk64.so`,
      `lib/armeabi-v7a/libmagisk32.so`, `assets/stub.apk` (data only; copied
      into the ramdisk, never executed on the host)
-2. On the host: `KEEPVERITY=false KEEPFORCEENCRYPT=false PATCHVBMETAFLAG=false
-   sh boot_patch.sh boot.img`
-3. Verify: `/init` in the patched ramdisk equals magiskinit (~681 KB), and
-   `overlay.d/sbin/{magisk32,magisk64,stub}.xz` are present.
+2. On the host, patch the stock `boot.img` with Magisk and bundle the operator's
+   local `adbkey.pub` into `overlay.d` so unattended USB ADB survives `/data`
+   wipes (keys are passed at build time and never committed to Git):
+   ```sh
+   sh boot/patch-boot-adb-keys.sh \
+     --boot boot.img \
+     --keys ~/.android/adbkey.pub \
+     --magisk-dir /path/to/magisk-v27-tools \
+     --out new-boot.img
+   ```
+   (If patching an already-Magisk-patched `boot.img`, omit `--magisk-dir` and
+   pass `--magiskboot /path/to/magiskboot`.)
+   Internally this runs `KEEPVERITY=false KEEPFORCEENCRYPT=false
+   PATCHVBMETAFLAG=false sh boot_patch.sh boot.img` and then injects
+   `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
+   `overlay.d/sbin/deck_adb_keys` into `ramdisk.cpio`.
+3. Verify the patched ramdisk before flashing (`magiskboot unpack new-boot.img`):
+   - `/init` in the patched ramdisk equals `magiskinit` (~681 KB)
+   - `overlay.d/sbin/{magisk32,magisk64,stub}.xz` are present
+   - `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
+     `overlay.d/sbin/deck_adb_keys` are present (`magiskboot cpio ramdisk.cpio
+     "exists <path>"`)
 4. `fastboot flash boot new-boot.img` — 0.5 s, boots clean, `su` works
-   immediately (uid=0, Magisk 27.0).
+   immediately (uid=0, Magisk 27.0), and `post-fs-data` restores
+   `/data/misc/adb/adb_keys` (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`)
+   before `adbd` accepts USB connections. Key rotation requires re-running
+   `boot/patch-boot-adb-keys.sh` with the updated `adbkey.pub` and reflashing
+   `boot.img` via `fastboot`.
 
 ## Chroot repair
 

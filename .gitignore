@@ -21,3 +21,11 @@ ld_test_ring/
 ha_token
 deck_token
 deck_server.log
+
+# local boot patching / ADB key staging (never commit real keys or boot images)
+adb_keys
+adbkey
+adbkey.pub
+deck_adb_keys
+boot/staging/
+*.img
