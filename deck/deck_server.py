@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, math, os, re, secrets, select, sqlite3, subprocess, sys, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -621,7 +621,28 @@ def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
 
 def wr_db():
-    return sqlite3.connect(RFDB)
+    return sqlite3.connect(RFDB, timeout=15)
+
+def ensure_rfdb_indexes():
+    if not os.path.exists(RFDB):
+        return False
+    c = None
+    try:
+        c = wr_db()
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts)")
+        c.commit()
+        return True
+    except Exception as e:
+        print(f"RFDB INDEX INIT SKIPPED: {e}", file=sys.stderr, flush=True)
+        return False
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def wifi_rows(n=24):
     try:
@@ -1417,6 +1438,8 @@ class H(BaseHTTPRequestHandler):
             self.contact_api()
         elif path_only.startswith("/api/hists"):
             self.hists_api()
+        elif path_only.startswith("/api/graph"):
+            self.graph_api()
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
@@ -1487,21 +1510,186 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
-        import urllib.parse
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        q = parse_qs(urlparse(self.path).query)
         try:
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
+        try:
+            bucket_s = max(0, min(3600, int((q.get("bucket_s") or [0])[0])))
+        except Exception:
+            bucket_s = 0
         c = s2_db()
-        t0 = time.time() - mins * 60
-        keys = [r[0] for r in c.execute(
-            "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-        out = {}
-        for k in keys:
-            out[k] = [[round(ts), v] for ts, v in c.execute(
-                "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
-        self._send(200, json.dumps(out))
+        try:
+            t0 = time.time() - mins * 60
+            out = {}
+            if bucket_s > 0:
+                sql = (
+                    "WITH top_keys AS ("
+                    " SELECT key FROM rssi_hist WHERE ts>=?"
+                    " GROUP BY key ORDER BY MAX(ts) DESC LIMIT 60"
+                    ") "
+                    "SELECT r.key, CAST(r.ts / ? AS INTEGER) * ? AS bts, ROUND(AVG(r.v), 1) "
+                    "FROM top_keys tk "
+                    "JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? "
+                    "GROUP BY r.key, CAST(r.ts / ? AS INTEGER) "
+                    "ORDER BY r.key, bts"
+                )
+                for k, bts, avg_v in c.execute(sql, (t0, bucket_s, bucket_s, t0, bucket_s)):
+                    pts = out.get(k)
+                    if pts is None:
+                        pts = []
+                        out[k] = pts
+                    pts.append([bts, avg_v])
+            else:
+                sql = (
+                    "WITH top_keys AS ("
+                    " SELECT key FROM rssi_hist WHERE ts>=?"
+                    " GROUP BY key ORDER BY MAX(ts) DESC LIMIT 60"
+                    ") "
+                    "SELECT r.key, r.ts, r.v "
+                    "FROM top_keys tk "
+                    "JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? "
+                    "ORDER BY r.key, r.ts"
+                )
+                for k, ts, v in c.execute(sql, (t0, t0)):
+                    pts = out.get(k)
+                    if pts is None:
+                        pts = []
+                        out[k] = pts
+                    pts.append([round(ts), v])
+            self._send(200, json.dumps(out))
+        finally:
+            c.close()
+
+    def graph_api(self):
+        q = parse_qs(urlparse(self.path).query)
+        try:
+            mins = max(40, min(1440, int((q.get("mins") or [1440])[0])))
+        except Exception:
+            mins = 1440
+        c = s2_db()
+        try:
+            t0 = time.time() - mins * 60
+            sql = (
+                "WITH top_keys AS ("
+                " SELECT key FROM rssi_hist WHERE ts>=?"
+                " GROUP BY key ORDER BY MAX(ts) DESC LIMIT 60"
+                ") "
+                "SELECT r.key, CAST(r.ts / 300 AS INTEGER) AS b, COUNT(*) AS cnt "
+                "FROM top_keys tk "
+                "JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? "
+                "GROUP BY r.key, CAST(r.ts / 300 AS INTEGER)"
+            )
+            buck = {}
+            counts = {}
+            bmin = None
+            bmax = None
+            for k, b, cnt in c.execute(sql, (t0, t0)):
+                s = buck.get(k)
+                if s is None:
+                    s = set()
+                    buck[k] = s
+                s.add(b)
+                counts[k] = counts.get(k, 0) + cnt
+                if bmin is None or b < bmin:
+                    bmin = b
+                if bmax is None or b > bmax:
+                    bmax = b
+            ssid_of = {}
+            try:
+                for bssid, ssid in c.execute(
+                    "SELECT bssid, ssid FROM wifi WHERE ssid IS NOT NULL AND ssid != '' AND ssid != '?'"
+                ):
+                    ss = str(ssid).strip()
+                    if ss:
+                        ssid_of["w:" + bssid] = ss
+            except sqlite3.OperationalError:
+                pass
+        finally:
+            c.close()
+
+        if not buck or bmin is None or bmax is None:
+            self._send(200, json.dumps({"nodes": [], "edges": [], "NB": 1, "mins": mins}))
+            return
+
+        nb = max(1, bmax - bmin + 1)
+        bcnt = {k: len(s) for k, s in buck.items()}
+        top = sorted(((counts[k], k) for k in buck), key=lambda x: (-x[0], x[1]))
+
+        sel = []
+        pick = set()
+        for cnt, k in top:
+            if len(sel) >= 24 or cnt < 6:
+                break
+            if bcnt[k] < 0.5 * nb:
+                sel.append(k)
+                pick.add(k)
+        for cnt, k in top:
+            if len(sel) >= 30:
+                break
+            if k not in pick and cnt >= 15:
+                sel.append(k)
+
+        nodes = [
+            {
+                "k": k,
+                "x": 0.0,
+                "y": 0.0,
+                "deg": 0,
+                "mobile": k in pick,
+                "label": ssid_of.get(k, ""),
+            }
+            for k in sel
+        ]
+        edges = []
+        best = {}
+        n_nodes = len(nodes)
+        for i in range(n_nodes):
+            ki = nodes[i]["k"]
+            ai = buck[ki]
+            ca = bcnt[ki]
+            ssi = ssid_of.get(ki)
+            for j in range(i + 1, n_nodes):
+                kj = nodes[j]["k"]
+                w = len(ai & buck[kj])
+                cb = bcnt[kj]
+                lift = (w * nb / (ca * cb)) if (ca and cb) else 0.0
+                same_ss = bool(ssi and ssi == ssid_of.get(kj))
+                if same_ss or (w >= 6 and lift >= 1.4):
+                    edges.append([i, j, max(w, 10) if same_ss else w])
+                    nodes[i]["deg"] += 1
+                    nodes[j]["deg"] += 1
+                elif w >= 2 and ca < 0.5 * nb:
+                    bi = best.get(i)
+                    if bi is None or lift > bi[2]:
+                        best[i] = (j, w, lift)
+
+        for i in range(n_nodes):
+            bb = best.get(i)
+            if bb is not None and bb[1] >= 2 and nodes[i]["deg"] == 0:
+                j, w, _ = bb
+                edges.append([i, j, w])
+                nodes[i]["deg"] += 1
+                nodes[j]["deg"] += 1
+
+        mv = [idx for idx in range(n_nodes) if nodes[idx]["mobile"]]
+        av = [idx for idx in range(n_nodes) if not nodes[idx]["mobile"]]
+        mv_pos = {idx: pos for pos, idx in enumerate(mv)}
+        av_pos = {idx: pos for pos, idx in enumerate(av)}
+        mv_len = max(1, len(mv))
+        av_len = max(1, len(av))
+        for idx in range(n_nodes):
+            if nodes[idx]["mobile"]:
+                ang = (mv_pos[idx] / mv_len) * 6.283 + 0.13
+                nodes[idx]["x"] = round(932.0 + math.cos(ang) * 330.0, 1)
+                nodes[idx]["y"] = round(470.0 + math.sin(ang) * 170.0, 1)
+            else:
+                ang = (av_pos[idx] / av_len) * 6.283
+                nodes[idx]["x"] = round(932.0 + math.cos(ang) * 700.0, 1)
+                nodes[idx]["y"] = round(470.0 + math.sin(ang) * 330.0, 1)
+
+        self._send(200, json.dumps({"nodes": nodes, "edges": edges, "NB": nb, "mins": mins}))
 
     def meta_api(self):
         c = s2_db()
@@ -1629,6 +1817,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    ensure_rfdb_indexes()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
