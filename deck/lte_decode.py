@@ -13,33 +13,10 @@ RING = "/root/deck/lte/ring"
 
 def ensure_pycrate():
     try:
-        import pycrate_lte  # noqa
+        from pycrate_asn1dir import RRCLTE  # noqa: F401
         return True
     except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
         return False
-    return False
 
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
@@ -50,9 +27,75 @@ QC_EPOCH = 315964800             # 1980-01-06
 def qc_ts(q):
     return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / 0x100000
 
-CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
-CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
+# Versioned Qualcomm LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0) channel tables
+# (aligned with vendored deck/lte/qcsuper/src/qcsuper/modules/pcap_dump.py)
+_CH_NB = {
+    45: "BCCH_BCH_NB",
+    46: "BCCH_DL_SCH_NB",
+    47: "PCCH_NB",
+    48: "DL_CCCH_NB",
+    49: "DL_DCCH_NB",
+    50: "UL_CCCH_NB",
+    52: "UL_DCCH_NB",
+}
+_CH_V9 = {
+    8: "BCCH_BCH",
+    9: "BCCH_DL_SCH",
+    10: "MCCH",
+    11: "PCCH",
+    12: "DL_CCCH",
+    13: "DL_DCCH",
+    14: "UL_CCCH",
+    15: "UL_DCCH",
+}
+_CH_V0 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    3: "MCCH",
+    4: "PCCH",
+    5: "DL_CCCH",
+    6: "DL_DCCH",
+    7: "UL_CCCH",
+    8: "UL_DCCH",
+}
+_CH_V14 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    4: "MCCH",
+    5: "PCCH",
+    6: "DL_CCCH",
+    7: "DL_DCCH",
+    8: "UL_CCCH",
+    9: "UL_DCCH",
+}
+_CH_V19 = {
+    1: "BCCH_BCH",
+    3: "BCCH_DL_SCH",
+    6: "MCCH",
+    7: "PCCH",
+    8: "DL_CCCH",
+    9: "DL_DCCH",
+    10: "UL_CCCH",
+    11: "UL_DCCH",
+}
+_V14_VERSIONS = frozenset((14, 15, 16, 20, 24, 25))
+_V9_ONLY_VERSIONS = frozenset((9, 12))
+_LTE_UL_DCCH_NB = 52
+
+def resolve_channel(ext_header_ver, chtype):
+    if chtype in (254, 255):
+        return None
+    if _LTE_UL_DCCH_NB < chtype <= _LTE_UL_DCCH_NB + 9:
+        chtype -= 9
+    table = dict(_CH_NB)
+    table.update(_CH_V9)
+    if ext_header_ver in _V14_VERSIONS:
+        table.update(_CH_V14)
+    elif ext_header_ver == 19 or ext_header_ver >= 26:
+        table.update(_CH_V19)
+    elif ext_header_ver not in _V9_ONLY_VERSIONS:
+        table.update(_CH_V0)
+    return table.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
@@ -82,7 +125,7 @@ def _adec(cls_name, b, maxoff=3):
         return None
     for o in range(0, maxoff):
         bb = b[o:]
-        if len(bb) < 3:
+        if len(bb) < 1:
             continue
         try:
             v = copy.deepcopy(cls)
@@ -110,18 +153,49 @@ def mib_facts(val):
             "siunchanged": m.get("systemInfoUnchanged-BR-r15"),
             "part_earfcn": str(pe_s)}
 
-def page_count(val):
-    try:
-        p = val["message"][1][1]
-    except Exception:
+def _choice(val, expected=None):
+    if isinstance(val, tuple) and len(val) == 2 and isinstance(val[0], str):
+        if expected is None or val[0] == expected:
+            return val[0], val[1]
+        return None, None
+    if isinstance(val, dict):
+        if expected is not None:
+            if expected in val:
+                return expected, val[expected]
+            return None, None
+        if len(val) == 1:
+            k = next(iter(val))
+            return k, val[k]
+    return None, None
+
+def _norm_bitstr(val):
+    if isinstance(val, tuple) and len(val) == 2 and isinstance(val[0], int) and isinstance(val[1], int):
+        return val[0]
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    if isinstance(val, (bytes, bytearray)):
+        return int.from_bytes(val, "big")
+    return None
+
+def _norm_plmn_digits(val):
+    if isinstance(val, (list, tuple)):
         try:
-            p = val["message"]["c1"][1]
+            return "".join(str(int(d)) for d in val)
         except Exception:
-            return 0
-    try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
-    except Exception:
+            return None
+    if val is None:
+        return None
+    return str(val)
+
+def page_count(val):
+    if not isinstance(val, dict):
         return 0
+    _, c1 = _choice(val.get("message"), "c1")
+    alt, p = _choice(c1, "paging")
+    if alt != "paging" or not isinstance(p, dict):
+        return 0
+    recs = p.get("pagingRecordList")
+    return len(recs) if isinstance(recs, list) else 0
 
 def parse_ext(payload):
     if len(payload) < 6:
@@ -136,7 +210,7 @@ def parse_ext(payload):
     fmt = "H" if ev < 8 else "I"
     hs = "<" + fmt + "HBH"
     hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    if len(payload) < off + hsz:
         return None
     if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
         pass
@@ -147,19 +221,7 @@ def parse_ext(payload):
         return None
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     body = payload[off + hsz: off + hsz + ln]
-    return phy, freq, sfn, chtype, body
-
-def decode_sib(body):
-    # try BCCH_DL_SCH_Message wrapper, then bare MessageType
-    from pycrate_lte import RRC_DECODE
-    for spec in (None, "BCCH_DL_SCH_MessageType"):
-        try:
-            dec = RRC_DECODE(spec) if spec else RRC_DECODE()
-            top, _ = dec.from_per(body)
-            return top
-        except Exception:
-            continue
-    return None
+    return ev, phy, freq, sfn, chtype, body
 
 def dl_sch_facts(msg):
     # strict APER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
@@ -167,45 +229,59 @@ def dl_sch_facts(msg):
         v = _adec("BCCH_DL_SCH_Message", msg, 2)
         if not v:
             return None
-        m = v.get("message", {})
-        f = sib1_facts({"message": m})
-        if f is None:
-            try:
-                ce = m["c1"]["systemInformation"]["criticalExtensions"]["c1"]
-                if isinstance(ce, dict):
-                    lst = (ce.get("systemInformation-r8", {}) or {}).get("si-MessageList", [])
-                    if lst:
-                        f = {"si_types": sorted(k for k in lst[0] if k.startswith("sIB"))}
-            except Exception:
-                pass
-        return f
+        f = sib1_facts(v)
+        if f is not None:
+            return f
+        _, c1 = _choice(v.get("message"), "c1")
+        alt, si = _choice(c1, "systemInformation")
+        if alt != "systemInformation" or not isinstance(si, dict):
+            return None
+        ce_alt, r8 = _choice(si.get("criticalExtensions"), "systemInformation-r8")
+        if ce_alt != "systemInformation-r8" or not isinstance(r8, dict):
+            return None
+        sib_list = r8.get("sib-TypeAndInfo")
+        if not isinstance(sib_list, list) or not sib_list:
+            return None
+        si_types = []
+        for item in sib_list:
+            k, _ = _choice(item)
+            if isinstance(k, str):
+                si_types.append(k)
+        if si_types:
+            return {"si_types": sorted(set(si_types))}
+        return None
     except Exception:
         return None
 
 def sib1_facts(top):
+    if not isinstance(top, dict):
+        return None
+    _, c1 = _choice(top.get("message"), "c1")
+    alt, s1 = _choice(c1, "systemInformationBlockType1")
+    if alt != "systemInformationBlockType1" or not isinstance(s1, dict):
+        return None
+    cari = s1.get("cellAccessRelatedInfo")
+    if not isinstance(cari, dict):
+        return None
     out = {}
-    try:
-        ce = top["message"]["c1"]["systemInformationBlockType1"]["criticalExtensions"]
-        s1 = ce.get("systemInformationBlockType1", ce)
-        out["cell_id"] = s1.get("cellIdentity")
-        out["tac"] = s1.get("trackingAreaCode")
-        pl = s1.get("cellAccessRelatedInfo", {}).get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-        out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-    except Exception:
-        pass
-    if not out:
-        try:
-            si = top["message"]["c1"]["systemInformation"]["criticalExtensions"]\
-                   ["c1"]["systemInformation-r8"]["si-MessageList"]
-            for item in si:
-                if "sIB1" in item:
-                    s1 = item["sIB1"]
-                    out["cell_id"] = s1.get("cellIdentity")
-                    out["tac"] = s1.get("trackingAreaCode")
-                    pl = s1.get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-                    out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-        except Exception:
-            return None
+    cell_id = _norm_bitstr(cari.get("cellIdentity"))
+    tac = _norm_bitstr(cari.get("trackingAreaCode"))
+    if cell_id is not None:
+        out["cell_id"] = cell_id
+    if tac is not None:
+        out["tac"] = tac
+    plmn_list = cari.get("plmn-IdentityList")
+    if isinstance(plmn_list, list) and plmn_list:
+        first = plmn_list[0]
+        if isinstance(first, dict):
+            plmn = first.get("plmn-Identity")
+            if isinstance(plmn, dict):
+                mcc = _norm_plmn_digits(plmn.get("mcc"))
+                mnc = _norm_plmn_digits(plmn.get("mnc"))
+                if mcc is not None:
+                    out["mcc"] = mcc
+                if mnc is not None:
+                    out["mnc"] = mnc
     return out or None
 
 def load_state():
@@ -236,6 +312,7 @@ def decode_once():
             pass
         cells = {}
         n_parsed = 0
+        unmapped = 0
         phy_samples = []
         mibs = []
         pages = 0
@@ -275,36 +352,44 @@ def decode_once():
                 if lt == LOG_RRC_OTA and len(body) == ln - 12:
                     pr = parse_ext(body)
                     if pr:
-                        phy, freq, sfn, chtype, msg = pr
+                        ev, phy, freq, sfn, chtype, msg = pr
+                        ch_name = resolve_channel(ev, chtype)
                         rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
+                               "ch": ch_name if ch_name is not None else "unmapped:%d:0x%x" % (ev, chtype),
                                "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
-                            if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
+                        if ch_name is None:
+                            unmapped += 1
+                        elif msg:
+                            if ch_name == "BCCH_BCH":
+                                v = _adec("BCCH_BCH_Message", msg, 2)
+                                if v:
+                                    mfp = mib_facts(v)
+                                    if mfp:
+                                        mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                            elif ch_name == "PCCH":
                                 v = _adec("PCCH_Message", msg, 2)
                                 if v:
                                     pages += 1
                                     page_recs += page_count(v)
-                                else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
-                                            except Exception:
-                                                pass
-                        cells[(phy, freq)] = rec
+                            elif ch_name == "BCCH_DL_SCH":
+                                f2 = dl_sch_facts(msg)
+                                if f2:
+                                    rec.update(f2)
+                                    if f2.get("cell_id") is not None:
+                                        try:
+                                            c2 = sqlite3.connect(RFDB, timeout=10)
+                                            c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                                            c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
+                                                       (time.time(), phy, freq, json.dumps(f2)))
+                                            c2.commit(); c2.close()
+                                        except Exception:
+                                            pass
+                        prev = cells.get((phy, freq))
+                        if prev:
+                            prev.update(rec)
+                            cells[(phy, freq)] = prev
+                        else:
+                            cells[(phy, freq)] = rec
                         n_parsed += 1
             st["offsets"][path] = off
             f.close()
@@ -322,7 +407,11 @@ def decode_once():
                 except Exception:
                     pass
         if n_parsed > 0:
-            known.update(cells)
+            for k, r in cells.items():
+                if k in known:
+                    known[k].update(r)
+                else:
+                    known[k] = r
         cells = known
         if phy_samples:
             try:
@@ -387,6 +476,7 @@ def decode_once():
         st = None
         cells = {}
         n_parsed = -1
+        unmapped = 0
         mibs = []
         pages = 0
         print("decode_err", e, file=sys.stderr)
@@ -415,7 +505,7 @@ def decode_once():
     json.dump(ls, open(tmp, "w"))
     os.replace(tmp, LTE_STATE)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
-                      "mibs": len(mibs), "pages": pages}))
+                      "mibs": len(mibs), "pages": pages, "unmapped": unmapped}))
 
 def loop():
     print("pycrate_ready:", ensure_pycrate(), flush=True)
