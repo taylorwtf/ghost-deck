@@ -728,25 +728,46 @@ body.sleep .pulse{animation:none}
   var m=document.querySelector('meta[name="deck-token"]');
   return (m&&m.getAttribute("content"))||"";
  }
- function _readQueryToken(){
+ function _stripQueryToken(){
   var s=location.search||"";
-  var m=s.match(/[?&]deck_token=([^&]+)/);
-  if(!m)return "";
-  var tok=decodeURIComponent(m[1]);
-  try{sessionStorage.setItem("deck_token",tok);}catch(e){}
+  if(!/[?&]deck_token(=|&|$)/.test(s))return;
+  var parts=s.slice(1).split("&"),kept=[];
+  for(var i=0;i<parts.length;i++){
+   if(!parts[i])continue;
+   if(parts[i]==="deck_token"||parts[i].indexOf("deck_token=")===0)continue;
+   kept.push(parts[i]);
+  }
+  var clean=kept.length?("?"+kept.join("&")):"";
   try{
    if(window.history&&history.replaceState){
-    var clean=s.replace(/([?&])deck_token=[^&]*&?/,"$1").replace(/[?&]$/,"");
     history.replaceState(null,"",location.pathname+clean+(location.hash||""));
    }
   }catch(e){}
-  return tok;
  }
+ _stripQueryToken();
+ try{sessionStorage.removeItem("deck_token");}catch(e){}
  window.deckToken=function(){
-  var t=_readMetaToken()||_readQueryToken();
-  if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}return t;}
-  try{return sessionStorage.getItem("deck_token")||"";}catch(e){return "";}
+  return _readMetaToken();
  };
+ var _deckAuthed=!!_readMetaToken();
+ var _readyCallbacks=[];
+ window.isDeckAuthed=function(){return _deckAuthed;};
+ window.onDeckReady=function(fn){
+  if(typeof fn!=="function")return;
+  if(_deckAuthed){fn();}else{_readyCallbacks.push(fn);}
+ };
+ function _flushDeckReady(){
+  var wasAuthed=_deckAuthed;
+  _deckAuthed=true;
+  var q=_readyCallbacks.slice();
+  _readyCallbacks=[];
+  for(var i=0;i<q.length;i++){
+   try{q[i]();}catch(e){}
+  }
+  if(wasAuthed&&typeof window._reconnectDeck==="function"){
+   try{window._reconnectDeck();}catch(e){}
+  }
+ }
  var _authPromptOpen=false;
  window.showDeckAuthPrompt=function(){
   if(_authPromptOpen||document.getElementById("deckAuthOverlay"))return;
@@ -757,17 +778,57 @@ body.sleep .pulse{animation:none}
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
    '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>'+
-   '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:12px">'+
+   '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:8px">'+
+   '<div id="deckAuthError" role="alert" style="min-height:18px;color:#e2554f;font-size:12px;margin-bottom:10px"></div>'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
    '</div>';
   document.body.appendChild(ov);
   var inp=document.getElementById("deckAuthInput");
+  var errEl=document.getElementById("deckAuthError");
   var btn=document.getElementById("deckAuthBtn");
+  var busy=false;
   function submit(){
+   if(busy)return;
    var v=(inp.value||"").trim();
-   if(!v)return;
-   try{sessionStorage.setItem("deck_token",v);}catch(e){}
-   location.reload();
+   if(!v){
+    errEl.textContent="Enter a token";
+    try{inp.focus();}catch(e){}
+    return;
+   }
+   busy=true;
+   errEl.textContent="";
+   btn.disabled=true;
+   btn.textContent="VERIFYING...";
+   _origFetch.call(window,"/api/auth/login",{
+    method:"POST",
+    credentials:"same-origin",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({token:v})
+   }).then(function(resp){
+    busy=false;
+    if(resp&&resp.status===200){
+     try{sessionStorage.removeItem("deck_token");}catch(e){}
+     if(ov.parentNode)ov.parentNode.removeChild(ov);
+     _authPromptOpen=false;
+     _flushDeckReady();
+     return;
+    }
+    btn.disabled=false;
+    btn.textContent="AUTHENTICATE";
+    if(resp&&resp.status===401){
+     errEl.textContent="Invalid token";
+     inp.value="";
+    }else{
+     errEl.textContent="Authentication failed (HTTP "+(resp?resp.status:"?")+")";
+    }
+    try{inp.focus();}catch(e){}
+   }).catch(function(){
+    busy=false;
+    btn.disabled=false;
+    btn.textContent="AUTHENTICATE";
+    errEl.textContent="Network error — try again";
+    try{inp.focus();}catch(e){}
+   });
   }
   btn.onclick=submit;
   inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
@@ -777,10 +838,12 @@ body.sleep .pulse{animation:none}
  if(_origFetch){
   window.fetch=function(input,init){
    var url=typeof input==="string"?input:(input&&input.url?input.url:"");
-   var isProtected=url&&(url.indexOf("/api/")===0||url.indexOf("/ring/")===0||url.indexOf("/ham/")===0||url.indexOf("/map")===0);
+   var isAuthLogin=url==="/api/auth/login"||url.indexOf("/api/auth/login?")===0;
+   var isProtected=url&&!isAuthLogin&&(url.indexOf("/api/")===0||url.indexOf("/ring/")===0||url.indexOf("/ham/")===0||url.indexOf("/map")===0);
    if(isProtected){
     var tok=window.deckToken();
     init=init?Object.assign({},init):{};
+    if(!init.credentials)init.credentials="same-origin";
     var hdrs={};
     if(init.headers){
      if(typeof Headers!=="undefined"&&init.headers instanceof Headers){
@@ -1095,9 +1158,8 @@ function renderFx(){var s=M.state||{},i;
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
-  var _dt=window.deckToken?window.deckToken():"";
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
-   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+t.toUpperCase()+
+   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+'">'+t.toUpperCase()+
     ' ('+tabs[t][0]+')</a>';}}
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
@@ -1142,9 +1204,8 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  if(v==="fx"){loadExports();drawFx2();}
  if(v==="field"){loadField();} if(v==="pres"){loadPres();} if(v==="graph"){loadGraph();}}
 function connect(){
- var _dt=window.deckToken?window.deckToken():"";
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
- try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""))}catch(e){poll();return}
+ try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws")}catch(e){poll();return}
  ws.onmessage=function(ev){lastMsg=Date.now();IS_CACHED=false;try{M=JSON.parse(ev.data);
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;saveCache();render();});
    saveCache();render();}catch(e){}};
@@ -1159,7 +1220,7 @@ function poll(){window.pollOn=1;
   fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;render()});
   setTimeout(poll,3000);
  }).catch(function(){setTimeout(poll,3000)});}
-setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then(function(h){HIST=h;if(M)render()}).catch(function(){});},1600);
+window.onDeckReady(function(){setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then(function(h){HIST=h;if(M)render()}).catch(function(){});},1600);});
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
@@ -1206,7 +1267,7 @@ function fm(){fetch("/api/meta").then(function(r){return r.json()}).then(functio
  OCC=d.occ||{};PRES=d.presence_1h||0;
  if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK);}).catch(function(){});
  fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h;if(VIEW==="fx")drawFx2();if(M)render()}).catch(function(){});}
-setTimeout(fetchINS,2200);
+window.onDeckReady(function(){setTimeout(fetchINS,2200);});
 function fetchEST(){fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
  if(!d)return;
  var b=d.battery_pct||0,bb=$("ebBatt");bb.textContent="BATT "+b+"%";bb.className="eb-c"+(b<=20?" warn":" ok");
@@ -1220,7 +1281,7 @@ function fetchEST(){fetch("/api/estate").then(function(r){return r.json()}).then
  else if(d.mac){var age2=Math.round((d.ts-d.mac.ts)/60);mc.textContent="MAC STALE "+age2+"m";mc.className="eb-c warn";}
  else{mc.textContent="MAC --";mc.className="eb-c warn";}
 }).catch(function(){})}
-setInterval(fetchEST,10000);fetchEST();
+window.onDeckReady(function(){setInterval(fetchEST,10000);fetchEST();});
 function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(function(d){
  var cv=$("heatC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
@@ -1245,7 +1306,7 @@ function drawHeat(){fetch("/api/heat").then(function(r){return r.json()}).then(f
  }
  var hm=$("heatMeta");if(hm)hm.textContent="6H · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
 }).catch(function(){})}
-setInterval(drawHeat,60000);setTimeout(drawHeat,2500);
+window.onDeckReady(function(){setInterval(drawHeat,60000);setTimeout(drawHeat,2500);});
 function fmtDur(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
 function drawFP(){fetch("/api/atlas").then(function(r){return r.json()}).then(function(rows){
  var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
@@ -1260,7 +1321,7 @@ function drawFP(){fetch("/api/atlas").then(function(r){return r.json()}).then(fu
  grid.innerHTML=html;
  var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · probe-only outlined hot";
 }).catch(function(){})}
-setInterval(drawFP,60000);setTimeout(drawFP,3000);
+window.onDeckReady(function(){setInterval(drawFP,60000);setTimeout(drawFP,3000);});
 function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){
  var cv=$("lteC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
@@ -1304,12 +1365,12 @@ function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()
   for(var i=0;i<cells.length;i++)h+="<div>PCI <b>"+cells[i].pci+"</b> EARFCN <b>"+cells[i].earfcn+"</b> HITS <b>"+cells[i].n+"</b> FIRST "+new Date(cells[i].first*1000).toISOString().slice(5,16).replace("T"," ")+" LAST "+new Date(cells[i].last*1000).toISOString().slice(5,16).replace("T"," ")+"</div>";
   kv.innerHTML=h;}
 }).catch(function(){})}
-setInterval(drawLTETruth,60000);setTimeout(drawLTETruth,3500);
+window.onDeckReady(function(){setInterval(drawLTETruth,60000);setTimeout(drawLTETruth,3500);});
 window.ACKS={};
 function fetchACKS(){fetch("/api/acks").then(function(r){return r.json()}).then(function(d){window.ACKS=d||{};if(window.M)render();}).catch(function(){})}
 function postAck(id,st){fetch("/api/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,state:st})}).then(function(r){return r.json()}).then(function(d){if(d.ok){window.ACKS=d.acks||window.ACKS;if(window.M)render();}}).catch(function(){})}
 (function(){var ab=document.getElementById("alrBox");if(ab)ab.addEventListener("click",function(ev){var t=ev.target;var cn=t.className||"";if(cn.indexOf("alr-act")<0)return;postAck(t.getAttribute("data-id"),t.getAttribute("data-st"));});})();
-setTimeout(fetchACKS,1500);
+window.onDeckReady(function(){setTimeout(fetchACKS,1500);});
 function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then(function(rows){
  var el=$("vaultRows");if(!el)return;
  if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO MANIFEST ENTRIES</div>';return;}
@@ -1340,7 +1401,7 @@ function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then
   a.download="alerts_ledger_"+Math.round(Date.now()/1000)+".json";
   document.body.appendChild(a);a.click();document.body.removeChild(a);
  }).catch(function(){});});})();
-setTimeout(function(){if(VIEW==="fx")drawVault();},2000);
+window.onDeckReady(function(){setTimeout(function(){if(VIEW==="fx")drawVault();},2000);});
 var _setViewOld=setView;
 setView=function(v){_setViewOld(v);if(v==="fx")drawVault();if(v==="act")drawACTLog();if(v==="field")drawFPProv();if(v==="pres")drawPresLedger();if(v==="graph")drawSigLab(true);};
 function drawPresLedger(){
@@ -1416,7 +1477,7 @@ function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).th
  el.innerHTML=h;
  var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
 }).catch(function(){})}
-setTimeout(drawACTLog,2500);
+window.onDeckReady(function(){setTimeout(drawACTLog,2500);});
 function drawFPProv(){fetch("/api/field_prov").then(function(r){return r.json()}).then(function(d){
  var el=$("fpProv");if(!el)return;
  var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
@@ -1424,8 +1485,8 @@ function drawFPProv(){fetch("/api/field_prov").then(function(r){return r.json()}
  el.innerHTML=h;
  var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
 }).catch(function(){})}
-setInterval(drawFPProv,60000);setTimeout(drawFPProv,3000);
-setInterval(fm,30000);fm();setInterval(fetchINS,60000);
+window.onDeckReady(function(){setInterval(drawFPProv,60000);setTimeout(drawFPProv,3000);});
+window.onDeckReady(function(){setInterval(fm,30000);fm();setInterval(fetchINS,60000);});
 function sparkSvg(k){if(!k)return '';var pts=HISTS[k]||[];
  if(pts.length<2)return '<svg class="spkg" viewBox="0 0 60 16"><line x1="0" y1="12" x2="60" y2="12" stroke="#1d2436" stroke-width="1"/></svg>';
  var n=pts.length,step=Math.max(1,Math.floor(n/20)),coords=[],mn=-105,mx=-35,lastV=-90;
@@ -1699,7 +1760,13 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(dt)dt.textContent=d.toDateString().toUpperCase();}
 tickClock();setInterval(tickClock,1000);
 if(loadCache()){render();if(INS)narr();}
-renderActs();connect();
+renderActs();
+window._reconnectDeck=function(){
+ if(!ws||ws.readyState===3){connect();}
+ fetchEST();fm();fetchINS();
+};
+window.onDeckReady(function(){connect();});
+if(!window.isDeckAuthed()){window.showDeckAuthPrompt();}
 if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
@@ -2032,9 +2099,11 @@ var BOOT_RAF=0;
   arm();
  }
  if(M)loadBootData(M);
- setTimeout(function(){if(bootLoaded||exiting)return;
-  fetch("/api/stage2").then(function(r){return r.json()}).then(function(d){if(!bootLoaded)loadBootData(d);}).catch(function(){});
- },250);
+ window.onDeckReady(function(){
+  setTimeout(function(){if(bootLoaded||exiting)return;
+   fetch("/api/stage2").then(function(r){return r.json()}).then(function(d){if(!bootLoaded)loadBootData(d);}).catch(function(){});
+  },250);
+ });
  setTimeout(function(){if(!armed)bar(100,"TELEMETRY ARMED · READY");arm();},8000);
  if(navigator.userAgent.indexOf(" wv")>=0){setTimeout(done,3600);}
 })();
@@ -2246,7 +2315,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
   }).catch(function(){});
  }
- loadOperators();
+ window.onDeckReady(loadOperators);
 
  // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
  var eb=$("enterB");

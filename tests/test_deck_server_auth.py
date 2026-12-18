@@ -353,6 +353,150 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
 
+    def test_auth_login_valid_token_sets_httponly_cookie(self):
+        code, body, hdrs = self._request(
+            "POST",
+            "/api/auth/login",
+            body={"token": self.token},
+            headers={"Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": True})
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", cookie)
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertIn("Path=/", cookie)
+
+    def test_auth_login_invalid_or_missing_token_returns_401_without_cookie(self):
+        for payload in (
+            {"token": "wrong-token"},
+            {"token": ""},
+            {"token": "   "},
+            {},
+            {"token": 12345},
+        ):
+            code, body, hdrs = self._request(
+                "POST",
+                "/api/auth/login",
+                body=payload,
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(code, 401, f"Expected 401 for payload={payload}, got {code}")
+            self.assertFalse(json.loads(body).get("ok"))
+            self.assertNotIn("Set-Cookie", hdrs)
+
+        code, _, hdrs = self._request(
+            "POST",
+            "/api/auth/login",
+            body=b"not-json",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{self.port}",
+            },
+        )
+        self.assertEqual(code, 400)
+        self.assertNotIn("Set-Cookie", hdrs)
+
+    def test_auth_login_mismatched_origin_returns_403(self):
+        code, _, hdrs = self._request(
+            "POST",
+            "/api/auth/login",
+            body={"token": self.token},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(code, 403)
+        self.assertNotIn("Set-Cookie", hdrs)
+
+    def test_all_set_cookie_responses_include_httponly_and_samesite_strict(self):
+        import http.client
+
+        # 1. GET / (loopback)
+        code, _, hdrs = self._request("GET", "/")
+        self.assertEqual(code, 200)
+        c_root = hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", c_root)
+        self.assertIn("SameSite=Strict", c_root)
+
+        # 2. GET /map (302 redirect, do not follow)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/map", headers={"Authorization": f"Bearer {self.token}"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 302)
+            c_map_redir = resp.getheader("Set-Cookie", "")
+            self.assertIn("HttpOnly", c_map_redir)
+            self.assertIn("SameSite=Strict", c_map_redir)
+        finally:
+            conn.close()
+
+        # 3. GET /map/?deck_token=...
+        code, _, hdrs = self._request("GET", f"/map/?kiosk=1&deck_token={self.token}")
+        self.assertEqual(code, 200)
+        c_map = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", c_map)
+        self.assertIn("HttpOnly", c_map)
+        self.assertIn("SameSite=Strict", c_map)
+
+    def test_login_cookie_authenticates_api_exportfile_and_ws(self):
+        code, _, hdrs = self._request(
+            "POST",
+            "/api/auth/login",
+            body={"token": self.token},
+            headers={"Origin": f"http://127.0.0.1:{self.port}"},
+        )
+        self.assertEqual(code, 200)
+        cookie_pair = hdrs["Set-Cookie"].split(";", 1)[0]
+
+        # API call with only Cookie header succeeds
+        code, body, _ = self._request("GET", "/api/meta", headers={"Cookie": cookie_pair})
+        self.assertEqual(code, 200)
+        self.assertIn("watch", json.loads(body))
+
+        # /api/exportfile without auth returns 401; with Cookie passes auth (404 for missing file)
+        code_unauth, _, _ = self._request("GET", "/api/exportfile?dir=20260101&table=wifi")
+        self.assertEqual(code_unauth, 401)
+        code_cookie, _, _ = self._request(
+            "GET",
+            "/api/exportfile?dir=20260101&table=wifi",
+            headers={"Cookie": cookie_pair},
+        )
+        self.assertEqual(code_cookie, 404)
+
+        # WebSocket upgrade with only Cookie header (no ?token=) succeeds
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        raw = (
+            f"GET /ws HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\n"
+            f"Cookie: {cookie_pair}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        resp = self._raw_http(raw)
+        self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+
+    def test_frontend_templates_omit_url_tokens_and_reload_loop(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            index_html = fh.read()
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as fh:
+            map_html = fh.read()
+
+        # Export links must not embed deck_token=
+        self.assertNotIn("&deck_token=", index_html)
+        # showDeckAuthPrompt must POST to /api/auth/login and never reload the page
+        start = index_html.index("window.showDeckAuthPrompt=function()")
+        end = index_html.index("var _origFetch=window.fetch;", start)
+        prompt_src = index_html[start:end]
+        self.assertIn("/api/auth/login", prompt_src)
+        self.assertNotIn("location.reload", prompt_src)
+        # Both index.html and map_es56.html strip deck_token via history.replaceState
+        self.assertIn("history.replaceState", index_html)
+        self.assertIn("history.replaceState", map_html)
+
 
 if __name__ == "__main__":
     unittest.main()

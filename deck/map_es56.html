@@ -45,6 +45,22 @@ if (!Array.prototype.flatMap) {
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
 (function () {
+  function stripQueryToken() {
+    var s = location.search || "";
+    if (!/[?&]deck_token(=|&|$)/.test(s)) return;
+    var parts = s.slice(1).split("&"), kept = [];
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      if (parts[i] === "deck_token" || parts[i].indexOf("deck_token=") === 0) continue;
+      kept.push(parts[i]);
+    }
+    var clean = kept.length ? ("?" + kept.join("&")) : "";
+    try {
+      if (window.history && history.replaceState) {
+        history.replaceState(null, "", location.pathname + clean + (location.hash || ""));
+      }
+    } catch (e) {}
+  }
   function getDeckToken() {
     var m = document.querySelector('meta[name="deck-token"]');
     if (m && m.getAttribute("content")) return m.getAttribute("content");
@@ -58,29 +74,33 @@ if (!Array.prototype.flatMap) {
     try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
   }
   var deckTok = getDeckToken();
+  stripQueryToken();
   if (deckTok) {
     try { sessionStorage.setItem("deck_token", deckTok); } catch (e) {}
-    var origFetch = window.fetch;
-    if (origFetch) {
-      window.fetch = function (input, init) {
-        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-        var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
-          url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
-          url === "apartment-map.js";
-        if (isDeck) {
-          init = init ? Object.assign({}, init) : {};
+  }
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
+        url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
+        url === "apartment-map.js";
+      if (isDeck) {
+        init = init ? Object.assign({}, init) : {};
+        if (!init.credentials) init.credentials = "same-origin";
+        if (deckTok) {
           var h = init.headers ? Object.assign({}, init.headers) : {};
           h["X-Deck-Token"] = deckTok;
           init.headers = h;
         }
-        return origFetch.call(window, input, init);
-      };
-    }
+      }
+      return origFetch.call(window, input, init);
+    };
   }
   try { localStorage.removeItem("amap_token"); } catch (e) {}
   localStorage.setItem("amap_origin", location.origin + "/ham");
   var jsHdrs = deckTok ? { "X-Deck-Token": deckTok, "Authorization": "Bearer " + deckTok } : {};
-  fetch("apartment-map.js", { cache: "no-store", headers: jsHdrs })
+  fetch("apartment-map.js", { cache: "no-store", credentials: "same-origin", headers: jsHdrs })
     .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
     .then(function (t) {
       var s = document.createElement("script");
