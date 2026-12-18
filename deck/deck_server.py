@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -474,6 +474,75 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+SELFPULL_BASE_URL = "http://127.0.0.1:8099"
+SELFPULL_ROOT = "/root/deck"
+SELFPULL_TARGETS = {
+    "lte_decode.py": "lte_decode.py",
+    "deck_server.py": "deck_server.py",
+    "usb_pull.py": "usb_pull.py",
+    "rf_collector.py": "rf_collector.py",
+    "rf_watchdog.py": "rf_watchdog.py",
+    "lte_watch.py": os.path.join("lte", "lte_watch.py"),
+    "index.html": "index.html",
+}
+
+
+def _validate_selfpull_payload(name, data, dst):
+    if not data:
+        raise ValueError("empty response")
+    if name.endswith(".py"):
+        try:
+            src = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"invalid utf-8: {e}") from e
+        compile(src, dst, "exec")
+    elif name.endswith(".html"):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"invalid utf-8: {e}") from e
+        head = text.lstrip("\ufeff \t\r\n")[:512].lower()
+        if "<!doctype html" not in head and "<html" not in head:
+            raise ValueError("missing HTML root marker")
+
+
+def _atomic_write_bytes(dst, data):
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    mode = 0o644
+    try:
+        mode = stat.S_IMODE(os.stat(dst).st_mode)
+    except OSError:
+        pass
+    tmp_path = None
+    fd = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix="." + os.path.basename(dst) + ".",
+            suffix=".tmp",
+            dir=parent,
+        )
+        with os.fdopen(fd, "wb") as tf:
+            fd = None
+            tf.write(data)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -581,18 +650,39 @@ def do_action(p, auth_token=None):
     if a == "selfpull":
         import urllib.request
         out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
+        failed = []
+        for name, rel_path in SELFPULL_TARGETS.items():
+            dst = os.path.join(SELFPULL_ROOT, rel_path)
             try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                resp = urllib.request.urlopen(
+                    f"{SELFPULL_BASE_URL}/{name}", timeout=20)
+                try:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status != 200:
+                        raise ValueError(f"HTTP status {status}")
+                    d = resp.read()
+                finally:
+                    close = getattr(resp, "close", None)
+                    if callable(close):
+                        close()
+                _validate_selfpull_payload(name, d, dst)
+                _atomic_write_bytes(dst, d)
                 out.append([name, len(d)])
             except Exception as e:
+                failed.append(name)
                 out.append([name, str(e)[:80]])
+        if failed:
+            evt("CTRL", "selfpull failed: " + str(out)[:180])
+            return {
+                "ok": False,
+                "err": f"{len(failed)}/{len(SELFPULL_TARGETS)} failed: " + ", ".join(failed),
+                "failed": failed,
+                "pulled": out,
+            }
         evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+        return {"ok": True, "msg": f"updated {len(out)} files", "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         f = p.get("file", "")
