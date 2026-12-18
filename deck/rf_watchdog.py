@@ -39,6 +39,34 @@ def ha_push(entity, state, attrs):
         pass
 
 
+def check_watchlist(db, base, alerts, ts):
+    """Evaluate watched Wi-Fi contacts for reappearance after a >30m gap."""
+    wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+    wl = base.setdefault("watch_state", {})
+    for k in wk:
+        r = db.execute("SELECT last FROM wifi WHERE bssid=?", (k[2:],)).fetchone()
+        if not r:
+            continue
+        prev = wl.get(k, {}).get("last", 0)
+        if prev and (r[0] - prev) > 1800 and (ts - r[0]) < 300:
+            _d = {
+                "ts": now(),
+                "sev": "HIGH",
+                "rule": "WATCHLIST_SEEN",
+                "key": k,
+                "data": k + " back after %dm offline" % int((r[0] - prev) / 60),
+            }
+            if fresh("WATCHLIST_SEEN", k):
+                alerts.append(_d)
+            db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                       (ts, "watch", "WATCHLIST_SEEN", k))
+            db.commit()
+        wl[k] = {"last": r[0]}
+    for k in list(wl):
+        if k not in wk:
+            del wl[k]
+
+
 def main():
     base = {"bssids": {}, "ssid_bss": {}}
     try:
@@ -47,6 +75,7 @@ def main():
         pass
     alerts = []
     while True:
+        ts = time.time()
         if os.path.exists("/data/adb/edge-core/wd_reset"):
             os.unlink("/data/adb/edge-core/wd_reset")
             base = {"bssids": {}, "ssid_bss": {}}
@@ -63,27 +92,10 @@ def main():
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
-            wl = base.setdefault("watch_state", {})
-            for k in wk:
-                r = db.execute("SELECT last FROM wifi WHERE bssid=?", (k[2:],)).fetchone()
-                if not r: continue
-                prev = wl.get(k, {}).get("last", 0)
-                if prev and (r[0] - prev) > 1800 and (ts - r[0]) < 300:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                                   "msg": k + " back after %dm offline" % int((r[0] - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
-                        alerts.append(_d)
-                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                               (ts, "watch", "WATCHLIST_SEEN", k))
-                    db.commit()
-                wl[k] = {"last": r[0]}
-            for k in list(wl):
-                if k not in wk: del wl[k]
+            check_watchlist(db, base, alerts, ts)
         except Exception:
             pass
 
-        ts = time.time()
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
                 base["bssids"][bssid] = {"ssid": ssid, "first": last}
