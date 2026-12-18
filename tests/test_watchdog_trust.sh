@@ -169,6 +169,32 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
+# 10b. Optional deck/lab/wifi_motion_lab.py trust checks
+LAB_DIR="$GOOD_DIR/lab"
+mkdir -p "$LAB_DIR"
+chmod 700 "$LAB_DIR"
+LAB_SCRIPT="$LAB_DIR/wifi_motion_lab.py"
+printf '#!/usr/bin/env python3\nprint("ok")\n' > "$LAB_SCRIPT"
+chmod 700 "$LAB_SCRIPT"
+
+assert_pass "0700 lab/wifi_motion_lab.py in 0700 lab and 0700 deck passes check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+
+chmod 770 "$LAB_DIR"
+assert_fail "lab/wifi_motion_lab.py in group-writable lab dir is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LAB_DIR"
+
+chmod 777 "$LAB_SCRIPT"
+assert_fail "world-writable lab/wifi_motion_lab.py is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LAB_SCRIPT"
+
+SYM_LAB_DIR="$GOOD_DIR/sym_lab"
+ln -s "$LAB_DIR" "$SYM_LAB_DIR"
+assert_fail "symlinked lab directory is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
+
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"
 mkdir -p "$MOCK_BIN"
