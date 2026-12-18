@@ -72,6 +72,82 @@ idempotent `prep()` before every watchdog iteration, so a cold reboot restores
 the full stack with no manual steps. Verified by an actual reboot cycle: all
 daemons, listeners, and the web UI came back on their own.
 
+## Modem partition reflash trap (`a506_zap` GPU firmware / PIL)
+
+On TB-X704V (`MSM8953`, Adreno 506), flashing the `modem` partition overwrites
+`/firmware/image`, including the Adreno 506 zap shader firmware segments:
+`a506_zap.mdt`, `a506_zap.b00`, `a506_zap.b01`, and `a506_zap.b02`. If the
+reflashed `modem` image ships a mismatched `a506_zap` set (instead of the
+expected msm-variant files), the kernel PIL loader fails during early boot and
+the tablet hangs at the boot logo before KGSL initialization — even when `/data`
+and `boot.img` are completely healthy.
+
+### Staged bundle layout (never commit blobs to git)
+
+Proprietary Qualcomm firmware binaries are **not** stored in git. Stage your
+verified msm-variant segments and SHA-256 manifest in a root-owned directory on
+the device (use `boot/a506_zap.sha256.template` as the format reference):
+
+```text
+/data/adb/a506_zap/                    # root:root, chmod 0700
+├── a506_zap.mdt                       # root:root, chmod 0644
+├── a506_zap.b00                       # root:root, chmod 0644
+├── a506_zap.b01                       # root:root, chmod 0644
+├── a506_zap.b02                       # root:root, chmod 0644
+└── a506_zap.sha256                    # root:root, chmod 0644
+```
+
+Generate the manifest from regular files on your workstation (never use
+`adb shell dd` block reads on TB-X704V):
+
+```sh
+sha256sum a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02 > a506_zap.sha256
+```
+
+### Early-boot hook deployment (`post-fs-data.d`)
+
+Deploy `boot/10-a506-zap-pil.sh` to `/data/adb/post-fs-data.d/10-a506-zap-pil.sh`
+(`chown 0:0`, `chmod 0755`). During Magisk `post-fs-data` (before GPU driver
+init), the hook:
+
+1. Verifies `/data/adb/a506_zap` and `a506_zap.sha256` trust (root-owned, not a
+   symlink, not group/world-writable).
+2. Checks both PIL search paths (`/firmware/image` and `/vendor/firmware`) for
+   all four `a506_zap` segments against the manifest.
+3. Exits read-only without remounting `/firmware` when all four segments already
+   match.
+4. When any segment in `/firmware/image` is missing or mismatched, verifies the
+   staged backup against the manifest first (failing closed on any mismatch or
+   symlink), remounts `/firmware` `rw`, copies the four segments atomically with
+   `0644` and `root:root`, runs `restorecon` if available, remounts `/firmware`
+   `ro`, and logs to `/dev/kmsg` and `/data/adb/a506_zap/pil_guard.log`.
+
+`boot/99-deck.sh` (`service.d`) records the persisted PIL guard status and live
+`/firmware/image` segment presence into `/data/local/linux/root/deck/logs/deck.log`
+and `/dev/kmsg` on every boot for post-boot diagnostics.
+
+### Host-assisted modem reflash and recovery
+
+Use the host wrapper script when flashing a modem image:
+
+```sh
+sh boot/flash-modem.sh --manifest /path/to/a506_zap.sha256 /path/to/modem.img
+```
+
+To verify that the staged bundle and `post-fs-data.d` hook are intact on a live
+device without flashing:
+
+```sh
+sh boot/flash-modem.sh --verify-only
+```
+
+If a tablet is already stuck at the boot logo after a modem reflash without the
+hook staged, boot TWRP / recovery with `adb`, push the verified msm-variant
+`a506_zap.{mdt,b00,b01,b02}`, `a506_zap.sha256`, and `boot/10-a506-zap-pil.sh`
+into `/data/adb/a506_zap/` and `/data/adb/post-fs-data.d/`, set ownership/modes
+(`0700` dir, `0644` firmware/manifest, `0755` hook), and reboot so the hook
+restores `/firmware/image` automatically.
+
 ## Other traps worth recording
 
 - `adb shell` block reads are unreliable on this device (dd of the boot

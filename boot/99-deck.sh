@@ -6,6 +6,9 @@ DECK_DIR="$CH/root/deck"
 LOG_DIR="$DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
 CHROOT_LOG="/root/deck/logs/deck.log"
+KMSG_PATH="${KMSG_PATH:-/dev/kmsg}"
+PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
+PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 TRUST_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
@@ -170,12 +173,22 @@ verify_chroot_paths() {
 }
 
 prepare_host_log() {
-  verify_chroot_paths "$CH" 0 || return 1
+  _phl_uid="${1:-${DECK_EXPECTED_UID:-0}}"
+  verify_chroot_paths "$CH" "$_phl_uid" || return 1
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
   fi
-  verify_trusted_dir "$LOG_DIR" 0 || return 1
-  verify_trusted_log "$HOST_LOG" 0
+  verify_trusted_dir "$LOG_DIR" "$_phl_uid" || return 1
+  verify_trusted_log "$HOST_LOG" "$_phl_uid"
+}
+
+kmsg_log() {
+  _km_msg="$1"
+  if [ -n "${KMSG_PATH:-}" ] && [ ! -L "$KMSG_PATH" ]; then
+    if [ -c "$KMSG_PATH" ] || [ -f "$KMSG_PATH" ]; then
+      printf '99-deck: %s\n' "$_km_msg" >> "$KMSG_PATH" 2>/dev/null || true
+    fi
+  fi
 }
 
 boot_log() {
@@ -185,6 +198,48 @@ boot_log() {
   else
     printf '%s\n' "$_msg" >&2
   fi
+}
+
+# Secondary post-boot diagnostic check for the early-boot a506_zap PIL guard.
+# Records the persisted post-fs-data.d guard status and live /firmware/image segment
+# presence into both the host deck log and /dev/kmsg without modifying /firmware.
+check_pil_guard_status() {
+  _pil_uid="${1:-${DECK_EXPECTED_UID:-0}}"
+  _pil_state="MISSING_STATUS_FILE"
+
+  if [ -n "${PIL_STATUS_FILE:-}" ] && [ ! -L "$PIL_STATUS_FILE" ] && [ -f "$PIL_STATUS_FILE" ]; then
+    _pil_parent=$(dirname "$PIL_STATUS_FILE")
+    if verify_trusted_dir "$_pil_parent" "$_pil_uid" && verify_trusted_log "$PIL_STATUS_FILE" "$_pil_uid"; then
+      _pil_state=$(head -n 1 "$PIL_STATUS_FILE" 2>/dev/null | tr -d '\r')
+      [ -n "$_pil_state" ] || _pil_state="EMPTY_STATUS_FILE"
+    else
+      _pil_state="UNTRUSTED_STATUS_FILE($TRUST_ERR)"
+    fi
+  elif [ -L "${PIL_STATUS_FILE:-}" ]; then
+    _pil_state="SYMLINK_STATUS_FILE"
+  fi
+
+  _pil_missing=""
+  if [ -L "$PIL_FIRMWARE_IMAGE_DIR" ]; then
+    _pil_missing="SYMLINK_DIR"
+  elif [ ! -d "$PIL_FIRMWARE_IMAGE_DIR" ]; then
+    _pil_missing="MISSING_DIR"
+  else
+    for _pil_seg in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
+      if [ -L "$PIL_FIRMWARE_IMAGE_DIR/$_pil_seg" ] || [ ! -f "$PIL_FIRMWARE_IMAGE_DIR/$_pil_seg" ]; then
+        _pil_missing="${_pil_missing:+$_pil_missing,}$_pil_seg"
+      fi
+    done
+  fi
+
+  if [ -z "$_pil_missing" ]; then
+    _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=PRESENT"
+  else
+    _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=MISSING($_pil_missing)"
+  fi
+
+  boot_log "$_pil_line"
+  kmsg_log "$_pil_line"
 }
 
 # --- prepare chroot kernel interfaces (idempotent) ---
@@ -202,6 +257,7 @@ main_loop() {
   export PATH=/system/bin:$PATH
 
   prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
+  check_pil_guard_status 0
 
   # --- supervise the deck watchdog ---
   while true; do
