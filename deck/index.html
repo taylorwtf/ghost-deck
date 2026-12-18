@@ -624,7 +624,7 @@ body.sleep .pulse{animation:none}
    </div>
    <div class="view" id="v-graph">
     <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
-    <canvas id="graphC" width="1864" height="940"></canvas>
+    <canvas id="graphC" width="1816" height="940"></canvas>
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
     <select id="sigSel" style="background:#080c17;color:#e8ecf4;border:1px solid #22293b;font-size:11px;padding:4px;margin-bottom:8px"></select>
     <canvas id="sigC" width="1864" height="260"></canvas>
@@ -957,7 +957,7 @@ function shortSt(x){x=String(x==null?"-":x);
 function stTile(name,state,age,sub){
  var cls=(state||"").indexOf("STANDBY")>=0?"standby":"live";
  return '<div class="tile st-'+cls+'"><div class="tile-hd"><span class="l">'+name+'</span><span class="led '+cls+'"></span></div><div class="n '+cls+'">'+esc(shortSt(state))+'</div><div class="a">'+(age?("data "+ago(age)+" old"):"no data yet")+'</div><div class="a">'+esc(sub||"")+'</div></div>';}
-function spark(){var c=$("spk"),x=c.getContext("2d"),W=544,H=132;
+function spark(){var c=$("spk"),x=c.getContext("2d"),W=c.width,H=c.height;
  x.fillStyle="#020409";x.fillRect(0,0,W,H);
  // Crisp calibrated oscilloscope graticule with 12px bottom breathing room
  var yTop=28,yMid=73,yBot=118;
@@ -1269,31 +1269,17 @@ function drawLTETruth(){fetch("/api/lte_truth").then(function(r){return r.json()
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
   var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b></div>";return;}
  var labW=110,rowH=Math.floor((H-26)/cells.length),colW=Math.max(2,Math.floor((W-labW-10)/nb));
- var t0=d.hours?d.hours*3600:86400; var now=(d.cells[0]?0:0);
+ var winS=(d.hours?d.hours*3600:86400)||1;
+ var absNow=Math.max(Date.now()/1000,d.mib_ts||0);
+ for(var ci0=0;ci0<cells.length;ci0++){if(cells[ci0]&&cells[ci0].last>absNow)absNow=cells[ci0].last;}
  for(var ci=0;ci<cells.length;ci++){
   var y=4+ci*rowH;
   g.fillStyle="#98a2b6";g.fillText("PCI "+cells[ci].pci+" E"+cells[ci].earfcn,2,y+rowH-4);
-  for(var hi=0;hi<nb;hi++){
-   var bt=0;var c0=cells[ci];
-   // hit buckets computed client-side from first/last spread is coarse; use n density
-   bt=0;
-  }
-  // draw density blocks: spread hits between first and last
-  var f=cells[ci].first,l=cells[ci].last,n=cells[ci].n;
-  if(l>f){var b0=Math.max(0,Math.floor(nb*(1-(l-(l-f))/ (d.hours*3600||1))));}
-  // simpler: bucket hits by count over [first,last] window
-  var span=l-f;var drawn=0;
-  for(var b=0;b<nb && drawn<n;b++){
-   var ts=t0?0:0;
-   var frac=(b/(nb-1));
-   var tspan=f+frac*(span||1);
-   // map absolute ts to bucket: need absolute now; use lteTruthMeta ts via d? fallback:
-  }
-  // final simple render: contiguous block from first->last with alpha by density
-  var absNow=Math.round((d.cells[ci]?d.cells[ci].last:0));
-  var startB=Math.floor((absNow-f)/( (d.hours*3600) || 1 )*nb);
-  var endB=Math.floor((absNow-l)/( (d.hours*3600) || 1 )*nb);
-  if(startB<0)startB=0;
+  var f=cells[ci].first,l=cells[ci].last;
+  var startB=Math.floor((absNow-f)/winS*nb);
+  var endB=Math.floor((absNow-l)/winS*nb);
+  if(startB<0)startB=0;if(startB>nb-1)startB=nb-1;
+  if(endB<0)endB=0;if(endB>nb-1)endB=nb-1;
   g.fillStyle= ci===0 ? "#2dccd3" : "#009CA6";
   g.fillRect(labW+4+Math.min(startB,endB)*colW,y+2,Math.max(colW,Math.abs(endB-startB)*colW),rowH-4);
  }
@@ -1432,7 +1418,7 @@ function sparkSvg(k){if(!k)return '';var pts=HISTS[k]||[];
  for(var i=0;i<n;i+=step){var v=pts[i][1];lastV=v;var x=(i/(n-1))*58+1,y=14-Math.max(0,Math.min(1,(v-mn)/(mx-mn)))*12;coords.push(x.toFixed(1)+','+y.toFixed(1));}
  var col=lastV>-62?'#2dccd3':lastV>-80?'#009ca6':'#525d73';
  return '<svg class="spkg" viewBox="0 0 60 16"><polyline fill="none" stroke="'+col+'" stroke-width="1.4" points="'+coords.join(' ')+'"/></svg>';}
-var HUD_CONS=[],HUD_HOVER=null,HUD_PEAKS=[],HUD_WF=null,HUD_RAF=0;
+var HUD_CONS=[],HUD_HOVER=null,HUD_PEAKS=[],HUD_WF=null,HUD_WF_TS=Date.now(),HUD_RAF=0;
 function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950));return 52+t*(W*0.24-60);}
  if(mhz<=2500){var t2=Math.max(0,Math.min(1,(mhz-2400)/85));return W*0.26+t2*(W*0.30);}
  var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
@@ -1449,9 +1435,9 @@ function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mh
  return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  var c=$("hudScopeC");if(!c){HUD_RAF=0;return;}
- HUD_FRM++;var x=c.getContext("2d"),W=1818,H=404,SH=332,WH=H-SH-2,now=Date.now()*0.001;
+ HUD_FRM++;var x=c.getContext("2d"),W=1818,H=404,SH=332,WH=H-SH-2,nowMs=Date.now(),now=nowMs*0.001;
  var pL=56,pR=W-18,pW=pR-pL,bd1=pL+(30/(HUD_BINS-1))*pW,bd2=pL+(70/(HUD_BINS-1))*pW;
- if(!HUD_WF||HUD_WF.height!==WH){HUD_WF=document.createElement("canvas");HUD_WF.width=W;HUD_WF.height=WH;var w0=HUD_WF.getContext("2d");w0.fillStyle="#000000";w0.fillRect(0,0,W,WH);}
+ if(!HUD_WF||HUD_WF.height!==WH){HUD_WF=document.createElement("canvas");HUD_WF.width=W;HUD_WF.height=WH;var w0=HUD_WF.getContext("2d");w0.fillStyle="#000000";w0.fillRect(0,0,W,WH);HUD_WF_TS=nowMs;}
  x.fillStyle="#000000";x.fillRect(0,0,W,SH);
  // Top precision ruler ticks + real band dividers (zero decorative unaligned grid)
  x.strokeStyle="rgba(168,180,202,0.26)";x.lineWidth=1;x.beginPath();
@@ -1539,11 +1525,17 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  x.fillText("BAND C · U-NII 5.15-5.88 GHz",bd2+10,SH-7);
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
  var wx=HUD_WF.getContext("2d");
- wx.drawImage(HUD_WF,0,0,W,WH-1,0,1,W,WH-1);
- wx.fillStyle="#000000";wx.fillRect(0,0,W,1);
- for(i=0;i<peaks.length;i++){var p3=peaks[i],al3=Math.max(0.22,Math.min(0.95,(p3.sig+110)/95));
-  wx.fillStyle=p3.hot?("rgba(226,27,121,"+al3.toFixed(2)+")"):("rgba(45,204,211,"+al3.toFixed(2)+")");
-  wx.fillRect(Math.round(p3.x-7),0,14,1);}
+ var stepMs=10000/WH,elapsed=nowMs-HUD_WF_TS;
+ if(elapsed<0){HUD_WF_TS=nowMs;elapsed=0;}
+ if(elapsed>=stepMs){
+  var rows=Math.min(WH,Math.floor(elapsed/stepMs));
+  if(elapsed>10000){HUD_WF_TS=nowMs;}else{HUD_WF_TS+=rows*stepMs;}
+  if(rows<WH){wx.drawImage(HUD_WF,0,0,W,WH-rows,0,rows,W,WH-rows);}
+  wx.fillStyle="#000000";wx.fillRect(0,0,W,rows);
+  for(i=0;i<peaks.length;i++){var p3=peaks[i],al3=Math.max(0.22,Math.min(0.95,(p3.sig+110)/95));
+   wx.fillStyle=p3.hot?("rgba(226,27,121,"+al3.toFixed(2)+")"):("rgba(45,204,211,"+al3.toFixed(2)+")");
+   wx.fillRect(Math.round(p3.x-7),0,14,rows);}
+ }
  x.fillStyle="#1a2234";x.fillRect(0,SH,W,2);x.drawImage(HUD_WF,0,SH+2);
  x.fillStyle="#05080f";x.fillRect(0,SH+2,pL,WH);
  x.strokeStyle="#1e273a";x.beginPath();x.moveTo(pL+0.5,SH+2);x.lineTo(pL+0.5,H);x.moveTo(bd1+0.5,SH+2);x.lineTo(bd1+0.5,H);x.moveTo(bd2+0.5,SH+2);x.lineTo(bd2+0.5,H);x.stroke();
@@ -1615,7 +1607,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var 
  var mn=-110,mx=-30,i,p0=null;x.strokeStyle="#FF4F00";x.beginPath();
  for(i=0;i<pts.length;i++){var px=20+(820*i/(pts.length-1));
   var v=Math.max(mn,Math.min(mx,pts[i][1]));var py=148-(120*(v-mn)/(mx-mn));
-  p0?x.lineTo(px,py):x.moveTo(px,py);}
+  if(p0){x.lineTo(px,py);}else{x.moveTo(px,py);p0=true;}}
  x.stroke();
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
@@ -1666,9 +1658,10 @@ function drawFx2(){if(!M)return;var rows=(M.wifi||[]).slice();rows.sort(function
   var buck={},k;for(k=0;k<pts.length;k++){var age=(NOW/1000-pts[k][0])/60;
    if(age>=0&&age<60)buck[Math.floor(age)]=pts[k][1];}
   buck[0]=r.rssi;
+  var step=W/60,bw=Math.max(1,Math.ceil(step)-1);
   for(var mn2=0;mn2<60;mn2++){var v=buck[mn2];if(v===undefined)continue;
    x.fillStyle=v>-55?"#00d8b0":v>-70?"#0a8a8e":v>-85?"#28605e":"#16403e";
-   x.fillRect(W-1-mn2*(W/60),i*rh,Math.ceil(W/60)-1,Math.max(2,rh-1));}}
+   x.fillRect(W-bw-mn2*step,i*rh,bw,Math.max(2,rh-1));}}
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("NOW",W-46,12);x.fillText("-60 MIN",4,12);
  var c2=$("heat");if(!c2)return;var x2=c2.getContext("2d");
@@ -2101,14 +2094,15 @@ function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
   if(bb2&&bb2.w>=2&&nodes[i].deg===0){edges.push([i,bb2.j,bb2.w]);nodes[i].deg++;nodes[bb2.j].deg++;}}
   var mv=[],av=[];
  for(var q9=0;q9<nodes.length;q9++){if(pick[nodes[q9].k])mv.push(q9);else av.push(q9);}
+ var gc=$("graphC"),gw=gc?gc.width:1816,gh=gc?gc.height:940,cx=gw/2,cy=gh/2;
  for(var i2=0;i2<nodes.length;i2++){
   if(pick[nodes[i2].k]){var mi2=mv.indexOf(i2);var ang=(mi2/Math.max(1,mv.length))*6.283+0.13;
-   nodes[i2].x=932+Math.cos(ang)*330;nodes[i2].y=470+Math.sin(ang)*170;}
+   nodes[i2].x=cx+Math.cos(ang)*330;nodes[i2].y=cy+Math.sin(ang)*170;}
   else{var ai2=av.indexOf(i2);var ang2=(ai2/Math.max(1,av.length))*6.283;
-   nodes[i2].x=932+Math.cos(ang2)*700;nodes[i2].y=470+Math.sin(ang2)*330;}}
+   nodes[i2].x=cx+Math.cos(ang2)*700;nodes[i2].y=cy+Math.sin(ang2)*330;}}
  GN={nodes:nodes,edges:edges,buck:buck,bcnt:bcnt,NB:NB};drawGraph();}
-function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),i;
- x.fillStyle="#030611";x.fillRect(0,0,1864,940);
+function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),W=c.width,H=c.height,i;
+ x.fillStyle="#030611";x.fillRect(0,0,W,H);
  for(i=0;i<GN.edges.length;i++){var e=GN.edges[i],A=GN.nodes[e[0]],B=GN.nodes[e[1]];
   x.strokeStyle="rgba(45,204,211,"+Math.min(0.55,0.10+e[2]*0.04).toFixed(2)+")";x.lineWidth=1+e[2]*0.1;
   x.beginPath();x.moveTo(A.x,A.y);x.lineTo(B.x,B.y);x.stroke();}
@@ -2122,7 +2116,7 @@ function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),i;
   var big=(n2.deg>=1||(WATCH&&WATCH[n2.k]));
   var lb=(INS&&INS.contacts[n2.k])?INS.contacts[n2.k].label:n2.k.slice(2,14);
   lb=String(lb).slice(0,big?18:10);
-  var tx=n2.x+12;if(tx+lb.length*8>1850)tx=n2.x-12-lb.length*8;
+  var tx=n2.x+12;if(tx+lb.length*8>W-14)tx=n2.x-12-lb.length*8;
   x.font=big?"bold 14px monospace":"11px monospace";
   x.fillStyle=big?"#f2f2f2":"#8a90a0";x.fillText(lb,tx,n2.y+4);}}
 // ================= W5 SCENES =================
