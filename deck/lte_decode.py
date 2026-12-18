@@ -10,6 +10,8 @@ for p in ("/root/deck/pylibs",):
         sys.path.insert(0, p)
 
 RING = "/root/deck/lte/ring"
+USB_RING = "/root/deck/lte/usb_ring"
+RING_DIRS = (RING, USB_RING)
 
 def ensure_pycrate():
     try:
@@ -240,95 +242,110 @@ def decode_once():
         mibs = []
         pages = 0
         page_recs = 0
-        for path in sorted(os.listdir(RING)):
-            if not path.endswith(".dlf"):
+        last_file = None
+        last_phy_file = None
+        for ring_dir in RING_DIRS:
+            if not os.path.isdir(ring_dir):
                 continue
-            p = os.path.join(RING, path)
-            sz = os.path.getsize(p)
-            off = st["offsets"].get(path, 0)
-            if off >= sz:
-                continue
-            f = open(p, "rb")
-            f.seek(off)
-            while True:
-                h = f.read(12)
-                if len(h) < 12:
-                    break
-                ln, lt = struct.unpack("<HH", h[:4])
-                if ln < 12 or ln > 65535:
-                    off += 12
+            for path in sorted(os.listdir(ring_dir)):
+                if not path.endswith(".dlf"):
                     continue
-                body = f.read(ln - 12)
-                off += ln
-                if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                    q = struct.unpack("<Q", h[4:12])[0]
-                    rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                    if -140 <= rssi <= -20:
-                        phy_samples.append((qc_ts(q), rssi))
-                        if len(phy_samples) > 6000:
-                            del phy_samples[:4000]
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
-                if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                    pr = parse_ext(body)
-                    if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
+                p = os.path.join(ring_dir, path)
+                if not os.path.isfile(p):
+                    continue
+                last_file = p
+                sz = os.path.getsize(p)
+                off = st["offsets"].get(p, 0)
+                if off > sz:
+                    off = 0
+                if off >= sz:
+                    st["offsets"][p] = off
+                    continue
+                with open(p, "rb") as f:
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or ln > 65535:
+                            off += 12
+                            continue
+                        body = f.read(ln - 12)
+                        if len(body) < ln - 12:
+                            break
+                        off += ln
+                        if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                            q = struct.unpack("<Q", h[4:12])[0]
+                            rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                            if -140 <= rssi <= -20:
+                                phy_samples.append((qc_ts(q), rssi))
+                                last_phy_file = p
+                                if len(phy_samples) > 6000:
+                                    del phy_samples[:4000]
+                        if lt == LOG_PCCH_V9:
+                            v = _adec("PCCH_Message", body, 2)
                             if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
-                                if v:
-                                    pages += 1
-                                    page_recs += page_count(v)
-                                else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
-                                            except Exception:
-                                                pass
-                        cells[(phy, freq)] = rec
-                        n_parsed += 1
-            st["offsets"][path] = off
-            f.close()
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
-                try:
-                    import hashlib
-                    hsh = hashlib.sha256(open(p, "rb").read()).hexdigest()[:32]
-                    c2 = sqlite3.connect(RFDB, timeout=10)
-                    c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
-                               "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
-                    c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
-                               (path, sz, hsh, time.time()))
-                    c2.commit(); c2.close()
-                    st["sha"][path] = sz
-                except Exception:
-                    pass
+                                pages += 1
+                                page_recs += page_count(v)
+                        if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                            pr = parse_ext(body)
+                            if pr:
+                                phy, freq, sfn, chtype, msg = pr
+                                rec = {"pci": phy, "earfcn": freq, "src": "diag",
+                                       "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                       "t": time.time()}
+                                if msg:
+                                    # chtype unreliable in v0 logs; strict APER class-tries
+                                    v = _adec("BCCH_BCH_Message", msg, 2)
+                                    if v:
+                                        mfp = mib_facts(v)
+                                        if mfp:
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    else:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                        else:
+                                            f2 = dl_sch_facts(msg)
+                                            if f2:
+                                                rec.update(f2)
+                                                if f2.get("cell_id") is not None:
+                                                    try:
+                                                        c2 = sqlite3.connect(RFDB, timeout=10)
+                                                        c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                                                        c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
+                                                                   (time.time(), phy, freq, json.dumps(f2)))
+                                                        c2.commit(); c2.close()
+                                                    except Exception:
+                                                        pass
+                                cells[(phy, freq)] = rec
+                                n_parsed += 1
+                st["offsets"][p] = off
+                if off >= sz and st.setdefault("sha", {}).get(p) != sz:
+                    try:
+                        import hashlib
+                        with open(p, "rb") as hf:
+                            hsh = hashlib.sha256(hf.read()).hexdigest()[:32]
+                        c2 = sqlite3.connect(RFDB, timeout=10)
+                        c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
+                                   "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
+                        c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                                   (p, sz, hsh, time.time()))
+                        c2.commit(); c2.close()
+                        st["sha"][p] = sz
+                    except Exception:
+                        pass
         if n_parsed > 0:
             known.update(cells)
         cells = known
         if phy_samples:
             try:
-                st["qc_offset"] = round(
-                    phy_samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                qc_file = last_phy_file or last_file
+                if qc_file:
+                    st["qc_offset"] = round(
+                        phy_samples[-1][0] - os.path.getmtime(qc_file), 1)
             except Exception:
                 pass
             try:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
 from datetime import datetime
+from logging import warning
 from struct import unpack
 import gzip
 
@@ -43,11 +44,30 @@ class DlfReader(BaseInput):
 
             log_header = self.dlf_file.read(12)
             if not log_header:
-                exit(0)
+                return
+            if len(log_header) < 12:
+                warning(
+                    'Truncated DLF header at EOF (%d bytes, expected 12)'
+                    % len(log_header)
+                )
+                return
 
             log_length, log_type, log_time = unpack('<HHQ', log_header)
+            if log_length < 12:
+                warning(
+                    'Invalid DLF record length %d for log type 0x%04x (< 12)'
+                    % (log_length, log_type)
+                )
+                return
 
-            log_data = self.dlf_file.read(log_length - 12)
+            expected_payload = log_length - 12
+            log_data = self.dlf_file.read(expected_payload)
+            if len(log_data) < expected_payload:
+                warning(
+                    'Truncated DLF payload for log type 0x%04x (%d bytes, expected %d)'
+                    % (log_type, len(log_data), expected_payload)
+                )
+                return
 
             """
                 You can encounter multiple formats for the timestamps used
