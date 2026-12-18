@@ -4,18 +4,41 @@ if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
   exec >>/data/adb/edge-core/stage2-boot.log 2>&1
 fi
 echo "==== stage2 service $(date -u '+%F %T') ===="
+CH="${CH:-/data/local/linux}"
 DECK_BOOT_LIB="${DECK_BOOT_LIB:-/data/adb/service.d/99-deck.sh}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-/data/misc/wifi/sockets}"
-WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-/data/local/linux/data/misc/wifi/sockets}"
+WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-$CH/data/misc/wifi/sockets}"
+STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-/data/local/deck.log}"
+STAGE2_WAIT_MAX_ATTEMPTS="${STAGE2_WAIT_MAX_ATTEMPTS:-90}"
+case "$STAGE2_WAIT_MAX_ATTEMPTS" in
+  ''|*[!0-9]*) STAGE2_WAIT_MAX_ATTEMPTS=90 ;;
+esac
+STAGE2_WAIT_INTERVAL="${STAGE2_WAIT_INTERVAL:-2}"
+case "$STAGE2_WAIT_INTERVAL" in
+  ''|*[!0-9]*) STAGE2_WAIT_INTERVAL=2 ;;
+esac
+
+_s2_lib_loaded=0
+if [ -r "$DECK_BOOT_LIB" ]; then
+  DECK_BOOT_LIB_ONLY=1
+  # shellcheck source=./99-deck.sh
+  . "$DECK_BOOT_LIB"
+  _s2_lib_loaded=1
+fi
+
+_s2_log() {
+  printf '%s\n' "$1"
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ] && prepare_host_log; then
+    printf '%s\n' "$1" >> "$HOST_LOG"
+  fi
+}
+
 _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
 _s2_mkdir_rc=$?
 if [ "$_s2_mkdir_rc" -ne 0 ]; then
   _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
   echo "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
-elif [ -r "$DECK_BOOT_LIB" ]; then
-  DECK_BOOT_LIB_ONLY=1
-  # shellcheck source=./99-deck.sh
-  . "$DECK_BOOT_LIB"
+elif [ "$_s2_lib_loaded" -eq 1 ]; then
   if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
     echo "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
   fi
@@ -59,35 +82,73 @@ fi
 if [ "${STAGE2_MOUNT_ONLY:-0}" = "1" ]; then
   exit 0
 fi
-i=0; while [ $i -lt 90 ] && ! netstat -tln 2>/dev/null | grep -q ':8400 '; do sleep 2; i=$((i+1)); done
+
+_s2_ready=0
+_s2_i=0
+while [ "$_s2_i" -lt "$STAGE2_WAIT_MAX_ATTEMPTS" ]; do
+  if netstat -tln 2>/dev/null | grep -q ':8400 '; then
+    _s2_ready=1
+    break
+  fi
+  sleep "$STAGE2_WAIT_INTERVAL"
+  _s2_i=$((_s2_i + 1))
+done
+if [ "$_s2_ready" -ne 1 ] && netstat -tln 2>/dev/null | grep -q ':8400 '; then
+  _s2_ready=1
+fi
+if [ "$_s2_ready" -ne 1 ]; then
+  _s2_log "[STAGE2] ERROR: timed out waiting for :8400 after $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval); refusing chroot launches"
+  exit 1
+fi
+
+if [ "$_s2_lib_loaded" -ne 1 ]; then
+  _s2_log "[STAGE2] ERROR: boot library unavailable ($DECK_BOOT_LIB); refusing chroot launches"
+  exit 1
+fi
+
+if ! verify_chroot_paths "$CH" 0; then
+  _s2_log "[STAGE2] ERROR: REFUSED chroot launch: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+  exit 1
+fi
+
+for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
+  if ! is_mounted "$_s2_req_mnt"; then
+    _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
+    exit 1
+  fi
+done
+
+_s2_launch_py() {
+  _lp_name="$1"
+  _lp_rel="$2"
+  _lp_echo_pid="${3:-1}"
+  if ! verify_trusted_script "$CH$_lp_rel" 0; then
+    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    return 1
+  fi
+  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$STAGE2_DECK_LOG" </dev/null >/dev/null 2>&1 &
+  if [ "$_lp_echo_pid" = "1" ]; then
+    echo "$_lp_name launched pid=$!"
+  fi
+  return 0
+}
+
 pkill -f hq_ftm 2>/dev/null
 if ! pgrep -f lte_watch.py >/dev/null; then
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte/lte_watch.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-  echo "lte_watch launched pid=$!"
+  _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1
 else
   echo "lte_watch already up"
 fi
-pgrep -f rf_collector >/dev/null || {
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/rf_collector.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-  echo "rf_collector launched pid=$!"
-}
-pgrep -f rf_watchdog >/dev/null || {
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/rf_watchdog.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-  echo "rf_watchdog launched pid=$!"
-}
-pgrep -f usb_pull >/dev/null || {
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/usb_pull.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-  echo "usb_pull launched pid=$!"
-}
+pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1
+pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1
+pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
+pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
 
-pgrep -f lte_decode >/dev/null || {
-  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-  echo "lte_decode launched pid=$!"
-}
+_s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 0
 
-setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/deck_supervisor.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &
-
-
-
-chroot /data/local/linux sh /root/deck/launch_keep.sh
+if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
+  chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
+else
+  _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+fi
 pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
