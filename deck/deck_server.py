@@ -774,14 +774,65 @@ def geojson_export():
 
 
 
-def earfcn_mhz(e):
-    if 2000 <= e <= 3419:
-        return 2620.0 + 0.1 * (e - 2000)
-    if 1650 <= e <= 1734:
-        return 1805.0 + 0.1 * (e - 1650)
-    if 9660 <= e <= 9939:
-        return 1930.0 + 0.1 * (e - 9660)
+# 3GPP TS 36.101 Table 5.7.3-1 E-UTRA downlink EARFCN bands:
+# (band, n_dl_low, n_dl_high, f_dl_low_mhz)
+# F_DL = F_DL_low + 0.1 * (N_DL - N_Offs_DL)
+EARFCN_DL_BANDS = (
+    ("B1", 0, 599, 2110.0),
+    ("B2", 600, 1199, 1930.0),
+    ("B3", 1200, 1949, 1805.0),
+    ("B4", 1950, 2399, 2110.0),
+    ("B5", 2400, 2649, 869.0),
+    ("B7", 2750, 3449, 2620.0),
+    ("B8", 3450, 3799, 925.0),
+    ("B12", 5010, 5179, 729.0),
+    ("B13", 5180, 5279, 746.0),
+    ("B14", 5280, 5379, 758.0),
+    ("B17", 5730, 5849, 734.0),
+    ("B20", 6150, 6449, 791.0),
+    ("B25", 8040, 8689, 1930.0),
+    ("B26", 8690, 9039, 859.0),
+    ("B28", 9210, 9659, 758.0),
+    ("B30", 9770, 9869, 2350.0),
+    ("B38", 37750, 38249, 2570.0),
+    ("B40", 38650, 39649, 2300.0),
+    ("B41", 39650, 41589, 2496.0),
+    ("B42", 41590, 43589, 3400.0),
+    ("B48", 55240, 56739, 3550.0),
+    ("B66", 66436, 67335, 2110.0),
+    ("B71", 68586, 68935, 617.0),
+)
+
+
+def earfcn_info(e):
+    """Return {'band': 'B..', 'mhz': float} for a 3GPP TS 36.101 DL EARFCN, or None."""
+    if e is None or isinstance(e, bool):
+        return None
+    if isinstance(e, float):
+        if not e.is_integer():
+            return None
+        val = int(e)
+    elif isinstance(e, int):
+        val = e
+    else:
+        try:
+            s = str(e).strip()
+            if not s:
+                return None
+            val = int(s, 10)
+        except (TypeError, ValueError):
+            return None
+    if val < 0:
+        return None
+    for band, lo, hi, f_low in EARFCN_DL_BANDS:
+        if lo <= val <= hi:
+            return {"band": band, "mhz": round(f_low + 0.1 * (val - lo), 1)}
     return None
+
+
+def earfcn_mhz(e):
+    info = earfcn_info(e)
+    return info["mhz"] if info is not None else None
 
 def mib_fp(mib):
     if not mib:
@@ -846,6 +897,7 @@ def field_bundle():
     t0 = now - mins * 60
     c = s2_db()
     mhz_map = {}
+    band_map = {}
     labels = {}
     for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
         if mhz:
@@ -871,25 +923,29 @@ def field_bundle():
             e = cell.get("earfcn")
             if pci is None or e is None:
                 continue
-            mhz = earfcn_mhz(e)
-            if mhz is None:
+            info = earfcn_info(e)
+            if info is None:
                 continue
+            mhz = info["mhz"]
+            band = info["band"]
             k = "L:%s:%s" % (pci, e)
             mhz_map[k] = mhz
-            labels.setdefault(k, "PCI " + str(pci))
+            band_map[k] = band
+            labels.setdefault(k, "PCI %s %s" % (pci, band))
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 rows.setdefault(k, {})[mi] = -45
             fp = mib_fp(cell.get("mib"))
             if fp:
                 if k in prev_fp and prev_fp[k] != fp:
-                    evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                    evts.append({"t": ts, "mhz": mhz, "band": band, "rule": "CELL_RECONFIG"})
                 prev_fp[k] = fp
     import re as _re
     for ts, kind, data in c.execute(
             "select ts,kind,data from events where ts>=? and kind in "
             "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
         mhz = None
+        band = None
         if data:
             m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
             if m:
@@ -897,18 +953,27 @@ def field_bundle():
             if mhz is None:
                 m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
                 if m2:
-                    mhz = earfcn_mhz(int(m2.group(1)))
+                    info = earfcn_info(int(m2.group(1)))
+                    if info is not None:
+                        mhz = info["mhz"]
+                        band = info["band"]
         if mhz is None:
             continue
-        evts.append({"t": ts, "mhz": mhz, "rule": kind})
+        ev = {"t": ts, "mhz": mhz, "rule": kind}
+        if band is not None:
+            ev["band"] = band
+        evts.append(ev)
     watch = [r[0] for r in c.execute("select key from watch")]
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
         row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+        entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+        if k in band_map:
+            entry["band"] = band_map[k]
+        keys_out.append(entry)
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}
@@ -919,8 +984,14 @@ def field_bundle():
         seen_sig[sig] = e["t"]
         dedup.append(e)
     evts = dedup[-400:]
+    evts_out = []
+    for e in evts:
+        item = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]}
+        if "band" in e:
+            item["band"] = e["band"]
+        evts_out.append(item)
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
+            "evts": evts_out,
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
