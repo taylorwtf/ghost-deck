@@ -207,7 +207,85 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertNotIn(self.token_file, body.decode("utf-8"))
         self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-    def test_unauthorized_remote_client_gets_403_on_map_and_ham(self):
+    def test_unauthenticated_remote_client_gets_401_on_map_and_ham(self):
+        for method, path in [
+            ("GET", "/map"),
+            ("GET", "/map/"),
+            ("GET", "/map/?kiosk=1"),
+            ("GET", "/map/apartment-map.js"),
+            ("GET", "/ham/api/states"),
+            ("POST", "/ham/api/services/light/turn_on"),
+        ]:
+            status, headers, body = self._request(
+                self.remote_srv.server_port,
+                method,
+                path,
+                body=b"{}" if method == "POST" else None,
+                headers={"X-Forwarded-For": "127.0.0.1"},
+                auth=False,
+            )
+            self.assertEqual(status, 401, f"Expected 401 for unauth remote {method} {path}, got {status}")
+            self.assertNotIn("Location", headers)
+            self.assertNotIn(self.marker_token.encode("utf-8"), body)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_authenticated_remote_client_with_deck_token_succeeds_when_kiosk_token_unset(self):
+        auth_variants = [
+            {"Authorization": f"Bearer {self.deck_token}"},
+            {"X-Deck-Token": self.deck_token},
+            {"Cookie": f"deck_token={self.deck_token}"},
+        ]
+        for hdrs in auth_variants:
+            status, headers, body = self._request(
+                self.remote_srv.server_port, "GET", "/map", headers=hdrs, auth=False
+            )
+            self.assertEqual(status, 302, f"Expected 302 on /map with {hdrs}, got {status}")
+            self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
+            self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+            status, headers, body = self._request(
+                self.remote_srv.server_port, "GET", "/map/?kiosk=1", headers=hdrs, auth=False
+            )
+            self.assertEqual(status, 200, f"Expected 200 on /map/?kiosk=1 with {hdrs}, got {status}")
+            self.assertIn(f'<meta name="deck-token" content="{self.deck_token}">'.encode("utf-8"), body)
+
+            status, _, body = self._request(
+                self.remote_srv.server_port, "GET", "/map/apartment-map.js", headers=hdrs, auth=False
+            )
+            self.assertEqual(status, 200)
+
+        # GET and POST /ham/ succeed and inject server-side HA token (never client Authorization)
+        status, _, _ = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/ham/api/states",
+            headers={"Authorization": f"Bearer {self.deck_token}"},
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+
+        payload = json.dumps({"entity_id": "light.living_room"}).encode("utf-8")
+        status, _, _ = self._request(
+            self.remote_srv.server_port,
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=payload,
+            headers={
+                "Authorization": f"Bearer {self.deck_token}",
+                "Content-Type": "application/json",
+            },
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 2)
+        for upstream in MockHAHandler.recorded_requests:
+            self.assertEqual(upstream["authorization"], f"Bearer {self.marker_token}")
+            self.assertNotIn(self.deck_token, upstream["authorization"])
+
+    def test_remote_client_with_kiosk_token_enforced_when_configured(self):
+        os.environ["DECK_KIOSK_TOKEN"] = "kiosk-secret-xyz"
+
+        # Valid deck_token but missing or wrong X-Deck-Kiosk-Token still rejected with 403
         for method, path in [
             ("GET", "/map"),
             ("GET", "/map/?kiosk=1"),
@@ -222,15 +300,10 @@ class TestHAProxySecurity(unittest.TestCase):
                 body=b"{}" if method == "POST" else None,
                 headers={"X-Forwarded-For": "127.0.0.1"},
             )
-            self.assertEqual(status, 403, f"Expected 403 for remote {method} {path}, got {status}")
+            self.assertEqual(status, 403, f"Expected 403 for remote {method} {path} without kiosk token, got {status}")
             self.assertNotIn("Location", headers)
             self.assertNotIn(self.marker_token.encode("utf-8"), body)
-        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-    def test_remote_client_with_valid_kiosk_token_is_authorized(self):
-        os.environ["DECK_KIOSK_TOKEN"] = "kiosk-secret-xyz"
-
-        # Wrong token still rejected
         status, _, _ = self._request(
             self.remote_srv.server_port,
             "GET",
@@ -238,8 +311,9 @@ class TestHAProxySecurity(unittest.TestCase):
             headers={"X-Deck-Kiosk-Token": "wrong-token"},
         )
         self.assertEqual(status, 403)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-        # Valid token succeeds and injects HA token server-side
+        # Valid kiosk token succeeds and injects HA token server-side
         status, _, _ = self._request(
             self.remote_srv.server_port,
             "GET",
@@ -253,7 +327,7 @@ class TestHAProxySecurity(unittest.TestCase):
             f"Bearer {self.marker_token}",
         )
 
-        # Valid token on /map redirects without HA token
+        # Valid kiosk token on /map redirects without HA token
         status, headers, _ = self._request(
             self.remote_srv.server_port,
             "GET",
@@ -263,6 +337,193 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
         self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+    def test_map_es56_fetch_wrapper_headers_and_401_auth_prompt(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const htmlSrc = fs.readFileSync(process.argv[1], "utf8");
+const m = htmlSrc.match(/<script>([\s\S]*?)<\/script>/);
+assert(m, "Could not locate <script> in map_es56.html");
+const scriptSrc = m[1];
+
+// Chrome 56 ES5 guardrail check
+assert(!/\b(let|const|async|await)\b/.test(scriptSrc), "ES56 script must not use let/const/async/await");
+assert(!/=>/.test(scriptSrc), "ES56 script must not use arrow functions");
+assert(!/\?\./.test(scriptSrc), "ES56 script must not use optional chaining");
+
+function makeEnv(metaToken, fetchImpl) {
+  const ss = {};
+  const ls = {};
+  const elements = {};
+  let reloads = 0;
+
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      id: "",
+      style: { cssText: "" },
+      value: "",
+      textContent: "",
+      disabled: false,
+      onclick: null,
+      onkeydown: null,
+      focus: function () {},
+      select: function () {},
+      set innerHTML(html) {
+        this._innerHTML = html;
+        if (html.indexOf("deckAuthInput") !== -1) {
+          elements["deckAuthInput"] = makeEl("input");
+          elements["deckAuthInput"].id = "deckAuthInput";
+        }
+        if (html.indexOf("deckAuthBtn") !== -1) {
+          elements["deckAuthBtn"] = makeEl("button");
+          elements["deckAuthBtn"].id = "deckAuthBtn";
+        }
+        if (html.indexOf("deckAuthErr") !== -1) {
+          elements["deckAuthErr"] = makeEl("div");
+          elements["deckAuthErr"].id = "deckAuthErr";
+        }
+      },
+      get innerHTML() { return this._innerHTML || ""; },
+    };
+  }
+
+  const document = {
+    cookie: "",
+    body: {
+      appendChild: function (el) {
+        if (el && el.id) elements[el.id] = el;
+      },
+    },
+    querySelector: function (sel) {
+      if (sel === 'meta[name="deck-token"]' && metaToken) {
+        return { getAttribute: function () { return metaToken; } };
+      }
+      return null;
+    },
+    getElementById: function (id) { return elements[id] || null; },
+    createElement: function (tag) { return makeEl(tag); },
+  };
+
+  const sandbox = {
+    document,
+    location: {
+      origin: "http://192.168.0.111:8400",
+      search: "?kiosk=1",
+      reload: function () { reloads += 1; },
+    },
+    sessionStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+      setItem: function (k, v) { ss[k] = String(v); },
+    },
+    localStorage: {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(ls, k) ? ls[k] : null; },
+      setItem: function (k, v) { ls[k] = String(v); },
+      removeItem: function (k) { delete ls[k]; },
+    },
+    Headers,
+    Blob,
+    URL: { createObjectURL: function () { return "blob:test"; } },
+    setTimeout: function (fn) { fn(); return 1; },
+    fetch: fetchImpl,
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(scriptSrc, sandbox);
+  return {
+    sandbox,
+    document,
+    elements,
+    ss,
+    getReloads: () => reloads,
+  };
+}
+
+(async () => {
+  // 1. With token present: preserves Headers instance, array pairs, and plain object headers
+  const calls1 = [];
+  const env1 = makeEnv("tok-valid-123", (input, init) => {
+    calls1.push({ input, init });
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
+  });
+
+  await env1.sandbox.window.fetch("/ham/api/states", { headers: new Headers({ "X-Custom": "yes" }) });
+  await env1.sandbox.window.fetch("/ham/api/services/light/turn_on", {
+    method: "POST",
+    headers: [["X-Pair", "pair-val"], ["Content-Type", "application/json"]],
+  });
+  await env1.sandbox.window.fetch("/ham/api/config", { headers: { "X-Plain": "plain-val" } });
+
+  // calls1[0] is apartment-map.js, calls1[1..3] are our fetches
+  const hHeaders = calls1[1].init.headers;
+  assert.strictEqual(hHeaders["x-custom"] || hHeaders["X-Custom"], "yes", "Headers instance value must be preserved");
+  assert.strictEqual(hHeaders["Authorization"], "Bearer tok-valid-123");
+  assert.strictEqual(hHeaders["X-Deck-Token"], "tok-valid-123");
+
+  const hArray = calls1[2].init.headers;
+  assert.strictEqual(hArray["X-Pair"], "pair-val", "Array pair header must be preserved");
+  assert.strictEqual(hArray["Content-Type"], "application/json");
+  assert.strictEqual(hArray["Authorization"], "Bearer tok-valid-123");
+  assert.strictEqual(hArray["X-Deck-Token"], "tok-valid-123");
+
+  const hObj = calls1[3].init.headers;
+  assert.strictEqual(hObj["X-Plain"], "plain-val", "Plain object header must be preserved");
+  assert.strictEqual(hObj["Authorization"], "Bearer tok-valid-123");
+  assert.strictEqual(hObj["X-Deck-Token"], "tok-valid-123");
+
+  // 2. Without initial token: fetch wrapper is still installed, 401 opens auth prompt,
+  //    mistyped token is rejected inline without reload, valid token validates + sets cookie + reloads.
+  const origCalls2 = [];
+  const baseFetch2 = (input, init) => {
+    origCalls2.push({ input, init });
+    const hdrs = (init && init.headers) || {};
+    const tok = hdrs["X-Deck-Token"] || "";
+    if (tok === "good-token-999") {
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
+    }
+    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+  };
+  const env2 = makeEnv("", baseFetch2);
+  assert.notStrictEqual(env2.sandbox.window.fetch, baseFetch2, "window.fetch must be wrapped even when no token is present");
+
+  await new Promise((r) => setImmediate(r));
+  assert(env2.elements["deckAuthOverlay"], "401 response must open deckAuthOverlay");
+  assert.strictEqual(env2.getReloads(), 0, "Must not reload on 401");
+
+  // Submit mistyped token -> rejected inline, no reload
+  env2.elements["deckAuthInput"].value = "bad-token";
+  env2.elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(env2.getReloads(), 0, "Mistyped token must not reload");
+  assert(env2.elements["deckAuthErr"].textContent.includes("401"), "Mistyped token must show inline 401 error");
+  assert.strictEqual(env2.document.cookie, "", "Mistyped token must not set cookie");
+
+  // Submit valid token -> validated against server, sets cookie, reloads
+  env2.elements["deckAuthInput"].value = "good-token-999";
+  env2.elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(env2.getReloads(), 1, "Valid token must reload after server verification");
+  assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
+  assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
+  assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "map_es56.html")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node map_es56 test failed:\n{proc.stdout}\n{proc.stderr}")
 
     def test_rest_bridge_proxy_mode_clears_stale_token_and_omits_auth_header(self):
         node = shutil.which("node")
@@ -343,8 +604,8 @@ setImmediate(() => {
   assert.strictEqual(bridge.token, null, "Proxy mode must not hold a bearer token");
   assert.strictEqual(autoAuthFetched, false, "Proxy mode must not call autoAuth()");
   assert.strictEqual(wsCreated, false, "Proxy mode must not open unauthenticated WebSocket");
-  assert.strictEqual(fetchCalls.length, 1, "Should fetch /api/states once");
-  assert.strictEqual(fetchCalls[0].url, "http://127.0.0.1:8400/ham/api/states");
+  assert.strictEqual(fetchCalls.length, 1, "Should fetch /api/states?scope=map once");
+  assert.strictEqual(fetchCalls[0].url, "http://127.0.0.1:8400/ham/api/states?scope=map");
   assert.strictEqual(fetchCalls[0].opts.headers.Authorization, undefined, "Must not send Authorization header to proxy");
   assert.strictEqual(statesReceived.length, 1, "States should be populated from proxy");
   assert.ok(connStatuses.includes("live"), "Connection status should reach live");

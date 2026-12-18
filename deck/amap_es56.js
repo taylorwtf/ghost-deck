@@ -33,6 +33,23 @@ var __spreadValues = (a, b) => {
 };
 const SVGNS = "http://www.w3.org/2000/svg";
 const $ = (s) => document.querySelector(s);
+const escHtml = (v) => (v == null ? "" : String(v)).replace(/[&<>"']/g, (ch) => ({
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;"
+}[ch]));
+const safeImageUrl = (u) => {
+  if (typeof u !== "string") return null;
+  const s = u.trim();
+  if (!s || /[\x00-\x1f\x7f]/.test(s)) return null;
+  if (/^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=+-]+)*,/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(s)) return s;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
+  return null;
+};
 const P = {
   bg: "#05070B",
   stage: "#0B1220",
@@ -202,7 +219,7 @@ const ICON = {
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
- font:13px/1.45 ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;letter-spacing:.02em;
+ font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}
@@ -586,6 +603,8 @@ class MapCore {
     this.kiosk = !!opts.kiosk;
     this.EDIT = false;
     this.states = {};
+    this._prevSigs = null;
+    this._roomEls = {};
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -667,8 +686,17 @@ class MapCore {
     this._vState = "offline";
     const b = this.el("#bHermes");
     if (!b) return;
-    const art = localStorage.getItem("amap_icon");
-    b.querySelector(".hico").innerHTML = art ? '<img src="' + art + '" alt="">' : "\u25C7";
+    const hico = b.querySelector(".hico");
+    const safeArt = safeImageUrl(localStorage.getItem("amap_icon"));
+    hico.textContent = "";
+    if (safeArt) {
+      const img = document.createElement("img");
+      img.src = safeArt;
+      img.alt = "";
+      hico.appendChild(img);
+    } else {
+      hico.textContent = "\u25C7";
+    }
     b.onclick = () => fetch(
       this.voiceUrl + "/hold",
       { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
@@ -704,14 +732,94 @@ class MapCore {
     this.paintChips();
   }
   /* ---------- state ---------- */
+  _stateSig(id, s) {
+    if (!s) return "";
+    const a = s.attributes || {};
+    if (id === "sun.sun" || id === "sensor.sun_next_dusk" || id === "todo.shopping_list" || id.startsWith("person.")) {
+      return String(s.state || "");
+    }
+    if (id === "weather.home") {
+      return [
+        s.state || "",
+        a.temperature != null ? a.temperature : "",
+        a.temperature_unit || "",
+        a.humidity != null ? a.humidity : "",
+        a.wind_speed != null ? a.wind_speed : "",
+        a.wind_speed_unit || ""
+      ].join("|");
+    }
+    if (id.startsWith("light.") || id.startsWith("switch.")) {
+      return JSON.stringify([
+        s.state || "",
+        a.friendly_name || "",
+        a.brightness != null ? a.brightness : null,
+        a.color_temp_kelvin != null ? a.color_temp_kelvin : null,
+        a.color_temp != null ? a.color_temp : null,
+        a.supported_color_modes || null,
+        a.hs_color || null,
+        a.rgb_color || null,
+        a.hs || null,
+        a.reachable !== undefined ? a.reachable : null,
+        a.available !== undefined ? a.available : null,
+        a.suggested_area || "",
+        a.area_id || ""
+      ]);
+    }
+    return null;
+  }
+  _syncStateSig(id) {
+    if (!this._prevSigs || !id) return;
+    const sig = this._stateSig(id, this.states[id]);
+    if (sig !== null) this._prevSigs[id] = sig;
+  }
   setStates(states) {
+    const prevSigs = this._prevSigs;
+    const firstLoad = !prevSigs;
+    const nextSigs = {};
+    const keys = Object.keys(states || {});
+    for (let i = 0; i < keys.length; i++) {
+      const id = keys[i];
+      const sig = this._stateSig(id, states[id]);
+      if (sig !== null) nextSigs[id] = sig;
+    }
+    let lightsChanged = firstLoad;
+    let chipsChanged = firstLoad;
+    let sunChanged = firstLoad;
+    if (!firstLoad) {
+      const allKeys = {};
+      const prevKeys = Object.keys(prevSigs);
+      for (let i = 0; i < prevKeys.length; i++) allKeys[prevKeys[i]] = true;
+      const nextKeys = Object.keys(nextSigs);
+      for (let i = 0; i < nextKeys.length; i++) allKeys[nextKeys[i]] = true;
+      const union = Object.keys(allKeys);
+      for (let i = 0; i < union.length; i++) {
+        const id = union[i];
+        if (prevSigs[id] === nextSigs[id]) continue;
+        if (id === "sun.sun") sunChanged = true;
+        else if (id.startsWith("light.") || id.startsWith("switch.")) lightsChanged = true;
+        else chipsChanged = true;
+      }
+    }
     this.states = states;
     this.statesLoaded = true;
-    this.mergeEntities();
-    const sun = this.states["sun.sun"];
-    if (sun) this.setDay(sun.state === "above_horizon");
+    this._prevSigs = nextSigs;
+    if (lightsChanged) {
+      this.mergeEntities();
+    }
+    if (sunChanged) {
+      const sun = this.states["sun.sun"];
+      if (sun) this.setDay(sun.state === "above_horizon");
+    }
     if (this._animsPending) this.restoreAnims();
-    this.paint();
+    if (!firstLoad && !lightsChanged && !chipsChanged) return;
+    if (lightsChanged) {
+      this.paintLamps();
+      this.paintRoomsDynamic();
+      this.paintTray();
+      this.paintChips();
+    } else if (chipsChanged) {
+      this.paintChips();
+    }
   }
   /* a lamp the backend has never reported cannot be commanded — mass actions skip it
      (positions stay on the map so nothing is lost if the entity comes back) */
@@ -1111,17 +1219,24 @@ class MapCore {
     return n;
   }
   paint() {
+    this.paintStatic();
+    this.paintDynamic();
+  }
+  paintStatic() {
     this.paintGrid();
-    this.paintRooms();
+    this.paintRoomsStatic();
     this.paintFurn();
     this.paintDoors();
+    this.paintScenes();
+  }
+  paintDynamic() {
+    this.paintRoomsDynamic();
     this.paintLamps();
     this.paintTray();
-    this.paintScenes();
     this.paintChips();
   }
   roomColor(r) {
-    return P.rooms[r.id] || "#3E5468";
+    return r && __hasOwnProp.call(P.rooms, r.id) ? P.rooms[r.id] : "#3E5468";
   }
   /* brightness-weighted RGB mean of what a room's lamps actually emit — drives the GI
      bounce fill and nothing else. Cheap: called once per room per paint. */
@@ -1176,12 +1291,17 @@ class MapCore {
     });
   }
   paintRooms() {
+    this.paintRoomsStatic();
+    this.paintRoomsDynamic();
+  }
+  paintRoomsStatic() {
     const g = this.gRooms;
     const ae = document.activeElement;
     const focusRoom = ae && g.contains(ae) && ae.getAttribute ? ae.getAttribute("data-room") : null;
     g.innerHTML = "";
+    this._roomEls = {};
     Array.from(this.gDefs.childNodes).forEach((n) => {
-      if (n.id.startsWith("clip-")) this.gDefs.removeChild(n);
+      if (n.id && n.id.startsWith("clip-")) this.gDefs.removeChild(n);
     });
     this.L.rooms.forEach((r) => {
       const cp = this.el0("clipPath", { id: "clip-" + r.id });
@@ -1189,45 +1309,32 @@ class MapCore {
       this.gDefs.appendChild(cp);
     });
     this.L.rooms.forEach((r) => {
-      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
-      const unreach = tot.filter((l) => this.unreachable(l.e));
       const pts = r.p.map((p) => p.join(",")).join(" ");
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-      const roomAria = r.name + ", " + (
-        tot.length === 0 ? "no lights" :
-        lit.length ? lit.length + " of " + tot.length + " lights on, " + avg + "%" :
-        unreach.length && unreach.length === tot.length ? tot.length + " lights unreachable" :
-        "0 of " + tot.length + " lights on"
-      );
       const poly = this.el0("polygon", {
         points: pts,
-        class: "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : ""),
+        class: "room" + (this.EDIT && this.selected === r.id ? " sel" : ""),
         fill: this.roomColor(r),
         stroke: this.roomColor(r),
         "data-room": r.id,
         tabindex: "0",
         role: "button",
-        "aria-label": roomAria
+        "aria-label": r.name
       });
       g.appendChild(poly);
       g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
-      const gi = lit.length ? this.roomBlend(r.id) : null;
-      if (gi) {
-        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
-        g.appendChild(this.el0("polygon", {
-          points: pts,
-          class: "gi",
-          fill: gi,
-          opacity: (0.05 + 0.1 * avgB).toFixed(3)
-        }));
-      }
+      const gi = this.el0("polygon", {
+        points: pts,
+        class: "gi",
+        display: "none"
+      });
+      g.appendChild(gi);
       const c = this.centroid(r.p);
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab" + (lit.length ? " lit" : ""), "text-anchor": "middle", "aria-hidden": "true" });
+      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab", "text-anchor": "middle", "aria-hidden": "true" });
       t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat" + (lit.length ? " lit" : ""), "text-anchor": "middle", "aria-hidden": "true" });
-      s.textContent = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat", "text-anchor": "middle", "aria-hidden": "true" });
       g.appendChild(t);
       g.appendChild(s);
+      this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
     });
     if (focusRoom) {
       const match = g.querySelector('polygon[data-room="' + window.CSS.escape(focusRoom) + '"]');
@@ -1248,6 +1355,47 @@ class MapCore {
     } else {
       this.gEdit.innerHTML = "";
     }
+  }
+  paintRoomsDynamic() {
+    if (!this._roomEls) this._roomEls = {};
+    for (let i = 0; i < this.L.rooms.length; i++) {
+      if (!this._roomEls[this.L.rooms[i].id]) {
+        this.paintRoomsStatic();
+        break;
+      }
+    }
+    this.L.rooms.forEach((r) => {
+      const els = this._roomEls[r.id];
+      if (!els) return;
+      const tot = this.roomLights(r.id), lit = tot.filter((l) => this.isOn(l.e));
+      const unreach = tot.filter((l) => this.unreachable(l.e));
+      const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
+      if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
+      const gi = lit.length ? this.roomBlend(r.id) : null;
+      if (gi) {
+        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
+        const op = (0.05 + 0.1 * avgB).toFixed(3);
+        if (els.gi.getAttribute("fill") !== gi) els.gi.setAttribute("fill", gi);
+        if (els.gi.getAttribute("opacity") !== op) els.gi.setAttribute("opacity", op);
+        if (els.gi.getAttribute("display") !== null) els.gi.removeAttribute("display");
+      } else {
+        if (els.gi.getAttribute("display") !== "none") els.gi.setAttribute("display", "none");
+      }
+      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
+      const roomAria = r.name + ", " + (
+        tot.length === 0 ? "no lights" :
+        lit.length ? lit.length + " of " + tot.length + " lights on, " + avg + "%" :
+        unreach.length && unreach.length === tot.length ? tot.length + " lights unreachable" :
+        "0 of " + tot.length + " lights on"
+      );
+      if (els.poly.getAttribute("aria-label") !== roomAria) els.poly.setAttribute("aria-label", roomAria);
+      const labCls = "roomlab" + (lit.length ? " lit" : "");
+      if (els.lab.getAttribute("class") !== labCls) els.lab.setAttribute("class", labCls);
+      const statCls = "roomstat" + (lit.length ? " lit" : "");
+      if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
+      const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+    });
   }
   paintFurn() {
     const g = this.gFurn;
@@ -1391,8 +1539,9 @@ class MapCore {
     }
   }
   paintEntity(e) {
+    this._syncStateSig(e);
     this.paintLamps();
-    this.paintRooms();
+    this.paintRoomsDynamic();
   }
   paintTray() {
     if (this.EDIT) return this.buildTrayEdit();
@@ -1423,7 +1572,33 @@ class MapCore {
         d.className = "item";
         d.dataset.light = l.e;
         d.setAttribute("aria-label", ariaTxt);
-        d.innerHTML = `<span class="sw ${on ? "on" : ""}" aria-hidden="true"${on ? ` style="background:${c || P.lamp};box-shadow:0 0 9px ${c || P.lamp}"` : ""}></span><span class="nm">${escAttr(nm)}</span> <span class="sub" style="${ur ? "color:" + P.lamp : ""}">${visibleSub}</span>` + (on ? `<span class="lvl" aria-hidden="true" style="width:${b}%;background:${c || P.lamp}"></span>` : "");
+        const sw = document.createElement("span");
+        sw.className = "sw" + (on ? " on" : "");
+        sw.setAttribute("aria-hidden", "true");
+        if (on) {
+          const col = c || P.lamp;
+          sw.style.background = col;
+          sw.style.boxShadow = "0 0 9px " + col;
+        }
+        const nmEl = document.createElement("span");
+        nmEl.className = "nm";
+        nmEl.textContent = nm;
+        const sub = document.createElement("span");
+        sub.className = "sub";
+        if (ur) sub.style.color = P.lamp;
+        sub.textContent = visibleSub;
+        d.appendChild(sw);
+        d.appendChild(nmEl);
+        d.appendChild(document.createTextNode(" "));
+        d.appendChild(sub);
+        if (on) {
+          const lvl = document.createElement("span");
+          lvl.className = "lvl";
+          lvl.setAttribute("aria-hidden", "true");
+          lvl.style.width = b + "%";
+          lvl.style.background = c || P.lamp;
+          d.appendChild(lvl);
+        }
         tray.appendChild(d);
       });
     });
@@ -1439,7 +1614,10 @@ class MapCore {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "scene";
-      b.innerHTML = (sc.name === "Goodnight" ? ICON.moon : ICON.film) + "<span>" + escAttr(sc.name) + "</span>";
+      b.innerHTML = sc.name === "Goodnight" ? ICON.moon : ICON.film;
+      const lbl = document.createElement("span");
+      lbl.textContent = sc.name == null ? "" : String(sc.name);
+      b.appendChild(lbl);
       b.onclick = () => this.runScene(sc);
       box.appendChild(b);
     });
@@ -1452,30 +1630,53 @@ class MapCore {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
   paintChips() {
-    if (!this.el("#chips")) return;
-    const out = [];
-    out.push(`<span class="clk">${this.clockText || ""}</span>`);
+    const chips = this.el("#chips");
+    if (!chips) return;
+    chips.textContent = "";
+    const addChip = (cls, parts) => {
+      const sp = document.createElement("span");
+      if (cls) sp.className = cls;
+      parts.forEach((p) => {
+        if (typeof p === "string") {
+          sp.appendChild(document.createTextNode(p));
+        } else if (p && p.b != null) {
+          const b = document.createElement("b");
+          b.textContent = String(p.b);
+          sp.appendChild(b);
+        }
+      });
+      chips.appendChild(sp);
+    };
+    addChip("clk", [this.clockText || ""]);
     const w = this.states["weather.home"];
     if (w && w.state && !w.state.startsWith("unavailable")) {
       const a = w.attributes || {};
-      const bits = [`${w.state} <b>${Math.round(a.temperature)}${a.temperature_unit || ""}</b>`];
-      if (a.humidity != null) bits.push(`hm <b>${Math.round(a.humidity)}%</b>`);
-      if (a.wind_speed != null) bits.push(`wind <b>${Math.round(a.wind_speed)}${a.wind_speed_unit || ""}</b>`);
-      out.push(`<span>${bits.join(" \xB7 ")}</span>`);
+      const parts = [String(w.state) + " ", { b: Math.round(a.temperature) + (a.temperature_unit || "") }];
+      if (a.humidity != null) parts.push(" \xB7 hm ", { b: Math.round(a.humidity) + "%" });
+      if (a.wind_speed != null) parts.push(" \xB7 wind ", { b: Math.round(a.wind_speed) + (a.wind_speed_unit || "") });
+      addChip("", parts);
     }
     const dusk = this.hmOf("sensor.sun_next_dusk");
-    if (dusk) out.push(`<span>dusk <b>${dusk}</b></span>`);
+    if (dusk) addChip("", ["dusk ", { b: dusk }]);
     const list = this.states["todo.shopping_list"];
     if (list && /^\d+$/.test(list.state) && list.state !== "0")
-      out.push(`<span>list <b>${list.state}</b></span>`);
+      addChip("", ["list ", { b: list.state }]);
     const home = Object.keys(this.states).filter((k) => k.startsWith("person.")).filter((k) => this.states[k].state === "home").length;
-    if (home) out.push(`<span><b>${home}</b> home</span>`);
+    if (home) addChip("", [{ b: home }, " home"]);
     const on = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e)).length;
-    out.push(`<span><b>${on}</b>/${this.L.lights.length} lights</span>`);
+    addChip("", [{ b: on }, "/" + this.L.lights.length + " lights"]);
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-    if (ur) out.push(`<span class="warn">${ur} no link</span>`);
-    if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
-    this.el("#chips").innerHTML = out.join("");
+    if (ur) addChip("warn", [ur + " no link"]);
+    if (this.connWarn) addChip("warn", [this.connLabel == null ? "" : String(this.connLabel)]);
+  }
+  setHint(boldText, boldColor, restText) {
+    const hint = this.el("#hint");
+    hint.textContent = "";
+    const b = document.createElement("b");
+    b.style.color = boldColor;
+    b.textContent = boldText == null ? "" : String(boldText);
+    hint.appendChild(b);
+    hint.appendChild(document.createTextNode(restText == null ? "" : String(restText)));
   }
   toast(t, bad) {
     const e = this.el("#toast");
@@ -1574,7 +1775,7 @@ class MapCore {
         l.y = Math.round(w.y / g) * g;
         this.paintLamps();
         const r = this.roomAt(l.x, l.y);
-        this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(a.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+        this.setHint(this.nameFor(a.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         return;
       }
       if (a.mode === "bright") {
@@ -1781,7 +1982,7 @@ class MapCore {
     ct.textContent = x + ", " + y;
     gg.appendChild(ct);
     this.paint();
-    this.el("#hint").innerHTML = `<b style="color:${P.ui}">${x}, ${y}</b> \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform");
+    this.setHint(`${x}, ${y}`, P.ui, ` \xB7 grid ${g} \xB7 ` + (a.refs.length > 1 ? a.refs.length + " rooms share this corner" : "1 room") + (anyRect ? " \xB7 rectangle locked" : " \xB7 freeform"));
   }
   refLimits(refs, touched, g) {
     let x0 = -100, x1 = 1400, y0 = -100, y1 = 940;
@@ -1823,13 +2024,13 @@ class MapCore {
     const C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
     arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.el("#hint").innerHTML = `<b style="color:${P.lamp}">${this.nameFor(e)} ${pct}%</b> \xB7 release to apply`;
+    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
   }
   endRing(e) {
     const pct = this.ringPct;
     this.ringOn = false;
     this.ringPct = null;
-    this.paint();
+    this.paintLamps();
     this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
     if (pct == null) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
@@ -1871,12 +2072,12 @@ class MapCore {
     const lampName = this.nameFor(e);
     s.setAttribute("aria-label", lampName + " controls");
     s.setAttribute("aria-hidden", "false");
-    s.innerHTML = `<div class="hd"><b>${escAttr(lampName)}</b><span>${escAttr(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
+    s.innerHTML = `<div class="hd"><b>${escHtml(lampName)}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
       <div class="bar" id="barB" role="slider" tabindex="0" aria-label="Brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bNow}" aria-valuetext="${on ? b + "%" : "Off"}"><div class="cap">Brightness</div><div class="fill" style="width:${bNow}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
       ${this.canTemp(e) ? `<div class="bar" id="barK" role="slider" tabindex="0" aria-label="Color temperature" aria-valuemin="2000" aria-valuemax="6535" aria-valuenow="${kNow}" aria-valuetext="${kNow}K" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" role="slider" tabindex="0" aria-label="Hue" aria-valuemin="0" aria-valuemax="360" aria-valuenow="${hNow}" aria-valuetext="${hNow}\xB0" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${hNow}\xB0</div></div>
       <div class="bar sat" id="barS" role="slider" tabindex="0" aria-label="Saturation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${sNow}" aria-valuetext="${sNow}%" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${sNow}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<button type="button" class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" aria-pressed="false" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${escAttr(w.n)}</button>`).join("")}</div>` : ""}
+      <div class="swatches">${SWATCHES.map((w) => `<button type="button" class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" aria-pressed="false" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${escHtml(w.n)}</button>`).join("")}</div>` : ""}
       <div class="row">
         <button type="button" data-act="on">On</button><button type="button" data-act="off">Off</button>
         <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
@@ -1922,14 +2123,14 @@ class MapCore {
     const s = this.el("#sheet");
     s.setAttribute("aria-label", r.name + " controls");
     s.setAttribute("aria-hidden", "false");
-    s.innerHTML = `<div class="hd"><b>${escAttr(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR" role="slider" tabindex="0" aria-label="${escAttr(r.name)} brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${avg}" aria-valuetext="${avg}%"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
+    s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
+      <div class="bar" id="barR" role="slider" tabindex="0" aria-label="${escHtml(r.name)} brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${avg}" aria-valuetext="${avg}%"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
         <button type="button" data-act="on">All on</button><button type="button" data-act="off">All off</button>
         <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
         <button type="button" data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
-        ${ls.map((l) => escAttr(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+        ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
     this.bindBar(
       "#barR",
@@ -2220,7 +2421,7 @@ class MapCore {
           l.y = Math.round(w.y / this.grid()) * this.grid();
           this.paintLamps();
           const r = this.roomAt(l.x, l.y);
-          this.el("#hint").innerHTML = `<b style="color:${P.ui}">${this.nameFor(l.e)}</b> ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced");
+          this.setHint(this.nameFor(l.e), P.ui, ` ${l.x}, ${l.y} \xB7 ` + (r ? r.name : "outside every room \u2014 will show as unplaced"));
         }
       };
       const up = () => {
@@ -2252,21 +2453,38 @@ class MapCore {
     this.L.rooms.forEach((r) => {
       const d = document.createElement("div");
       d.className = "item";
-      const safeName = escAttr(r.name);
-      d.innerHTML = `<span class="sw" aria-hidden="true" style="background:${this.roomColor(r)}"></span>
-        <input aria-label="Room name for ${safeName}" style="flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit" value="${safeName}">
-        <button type="button" data-del="${escAttr(r.id)}" aria-label="Delete room ${safeName}" title="Delete room"><span aria-hidden="true">\u2715</span></button>`;
-      d.querySelector("input").addEventListener("change", (ev) => {
+      const roomNameStr = r.name == null ? "" : String(r.name);
+      const sw = document.createElement("span");
+      sw.className = "sw";
+      sw.setAttribute("aria-hidden", "true");
+      sw.style.background = this.roomColor(r);
+      const inp = document.createElement("input");
+      inp.setAttribute("aria-label", "Room name for " + roomNameStr);
+      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
+      inp.value = roomNameStr;
+      inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
         this.paint();
       });
-      d.querySelector("[data-del]").addEventListener("click", () => {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.setAttribute("data-del", r.id == null ? "" : String(r.id));
+      del.setAttribute("aria-label", "Delete room " + roomNameStr);
+      del.title = "Delete room";
+      const delX = document.createElement("span");
+      delX.setAttribute("aria-hidden", "true");
+      delX.textContent = "\u2715";
+      del.appendChild(delX);
+      del.addEventListener("click", () => {
         this.pushUndo();
         this.L.rooms = this.L.rooms.filter((x) => x.id !== r.id);
         this.save();
         this.paint();
       });
+      d.appendChild(sw);
+      d.appendChild(inp);
+      d.appendChild(del);
       tray.appendChild(d);
     });
     const groups = {};
@@ -2288,14 +2506,31 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
-        const safeLampName = escAttr(this.nameFor(l.e));
-        d.innerHTML = `<span class="sw ${this.isOn(l.e) ? "on" : ""}" aria-hidden="true"></span><span class="nm">${safeLampName}</span><button type="button" data-rm="${escAttr(l.e)}" aria-label="Remove ${safeLampName} from map" title="Remove from map"><span aria-hidden="true">\u2715</span></button>`;
-        d.querySelector("[data-rm]").onclick = () => {
+        const lampName = this.nameFor(l.e);
+        const sw = document.createElement("span");
+        sw.className = "sw" + (this.isOn(l.e) ? " on" : "");
+        sw.setAttribute("aria-hidden", "true");
+        const nm = document.createElement("span");
+        nm.className = "nm";
+        nm.textContent = lampName;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
+        rm.setAttribute("aria-label", "Remove " + lampName + " from map");
+        rm.title = "Remove from map";
+        const rmX = document.createElement("span");
+        rmX.setAttribute("aria-hidden", "true");
+        rmX.textContent = "\u2715";
+        rm.appendChild(rmX);
+        rm.onclick = () => {
           this.pushUndo();
           this.L.lights = this.L.lights.filter((x) => x.e !== l.e);
           this.save();
           this.paint();
         };
+        d.appendChild(sw);
+        d.appendChild(nm);
+        d.appendChild(rm);
         tray.appendChild(d);
       });
     });
@@ -2357,6 +2592,9 @@ class RestBridge {
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this._etag = null;
+    this._polling = false;
+    this._visBound = false;
     this.init();
   }
   static tokenFromSession() {
@@ -2412,17 +2650,54 @@ class RestBridge {
     if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
     return r.json();
   }
+  statesPath() {
+    return this.isProxyBase() ? "/api/states?scope=map" : "/api/states";
+  }
+  async fetchStates(useEtag) {
+    const headers = { "Content-Type": "application/json" };
+    if (this.token && !this.isProxyBase()) {
+      headers.Authorization = "Bearer " + this.token;
+    }
+    if (useEtag && this._etag) {
+      headers["If-None-Match"] = this._etag;
+    }
+    const path = this.statesPath();
+    const r = await fetch(this.base + path, { headers });
+    if (r.status === 304) {
+      if (r.headers && typeof r.headers.get === "function") {
+        const et = r.headers.get("ETag") || r.headers.get("etag");
+        if (et) this._etag = et;
+      }
+      return null;
+    }
+    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (r.headers && typeof r.headers.get === "function") {
+      const et = r.headers.get("ETag") || r.headers.get("etag");
+      if (et) this._etag = et;
+    }
+    return r.json();
+  }
   async connect() {
     this.core.setConn("connecting\u2026");
+    this._etag = null;
     try {
-      const st = await this.api("/api/states");
+      const st = await this.fetchStates(false);
       const map = {};
-      st.forEach((s) => map[s.entity_id] = s);
+      if (st) st.forEach((s) => map[s.entity_id] = s);
       this.sim = false;
       this.core.setConn("live");
       this.core.setStates(map);
       clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
+      if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
+        this._visBound = true;
+        this._onVis = () => {
+          if (typeof document !== "undefined" && !document.hidden) {
+            this.poll();
+          }
+        };
+        document.addEventListener("visibilitychange", this._onVis);
+      }
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
@@ -2480,13 +2755,20 @@ class RestBridge {
   }
   async poll() {
     if (this.sim) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._polling) return;
+    this._polling = true;
     try {
-      const st = await this.api("/api/states");
-      const map = {};
-      st.forEach((s) => map[s.entity_id] = s);
-      this.core.setStates(map);
+      const st = await this.fetchStates(true);
+      if (st !== null) {
+        const map = {};
+        st.forEach((s) => map[s.entity_id] = s);
+        this.core.setStates(map);
+      }
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+    } finally {
+      this._polling = false;
     }
   }
   async refresh(eid) {
@@ -2494,7 +2776,7 @@ class RestBridge {
       const s = await this.api("/api/states/" + eid);
       this.core.states[eid] = s;
     } catch (e) {
-      const st = await this.api("/api/states");
+      const st = await this.api(this.statesPath());
       this.core.states = {};
       st.forEach((s) => this.core.states[s.entity_id] = s);
     }
