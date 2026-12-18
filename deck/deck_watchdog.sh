@@ -202,6 +202,27 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+# Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks.
+check_wifi_motion_lab_target() {
+  _lab_script="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_lab_script" ]; then
+    TRUST_ERR="empty lab script path"
+    return 1
+  fi
+
+  _lab_dir=$(dirname "$_lab_script")
+  _deck_dir=$(dirname "$_lab_dir")
+  if ! verify_trusted_dir "$_deck_dir" "$_expected_uid"; then
+    TRUST_ERR="deck $TRUST_ERR"
+    return 1
+  fi
+
+  verify_trusted_script "$_lab_script" "$_expected_uid"
+}
+
 main_loop() {
   prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
 
@@ -221,6 +242,25 @@ main_loop() {
         fi
       fi
     done
+
+    # Optional lab daemon supervision: enabled only when explicitly opted in
+    # via DECK_ENABLE_WIFI_MOTION_LAB=1 or a trusted root-owned flag file.
+    _lab_enable_flag="$DECK/lab/.enable_wifi_motion_lab"
+    if [ "${DECK_ENABLE_WIFI_MOTION_LAB:-0}" = "1" ] || verify_trusted_script "$_lab_enable_flag" 0; then
+      if ! pgrep -f "wifi_motion_lab.py" >/dev/null 2>&1; then
+        _lab_script="$DECK/lab/wifi_motion_lab.py"
+        if check_wifi_motion_lab_target "$_lab_script" 0; then
+          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+            setsid /usr/bin/python3 -u "$_lab_script" >> "$LOG" 2>&1 </dev/null &
+          else
+            setsid /usr/bin/python3 -u "$_lab_script" >/dev/null 2>&1 </dev/null &
+          fi
+          log_msg "[SUP] relaunched wifi_motion_lab pid=$!"
+        else
+          log_msg "[SUP] REFUSED $_lab_script: $TRUST_ERR"
+        fi
+      fi
+    fi
 
     if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
       _ble_script="$DECK/ble_poll.sh"
