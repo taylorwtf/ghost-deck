@@ -158,10 +158,11 @@ def rd(p, default=None):
 
 def cpu_snapshot():
     cores = []
-    for line in open("/proc/stat"):
-        if line.startswith("cpu"):
-            f = list(map(int, line.split()[1:]))
-            cores.append((line.split()[0], f[3] + f[4], sum(f)))   # idle+iowait, total
+    with open("/proc/stat") as fh:
+        for line in fh:
+            if line.startswith("cpu"):
+                f = list(map(int, line.split()[1:]))
+                cores.append((line.split()[0], f[3] + f[4], sum(f)))   # idle+iowait, total
     return cores
 
 def thermal_zones():
@@ -238,10 +239,24 @@ def sshd_up():
 PREV = {"cores": cpu_snapshot()}
 
 ACKS_FILE = "/data/local/acks.json"
+ALERTS_FILE = "/data/local/alerts.jsonl"
+ACTLOG_FILE = "/data/local/actlog.jsonl"
+LOG_STREAMS = {
+    "gnss": "/data/local/gnss.jsonl",
+    "modem": "/data/local/modem.jsonl",
+    "sensors": "/data/local/sensors.jsonl",
+    "talk": "/data/local/talk.jsonl",
+    "actlog": "/data/local/actlog.jsonl",
+    "alerts": "/data/local/alerts.jsonl",
+}
+RF_ALERT_SOURCES = ("watchdog", "watch", "wifi")
 
 def acks_get():
-    try: return json.loads(open(ACKS_FILE).read())
-    except Exception: return {}
+    try:
+        with open(ACKS_FILE) as f:
+            return json.loads(f.read())
+    except Exception:
+        return {}
 
 def vault(n=40):
     out = []
@@ -268,16 +283,69 @@ def vault_verify(name, expect):
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
+def _alert_sort_key(item):
+    ts = item.get("ts")
+    if isinstance(ts, (int, float)):
+        return (0, float(ts), "")
+    if isinstance(ts, str):
+        try:
+            return (0, float(ts), ts)
+        except ValueError:
+            return (1, 0.0, ts)
+    return (2, 0.0, "")
+
+
 def alerts_export():
     out = {"alerts": [], "acks": acks_get()}
     try:
-        for line in open("/data/local/alerts.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: out["alerts"].append(json.loads(line))
-            except Exception: pass
+        with open(ALERTS_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    raw = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                entry = dict(raw)
+                entry.setdefault("ts", 0)
+                entry.setdefault("source", "alerts.jsonl")
+                if "type" not in entry:
+                    entry["type"] = raw.get("kind", "")
+                if "detail" not in entry:
+                    entry["detail"] = raw.get("data", "")
+                out["alerts"].append(entry)
     except Exception:
         pass
+    conn = None
+    try:
+        conn = s2_db()
+        placeholders = ",".join("?" for _ in RF_ALERT_SOURCES)
+        rows = conn.execute(
+            f"SELECT ts, src, kind, data FROM events WHERE src IN ({placeholders}) ORDER BY ts",
+            RF_ALERT_SOURCES,
+        ).fetchall()
+        for ts, src, kind, data in rows:
+            out["alerts"].append({
+                "ts": ts,
+                "source": src,
+                "type": kind,
+                "detail": data,
+                "src": src,
+                "kind": kind,
+                "data": data,
+            })
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    out["alerts"].sort(key=_alert_sort_key)
     out["sha256"] = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
     return out
 
@@ -1144,37 +1212,55 @@ class H(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
-    def _send_file_range(self, fp):
+    def _send_file_range(self, fp, content_type=None, cache_control="public, max-age=3600", download_name=None):
         import mimetypes
         if not os.path.isfile(fp):
             self._send(404, b'not found', 'text/plain'); return
         sz = os.path.getsize(fp)
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        ctype = content_type or {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         rng = self.headers.get('Range')
-        start, end = 0, sz - 1
-        status = 200
-        if rng and rng.startswith('bytes='):
-            try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
+        if sz == 0:
+            start, end, length, status = 0, -1, 0, 200
+        else:
+            start, end = 0, sz - 1
+            status = 200
+            if rng and rng.startswith('bytes='):
+                try:
+                    spec = rng.split('=', 1)[1].split(',')[0].strip()
+                    a, b = spec.split('-', 1)
+                    if a == '' and b != '':
+                        n = int(b)
+                        if n > 0:
+                            start = max(0, sz - n)
+                            end = sz - 1
+                            status = 206
+                    else:
+                        if a: start = int(a)
+                        if b: end = int(b)
+                        if start < 0: start = 0
+                        if end >= sz: end = sz - 1
+                        if start <= end:
+                            status = 206
+                        else:
+                            start, end, status = 0, sz - 1, 200
+                except Exception:
+                    start, end, status = 0, sz - 1, 200
+            length = max(0, end - start + 1)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=3600')
+        self.send_header('Cache-Control', cache_control or 'public, max-age=3600')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if download_name:
+            safe_name = os.path.basename(download_name).replace('"', '').replace('\r', '').replace('\n', '')
+            self.send_header('Content-Disposition', f'attachment; filename="{safe_name}"')
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
         self.end_headers()
+        if length == 0:
+            return
         with open(fp, 'rb') as f:
             f.seek(start)
             rem = length
@@ -1183,7 +1269,7 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError):
                     break
                 rem -= len(chunk)
     def _op_active(self):
@@ -1344,26 +1430,39 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/actlog":
             out = []
             try:
-                for line in open("/data/local/actlog.jsonl"):
-                    line = line.strip()
-                    if line:
-                        try: out.append(json.loads(line))
-                        except Exception: pass
+                with open(ACTLOG_FILE) as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try: out.append(json.loads(line))
+                            except Exception: pass
             except Exception:
                 pass
             self._send(200, json.dumps(out[-30:]))
         elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
-            else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+            rel = path_only[len("/ring/"):]
+            if not rel or "/" in rel or "\\" in rel or ".." in rel:
                 self._send(404, b"{}")
+            elif rel.startswith("usb__"):
+                sub = rel[5:]
+                if not sub:
+                    self._send(404, b"{}")
+                else:
+                    self._send_file_range(
+                        os.path.join(USB_RING, sub),
+                        content_type="application/octet-stream",
+                        cache_control="no-store",
+                        download_name=rel,
+                    )
+            else:
+                self._send_file_range(
+                    os.path.join(RING_DIR, rel),
+                    content_type="application/octet-stream",
+                    cache_control="no-store",
+                    download_name=rel,
+                )
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
@@ -1436,6 +1535,27 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
+        elif path_only.startswith("/api/logs/"):
+            rel = path_only[len("/api/logs/"):]
+            if (
+                "/" in rel
+                or "\\" in rel
+                or ".." in rel
+                or not rel.endswith(".jsonl")
+            ):
+                self._send(404, b'{"ok":false,"err":"not found"}')
+            else:
+                stream = rel[:-len(".jsonl")]
+                fp = LOG_STREAMS.get(stream)
+                if not fp:
+                    self._send(404, b'{"ok":false,"err":"not found"}')
+                else:
+                    self._send_file_range(
+                        fp,
+                        content_type="application/x-ndjson",
+                        cache_control="no-store",
+                        download_name=f"{stream}.jsonl",
+                    )
         elif path_only.startswith("/map/"):
             if not self._is_ha_authorized():
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
