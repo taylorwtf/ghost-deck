@@ -160,14 +160,30 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ### 3 — Deploy
 
 ```
-deck/                        ->  /root/deck                       (inside the chroot)
-boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
+deck/                        ->  /root/deck                                     (inside the chroot)
+boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
+boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
+Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_zap.b00`,
+`a506_zap.b01`, `a506_zap.b02`) and its SHA-256 manifest (formatted per
+`boot/a506_zap.sha256.template`) under `/data/adb/a506_zap/` (`chown -R 0:0`, dir `0700`, files
+`0644`). Proprietary firmware blobs are never committed to git.
+
+> **Modem reflash trap.** Reflashing the `modem` partition on TB-X704V overwrites
+> `/firmware/image/a506_zap.*` and hangs the tablet at the boot logo if the GPU firmware mismatches
+> the kernel PIL loader. Use `sh boot/flash-modem.sh --manifest <a506_zap.sha256> <modem.img>` when
+> flashing modem images; `10-a506-zap-pil.sh` automatically restores the verified staged copy on the
+> next boot. Full procedure in
+> [`docs/reconstruction.md`](docs/reconstruction.md#modem-partition-reflash-trap-a506_zap-gpu-firmware--pil).
+
 ### 4 — Reboot. Walk away.
 
-The boot hook prepares every chroot mount and relaunches every daemon with no manual steps.
+The early-boot `post-fs-data.d` hook verifies `/firmware/image` and `/vendor/firmware` before KGSL
+init (restoring `a506_zap` idempotently only if missing or mismatched), and the `service.d` boot
+hook prepares every chroot mount, logs PIL guard status, and relaunches every daemon with no manual
+steps.
 
 ### Verify
 
@@ -199,7 +215,10 @@ cat /data/local/deck.log
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
 ├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
+│   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
+│   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
+│   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
+│   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
 │   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
