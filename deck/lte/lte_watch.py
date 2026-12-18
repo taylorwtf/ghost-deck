@@ -5,6 +5,11 @@
 # publishes lte_state.json for the deck. No simulated data: state reflects reality.
 import fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from state_io import atomic_update_json
+
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
 BASE = "/root/deck/lte"
@@ -19,28 +24,26 @@ log = lambda *a: print("[lte_watch]", *a, flush=True)
 
 def sim_state():
     try:
-        d = json.load(open(SIDE))
+        with open(SIDE, "r", encoding="utf-8") as fh:
+            d = json.load(fh)
         return d.get("sim", "UNKNOWN")
     except Exception:
         return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
 
 def write_state(st):
     # preserve diag-decoded fields from lte_decode if fresh
-    try:
-        old = json.load(open(STATE))
-        if time.time() - old.get("diag_decode_ts", 0) < 900:
-            if old.get("cells") and not st.get("cells"):
-                st["cells"] = old["cells"]
+    def _merge(old):
+        merged = dict(st)
+        if isinstance(old, dict) and time.time() - old.get("diag_decode_ts", 0) < 900:
+            if old.get("cells") and not merged.get("cells"):
+                merged["cells"] = old["cells"]
                 if old.get("state") == "DIAG_SIB_LIVE":
-                    st["state"] = old["state"]
-            st["diag_decode_ts"] = old.get("diag_decode_ts")
-            st["rrc_logs_total"] = old.get("rrc_logs_total")
-    except Exception:
-        pass
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, STATE)
+                    merged["state"] = old["state"]
+            for k in ("diag_decode_ts", "rrc_logs_total", "mib_obs", "paging_win"):
+                if k in old:
+                    merged[k] = old[k]
+        return merged
+    return atomic_update_json(STATE, _merge, default=dict)
 
 def open_diag():
     for attempt in range(1, 40):

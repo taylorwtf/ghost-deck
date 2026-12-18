@@ -4,7 +4,7 @@
 DECK=/root/deck
 LOG_DIR="$DECK/logs"
 LOG="$LOG_DIR/deck.log"
-FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt"
+FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
@@ -202,13 +202,19 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+resolve_daemon_script() {
+  _entry="$1"
+  _base="${2:-$DECK}"
+  printf '%s/%s.py\n' "$_base" "$_entry"
+}
+
 main_loop() {
   prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
 
   while true; do
     for f in $FILES; do
-      if ! pgrep -f "$f.py" >/dev/null 2>&1; then
-        _script="$DECK/$f.py"
+      _script=$(resolve_daemon_script "$f" "$DECK")
+      if ! pgrep -f "$_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_script" 0; then
           if prepare_log_dir && verify_trusted_log "$LOG" 0; then
             setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &

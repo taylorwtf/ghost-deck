@@ -5,9 +5,11 @@
 import json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
-    if p not in sys.path:
+for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
+    if p and p not in sys.path:
         sys.path.insert(0, p)
+
+from state_io import atomic_update_json, atomic_write_json
 
 RING = "/root/deck/lte/ring"
 
@@ -210,14 +212,13 @@ def sib1_facts(top):
 
 def load_state():
     try:
-        return json.load(open(STATE_F))
+        with open(STATE_F, "r", encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    json.dump(st, open(tmp, "w"))
-    os.replace(tmp, STATE_F)
+    atomic_write_json(STATE_F, st)
 
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
@@ -230,8 +231,9 @@ def decode_once():
         st = load_state()
         known = {}
         try:
-            for r in json.load(open(CELLS_F)):
-                known[(r.get("pci"), r.get("earfcn"))] = r
+            with open(CELLS_F, "r", encoding="utf-8") as fh:
+                for r in json.load(fh):
+                    known[(r.get("pci"), r.get("earfcn"))] = r
         except Exception:
             pass
         cells = {}
@@ -339,11 +341,9 @@ def decode_once():
                               phy_samples[::step][-240:])
                 c.commit(); c.close()
                 tail = phy_samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                           "last_rssi": phy_samples[-1][1],
-                           "n": len(phy_samples)}, open(tmp, "w"))
-                os.replace(tmp, PHY_F)
+                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
+                                          "last_rssi": phy_samples[-1][1],
+                                          "n": len(phy_samples)})
             except Exception:
                 pass
         if mibs or pages:
@@ -361,25 +361,18 @@ def decode_once():
                 pass
         if mibs:
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
-            os.replace(tmp, MIB_F)
+            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
+                                      "fps": [f for _, f in mibs][-20:]})
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
-            tmp = PAGE_F + ".tmp"
-            json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                      open(tmp, "w"))
-            os.replace(tmp, PAGE_F)
+            atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
-            tmp = CELLS_F + ".tmp"
-            json.dump(list(known.values())[-200:], open(tmp, "w"))
-            os.replace(tmp, CELLS_F)
+            atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
         save_state(st)
@@ -402,18 +395,14 @@ def decode_once():
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
     # merge into lte_state.json written by lte_watch; do not clobber its fields
-    ls = {}
-    try:
-        ls = json.load(open(LTE_STATE))
-    except Exception:
-        pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-        pass  # nothing new decoded; keep prior decoded fields
-    else:
+    def _merge_lte_state(ls):
+        if not isinstance(ls, dict):
+            ls = {}
+        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+            return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    json.dump(ls, open(tmp, "w"))
-    os.replace(tmp, LTE_STATE)
+        return ls
+    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
