@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -256,17 +256,54 @@ def vault(n=40):
     return out
 
 def vault_verify(name, expect):
-    fp = None
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\x00" in name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or os.path.basename(name) != name
+    ):
+        return {"ok": False, "err": "invalid_name", "name": name}
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     for d in (RING_DIR, USB_RING):
-        p = os.path.join(d, name)
-        if os.path.exists(p):
-            fp = p; break
-    if not fp: return {"ok": False, "err": "missing", "name": name}
-    blob = open(fp, "rb").read()
-    h = hashlib.sha256(blob).hexdigest()
-    m = hashlib.md5(blob).hexdigest()
-    ok = (expect == h) or (expect == h[:32]) or (expect == m)
-    return {"ok": ok, "sha": h, "name": name}
+        if not d:
+            continue
+        real_base = os.path.realpath(d)
+        real_fp = os.path.realpath(os.path.join(real_base, name))
+        try:
+            if os.path.commonpath([real_base, real_fp]) != real_base or real_fp == real_base:
+                continue
+        except ValueError:
+            continue
+        if not os.path.isfile(real_fp):
+            continue
+        try:
+            fd = os.open(real_fp, open_flags)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                continue
+            sha256 = hashlib.sha256()
+            md5 = hashlib.md5()
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                sha256.update(chunk)
+                md5.update(chunk)
+        h = sha256.hexdigest()
+        m = md5.hexdigest()
+        expect_b = expect.encode("utf-8") if isinstance(expect, str) else b""
+        ok = (
+            hmac.compare_digest(expect_b, h.encode("ascii"))
+            or hmac.compare_digest(expect_b, h[:32].encode("ascii"))
+            or hmac.compare_digest(expect_b, m.encode("ascii"))
+        )
+        return {"ok": ok, "sha": h, "name": name}
+    return {"ok": False, "err": "missing", "name": name}
 
 def alerts_export():
     out = {"alerts": [], "acks": acks_get()}

@@ -2,6 +2,7 @@
 """Unit and integration tests for Ghost Deck bearer-token auth, Host/Origin validation, and localhost binding."""
 
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -51,7 +52,9 @@ class TestDeckServerAuth(unittest.TestCase):
         _init_test_db(self.db_path)
 
         self.ring_dir = os.path.join(self.tmpdir, "ring")
+        self.usb_ring_dir = os.path.join(self.tmpdir, "usb_ring")
         os.makedirs(self.ring_dir, exist_ok=True)
+        os.makedirs(self.usb_ring_dir, exist_ok=True)
         with open(os.path.join(self.ring_dir, "sample.pcap"), "wb") as fh:
             fh.write(b"PCAPDATA")
 
@@ -64,12 +67,14 @@ class TestDeckServerAuth(unittest.TestCase):
 
         self._orig_rfdb = deck_server.RFDB
         self._orig_ring = deck_server.RING_DIR
+        self._orig_usb_ring = deck_server.USB_RING
         self._orig_acks = deck_server.ACKS_FILE
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_token_file = deck_server.DECK_TOKEN_FILE
 
         deck_server.RFDB = self.db_path
         deck_server.RING_DIR = self.ring_dir
+        deck_server.USB_RING = self.usb_ring_dir
         deck_server.ACKS_FILE = self.acks_file
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server.AUTH_TOKEN = self.token
@@ -85,6 +90,7 @@ class TestDeckServerAuth(unittest.TestCase):
         self.httpd.server_close()
         deck_server.RFDB = self._orig_rfdb
         deck_server.RING_DIR = self._orig_ring
+        deck_server.USB_RING = self._orig_usb_ring
         deck_server.ACKS_FILE = self._orig_acks
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.DECK_TOKEN_FILE = self._orig_token_file
@@ -352,6 +358,123 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
+
+    def test_vault_verify_confines_paths_and_blocks_traversal(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        canary_path = os.path.join(self.tmpdir, "outside_canary.txt")
+        canary_bytes = b"vault-traversal-canary\n"
+        with open(canary_path, "wb") as fh:
+            fh.write(canary_bytes)
+        canary_sha = hashlib.sha256(canary_bytes).hexdigest()
+
+        # Relative traversal and absolute path must not disclose canary_sha
+        for bad_name in (
+            "../outside_canary.txt",
+            canary_path,
+            "",
+            ".",
+            "..",
+            "sub/sample.pcap",
+            "sub\\sample.pcap",
+            "sample.pcap\x00.txt",
+        ):
+            code, body, _ = self._request(
+                "POST",
+                "/api/verify",
+                body={"name": bad_name, "sha": ""},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200, f"Unexpected status for {bad_name!r}")
+            res = json.loads(body)
+            self.assertFalse(res.get("ok"), f"Expected ok=False for {bad_name!r}, got {res}")
+            self.assertEqual(res.get("err"), "invalid_name", f"Expected invalid_name for {bad_name!r}, got {res}")
+            self.assertNotIn(canary_sha, body.decode("utf-8"))
+
+        # Symlink inside RING_DIR pointing outside RING_DIR must be rejected
+        escape_link = os.path.join(self.ring_dir, "escape.pcap")
+        os.symlink(canary_path, escape_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/verify",
+            body={"name": "escape.pcap", "sha": canary_sha},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(body)
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("err"), "missing")
+        self.assertNotIn(canary_sha, body.decode("utf-8"))
+
+        # Control request for valid file inside RING_DIR must succeed
+        legit_sha = hashlib.sha256(b"PCAPDATA").hexdigest()
+        legit_md5 = hashlib.md5(b"PCAPDATA").hexdigest()
+        for expect in (legit_sha, legit_sha[:32], legit_md5):
+            code, body, _ = self._request(
+                "POST",
+                "/api/verify",
+                body={"name": "sample.pcap", "sha": expect},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertTrue(res.get("ok"), f"Expected ok=True for expect={expect!r}, got {res}")
+            self.assertEqual(res.get("sha"), legit_sha)
+            self.assertEqual(res.get("name"), "sample.pcap")
+
+        # Non-ASCII expect value should return ok=False without error
+        code, body, _ = self._request(
+            "POST",
+            "/api/verify",
+            body={"name": "sample.pcap", "sha": "café"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(body)
+        self.assertFalse(res.get("ok"))
+        self.assertEqual(res.get("sha"), legit_sha)
+
+    def test_vault_verify_usb_ring_streaming_and_non_regular_files(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        # Multi-chunk (> 64 KiB) file in USB_RING
+        big_data = (b"0123456789abcdef" * 8192) + b"tail-bytes"
+        big_path = os.path.join(self.usb_ring_dir, "usb_capture.pcap")
+        with open(big_path, "wb") as fh:
+            fh.write(big_data)
+        big_sha = hashlib.sha256(big_data).hexdigest()
+
+        code, body, _ = self._request(
+            "POST",
+            "/api/verify",
+            body={"name": "usb_capture.pcap", "sha": big_sha},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(body)
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("sha"), big_sha)
+
+        # Subdirectory and FIFO inside RING_DIR must be rejected without hanging
+        subdir = os.path.join(self.ring_dir, "nested_dir")
+        os.makedirs(subdir, exist_ok=True)
+        fifo_path = os.path.join(self.ring_dir, "pipe.pcap")
+        os.mkfifo(fifo_path)
+        for non_reg in ("nested_dir", "pipe.pcap"):
+            code, body, _ = self._request(
+                "POST",
+                "/api/verify",
+                body={"name": non_reg, "sha": ""},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            res = json.loads(body)
+            self.assertFalse(res.get("ok"))
+            self.assertEqual(res.get("err"), "missing")
 
 
 if __name__ == "__main__":
