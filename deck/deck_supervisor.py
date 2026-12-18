@@ -5,8 +5,11 @@
 import os, subprocess, time
 import urllib.request
 
-DECK = "/root/deck"
-LOG = "/data/local/deck.log"
+import deck_config
+
+DECK = deck_config.DECK_DIR
+LOG = deck_config.DATA_LOG
+NTP_HOST = deck_config.NTP_HOST
 
 
 def sntp():
@@ -15,7 +18,7 @@ def sntp():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(5)
-        s.sendto(b"\x1b" + 47 * b"\0", ("129.6.1.1", 123))
+        s.sendto(b"\x1b" + 47 * b"\0", (NTP_HOST, 123))
         d = s.recv(1024)
         t = struct.unpack("!11I", d[40:84])[10] - 2208988800
         if abs(t - time.time()) > 2:
@@ -55,9 +58,13 @@ def daily_export():
 
 last_sntp = 0.0
 last_export_day = None
-DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
-           "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
-           "/root/deck/rf_watchdog.py"]
+DAEMONS = [
+    os.path.join(DECK, "deck_server.py"),
+    os.path.join(DECK, "rf_collector.py"),
+    os.path.join(DECK, "lte", "lte_watch.py"),
+    os.path.join(DECK, "lte_decode.py"),
+    os.path.join(DECK, "rf_watchdog.py"),
+]
 
 
 def alive(path):
@@ -74,21 +81,27 @@ def alive(path):
     return False
 
 
-while True:
-    for path in DAEMONS:
-        if not alive(path):
-            with open(LOG, "a") as lf:
-                p = subprocess.Popen(
-                    ["/usr/bin/python3", "-u", path],
-                    stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
-                    start_new_session=True)
-                lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
-    now = time.time()
-    if now - last_sntp > 1800:
-        last_sntp = now
-        sntp()
-    day = time.strftime("%Y%m%d")
-    if time.strftime("%H%M") < "0010" and last_export_day != day:
-        last_export_day = day
-        daily_export()
-    time.sleep(20)
+def main():
+    global last_sntp, last_export_day
+    while True:
+        for path in DAEMONS:
+            if not alive(path):
+                with open(LOG, "a") as lf:
+                    p = subprocess.Popen(
+                        ["/usr/bin/python3", "-u", path],
+                        stdout=lf, stderr=lf, stdin=subprocess.DEVNULL,
+                        start_new_session=True)
+                    lf.write("[SUP] relaunched %s pid=%d\n" % (path, p.pid))
+        now = time.time()
+        if now - last_sntp > 1800:
+            last_sntp = now
+            sntp()
+        day = time.strftime("%Y%m%d")
+        if time.strftime("%H%M") < "0010" and last_export_day != day:
+            last_export_day = day
+            daily_export()
+        time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()

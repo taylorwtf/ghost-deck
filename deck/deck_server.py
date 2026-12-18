@@ -7,17 +7,33 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import deck_config
+
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
-SENT = "/data/adb/edge-core"
-DECK_DIR = os.path.dirname(os.path.abspath(__file__))
-LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
-HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SENT = deck_config.DECK_STATE_DIR
+DECK_DIR = deck_config.DECK_DIR
+DATA_DIR = deck_config.DECK_DATA_DIR
+CHROOT_DIR = deck_config.DECK_CHROOT_DIR
+LOGTAIL = [os.path.join(SENT, "guard.log"), os.path.join(DECK_DIR, "logs", "deck.log")]
+HEARTBEAT_TARGET = deck_config.HEARTBEAT_TARGET   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
-HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
+HA_URL = deck_config.HA_URL  # operator-authoritative; old HA IPs are banned, do not reintroduce
+HERMES_URL = deck_config.HERMES_URL
+HA_ORIGIN_PLACEHOLDER = "http://homeassistant.local:8123"
 HA_MAP_PATH = "/map/?kiosk=1"
-HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
-MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+HA_TOKEN_FILE = deck_config.HA_TOKEN_FILE
+
+
+def _asset_path(*parts):
+    cand = os.path.join(DECK_DIR, *parts)
+    if os.path.exists(cand):
+        return cand
+    return os.path.join(SCRIPT_DIR, *parts)
+
+
+MAP_CORE = _asset_path("amap_es56.js")  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
 
 def _is_loopback(addr):
     try:
@@ -147,6 +163,23 @@ def _inject_deck_token_meta(raw_html, token):
         return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
     return meta + b"\n" + raw_html
 
+
+def client_config():
+    """Return non-secret client defaults for the frontend (never includes tokens/keys)."""
+    return {
+        "hermes_url": HERMES_URL,
+        "ha_origin_placeholder": HA_ORIGIN_PLACEHOLDER,
+    }
+
+
+def _inject_client_config(raw_html):
+    cfg_json = json.dumps(client_config()).replace("</", "<\\/")
+    script = f"<script>window.__DECK_CONFIG__={cfg_json};</script>".encode("utf-8")
+    idx = raw_html.lower().find(b"</head>")
+    if idx != -1:
+        return raw_html[:idx] + script + b"\n" + raw_html[idx:]
+    return script + b"\n" + raw_html
+
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
 LOCK = threading.Lock()
@@ -237,7 +270,7 @@ def sshd_up():
 
 PREV = {"cores": cpu_snapshot()}
 
-ACKS_FILE = "/data/local/acks.json"
+ACKS_FILE = os.path.join(DATA_DIR, "acks.json")
 
 def acks_get():
     try: return json.loads(open(ACKS_FILE).read())
@@ -271,7 +304,7 @@ def vault_verify(name, expect):
 def alerts_export():
     out = {"alerts": [], "acks": acks_get()}
     try:
-        for line in open("/data/local/alerts.jsonl"):
+        for line in open(os.path.join(DATA_DIR, "alerts.jsonl")):
             line = line.strip()
             if not line: continue
             try: out["alerts"].append(json.loads(line))
@@ -284,7 +317,7 @@ def alerts_export():
 def field_prov():
     d = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
     try:
-        for line in open("/data/local/gnss.jsonl"):
+        for line in open(os.path.join(DATA_DIR, "gnss.jsonl")):
             line = line.strip()
             if not line: continue
             try: j = json.loads(line)
@@ -295,14 +328,14 @@ def field_prov():
                 d["nofix_n"] += 1; d["streak"] += 1
     except Exception:
         pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
+    try: d["ring_n"] = sum(1 for _ in open(os.path.join(CHROOT_DIR, DECK_DIR.lstrip("/"), "lte", "ring_manifest.txt")))
     except Exception:
         try:
             c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception: d["ring_n"] = -1
-    try: d["talk_n"] = len([f for f in os.listdir("/data/local/talk") if f.endswith(".wav")])
+    try: d["talk_n"] = len([f for f in os.listdir(os.path.join(DATA_DIR, "talk")) if f.endswith(".wav")])
     except Exception: d["talk_n"] = -1
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
+    try: d["alerts_n"] = sum(1 for _ in open(os.path.join(DATA_DIR, "alerts.jsonl")))
     except Exception: d["alerts_n"] = -1
     return d
 
@@ -336,9 +369,9 @@ def estate():
     except Exception: pass
     try: d["uptime_s"] = float(open("/proc/uptime").read().split()[0])
     except Exception: pass
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
+    try: d["alerts_n"] = sum(1 for _ in open(os.path.join(DATA_DIR, "alerts.jsonl")))
     except Exception: d["alerts_n"] = -1
-    try: d["mac"] = json.loads(open("/data/local/estate_mac.json").read())
+    try: d["mac"] = json.loads(open(os.path.join(DATA_DIR, "estate_mac.json")).read())
     except Exception: d["mac"] = None
     return d
 
@@ -533,7 +566,7 @@ def do_action(p, auth_token=None):
     if a == "decode":
         try:
             out = subprocess.run(
-                ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
+                ["/usr/bin/python3", "-u", os.path.join(DECK_DIR, "lte_decode.py"), "--once"],
                 capture_output=True, text=True, timeout=300)
             evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
             return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
@@ -542,8 +575,8 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
+            d = os.path.join(SENT, "export", time.strftime("%Y%m%d_%H%M"))
+            os.makedirs(d, exist_ok=True)
             c = s2_db()
             man = {}
             for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
@@ -569,8 +602,10 @@ def do_action(p, auth_token=None):
             sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
             src = open(sp).read()
             if "lte_decode" not in src:
+                decode_py = os.path.join(DECK_DIR, "lte_decode.py")
+                data_log = os.path.join(DATA_DIR, "deck.log")
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                        f"  setsid sh -c 'chroot {CHROOT_DIR} /usr/bin/python3 -u {decode_py} >> {data_log} 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
                 open(sp, "w").write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
@@ -587,7 +622,7 @@ def do_action(p, auth_token=None):
             try:
                 d = urllib.request.urlopen(
                     "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                open(os.path.join(DECK_DIR, name), "wb").write(d)
                 out.append([name, len(d)])
             except Exception as e:
                 out.append([name, str(e)[:80]])
@@ -601,7 +636,13 @@ def do_action(p, auth_token=None):
         if not any(k in f and ".." not in f for k in ok):
             return {"ok": False, "err": "not whitelisted"}
         try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
+            if f.startswith("edge-core/"):
+                fp = os.path.join(SENT, f[len("edge-core/"):])
+            elif not f.startswith("/"):
+                fp = os.path.join(os.path.dirname(SENT), f)
+            else:
+                fp = f
+            d = open(fp).read()
             return {"ok": True, "len": len(d), "head": d[:900]}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -613,9 +654,9 @@ def do_action(p, auth_token=None):
     return {"ok": False}
 
 
-RFDB = "/root/deck/rf.db"
-RING_DIR = "/root/deck/lte/ring"
-USB_RING = "/root/deck/lte/usb_ring"
+RFDB = deck_config.RFDB
+RING_DIR = deck_config.RING_DIR
+USB_RING = deck_config.USB_RING_DIR
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -709,20 +750,20 @@ def s2_bundle():
     except Exception:
         pass
     try:
-        b["phy"] = json.load(open("/data/adb/edge-core/phy_rssi.json"))
+        b["phy"] = json.load(open(os.path.join(SENT, "phy_rssi.json")))
     except Exception as e:
         b["phy"] = None
         b["phy_err"] = repr(e)
     try:
-        b["mib"] = json.load(open("/data/adb/edge-core/mib_obs.json"))
+        b["mib"] = json.load(open(os.path.join(SENT, "mib_obs.json")))
     except Exception:
         b["mib"] = None
     try:
-        b["paging"] = json.load(open("/data/adb/edge-core/paging_obs.json"))
+        b["paging"] = json.load(open(os.path.join(SENT, "paging_obs.json")))
     except Exception:
         b["paging"] = None
     try:
-        b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
+        b["ha_ts"] = os.path.getmtime(os.path.join(SENT, "ha_ok"))
     except Exception:
         b["ha_ts"] = None
     try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
@@ -1225,7 +1266,7 @@ class H(BaseHTTPRequestHandler):
         if not api_key and os.path.isfile(key_file):
             api_key = open(key_file).read().strip()
         if not api_key:
-            return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
+            return {'ok': False, 'needs_key': True, 'err': f'XAI_API_KEY not configured (enter key below or write {key_file})'}
         styled = (
             'High-budget cel-shaded cyberpunk anime operator portrait, waist-up centered, '
             + prompt +
@@ -1296,7 +1337,7 @@ class H(BaseHTTPRequestHandler):
             LAST_KIOSK_TS[0] = time.time()
         if path_only in ("/", "/index.html"):
             try:
-                body = open(f"{DECK_DIR}/index.html", "rb").read()
+                body = open(_asset_path("index.html"), "rb").read()
                 extra = {}
                 tok = self._extract_auth_token(allow_query_token=False)
                 if not tok and self._client_is_loopback():
@@ -1306,11 +1347,13 @@ class H(BaseHTTPRequestHandler):
                     extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
+        elif path_only == "/api/config":
+            self._send(200, json.dumps(client_config()))
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
         elif path_only.startswith('/assets/'):
             name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            self._send_file_range(_asset_path('assets', name))
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
@@ -1344,7 +1387,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/actlog":
             out = []
             try:
-                for line in open("/data/local/actlog.jsonl"):
+                for line in open(os.path.join(DATA_DIR, "actlog.jsonl")):
                     line = line.strip()
                     if line:
                         try: out.append(json.loads(line))
@@ -1375,7 +1418,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
-                self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
+                self._send(200, open(_asset_path("fonts", name), "rb").read(), "font/woff2")
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
@@ -1385,7 +1428,7 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, '{"error": "%s"}' % e)
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = os.path.join(SENT, "export")
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
@@ -1409,7 +1452,7 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
+                fp = os.path.join(SENT, "export", d, f"{t}.csv")
                 self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
@@ -1452,7 +1495,8 @@ class H(BaseHTTPRequestHandler):
                         self._send(502, str(e).encode())
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    body = open(_asset_path("map_es56.html"), "rb").read()
+                    body = _inject_client_config(body)
                     body = _inject_deck_token_meta(body, authed_tok)
                     extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
@@ -1574,7 +1618,7 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open("/data/local/actlog.jsonl", "a") as af:
+                with open(os.path.join(DATA_DIR, "actlog.jsonl"), "a") as af:
                     af.write(json.dumps({"ts": time.time(),
                                          "action": p.get("action"),
                                          "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
@@ -1592,7 +1636,7 @@ def kiosk_watch_loop():
     import os
     env = dict(os.environ)
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
-    idx = f"{DECK_DIR}/index.html"
+    idx = _asset_path("index.html")
     last = None
     while True:
         try:

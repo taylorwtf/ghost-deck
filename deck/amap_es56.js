@@ -386,7 +386,7 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="http://homeassistant.local:8123" autocapitalize="none">
   <label>Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
@@ -623,23 +623,31 @@ class MapCore {
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+    const cfgVoice = (typeof window !== "undefined" && window.__DECK_CONFIG__ && window.__DECK_CONFIG__.hermes_url) || "";
+    this.voiceUrl = localStorage.getItem("amap_voice") || cfgVoice;
     this._vReply = "";
     this._vState = "offline";
     const b = this.el("#bHermes");
     if (!b) return;
     const art = localStorage.getItem("amap_icon");
     b.querySelector(".hico").innerHTML = art ? '<img src="' + art + '" alt="">' : "\u25C7";
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
-    });
+    b.onclick = () => {
+      if (!this.voiceUrl) return;
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).catch(() => {
+      });
+    };
     setInterval(() => this.voicePoll(), 1500);
   }
   voicePoll() {
     const b = this.el("#bHermes");
     if (!b) return;
+    if (!this.voiceUrl) {
+      this.voiceState(b, "offline", null);
+      return;
+    }
     fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
   }
   voiceState(b, st, reply) {

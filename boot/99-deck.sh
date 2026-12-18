@@ -1,11 +1,12 @@
 #!/system/bin/sh
 # 99-deck.sh - Magisk service.d boot hook: prepare chroot mounts, then supervise deck watchdog.
 
-CH=/data/local/linux
-DECK_DIR="$CH/root/deck"
-LOG_DIR="$DECK_DIR/logs"
+CH="${DECK_CHROOT_DIR:-/data/local/linux}"
+CHROOT_DECK_DIR="${DECK_DIR:-/root/deck}"
+HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+LOG_DIR="$HOST_DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
-CHROOT_LOG="/root/deck/logs/deck.log"
+CHROOT_LOG="$CHROOT_DECK_DIR/logs/deck.log"
 TRUST_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
@@ -160,12 +161,45 @@ verify_trusted_log() {
   return 0
 }
 
-# Verify $CH and $CH/root/deck are real root-owned directories before calling chroot.
+# Verify $CH and $CH$CHROOT_DECK_DIR are real root-owned directories before calling chroot.
 verify_chroot_paths() {
   _ch="${1:-$CH}"
   _expected_uid="${2:-0}"
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
-  verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
+  verify_trusted_dir "$_ch${CHROOT_DECK_DIR:-/root/deck}" "$_expected_uid" || return 1
+  return 0
+}
+
+load_deck_env() {
+  _env_sh="${1:-${DECK_ENV_SH:-$HOST_DECK_DIR/deck_env.sh}}"
+  _expected_uid="${2:-0}"
+  _cfg_file="${3:-${DECK_CONFIG:-/etc/ghost-deck.env}}"
+  if [ ! -e "$_env_sh" ] && [ ! -L "$_env_sh" ]; then
+    _alt_env="$(dirname "$0")/../deck/deck_env.sh"
+    if [ -e "$_alt_env" ] || [ -L "$_alt_env" ]; then
+      _env_sh="$_alt_env"
+    fi
+  fi
+  if [ -e "$_env_sh" ] || [ -L "$_env_sh" ]; then
+    if ! verify_trusted_script "$_env_sh" "$_expected_uid"; then
+      printf '[BOOT] REFUSED deck_env.sh (%s): %s\n' "$_env_sh" "$TRUST_ERR" >&2
+      return 1
+    fi
+    DECK_ENV_LIB_ONLY=1
+    # shellcheck source=../deck/deck_env.sh
+    . "$_env_sh"
+    DECK_ENV_LIB_ONLY=0
+    if ! deck_env_load "$_cfg_file" "$_expected_uid"; then
+      TRUST_ERR="$DECK_ENV_ERR"
+      return 1
+    fi
+  fi
+  CH="${DECK_CHROOT_DIR:-$CH}"
+  CHROOT_DECK_DIR="${DECK_DIR:-$CHROOT_DECK_DIR}"
+  HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+  LOG_DIR="$HOST_DECK_DIR/logs"
+  HOST_LOG="$LOG_DIR/deck.log"
+  CHROOT_LOG="$CHROOT_DECK_DIR/logs/deck.log"
   return 0
 }
 
@@ -201,6 +235,8 @@ main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
 
+  load_deck_env || printf '[BOOT] WARNING: deck_env load failed: %s\n' "$TRUST_ERR" >&2
+
   prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
 
   # --- supervise the deck watchdog ---
@@ -214,11 +250,11 @@ main_loop() {
     prep
 
     if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-      if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then
+      if verify_trusted_script "$HOST_DECK_DIR/deck_watchdog.sh" 0; then
         if prepare_host_log; then
-          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
         else
-          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >/dev/null 2>&1 </dev/null &"
         fi
         boot_log "[BOOT] deck watchdog (re)launched"
       else

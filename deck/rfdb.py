@@ -1,12 +1,14 @@
 import sqlite3,os,glob
+import deck_config
+
 cands=[]
-for base in ['/root/deck','/data/adb/edge-core','/data/local']:
-    cands+=glob.glob(base+'/rf.db'); cands+=glob.glob(base+'/*/rf.db')
+for base in [deck_config.DECK_DIR, deck_config.DECK_STATE_DIR, deck_config.DECK_DATA_DIR]:
+    cands+=glob.glob(os.path.join(base,'rf.db')); cands+=glob.glob(os.path.join(base,'*','rf.db'))
 db=None
 for c in cands:
     if os.path.exists(c) and os.path.getsize(c)>0: db=c;break
 if not db:
-    for root,dirs,files in os.walk('/root/deck'):
+    for root,dirs,files in os.walk(deck_config.DECK_DIR):
         if 'rf.db' in files: db=os.path.join(root,'rf.db');break
 print('rf.db:',db)
 if db:
