@@ -791,6 +791,7 @@ def mib_fp(mib):
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
+    now_h = int(now // 3600)
     c = s2_db()
     per = {}
     for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
@@ -811,7 +812,11 @@ def insights_bundle():
         last = pts[-1][0]
         sx = sy = sxx = sxy = 0.0
         m60 = 0
+        h24 = [0] * 24
         for ts, v in pts:
+            hi = int(ts // 3600) - (now_h - 23)
+            if 0 <= hi < 24:
+                h24[hi] += 1
             if ts >= now - 3600:
                 x = (ts - now) / 3600.0
                 sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
@@ -825,6 +830,7 @@ def insights_bundle():
             "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
             "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
             "label": names.get(key, key[:16]),
+            "h24": h24,
         }
     arr = []
     for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
