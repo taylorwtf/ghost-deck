@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import json, os, re, struct, subprocess, sys, threading, time
+import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in ("/root/deck/pylibs",):
@@ -63,6 +63,7 @@ LOG_PCCH_V9 = 0xB0CB
 
 import copy
 _rspec = None
+_rrc_cache = {}
 def _rrc_spec():
     global _rspec
     if _rspec is None:
@@ -77,21 +78,27 @@ def _adec(cls_name, b, maxoff=3):
     sp = _rrc_spec()
     if not sp:
         return None
-    cls = getattr(sp, cls_name, None)
-    if cls is None:
-        return None
+    v = _rrc_cache.get(cls_name)
+    if v is None:
+        cls = getattr(sp, cls_name, None)
+        if cls is None:
+            return None
+        v = copy.deepcopy(cls)
+        _rrc_cache[cls_name] = v
     for o in range(0, maxoff):
         bb = b[o:]
         if len(bb) < 3:
             continue
         try:
-            v = copy.deepcopy(cls)
+            v.reset_val()
             v.from_aper(bytes(bb))
             val = v.get_val()
             if isinstance(val, dict) and val:
                 return val
         except Exception:
             pass
+        finally:
+            v.reset_val()
     return None
 
 def mib_facts(val):
@@ -221,6 +228,13 @@ def save_state(st):
         json.dump(st, sf)
     os.replace(tmp, STATE_F)
 
+def _sha256_file(path, chunk_size=65536):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()[:32]
+
 _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
     "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
@@ -289,7 +303,7 @@ def decode_once():
             pass
         cells = {}
         n_parsed = 0
-        phy_samples = []
+        phy_samples = collections.deque(maxlen=6000)
         mibs = []
         pages = 0
         page_recs = 0
@@ -325,8 +339,6 @@ def decode_once():
                     rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                     if -140 <= rssi <= -20:
                         phy_samples.append((qc_ts(q), rssi))
-                        if len(phy_samples) > 6000:
-                            del phy_samples[:4000]
                 if lt == LOG_PCCH_V9:
                     v = _adec("PCCH_Message", body, 2)
                     if v:
@@ -363,9 +375,7 @@ def decode_once():
             f.close()
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
-                    import hashlib
-                    with open(p, "rb") as hf:
-                        hsh = hashlib.sha256(hf.read()).hexdigest()[:32]
+                    hsh = _sha256_file(p)
                     manifest_rows.append((path, sz, hsh, time.time()))
                     manifest_shas[path] = sz
                 except Exception:
@@ -374,21 +384,22 @@ def decode_once():
             known.update(cells)
         cells = known
         if phy_samples:
+            samples = list(phy_samples)
             try:
                 st["qc_offset"] = round(
-                    phy_samples[-1][0] - os.path.getmtime(
+                    samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
             except Exception:
                 pass
-            step = max(1, len(phy_samples) // 240)
-            phy_rows = phy_samples[::step][-240:]
+            step = max(1, len(samples) // 240)
+            phy_rows = samples[::step][-240:]
             try:
-                tail = phy_samples[::step][-180:]
+                tail = samples[::step][-180:]
                 tmp = PHY_F + ".tmp"
                 with open(tmp, "w") as out_f:
                     json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                               "last_rssi": phy_samples[-1][1],
-                               "n": len(phy_samples)}, out_f)
+                               "last_rssi": samples[-1][1],
+                               "n": len(samples)}, out_f)
                 os.replace(tmp, PHY_F)
             except Exception:
                 pass
