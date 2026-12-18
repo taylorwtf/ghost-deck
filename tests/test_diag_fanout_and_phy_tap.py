@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for read-only DIAG fanout and opt-in lab PHY tap."""
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+LTE_DIR = os.path.join(DECK_DIR, "lte")
+LAB_DIR = os.path.join(DECK_DIR, "lab")
+for _p in (DECK_DIR, LTE_DIR, LAB_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import lte_decode
+import lte_phy_tap
+import lte_watch
+
+
+def _make_diag_log_hdlc(log_type, qc_ts_raw, log_payload, multi_radio=False):
+    """Build a valid HDLC-framed DIAG_LOG_F packet matching QCSuper wire format."""
+    inner_len = 12 + len(log_payload)
+    inner = struct.pack("<HHQ", inner_len, log_type, qc_ts_raw) + log_payload
+    outer = struct.pack("<BBH", lte_phy_tap.DIAG_LOG_F, 0, inner_len) + inner
+    if multi_radio:
+        outer = struct.pack("<B7x", lte_phy_tap.DIAG_MULTI_RADIO_CMD_F) + outer
+    return lte_phy_tap.hdlc_encapsulate(outer)
+
+
+def _make_0xb112_payload(rssi0=-85, rssi1=-77, length=200):
+    buf = bytearray(length)
+    buf[17] = rssi0 & 0xFF
+    buf[22] = rssi1 & 0xFF
+    return bytes(buf)
+
+
+def _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=0x2D, msg=b"\x01\x02\x03"):
+    # ev=19 (<25, >=8 => 4-byte freq), rrc_rel=12, rrc_ver=0, bearer=0, phy=pci
+    hdr = struct.pack("<BBBBH", 19, 12, 0, 0, pci)
+    ext = struct.pack("<IHBH", earfcn, sfn, chtype, len(msg))
+    return hdr + ext + msg
+
+
+def _recv_exact(sock, n, timeout=5.0):
+    sock.settimeout(timeout)
+    out = bytearray()
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            break
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _wait_for(pred, timeout=5.0, step=0.02):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(step)
+    return pred()
+
+
+class TestDiagBridgeFanout(unittest.TestCase):
+    def setUp(self):
+        # Use socketpair to simulate bidirectional /dev/diag fd (supports os.read/os.write/select)
+        self.diag_bridge_sock, self.diag_peer_sock = socket.socketpair()
+        self.diag_bridge_sock.setblocking(False)
+        self.diag_peer_sock.settimeout(2.0)
+        self.st = {}
+        self.bridge = None
+
+    def tearDown(self):
+        if self.bridge is not None:
+            self.bridge.stop()
+        for s in (self.diag_bridge_sock, self.diag_peer_sock):
+            try:
+                s.close()
+            except Exception:
+                pass
+
+    def test_parse_tap_port_defaults_disabled(self):
+        self.assertIsNone(lte_watch.parse_tap_port(""))
+        self.assertIsNone(lte_watch.parse_tap_port("0"))
+        self.assertIsNone(lte_watch.parse_tap_port("-1"))
+        self.assertIsNone(lte_watch.parse_tap_port("70000"))
+        self.assertIsNone(lte_watch.parse_tap_port("notaport"))
+        self.assertEqual(lte_watch.parse_tap_port("10000"), 10000)
+
+    def test_fanout_disabled_by_default(self):
+        self.bridge = lte_watch.DiagBridge(
+            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=None
+        )
+        self.bridge.start()
+        self.assertIsNotNone(self.bridge.bound_ctrl_port)
+        self.assertIsNone(self.bridge.bound_tap_port)
+        self.assertIsNone(self.st["tap_port"])
+
+    def test_exclusive_control_socket_rejects_concurrent_writer_and_allows_rotation(self):
+        self.bridge = lte_watch.DiagBridge(
+            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=None
+        )
+        self.bridge.start()
+        port = self.bridge.bound_ctrl_port
+
+        c1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            self.assertTrue(_wait_for(lambda: self.st["bridge_clients"] == 1))
+
+            # Concurrent second client must be rejected immediately and never write to /dev/diag
+            c2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            try:
+                self.assertTrue(_wait_for(lambda: self.st["control_rejected"] == 1))
+                try:
+                    c2.sendall(b"ROGUE_WRITE")
+                except OSError:
+                    pass
+                c2.settimeout(1.0)
+                try:
+                    leftover = c2.recv(64)
+                    self.assertEqual(leftover, b"")
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
+            finally:
+                c2.close()
+
+            # Primary control client can write to /dev/diag and receives lossless reads
+            c1.sendall(b"QCSUPER_CMD")
+            self.assertEqual(self.diag_peer_sock.recv(64), b"QCSUPER_CMD")
+
+            payload = b"DIAG_FRAME_0123456789"
+            self.diag_peer_sock.sendall(payload)
+            self.assertEqual(_recv_exact(c1, len(payload)), payload)
+            self.assertEqual(self.st["bytes"], len(payload))
+        finally:
+            c1.close()
+
+        # After c1 disconnects (600s QCSuper rotation), a new control client connects cleanly
+        self.assertTrue(_wait_for(lambda: self.bridge._ctrl_sock is None))
+        c3 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        try:
+            self.assertTrue(_wait_for(lambda: self.st["bridge_clients"] == 2))
+            self.diag_peer_sock.sendall(b"ROTATED_OK")
+            self.assertEqual(_recv_exact(c3, 10), b"ROTATED_OK")
+        finally:
+            c3.close()
+
+    def test_tap_client_write_attempt_is_closed_and_never_reaches_diag(self):
+        self.bridge = lte_watch.DiagBridge(
+            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=0
+        )
+        self.bridge.start()
+        self.assertEqual(self.st["tap_port"], self.bridge.bound_tap_port)
+
+        tap = socket.create_connection(("127.0.0.1", self.bridge.bound_tap_port), timeout=2.0)
+        try:
+            self.assertTrue(_wait_for(lambda: self.st["tap_clients"] == 1))
+            tap.sendall(b"\x73\x00\x00\x7e")
+            self.assertTrue(_wait_for(lambda: self.st["tap_write_rejected"] == 1))
+            self.assertTrue(_wait_for(lambda: self.st["tap_clients"] == 0))
+            tap.settimeout(1.0)
+            try:
+                self.assertEqual(tap.recv(64), b"")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            # Verify nothing was written to /dev/diag
+            self.diag_peer_sock.settimeout(0.2)
+            with self.assertRaises(socket.timeout):
+                self.diag_peer_sock.recv(64)
+        finally:
+            tap.close()
+
+    def test_slow_stalled_tap_drops_oldest_without_stalling_control_or_diag(self):
+        self.bridge = lte_watch.DiagBridge(
+            self.diag_bridge_sock.fileno(),
+            self.st,
+            ctrl_port=0,
+            tap_port=0,
+            tap_queue_max=4,
+        )
+        self.bridge.start()
+
+        ctrl = socket.create_connection(("127.0.0.1", self.bridge.bound_ctrl_port), timeout=2.0)
+        stalled = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        stalled.connect(("127.0.0.1", self.bridge.bound_tap_port))
+        try:
+            self.assertTrue(_wait_for(lambda: self.st["bridge_clients"] == 1 and self.st["tap_clients"] == 1))
+
+            # Pump enough 32 KB chunks without stalling to saturate Linux loopback TCP buffers
+            # and overflow the subscriber's bounded queue (maxlen=4).
+            chunk = b"X" * 32768
+            n_chunks = 320
+            expected_total = len(chunk) * n_chunks
+            received = bytearray()
+
+            def _drain_ctrl():
+                received.extend(_recv_exact(ctrl, expected_total, timeout=15.0))
+
+            t = threading.Thread(target=_drain_ctrl, daemon=True)
+            t.start()
+            for _ in range(n_chunks):
+                self.diag_peer_sock.sendall(chunk)
+            t.join(timeout=15.0)
+
+            self.assertEqual(len(received), expected_total)
+            self.assertEqual(self.st["bytes"], expected_total)
+            self.assertGreater(self.st["tap_dropped"], 0)
+        finally:
+            stalled.close()
+            ctrl.close()
+
+    def test_tap_subscriber_drops_oldest_frames_when_queue_full(self):
+        s1, s2 = socket.socketpair()
+        try:
+            sub = lte_watch._TapSubscriber(s1, maxlen=3, on_close=lambda _: None, on_write_reject=lambda: None)
+            self.assertFalse(sub.enqueue(b"f1"))
+            self.assertFalse(sub.enqueue(b"f2"))
+            self.assertFalse(sub.enqueue(b"f3"))
+            self.assertTrue(sub.enqueue(b"f4"))
+            self.assertTrue(sub.enqueue(b"f5"))
+            self.assertEqual(sub.dropped, 2)
+            self.assertEqual(list(sub.buf), [b"f3", b"f4", b"f5"])
+        finally:
+            s1.close()
+            s2.close()
+
+
+class TestHdlcAndPhyTap(unittest.TestCase):
+    def test_crc16_x25_standard_vector_and_deframer(self):
+        self.assertEqual(lte_phy_tap.crc16_x25(b"123456789"), 0x906E)
+
+        # Payload containing both escape (0x7d) and trailer (0x7e) bytes
+        raw1 = b"\x10\x7d\x7e\x00\xff\x7d\x5e"
+        raw2 = b"\x10\x01\x02\x03\x04"
+        stream = b"garbage_bad_crc\x7e" + lte_phy_tap.hdlc_encapsulate(raw1) + lte_phy_tap.hdlc_encapsulate(raw2)
+
+        deframer = lte_phy_tap.HdlcDeframer()
+        out = []
+        # Feed 3 bytes at a time to verify arbitrary TCP chunk boundary handling
+        for i in range(0, len(stream), 3):
+            out.extend(deframer.feed(stream[i : i + 3]))
+
+        self.assertEqual(out, [raw1, raw2])
+        self.assertEqual(deframer.invalid_frames, 1)
+
+    def test_multi_radio_wrapper_unpack(self):
+        qc_raw = (50 * 1000000) << 20
+        pkt = _make_diag_log_hdlc(0xB112, qc_raw, _make_0xb112_payload(-91, -83), multi_radio=True)
+        deframer = lte_phy_tap.HdlcDeframer()
+        frames = deframer.feed(pkt)
+        self.assertEqual(len(frames), 1)
+        log_type, qraw, payload = lte_phy_tap.unpack_diag_log(frames[0])
+        self.assertEqual(log_type, 0xB112)
+        self.assertEqual(qraw, qc_raw)
+        rec = lte_phy_tap.decode_log_record(log_type, qraw, payload, sim="ABSENT")
+        self.assertEqual(rec["rssi_ant0_dbm"], -91)
+        self.assertEqual(rec["rssi_ant1_uncertified_dbm"], -83)
+        self.assertIsNone(rec["rsrp"])
+        self.assertIsNone(rec["rsrq"])
+
+    def test_offline_first_rejects_non_loopback_host(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                lte_phy_tap.LtePhyTapWorker(
+                    tap_host="192.168.1.50",
+                    tap_port=10000,
+                    out_dir=os.path.join(td, "out"),
+                    state_file=os.path.join(td, "state.json"),
+                )
+
+    def test_capped_jsonl_writer_rotates_and_trims(self):
+        with tempfile.TemporaryDirectory() as td:
+            w = lte_phy_tap.CappedJsonlWriter(td, cap_bytes=2048, max_file_bytes=600)
+            try:
+                for i in range(40):
+                    w.write({"type": "phy_0xb112", "seq": i, "pad": "A" * 80})
+            finally:
+                w.close()
+            self.assertGreater(w.files_trimmed, 0)
+            self.assertLessEqual(w.total_bytes(), 2048)
+
+    def test_end_to_end_bridge_to_lab_phy_tap_lossless_parity(self):
+        diag_bridge_sock, diag_peer_sock = socket.socketpair()
+        diag_bridge_sock.setblocking(False)
+        st = {}
+        bridge = lte_watch.DiagBridge(diag_bridge_sock.fileno(), st, ctrl_port=0, tap_port=0)
+        bridge.start()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "phy_tap")
+            state_file = os.path.join(td, "state.json")
+            missing_sidecar = os.path.join(td, "no_rf_state.json")
+            worker = lte_phy_tap.LtePhyTapWorker(
+                tap_host="127.0.0.1",
+                tap_port=bridge.bound_tap_port,
+                out_dir=out_dir,
+                state_file=state_file,
+                sidecar_file=missing_sidecar,
+                silence_timeout_s=5.0,
+                backoff_min_s=0.05,
+                backoff_max_s=0.2,
+            )
+            wt = threading.Thread(target=worker.run, daemon=True)
+            wt.start()
+            ctrl = socket.create_connection(("127.0.0.1", bridge.bound_ctrl_port), timeout=2.0)
+
+            try:
+                self.assertTrue(_wait_for(lambda: st["bridge_clients"] == 1 and st["tap_clients"] == 1))
+
+                qc_raw_1 = (1700000000 - lte_decode.QC_EPOCH) * 50 << 20
+                qc_raw_2 = qc_raw_1 + (1 << 20)
+                f1 = _make_diag_log_hdlc(0xB112, qc_raw_1, _make_0xb112_payload(-85, -77))
+                f2 = _make_diag_log_hdlc(
+                    0xB0C0, qc_raw_2, _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=0x2D)
+                )
+                wire = f1 + f2
+                diag_peer_sock.sendall(wire)
+
+                # Control socket gets exact lossless wire bytes (0% QCSuper loss)
+                self.assertEqual(_recv_exact(ctrl, len(wire)), wire)
+
+                # Lab PHY tap extracts both frames with sub-second latency
+                self.assertTrue(_wait_for(lambda: worker.state["frames_total"] == 2))
+                self.assertEqual(worker.state["status"], "LIVE")
+                self.assertEqual(worker.state["frames_0xb112"], 1)
+                self.assertEqual(worker.state["frames_0xb0c0"], 1)
+
+                # Read JSONL records and verify exact fields
+                files = sorted(f for f in os.listdir(out_dir) if f.endswith(".jsonl"))
+                self.assertEqual(len(files), 1)
+                with open(os.path.join(out_dir, files[0]), "r", encoding="utf-8") as fh:
+                    recs = [json.loads(line) for line in fh if line.strip()]
+                self.assertEqual(len(recs), 2)
+
+                phy_rec, rrc_rec = recs[0], recs[1]
+                self.assertEqual(phy_rec["type"], "phy_0xb112")
+                self.assertAlmostEqual(phy_rec["qc_ts"], lte_decode.qc_ts(qc_raw_1), places=6)
+                self.assertEqual(phy_rec["rssi_ant0_dbm"], -85)
+                self.assertEqual(phy_rec["rssi_ant0_cert"], "field_verified_off17")
+                self.assertEqual(phy_rec["rssi_ant1_uncertified_dbm"], -77)
+                self.assertEqual(
+                    phy_rec["rssi_ant1_cert"], "uncertified_off22_plausible_second_antenna"
+                )
+                self.assertIsNone(phy_rec["rsrp"])
+                self.assertIsNone(phy_rec["rsrq"])
+                self.assertEqual(phy_rec["sim"], "ABSENT")
+
+                self.assertEqual(rrc_rec["type"], "rrc_ota_0xb0c0")
+                self.assertAlmostEqual(rrc_rec["qc_ts"], lte_decode.qc_ts(qc_raw_2), places=6)
+                self.assertEqual(rrc_rec["pci"], 208)
+                self.assertEqual(rrc_rec["earfcn"], 2000)
+                self.assertEqual(rrc_rec["sfn"], 512)
+                self.assertEqual(rrc_rec["ch"], "BCCH_BCH")
+            finally:
+                worker.stop()
+                wt.join(timeout=2.0)
+                ctrl.close()
+                bridge.stop()
+                diag_bridge_sock.close()
+                diag_peer_sock.close()
+
+    def test_standby_when_tap_unavailable_and_self_healing_reconnect(self):
+        # Grab an unused port, then close it so connection is refused initially
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        tap_port = probe.getsockname()[1]
+        probe.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "phy_tap")
+            state_file = os.path.join(td, "state.json")
+            worker = lte_phy_tap.LtePhyTapWorker(
+                tap_host="127.0.0.1",
+                tap_port=tap_port,
+                out_dir=out_dir,
+                state_file=state_file,
+                sidecar_file=os.path.join(td, "missing.json"),
+                silence_timeout_s=0.3,
+                backoff_min_s=0.05,
+                backoff_max_s=0.1,
+            )
+            wt = threading.Thread(target=worker.run, daemon=True)
+            wt.start()
+
+            diag_b = diag_p = bridge = None
+            try:
+                # 1. Unavailable tap => STANDBY with zero fabricated frames
+                self.assertTrue(_wait_for(lambda: os.path.exists(state_file)))
+                self.assertTrue(_wait_for(lambda: worker.state["reconnects"] >= 1))
+                with open(state_file, "r", encoding="utf-8") as fh:
+                    st_json = json.load(fh)
+                self.assertEqual(st_json["status"], "STANDBY")
+                self.assertEqual(st_json["frames_total"], 0)
+                self.assertEqual(os.listdir(out_dir), [])
+
+                # 2. Bring up bridge on tap_port => self-healing reconnect -> LIVE
+                diag_b, diag_p = socket.socketpair()
+                diag_b.setblocking(False)
+                bst = {}
+                bridge = lte_watch.DiagBridge(diag_b.fileno(), bst, ctrl_port=0, tap_port=tap_port)
+                bridge.start()
+
+                self.assertTrue(_wait_for(lambda: bst["tap_clients"] == 1))
+                qc_raw = (1700000000 - lte_decode.QC_EPOCH) * 50 << 20
+                diag_p.sendall(_make_diag_log_hdlc(0xB112, qc_raw, _make_0xb112_payload(-88, -79)))
+                self.assertTrue(_wait_for(lambda: worker.state["status"] == "LIVE"))
+                self.assertEqual(worker.state["frames_total"], 1)
+
+                # 3. Silence past timeout => transitions back to STANDBY with zero synthetic frames
+                self.assertTrue(
+                    _wait_for(
+                        lambda: worker.state["status"] == "STANDBY"
+                        and worker.state["reason"] == "tap_silent_timeout",
+                        timeout=3.0,
+                    )
+                )
+                self.assertEqual(worker.state["frames_total"], 1)
+
+                # 4. Stop bridge (simulating lte_watch restart) => stays STANDBY cleanly
+                bridge.stop()
+                bridge = None
+                self.assertTrue(_wait_for(lambda: not worker.state["connected"]))
+                with open(state_file, "r", encoding="utf-8") as fh:
+                    st_after = json.load(fh)
+                self.assertEqual(st_after["status"], "STANDBY")
+                self.assertEqual(st_after["frames_total"], 1)
+            finally:
+                worker.stop()
+                wt.join(timeout=2.0)
+                if bridge is not None:
+                    bridge.stop()
+                for s in (diag_b, diag_p):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+
+
+if __name__ == "__main__":
+    unittest.main()
