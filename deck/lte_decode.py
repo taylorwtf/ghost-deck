@@ -285,7 +285,7 @@ def decode_once():
                             if v:
                                 mfp = mib_facts(v)
                                 if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), phy, freq, mfp))
                             else:
                                 v = _adec("PCCH_Message", msg, 2)
                                 if v:
@@ -322,7 +322,13 @@ def decode_once():
                 except Exception:
                     pass
         if n_parsed > 0:
-            known.update(cells)
+            for k, rec in cells.items():
+                prev = known.get(k)
+                if prev:
+                    for fld in ("mib", "mib_t"):
+                        if fld in prev and fld not in rec:
+                            rec[fld] = prev[fld]
+                known[k] = rec
         cells = known
         if phy_samples:
             try:
@@ -351,7 +357,7 @@ def decode_once():
                 c = sqlite3.connect(RFDB, timeout=10)
                 c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
                 c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
-                for t, f in mibs[-40:]:
+                for t, _phy, _freq, f in mibs[-40:]:
                     c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
                 if pages:
                     c.execute("INSERT INTO paging VALUES(?,?,?)",
@@ -360,14 +366,22 @@ def decode_once():
             except Exception:
                 pass
         if mibs:
-            fp = mibs[-1][1]
+            fp = mibs[-1][3]
+            by_cell = {}
+            for t, phy, freq, f in mibs:
+                cell_key = f"{phy}:{freq}"
+                by_cell[cell_key] = {"pci": phy, "earfcn": freq, "fp": f, "ts": t}
             tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
+            with open(tmp, "w") as fh:
+                json.dump({"ts": time.time(), "last": fp,
+                           "fps": [f for _, _, _, f in mibs][-20:],
+                           "by_cell": by_cell}, fh)
             os.replace(tmp, MIB_F)
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+            for t, phy, freq, f in mibs:
+                r = known.get((phy, freq))
+                if r is not None:
+                    r["mib"] = f
+                    r["mib_t"] = t
         if pages:
             tmp = PAGE_F + ".tmp"
             json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
