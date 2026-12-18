@@ -238,7 +238,7 @@ class TestOperatorAssets(unittest.TestCase):
             self.assertEqual(status, 200)
             act = payload["active"]
             self.assertEqual(act["name"], "RECON01")
-            self.assertEqual(act["portrait"], "/assets/operator_hud.png")
+            self.assertEqual(act["portrait"], "/assets/operator_hud.webp")
             self.assertEqual(act["video"], "/assets/operator_splash.mp4")
             self.assertEqual(act["source"], "local")
 
