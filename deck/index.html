@@ -683,6 +683,8 @@ body.sleep .pulse{animation:none}
  <div id="bootz">
   <div id="bootOpStage">
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.png?v=rig2" autoplay loop muted playsinline></video>
+   <img id="bootOpImg" src="/assets/operator_rig.png?v=rig2" alt="Operator portrait" style="display:none"/>
+   <div class="op-tag-tl" id="bootOpTag">OP // RECON01</div>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
   </div>
   <canvas id="bootCanvas" width="1920" height="1200"></canvas>
@@ -2187,13 +2189,21 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
   var bv=$("bootVid"),bi=$("bootOpImg");
-  if(bv&&bi){
-   if(op.video){
-    bi.style.display="none";bv.style.display="block";
-    if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();bv.play();}catch(e){}}
-   }else{
+  if(op.video){
+   if(bi)bi.style.display="none";
+   if(bv){
+    bv.style.display="block";
+    if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();}catch(e){}}
+    var bz=$("bootz");
+    if(!bz||bz.className!=="morph"){try{bv.play();}catch(e){}}
+   }
+  }else{
+   if(bv){
     try{bv.pause();}catch(e){}
-    bv.style.display="none";bi.style.display="block";
+    bv.style.display="none";
+   }
+   if(bi){
+    bi.style.display="block";
     if(op.portrait)bi.src=op.portrait+"?t="+Date.now();
    }
   }
@@ -2229,7 +2239,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 
  function selectOperator(it){
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.video?"local":"grok"})})
+   body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
   .then(function(r){return r.json();})
   .then(function(d){if(d&&d.ok&&d.active){applyOperator(d.active);renderRoster();toast("operator "+d.active.name);}})
   .catch(function(){});
