@@ -18,12 +18,14 @@
 #
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
-#   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
-import json, os, re, sqlite3, subprocess, sys, time
+#   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck/run lockfile.
+import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
 from daemon_lock import acquire_daemon_lock
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
+_DEFAULT_LOCK = "/root/deck/gnss_log.lock"
+LOCK = _DEFAULT_LOCK
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
 
@@ -96,8 +98,42 @@ def emit(fh, rec):
     fh.write(json.dumps(rec, sort_keys=True) + "\n")
     fh.flush()
 
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
+    lf.write(str(os.getpid()))
+    lf.flush()
+    return lf
+
 def main():
-    _daemon_lock = acquire_daemon_lock("gnss_log")
+    if LOCK != _DEFAULT_LOCK:
+        try:
+            _daemon_lock = acquire_lock(LOCK)
+        except OSError as e:
+            print("[gnss_log] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+            sys.exit(1)
+        if _daemon_lock is None:
+            print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
+            sys.exit(0)
+    else:
+        _daemon_lock = acquire_daemon_lock("gnss_log")
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     fh = open(OUT, "a")

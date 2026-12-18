@@ -12,11 +12,13 @@ import os
 import sys
 import struct
 import time
+import fcntl
 import json
 import subprocess
 import signal
 from daemon_lock import acquire_daemon_lock
 
+ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
 TALK_DIR = "/data/local/talk"
 TALK_JSONL = "/data/local/talk.jsonl"
 ALERTS = "/data/local/alerts.jsonl"
@@ -44,53 +46,121 @@ def open_node(path):
 rec_proc = None
 rec_start = None
 rec_path = None
+alsa_lock_fh = None
 n_events = 0
+slots = set()
+cur_slot = 0
+touch_last = 0.0
 active = False
+
+
+def _release_alsa_lock():
+    global alsa_lock_fh
+    fh = alsa_lock_fh
+    alsa_lock_fh = None
+    if fh is not None:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def _acquire_alsa_lock():
+    global alsa_lock_fh
+    _release_alsa_lock()
+    lock_dir = os.path.dirname(ALSA_LOCK)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+    fh = open(ALSA_LOCK, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.seek(0)
+        fh.truncate()
+        fh.write("talk_ptt:%d\n" % os.getpid())
+        fh.flush()
+    except Exception:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        raise
+    alsa_lock_fh = fh
 
 
 def stop_rec(now, why):
     global rec_proc, rec_start, rec_path, n_events, active
     if rec_proc is None:
         active = False
+        _release_alsa_lock()
         return
     try:
-        rec_proc.send_signal(signal.SIGINT)
-        rec_proc.wait(timeout=5)
-    except Exception:
         try:
-            rec_proc.kill()
+            rec_proc.send_signal(signal.SIGINT)
+            rec_proc.wait(timeout=5)
         except Exception:
-            pass
-    dur = round(now - rec_start, 2) if rec_start else 0
-    size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
-    with open(TALK_JSONL, "a") as f:
-        f.write(json.dumps({"ts": rec_start, "ts_end": now, "type": "talk",
-                            "dur": dur, "events": n_events, "wav": rec_path,
-                            "wav_bytes": size, "why": why}) + "\n")
-    with open(ALERTS, "a") as f:
-        f.write(json.dumps({"ts": now, "type": "talk",
-                            "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
-                            % (why, dur, rec_path, size)}) + "\n")
-    rec_proc = None
-    rec_start = None
-    rec_path = None
-    n_events = 0
-    active = False
+            try:
+                rec_proc.kill()
+                rec_proc.wait(timeout=2)
+            except Exception:
+                pass
+        dur = round(now - rec_start, 2) if rec_start else 0
+        size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
+        with open(TALK_JSONL, "a") as f:
+            f.write(json.dumps({"ts": rec_start, "ts_end": now, "type": "talk",
+                                "dur": dur, "events": n_events, "wav": rec_path,
+                                "wav_bytes": size, "why": why}) + "\n")
+        with open(ALERTS, "a") as f:
+            f.write(json.dumps({"ts": now, "type": "talk",
+                                "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
+                                % (why, dur, rec_path, size)}) + "\n")
+    finally:
+        rec_proc = None
+        rec_start = None
+        rec_path = None
+        n_events = 0
+        active = False
+        _release_alsa_lock()
 
 
 def start_rec(now):
     global rec_proc, rec_start, rec_path, n_events, active
+    os.makedirs(TALK_DIR, exist_ok=True)
+    _acquire_alsa_lock()
+    rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
+    try:
+        rec_proc = subprocess.Popen(
+            [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        rec_proc = None
+        rec_start = None
+        rec_path = None
+        n_events = 0
+        active = False
+        _release_alsa_lock()
+        raise
     rec_start = now
     n_events = 0
     active = True
-    rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
-    rec_proc = subprocess.Popen(
-        [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def check_timeouts(now=None):
+    if not active:
+        return
+    if now is None:
+        now = time.time()
+    if rec_start is not None and (now - rec_start) >= MAX_DUR:
+        stop_rec(now, "max-dur")
+    elif not slots and (now - touch_last) >= GAP:
+        stop_rec(now, "fp-gap")
 
 
 def main():
-    global n_events
+    global n_events, cur_slot, touch_last
     _daemon_lock = acquire_daemon_lock("talk_ptt")
     os.makedirs(TALK_DIR, exist_ok=True)
     nodes = {}
@@ -103,10 +173,6 @@ def main():
     with open(TALK_JSONL, "a") as f:
         f.write(json.dumps({"ts": time.time(), "type": "init",
                             "nodes": list(nodes), "gap": GAP}) + "\n")
-
-    slots = set()
-    cur_slot = 0
-    touch_last = 0.0
 
     while True:
         now = time.time()
@@ -133,9 +199,8 @@ def main():
                     if not active:
                         start_rec(time.time())
                 ev = read_ev(f)
-        # release: not held by touchscreen, and fp silent past GAP
-        if active and not slots and (time.time() - touch_last) >= GAP:
-            stop_rec(time.time(), "fp-gap")
+        # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
+        check_timeouts()
         time.sleep(0.05)
 
 

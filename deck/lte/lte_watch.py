@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 # lte_watch.py - LTE/DIAG single-consumer owner + QCSuper ring for TB-X704V STAGE2
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
-# serves it raw over 127.0.0.1:9999, runs qcsuper --tcp into a size-capped ring,
-# publishes lte_state.json for the deck. No simulated data: state reflects reality.
-import errno, fcntl, json, os, re, signal, socket, subprocess, sys, threading, time
+# serves it raw over a root-only Unix domain socket (/run/lte_watch/diag.sock) with
+# an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
+# unix:... into a size-capped ring, and publishes lte_state.json for the deck.
+# No simulated data: state reflects reality.
+import collections, errno, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
@@ -18,8 +20,38 @@ SIDE = "/data/local/tmp/rf_state.json"   # telephony sidecar (rfprobe phase; abs
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
-PORT = 9999
+SOCK_DIR = "/run/lte_watch"
+SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
+ALLOWED_UID = 0
+TAP_PORT_ENV = "LTE_DIAG_TAP_PORT"
+TAP_QUEUE_MAX_ENV = "LTE_DIAG_TAP_QUEUE_MAX"
+DEFAULT_TAP_QUEUE_MAX = 256
 log = lambda *a: print("[lte_watch]", *a, flush=True)
+
+def parse_tap_port(val=None):
+    raw = os.environ.get(TAP_PORT_ENV, "") if val is None else str(val)
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        p = int(raw, 10)
+    except ValueError:
+        log("ignoring invalid %s=%r" % (TAP_PORT_ENV, raw))
+        return None
+    if p <= 0 or p > 65535:
+        return None
+    return p
+
+def parse_tap_queue_max(val=None):
+    raw = os.environ.get(TAP_QUEUE_MAX_ENV, "") if val is None else str(val)
+    raw = raw.strip()
+    if not raw:
+        return DEFAULT_TAP_QUEUE_MAX
+    try:
+        n = int(raw, 10)
+    except ValueError:
+        return DEFAULT_TAP_QUEUE_MAX
+    return max(1, n)
 
 def sim_state():
     try:
@@ -29,21 +61,22 @@ def sim_state():
         return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
 
 def write_state(st):
+    snap = dict(st)
     # preserve diag-decoded fields from lte_decode if fresh
     try:
         old = json.load(open(STATE))
         if time.time() - old.get("diag_decode_ts", 0) < 900:
-            if old.get("cells") and not st.get("cells"):
-                st["cells"] = old["cells"]
+            if old.get("cells") and not snap.get("cells"):
+                snap["cells"] = old["cells"]
                 if old.get("state") == "DIAG_SIB_LIVE":
-                    st["state"] = old["state"]
-            st["diag_decode_ts"] = old.get("diag_decode_ts")
-            st["rrc_logs_total"] = old.get("rrc_logs_total")
+                    snap["state"] = old["state"]
+            snap["diag_decode_ts"] = old.get("diag_decode_ts")
+            snap["rrc_logs_total"] = old.get("rrc_logs_total")
     except Exception:
         pass
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(st, f)
+        json.dump(snap, f)
     os.replace(tmp, STATE)
 
 def open_diag():
@@ -69,42 +102,391 @@ def open_diag():
             time.sleep(2)
     return None
 
-def pump(src, dst, st):
+def _get_peer_uid(conn):
     try:
-        while True:
-            data = os.read(src, 65536)
-            if not data:
-                break
-            dst.sendall(data)
-            st["bytes"] = st.get("bytes", 0) + len(data)
+        creds = conn.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
+        )
+        _pid, uid, _gid = struct.unpack("iII", creds)
+        return uid
+    except Exception:
+        return None
+
+def _prepare_socket_dir(sock_dir):
+    if os.path.islink(sock_dir):
+        raise OSError("Refusing symlink socket directory: %s" % sock_dir)
+    os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    if os.geteuid() == 0:
+        os.chown(sock_dir, 0, 0)
+
+def _close_sock(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
     except Exception:
         pass
     try:
-        dst.shutdown(socket.SHUT_WR)
+        sock.close()
     except Exception:
         pass
 
-def serve_diag(fd, st):
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", PORT))
-    srv.listen(1)
-    while True:
-        c, _ = srv.accept()
-        st["bridge_clients"] = st.get("bridge_clients", 0) + 1
-        t1 = threading.Thread(target=pump, args=(fd, c, st), daemon=True)
-        t2 = threading.Thread(target=pump2, args=(c, fd, st), daemon=True)
-        t1.start(); t2.start()
+class _TapSubscriber:
+    """Bounded non-blocking read-only fanout subscriber."""
 
-def pump2(sock, fd, st):
-    try:
-        while True:
-            data = sock.recv(65536)
+    def __init__(self, sock, maxlen, on_close, on_write_reject):
+        self.sock = sock
+        self.maxlen = max(1, int(maxlen))
+        self.buf = collections.deque()
+        self.cond = threading.Condition()
+        self.closed = False
+        self.dropped = 0
+        self._on_close = on_close
+        self._on_write_reject = on_write_reject
+
+    def enqueue(self, data):
+        dropped = False
+        with self.cond:
+            if self.closed:
+                return False
+            if len(self.buf) >= self.maxlen:
+                self.buf.popleft()
+                self.dropped += 1
+                dropped = True
+            self.buf.append(data)
+            self.cond.notify()
+        return dropped
+
+    def close(self):
+        with self.cond:
+            if self.closed:
+                return
+            self.closed = True
+            self.buf.clear()
+            self.cond.notify_all()
+        _close_sock(self.sock)
+        self._on_close(self)
+
+    def start(self):
+        threading.Thread(target=self._writer_loop, daemon=True).start()
+        threading.Thread(target=self._read_guard_loop, daemon=True).start()
+
+    def _writer_loop(self):
+        try:
+            while True:
+                with self.cond:
+                    while not self.buf and not self.closed:
+                        self.cond.wait(timeout=0.5)
+                    if self.closed:
+                        break
+                    chunk = self.buf.popleft()
+                self.sock.sendall(chunk)
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+    def _read_guard_loop(self):
+        """Enforce read-only contract: close any tap client that sends bytes."""
+        try:
+            while not self.closed:
+                data = self.sock.recv(4096)
+                if not data:
+                    break
+                self._on_write_reject()
+                log("read-only tap client attempted write (%d B); closing" % len(data))
+                break
+        except Exception:
+            pass
+        finally:
+            self.close()
+
+class DiagBridge:
+    """Single /dev/diag reader with root-only Unix control socket and opt-in read-only fanout."""
+
+    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_port=None, tap_queue_max=None):
+        self.fd = fd
+        self.st = st
+        self.sock_path = SOCK_PATH if sock_path is None else sock_path
+        self.allowed_uid = ALLOWED_UID if allowed_uid is None else allowed_uid
+        self.tap_port = tap_port
+        self.tap_queue_max = parse_tap_queue_max(tap_queue_max)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._consumer_cond = threading.Condition(self._lock)
+        self._diag_write_lock = threading.Lock()
+        self._ctrl_sock = None
+        self._ctrl_queue = None
+        self._tap_subs = []
+        self._ctrl_srv = None
+        self._tap_srv = None
+        self.bound_tap_port = None
+        self._threads = []
+
+        self.st.setdefault("bytes", 0)
+        self.st.setdefault("bridge_clients", 0)
+        self.st.setdefault("control_rejected", 0)
+        self.st.setdefault("bridge_rejected_busy", 0)
+        self.st.setdefault("bridge_rejected_uid", 0)
+        self.st["tap_port"] = None
+        self.st.setdefault("tap_clients", 0)
+        self.st.setdefault("tap_dropped", 0)
+        self.st.setdefault("tap_write_rejected", 0)
+
+    def start(self):
+        sock_dir = os.path.dirname(os.path.abspath(self.sock_path))
+        _prepare_socket_dir(sock_dir)
+        if os.path.lexists(self.sock_path):
+            os.unlink(self.sock_path)
+
+        self._ctrl_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            self._ctrl_srv.bind(self.sock_path)
+        finally:
+            os.umask(old_umask)
+        os.chmod(self.sock_path, 0o600)
+        if os.geteuid() == 0:
+            os.chown(self.sock_path, 0, 0)
+        self._ctrl_srv.listen(5)
+        self._ctrl_srv.settimeout(0.2)
+
+        if self.tap_port is not None:
+            self._tap_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._tap_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._tap_srv.bind(("127.0.0.1", self.tap_port))
+            self._tap_srv.listen(8)
+            self._tap_srv.settimeout(0.2)
+            self.bound_tap_port = self._tap_srv.getsockname()[1]
+            self.st["tap_port"] = self.bound_tap_port
+            log("read-only DIAG tap listening on 127.0.0.1:%d (queue=%d)"
+                % (self.bound_tap_port, self.tap_queue_max))
+
+        targets = [self._diag_reader_loop, self._ctrl_accept_loop]
+        if self._tap_srv is not None:
+            targets.append(self._tap_accept_loop)
+        for fn in targets:
+            t = threading.Thread(target=fn, daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def stop(self):
+        self._stop.set()
+        for srv in (self._ctrl_srv, self._tap_srv):
+            if srv is not None:
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+        with self._lock:
+            ctrl_sock = self._ctrl_sock
+            ctrl_q = self._ctrl_queue
+            self._ctrl_sock = None
+            self._ctrl_queue = None
+            subs = list(self._tap_subs)
+            self._consumer_cond.notify_all()
+        if ctrl_q is not None:
+            ctrl_q.put(None)
+        if ctrl_sock is not None:
+            _close_sock(ctrl_sock)
+        for sub in subs:
+            sub.close()
+        for t in self._threads:
+            t.join(timeout=2.0)
+        try:
+            if os.path.lexists(self.sock_path):
+                os.unlink(self.sock_path)
+        except OSError:
+            pass
+
+    def _write_diag(self, data):
+        """Write control bytes to /dev/diag; ONLY called from the exclusive control client."""
+        view = memoryview(data)
+        total = 0
+        with self._diag_write_lock:
+            while total < len(view) and not self._stop.is_set():
+                try:
+                    n = os.write(self.fd, view[total:])
+                    if n <= 0:
+                        break
+                    total += n
+                except BlockingIOError:
+                    try:
+                        select.select([], [self.fd], [], 0.2)
+                    except OSError:
+                        break
+                except InterruptedError:
+                    continue
+
+    def _diag_reader_loop(self):
+        """Dedicated single reader owning all os.read() calls on /dev/diag."""
+        while not self._stop.is_set():
+            with self._lock:
+                while not self._stop.is_set() and self._ctrl_queue is None and not self._tap_subs:
+                    self._consumer_cond.wait(timeout=0.2)
+                if self._stop.is_set():
+                    break
+            try:
+                ready, _, _ = select.select([self.fd], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                continue
+            except InterruptedError:
+                continue
+            except OSError:
+                break
             if not data:
                 break
-            os.write(fd, data)
-    except Exception:
-        pass
+
+            with self._lock:
+                self.st["bytes"] = self.st.get("bytes", 0) + len(data)
+                ctrl_q = self._ctrl_queue
+                subs = list(self._tap_subs)
+
+            if ctrl_q is not None:
+                ctrl_q.put(data)
+
+            dropped_count = 0
+            for sub in subs:
+                if sub.enqueue(data):
+                    dropped_count += 1
+            if dropped_count:
+                with self._lock:
+                    self.st["tap_dropped"] = self.st.get("tap_dropped", 0) + dropped_count
+
+    def _ctrl_accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                c, _ = self._ctrl_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            uid = _get_peer_uid(c)
+            if uid is None or uid != self.allowed_uid:
+                with self._lock:
+                    self.st["bridge_rejected_uid"] = self.st.get("bridge_rejected_uid", 0) + 1
+                log("reject diag client uid=%s" % uid)
+                _close_sock(c)
+                continue
+
+            with self._lock:
+                if self._ctrl_sock is not None:
+                    self.st["bridge_rejected_busy"] = self.st.get("bridge_rejected_busy", 0) + 1
+                    self.st["control_rejected"] = self.st.get("control_rejected", 0) + 1
+                    busy = True
+                else:
+                    q = queue.Queue()
+                    self._ctrl_sock = c
+                    self._ctrl_queue = q
+                    self.st["bridge_clients"] = self.st.get("bridge_clients", 0) + 1
+                    self._consumer_cond.notify_all()
+                    busy = False
+
+            if busy:
+                log("reject diag client: bridge busy")
+                _close_sock(c)
+                continue
+
+            threading.Thread(target=self._ctrl_writer_loop, args=(c, q), daemon=True).start()
+            threading.Thread(target=self._ctrl_reader_loop, args=(c,), daemon=True).start()
+
+    def _clear_ctrl(self, sock):
+        q = None
+        with self._lock:
+            if self._ctrl_sock is sock:
+                q = self._ctrl_queue
+                self._ctrl_sock = None
+                self._ctrl_queue = None
+        if q is not None:
+            q.put(None)
+        _close_sock(sock)
+
+    def _ctrl_writer_loop(self, sock, q):
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    break
+                sock.sendall(chunk)
+        except Exception:
+            pass
+        finally:
+            self._clear_ctrl(sock)
+
+    def _ctrl_reader_loop(self, sock):
+        try:
+            while not self._stop.is_set():
+                data = sock.recv(65536)
+                if not data:
+                    break
+                self._write_diag(data)
+        except Exception:
+            pass
+        finally:
+            self._clear_ctrl(sock)
+
+    def _tap_accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                c, _ = self._tap_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            sub = _TapSubscriber(
+                c,
+                maxlen=self.tap_queue_max,
+                on_close=self._remove_tap_sub,
+                on_write_reject=self._inc_tap_write_reject,
+            )
+            with self._lock:
+                self._tap_subs.append(sub)
+                self.st["tap_clients"] = len(self._tap_subs)
+                self._consumer_cond.notify_all()
+            sub.start()
+
+    def _remove_tap_sub(self, sub):
+        with self._lock:
+            if sub in self._tap_subs:
+                self._tap_subs.remove(sub)
+            self.st["tap_clients"] = len(self._tap_subs)
+
+    def _inc_tap_write_reject(self):
+        with self._lock:
+            self.st["tap_write_rejected"] = self.st.get("tap_write_rejected", 0) + 1
+
+def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_event=None, tap_port=None):
+    if tap_port is None:
+        tap_port = parse_tap_port()
+    bridge = DiagBridge(
+        fd,
+        st,
+        sock_path=sock_path,
+        allowed_uid=allowed_uid,
+        tap_port=tap_port,
+    )
+    bridge.start()
+    if ready_event is not None:
+        ready_event.set()
+    try:
+        if stop_event is not None:
+            while not stop_event.is_set() and not bridge._stop.is_set():
+                stop_event.wait(timeout=0.2)
+        else:
+            while not bridge._stop.is_set():
+                time.sleep(1.0)
+    finally:
+        bridge.stop()
 
 def ring_bytes():
     tot = 0
@@ -123,6 +505,32 @@ def trim_ring(st):
         os.unlink(os.path.join(RING, files[0]))
         st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
 
+def _run_capture_window(cmd, timeout_s, cwd=None):
+    proc = subprocess.Popen(
+        cmd, cwd=QCS if cwd is None else cwd,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        proc.wait(timeout=timeout_s)
+        return False
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return True
+    except Exception:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+
 def capture_loop(fd, st):
     os.makedirs(RING, exist_ok=True)
     seq = 0
@@ -130,16 +538,13 @@ def capture_loop(fd, st):
         seq += 1
         ts = time.strftime("%Y%m%d_%H%M%S")
         pcap = os.path.join(RING, "cap_%s.pcap" % ts)
-        cmd = [sys.executable, "qcsuper.py", "--tcp", "127.0.0.1:%d" % PORT,
+        cmd = [sys.executable, "qcsuper.py", "--tcp", "unix:" + SOCK_PATH,
                "--pcap-dump", pcap, "--dlf-dump", pcap + ".dlf"]
         st["capture_cmd"] = " ".join(cmd)
         t0 = time.time()
         try:
-            subprocess.run(cmd, cwd=QCS, timeout=ROTATE_S,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            st["last_rotation"] = ts
-        except subprocess.TimeoutExpired:
-            st["last_rotation"] = ts + " (rotated)"
+            rotated = _run_capture_window(cmd, ROTATE_S)
+            st["last_rotation"] = ts + " (rotated)" if rotated else ts
         except Exception as e:
             st["capture_error"] = str(e)
             time.sleep(10)
