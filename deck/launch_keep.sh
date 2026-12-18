@@ -1,4 +1,5 @@
 #!/bin/sh
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOG_DIR="/root/deck/logs"
 LOG="$LOG_DIR/deck.log"
 if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
