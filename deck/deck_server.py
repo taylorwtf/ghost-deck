@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, errno, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +10,15 @@ from urllib.parse import parse_qs, urlparse
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+READF_BASE_DIR = "/data/adb"
+READF_MAX_CHARS = 900
+READF_MAX_BYTES = 4096
+READF_ALLOWED_FILENAMES = (
+    "lte_state.json",
+    "decoded_cells.json",
+    "decode_state.json",
+    "watchdog_state.json",
+)
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -474,6 +483,64 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+def _readf_allowlist_map(base_dir=None):
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    mapping = {}
+    for name in READF_ALLOWED_FILENAMES:
+        target = os.path.join(root, "edge-core", name)
+        mapping[f"edge-core/{name}"] = target
+        mapping[f"/data/adb/edge-core/{name}"] = target
+    return mapping
+
+
+def _read_allowed_state_file(requested_file, base_dir=None):
+    if not isinstance(requested_file, str):
+        return {"ok": False, "err": "not whitelisted"}
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    target = _readf_allowlist_map(root).get(requested_file)
+    if target is None:
+        return {"ok": False, "err": "not whitelisted"}
+    real_root = os.path.realpath(root)
+    real_base = os.path.realpath(os.path.join(root, "edge-core"))
+    real_target = os.path.realpath(target)
+    try:
+        if (
+            os.path.commonpath([real_root, real_base]) != real_root
+            or os.path.commonpath([real_base, real_target]) != real_base
+            or real_target == real_base
+        ):
+            return {"ok": False, "err": "not whitelisted"}
+    except ValueError:
+        return {"ok": False, "err": "not whitelisted"}
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(target, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "err": "not whitelisted"}
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(READF_MAX_BYTES)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return {"ok": False, "err": "not whitelisted"}
+        return {"ok": False, "err": str(e)}
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    text = raw.decode("utf-8", errors="replace")
+    total_len = len(text) if st.st_size <= READF_MAX_BYTES else st.st_size
+    return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -595,16 +662,7 @@ def do_action(p, auth_token=None):
         return {"ok": True, "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
-        f = p.get("file", "")
-        ok = ("edge-core/lte_state.json", "edge-core/decoded_cells.json",
-              "edge-core/decode_state.json", "edge-core/watchdog_state.json")
-        if not any(k in f and ".." not in f for k in ok):
-            return {"ok": False, "err": "not whitelisted"}
-        try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
-            return {"ok": True, "len": len(d), "head": d[:900]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
