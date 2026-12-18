@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, contextlib, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +43,35 @@ DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+
+
+def _get_max_ws_clients():
+    try:
+        return max(1, int(os.environ.get("DECK_MAX_WS_CLIENTS", "8")))
+    except ValueError:
+        return 8
+
+
+MAX_WS_CLIENTS = _get_max_ws_clients()
+WS_SEND_TIMEOUT = 5.0
+_WS_LOCK = threading.Lock()
+_WS_ACTIVE = 0
+
+
+def _acquire_ws_slot():
+    global _WS_ACTIVE
+    with _WS_LOCK:
+        if _WS_ACTIVE >= MAX_WS_CLIENTS:
+            return False
+        _WS_ACTIVE += 1
+        return True
+
+
+def _release_ws_slot():
+    global _WS_ACTIVE
+    with _WS_LOCK:
+        if _WS_ACTIVE > 0:
+            _WS_ACTIVE -= 1
 
 
 def is_loopback_host(host):
@@ -625,10 +654,10 @@ def wr_db():
 
 def wifi_rows(n=24):
     try:
-        c = s2_db()
-        return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
-                for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
-                                   "from wifi order by last desc limit ?", (n,))]
+        with contextlib.closing(s2_db()) as c:
+            return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
+                    for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                                       "from wifi order by last desc limit ?", (n,))]
     except Exception:
         return []
 
@@ -675,8 +704,11 @@ def hist_bundle():
 def s2_bundle():
     b = {"ts": time.time()}
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
-        try: b[k] = json.load(open(f))
-        except Exception: b[k] = None
+        try:
+            with open(f) as fh:
+                b[k] = json.load(fh)
+        except Exception:
+            b[k] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
     try:
         fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
@@ -687,7 +719,8 @@ def s2_bundle():
         pass
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
-        dec = json.load(open(SENT + "/decoded_cells.json"))
+        with open(SENT + "/decoded_cells.json") as fh:
+            dec = json.load(fh)
         if isinstance(dec, list):
             cur = b.get("state") or {}
             have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
@@ -709,16 +742,19 @@ def s2_bundle():
     except Exception:
         pass
     try:
-        b["phy"] = json.load(open("/data/adb/edge-core/phy_rssi.json"))
+        with open("/data/adb/edge-core/phy_rssi.json") as fh:
+            b["phy"] = json.load(fh)
     except Exception as e:
         b["phy"] = None
         b["phy_err"] = repr(e)
     try:
-        b["mib"] = json.load(open("/data/adb/edge-core/mib_obs.json"))
+        with open("/data/adb/edge-core/mib_obs.json") as fh:
+            b["mib"] = json.load(fh)
     except Exception:
         b["mib"] = None
     try:
-        b["paging"] = json.load(open("/data/adb/edge-core/paging_obs.json"))
+        with open("/data/adb/edge-core/paging_obs.json") as fh:
+            b["paging"] = json.load(fh)
     except Exception:
         b["paging"] = None
     try:
@@ -726,12 +762,12 @@ def s2_bundle():
     except Exception:
         b["ha_ts"] = None
     try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
-        c1 = s2_db()
-        sibs = {}
-        for pci, data in c1.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
-            j = json.loads(data)
-            if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
-                sibs[pci] = j
+        with contextlib.closing(s2_db()) as c1:
+            sibs = {}
+            for pci, data in c1.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
+                j = json.loads(data)
+                if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
+                    sibs[pci] = j
         for cc in ((b.get("state") or {}).get("lte_cells") or []):
             j = sibs.get(cc.get("pci"))
             if j:
@@ -741,9 +777,9 @@ def s2_bundle():
     b["wifi"] = wifi_rows()
     b["ring"] = ring_files()
     try:
-        c = s2_db()
-        b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
-        b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
+        with contextlib.closing(s2_db()) as c:
+            b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
+            b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
     except Exception:
         b["cells_n"] = 0; b["gnss_n"] = 0
     return b
@@ -1105,34 +1141,64 @@ class H(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send(400, "{}"); return
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
-        self.wfile.flush()
-        sock = self.connection
-        while True:
-            try:
-                msg = json.dumps(s2_bundle()).encode()
-            except Exception:
-                msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
-            try:
-                sock.sendall(hdr + msg)
-            except Exception:
-                return
-            r, _, _ = select.select([sock], [], [], 2.0)
-            if r:
+        if not _acquire_ws_slot():
+            self._send(503, json.dumps({"ok": False, "err": "too many websocket clients"}))
+            return
+        try:
+            self.close_connection = True
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
+            self.wfile.flush()
+            sock = self.connection
+            sock.settimeout(WS_SEND_TIMEOUT)
+            while True:
                 try:
-                    data = sock.recv(1024)
+                    msg = json.dumps(s2_bundle()).encode()
+                except Exception:
+                    msg = b"{}"
+                n = len(msg)
+                if n < 126: hdr = b"\x81" + bytes([n])
+                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                try:
+                    sock.sendall(hdr + msg)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
-                    return
+                r, _, _ = select.select([sock], [], [], 2.0)
+                if r:
+                    try:
+                        data = sock.recv(1024)
+                    except Exception:
+                        return
+                    if not data:
+                        return
+                    opcode = data[0] & 0x0f
+                    if opcode == 8:
+                        try:
+                            sock.sendall(b"\x88\x00")
+                        except Exception:
+                            pass
+                        return
+                    if opcode == 9:
+                        pong_payload = b""
+                        if len(data) >= 2:
+                            masked = bool(data[1] & 0x80)
+                            plen = data[1] & 0x7f
+                            if plen <= 125:
+                                if masked and len(data) >= 6 + plen:
+                                    mask = data[2:6]
+                                    pong_payload = bytes(b ^ mask[i % 4] for i, b in enumerate(data[6:6 + plen]))
+                                elif not masked and len(data) >= 2 + plen:
+                                    pong_payload = data[2:2 + plen]
+                        try:
+                            sock.sendall(bytes([0x8a, len(pong_payload)]) + pong_payload)
+                        except Exception:
+                            return
+        finally:
+            _release_ws_slot()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
