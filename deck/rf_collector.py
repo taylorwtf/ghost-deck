@@ -25,8 +25,8 @@ SCAN_S, POLL_S = 15, 5
 
 def log(*a): print("[collector]", *a, flush=True)
 
-def db_init():
-    c = sqlite3.connect(DB, timeout=15)
+def db_init(db_path=None):
+    c = sqlite3.connect(db_path or DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript("""
     CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
@@ -37,6 +37,14 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts_v ON rssi_hist(key, ts, v);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts_key_v ON rssi_hist(ts, key, v);
+    CREATE INDEX IF NOT EXISTS idx_events_ts_kind ON events(ts, kind);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last DESC);
+    CREATE INDEX IF NOT EXISTS idx_notes_key_txt ON notes(key, txt);
+    CREATE INDEX IF NOT EXISTS idx_watch_key_ts ON watch(key, ts);
     """)
     c.commit()
     return c

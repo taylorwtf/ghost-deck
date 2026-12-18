@@ -219,6 +219,25 @@ def save_state(st):
     json.dump(st, open(tmp, "w"))
     os.replace(tmp, STATE_F)
 
+def db_init(db_path=None):
+    c = sqlite3.connect(db_path or RFDB, timeout=15)
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
+    CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT);
+    CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL);
+    CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER);
+    CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT);
+    CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_sib1_ts ON sib1(ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_phy_ts_rssi ON phy(ts, rssi);
+    CREATE INDEX IF NOT EXISTS idx_mib_ts ON mib(ts DESC);
+    """)
+    c.commit()
+    c.close()
+
 def db_upsert_obs(ts, sim, data):
     c = sqlite3.connect(RFDB, timeout=10)
     c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
@@ -419,6 +438,7 @@ def decode_once():
 
 def loop():
     print("pycrate_ready:", ensure_pycrate(), flush=True)
+    db_init()
     while True:
         decode_once()
         time.sleep(120)
@@ -426,6 +446,7 @@ def loop():
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
+        db_init()
         decode_once()
     else:
         loop()
