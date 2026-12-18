@@ -20,4 +20,8 @@ ld_test_ring/
 # device-local state
 ha_token
 deck_token
+map_config.json
 deck_server.log
+
+# build tooling (host only; tablet chroot runs offline with committed deck/amap_es56.js)
+node_modules/

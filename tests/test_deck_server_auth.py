@@ -213,6 +213,7 @@ class TestDeckServerAuth(unittest.TestCase):
             "/api/export/wifi",
             "/api/export/geojson",
             "/api/stage2",
+            "/api/map/config",
             "/ring/sample.pcap",
             "/map",
             "/map/",

@@ -1,0 +1,12 @@
+{
+  "name": "ghost-deck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:amap": "esbuild src/amap/index.js --bundle --minify --target=chrome56 --format=iife --outfile=deck/amap_es56.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

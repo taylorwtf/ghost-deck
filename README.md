@@ -189,15 +189,18 @@ cat /data/local/deck.log
 ```
 .
 ├── README.md
+├── package.json               # pinned esbuild pipeline (`npm run build:amap`)
+├── src/
+│   └── amap/                  # first-party apartment map source modules -> deck/amap_es56.js
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
 ├── boot/                      # deployed under /data/adb  (Android side)
 │   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
 │   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
 └── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
+    ├── deck_server.py         #   telemetry server + API + runtime map config
     ├── index.html             #   the deck UI (single file, offline assets)
-    ├── map_es56.html · amap_es56.js
+    ├── map_es56.html · amap_es56.js  # kiosk shell + compiled Chrome 56 bundle (built via `npm run build:amap`)
     ├── rf_collector.py        #   sensor fusion -> rf.db
     ├── rf_watchdog.py         #   alert engine
     ├── lte/
