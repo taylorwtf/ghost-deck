@@ -7,6 +7,7 @@ import json, os, sqlite3, time
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
+MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
 CYCLE = 10
@@ -39,17 +40,91 @@ def ha_push(entity, state, attrs):
         pass
 
 
+def normalize_mib_baseline(base):
+    mib = base.get("mib")
+    if not isinstance(mib, dict):
+        base["mib"] = {}
+        return base["mib"]
+    # Migrate/reset legacy flat fingerprint dict (e.g. {"dl_bw": ..., "phich": ...})
+    # to a per-cell "<pci>:<earfcn>" -> fingerprint map.
+    if any(k in mib for k in ("dl_bw", "phich", "part_earfcn", "sched_br", "siunchanged")) or any(
+        not isinstance(v, dict) for v in mib.values()
+    ):
+        base["mib"] = {}
+    return base["mib"]
+
+
+def check_mib_obs(mob, base, alerts, ts, db_path=None):
+    if not isinstance(mob, dict):
+        return
+    mob_cells = mob.get("cells")
+    if not isinstance(mob_cells, dict) or not mob_cells:
+        return
+    mib_base = normalize_mib_baseline(base)
+    for cell_key, fp in sorted(mob_cells.items()):
+        if not isinstance(fp, dict) or not fp:
+            continue
+        parts = str(cell_key).split(":", 1)
+        pci_s = parts[0]
+        earfcn_s = parts[1] if len(parts) > 1 else "?"
+        prev = mib_base.get(cell_key)
+        if prev is None:
+            mib_base[cell_key] = fp
+            alerts.append({
+                "ts": now(),
+                "sev": "INFO",
+                "rule": "MIB_BASELINE",
+                "key": "MIB:" + str(cell_key),
+                "pci": pci_s,
+                "earfcn": earfcn_s,
+                "data": "PCI %s EARFCN %s dl_bw %s phich %s partEARFCN %s" % (
+                    pci_s, earfcn_s,
+                    fp.get("dl_bw"), fp.get("phich"), fp.get("part_earfcn")),
+            })
+        elif prev != fp:
+            _d = {
+                "ts": now(),
+                "sev": "HIGH",
+                "rule": "CELL_RECONFIG",
+                "key": "MIB:" + str(cell_key),
+                "pci": pci_s,
+                "earfcn": earfcn_s,
+                "data": "PCI %s EARFCN %s MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                    pci_s, earfcn_s,
+                    prev.get("dl_bw"), fp.get("dl_bw"),
+                    prev.get("phich"), fp.get("phich"),
+                    prev.get("part_earfcn"), fp.get("part_earfcn")),
+            }
+            if fresh("CELL_RECONFIG", str(cell_key) + "|" + _d.get("data", "")):
+                alerts.append(_d)
+            try:
+                db2 = sqlite3.connect(db_path or DB, timeout=10)
+                db2.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,rule TEXT,data TEXT)")
+                db2.execute(
+                    "insert into events values(?,?,?,?)",
+                    (ts, "watchdog", "CELL_RECONFIG",
+                     json.dumps({"cell": cell_key, "pci": pci_s, "earfcn": earfcn_s,
+                                 "prev": prev, "fp": fp})),
+                )
+                db2.commit()
+                db2.close()
+            except Exception:
+                pass
+            mib_base[cell_key] = fp
+
+
 def main():
-    base = {"bssids": {}, "ssid_bss": {}}
+    base = {"bssids": {}, "ssid_bss": {}, "mib": {}}
     try:
         base = json.load(open(BASE))
     except Exception:
         pass
+    normalize_mib_baseline(base)
     alerts = []
     while True:
         if os.path.exists("/data/adb/edge-core/wd_reset"):
             os.unlink("/data/adb/edge-core/wd_reset")
-            base = {"bssids": {}, "ssid_bss": {}}
+            base = {"bssids": {}, "ssid_bss": {}, "mib": {}}
             alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         try:
             st = json.load(open(STATE))
@@ -130,31 +205,9 @@ def main():
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
-            mob = json.load(open("/data/adb/edge-core/mib_obs.json"))
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                                   "key": "MIB",
-                                   "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                                       prev.get("dl_bw"), fp.get("dl_bw"),
-                                       prev.get("phich"), fp.get("phich"),
-                                       prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
+            with open(MIB_OBS) as mf:
+                mob = json.load(mf)
+            check_mib_obs(mob, base, alerts, ts, db_path=DB)
         except Exception:
             pass
         # --- paging volume: attach/paging traffic evidence per window

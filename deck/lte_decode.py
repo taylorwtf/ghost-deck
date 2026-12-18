@@ -12,34 +12,13 @@ for p in ("/root/deck/pylibs",):
 RING = "/root/deck/lte/ring"
 
 def ensure_pycrate():
+    if "/root/deck/pylibs" not in sys.path:
+        sys.path.insert(0, "/root/deck/pylibs")
     try:
-        import pycrate_lte  # noqa
+        from pycrate_asn1dir import RRCLTE  # noqa: F401
         return True
     except Exception:
-        pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
         return False
-    return False
 
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
@@ -50,9 +29,75 @@ QC_EPOCH = 315964800             # 1980-01-06
 def qc_ts(q):
     return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / 0x100000
 
-CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
-CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
+# Versioned 0xB0C0 channel lookup tables matching vendored QCSuper
+# (deck/lte/qcsuper/src/qcsuper/modules/pcap_dump.py:L380-L450 and
+#  deck/lte/qcsuper/src/qcsuper/protocol/log_types.py:L52-L94).
+LTE_UL_DCCH_NB = 52
+_CH_NB = {
+    45: "BCCH_BCH_NB",
+    46: "BCCH_DL_SCH_NB",
+    47: "PCCH_NB",
+    48: "DL_CCCH_NB",
+    49: "DL_DCCH_NB",
+    50: "UL_CCCH_NB",
+    52: "UL_DCCH_NB",
+}
+_CH_V9 = {
+    8: "BCCH_BCH",
+    9: "BCCH_DL_SCH",
+    10: "MCCH",
+    11: "PCCH",
+    12: "DL_CCCH",
+    13: "DL_DCCH",
+    14: "UL_CCCH",
+    15: "UL_DCCH",
+}
+_CH_V0 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    3: "MCCH",
+    4: "PCCH",
+    5: "DL_CCCH",
+    6: "DL_DCCH",
+    7: "UL_CCCH",
+    8: "UL_DCCH",
+}
+_CH_V14 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    4: "MCCH",
+    5: "PCCH",
+    6: "DL_CCCH",
+    7: "DL_DCCH",
+    8: "UL_CCCH",
+    9: "UL_DCCH",
+}
+_CH_V19 = {
+    1: "BCCH_BCH",
+    3: "BCCH_DL_SCH",
+    6: "MCCH",
+    7: "PCCH",
+    8: "DL_CCCH",
+    9: "DL_DCCH",
+    10: "UL_CCCH",
+    11: "UL_DCCH",
+}
+
+
+def resolve_channel(ext_header_ver, chtype):
+    if chtype in (254, 255):
+        return None
+    if LTE_UL_DCCH_NB < chtype <= LTE_UL_DCCH_NB + 9:
+        chtype -= 9
+    tbl = dict(_CH_NB)
+    tbl.update(_CH_V9)
+    if ext_header_ver in (14, 15, 16, 20, 24, 25):
+        tbl.update(_CH_V14)
+    elif ext_header_ver == 19 or ext_header_ver >= 26:
+        tbl.update(_CH_V19)
+    elif ext_header_ver not in (9, 12):
+        tbl.update(_CH_V0)
+    return tbl.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
@@ -73,25 +118,21 @@ def _rrc_spec():
             _rspec = False
     return _rspec
 
-def _adec(cls_name, b, maxoff=3):
+def _adec(cls_name, b):
     sp = _rrc_spec()
-    if not sp:
+    if not sp or not b:
         return None
     cls = getattr(sp, cls_name, None)
     if cls is None:
         return None
-    for o in range(0, maxoff):
-        bb = b[o:]
-        if len(bb) < 3:
-            continue
-        try:
-            v = copy.deepcopy(cls)
-            v.from_aper(bytes(bb))
-            val = v.get_val()
-            if isinstance(val, dict) and val:
-                return val
-        except Exception:
-            pass
+    try:
+        v = copy.deepcopy(cls)
+        v.from_uper(bytes(b))
+        val = v.get_val()
+        if isinstance(val, dict) and val:
+            return val
+    except Exception:
+        pass
     return None
 
 def mib_facts(val):
@@ -119,7 +160,13 @@ def page_count(val):
         except Exception:
             return 0
     try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
+        recs = (
+            p.get("pagingRecordList")
+            or p.get("paging-RecordList")
+            or (p.get("nonCriticalExtension") or {}).get("paging-RecordList")
+            or []
+        )
+        return len(recs)
     except Exception:
         return 0
 
@@ -136,35 +183,47 @@ def parse_ext(payload):
     fmt = "H" if ev < 8 else "I"
     hs = "<" + fmt + "HBH"
     hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    if len(payload) < off + hsz:
         return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
+    if struct.unpack_from("<H", payload, off + hsz - 2)[0] != len(payload) - (off + hsz):
         hs = "<" + fmt + "HB4xH"
         hsz = struct.calcsize(hs)
     if len(payload) < off + hsz:
         return None
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     body = payload[off + hsz: off + hsz + ln]
-    return phy, freq, sfn, chtype, body
+    return ev, phy, freq, sfn, chtype, body
 
-def decode_sib(body):
-    # try BCCH_DL_SCH_Message wrapper, then bare MessageType
-    from pycrate_lte import RRC_DECODE
-    for spec in (None, "BCCH_DL_SCH_MessageType"):
-        try:
-            dec = RRC_DECODE(spec) if spec else RRC_DECODE()
-            top, _ = dec.from_per(body)
-            return top
-        except Exception:
-            continue
+def parse_pcch_v9(body):
+    # Parse and strip Qualcomm 0xB0CB sub-header; skip unrecognized versions.
+    if len(body) < 11:
+        return None
+    ver = body[0]
+    if ver == 1:
+        hsz = struct.calcsize("<BBBHHHH")
+        if len(body) <= hsz:
+            return None
+        pdu_len = struct.unpack_from("<H", body, hsz - 2)[0]
+        if pdu_len > 0 and pdu_len == len(body) - hsz:
+            return body[hsz: hsz + pdu_len]
+        return None
+    if ver in (2, 9):
+        hsz = struct.calcsize("<BBBHIHH")
+        if len(body) > hsz:
+            pdu_len = struct.unpack_from("<H", body, hsz - 2)[0]
+            if pdu_len > 0 and pdu_len == len(body) - hsz:
+                return body[hsz: hsz + pdu_len]
+        if ver == 9:
+            pr = parse_ext(body)
+            if pr and pr[5]:
+                return pr[5]
+        return None
     return None
 
 def dl_sch_facts(msg):
-    # strict APER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
+    # UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
-        v = _adec("BCCH_DL_SCH_Message", msg, 2)
+        v = _adec("BCCH_DL_SCH_Message", msg)
         if not v:
             return None
         m = v.get("message", {})
@@ -267,43 +326,48 @@ def decode_once():
                         phy_samples.append((qc_ts(q), rssi))
                         if len(phy_samples) > 6000:
                             del phy_samples[:4000]
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
+                if lt == LOG_PCCH_V9 and len(body) == ln - 12:
+                    pcch_payload = parse_pcch_v9(body)
+                    if pcch_payload:
+                        v = _adec("PCCH_Message", pcch_payload)
+                        if v:
+                            pages += 1
+                            page_recs += page_count(v)
                 if lt == LOG_RRC_OTA and len(body) == ln - 12:
                     pr = parse_ext(body)
                     if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
+                        ev, phy, freq, sfn, chtype, msg = pr
+                        ch_name = resolve_channel(ev, chtype)
+                        if ch_name is None:
+                            continue
+                        rec = dict(cells.get((phy, freq)) or known.get((phy, freq)) or {})
+                        rec.update({"pci": phy, "earfcn": freq, "src": "diag",
+                                    "ch": ch_name, "t": time.time()})
                         if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
-                            if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
+                            if ch_name == "BCCH_BCH":
+                                v = _adec("BCCH_BCH_Message", msg)
+                                if v:
+                                    mfp = mib_facts(v)
+                                    if mfp:
+                                        mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), phy, freq, mfp))
+                            elif ch_name == "PCCH":
+                                v = _adec("PCCH_Message", msg)
                                 if v:
                                     pages += 1
                                     page_recs += page_count(v)
-                                else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
-                                            except Exception:
-                                                pass
+                            elif ch_name == "BCCH_DL_SCH":
+                                f2 = dl_sch_facts(msg)
+                                if f2:
+                                    rec.update(f2)
+                                    if f2.get("cell_id") is not None:
+                                        try:
+                                            c2 = sqlite3.connect(RFDB, timeout=10)
+                                            c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
+                                            c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
+                                                       (time.time(), phy, freq, json.dumps(f2)))
+                                            c2.commit(); c2.close()
+                                        except Exception:
+                                            pass
                         cells[(phy, freq)] = rec
                         n_parsed += 1
             st["offsets"][path] = off
@@ -351,7 +415,7 @@ def decode_once():
                 c = sqlite3.connect(RFDB, timeout=10)
                 c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
                 c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
-                for t, f in mibs[-40:]:
+                for t, _phy, _freq, f in mibs[-40:]:
                     c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
                 if pages:
                     c.execute("INSERT INTO paging VALUES(?,?,?)",
@@ -360,14 +424,27 @@ def decode_once():
             except Exception:
                 pass
         if mibs:
-            fp = mibs[-1][1]
+            mib_cells = {}
+            try:
+                with open(MIB_F) as mf:
+                    prev_mob = json.load(mf)
+                if isinstance(prev_mob, dict) and isinstance(prev_mob.get("cells"), dict):
+                    mib_cells.update(prev_mob["cells"])
+            except Exception:
+                pass
+            for t, phy, freq, fp in mibs:
+                mib_cells["%s:%s" % (phy, freq)] = fp
+                r = known.get((phy, freq))
+                if r is not None:
+                    r["mib"] = fp
+                    r["mib_t"] = t
+            last_fp = mibs[-1][3]
             tmp = MIB_F + ".tmp"
-            json.dump({"ts": time.time(), "last": fp,
-                       "fps": [f for _, f in mibs][-20:]}, open(tmp, "w"))
+            with open(tmp, "w") as mf:
+                json.dump({"ts": time.time(), "last": last_fp,
+                           "fps": [f for _, _, _, f in mibs][-20:],
+                           "cells": mib_cells}, mf)
             os.replace(tmp, MIB_F)
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
         if pages:
             tmp = PAGE_F + ".tmp"
             json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
