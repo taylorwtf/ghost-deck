@@ -58,7 +58,7 @@ def load_oui():
 def wpa(cmd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = "/data/misc/wifi/sockets/wpc_%d" % os.getpid()
+    tmp = os.path.join(os.path.dirname(SOCK), "wpc_%d" % os.getpid())
     try:
         try: os.unlink(tmp)
         except OSError: pass
@@ -70,13 +70,13 @@ def wpa(cmd):
         out = []
         while True:
             try:
-                d = s.recv(4096)
+                d = s.recv(65536)
             except socket.timeout:
                 break
             if not d: break
             out.append(d.decode("utf-8", "replace"))
-            if len(d) < 4096: break
-        return "\n".join(out)
+            if len(d) < 65536: break
+        return "".join(out)
     except Exception as e:
         return "ERR " + str(e)
     finally:
@@ -101,7 +101,7 @@ def dumpsys_bss():
         if not started:
             continue
         p = ln.split()
-        if len(p) < 5 or ":" not in p[0]:
+        if len(p) < 4 or ":" not in p[0]:
             if rows:
                 break
             continue
@@ -109,7 +109,10 @@ def dumpsys_bss():
             mhz = int(p[1]); rssi = int(p[2])
         except ValueError:
             continue
-        ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
+        tokens = p[4:]
+        if tokens and tokens[-1].startswith("[") and tokens[-1].endswith("]"):
+            tokens = tokens[:-1]
+        ssid = " ".join(tokens) if tokens else "<hidden>"
         rows.append((p[0], mhz, rssi, ssid))
     return rows
 
@@ -122,7 +125,7 @@ def hist_add(db, key, v, now):
 
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
-    if r.startswith("ERR") or "FAIL" in r or not r.strip():
+    if r.startswith("ERR") or r.strip().startswith("FAIL") or not r.strip():
         rows = dumpsys_bss()
         if not rows:
             st["wifi"] = "STANDBY_CTRL_" + r[:20]
@@ -146,6 +149,7 @@ def wifi_poll(db, oui, st):
                            (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
+                hist_add(db, "w:" + bssid, lvl, now)
             n += 1
         if int(st.get("cycles", 0)) % 600 == 0:
             db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
@@ -158,16 +162,20 @@ def wifi_poll(db, oui, st):
     now = time.time()
     n = 0
     for ln in lines:
-        p = ln.split("\t")
-        if len(p) < 5:
+        p = ln.split("\t", 4)
+        if len(p) < 4:
             continue
-        bssid, freq, q, lvl, ss_enc = p[0], p[1], p[2], p[3], p[4]
+        bssid, freq, rssi_raw, flags = p[0].strip(), p[1], p[2], p[3]
+        if not bssid:
+            continue
+        ssid_raw = p[4] if len(p) > 4 else ""
         try:
             mhz = int(freq)
+            rssi = int(rssi_raw)
         except ValueError:
             continue
-        enc = ss_enc.split()[0] if ss_enc else "?"
-        ssid = ss_enc[len(enc):].strip() or "<hidden>"
+        enc = flags.strip() or "?"
+        ssid = ssid_raw.strip() or "<hidden>"
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -177,12 +185,13 @@ def wifi_poll(db, oui, st):
         row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
         if row:
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, int(lvl), now)
+                       (ssid, chan, mhz, rssi, enc, vend, now, bssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
+                       (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         n += 1
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
@@ -245,7 +254,11 @@ def main():
         if not os.path.exists(SOCK):
             ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
-        wifi_poll(db, oui, st)
+        try:
+            wifi_poll(db, oui, st)
+        except Exception as e:
+            log("wifi_poll error:", repr(e))
+            st["wifi"] = "ERR_" + type(e).__name__
         usb_poll(db, st)
         lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
