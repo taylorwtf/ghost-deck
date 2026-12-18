@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -43,6 +43,51 @@ DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+
+ALLOWED_ASSET_EXTS = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
+ALLOWED_FONT_EXTS = frozenset({".woff2", ".woff", ".ttf", ".otf"})
+FONT_CONTENT_TYPES = {
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+}
+
+
+def _resolve_confined_file(base_dir, rel_name, allowed_exts=None):
+    """Resolve a single-level filename inside base_dir, rejecting symlinks, traversal, and disallowed extensions."""
+    if not base_dir or not rel_name:
+        return None
+    name = unquote(rel_name)
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or os.path.basename(name) != name
+    ):
+        return None
+    if allowed_exts is not None:
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in allowed_exts:
+            return None
+    try:
+        if not os.path.isdir(base_dir):
+            return None
+        candidate = os.path.join(base_dir, name)
+        if os.path.islink(candidate):
+            return None
+        base_real = os.path.realpath(base_dir)
+        target_real = os.path.realpath(candidate)
+        if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+            return None
+        st = os.lstat(target_real)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return target_real
+    except (OSError, ValueError):
+        return None
 
 
 def is_loopback_host(host):
@@ -1170,7 +1215,9 @@ class H(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=3600')
+        self.send_header('Cache-Control', 'private, max-age=3600')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'SAMEORIGIN')
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
@@ -1309,8 +1356,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
         elif path_only.startswith('/assets/'):
-            name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            rel = path_only[len('/assets/'):]
+            fp = _resolve_confined_file(os.path.join(DECK_DIR, 'assets'), rel, allowed_exts=ALLOWED_ASSET_EXTS)
+            if not fp:
+                self._send(404, b'not found', 'text/plain')
+                return
+            self._send_file_range(fp)
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
@@ -1355,14 +1406,18 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
+            rel = path_only[len("/ring/"):]
+            if rel.startswith("usb__"):
+                fp = _resolve_confined_file(USB_RING, rel[5:])
             else:
-                fp = os.path.join(RING_DIR, name)
+                fp = _resolve_confined_file(RING_DIR, rel)
+            if not fp:
+                self._send(404, b"{}")
+                return
             try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+                with open(fp, "rb") as fh:
+                    self._send(200, fh.read(), "application/octet-stream")
+            except OSError:
                 self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
@@ -1373,10 +1428,17 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
-            name = os.path.basename(path_only)
+            rel = path_only[len("/fonts/"):]
+            fp = _resolve_confined_file(os.path.join(DECK_DIR, "fonts"), rel, allowed_exts=ALLOWED_FONT_EXTS)
+            if not fp:
+                self._send(404, b"")
+                return
+            ext = os.path.splitext(fp)[1].lower()
+            ctype = FONT_CONTENT_TYPES.get(ext, "font/woff2")
             try:
-                self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
-            except Exception:
+                with open(fp, "rb") as fh:
+                    self._send(200, fh.read(), ctype)
+            except OSError:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
             try:
