@@ -1,27 +1,41 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
-from socket import socket, AF_INET, SOCK_STREAM
+from socket import socket, AF_INET, AF_UNIX, SOCK_STREAM
 from logging import debug, error, info, warning
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
 
 """
-    This class implements reading Qualcomm DIAG data from a remote TCP service.
+    This class implements reading Qualcomm DIAG data from a remote TCP or local
+    Unix domain socket service.
 """
 
 
 class TcpConnector(HdlcMixin, BaseInput):
     def __init__(self, args):
+        self.socket = None
 
-        address, port = args.split(':')
-        self.socket = socket(AF_INET, SOCK_STREAM)
+        if args.startswith('unix:'):
+            unix_path = args[len('unix:'):]
+            if not unix_path:
+                error('Invalid Unix socket target: path is empty')
+                exit()
+            self.socket = socket(AF_UNIX, SOCK_STREAM)
+            try:
+                self.socket.connect(unix_path)
+            except Exception:
+                error('Could not communicate with the DIAG device through Unix socket')
+                exit()
+        else:
+            address, port = args.split(':')
+            self.socket = socket(AF_INET, SOCK_STREAM)
 
-        try:
-            self.socket.connect((address, int(port)))
+            try:
+                self.socket.connect((address, int(port)))
 
-        except Exception:
-            error('Could not communicate with the DIAG device through TCP')
-            exit()
+            except Exception:
+                error('Could not communicate with the DIAG device through TCP')
+                exit()
 
         self.received_first_packet = False
 
@@ -39,9 +53,11 @@ class TcpConnector(HdlcMixin, BaseInput):
     def read_loop(self):
         while True:
             while self.TRAILER_CHAR not in self.packet_buffer:
-                # Read message from the TCP socket
+                # Read message from the socket
 
                 socket_read = self.socket.recv(1024 * 1024 * 10)
+                if not socket_read:
+                    return
 
                 self.packet_buffer += socket_read
 
@@ -71,4 +87,6 @@ class TcpConnector(HdlcMixin, BaseInput):
                 self.dispatch_received_diag_packet(unframed_message)
 
     def __del__(self):
-        self.socket.close()
+        sock = getattr(self, 'socket', None)
+        if sock is not None:
+            sock.close()
