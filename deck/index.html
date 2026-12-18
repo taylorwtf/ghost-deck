@@ -683,6 +683,8 @@ body.sleep .pulse{animation:none}
  <div id="bootz">
   <div id="bootOpStage">
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.png?v=rig2" autoplay loop muted playsinline></video>
+   <img id="bootOpImg" src="/assets/operator_hud.png" alt="Operator Portrait" style="display:none"/>
+   <div class="op-tag-tl" id="bootOpTag">OP // RECON01</div>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
   </div>
   <canvas id="bootCanvas" width="1920" height="1200"></canvas>
@@ -1139,6 +1141,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  var vs=document.querySelectorAll(".view");
  for(i=0;i<vs.length;i++)vs[i].className="view"+(vs[i].id==="v-"+v?" on":"");
  if(v==="hud"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+ if(v==="hud"&&window._opStartRig)window._opStartRig();
  if(v==="fx"){loadExports();drawFx2();}
  if(v==="field"){loadField();} if(v==="pres"){loadPres();} if(v==="graph"){loadGraph();}}
 function connect(){
@@ -2187,15 +2190,15 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
   var bv=$("bootVid"),bi=$("bootOpImg");
-  if(bv&&bi){
-   if(op.video){
-    bi.style.display="none";bv.style.display="block";
+  if(op.video){
+   if(bi)bi.style.display="none";
+   if(bv){
+    bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();bv.play();}catch(e){}}
-   }else{
-    try{bv.pause();}catch(e){}
-    bv.style.display="none";bi.style.display="block";
-    if(op.portrait)bi.src=op.portrait+"?t="+Date.now();
    }
+  }else{
+   if(bv){try{bv.pause();}catch(e){}bv.style.display="none";}
+   if(bi){bi.style.display="block";if(op.portrait)bi.src=op.portrait+"?t="+Date.now();}
   }
   if(op.portrait){
    var im=new Image();
@@ -2229,7 +2232,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 
  function selectOperator(it){
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.video?"local":"grok"})})
+   body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
   .then(function(r){return r.json();})
   .then(function(d){if(d&&d.ok&&d.active){applyOperator(d.active);renderRoster();toast("operator "+d.active.name);}})
   .catch(function(){});
@@ -2302,18 +2305,28 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  };
 
  // Reactive 2D Canvas Operator Rig (ng13 - zero gradients, Chrome 56 safe)
+ var OP_RAF=0;
+ function startOpRig(){
+  if(VIEW==="hud"&&!OP_RAF)OP_RAF=requestAnimationFrame(drawOpRig);
+ }
+ window._opStartRig=startOpRig;
  function drawOpRig(){
-  requestAnimationFrame(drawOpRig);
-  if(VIEW!=="hud")return;
-  var c=$("opCanvas");if(!c)return;
+  if(VIEW!=="hud"){OP_RAF=0;return;}
+  var c=$("opCanvas");if(!c){OP_RAF=0;return;}
   var x=c.getContext("2d"),W=c.width,H=c.height;
   OP_STATE.frame++;
   var t=OP_STATE.frame/60;
   x.clearRect(0,0,W,H);
 
+  // Align feed freshness with main HUD status bar (IS_CACHED / staleSec > 20)
+  var nowS=Date.now()/1000;
+  var staleSec=(typeof lastMsg!=="undefined"&&lastMsg)?(nowS-lastMsg/1000):999;
+  var isCached=(typeof IS_CACHED!=="undefined"&&IS_CACHED);
+  var isStale=!isCached&&staleSec>20;
+
   // Compute live peak dBm & focus emitter from HUD_CONS
   var peakDbm=-110,focusLbl="WIDEBAND SCAN",liveN=0;
-  if(typeof HUD_CONS!=="undefined"&&HUD_CONS.length){
+  if(!isStale&&typeof HUD_CONS!=="undefined"&&HUD_CONS.length){
    liveN=HUD_CONS.length;
    for(var i=0;i<HUD_CONS.length;i++){
     var cc=HUD_CONS[i];
@@ -2321,17 +2334,19 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     if(HUD_HOVER&&cc.skey===HUD_HOVER)focusLbl=String(cc.id||cc.skey).toUpperCase().slice(0,18);
    }
   }
-  if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
-  var rfNorm=Math.max(0,Math.min(1,(peakDbm+105)/75));
+  if(!isStale&&DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
+  var rfNorm=isStale?0:Math.max(0,Math.min(1,(peakDbm+105)/75));
   if(OP_STATE.alertPulse>0)OP_STATE.alertPulse=Math.max(0,OP_STATE.alertPulse-0.015);
 
-  // Update operator bio every 15 frames
-  if(OP_STATE.frame%15===0){
-   var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
-   var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
+  // Update operator bio on first frame and every 15 frames
+  if(OP_STATE.frame===1||OP_STATE.frame%15===0){
+   var pk=$("opPeak");if(pk)pk.textContent=(!isStale&&peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
+   var fc=$("opFocus");if(fc)fc.textContent=isStale?"NO LIVE FEED":focusLbl;
    var st=$("opState");
    if(st){
-    if(OP_STATE.alertPulse>0.15){st.textContent="ANOMALY LOCK";st.style.color="#e21b79";}
+    if(isCached){st.textContent="CACHED FEED";st.style.color="#9aa6bd";}
+    else if(isStale){st.textContent="LINK DOWN";st.style.color="#e21b79";}
+    else if(OP_STATE.alertPulse>0.15){st.textContent="ANOMALY LOCK";st.style.color="#e21b79";}
     else if(HUD_HOVER||DRAWK){st.textContent="TARGET LOCK";st.style.color="#2dccd3";}
     else{st.textContent=liveN>0?("TRACKING "+liveN):"STANDBY";st.style.color="#2dccd3";}
    }
@@ -2379,8 +2394,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.moveTo(m,H-m-L);x.lineTo(m,H-m);x.lineTo(m+L,H-m);
   x.moveTo(W-m-L,H-m);x.lineTo(W-m,H-m);x.lineTo(W-m,H-m-L);
   x.stroke();
+  OP_RAF=requestAnimationFrame(drawOpRig);
  }
- requestAnimationFrame(drawOpRig);
+ startOpRig();
 })();
 
 </script>

@@ -1186,16 +1186,22 @@ class H(BaseHTTPRequestHandler):
                 except BrokenPipeError:
                     break
                 rem -= len(chunk)
+    @staticmethod
+    def _op_source(portrait):
+        fn = os.path.basename(str(portrait or '').split('?', 1)[0]).lower()
+        return 'grok' if fn.startswith('grok_') else 'local'
     def _op_active(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         ap = os.path.join(adir, 'active.json')
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.png','source':'local'}
         try:
-            d = json.loads(open(ap).read())
+            with open(ap) as af:
+                d = json.loads(af.read())
             default.update(d)
         except Exception:
             pass
+        default['source'] = self._op_source(default.get('portrait', ''))
         return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
@@ -1203,9 +1209,21 @@ class H(BaseHTTPRequestHandler):
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
+                items.append({
+                    'name': os.path.splitext(fn)[0].upper(),
+                    'portrait': '/assets/' + fn,
+                    'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else '',
+                    'source': self._op_source(fn),
+                })
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
+        key_txt = ''
+        if os.path.isfile(key_file):
+            try:
+                with open(key_file) as kf:
+                    key_txt = kf.read().strip()
+            except Exception:
+                key_txt = ''
+        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_txt)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
@@ -1536,7 +1554,7 @@ class H(BaseHTTPRequestHandler):
                 if 'portrait' in p: cur['portrait'] = p['portrait']
                 if 'video' in p: cur['video'] = p['video']
                 if 'name' in p: cur['name'] = p['name']
-                cur['source'] = p.get('source', 'local')
+                cur['source'] = self._op_source(cur.get('portrait', ''))
                 with open(os.path.join(adir, 'active.json'), 'w') as af:
                     af.write(json.dumps(cur))
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
