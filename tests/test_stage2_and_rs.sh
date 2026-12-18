@@ -75,24 +75,31 @@ assert_fail "boot/stage2-service.sh has zero /data/local/deck.log references" \
 UNBRACKETED=$(grep -E '(pgrep|pkill) -f ' "$REPO_ROOT/boot/stage2-service.sh" | grep -v "'\[" || true)
 assert_eq "boot/stage2-service.sh uses bracketed patterns for all pgrep/pkill -f" "$UNBRACKETED" ""
 
-# Source stage2-service.sh helpers in library mode
+# Source boot/99-deck.sh and stage2-service.sh helpers in library mode
+DECK_BOOT_LIB_ONLY=1
 STAGE2_LIB_ONLY=1
 CH="$TMPDIR_ROOT/fake_chroot"
+DECK_DIR="$CH/root/deck"
+LOG_DIR="$DECK_DIR/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+DECK_EXPECTED_UID="$CURRENT_UID"
 STAGE2_EXPECTED_UID="$CURRENT_UID"
+# shellcheck source=../boot/99-deck.sh
+. "$REPO_ROOT/boot/99-deck.sh"
 # shellcheck source=../boot/stage2-service.sh
 . "$REPO_ROOT/boot/stage2-service.sh"
 
 mkdir -p "$CH/root/deck/lte" "$CH/data/misc/wifi/sockets"
 chmod 700 "$CH" "$CH/root" "$CH/root/deck" "$CH/root/deck/lte"
 
-assert_pass "stage2 prepare_host_log succeeds on trusted chroot" prepare_host_log
+assert_pass "stage2 prepare_host_log succeeds on trusted chroot" prepare_host_log "$CURRENT_UID"
 
 ln -s "$TMPDIR_ROOT/outside.log" "$CH/root/deck/logs/sym.log"
 assert_fail "stage2 verify_trusted_log rejects symlinked log" \
   verify_trusted_log "$CH/root/deck/logs/sym.log" "$CURRENT_UID"
 
 chmod 777 "$CH/root/deck/logs"
-assert_fail "stage2 prepare_host_log rejects world-writable log dir" prepare_host_log
+assert_fail "stage2 prepare_host_log rejects world-writable log dir" prepare_host_log "$CURRENT_UID"
 chmod 700 "$CH/root/deck/logs"
 
 # =========================================================================
@@ -117,12 +124,21 @@ print("started " + sys.argv[0], flush=True)
 while True:
     time.sleep(1)
 PY
+  chmod 700 "$_py"
 done
 cat > "$CH/root/deck/launch_keep.sh" <<'SH'
 #!/bin/sh
 exit 0
 SH
 chmod 700 "$CH/root/deck/launch_keep.sh"
+
+PROC_MOUNTS_FIX="$TMPDIR_ROOT/proc_mounts"
+cat > "$PROC_MOUNTS_FIX" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
 
 # Mock chroot: remap /root/deck/... -> $CH/root/deck/... and exec directly
 cat > "$MOCK_BIN/chroot" <<'SH'
@@ -132,8 +148,24 @@ shift
 _cmd="$1"
 shift
 case "$_cmd" in
+  /bin/sh)
+    # Handle: /bin/sh -c "export PATH=...; exec /usr/bin/python3 -u /root/deck/..."
+    if [ "$1" = "-c" ]; then
+      _body="$2"
+      case "$_body" in
+        *"exec /usr/bin/python3 -u "*)
+          _script="${_body##*exec /usr/bin/python3 -u }"
+          exec /usr/bin/python3 -u "${_ch}${_script}"
+          ;;
+        *"exec /bin/sh "*)
+          _script="${_body##*exec /bin/sh }"
+          exec /bin/sh "${_ch}${_script}"
+          ;;
+      esac
+    fi
+    exit 0
+    ;;
   /usr/bin/python3)
-    # rewrite script arg
     _u="$1"; shift
     _script="$1"; shift
     exec /usr/bin/python3 "$_u" "${_ch}${_script}" "$@"
@@ -167,22 +199,45 @@ exit 0
 SH
 chmod 755 "$MOCK_BIN/am"
 
-STAGE2_BOOT_LOG="$TMPDIR_ROOT/stage2-boot.log"
+STAGE2_EDGE="$TMPDIR_ROOT/edge-core"
+STAGE2_LOG_FILE="$STAGE2_EDGE/stage2-boot.log"
 ORIG_PATH="$PATH"
 PATH="$MOCK_BIN:$ORIG_PATH" \
   CH="$CH" \
-  STAGE2_BOOT_LOG="$STAGE2_BOOT_LOG" \
+  DECK_DIR="$CH/root/deck" \
+  LOG_DIR="$CH/root/deck/logs" \
+  HOST_LOG="$CH/root/deck/logs/deck.log" \
+  DECK_LOG_DIR="$CH/root/deck/logs" \
+  HOST_DECK_LOG="$CH/root/deck/logs/deck.log" \
+  STAGE2_DECK_LOG="$CH/root/deck/logs/deck.log" \
+  EDGE_CORE_DIR="$STAGE2_EDGE" \
+  STAGE2_LOG="$STAGE2_LOG_FILE" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  PROC_MOUNTS="$PROC_MOUNTS_FIX" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
   STAGE2_EXPECTED_UID="$CURRENT_UID" \
-  STAGE2_WAIT_ITERS=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
   STAGE2_LIB_ONLY=0 \
   /bin/sh "$REPO_ROOT/boot/stage2-service.sh"
 sleep 0.4
 
 PATH="$MOCK_BIN:$ORIG_PATH" \
   CH="$CH" \
-  STAGE2_BOOT_LOG="$STAGE2_BOOT_LOG" \
+  DECK_DIR="$CH/root/deck" \
+  LOG_DIR="$CH/root/deck/logs" \
+  HOST_LOG="$CH/root/deck/logs/deck.log" \
+  DECK_LOG_DIR="$CH/root/deck/logs" \
+  HOST_DECK_LOG="$CH/root/deck/logs/deck.log" \
+  STAGE2_DECK_LOG="$CH/root/deck/logs/deck.log" \
+  EDGE_CORE_DIR="$STAGE2_EDGE" \
+  STAGE2_LOG="$STAGE2_LOG_FILE" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  PROC_MOUNTS="$PROC_MOUNTS_FIX" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
   STAGE2_EXPECTED_UID="$CURRENT_UID" \
-  STAGE2_WAIT_ITERS=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
   STAGE2_LIB_ONLY=0 \
   /bin/sh "$REPO_ROOT/boot/stage2-service.sh"
 sleep 0.4
