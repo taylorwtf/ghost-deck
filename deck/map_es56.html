@@ -24,6 +24,17 @@
   .amap .row>*+*{margin-left:8px}
   .amap .swatches>*+*{margin-left:7px}
   .amap .trow>*+*{margin-left:8px}
+  #deckMapAuthBanner{position:fixed;top:0;left:0;right:0;z-index:99999;background:rgba(8,12,23,0.96);border-bottom:1px solid #E2554F;color:#e8ecf4;font:12px/1.45 'JetBrains Mono',ui-monospace,Menlo,monospace;padding:10px 14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;box-shadow:0 8px 24px rgba(0,0,0,0.6)}
+  #deckMapAuthBanner .dma-msg{margin:4px 12px 4px 0}
+  #deckMapAuthBanner .dma-kicker{color:#E2554F;font-weight:700;letter-spacing:1px;margin-right:8px}
+  #deckMapAuthBanner .dma-actions{display:flex;flex-wrap:wrap;align-items:center;margin:4px 0}
+  #deckMapAuthBanner .dma-actions>*+*{margin-left:8px}
+  #deckMapAuthBanner input{width:200px;max-width:55vw;padding:6px 8px;background:#05080f;border:1px solid #323b52;color:#ffffff;font:12px/1.2 inherit}
+  #deckMapAuthBanner button{padding:6px 10px;border:0;font:700 11px/1.2 inherit;letter-spacing:0.8px;cursor:pointer}
+  #deckMapAuthBanner .dma-btn-primary{background:#2dccd3;color:#05070B}
+  #deckMapAuthBanner .dma-btn-ghost{background:#182033;color:#cbd5e1;border:1px solid #323b52}
+  #deckMapAuthBanner a{color:#2dccd3;text-decoration:none;font-weight:700;padding:6px 4px}
+  #deckMapAuthBanner a:hover{text-decoration:underline}
 </style>
 <script>
 if (!String.prototype.padStart) {
@@ -57,25 +68,96 @@ if (!Array.prototype.flatMap) {
     }
     try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
   }
+  function persistDeckToken(tok) {
+    if (!tok) return;
+    try { sessionStorage.setItem("deck_token", tok); } catch (e) {}
+    try { document.cookie = "deck_token=" + encodeURIComponent(tok) + "; Path=/; SameSite=Strict"; } catch (e) {}
+  }
+  function hideMapAuthBanner() {
+    var existing = document.getElementById("deckMapAuthBanner");
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+  }
+  function showMapAuthBanner(status) {
+    var detail = status === 403
+      ? "Access forbidden (HTTP 403). Your session lacks permission for this Home Assistant request."
+      : "Session expired or authentication required (HTTP 401). Re-authenticate to reconnect to Home Assistant.";
+    var existing = document.getElementById("deckMapAuthBanner");
+    if (existing) {
+      var txt = existing.querySelector(".dma-detail");
+      if (txt) txt.textContent = detail;
+      return;
+    }
+    var bar = document.createElement("div");
+    bar.id = "deckMapAuthBanner";
+    bar.setAttribute("role", "alert");
+    bar.setAttribute("aria-live", "assertive");
+    bar.innerHTML =
+      '<div class="dma-msg">' +
+        '<span class="dma-kicker">AUTH REQUIRED</span>' +
+        '<span class="dma-detail"></span>' +
+      '</div>' +
+      '<div class="dma-actions">' +
+        '<input id="deckMapAuthInput" type="password" autocomplete="off" placeholder="Deck bearer token" aria-label="Deck bearer token">' +
+        '<button id="deckMapAuthSubmit" class="dma-btn-primary" type="button">RE-AUTHENTICATE</button>' +
+        '<a href="/">SIGN IN AT DECK</a>' +
+        '<button id="deckMapAuthDismiss" class="dma-btn-ghost" type="button">DISMISS</button>' +
+      '</div>';
+    bar.querySelector(".dma-detail").textContent = detail;
+    document.body.appendChild(bar);
+    var inp = document.getElementById("deckMapAuthInput");
+    var submitBtn = document.getElementById("deckMapAuthSubmit");
+    var dismissBtn = document.getElementById("deckMapAuthDismiss");
+    function applyToken() {
+      var v = (inp.value || "").trim();
+      if (!v) return;
+      persistDeckToken(v);
+      location.reload();
+    }
+    submitBtn.onclick = applyToken;
+    inp.onkeydown = function (ev) { if (ev.key === "Enter") applyToken(); };
+    dismissBtn.onclick = hideMapAuthBanner;
+  }
+  window.showMapAuthBanner = showMapAuthBanner;
+
   var deckTok = getDeckToken();
   if (deckTok) {
-    try { sessionStorage.setItem("deck_token", deckTok); } catch (e) {}
-    var origFetch = window.fetch;
-    if (origFetch) {
-      window.fetch = function (input, init) {
-        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-        var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
-          url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
-          url === "apartment-map.js";
-        if (isDeck) {
-          init = init ? Object.assign({}, init) : {};
-          var h = init.headers ? Object.assign({}, init.headers) : {};
-          h["X-Deck-Token"] = deckTok;
+    persistDeckToken(deckTok);
+  }
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var isHam = url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0;
+      var isMap = url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 || url === "apartment-map.js";
+      var isDeck = !url || isHam || isMap;
+      if (isDeck) {
+        var curTok = getDeckToken();
+        init = init ? Object.assign({}, init) : {};
+        if (!init.credentials) init.credentials = "same-origin";
+        if (curTok) {
+          var h = {};
+          if (init.headers) {
+            if (typeof Headers !== "undefined" && init.headers instanceof Headers) {
+              init.headers.forEach(function (v, k) { h[k] = v; });
+            } else {
+              for (var k in init.headers) {
+                if (init.headers.hasOwnProperty(k)) h[k] = init.headers[k];
+              }
+            }
+          }
+          h["X-Deck-Token"] = curTok;
           init.headers = h;
         }
-        return origFetch.call(window, input, init);
-      };
-    }
+      }
+      return origFetch.call(window, input, init).then(function (resp) {
+        if ((isHam || isMap) && resp && (resp.status === 401 || resp.status === 403)) {
+          showMapAuthBanner(resp.status);
+        } else if (isHam && resp && resp.ok) {
+          hideMapAuthBanner();
+        }
+        return resp;
+      });
+    };
   }
   try { localStorage.removeItem("amap_token"); } catch (e) {}
   localStorage.setItem("amap_origin", location.origin + "/ham");

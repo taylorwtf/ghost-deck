@@ -207,7 +207,61 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertNotIn(self.token_file, body.decode("utf-8"))
         self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-    def test_unauthorized_remote_client_gets_403_on_map_and_ham(self):
+    def test_remote_authenticated_session_succeeds_on_map_and_read_only_ham(self):
+        # Authenticated via deck_token cookie (standard remote browser session)
+        cookie_hdr = {"Cookie": f"deck_token={self.deck_token}"}
+
+        status, headers, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/map",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
+        self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+        status, headers, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/map/",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn(f'<meta name="deck-token" content="{self.deck_token}">'.encode("utf-8"), body)
+        self.assertNotIn(self.marker_token.encode("utf-8"), body)
+
+        status, headers, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers.get("Content-Type", ""))
+        self.assertGreater(len(body), 100)
+
+        status, _, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/ham/api/states",
+            headers=cookie_hdr,
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed[0]["entity_id"], "light.living_room")
+        self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+        self.assertEqual(
+            MockHAHandler.recorded_requests[0]["authorization"],
+            f"Bearer {self.marker_token}",
+        )
+
+    def test_unauthenticated_remote_client_fails_closed_on_map_and_ham(self):
         for method, path in [
             ("GET", "/map"),
             ("GET", "/map/?kiosk=1"),
@@ -221,30 +275,100 @@ class TestHAProxySecurity(unittest.TestCase):
                 path,
                 body=b"{}" if method == "POST" else None,
                 headers={"X-Forwarded-For": "127.0.0.1"},
+                auth=False,
             )
-            self.assertEqual(status, 403, f"Expected 403 for remote {method} {path}, got {status}")
+            self.assertEqual(status, 401, f"Expected 401 for unauthenticated remote {method} {path}, got {status}")
             self.assertNotIn("Location", headers)
             self.assertNotIn(self.marker_token.encode("utf-8"), body)
+            self.assertNotIn(self.deck_token.encode("utf-8"), body)
         self.assertEqual(len(MockHAHandler.recorded_requests), 0)
 
-    def test_remote_client_with_valid_kiosk_token_is_authorized(self):
-        os.environ["DECK_KIOSK_TOKEN"] = "kiosk-secret-xyz"
+    def test_unauthenticated_remote_html_map_renders_auth_shell(self):
+        for path in ("/map", "/map/", "/map/?kiosk=1"):
+            status, headers, body = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                path,
+                headers={"Accept": "text/html,application/xhtml+xml", "X-Forwarded-For": "127.0.0.1"},
+                auth=False,
+            )
+            self.assertEqual(status, 401, f"Expected 401 HTML auth shell for remote {path}, got {status}")
+            self.assertIn("text/html", headers.get("Content-Type", ""))
+            self.assertIn(b"GHOST DECK // MAP AUTH REQUIRED", body)
+            self.assertIn(b'id="mapAuthForm"', body)
+            self.assertNotIn(self.deck_token.encode("utf-8"), body)
+            self.assertNotIn(self.marker_token.encode("utf-8"), body)
+            self.assertNotIn(b"apartment-map.js", body)
 
-        # Wrong token still rejected
+        # Even with Accept: text/html, /map/apartment-map.js and /ham/* must fail closed with JSON 401
+        for path in ("/map/apartment-map.js", "/ham/api/states"):
+            status, headers, body = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                path,
+                headers={"Accept": "text/html"},
+                auth=False,
+            )
+            self.assertEqual(status, 401)
+            self.assertIn("application/json", headers.get("Content-Type", ""))
+            self.assertEqual(json.loads(body.decode("utf-8")), {"ok": False, "err": "unauthorized"})
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_loopback_kiosk_html_bypass_on_map_routes(self):
+        status, headers, _ = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map",
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            auth=False,
+        )
+        self.assertEqual(status, 302)
+        self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
+        self.assertIn(f"deck_token={self.deck_token}", headers.get("Set-Cookie", ""))
+
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/?kiosk=1",
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(f'<meta name="deck-token" content="{self.deck_token}">'.encode("utf-8"), body)
+        self.assertIn(f"deck_token={self.deck_token}", headers.get("Set-Cookie", ""))
+
+    def test_remote_mutating_ham_post_still_requires_kiosk_authorization(self):
+        os.environ["DECK_KIOSK_TOKEN"] = "kiosk-secret-xyz"
+        payload = json.dumps({"entity_id": "light.living_room"}).encode("utf-8")
+
+        # Authenticated remote client without X-Deck-Kiosk-Token is rejected on mutating POST /ham/*
         status, _, _ = self._request(
             self.remote_srv.server_port,
-            "GET",
-            "/ham/api/states",
-            headers={"X-Deck-Kiosk-Token": "wrong-token"},
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=payload,
+            headers={"Content-Type": "application/json"},
         )
         self.assertEqual(status, 403)
 
-        # Valid token succeeds and injects HA token server-side
+        # Wrong kiosk token still rejected on mutating POST /ham/*
         status, _, _ = self._request(
             self.remote_srv.server_port,
-            "GET",
-            "/ham/api/states",
-            headers={"X-Deck-Kiosk-Token": "kiosk-secret-xyz"},
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=payload,
+            headers={"Content-Type": "application/json", "X-Deck-Kiosk-Token": "wrong-token"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+        # Valid deck token + valid kiosk token succeeds on POST /ham/* and injects HA token server-side
+        status, _, _ = self._request(
+            self.remote_srv.server_port,
+            "POST",
+            "/ham/api/services/light/turn_on",
+            body=payload,
+            headers={"Content-Type": "application/json", "X-Deck-Kiosk-Token": "kiosk-secret-xyz"},
         )
         self.assertEqual(status, 200)
         self.assertEqual(len(MockHAHandler.recorded_requests), 1)
@@ -252,17 +376,6 @@ class TestHAProxySecurity(unittest.TestCase):
             MockHAHandler.recorded_requests[0]["authorization"],
             f"Bearer {self.marker_token}",
         )
-
-        # Valid token on /map redirects without HA token
-        status, headers, _ = self._request(
-            self.remote_srv.server_port,
-            "GET",
-            "/map",
-            headers={"X-Deck-Kiosk-Token": "kiosk-secret-xyz"},
-        )
-        self.assertEqual(status, 302)
-        self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
-        self.assertNotIn(self.marker_token, headers.get("Location", ""))
 
     def test_rest_bridge_proxy_mode_clears_stale_token_and_omits_auth_header(self):
         node = shutil.which("node")
@@ -357,6 +470,149 @@ setImmediate(() => {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node RestBridge test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_map_es56_displays_reauth_banner_on_ham_401_and_403(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const html = fs.readFileSync(process.argv[1], "utf8");
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+assert(m, "Could not locate script block in map_es56.html");
+const scriptCode = m[1];
+
+const nodes = {};
+const bodyChildren = [];
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: "",
+    innerHTML: "",
+    textContent: "",
+    style: {},
+    attrs: {},
+    parentNode: null,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
+    querySelector(sel) {
+      if (sel === ".dma-detail") {
+        if (!this._detail) this._detail = makeEl("span");
+        return this._detail;
+      }
+      return null;
+    },
+    removeChild(child) {
+      const i = bodyChildren.indexOf(child);
+      if (i >= 0) bodyChildren.splice(i, 1);
+      if (child.id) delete nodes[child.id];
+      child.parentNode = null;
+    },
+  };
+  return el;
+}
+
+const document = {
+  body: {
+    appendChild(el) {
+      el.parentNode = document.body;
+      bodyChildren.push(el);
+      if (el.id) nodes[el.id] = el;
+      if (el.id === "deckMapAuthBanner") {
+        nodes.deckMapAuthInput = makeEl("input");
+        nodes.deckMapAuthSubmit = makeEl("button");
+        nodes.deckMapAuthDismiss = makeEl("button");
+      }
+      return el;
+    },
+    removeChild(el) {
+      const i = bodyChildren.indexOf(el);
+      if (i >= 0) bodyChildren.splice(i, 1);
+      if (el.id) delete nodes[el.id];
+      el.parentNode = null;
+    },
+  },
+  cookie: "",
+  createElement(tag) { return makeEl(tag); },
+  getElementById(id) { return nodes[id] || null; },
+  querySelector(sel) {
+    if (sel === 'meta[name="deck-token"]') {
+      return { getAttribute: () => "tok-live-123" };
+    }
+    return null;
+  },
+};
+
+let nextStatus = 200;
+const fetchCalls = [];
+const baseFetch = (input, init) => {
+  const url = typeof input === "string" ? input : input.url;
+  fetchCalls.push({ url, init });
+  if (url === "apartment-map.js") {
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("/* stub */") });
+  }
+  return Promise.resolve({
+    ok: nextStatus >= 200 && nextStatus < 300,
+    status: nextStatus,
+    json: () => Promise.resolve({}),
+  });
+};
+
+const sessionStore = {};
+const localStore = {};
+const sandbox = {
+  document,
+  location: { origin: "http://192.168.0.111:8400", search: "?kiosk=1", reload: () => {} },
+  sessionStorage: {
+    getItem: (k) => sessionStore[k] || null,
+    setItem: (k, v) => { sessionStore[k] = String(v); },
+  },
+  localStorage: {
+    getItem: (k) => localStore[k] || null,
+    setItem: (k, v) => { localStore[k] = String(v); },
+    removeItem: (k) => { delete localStore[k]; },
+  },
+  URL: { createObjectURL: () => "blob:stub" },
+  Blob: function () {},
+  fetch: baseFetch,
+};
+sandbox.window = sandbox;
+
+vm.runInNewContext(scriptCode, sandbox);
+
+(async () => {
+  nextStatus = 401;
+  await sandbox.window.fetch("http://192.168.0.111:8400/ham/api/states", {});
+  let banner = document.getElementById("deckMapAuthBanner");
+  assert(banner, "Banner must appear on /ham/* HTTP 401");
+  assert.strictEqual(banner.getAttribute("role"), "alert");
+  assert(banner.querySelector(".dma-detail").textContent.includes("401"));
+
+  nextStatus = 403;
+  await sandbox.window.fetch("/ham/api/services/light/turn_on", { method: "POST" });
+  banner = document.getElementById("deckMapAuthBanner");
+  assert(banner, "Banner must appear on /ham/* HTTP 403");
+  assert(banner.querySelector(".dma-detail").textContent.includes("403"));
+
+  nextStatus = 200;
+  await sandbox.window.fetch("/ham/api/states", {});
+  assert.strictEqual(document.getElementById("deckMapAuthBanner"), null, "Banner should clear on HTTP 200 recovery");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "map_es56.html")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node map_es56.html test failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":

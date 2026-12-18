@@ -147,6 +147,90 @@ def _inject_deck_token_meta(raw_html, token):
         return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
     return meta + b"\n" + raw_html
 
+
+_MAP_AUTH_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#05070B">
+<title>Ghost Deck — Authentication Required</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:#05070B;color:#e8ecf4;font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace}
+  .wrap{min-height:100%;display:flex;align-items:center;justify-content:center;padding:20px}
+  .card{width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,0.55)}
+  .kicker{color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px}
+  .desc{color:#98a2b6;font-size:12px;line-height:1.5;margin-bottom:16px}
+  .err{display:none;color:#ff807b;background:rgba(226,85,79,0.12);border:1px solid rgba(226,85,79,0.45);padding:8px 10px;font-size:12px;margin-bottom:12px}
+  input{width:100%;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:12px}
+  input:focus{outline:none;border-color:#2dccd3}
+  button{width:100%;padding:10px;background:#2dccd3;color:#05070B;border:0;font-family:inherit;font-size:12px;font-weight:700;letter-spacing:1px;cursor:pointer}
+  button:disabled{opacity:0.6;cursor:wait}
+  .foot{margin-top:14px;display:flex;justify-content:space-between;align-items:center;font-size:12px}
+  .foot a{color:#2dccd3;text-decoration:none}
+  .foot a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card" role="main">
+    <div class="kicker">GHOST DECK // MAP AUTH REQUIRED</div>
+    <div class="desc">Sign in with your deck bearer token (from <code>/root/deck/deck_token</code>) to open the tactical map.</div>
+    <div id="mapAuthErr" class="err" role="alert"></div>
+    <form id="mapAuthForm">
+      <input id="mapAuthInput" type="password" autocomplete="off" placeholder="Deck bearer token" aria-label="Deck bearer token">
+      <button id="mapAuthBtn" type="submit">AUTHENTICATE</button>
+    </form>
+    <div class="foot">
+      <span style="color:#6d7891">Session required</span>
+      <a href="/">Open Deck Console &rarr;</a>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var form = document.getElementById("mapAuthForm");
+  var inp = document.getElementById("mapAuthInput");
+  var btn = document.getElementById("mapAuthBtn");
+  var err = document.getElementById("mapAuthErr");
+  function showErr(msg) {
+    err.textContent = msg;
+    err.style.display = "block";
+  }
+  form.onsubmit = function (ev) {
+    ev.preventDefault();
+    var tok = (inp.value || "").trim();
+    if (!tok) {
+      showErr("Enter a bearer token to continue.");
+      return;
+    }
+    err.style.display = "none";
+    btn.disabled = true;
+    btn.textContent = "VERIFYING...";
+    fetch("/api/meta", {
+      cache: "no-store",
+      credentials: "same-origin",
+      headers: { "Authorization": "Bearer " + tok }
+    }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      try { sessionStorage.setItem("deck_token", tok); } catch (e) {}
+      document.cookie = "deck_token=" + encodeURIComponent(tok) + "; Path=/; SameSite=Strict";
+      location.reload();
+    }).catch(function () {
+      btn.disabled = false;
+      btn.textContent = "AUTHENTICATE";
+      showErr("Authentication failed. Check your bearer token and try again.");
+      try { inp.focus(); inp.select(); } catch (e) {}
+    });
+  };
+  setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
+})();
+</script>
+</body>
+</html>
+""".encode("utf-8")
+
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
 LOCK = threading.Lock()
@@ -1074,10 +1158,28 @@ class H(BaseHTTPRequestHandler):
             or path_only.startswith("/map/")
             or path_only.startswith("/ham/")
         )
+
+    @staticmethod
+    def _is_map_html_path(path_only):
+        return path_only == "/map" or (
+            path_only.startswith("/map/") and path_only != "/map/apartment-map.js"
+        )
+
+    def _accepts_html(self):
+        return "text/html" in (self.headers.get("Accept") or "").lower()
+
+    def _send_map_auth_shell(self):
+        self._send(
+            401,
+            _MAP_AUTH_HTML,
+            "text/html; charset=utf-8",
+            extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+        )
+
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
-        if not self._is_ha_authorized():
+        if self.command != "GET" and not self._is_ha_authorized():
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
             return
         tok = _read_ha_token()
@@ -1279,9 +1381,21 @@ class H(BaseHTTPRequestHandler):
             return
         authed_tok = None
         if self._is_protected_path(path_only):
-            authed_tok = self._require_auth(allow_query_token=False)
+            authed_tok = self._extract_auth_token(allow_query_token=False)
             if not authed_tok:
-                return
+                if self._is_map_html_path(path_only) and self._accepts_html():
+                    if self._client_is_loopback():
+                        authed_tok = get_active_auth_token()
+                    else:
+                        self._send_map_auth_shell()
+                        return
+                if not authed_tok:
+                    self._send(
+                        401,
+                        json.dumps({"ok": False, "err": "unauthorized"}),
+                        extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                    )
+                    return
         try:
             _ua = self.headers.get("User-Agent", "") or ""
             if "wv" in _ua or "deckkiosk" in _ua:
@@ -1314,9 +1428,6 @@ class H(BaseHTTPRequestHandler):
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
-            if not self._is_ha_authorized():
-                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
-                return
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
             if authed_tok:
@@ -1437,13 +1548,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
-            if not self._is_ha_authorized():
-                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
-                return
             if path_only == "/map/apartment-map.js":
                 import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
+                    with open(MAP_CORE, "rb") as mf:
+                        self._send(200, mf.read(), "text/javascript")
                 except Exception:
                     try:
                         with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
@@ -1452,15 +1561,13 @@ class H(BaseHTTPRequestHandler):
                         self._send(502, str(e).encode())
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as mf:
+                        body = mf.read()
                     body = _inject_deck_token_meta(body, authed_tok)
                     extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
-            if not self._is_ha_authorized():
-                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
-                return
             self.ha_proxy()
         else: self._send(404, b"{}")
     def contact_api(self):

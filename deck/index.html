@@ -734,6 +734,7 @@ body.sleep .pulse{animation:none}
   if(!m)return "";
   var tok=decodeURIComponent(m[1]);
   try{sessionStorage.setItem("deck_token",tok);}catch(e){}
+  try{document.cookie="deck_token="+encodeURIComponent(tok)+"; Path=/; SameSite=Strict";}catch(e){}
   try{
    if(window.history&&history.replaceState){
     var clean=s.replace(/([?&])deck_token=[^&]*&?/,"$1").replace(/[?&]$/,"");
@@ -767,6 +768,7 @@ body.sleep .pulse{animation:none}
    var v=(inp.value||"").trim();
    if(!v)return;
    try{sessionStorage.setItem("deck_token",v);}catch(e){}
+   try{document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";}catch(e){}
    location.reload();
   }
   btn.onclick=submit;
