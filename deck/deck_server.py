@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
@@ -18,6 +18,134 @@ HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are b
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+
+ASSET_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+ASSET_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+ASSET_VIDEO_EXTS = frozenset({".mp4"})
+
+
+def _resolve_asset_file(rel_name, allowed_exts=None, assets_dir=None):
+    """Resolve a single-segment allowlisted media filename inside deck/assets/."""
+    if not isinstance(rel_name, str) or not rel_name:
+        return None
+    if "?" in rel_name or "#" in rel_name or "/" in rel_name or "\\" in rel_name or "\x00" in rel_name:
+        return None
+    decoded = unquote(rel_name)
+    if not decoded or "/" in decoded or "\\" in decoded or "\x00" in decoded or decoded in (".", ".."):
+        return None
+    ext = os.path.splitext(decoded)[1].lower()
+    valid_exts = ASSET_MEDIA_TYPES if allowed_exts is None else allowed_exts
+    if ext not in valid_exts:
+        return None
+    base_dir = os.path.realpath(assets_dir or os.path.join(DECK_DIR, "assets"))
+    candidate = os.path.realpath(os.path.join(base_dir, decoded))
+    if os.path.dirname(candidate) != base_dir or not os.path.isfile(candidate):
+        return None
+    return candidate
+
+
+def _validate_local_asset_url(url, allowed_exts, allow_empty=False, assets_dir=None):
+    """Validate that an operator asset URL references an existing allowlisted file under /assets/."""
+    if not isinstance(url, str):
+        raise ValueError("asset URL must be a string")
+    if url == "":
+        if allow_empty:
+            return ""
+        raise ValueError("asset URL must not be empty")
+    if not url.startswith("/assets/"):
+        raise ValueError("asset URL must start with /assets/")
+    rel = url[len("/assets/"):]
+    fp = _resolve_asset_file(rel, allowed_exts=allowed_exts, assets_dir=assets_dir)
+    if not fp:
+        raise ValueError(f"invalid or missing local asset: {url}")
+    return f"/assets/{os.path.basename(fp)}"
+
+
+def _parse_byte_range(range_header, file_size):
+    """Parse an RFC 7233 single byte range header.
+
+    Returns:
+      ("full", 0, max(0, file_size - 1)) when no range, malformed, or multi-range.
+      ("partial", start, end) when satisfiable.
+      ("unsatisfiable", None, None) when syntactically valid but unsatisfiable.
+    """
+    if not range_header:
+        return ("full", 0, file_size - 1)
+    hdr = range_header.strip()
+    if not hdr.lower().startswith("bytes="):
+        return ("full", 0, file_size - 1)
+    spec = hdr[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return ("full", 0, file_size - 1)
+    a_str, b_str = spec.split("-", 1)
+    a_str = a_str.strip()
+    b_str = b_str.strip()
+    if not a_str and not b_str:
+        return ("full", 0, file_size - 1)
+    if (a_str and not a_str.isdigit()) or (b_str and not b_str.isdigit()):
+        return ("full", 0, file_size - 1)
+    if file_size <= 0:
+        return ("unsatisfiable", None, None)
+    if not a_str:
+        suffix_len = int(b_str)
+        if suffix_len <= 0:
+            return ("unsatisfiable", None, None)
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+        return ("partial", start, end)
+    start = int(a_str)
+    if start >= file_size:
+        return ("unsatisfiable", None, None)
+    if not b_str:
+        end = file_size - 1
+    else:
+        end = int(b_str)
+        if end < start:
+            return ("unsatisfiable", None, None)
+        if end >= file_size:
+            end = file_size - 1
+    return ("partial", start, end)
+
+
+def _etag_matches(if_none_match, etag):
+    """Check whether an If-None-Match header matches the given strong ETag."""
+    if not if_none_match:
+        return False
+    for part in if_none_match.split(","):
+        tag = part.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
+def _write_active_operator(active_data, assets_dir=None):
+    """Persist active.json atomically via sibling temp file, fsync, and os.replace."""
+    adir = assets_dir or os.path.join(DECK_DIR, "assets")
+    os.makedirs(adir, exist_ok=True)
+    target = os.path.join(adir, "active.json")
+    fd, tmp_path = tempfile.mkstemp(prefix=".active.json.", suffix=".tmp", dir=adir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as af:
+            json.dump(active_data, af)
+            af.flush()
+            os.fsync(af.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 def _is_loopback(addr):
     try:
@@ -1145,36 +1273,49 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def _send_file_range(self, fp):
-        import mimetypes
-        if not os.path.isfile(fp):
-            self._send(404, b'not found', 'text/plain'); return
-        sz = os.path.getsize(fp)
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
-        rng = self.headers.get('Range')
-        start, end = 0, sz - 1
-        status = 200
-        if rng and rng.startswith('bytes='):
-            try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
+        ctype = ASSET_MEDIA_TYPES.get(ext)
+        if not ctype or not os.path.isfile(fp):
+            self._send(404, b'not found', 'text/plain'); return
+        st = os.stat(fp)
+        sz = st.st_size
+        etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
+        if _etag_matches(self.headers.get('If-None-Match'), etag):
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'public, max-age=3600')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            return
+        kind, start, end = _parse_byte_range(self.headers.get('Range'), sz)
+        if kind == 'unsatisfiable':
+            self.send_response(416)
+            self.send_header('Content-Range', f'bytes */{sz}')
+            self.send_header('Content-Length', '0')
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('ETag', etag)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            return
+        if kind == 'partial':
+            status = 206
+            length = end - start + 1
+        else:
+            status = 200
+            start = 0
+            length = sz
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Cache-Control', 'public, max-age=3600')
+        self.send_header('ETag', etag)
+        self.send_header('X-Content-Type-Options', 'nosniff')
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
         self.end_headers()
+        if length == 0:
+            return
         with open(fp, 'rb') as f:
             f.seek(start)
             rem = length
@@ -1192,7 +1333,8 @@ class H(BaseHTTPRequestHandler):
         ap = os.path.join(adir, 'active.json')
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.png','source':'local'}
         try:
-            d = json.loads(open(ap).read())
+            with open(ap, 'r', encoding='utf-8') as af:
+                d = json.loads(af.read())
             default.update(d)
         except Exception:
             pass
@@ -1267,8 +1409,7 @@ class H(BaseHTTPRequestHandler):
         with open(fp, 'wb') as out:
             out.write(raw)
         active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        with open(os.path.join(adir, 'active.json'), 'w') as af:
-            af.write(json.dumps(active))
+        _write_active_operator(active, assets_dir=adir)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
@@ -1309,8 +1450,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
         elif path_only.startswith('/assets/'):
-            name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            rel = path_only[len('/assets/'):]
+            fp = _resolve_asset_file(rel)
+            if not fp:
+                self._send(404, b'not found', 'text/plain')
+                return
+            self._send_file_range(fp)
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
@@ -1530,15 +1675,22 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    raise ValueError('JSON object required')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
-                if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
+                next_portrait = p['portrait'] if 'portrait' in p else cur.get('portrait', '')
+                next_video = p['video'] if 'video' in p else cur.get('video', '')
+                cur['portrait'] = _validate_local_asset_url(
+                    next_portrait, ASSET_IMAGE_EXTS, allow_empty=False, assets_dir=adir
+                )
+                cur['video'] = _validate_local_asset_url(
+                    next_video, ASSET_VIDEO_EXTS, allow_empty=True, assets_dir=adir
+                )
                 if 'name' in p: cur['name'] = p['name']
                 cur['source'] = p.get('source', 'local')
-                with open(os.path.join(adir, 'active.json'), 'w') as af:
-                    af.write(json.dumps(cur))
+                _write_active_operator(cur, assets_dir=adir)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
