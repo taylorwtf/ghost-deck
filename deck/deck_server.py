@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +43,8 @@ DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+_DECODE_LOCK = threading.Lock()
+STAGE2_SERVICE_SH = "/data/adb/modules/tb-x704v-stage2/service.sh"
 
 
 def is_loopback_host(host):
@@ -511,18 +513,32 @@ def do_action(p, auth_token=None):
             subprocess.run(["kill", pid]); open(pidf, "w").write("")
             with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
             evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
+        subprocess.Popen(
+            ["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         evt("CTRL", "guard ON"); return {"ok": True}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
+        subprocess.Popen(
+            ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
     if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
+        subprocess.Popen(
+            ["sh", "-c", "/system/bin/am force-stop com.local.deckkiosk; sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         evt("CTRL", "kiosk reloaded"); return {"ok": True}
     if a == "baseline":
         try:
@@ -531,14 +547,28 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "decode":
+        if not _DECODE_LOCK.acquire(blocking=False):
+            return {"ok": False, "busy": True, "err": "decode already running"}
+        def _run_decode():
+            try:
+                out = subprocess.run(
+                    ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
+                    capture_output=True, text=True, timeout=300)
+                detail = (out.stdout or out.stderr or "").strip()[:200]
+                if out.returncode == 0:
+                    evt("LTE", "dlf decode: " + detail)
+                else:
+                    evt("LTE", f"dlf decode rc={out.returncode}: " + detail)
+            except Exception as e:
+                evt("LTE", f"dlf decode error: {str(e)[:200]}")
+            finally:
+                _DECODE_LOCK.release()
         try:
-            out = subprocess.run(
-                ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
-                capture_output=True, text=True, timeout=300)
-            evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
-            return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
+            threading.Thread(target=_run_decode, name="lte-decode", daemon=True).start()
         except Exception as e:
+            _DECODE_LOCK.release()
             return {"ok": False, "err": str(e)}
+        return {"ok": True, "started": True, "msg": "decode started"}
     if a == "export":
         try:
             import hashlib, csv as _csv
@@ -565,18 +595,41 @@ def do_action(p, auth_token=None):
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
+        tmp_path = None
         try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
+            sp = STAGE2_SERVICE_SH
+            st_mode = stat.S_IMODE(os.stat(sp).st_mode)
+            with open(sp, "r", encoding="utf-8") as fh:
+                src = fh.read()
             if "lte_decode" not in src:
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
                         "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
+                parent = os.path.dirname(os.path.abspath(sp))
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    prefix=".service.sh.",
+                    suffix=".tmp",
+                    dir=parent,
+                    delete=False,
+                ) as tf:
+                    tmp_path = tf.name
+                    tf.write(src)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.chmod(tmp_path, st_mode)
+                os.replace(tmp_path, sp)
+                tmp_path = None
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
                 return {"ok": True, "updated": True}
             return {"ok": True, "updated": False}
         except Exception as e:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
         import urllib.request
