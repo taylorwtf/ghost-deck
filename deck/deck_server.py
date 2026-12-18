@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, sys, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +11,9 @@ B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+CYCLE_SCRIPT = os.path.join(DECK_DIR, "deck_cycle.py")
+SERVER_SCRIPT = os.path.join(DECK_DIR, "deck_server.py")
+PERSIST_DECODE_STATE = os.path.join(DECK_DIR, "persist_decode.json")
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -515,10 +518,26 @@ def do_action(p, auth_token=None):
                        start_new_session=True)
         evt("CTRL", "guard ON"); return {"ok": True}
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        # Detached chroot-local restart: return HTTP 200 first, then stop deck_server.py
+        # via deck_cycle.py so deck_supervisor.py / deck_watchdog.sh relaunches it cleanly.
+        subprocess.Popen(
+            [
+                "/bin/sh",
+                "-c",
+                'sleep 1; exec "$1" "$2" "$3"',
+                "deck-restart",
+                sys.executable or "/usr/bin/python3",
+                CYCLE_SCRIPT,
+                SERVER_SCRIPT,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        evt("CTRL", "deck_server restart requested via deck_cycle.py")
+        return {"ok": True}
     if a == "reload_kiosk":
         subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
         subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
@@ -564,18 +583,30 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
-        # idempotently add lte_decode loop launch to module service.sh
+        # Record chroot-local persistence state instead of touching unmounted /data/adb paths.
         try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
+            state_path = PERSIST_DECODE_STATE
+            existing = {}
+            if os.path.isfile(state_path):
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    existing = json.load(fh)
+            if existing.get("enabled") is True and existing.get("daemon") == "/root/deck/lte_decode.py":
+                return {"ok": True, "updated": False, "state_file": state_path}
+            payload = {
+                "enabled": True,
+                "daemon": "/root/deck/lte_decode.py",
+                "updated_at": time.time(),
+            }
+            parent = os.path.dirname(state_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = state_path + ".tmp"
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp_path, state_path)
+            evt("CTRL", "persist_decode state recorded locally")
+            return {"ok": True, "updated": True, "state_file": state_path}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
