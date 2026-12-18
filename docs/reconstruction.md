@@ -292,3 +292,57 @@ restores `/firmware/image` automatically.
   toybox `find -type l` segfaults on some trees; use direct `ls`.
 - Magisk app "Ramdisk Yes" on the home card is display state only — verify
   actual root with `su` and `/data/adb`, not the app UI.
+
+## BCB hygiene and recovery
+
+An aborted TWRP flash on `TB-X704V` (such as the addon.d freeze above) can
+leave a stale `boot-recovery` command in the `misc` partition's 2048-byte
+Bootloader Control Block (`bootloader_message`), trapping the tablet in a
+recovery bootloop across cold reboots. Because `adb shell` block reads on this
+device can silently return empty data and `by-name` symlinks can disagree, ad-hoc
+manual `dd` clears are error-prone.
+
+### Automated boot-time hygiene (`boot/bcb_hygiene.sh`)
+
+Deploy `boot/bcb_hygiene.sh` to `/data/adb/bcb_hygiene.sh` (`root:root`, mode
+`0700` — outside `/data/adb/service.d/` so Magisk does not run it directly).
+`boot/99-deck.sh` verifies it with `verify_trusted_script` and launches it once
+per boot in the background so chroot mounts, `deck_watchdog.sh`, and `sshd`
+never block:
+
+1. Waits for `getprop sys.boot_completed` to equal `1` (bounded timeout,
+   fail-closed).
+2. Resolves `/dev/block/bootdevice/by-name/misc` to its canonical block device,
+   checks agreement with `/dev/block/by-name/misc` if present, verifies `uid=0`,
+   and validates partition size (`2048` bytes to `8 MiB`, rejecting `boot`,
+   `system`, or `userdata`).
+3. Reads exactly 2048 bytes and rejects short/empty reads or the empty-input
+   SHA-256 hash.
+4. Inspects the 32-byte `command` field at offset `0`:
+   - Empty (`0x00` * 32): logs `CLEAN` and exits with zero writes.
+   - `boot-recovery` or `bootonce-bootloader`: backs up the original 2048-byte
+     header to `/data/adb/bcb_backup/bcb-header-<UTC>-<sha12>.bin` (root-owned
+     `0700` directory verified by `verify_trusted_dir`), zeros **only** the
+     first 2048 bytes in place (`conv=notrunc`), calls `sync`, re-reads the
+     header, and logs before/after SHA-256 hashes to `deck.log` and `/dev/kmsg`.
+   - Any other command: logs `REFUSED` and exits with zero writes.
+
+### Manual restore from backup
+
+If you ever need to restore a backed-up 2048-byte BCB header (as `root` on the
+Android host):
+
+```sh
+# 1. Verify the backup size (must be 2048 bytes) and SHA-256
+ls -la /data/adb/bcb_backup/
+sha256sum /data/adb/bcb_backup/bcb-header-<timestamp>-<sha12>.bin
+
+# 2. Verify canonical misc target before writing
+MISC=$(readlink -f /dev/block/bootdevice/by-name/misc)
+blockdev --getsize64 "$MISC"
+
+# 3. Restore ONLY the first 2048 bytes in place and verify
+dd if=/data/adb/bcb_backup/bcb-header-<timestamp>-<sha12>.bin \
+   of="$MISC" bs=2048 count=1 conv=notrunc && sync
+dd if="$MISC" bs=2048 count=1 2>/dev/null | sha256sum
+```

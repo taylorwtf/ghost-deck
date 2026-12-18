@@ -14,6 +14,8 @@ MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
 BOOT_MAX_LOOPS="${BOOT_MAX_LOOPS:-0}"
+BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
+BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -393,6 +395,24 @@ prep() {
   return 0
 }
 
+# --- one-shot boot-time BCB hygiene (runs asynchronously after sys.boot_completed=1) ---
+run_bcb_hygiene_once() {
+  if ! verify_trusted_script "$BCB_HELPER" "$BCB_EXPECTED_UID"; then
+    boot_log "[BOOT] REFUSED bcb_hygiene.sh: $TRUST_ERR"
+    return 1
+  fi
+  _sh="${BCB_SHELL:-/system/bin/sh}"
+  if [ ! -x "$_sh" ]; then
+    _sh="sh"
+  fi
+  "$_sh" "$BCB_HELPER"
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    boot_log "[BOOT] bcb_hygiene.sh exited with rc=$_rc"
+  fi
+  return "$_rc"
+}
+
 main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
@@ -402,6 +422,10 @@ main_loop() {
     boot_log "[BOOT] REFUSED prep: $_ml_prep_err"
   fi
   check_pil_guard_status 0
+
+  # Run BCB inspection/clearing once per boot in the background so waiting for
+  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   # --- supervise the deck watchdog ---
   _ml_loops=0
