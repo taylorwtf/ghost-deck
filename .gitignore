@@ -22,6 +22,11 @@ ha_token
 deck_token
 deck_server.log
 
+# lab runtime outputs
+deck/lab/wifi_motion_state.json
+deck/lab/wifi_motion_state.json.tmp*
+deck/lab/wifi_motion_events.jsonl*
+
 # local boot patching / ADB key staging (never commit real keys or boot images)
 adb_keys
 adbkey
