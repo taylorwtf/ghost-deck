@@ -359,9 +359,9 @@ body.sleep .pulse{animation:none}
 .op-b-val{font-size:12px;font-weight:700;letter-spacing:1.3px;color:#2dccd3}
 #bootHero .brand-title{font-size:74px;font-weight:900;letter-spacing:.26em;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
-#bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
+#bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:#000000;overflow:hidden;pointer-events:none;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
-#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent;mix-blend-mode:lighten}
+#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent}
 @keyframes opBreath{0%{transform:translateY(0px) scale(1)}50%{transform:translateY(-3px) scale(1.01)}100%{transform:translateY(0px) scale(1)}}
 #bootOpImg{animation:opBreath 4.2s ease-in-out infinite}
 .op-c{position:absolute;width:16px;height:16px;z-index:4;pointer-events:none}
@@ -683,6 +683,7 @@ body.sleep .pulse{animation:none}
  <div id="bootz">
   <div id="bootOpStage">
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.png?v=rig2" autoplay loop muted playsinline></video>
+   <img id="bootOpImg" alt="Operator" style="display:none">
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
   </div>
   <canvas id="bootCanvas" width="1920" height="1200"></canvas>
@@ -1807,14 +1808,22 @@ $("field").onclick=function(ev){if(!F)return;
 var BOOT_RAF=0;
 (function(){
  var bz=$("bootz"),bi=$("booti"),bm=$("bootMsg"),eb=$("enterB"),cv=$("bootCanvas"),clk=$("bootClk"),armed=false,exiting=false,bootLoaded=false;
- var EMIT=[],BINS=120,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var EMIT=[],BINS=120,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false,lastTs=null,countRafs=[];
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
  for(var hi=0;hi<16;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
- function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}}
+ function stopAnim(){
+  if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
+  lastTs=null;
+  for(var ci=0;ci<countRafs.length;ci++){cancelAnimationFrame(countRafs[ci]);}
+  countRafs.length=0;
+ }
  function done(){if(exiting)return;exiting=true;setView("hud");morphing=true;morphStart=Date.now();relayTick(2400);
+  var bv=$("bootVid");if(bv){try{bv.pause();bv.removeAttribute("src");bv.load();}catch(e){}}
+  for(var ci=0;ci<countRafs.length;ci++){cancelAnimationFrame(countRafs[ci]);}
+  countRafs.length=0;
   if(bz)bz.className="morph";
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
@@ -1831,8 +1840,17 @@ var BOOT_RAF=0;
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
   var x=cv.getContext("2d"),W=1920,H=1200,t0=Date.now(),frame=0;
-  function tick(){
+  function tick(ts){
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
+   var dt=0.0167;
+   if(typeof ts==="number"){
+    if(lastTs!==null){
+     dt=(ts-lastTs)*0.001;
+     if(dt<0.001)dt=0.001;
+     else if(dt>0.05)dt=0.05;
+    }
+    lastTs=ts;
+   }
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
    if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
@@ -1845,12 +1863,12 @@ var BOOT_RAF=0;
    for(var k=0;k<BINS;k++){var nh=Math.sin(k*12.9898+bsSeed*78.233)*43758.5453;target.push(binArmed[k]?(1.4+(nh-Math.floor(nh))*1.9):0);}
    for(var ei=0;ei<EMIT.length;ei++){var em=EMIT[ei];
     for(var dk=-5;dk<=5;dk++){var idx=em.bin+dk;if(idx>=0&&idx<BINS&&binArmed[idx]){target[idx]=Math.max(target[idx],em.amp*Math.exp(-(dk*dk)/5.2));}}}
-   var dt=0.0167,stiff=210,damp=17;
+   var stiff=210,damp=17;
    for(var sb=0;sb<BINS;sb++){
     var acc=(target[sb]-binVal[sb])*stiff-binVel[sb]*damp;
     binVel[sb]+=acc*dt;binVal[sb]=Math.max(0,binVal[sb]+binVel[sb]*dt);
     if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
-    else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
+    else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-6.0*dt);
    }
    if(frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
@@ -1985,9 +2003,12 @@ var BOOT_RAF=0;
  window.bootFeed=function(d){if(exiting||!bz||!bz.parentNode)return;if(d&&(d.state||d.wifi))loadBootData(d);};
  function countUp(el,target,suffix){
   var st0=Date.now(),dur=220;
-  function step(){var u=Math.min(1,(Date.now()-st0)/dur);
+  function step(){
+   if(exiting)return;
+   var u=Math.min(1,(Date.now()-st0)/dur);
    el.innerHTML='<i></i>'+Math.round(target*easeOut3(u))+suffix;
-   if(u<1)requestAnimationFrame(step);}
+   if(u<1&&!exiting)countRafs.push(requestAnimationFrame(step));
+  }
   step();}
  function loadBootData(d){
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
@@ -2248,9 +2269,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  loadOperators();
 
- // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
+ // Tactile audio cue on ENTER DECK (#bootVid teardown is centralized in done())
  var eb=$("enterB");
- if(eb){eb.addEventListener("click",function(){sfx("lock");var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}});}
+ if(eb){eb.addEventListener("click",function(){sfx("lock");});}
 
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");
