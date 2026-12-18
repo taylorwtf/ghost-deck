@@ -353,6 +353,124 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
 
+    def _raw_post(self, content_length, body=b"{}", path="/api/ack", recv_timeout=2.0, extra_headers=None):
+        """Send a raw HTTP/1.1 POST with arbitrary Content-Length header(s) and return (response_bytes, timed_out)."""
+        lines = [
+            f"POST {path} HTTP/1.1",
+            f"Host: 127.0.0.1:{self.port}",
+            f"Origin: http://127.0.0.1:{self.port}",
+            f"Authorization: Bearer {self.token}",
+            "Content-Type: application/json",
+        ]
+        if isinstance(content_length, (list, tuple)):
+            for cl in content_length:
+                lines.append(f"Content-Length: {cl}")
+        elif content_length is not None:
+            lines.append(f"Content-Length: {content_length}")
+        if extra_headers:
+            lines.extend(extra_headers)
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        timed_out = False
+        chunks = []
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.settimeout(recv_timeout)
+            try:
+                sock.sendall(head + body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Server may respond 413/400 and close early before consuming an oversized body.
+                pass
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            except socket.timeout:
+                timed_out = True
+            except ConnectionResetError:
+                pass
+        return b"".join(chunks), timed_out
+
+    @staticmethod
+    def _parse_raw_http_response(raw):
+        head, _, body = raw.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        parts = status_line.split(" ", 2)
+        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+        return status_code, head.decode("iso-8859-1", errors="replace"), body
+
+    def test_post_non_integer_content_length_returns_400(self):
+        resp, timed_out = self._raw_post("notanint", b"{}", recv_timeout=2.0)
+        self.assertFalse(timed_out)
+        status, _, body = self._parse_raw_http_response(resp)
+        self.assertEqual(status, 400, resp[:200])
+        self.assertEqual(json.loads(body), {"ok": False, "err": "invalid content-length"})
+
+    def test_post_negative_content_length_returns_400_without_blocking(self):
+        resp, timed_out = self._raw_post("-1", b"{}", recv_timeout=1.5)
+        self.assertFalse(timed_out, "Negative Content-Length should not block in rfile.read(-1)")
+        status, _, body = self._parse_raw_http_response(resp)
+        self.assertEqual(status, 400, resp[:200])
+        self.assertEqual(json.loads(body), {"ok": False, "err": "invalid content-length"})
+
+    def test_post_malformed_and_duplicate_content_length_returns_400(self):
+        for bad_cl in ("+2", "2 ", "1_0", "", "2 2", ["2", "2"]):
+            resp, timed_out = self._raw_post(bad_cl, b"{}", recv_timeout=1.5)
+            self.assertFalse(timed_out, f"Timed out on Content-Length={bad_cl!r}")
+            status, _, body = self._parse_raw_http_response(resp)
+            self.assertEqual(status, 400, f"Expected 400 for Content-Length={bad_cl!r}, got {resp[:200]!r}")
+            self.assertEqual(json.loads(body), {"ok": False, "err": "invalid content-length"})
+
+    def test_post_oversized_content_length_returns_413(self):
+        big_body = b'{"id":"size_test","state":"' + (b"A" * (5 * 1024 * 1024)) + b'"}'
+        resp, timed_out = self._raw_post(str(len(big_body)), big_body, recv_timeout=5.0)
+        self.assertFalse(timed_out)
+        status, head, body = self._parse_raw_http_response(resp)
+        self.assertEqual(status, 413, resp[:200])
+        self.assertEqual(json.loads(body), {"ok": False, "err": "payload too large"})
+        self.assertIn("connection: close", head.lower())
+
+    def test_post_missing_and_zero_content_length_and_valid_baseline_return_200(self):
+        # Missing Content-Length
+        resp_missing, timed_out = self._raw_post(None, b"", path="/api/ack", recv_timeout=2.0)
+        self.assertFalse(timed_out)
+        status, _, body = self._parse_raw_http_response(resp_missing)
+        self.assertEqual(status, 200, resp_missing[:200])
+        self.assertTrue(json.loads(body)["ok"])
+
+        # Content-Length: 0
+        resp_zero, timed_out = self._raw_post("0", b"", path="/api/ack", recv_timeout=2.0)
+        self.assertFalse(timed_out)
+        status, _, body = self._parse_raw_http_response(resp_zero)
+        self.assertEqual(status, 200, resp_zero[:200])
+        self.assertTrue(json.loads(body)["ok"])
+
+        # Valid baseline JSON POST under MAX_POST_BODY_BYTES
+        payload = json.dumps({"id": "baseline_ok", "state": "ACK"}).encode("utf-8")
+        resp_ok, timed_out = self._raw_post(str(len(payload)), payload, path="/api/ack", recv_timeout=2.0)
+        self.assertFalse(timed_out)
+        status, _, body = self._parse_raw_http_response(resp_ok)
+        self.assertEqual(status, 200, resp_ok[:200])
+        parsed = json.loads(body)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["acks"].get("baseline_ok"), "ACK")
+
+    def test_handler_timeout_bounds_stalled_post_body(self):
+        self.assertIsNotNone(deck_server.H.timeout)
+        self.assertGreater(deck_server.H.timeout, 0)
+
+        orig_timeout = deck_server.H.timeout
+        deck_server.H.timeout = 0.25
+        try:
+            # Declare 100 bytes but only send 2 bytes and stall
+            resp, timed_out = self._raw_post("100", b"{}", path="/api/ack", recv_timeout=2.0)
+            self.assertFalse(timed_out, "Server should time out stalled body read before client recv_timeout")
+            status, _, body = self._parse_raw_http_response(resp)
+            self.assertEqual(status, 408, resp[:200])
+            self.assertEqual(json.loads(body), {"ok": False, "err": "request timeout"})
+        finally:
+            deck_server.H.timeout = orig_timeout
+
 
 if __name__ == "__main__":
     unittest.main()

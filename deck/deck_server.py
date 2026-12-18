@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, socket, sqlite3, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +40,20 @@ def _read_ha_token():
 
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
+DEFAULT_MAX_POST_BODY_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_REQUEST_TIMEOUT = 15  # seconds
+
+
+def _parse_max_post_body_bytes():
+    raw = (os.environ.get("DECK_MAX_POST_BODY_BYTES") or "").strip()
+    if raw and re.fullmatch(r"[0-9]+", raw):
+        val = int(raw)
+        if val > 0:
+            return val
+    return DEFAULT_MAX_POST_BODY_BYTES
+
+
+MAX_POST_BODY_BYTES = _parse_max_post_body_bytes()
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
@@ -924,6 +938,8 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    timeout = DEFAULT_REQUEST_TIMEOUT
+
     def _is_ha_authorized(self):
         peer = self.client_address[0] if self.client_address else ""
         if _is_loopback(peer):
@@ -1112,6 +1128,10 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
         self.wfile.flush()
         sock = self.connection
+        try:
+            sock.settimeout(None)
+        except OSError:
+            pass
         while True:
             try:
                 msg = json.dumps(s2_bundle()).encode()
@@ -1513,23 +1533,74 @@ class H(BaseHTTPRequestHandler):
         hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
+    def _read_post_body(self):
+        vals = self.headers.get_all("Content-Length")
+        if not vals:
+            return b""
+        if len(vals) != 1 or not re.fullmatch(r"[0-9]+", vals[0]):
+            self.close_connection = True
+            self._send(
+                400,
+                json.dumps({"ok": False, "err": "invalid content-length"}),
+                extra_headers={"Connection": "close"},
+            )
+            return None
+        n = int(vals[0])
+        if n > MAX_POST_BODY_BYTES:
+            self.close_connection = True
+            self._send(
+                413,
+                json.dumps({"ok": False, "err": "payload too large"}),
+                extra_headers={"Connection": "close"},
+            )
+            return None
+        if n == 0:
+            return b""
+        try:
+            body = self.rfile.read(n)
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            try:
+                self._send(
+                    408,
+                    json.dumps({"ok": False, "err": "request timeout"}),
+                    extra_headers={"Connection": "close"},
+                )
+            except OSError:
+                pass
+            return None
+        if len(body) < n:
+            self.close_connection = True
+            try:
+                self._send(
+                    400,
+                    json.dumps({"ok": False, "err": "incomplete body"}),
+                    extra_headers={"Connection": "close"},
+                )
+            except OSError:
+                pass
+            return None
+        return body
+
     def do_POST(self):
         if not self._check_origin_and_host():
             return
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        body = self._read_post_body()
+        if body is None:
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized():
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy(body=self.rfile.read(n) if n else None)
+            self.ha_proxy(body=body if body else None)
             return
         if path_only == '/api/operator/select':
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
+                p = json.loads(body or b'{}')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
@@ -1545,14 +1616,14 @@ class H(BaseHTTPRequestHandler):
             return
         if path_only == '/api/operator/generate':
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
+                p = json.loads(body or b'{}')
                 self._send(200, json.dumps(self._op_generate(p)))
             except Exception as e:
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
         if path_only == '/api/ack':
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
+                p = json.loads(body or b'{}')
                 aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
                 d = acks_get()
                 d[aid] = st
@@ -1565,13 +1636,13 @@ class H(BaseHTTPRequestHandler):
             return
         if path_only == '/api/verify':
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
+                p = json.loads(body or b'{}')
                 self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
         try:
-            p = json.loads(self.rfile.read(n))
+            p = json.loads(body)
             res = do_action(p, auth_token=authed_tok)
             try:
                 with open("/data/local/actlog.jsonl", "a") as af:
