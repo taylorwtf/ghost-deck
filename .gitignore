@@ -26,3 +26,11 @@ deck_server.log
 deck/lab/wifi_motion_state.json
 deck/lab/wifi_motion_state.json.tmp*
 deck/lab/wifi_motion_events.jsonl*
+
+# local boot patching / ADB key staging (never commit real keys or boot images)
+adb_keys
+adbkey
+adbkey.pub
+deck_adb_keys
+boot/staging/
+*.img
