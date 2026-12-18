@@ -215,17 +215,22 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_main_loop_respects_pruning_interval_across_st_resets(self):
         out_path = os.path.join(self.tmpdir, "deck_state.json")
-        # Simulate 4 loop iterations:
-        # iter 1: t=10_000 -> prunes (10_000 - 0 >= 3600)
-        # iter 2: t=10_015 -> skips (15 < 3600)
-        # iter 3: t=13_599 -> skips (3599 < 3600)
-        # iter 4: t=13_600 -> prunes (3600 >= 3600)
-        # Each iteration calls time.time() 3 times: t0, now (after lte_poll), sleep calc.
-        timestamps = iter([
-            10_000.0, 10_000.0, 10_001.0,
-            10_015.0, 10_015.0, 10_016.0,
-            13_599.0, 13_599.0, 13_600.0,
-            13_600.0, 13_600.0, 13_601.0,
+        # Simulate 4 loop iterations using monotonic clock for interval gating:
+        # iter 1: mono=10_000 (>= 3600) -> prunes, sets last_prune=10_000
+        # iter 2: mono=10_015 (diff 15 < 3600) -> skips
+        # iter 3: mono=13_599 (diff 3599 < 3600) -> skips
+        # iter 4: mono=13_600 (diff 3600 >= 3600) -> prunes, sets last_prune=13_600
+        mono_values = iter([
+            10_000.0, 10_000.0,
+            10_015.0,
+            13_599.0,
+            13_600.0, 13_600.0,
+        ])
+        wall_values = iter([
+            1_700_010_000.0, 1_700_010_000.0, 1_700_010_001.0,
+            1_700_010_015.0, 1_700_010_016.0,
+            1_700_013_599.0, 1_700_013_600.0,
+            1_700_013_600.0, 1_700_013_600.0, 1_700_013_601.0,
         ])
         sleep_calls = 0
 
@@ -251,12 +256,13 @@ class TestRfCollectorRetention(unittest.TestCase):
              mock.patch.object(rf_collector, "lte_poll"), \
              mock.patch.object(rf_collector, "prune_db", side_effect=_fake_prune), \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
-             mock.patch.object(rf_collector.time, "time", side_effect=lambda: next(timestamps)), \
+             mock.patch.object(rf_collector.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(rf_collector.time, "time", side_effect=lambda: next(wall_values)), \
              mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep):
             with self.assertRaises(_StopLoop):
                 rf_collector.main()
 
-        self.assertEqual(prune_calls, [10_000.0, 13_600.0])
+        self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
 
 
 if __name__ == "__main__":
