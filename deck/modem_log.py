@@ -9,7 +9,7 @@
 #     second-antenna RSSI (80% in-range, median -77) — UNCERTIFIED, labeled as such
 #   * artifact state: lte_state.json / decoded_cells.json / phy_rssi.json + rf.db
 #     latest phy/sib1/mib rows (read-only connects)
-#   * band usage: deck UI EARFCN->band table (index.html) + deck_server earfcn_mhz mirror
+#   * band usage: canonical 3GPP TS 36.101 Table 5.7.3-1 via lte_bands.py
 #
 # HONESTY VERDICT (verified 2026-12-11 on this hardware/build):
 #   SIM ABSENT => modem never camps => no RRC measurementReport => RSRP/RSRQ are
@@ -36,42 +36,13 @@ LOG_RRC_OTA, LOG_PHY_SERING = 0xB0C0, 0xB112
 PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
-sys.path.insert(0, "/root/deck")
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+if "/root/deck" not in sys.path:
+    sys.path.insert(0, "/root/deck")
+import lte_bands
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
-
-# EARFCN -> band: exact triples from the deck UI band table (index.html)
-BAND_TABLE = [
-    (1200, 1399, "B3"), (1400, 1649, "B5"), (1650, 1714, "B8"),
-    (1750, 1784, "B20"), (1850, 1919, "B28"), (1950, 1999, "B25"),
-    (2000, 2149, "B7"), (2150, 2179, "B13"), (2180, 2249, "B14"),
-    (2250, 2299, "B12"), (2300, 2399, "B17"), (2600, 2649, "B38"),
-    (2650, 2729, "B41"), (2730, 2849, "B42"), (2850, 2919, "B43"),
-    (2920, 3019, "B48"),
-]
-
-def band_of(earfcn):
-    try:
-        e = int(earfcn)
-    except (TypeError, ValueError):
-        return None
-    for lo, hi, b in BAND_TABLE:
-        if lo <= e <= hi:
-            return b
-    return None
-
-def mhz_of(earfcn):
-    # mirror of deck_server.earfcn_mhz (same table on purpose; deck_server is not edited)
-    try:
-        e = int(earfcn)
-    except (TypeError, ValueError):
-        return None
-    if 2000 <= e <= 3419:
-        return round(2620.0 + 0.1 * (e - 2000), 1)
-    if 1650 <= e <= 1734:
-        return round(1805.0 + 0.1 * (e - 1650), 1)
-    if 9660 <= e <= 9939:
-        return round(1930.0 + 0.1 * (e - 9660), 1)
-    return None
 
 def jload(p, default=None):
     try:
@@ -266,9 +237,11 @@ def main():
             for k, e in cells_new.items():
                 key = "%d:%d" % k
                 if key not in state["cells_seen"]:
-                    band = band_of(k[1])
+                    info = lte_bands.lookup_earfcn(k[1])
                     rec = {"type": "cell_new", "pci": k[0], "earfcn": k[1],
-                           "band": band, "dl_mhz": mhz_of(k[1]),
+                           "band": info["band"] if info else None,
+                           "dl_mhz": info["dl_mhz"] if info else None,
+                           "ul_mhz": info["ul_mhz"] if info else None,
                            "ch": e["ch"], "recs": e["recs"],
                            "first_seen_t": t0}
                     emit(fh, rec)
@@ -287,7 +260,7 @@ def main():
                 if t0 - cs.get("last", 0) > GONE_AFTER_S and key not in fresh_keys:
                     pci, earfcn = key.split(":")
                     rec = {"type": "cell_gone", "pci": int(pci), "earfcn": int(earfcn),
-                           "band": band_of(int(earfcn)),
+                           "band": lte_bands.band_of(int(earfcn)),
                            "note": "not re-observed for >%ds" % GONE_AFTER_S}
                     emit(fh, rec)
                     evts_insert("modem_cell_gone", rec)
@@ -308,10 +281,13 @@ def main():
                     facts = json.loads(sib["data"]) if isinstance(sib["data"], str) else {}
                 except Exception:
                     facts = {}
+                sib_info = lte_bands.lookup_earfcn(sib["earfcn"])
                 rec = {"type": "sib1", "pci": sib["pci"], "earfcn": sib["earfcn"],
                        "cell_id": facts.get("cell_id"), "tac": facts.get("tac"),
                        "mcc": facts.get("mcc"), "mnc": facts.get("mnc"),
-                       "band": band_of(sib["earfcn"]), "dl_mhz": mhz_of(sib["earfcn"])}
+                       "band": sib_info["band"] if sib_info else None,
+                       "dl_mhz": sib_info["dl_mhz"] if sib_info else None,
+                       "ul_mhz": sib_info["ul_mhz"] if sib_info else None}
                 emit(fh, rec)
                 evts_insert("modem_sib1", rec)
                 state["last_sib1_ts"] = sib["ts"]
@@ -331,12 +307,15 @@ def main():
             for r in sorted(lt.get("cells", []), key=lambda x: x.get("t", 0), reverse=True)[:5]:
                 if r.get("pci") is None or r.get("earfcn") is None:
                     continue
+                srv_info = lte_bands.lookup_earfcn(r["earfcn"])
                 serving.append({"pci": r["pci"], "earfcn": r["earfcn"],
-                                "band": band_of(r["earfcn"]), "dl_mhz": mhz_of(r["earfcn"]),
+                                "band": srv_info["band"] if srv_info else None,
+                                "dl_mhz": srv_info["dl_mhz"] if srv_info else None,
+                                "ul_mhz": srv_info["ul_mhz"] if srv_info else None,
                                 "age_s": round(t0 - r.get("t", 0), 1)})
             band_usage = {}
             for k in state["cells_seen"]:
-                b = band_of(int(k.split(":")[1]))
+                b = lte_bands.band_of(int(k.split(":")[1]))
                 band_usage[b or "B?"] = band_usage.get(b or "B?", 0) + 1
 
             emit(fh, {"type": "snapshot", "cadence_s": CADENCE_S,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, sys, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +11,9 @@ B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+import lte_bands
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -738,6 +741,13 @@ def s2_bundle():
                 cc.update({k: v for k, v in j.items() if v is not None})
     except Exception:
         pass
+    for cc in ((b.get("state") or {}).get("lte_cells") or []):
+        if not isinstance(cc, dict):
+            continue
+        info = lte_bands.lookup_earfcn(cc.get("earfcn"))
+        cc["band"] = info["band"] if info else None
+        cc["dl_mhz"] = info["dl_mhz"] if info else None
+        cc["ul_mhz"] = info["ul_mhz"] if info else None
     b["wifi"] = wifi_rows()
     b["ring"] = ring_files()
     try:
@@ -775,13 +785,7 @@ def geojson_export():
 
 
 def earfcn_mhz(e):
-    if 2000 <= e <= 3419:
-        return 2620.0 + 0.1 * (e - 2000)
-    if 1650 <= e <= 1734:
-        return 1805.0 + 0.1 * (e - 1650)
-    if 9660 <= e <= 9939:
-        return 1930.0 + 0.1 * (e - 9660)
-    return None
+    return lte_bands.dl_mhz_of(e)
 
 def mib_fp(mib):
     if not mib:
