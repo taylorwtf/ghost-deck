@@ -315,10 +315,13 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 body.night{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
 
 /* ==== SPECTRUM FIELD / PRESENCE / GRAPH ==== */
-#v-field{padding:12px 16px;overflow:hidden}
+#v-field{padding:12px 16px;overflow-y:auto;overflow-x:hidden}
+#v-field.on{display:flex;flex-direction:column}
+#fpBay2,#fpProv,#fbar{flex:0 0 auto}
 #fbar{display:flex;align-items:center;height:36px;margin-bottom:8px}
 #fbar .tb{margin-right:8px}
-#field{background:#020409;border:1px solid #1a202e;border-radius:2px;cursor:crosshair;max-width:100%;height:auto}
+#fieldWrap{flex:1 1 0;min-height:260px;min-width:0;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+#field{display:block;background:#020409;border:1px solid #1a202e;border-radius:2px;cursor:crosshair;max-width:100%;max-height:100%;width:auto;height:auto}
 #presNow .chip{display:inline-block;padding:5px 11px;margin:0 8px 8px 0;background:#0a0f1c;border:1px solid #1e2536;border-radius:2px;color:#e8ecf4;font-size:11px;cursor:pointer}
 #presNow .chip.hot{border-color:#2dccd3;color:#2dccd3}
 #presGrid{max-height:780px;overflow-y:auto;overflow-x:auto;margin-top:10px;background:#050810;border:1px solid #1a202e;border-radius:2px;padding:4px 12px}
@@ -344,6 +347,7 @@ body.sleep .pulse{animation:none}
 #bootz{position:fixed;top:0;right:0;bottom:0;left:0;width:100%;height:100%;z-index:120;background:#000000;overflow-x:hidden;overflow-y:auto}
 #bootz.morph{pointer-events:none}
 #bootCanvas{position:absolute;top:0;left:0;width:100%;height:100%;z-index:2;pointer-events:none}
+#bootPlotSlot{display:none}
 
 /* Perimeter-Pinned Corner Telemetry (snaps in at t=0.32s) */
 .bc-corner{position:absolute;z-index:3;font-size:11px;letter-spacing:1.4px;color:#c2cce0;display:flex;align-items:center;
@@ -472,6 +476,9 @@ body.sleep .pulse{animation:none}
  #main{flex:1 0 auto;overflow:visible}
  .view{position:static;overflow:visible;padding:10px 12px}
  #v-hud,#v-field{overflow:visible;padding:10px 12px}
+ #v-field.on{display:block}
+ #fieldWrap{flex:0 0 auto;min-height:0;display:block;overflow:visible}
+ #field{width:100%;max-height:none;height:auto}
  #scopeHead{height:auto;flex-wrap:wrap;padding:6px 10px}
  .sc-title,.sc-meta{margin:2px 10px 2px 0}
  .sc-key{border-left:none;padding-left:0;margin:2px 10px 2px 0}
@@ -500,12 +507,14 @@ body.sleep .pulse{animation:none}
  #fbar .legend{margin-left:0!important;margin-top:4px;width:100%}
  #foot{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:8px 12px}
  #foot>*{margin:2px 12px 2px 0}
+ #bootz{display:flex;flex-direction:column}
  #bootOpStage{display:none}
- #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:24px 20px}
+ #bootStageRow{position:relative;top:auto;left:auto;right:auto;height:auto;padding:24px 20px;flex:0 0 auto}
  #bootHero{padding:0}
  #bootHero .brand-title{font-size:48px}
- .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:8px 20px;flex-wrap:wrap}
- #bootBezel{position:relative;margin-top:20px}
+ .bc-corner{position:relative;top:auto;left:auto;right:auto;padding:8px 20px;flex-wrap:wrap;flex:0 0 auto}
+ #bootPlotSlot{display:block;flex:1 0 220px;min-height:220px;width:100%;pointer-events:none}
+ #bootBezel{position:relative;margin-top:0;flex:0 0 auto}
  #bootBezelRow{height:auto;flex-direction:column}
  #bootMods{flex-wrap:wrap}
  .bb-bay{flex:1 1 33%;padding:8px 12px}
@@ -548,6 +557,7 @@ body.sleep .pulse{animation:none}
  #bootHero .logo-well{margin-bottom:8px}
  #bootz #enterB{min-width:0;width:100%;padding:0 16px}
  .bc-corner{padding:6px 12px;font-size:10px}
+ #bootPlotSlot{flex:1 0 180px;min-height:180px}
  .bb-bay{flex:1 1 50%;padding:8px 10px}
  .bmsg-bar{padding:8px 12px}
 }
@@ -739,7 +749,7 @@ body.sleep .pulse{animation:none}
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
-    <canvas id="field" width="1864" height="1010"></canvas>
+    <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
    </div>
    <div class="view" id="v-pres">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
@@ -838,6 +848,7 @@ body.sleep .pulse{animation:none}
    </div>
 
   </div>
+  <div id="bootPlotSlot"></div>
   <div id="bootBezel">
    <div class="bootbar"><i id="booti"></i></div>
    <div id="bootBezelRow">
@@ -2041,13 +2052,75 @@ var BOOT_RAF=0;
 (function(){
  var bz=$("bootz"),bi=$("booti"),bm=$("bootMsg"),eb=$("enterB"),cv=$("bootCanvas"),clk=$("bootClk"),armed=false,exiting=false,bootLoaded=false;
  var EMIT=[],BINS=120,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
+ var hudL=84,hudR=1902,hudTop=129,hudBot=533,resizeTimer=0;
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
  for(var hi=0;hi<16;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
+ function syncBootLayout(){
+  if(!cv)return;
+  var cw=(bz&&bz.clientWidth)?bz.clientWidth:(window.innerWidth||1920);
+  var ch=(bz&&bz.clientHeight)?bz.clientHeight:(window.innerHeight||1200);
+  if(cw<1)cw=window.innerWidth||1920;
+  if(ch<1)ch=window.innerHeight||1200;
+  var sc=Math.min(1,1920/cw,1200/ch);
+  var bw=Math.max(1,Math.round(cw*sc)),bh=Math.max(1,Math.round(ch*sc));
+  if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
+  W=cw;H=ch;scaleX=bw/cw;scaleY=bh/ch;
+  var cvRect=cv.getBoundingClientRect();
+  var stageEl=$("bootStageRow"),bezelEl=$("bootBezel");
+  var stageRectBot=stageEl?(stageEl.getBoundingClientRect().bottom-cvRect.top):(H*0.40);
+  var stageLayBot=(stageEl&&stageEl.offsetParent===bz)?(stageEl.offsetTop+stageEl.offsetHeight):stageRectBot;
+  var stageBot=Math.max(stageRectBot,stageLayBot);
+  var bezelRectTop=bezelEl?(bezelEl.getBoundingClientRect().top-cvRect.top):(H-74);
+  var bezelLayTop=(bezelEl&&bezelEl.offsetParent===bz)?bezelEl.offsetTop:bezelRectTop;
+  var bezelTop=Math.min(bezelRectTop,bezelLayTop);
+  if(bezelTop>H)bezelTop=H;
+  var gap=bezelTop-stageBot;
+  var padTop=Math.min(20,Math.max(6,Math.floor(gap*0.04)));
+  var padBot=Math.min(36,Math.max(8,Math.floor(gap*0.06)));
+  pL=W<768?58:64;
+  pR=W-(W<1280?20:64);
+  if(pR-pL<120){pL=12;pR=Math.max(132,W-12);}
+  pTop=Math.round(stageBot+padTop);
+  pBot=Math.round(bezelTop-padBot);
+  if(pBot-pTop<80&&gap>=44){pTop=Math.round(stageBot+2);pBot=Math.round(bezelTop-2);}
+  if(pBot<=pTop+20){pTop=Math.max(0,Math.round(stageBot));pBot=Math.max(pTop+20,Math.round(bezelTop));}
+  var pH=Math.max(40,pBot-pTop);
+  var botReserve=Math.min(32,Math.max(20,Math.round(pH*0.08)));
+  var topReserve=Math.min(88,Math.max(24,Math.round(pH*0.16)));
+  baseNear0=pBot-botReserve;
+  baseFar0=pTop+topReserve;
+  if(baseFar0>baseNear0-20)baseFar0=Math.max(pTop+16,baseNear0-20);
+  var headerReserve=Math.min(138,Math.max(24,Math.round(pH*0.24)));
+  peakH0=Math.max(30,Math.min(420,baseNear0-(pTop+headerReserve)));
+  window.__bootGeom={W:W,H:H,bw:bw,bh:bh,pL:pL,pR:pR,pTop:pTop,pBot:pBot,baseFar:baseFar0,baseNear:baseNear0,peakH:peakH0,hudL:hudL,hudR:hudR,hudTop:hudTop,hudBot:hudBot};
+ }
+ function onBootResize(){
+  if(exiting)return;
+  if(resizeTimer)clearTimeout(resizeTimer);
+  resizeTimer=setTimeout(function(){resizeTimer=0;syncBootLayout();},60);
+ }
+ window.addEventListener("resize",onBootResize);
+ window.addEventListener("orientationchange",onBootResize);
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
- function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}}
- function done(){if(exiting)return;exiting=true;setView("hud");morphing=true;morphStart=Date.now();relayTick(2400);
+ function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
+  if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
+  window.removeEventListener("resize",onBootResize);
+  window.removeEventListener("orientationchange",onBootResize);}
+ function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
+  var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
+  var scRect=scEl?scEl.getBoundingClientRect():null;
+  if(scRect&&scRect.width>0&&scRect.height>0){
+   hudL=scRect.left-cvRect.left;hudR=scRect.right-cvRect.left;
+   hudTop=scRect.top-cvRect.top;hudBot=scRect.bottom-cvRect.top;
+  }else{
+   hudL=Math.round(W*0.044);hudR=Math.round(W*0.99);
+   hudTop=Math.round(H*0.11);hudBot=Math.round(H*0.44);
+  }
+  if(window.__bootGeom){window.__bootGeom.hudL=hudL;window.__bootGeom.hudR=hudR;window.__bootGeom.hudTop=hudTop;window.__bootGeom.hudBot=hudBot;}
+  morphing=true;morphStart=Date.now();relayTick(2400);
   if(bz)bz.className="morph";
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
@@ -2063,9 +2136,11 @@ var BOOT_RAF=0;
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
-  var x=cv.getContext("2d"),W=1920,H=1200,t0=Date.now(),frame=0;
+  var x=cv.getContext("2d"),t0=Date.now(),frame=0;
+  syncBootLayout();
   function tick(){
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
+   if(!morphing&&(frame<=3||frame%30===0||(bz&&(bz.clientWidth!==W||bz.clientHeight!==H)))){syncBootLayout();}
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
    if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
@@ -2087,17 +2162,19 @@ var BOOT_RAF=0;
    }
    if(frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
-   x.clearRect(0,0,W,H);
+   x.setTransform(1,0,0,1,0,0);
+   x.clearRect(0,0,cv.width,cv.height);
+   x.setTransform(scaleX,0,0,scaleY,0,0);
    var bgAlpha=morphing?Math.max(0,1-Math.max(0,(mU-0.38)/0.62)):1;
-   if(bgAlpha>0.01){x.fillStyle="rgba(0,0,0,"+bgAlpha.toFixed(3)+")";x.fillRect(0,790,W,H-790);}
-   var pL=64,pR=W-64,pW=pR-pL,pTop=496,pBot=1086;
+   if(bgAlpha>0.01){x.fillStyle="rgba(0,0,0,"+bgAlpha.toFixed(3)+")";x.fillRect(0,pTop,W,Math.max(0,H-pTop));}
+   var pW=pR-pL;
    // Beat 1 (0.00s - 0.30s): Center horizontal ignition beam snapping outward
    if(t<0.75&&!morphing){
     var bU=easeOut4(t/0.28),bAl=t<0.32?1:Math.max(0,1-(t-0.32)/0.43);
-    var halfW=(pW*0.5)*bU;
+    var halfW=(pW*0.5)*bU,midX=pL+pW*0.5;
     x.strokeStyle="rgba(45,204,211,"+bAl.toFixed(2)+")";x.lineWidth=1.5;x.beginPath();
-    x.moveTo(W*0.5-halfW,pTop+0.5);x.lineTo(W*0.5+halfW,pTop+0.5);x.stroke();
-    if(t<0.36){x.fillStyle="rgba(255,255,255,"+bAl.toFixed(2)+")";x.fillRect(W*0.5-halfW-2,pTop-1,4,3);x.fillRect(W*0.5+halfW-2,pTop-1,4,3);}
+    x.moveTo(midX-halfW,pTop+0.5);x.lineTo(midX+halfW,pTop+0.5);x.stroke();
+    if(t<0.36){x.fillStyle="rgba(255,255,255,"+bAl.toFixed(2)+")";x.fillRect(midX-halfW-2,pTop-1,4,3);x.fillRect(midX+halfW-2,pTop-1,4,3);}
    }
    // Beat 2 (0.18s - 0.64s): Precision band-locked vertical rails only (zero unaligned background noise)
    var bd1=pL+(30/(BINS-1))*pW,bd2=pL+(70/(BINS-1))*pW;
@@ -2109,10 +2186,12 @@ var BOOT_RAF=0;
     x.moveTo(bd1+0.5,pTop);x.lineTo(bd1+0.5,pTop+(pBot-pTop)*frameP);
     x.moveTo(bd2+0.5,pTop);x.lineTo(bd2+0.5,pTop+(pBot-pTop)*frameP);x.stroke();
     x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle="rgba(178,189,210,"+frameP.toFixed(2)+")";
-    x.fillText("SPAN: 3-BAND PIECEWISE (LTE / 2.4G / 5G)  ·  REF -10 dBm (25 dB/DIV)  ·  TRACE: LIVE + PEAK HOLD",pL+12,pTop+16);
+    var hdrTxt=pW<760?"3-BAND RF · REF -10 dBm · LIVE + PEAK":"SPAN: 3-BAND PIECEWISE (LTE / 2.4G / 5G)  ·  REF -10 dBm (25 dB/DIV)  ·  TRACE: LIVE + PEAK HOLD";
+    x.fillText(hdrTxt,pL+12,pTop+16);
    }
    // 2.5D Perspective RF Terrain Horizon — restrained height so ENTER DECK dominates focal hierarchy
-   var baseFar=584-(584-398)*mE,baseNear=1054-(1054-398)*mE,peakH=420+(236-420)*mE;
+   var hudPeakH=Math.max(40,Math.min(236,(hudBot-hudTop)*0.65));
+   var baseFar=baseFar0-(baseFar0-hudBot)*mE,baseNear=baseNear0-(baseNear0-hudBot)*mE,peakH=peakH0+(hudPeakH-peakH0)*mE;
    var depthMult=1-mE;
    // Exact linear 25 dB/div calibrated axis (-10 to -110 dBm = 100 dB span) with crisp horizontal gridlines
    if(frameP>0.05&&!morphing){
@@ -2122,11 +2201,11 @@ var BOOT_RAF=0;
      var dy2=dbM[di2][1];
      x.strokeStyle="rgba(255,255,255,"+(0.11*frameP).toFixed(3)+")";x.beginPath();x.moveTo(pL,dy2+0.5);x.lineTo(pR,dy2+0.5);x.stroke();
      x.strokeStyle="rgba(168,180,202,"+(0.55*frameP).toFixed(2)+")";x.beginPath();x.moveTo(pL-6,dy2+0.5);x.lineTo(pL,dy2+0.5);x.stroke();
-     x.fillStyle="rgba(178,189,210,"+frameP.toFixed(2)+")";x.fillText(dbM[di2][0]+" dBm",10,dy2+3);}
+     x.fillStyle="rgba(178,189,210,"+frameP.toFixed(2)+")";x.fillText(dbM[di2][0]+(pL>=64?" dBm":""),pL>=64?10:6,dy2+3);}
    }
    if(t>=0.36){
-    var hudL=84,hudR=1902,pInB=112;
-    if(!morphing){x.save();x.beginPath();x.rect(pL+1,pTop+22,pW-2,pBot-pTop-42);x.clip();
+    var pInB=Math.round(Math.min(112,pW*0.065));
+    if(!morphing){x.save();x.beginPath();x.rect(pL+1,pTop+22,pW-2,Math.max(10,pBot-pTop-42));x.clip();
      // Perspective vanishing rails locking the 2.5D RF terrain geometry
      x.strokeStyle="rgba(45,204,211,0.14)";x.lineWidth=1;x.beginPath();
      x.moveTo(pL,baseNear);x.lineTo(pL+pInB,baseFar);
@@ -2196,9 +2275,10 @@ var BOOT_RAF=0;
    // Horizon frequency axis labels + labeled acquisition/patrol sweep cursor
    if(frameP>0.2&&!morphing){
     x.font="700 11px 'JetBrains Mono',monospace";x.fillStyle="rgba(180,191,212,"+frameP.toFixed(2)+")";
-    x.fillText("BAND A · LTE 700-2600 MHz",pL+12,pBot-10);
-    x.fillText("BAND B · ISM 2.40-2.48 GHz",bd1+12,pBot-10);
-    x.fillText("BAND C · U-NII 5.15-5.88 GHz",bd2+12,pBot-10);
+    var compactBand=(pW<760);
+    x.fillText(compactBand?"LTE 700-2600":"BAND A · LTE 700-2600 MHz",pL+12,pBot-10);
+    x.fillText(compactBand?"ISM 2.4G":"BAND B · ISM 2.40-2.48 GHz",bd1+12,pBot-10);
+    x.fillText(compactBand?"U-NII 5G":"BAND C · U-NII 5.15-5.88 GHz",bd2+12,pBot-10);
     if(t>=0.42){
      var sx=pL+su*pW;
      var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
