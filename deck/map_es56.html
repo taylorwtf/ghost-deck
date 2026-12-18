@@ -57,32 +57,181 @@ if (!Array.prototype.flatMap) {
     }
     try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
   }
-  var deckTok = getDeckToken();
-  if (deckTok) {
-    try { sessionStorage.setItem("deck_token", deckTok); } catch (e) {}
-    var origFetch = window.fetch;
-    if (origFetch) {
-      window.fetch = function (input, init) {
-        var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
-        var isDeck = !url || url.indexOf(location.origin + "/ham") === 0 || url.indexOf("/ham") === 0 ||
-          url.indexOf(location.origin + "/map") === 0 || url.indexOf("/map") === 0 ||
-          url === "apartment-map.js";
-        if (isDeck) {
-          init = init ? Object.assign({}, init) : {};
-          var h = init.headers ? Object.assign({}, init.headers) : {};
-          h["X-Deck-Token"] = deckTok;
-          init.headers = h;
+
+  function isDeckUrl(url) {
+    if (!url) return false;
+    return (
+      url.indexOf(location.origin + "/ham/") === 0 ||
+      url === location.origin + "/ham" ||
+      url.indexOf("/ham/") === 0 ||
+      url === "/ham" ||
+      url.indexOf(location.origin + "/map") === 0 ||
+      url.indexOf("/map") === 0 ||
+      url === "apartment-map.js" ||
+      url.indexOf("apartment-map.js?") === 0
+    );
+  }
+
+  function copyHeaders(src) {
+    var out = {};
+    if (!src) return out;
+    if (typeof Headers !== "undefined" && src instanceof Headers) {
+      src.forEach(function (val, key) { out[key] = val; });
+    } else if (Array.isArray(src)) {
+      for (var i = 0; i < src.length; i++) {
+        if (src[i] && src[i].length >= 2) {
+          out[String(src[i][0])] = String(src[i][1]);
         }
-        return origFetch.call(window, input, init);
+      }
+    } else if (typeof src === "object") {
+      for (var k in src) {
+        if (Object.prototype.hasOwnProperty.call(src, k)) {
+          out[k] = src[k];
+        }
+      }
+    }
+    return out;
+  }
+
+  var origFetch = window.fetch;
+  var authPromptOpen = false;
+
+  function showDeckAuthPrompt() {
+    if (authPromptOpen || document.getElementById("deckAuthOverlay")) return;
+    authPromptOpen = true;
+    var ov = document.createElement("div");
+    ov.id = "deckAuthOverlay";
+    ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
+    ov.innerHTML =
+      '<div style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;border:1px solid #22293b;padding:24px">' +
+        '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
+        '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
+        '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:10px">' +
+        '<div id="deckAuthErr" style="color:#e2554f;font-size:12px;min-height:18px;margin-bottom:10px"></div>' +
+        '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
+      '</div>';
+    document.body.appendChild(ov);
+    var inp = document.getElementById("deckAuthInput");
+    var btn = document.getElementById("deckAuthBtn");
+    var errEl = document.getElementById("deckAuthErr");
+    var verifying = false;
+
+    function setError(msg) {
+      if (errEl) errEl.textContent = msg || "";
+    }
+
+    function submit() {
+      if (verifying) return;
+      var v = (inp && inp.value ? inp.value : "").trim();
+      if (!v) {
+        setError("Enter a valid deck token.");
+        return;
+      }
+      if (!origFetch) {
+        setError("Fetch API unavailable.");
+        return;
+      }
+      verifying = true;
+      setError("");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "VERIFYING...";
+      }
+      origFetch.call(window, "/map/apartment-map.js", {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers: {
+          "Authorization": "Bearer " + v,
+          "X-Deck-Token": v
+        }
+      }).then(function (resp) {
+        if (resp && resp.ok) {
+          try { sessionStorage.setItem("deck_token", v); } catch (e) {}
+          document.cookie = "deck_token=" + encodeURIComponent(v) + "; Path=/; SameSite=Strict";
+          location.reload();
+          return;
+        }
+        verifying = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "AUTHENTICATE";
+        }
+        if (resp && resp.status === 401) {
+          setError("Invalid token (HTTP 401). Please try again.");
+        } else if (resp && resp.status === 403) {
+          setError("Access forbidden (HTTP 403).");
+        } else {
+          setError("Authentication failed (HTTP " + (resp ? resp.status : "error") + ").");
+        }
+        if (inp) {
+          try { inp.focus(); inp.select(); } catch (e) {}
+        }
+      }, function () {
+        verifying = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "AUTHENTICATE";
+        }
+        setError("Network error while verifying token.");
+      });
+    }
+
+    if (btn) btn.onclick = submit;
+    if (inp) {
+      inp.onkeydown = function (ev) {
+        if (ev && (ev.key === "Enter" || ev.keyCode === 13)) submit();
       };
+      setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
     }
   }
+
+  window.showDeckAuthPrompt = showDeckAuthPrompt;
+
+  var initialTok = getDeckToken();
+  if (initialTok) {
+    try { sessionStorage.setItem("deck_token", initialTok); } catch (e) {}
+  }
+
+  if (origFetch) {
+    window.fetch = function (input, init) {
+      var url = typeof input === "string" ? input : (input && input.url ? input.url : "");
+      var isDeck = isDeckUrl(url);
+      if (isDeck) {
+        var nextInit = init ? Object.assign({}, init) : {};
+        var srcHeaders = nextInit.headers || (input && typeof input === "object" && input.headers ? input.headers : null);
+        var h = copyHeaders(srcHeaders);
+        var tok = getDeckToken();
+        if (tok) {
+          delete h["authorization"];
+          delete h["x-deck-token"];
+          h["Authorization"] = "Bearer " + tok;
+          h["X-Deck-Token"] = tok;
+        }
+        nextInit.headers = h;
+        return origFetch.call(window, input, nextInit).then(function (resp) {
+          if (resp && resp.status === 401) {
+            showDeckAuthPrompt();
+          }
+          return resp;
+        });
+      }
+      return origFetch.call(window, input, init);
+    };
+  }
+
   try { localStorage.removeItem("amap_token"); } catch (e) {}
   localStorage.setItem("amap_origin", location.origin + "/ham");
-  var jsHdrs = deckTok ? { "X-Deck-Token": deckTok, "Authorization": "Bearer " + deckTok } : {};
-  fetch("apartment-map.js", { cache: "no-store", headers: jsHdrs })
-    .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); })
+  fetch("apartment-map.js", { cache: "no-store" })
+    .then(function (r) {
+      if (r.status === 401) {
+        showDeckAuthPrompt();
+        return null;
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.text();
+    })
     .then(function (t) {
+      if (t === null) return;
       var s = document.createElement("script");
       s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
       document.body.appendChild(s);

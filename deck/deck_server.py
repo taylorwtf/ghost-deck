@@ -924,16 +924,16 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
-    def _is_ha_authorized(self):
-        peer = self.client_address[0] if self.client_address else ""
-        if _is_loopback(peer):
+    def _is_ha_authorized(self, authed_tok=None):
+        if self._client_is_loopback():
             return True
         expected = os.environ.get("DECK_KIOSK_TOKEN", "").strip()
         if expected:
             presented = (self.headers.get("X-Deck-Kiosk-Token") or "").strip()
-            if presented and hmac.compare_digest(presented, expected):
-                return True
-        return False
+            return bool(presented and hmac.compare_digest(presented, expected))
+        if authed_tok is not None:
+            return bool(verify_auth_token(authed_tok))
+        return bool(self._extract_auth_token(allow_query_token=False))
 
     def _client_is_loopback(self):
         try:
@@ -1074,10 +1074,10 @@ class H(BaseHTTPRequestHandler):
             or path_only.startswith("/map/")
             or path_only.startswith("/ham/")
         )
-    def ha_proxy(self, body=None):
+    def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
-        if not self._is_ha_authorized():
+        if not self._is_ha_authorized(authed_tok=authed_tok):
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
             return
         tok = _read_ha_token()
@@ -1272,16 +1272,30 @@ class H(BaseHTTPRequestHandler):
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
-        if not self._check_host():
+        if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
+            if not self._check_origin_and_host():
+                return
+        elif not self._check_host():
             return
         if path_only == "/ws":
             self._ws()
             return
+        is_loopback_map_doc = path_only in ("/map", "/map/") and self._client_is_loopback()
         authed_tok = None
         if self._is_protected_path(path_only):
-            authed_tok = self._require_auth(allow_query_token=False)
-            if not authed_tok:
-                return
+            if is_loopback_map_doc:
+                authed_tok = self._extract_auth_token(allow_query_token=False) or get_active_auth_token()
+                if not authed_tok:
+                    self._send(
+                        401,
+                        json.dumps({"ok": False, "err": "unauthorized"}),
+                        extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                    )
+                    return
+            else:
+                authed_tok = self._require_auth(allow_query_token=False)
+                if not authed_tok:
+                    return
         try:
             _ua = self.headers.get("User-Agent", "") or ""
             if "wv" in _ua or "deckkiosk" in _ua:
@@ -1314,7 +1328,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             self.send_response(302)
@@ -1437,7 +1451,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
@@ -1458,10 +1472,10 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy()
+            self.ha_proxy(authed_tok=authed_tok)
         else: self._send(404, b"{}")
     def contact_api(self):
         import urllib.parse
@@ -1522,10 +1536,10 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy(body=self.rfile.read(n) if n else None)
+            self.ha_proxy(body=self.rfile.read(n) if n else None, authed_tok=authed_tok)
             return
         if path_only == '/api/operator/select':
             try:
