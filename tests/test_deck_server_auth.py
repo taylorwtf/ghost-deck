@@ -214,8 +214,6 @@ class TestDeckServerAuth(unittest.TestCase):
             "/api/export/geojson",
             "/api/stage2",
             "/ring/sample.pcap",
-            "/map",
-            "/map/",
             "/map/apartment-map.js",
             "/ham/api/states",
             "/ws",
@@ -223,6 +221,46 @@ class TestDeckServerAuth(unittest.TestCase):
         for path in endpoints:
             code, _, _ = self._request("GET", path)
             self.assertEqual(code, 401, f"Expected 401 for unauthenticated GET {path}, got {code}")
+
+    def test_loopback_direct_map_and_map_slash_bootstrap_token(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/map")
+            resp = conn.getresponse()
+            resp.read()
+            hdrs = dict(resp.getheaders())
+            self.assertEqual(resp.status, 302)
+            self.assertEqual(hdrs.get("Location"), "/map/?kiosk=1")
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+        finally:
+            conn.close()
+
+        code, body, hdrs = self._request("GET", "/map/")
+        self.assertEqual(code, 200)
+        self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+
+    def test_non_loopback_unauth_map_and_ham_return_401(self):
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            for path in ("/map", "/map/", "/map/apartment-map.js", "/ham/api/states"):
+                code, body, hdrs = self._request(
+                    "GET",
+                    path,
+                    headers={"X-Forwarded-For": "127.0.0.1"},
+                )
+                self.assertEqual(code, 401, f"Expected 401 for unauthenticated LAN GET {path}, got {code}")
+                self.assertNotIn(self.token.encode("utf-8"), body)
+                self.assertNotIn("deck_token=", hdrs.get("Set-Cookie", ""))
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
 
     def test_wrong_token_returns_401(self):
         code, _, _ = self._request(
