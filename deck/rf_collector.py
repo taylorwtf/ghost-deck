@@ -2,7 +2,8 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, os, socket, subprocess, sys, threading, time
+from db import init_schema, rw_db
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -26,20 +27,7 @@ SCAN_S, POLL_S = 15, 5
 def log(*a): print("[collector]", *a, flush=True)
 
 def db_init():
-    c = sqlite3.connect(DB, timeout=15)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
-    """)
-    c.commit()
-    return c
+    init_schema(DB)
 
 def load_oui():
     m = {}
@@ -235,7 +223,7 @@ def lte_poll(db, st):
         pass
 
 def main():
-    db = db_init()
+    db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
@@ -245,9 +233,10 @@ def main():
         if not os.path.exists(SOCK):
             ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
-        wifi_poll(db, oui, st)
-        usb_poll(db, st)
-        lte_poll(db, st)
+        with rw_db(DB) as db:
+            wifi_poll(db, oui, st)
+            usb_poll(db, st)
+            lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"

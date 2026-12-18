@@ -3,7 +3,7 @@
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
 import json, os, re, struct, subprocess, sys, threading, time
-import sqlite3
+from db import init_schema, rw_db
 
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
@@ -220,10 +220,9 @@ def save_state(st):
     os.replace(tmp, STATE_F)
 
 def db_upsert_obs(ts, sim, data):
-    c = sqlite3.connect(RFDB, timeout=10)
-    c.execute("CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)")
-    c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
-    c.commit(); c.close()
+    with rw_db(RFDB) as c:
+        c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
+        c.commit()
 
 def decode_once():
     try:
@@ -297,11 +296,10 @@ def decode_once():
                                         rec.update(f2)
                                         if f2.get("cell_id") is not None:
                                             try:
-                                                c2 = sqlite3.connect(RFDB, timeout=10)
-                                                c2.execute("CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)")
-                                                c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                           (time.time(), phy, freq, json.dumps(f2)))
-                                                c2.commit(); c2.close()
+                                                with rw_db(RFDB) as c2:
+                                                    c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
+                                                               (time.time(), phy, freq, json.dumps(f2)))
+                                                    c2.commit()
                                             except Exception:
                                                 pass
                         cells[(phy, freq)] = rec
@@ -312,12 +310,10 @@ def decode_once():
                 try:
                     import hashlib
                     hsh = hashlib.sha256(open(p, "rb").read()).hexdigest()[:32]
-                    c2 = sqlite3.connect(RFDB, timeout=10)
-                    c2.execute("CREATE TABLE IF NOT EXISTS ring_manifest"
-                               "(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)")
-                    c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
-                               (path, sz, hsh, time.time()))
-                    c2.commit(); c2.close()
+                    with rw_db(RFDB) as c2:
+                        c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                                   (path, sz, hsh, time.time()))
+                        c2.commit()
                     st["sha"][path] = sz
                 except Exception:
                     pass
@@ -332,12 +328,11 @@ def decode_once():
             except Exception:
                 pass
             try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)")
                 step = max(1, len(phy_samples) // 240)
-                c.executemany("INSERT INTO phy VALUES(?,?)",
-                              phy_samples[::step][-240:])
-                c.commit(); c.close()
+                with rw_db(RFDB) as c:
+                    c.executemany("INSERT INTO phy VALUES(?,?)",
+                                  phy_samples[::step][-240:])
+                    c.commit()
                 tail = phy_samples[::step][-180:]
                 tmp = PHY_F + ".tmp"
                 json.dump({"ts": time.time(), "vals": [v for _, v in tail],
@@ -348,15 +343,13 @@ def decode_once():
                 pass
         if mibs or pages:
             try:
-                c = sqlite3.connect(RFDB, timeout=10)
-                c.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)")
-                c.execute("CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)")
-                for t, f in mibs[-40:]:
-                    c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
-                if pages:
-                    c.execute("INSERT INTO paging VALUES(?,?,?)",
-                              (time.time(), pages, page_recs))
-                c.commit(); c.close()
+                with rw_db(RFDB) as c:
+                    for t, f in mibs[-40:]:
+                        c.execute("INSERT INTO mib VALUES(?,?)", (t, json.dumps(f)))
+                    if pages:
+                        c.execute("INSERT INTO paging VALUES(?,?,?)",
+                                  (time.time(), pages, page_recs))
+                    c.commit()
             except Exception:
                 pass
         if mibs:
@@ -418,6 +411,7 @@ def decode_once():
                       "mibs": len(mibs), "pages": pages}))
 
 def loop():
+    init_schema(RFDB)
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
         decode_once()
@@ -425,6 +419,7 @@ def loop():
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
+        init_schema(RFDB)
         ensure_pycrate()
         decode_once()
     else:
