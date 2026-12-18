@@ -25,6 +25,43 @@ SCAN_S, POLL_S = 15, 5
 
 def log(*a): print("[collector]", *a, flush=True)
 
+_KEYED_TABLES = (
+    ("watch", "ts", "REAL"),
+    ("notes", "txt", "TEXT"),
+)
+
+def _has_key_pk(c, table):
+    cols = c.execute(f"PRAGMA table_info({table})").fetchall()
+    return cols, any(row[1] == "key" and row[5] > 0 for row in cols)
+
+def ensure_watch_notes_pk(c):
+    for table, val_col, val_type in _KEYED_TABLES:
+        cols, has_pk = _has_key_pk(c, table)
+        if cols and has_pk:
+            continue
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            cols, has_pk = _has_key_pk(c, table)
+            if not cols:
+                c.execute(f"CREATE TABLE IF NOT EXISTS {table}(key TEXT,{val_col} {val_type},PRIMARY KEY(key))")
+            elif not has_pk:
+                tmp = f"__{table}_new"
+                c.execute(f"DROP TABLE IF EXISTS {tmp}")
+                c.execute(f"CREATE TABLE {tmp}(key TEXT,{val_col} {val_type},PRIMARY KEY(key))")
+                c.execute(
+                    f"INSERT INTO {tmp}(key,{val_col}) "
+                    f"SELECT t.key, t.{val_col} FROM {table} AS t "
+                    f"JOIN (SELECT MAX(rowid) AS max_rowid FROM {table} WHERE key IS NOT NULL GROUP BY key) AS latest "
+                    f"ON t.rowid = latest.max_rowid"
+                )
+                c.execute(f"DROP TABLE {table}")
+                c.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
+            c.commit()
+        except Exception:
+            if c.in_transaction:
+                c.rollback()
+            raise
+
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
@@ -34,10 +71,11 @@ def db_init():
     CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
+    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
+    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
     """)
+    ensure_watch_notes_pk(c)
     c.commit()
     return c
 

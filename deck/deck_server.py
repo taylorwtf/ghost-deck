@@ -7,6 +7,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+try:
+    from rf_collector import ensure_watch_notes_pk
+except ImportError:
+    from .rf_collector import ensure_watch_notes_pk
+
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
@@ -478,18 +483,32 @@ def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        c = wr_db(); c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time())); c.commit()
+        c = wr_db()
+        try:
+            c.execute("INSERT OR REPLACE INTO watch(key, ts) VALUES(?,?)", (p["key"], time.time()))
+            c.commit()
+        finally:
+            c.close()
         evt("CTRL", "watch " + p["key"]); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
-        c = wr_db(); c.execute("DELETE FROM watch WHERE key=?", (p["key"],)); c.commit()
+        c = wr_db()
+        try:
+            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            c.commit()
+        finally:
+            c.close()
         evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         c = wr_db()
-        if p.get("txt"):
-            c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
-        else:
-            c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
-        c.commit(); return {"ok": True}
+        try:
+            if p.get("txt"):
+                c.execute("INSERT OR REPLACE INTO notes(key, txt) VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+            else:
+                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+            c.commit()
+        finally:
+            c.close()
+        return {"ok": True}
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
@@ -621,7 +640,13 @@ def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
 
 def wr_db():
-    return sqlite3.connect(RFDB)
+    c = sqlite3.connect(RFDB, timeout=15)
+    try:
+        ensure_watch_notes_pk(c)
+    except Exception:
+        c.close()
+        raise
+    return c
 
 def wifi_rows(n=24):
     try:
@@ -1629,6 +1654,11 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    try:
+        if os.path.exists(RFDB):
+            wr_db().close()
+    except Exception as e:
+        print(f"DECK SERVER DB SCHEMA CHECK WARNING: {e}", file=sys.stderr, flush=True)
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
