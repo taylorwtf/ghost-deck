@@ -1283,17 +1283,11 @@ class H(BaseHTTPRequestHandler):
             if not authed_tok:
                 return
         try:
-            _ua = self.headers.get("User-Agent", "") or ""
-            if "wv" in _ua or "deckkiosk" in _ua:
+            ua = self.headers.get("User-Agent", "") or ""
+            if "wv" in ua or "deckkiosk" in ua:
                 LAST_KIOSK_TS[0] = time.time()
         except Exception:
             pass
-        ua = self.headers.get("User-Agent", "")
-        if ua and ua not in dict(STATE.get("_uas", {})):
-            STATE.setdefault("_uas", {})[ua] = 1
-            print("WEBVIEW-UA:", ua, flush=True)
-        if "wv" in (ua or "") or "deckkiosk" in (ua or ""):
-            LAST_KIOSK_TS[0] = time.time()
         if path_only in ("/", "/index.html"):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
