@@ -1,0 +1,8 @@
+# Magisk overlay.d init trigger: restore baked operator ADB public keys during
+# post-fs-data before adbd starts and accepts USB RSA authentication.
+#
+# Injected into boot.img ramdisk at overlay.d/init.deck_adb.rc by
+# boot/patch-boot-adb-keys.sh. Magiskinit substitutes ${MAGISKTMP} at boot.
+
+on post-fs-data
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh ${MAGISKTMP}/restore-adb-keys.sh ${MAGISKTMP}/deck_adb_keys

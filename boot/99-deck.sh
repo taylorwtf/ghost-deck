@@ -20,11 +20,21 @@ fi
 LOG_DIR="${LOG_DIR:-$HOST_DECK_DIR/logs}"
 HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
 CHROOT_LOG="${CHROOT_LOG:-$CHROOT_DECK_DIR/logs/deck.log}"
+KMSG_PATH="${KMSG_PATH:-/dev/kmsg}"
+PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
+PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
+PSTORE_DIR="${PSTORE_DIR:-/sys/fs/pstore}"
+PSTORE_ARCHIVE_DIR="${PSTORE_ARCHIVE_DIR:-$LOG_DIR/pstore}"
+PSTORE_MAX_FILES="${PSTORE_MAX_FILES:-20}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
+LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
 BOOT_MAX_LOOPS="${BOOT_MAX_LOOPS:-0}"
+BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
+BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -237,22 +247,213 @@ load_deck_env() {
   return 0
 }
 
+get_size() {
+  _path="$1"
+  if [ ! -f "$_path" ] || [ -L "$_path" ]; then
+    return 1
+  fi
+  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || _out=$(wc -c < "$_path" 2>/dev/null | tr -d '[:space:]') || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+rotate_log() {
+  _log="$1"
+  _max_bytes="${2:-$LOG_MAX_BYTES}"
+  _max_backups="${3:-$LOG_MAX_BACKUPS}"
+
+  [ -n "$_log" ] || return 0
+  [ ! -L "$_log" ] && [ -f "$_log" ] || return 0
+  case "$_max_bytes" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_max_bytes" -gt 0 ] || return 0
+  case "$_max_backups" in
+    ''|*[!0-9]*) _max_backups=3 ;;
+  esac
+
+  _size=$(get_size "$_log") || return 0
+  if [ "$_size" -lt "$_max_bytes" ]; then
+    return 0
+  fi
+
+  if [ "$_max_backups" -gt 0 ]; then
+    rm -f "${_log}.${_max_backups}" 2>/dev/null
+    _i=$((_max_backups - 1))
+    while [ "$_i" -ge 1 ]; do
+      _next=$((_i + 1))
+      if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+        mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+      fi
+      _i=$((_i - 1))
+    done
+    rm -f "${_log}.1" 2>/dev/null
+    cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+  fi
+  : > "${_log}" 2>/dev/null || true
+  return 0
+}
+
 prepare_host_log() {
-  verify_chroot_paths "$CH" 0 || return 1
+  _phl_uid="${1:-${DECK_EXPECTED_UID:-0}}"
+  verify_chroot_paths "$CH" "$_phl_uid" || return 1
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
   fi
-  verify_trusted_dir "$LOG_DIR" 0 || return 1
-  verify_trusted_log "$HOST_LOG" 0
+  verify_trusted_dir "$LOG_DIR" "$_phl_uid" || return 1
+  verify_trusted_log "$HOST_LOG" "$_phl_uid"
 }
+
+kmsg_log() {
+  _km_msg="$1"
+  if [ -n "${KMSG_PATH:-}" ] && [ ! -L "$KMSG_PATH" ]; then
+    if [ -c "$KMSG_PATH" ] || [ -f "$KMSG_PATH" ]; then
+      printf '99-deck: %s\n' "$_km_msg" >> "$KMSG_PATH" 2>/dev/null || true
+    fi
+  fi
+}
+
 
 boot_log() {
   _msg="$1"
-  if prepare_host_log; then
+  _expected_uid="${2:-0}"
+  kmsg_log "$_msg"
+  if prepare_host_log "$_expected_uid"; then
+    rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     printf '%s\n' "$_msg" >> "$HOST_LOG"
   else
+    kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
   fi
+}
+
+# Secondary post-boot diagnostic check for the early-boot a506_zap PIL guard.
+# Records the persisted post-fs-data.d guard status and live /firmware/image segment
+# presence into both the host deck log and /dev/kmsg without modifying /firmware.
+check_pil_guard_status() {
+  _pil_uid="${1:-${DECK_EXPECTED_UID:-0}}"
+  _pil_state="MISSING_STATUS_FILE"
+
+  if [ -n "${PIL_STATUS_FILE:-}" ] && [ ! -L "$PIL_STATUS_FILE" ] && [ -f "$PIL_STATUS_FILE" ]; then
+    _pil_parent=$(dirname "$PIL_STATUS_FILE")
+    if verify_trusted_dir "$_pil_parent" "$_pil_uid" && verify_trusted_log "$PIL_STATUS_FILE" "$_pil_uid"; then
+      _pil_state=$(head -n 1 "$PIL_STATUS_FILE" 2>/dev/null | tr -d '\r')
+      [ -n "$_pil_state" ] || _pil_state="EMPTY_STATUS_FILE"
+    else
+      _pil_state="UNTRUSTED_STATUS_FILE($TRUST_ERR)"
+    fi
+  elif [ -L "${PIL_STATUS_FILE:-}" ]; then
+    _pil_state="SYMLINK_STATUS_FILE"
+  fi
+
+  _pil_missing=""
+  if [ -L "$PIL_FIRMWARE_IMAGE_DIR" ]; then
+    _pil_missing="SYMLINK_DIR"
+  elif [ ! -d "$PIL_FIRMWARE_IMAGE_DIR" ]; then
+    _pil_missing="MISSING_DIR"
+  else
+    for _pil_seg in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
+      if [ -L "$PIL_FIRMWARE_IMAGE_DIR/$_pil_seg" ] || [ ! -f "$PIL_FIRMWARE_IMAGE_DIR/$_pil_seg" ]; then
+        _pil_missing="${_pil_missing:+$_pil_missing,}$_pil_seg"
+      fi
+    done
+  fi
+
+  if [ -z "$_pil_missing" ]; then
+    _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=PRESENT"
+  else
+    _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=MISSING($_pil_missing)"
+  fi
+
+  boot_log "$_pil_line"
+  kmsg_log "$_pil_line"
+}
+
+# Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded UTC-timestamped archive.
+harvest_pstore() {
+  _expected_uid="${1:-0}"
+  if [ ! -d "$PSTORE_DIR" ] || [ -L "$PSTORE_DIR" ]; then
+    return 0
+  fi
+
+  _found=0
+  for _src in "$PSTORE_DIR"/console-ramoops* "$PSTORE_DIR"/dmesg-ramoops*; do
+    if [ -f "$_src" ] && [ ! -L "$_src" ]; then
+      _found=1
+      break
+    fi
+  done
+  if [ "$_found" -eq 0 ]; then
+    return 0
+  fi
+
+  if ! prepare_host_log "$_expected_uid"; then
+    kmsg_log "[BOOT] REFUSED pstore harvest: $TRUST_ERR"
+    printf '[BOOT] REFUSED pstore harvest: %s\n' "$TRUST_ERR" >&2
+    return 1
+  fi
+
+  if [ ! -e "$PSTORE_ARCHIVE_DIR" ] && [ ! -L "$PSTORE_ARCHIVE_DIR" ]; then
+    mkdir -p "$PSTORE_ARCHIVE_DIR" 2>/dev/null && chmod 700 "$PSTORE_ARCHIVE_DIR" 2>/dev/null
+  fi
+  if ! verify_trusted_dir "$PSTORE_ARCHIVE_DIR" "$_expected_uid"; then
+    boot_log "[BOOT] REFUSED pstore archive dir: $TRUST_ERR" "$_expected_uid"
+    return 1
+  fi
+
+  _ts=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || echo "00000000T000000Z")
+  _copied=0
+  for _src in "$PSTORE_DIR"/console-ramoops* "$PSTORE_DIR"/dmesg-ramoops*; do
+    if [ -f "$_src" ] && [ ! -L "$_src" ]; then
+      _base=$(basename "$_src")
+      _dst="$PSTORE_ARCHIVE_DIR/${_ts}_${_base}"
+      if [ -e "$_dst" ]; then
+        _n=1
+        while [ -e "${_dst}.${_n}" ]; do
+          _n=$((_n + 1))
+        done
+        _dst="${_dst}.${_n}"
+      fi
+      if cp "$_src" "$_dst" 2>/dev/null; then
+        chmod 600 "$_dst" 2>/dev/null || true
+        _copied=$((_copied + 1))
+      fi
+    fi
+  done
+
+  _max="${PSTORE_MAX_FILES:-20}"
+  case "$_max" in
+    ''|*[!0-9]*) _max=20 ;;
+  esac
+  if [ "$_max" -gt 0 ]; then
+    _count=0
+    for _f in "$PSTORE_ARCHIVE_DIR"/*; do
+      if [ -f "$_f" ] && [ ! -L "$_f" ]; then
+        _count=$((_count + 1))
+      fi
+    done
+    if [ "$_count" -gt "$_max" ]; then
+      _excess=$((_count - _max))
+      _removed=0
+      for _f in "$PSTORE_ARCHIVE_DIR"/*; do
+        if [ "$_removed" -ge "$_excess" ]; then
+          break
+        fi
+        if [ -f "$_f" ] && [ ! -L "$_f" ]; then
+          rm -f "$_f" 2>/dev/null || true
+          _removed=$((_removed + 1))
+        fi
+      done
+    fi
+  fi
+
+  if [ "$_copied" -gt 0 ]; then
+    boot_log "[BOOT] harvested $_copied pstore file(s) into $PSTORE_ARCHIVE_DIR" "$_expected_uid"
+    sync 2>/dev/null || true
+  fi
+  return 0
 }
 
 # Exact field-2 match against /proc/mounts (or configurable test path).
@@ -400,16 +601,43 @@ prep() {
   return 0
 }
 
+# --- one-shot boot-time BCB hygiene (runs asynchronously after sys.boot_completed=1) ---
+run_bcb_hygiene_once() {
+  if ! verify_trusted_script "$BCB_HELPER" "$BCB_EXPECTED_UID"; then
+    boot_log "[BOOT] REFUSED bcb_hygiene.sh: $TRUST_ERR"
+    return 1
+  fi
+  _sh="${BCB_SHELL:-/system/bin/sh}"
+  if [ ! -x "$_sh" ]; then
+    _sh="sh"
+  fi
+  "$_sh" "$BCB_HELPER"
+  _rc=$?
+  if [ "$_rc" -ne 0 ]; then
+    boot_log "[BOOT] bcb_hygiene.sh exited with rc=$_rc"
+  fi
+  return "$_rc"
+}
+
 main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
 
   load_deck_env || printf '[BOOT] WARNING: deck_env load failed: %s\n' "$TRUST_ERR" >&2
 
+  boot_log "[BOOT] 99-deck.sh starting"
+  harvest_pstore || true
   if ! prep; then
     _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
     boot_log "[BOOT] REFUSED prep: $_ml_prep_err"
   fi
+  check_pil_guard_status 0
+
+  # Run BCB inspection/clearing once per boot in the background so waiting for
+  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
+
+  sync 2>/dev/null || true
 
   # --- supervise the deck watchdog ---
   _ml_loops=0
@@ -420,14 +648,20 @@ main_loop() {
     _ml_loops=$((_ml_loops + 1))
 
     if ! verify_chroot_paths "$CH" 0; then
-      printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
+      boot_log "[BOOT] REFUSED chroot: $TRUST_ERR"
+      sync 2>/dev/null || true
       sleep "${LOOP_INTERVAL:-20}"
       continue
+    fi
+
+    if prepare_host_log; then
+      rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     fi
 
     if ! prep; then
       _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
       boot_log "[BOOT] REFUSED chroot launch (prep failed): $_ml_prep_err"
+      sync 2>/dev/null || true
       sleep "${LOOP_INTERVAL:-20}"
       continue
     fi
@@ -437,11 +671,14 @@ main_loop() {
         if prepare_host_log; then
           chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
         else
+          boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_watchdog.sh without log file"
           chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >/dev/null 2>&1 </dev/null &"
         fi
         boot_log "[BOOT] deck watchdog (re)launched"
+        sync 2>/dev/null || true
       else
         boot_log "[BOOT] REFUSED deck_watchdog.sh: $TRUST_ERR"
+        sync 2>/dev/null || true
       fi
     fi
 
@@ -450,8 +687,11 @@ main_loop() {
       if prepare_host_log; then
         chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
       else
+        boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
         chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
       fi
+      boot_log "[BOOT] sshd (re)launched"
+      sync 2>/dev/null || true
     fi
 
     sleep "${LOOP_INTERVAL:-20}"

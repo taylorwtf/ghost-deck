@@ -184,20 +184,29 @@ def wifi_poll(db, oui, st):
         st["wifi_networks"] = n
         st["wifi_src"] = "dumpsys"
         return
-    lines = r.splitlines()[1:]
+    lines = r.splitlines()
+    if lines and lines[0].lower().startswith("bssid"):
+        lines = lines[1:]
     now = time.time()
     n = 0
     for ln in lines:
-        p = ln.split("\t")
-        if len(p) < 5:
+        if not ln.strip():
             continue
-        bssid, freq, q, lvl, ss_enc = p[0], p[1], p[2], p[3], p[4]
+        p = ln.split("\t", 4)
+        if len(p) < 4:
+            continue
+        bssid = p[0].strip()
+        if not bssid or ":" not in bssid:
+            continue
+        freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
+        ssid_raw = p[4].strip() if len(p) >= 5 else ""
         try:
             mhz = int(freq)
+            rssi = int(signal_level)
         except ValueError:
             continue
-        enc = ss_enc.split()[0] if ss_enc else "?"
-        ssid = ss_enc[len(enc):].strip() or "<hidden>"
+        enc = flags or "?"
+        ssid = ssid_raw or "<hidden>"
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -207,11 +216,11 @@ def wifi_poll(db, oui, st):
         row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
         if row:
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, int(lvl), now)
+                       (ssid, chan, mhz, rssi, enc, vend, now, bssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
+                       (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
         n += 1
     db.commit()

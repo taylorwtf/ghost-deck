@@ -317,15 +317,28 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi():
+def wifi(proc_path="/proc/net/wireless"):
     try:
-        with open("/proc/net/wireless") as f:
+        with open(proc_path) as f:
             for line in f:
-                if not line.startswith("wlan"): continue
-                nums = line.split(":")[-1].split()
-                if len(nums) >= 3:
-                    return {"link": float(nums[0]), "rssi": float(nums[1])}
-    except Exception: pass
+                stripped = line.lstrip()
+                if not stripped.startswith("wlan") or ":" not in stripped:
+                    continue
+                nums = stripped.split(":", 1)[1].split()
+                if len(nums) < 3:
+                    continue
+                try:
+                    res = {"link": float(nums[1]), "rssi": float(nums[2])}
+                except ValueError:
+                    continue
+                if len(nums) >= 4:
+                    try:
+                        res["noise"] = float(nums[3])
+                    except ValueError:
+                        pass
+                return res
+    except Exception:
+        pass
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -1071,9 +1084,10 @@ def do_action(p, auth_token=None):
             src = open(sp).read()
             if "lte_decode" not in src:
                 decode_py = os.path.join(DECK_DIR, "lte_decode.py")
-                data_log = os.path.join(DATA_DIR, "deck.log")
+                # Default unified host log path: /data/local/linux/root/deck/logs/deck.log
+                host_log = os.path.join(CHROOT_DIR, DECK_DIR.lstrip("/"), "logs", "deck.log")
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        f"  setsid sh -c 'chroot {CHROOT_DIR} /usr/bin/python3 -u {decode_py} >> {data_log} 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                        f"  setsid sh -c 'chroot {CHROOT_DIR} /usr/bin/python3 -u {decode_py} >> {host_log} 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
                 open(sp, "w").write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
@@ -1763,7 +1777,9 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         if code != 304:
             self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
@@ -2030,7 +2046,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
-                self._send(200, open(_asset_path("fonts", name), "rb").read(), "font/woff2")
+                self._send(
+                    200,
+                    open(_asset_path("fonts", name), "rb").read(),
+                    "font/woff2",
+                    extra_headers={"Cache-Control": "public, max-age=86400, immutable"},
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":

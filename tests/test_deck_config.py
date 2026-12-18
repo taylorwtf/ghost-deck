@@ -209,7 +209,7 @@ print("PROBE_JSON:" + json.dumps(res))
         self.assertEqual(res["server_hermes_url"], "http://127.0.0.1:18321")
         self.assertEqual(res["server_hb"], ["127.0.0.1", 18888])
         self.assertEqual(res["sup_deck"], tmp_deck)
-        self.assertEqual(res["sup_log"], os.path.join(tmp_data, "deck.log"))
+        self.assertEqual(res["sup_log"], os.path.join(tmp_deck, "logs", "deck.log"))
         self.assertEqual(res["sup_ntp"], "127.0.0.1")
         for d in res["sup_daemons"]:
             self.assertTrue(d.startswith(tmp_deck + os.sep), d)

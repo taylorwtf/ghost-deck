@@ -5,6 +5,10 @@ if [ -f "$_env_sh" ]; then
   . "$_env_sh"
 fi
 : "${DECK_DIR:=/root/deck}"
-: "${DECK_DATA_DIR:=/data/local}"
-setsid /usr/bin/python3 -u "$DECK_DIR/rndis_keep.py" >> "$DECK_DATA_DIR/deck.log" 2>&1 < /dev/null &
+LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"
+LOG="${LOG:-$LOG_DIR/deck.log}"
+if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
+  mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
+fi
+setsid /usr/bin/python3 -u "$DECK_DIR/rndis_keep.py" >> "$LOG" 2>&1 < /dev/null &
 echo LAUNCH-KEEP-DONE
