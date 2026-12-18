@@ -1097,6 +1097,67 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
+    @staticmethod
+    def _ws_encode_frame(opcode, payload=b""):
+        n = len(payload)
+        b0 = 0x80 | (opcode & 0x0f)
+        if n < 126:
+            hdr = bytes([b0, n])
+        elif n < 65536:
+            hdr = bytes([b0, 126]) + n.to_bytes(2, "big")
+        else:
+            hdr = bytes([b0, 127]) + n.to_bytes(8, "big")
+        return hdr + payload
+
+    @staticmethod
+    def _parse_ws_frame(data, offset=0):
+        if len(data) - offset < 2:
+            return None
+        b0 = data[offset]
+        b1 = data[offset + 1]
+        opcode = b0 & 0x0f
+        masked = bool(b1 & 0x80)
+        raw_len = b1 & 0x7f
+        pos = offset + 2
+
+        if opcode & 0x08:
+            # RFC 6455 section 5.5: control frames MUST NOT be fragmented and payload MUST be <= 125 bytes
+            if not (b0 & 0x80) or raw_len > 125:
+                return None
+            payload_len = raw_len
+            if masked:
+                if len(data) - pos < 4 + payload_len:
+                    return None
+                mask = data[pos:pos + 4]
+                pos += 4
+                raw_payload = data[pos:pos + payload_len]
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(raw_payload))
+            else:
+                if len(data) - pos < payload_len:
+                    return None
+                payload = bytes(data[pos:pos + payload_len])
+            return opcode, payload, pos + payload_len
+
+        if raw_len == 126:
+            if len(data) - pos < 2:
+                return None
+            payload_len = int.from_bytes(data[pos:pos + 2], "big")
+            pos += 2
+        elif raw_len == 127:
+            if len(data) - pos < 8:
+                return None
+            payload_len = int.from_bytes(data[pos:pos + 8], "big")
+            pos += 8
+        else:
+            payload_len = raw_len
+        if masked:
+            if len(data) - pos < 4:
+                return None
+            pos += 4
+        if len(data) - pos < payload_len:
+            return None
+        return opcode, b"", pos + payload_len
+
     def _ws(self):
         if not self._check_origin_and_host():
             return
@@ -1117,22 +1178,45 @@ class H(BaseHTTPRequestHandler):
                 msg = json.dumps(s2_bundle()).encode()
             except Exception:
                 msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
             try:
-                sock.sendall(hdr + msg)
+                sock.sendall(self._ws_encode_frame(1, msg))
             except Exception:
                 return
-            r, _, _ = select.select([sock], [], [], 2.0)
-            if r:
+            deadline = time.monotonic() + 2.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    r, _, _ = select.select([sock], [], [], remaining)
+                except Exception:
+                    return
+                if not r:
+                    break
                 try:
                     data = sock.recv(1024)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
+                if not data:
                     return
+                pos = 0
+                while pos < len(data):
+                    parsed = self._parse_ws_frame(data, pos)
+                    if parsed is None:
+                        break
+                    opcode, payload, pos = parsed
+                    if opcode == 8:
+                        try:
+                            sock.sendall(self._ws_encode_frame(8))
+                        except Exception:
+                            pass
+                        return
+                    if opcode == 9:
+                        try:
+                            sock.sendall(self._ws_encode_frame(10, payload))
+                        except Exception:
+                            return
+                    # Ignore Pong (opcode 10) and data frames (opcodes 0, 1, 2)
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
