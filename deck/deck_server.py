@@ -802,6 +802,14 @@ def insights_bundle():
             names["w:" + b] = nm or "<hidden>"
     except Exception:
         pass
+    notes = {}
+    try:
+        for k, txt in c.execute("SELECT key, txt FROM notes"):
+            t = (txt or "").strip()
+            if t:
+                notes[k] = t
+    except Exception:
+        pass
     out = {"now": now, "contacts": {}}
     for key, pts in per.items():
         n = len(pts)
@@ -819,12 +827,14 @@ def insights_bundle():
         if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
             slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
         ci = max(range(n), key=lambda i: pts[i][1])
+        note = notes.get(key, "")
         out["contacts"][key] = {
-            "n": n, "last_ago": int(now - last),
+            "n": n, "last_ago": int(now - last), "last_ts": int(last),
             "slope": round(slope, 2),
             "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
             "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
-            "label": names.get(key, key[:16]),
+            "label": note or names.get(key, key[:16]),
+            "note": note,
         }
     arr = []
     for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):

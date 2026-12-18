@@ -1346,19 +1346,23 @@ setView=function(v){_setViewOld(v);if(v==="fx")drawVault();if(v==="act")drawACTL
 function drawPresLedger(){
  var el=$("presLedger");if(!el)return;
  var cs=(window.INS&&window.INS.contacts)||{};
+ var base=(window.INS&&window.INS.now)?window.INS.now:(NOW/1000);
+ function hasNote(x){return !!(x&&x.note&&String(x.note).trim());}
  var tracked=0,labeled=0,here=0,silent=0,rows=[];
- for(var k in cs){var c=cs[k];tracked++;if(c.label)labeled++;
+ for(var k in cs){var c=cs[k];tracked++;if(hasNote(c))labeled++;
   if(c.last_ago<=120)here++;if(c.last_ago>900&&c.last_ago<5400)silent++;
   rows.push([k,c]);}
  rows.sort(function(a,b){return (b[1].n||0)-(a[1].n||0);});
  var h='<div>TRACKED <b>'+tracked+'</b> · LABELED <b>'+labeled+'</b> · HERE NOW <b>'+here+'</b> · SILENT 15-90m <b>'+silent+'</b></div>';
  for(var i=0;i<rows.length&&i<14;i++){var k2=rows[i][0],c2=rows[i][1];
+  var lastTs=(c2.last_ts!=null)?c2.last_ts:(c2.last_ago!=null?(base-c2.last_ago):0);
+  var noted=hasNote(c2);
   h+='<div style="display:flex;padding:2px 0;border-bottom:1px solid #10151f">'+
    '<span style="flex:1;color:#e8ecf4">'+esc(c2.label||k2.slice(2,16))+'</span>'+
    '<span style="width:60px;color:#98a2b6">n '+c2.n+'</span>'+
    '<span style="width:70px;color:#98a2b6">dwell '+c2.dwell_h+'h</span>'+
-   '<span style="width:70px;color:#5f6a80">last '+ago(c2.last_ago)+'</span>'+
-   '<span style="width:60px;color:'+(c2.label?"#2dccd3":"#5f6a80")+'">'+(c2.label?"LABELED":"--")+'</span></div>';}
+   '<span style="width:70px;color:#5f6a80">last '+ago(lastTs)+'</span>'+
+   '<span style="width:60px;color:'+(noted?"#2dccd3":"#5f6a80")+'">'+(noted?"LABELED":"--")+'</span></div>';}
  el.innerHTML=h;
  var m=$("presLedgerMeta");if(m)m.textContent=tracked+" tracked · "+labeled+" labeled";
 }
