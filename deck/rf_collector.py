@@ -2,12 +2,17 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, hashlib, json, math, os, socket, sqlite3, stat, subprocess, sys, threading, time
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/local/tmp/rf_state.json"
+BLE_FEED = "/data/adb/edge-core/ble_state.json"
+GNSS_FRESH_S = 120
+BLE_FRESH_S = 120
+MAX_FEED_BYTES = 1024 * 1024
+_SIDE_CACHE = {}
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -41,6 +46,7 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE TABLE IF NOT EXISTS ble(addr TEXT PRIMARY KEY,name TEXT,rssi INTEGER,first REAL,last REAL,src TEXT);
     """)
     c.commit()
     return c
@@ -237,6 +243,206 @@ def usb_poll(db, st):
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"
 
+def _to_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+def _to_int(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+def _read_regular_file(path, max_bytes=MAX_FEED_BYTES, reject_symlink=False):
+    try:
+        st_info = os.lstat(path) if reject_symlink else os.stat(path)
+        if not stat.S_ISREG(st_info.st_mode):
+            return None, None
+        if st_info.st_size > max_bytes:
+            return None, None
+        with open(path, "rb") as f:
+            raw = f.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None, None
+        return raw, st_info
+    except OSError:
+        return None, None
+
+def _extract_ble_records(obj, default_ts, default_src):
+    out = []
+    if isinstance(obj, list):
+        for item in obj:
+            out.extend(_extract_ble_records(item, default_ts, default_src))
+        return out
+    if not isinstance(obj, dict):
+        return out
+    env_ts = _to_float(obj.get("ts"))
+    ts_fallback = env_ts if env_ts is not None else default_ts
+    env_src = obj.get("src") if isinstance(obj.get("src"), str) and obj.get("src").strip() else default_src
+    for key in ("devices", "ble"):
+        if isinstance(obj.get(key), list):
+            for item in obj[key]:
+                out.extend(_extract_ble_records(item, ts_fallback, env_src))
+            return out
+    raw_addr = obj.get("addr") or obj.get("address") or obj.get("mac")
+    if isinstance(raw_addr, str) and raw_addr.strip():
+        addr = raw_addr.strip().upper()
+        name = obj.get("name")
+        if name is not None:
+            name = str(name)
+        rssi = _to_int(obj.get("rssi"))
+        obs_ts = _to_float(obj.get("ts"))
+        if obs_ts is None:
+            obs_ts = _to_float(obj.get("last"))
+        if obs_ts is None:
+            obs_ts = ts_fallback
+        src = obj.get("src") if isinstance(obj.get("src"), str) and obj.get("src").strip() else env_src
+        out.append((addr, name, rssi, obs_ts, src))
+    return out
+
+def _parse_ble_bytes(raw, default_ts, default_src):
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return []
+    try:
+        return _extract_ble_records(json.loads(text), default_ts, default_src)
+    except ValueError:
+        pass
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        out.extend(_extract_ble_records(obj, default_ts, default_src))
+    return out
+
+def _ingest_ble_records(db, records, now, fresh_s):
+    changed = 0
+    cutoff = now - fresh_s
+    for addr, name, rssi, obs_ts, src in records:
+        if obs_ts is None or obs_ts < cutoff:
+            continue
+        row = db.execute("SELECT name, rssi, first, last, src FROM ble WHERE addr=?", (addr,)).fetchone()
+        if row:
+            old_name, old_rssi, old_first, old_last, old_src = row
+            new_name = name if name is not None else old_name
+            new_rssi = rssi if rssi is not None else old_rssi
+            new_first = min(old_first, obs_ts) if old_first is not None else obs_ts
+            new_last = max(old_last, obs_ts) if old_last is not None else obs_ts
+            new_src = src if src is not None else old_src
+            if (new_name, new_rssi, new_first, new_last, new_src) != (old_name, old_rssi, old_first, old_last, old_src):
+                db.execute(
+                    "UPDATE ble SET name=?, rssi=?, first=?, last=?, src=? WHERE addr=?",
+                    (new_name, new_rssi, new_first, new_last, new_src, addr),
+                )
+                changed += 1
+        else:
+            db.execute(
+                "INSERT INTO ble(addr, name, rssi, first, last, src) VALUES(?,?,?,?,?,?)",
+                (addr, name, rssi, obs_ts, obs_ts, src),
+            )
+            changed += 1
+    return changed
+
+def _ingest_gnss_payload(db, payload, default_ts):
+    items = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    inserted = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        lat = _to_float(item.get("lat") if "lat" in item else item.get("latitude"))
+        lon = _to_float(item.get("lon") if "lon" in item else item.get("longitude"))
+        if lat is None or lon is None:
+            continue
+        ts = _to_float(item.get("ts"))
+        if ts is None:
+            ts = default_ts
+        alt = _to_float(item.get("alt") if "alt" in item else item.get("alt_m"))
+        sats = _to_int(item.get("sats"))
+        cn0 = _to_float(item.get("cn0"))
+        db.execute(
+            "INSERT INTO gnss(ts, lat, lon, alt, sats, cn0) VALUES(?,?,?,?,?,?)",
+            (ts, lat, lon, alt, sats, cn0),
+        )
+        inserted += 1
+    return inserted
+
+def gnss_poll(db, st, now=None, fresh_s=None):
+    now = time.time() if now is None else float(now)
+    fresh_s = GNSS_FRESH_S if fresh_s is None else float(fresh_s)
+    try:
+        row = db.execute(
+            "SELECT ts, lat, lon, alt, sats, cn0 FROM gnss "
+            "WHERE ts IS NOT NULL AND lat IS NOT NULL AND lon IS NOT NULL "
+            "ORDER BY ts DESC LIMIT 1"
+        ).fetchone()
+    except Exception:
+        row = None
+    if not row:
+        st["gnss"] = "STANDBY_NO_FIX"
+        st["gnss_fix"] = None
+        return
+    ts, lat, lon, alt, sats, cn0 = row
+    age_s = max(0.0, now - float(ts))
+    if age_s > fresh_s:
+        st["gnss"] = "STANDBY_STALE_FIX"
+        st["gnss_fix"] = None
+        return
+    st["gnss"] = "LIVE"
+    st["gnss_fix"] = {
+        "ts": ts,
+        "lat": lat,
+        "lon": lon,
+        "alt": alt,
+        "sats": sats,
+        "cn0": cn0,
+        "age_s": round(age_s, 2),
+    }
+
+def ble_poll(db, st, now=None, fresh_s=None):
+    now = time.time() if now is None else float(now)
+    fresh_s = BLE_FRESH_S if fresh_s is None else float(fresh_s)
+    changed = 0
+    raw, st_info = _read_regular_file(BLE_FEED, reject_symlink=True)
+    if raw is not None and st_info is not None:
+        recs = _parse_ble_bytes(raw, st_info.st_mtime, "ble_poll")
+        if recs:
+            changed += _ingest_ble_records(db, recs, now, fresh_s)
+    raw_side, side_info = _read_regular_file(SIDE)
+    if raw_side is not None and side_info is not None:
+        try:
+            s = json.loads(raw_side.decode("utf-8", "replace"))
+        except ValueError:
+            s = None
+        if isinstance(s, dict) and s.get("ble") is not None:
+            side_ts = _to_float(s.get("ts"))
+            recs = _extract_ble_records(s.get("ble"), side_ts if side_ts is not None else side_info.st_mtime, "sidecar")
+            if recs:
+                changed += _ingest_ble_records(db, recs, now, fresh_s)
+    if changed:
+        db.commit()
+    try:
+        cnt = db.execute("SELECT COUNT(*) FROM ble WHERE last >= ?", (now - fresh_s,)).fetchone()[0]
+    except Exception:
+        cnt = 0
+    if cnt > 0:
+        st["ble"] = "LIVE"
+        st["ble_devices"] = int(cnt)
+    else:
+        st["ble"] = "STANDBY_STACK_LOCKED"
+        st["ble_devices"] = 0
+
 def lte_poll(db, st):
     try:
         d = json.load(open(LTE_STATE))
@@ -253,12 +459,41 @@ def lte_poll(db, st):
     except Exception:
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
+    raw, st_info = _read_regular_file(SIDE)
+    if raw is None or st_info is None:
+        _SIDE_CACHE.pop(SIDE, None)
+        return
+    mtime_ns = st_info.st_mtime_ns
+    digest = hashlib.sha256(raw).hexdigest()
+    prev = _SIDE_CACHE.get(SIDE)
+    if prev is not None and prev[1] == digest:
+        if prev[0] != mtime_ns:
+            _SIDE_CACHE[SIDE] = (mtime_ns, digest)
+        return
     try:
-        s = json.load(open(SIDE))
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
+        s = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return
+    if not isinstance(s, dict):
+        return
+    _SIDE_CACHE[SIDE] = (mtime_ns, digest)
+    now = time.time()
+    side_ts = _to_float(s.get("ts"))
+    default_ts = side_ts if side_ts is not None else st_info.st_mtime
+    wrote = 0
+    cells = s.get("cells")
+    if isinstance(cells, list) and len(cells) > 0:
+        cell_payload = {k: v for k, v in s.items() if k not in ("gnss", "ble")}
+        db.execute("INSERT INTO cells VALUES(?,?,?)", (now, s.get("sim", "?"), json.dumps(cell_payload)))
+        wrote += 1
+    if s.get("gnss") is not None:
+        wrote += _ingest_gnss_payload(db, s.get("gnss"), default_ts)
+    if s.get("ble") is not None:
+        recs = _extract_ble_records(s.get("ble"), default_ts, "sidecar")
+        if recs:
+            wrote += _ingest_ble_records(db, recs, now, BLE_FRESH_S)
+    if wrote:
         db.commit()
-    except Exception:
-        pass
 
 def main():
     db = db_init()
@@ -278,8 +513,8 @@ def main():
             last_prune = time.monotonic()
         usb_poll(db, st)
         lte_poll(db, st)
-        st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-        st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+        ble_poll(db, st)
+        gnss_poll(db, st)
         tmp = OUT + ".tmp"
         with open(tmp, "w") as f:
             json.dump(st, f)
