@@ -1144,6 +1144,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_json_error(self, err, code=500):
+        self._send(code, json.dumps({"error": str(err)}))
     def _send_file_range(self, fp):
         import mimetypes
         if not os.path.isfile(fp):
@@ -1382,7 +1384,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 self._send(200, json.dumps(s2_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send_json_error(e)
         elif path_only == "/api/exports":
             try:
                 base = "/data/adb/edge-core/export"
@@ -1398,7 +1400,7 @@ class H(BaseHTTPRequestHandler):
                     out.append({"dir": d, "tables": m})
                 self._send(200, json.dumps({"exports": out[:20]}))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send_json_error(e)
         elif path_only.startswith("/api/exportfile"):
             try:
                 q = parse_qs(urlparse(self.path).query)
@@ -1421,19 +1423,19 @@ class H(BaseHTTPRequestHandler):
             try:
                 self._send(200, json.dumps(field_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send_json_error(e)
         elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send_json_error(e)
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
             except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                self._send_json_error(e)
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
