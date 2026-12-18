@@ -256,13 +256,23 @@ def vault(n=40):
     return out
 
 def vault_verify(name, expect):
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return {"ok": False, "err": "missing", "name": name}
     fp = None
-    for d in (RING_DIR, USB_RING):
-        p = os.path.join(d, name)
-        if os.path.exists(p):
-            fp = p; break
-    if not fp: return {"ok": False, "err": "missing", "name": name}
-    blob = open(fp, "rb").read()
+    if name.startswith("usb__"):
+        cand = os.path.join(USB_RING, name[5:])
+        if os.path.isfile(cand):
+            fp = cand
+    else:
+        for d in (RING_DIR, USB_RING):
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                fp = p
+                break
+    if not fp:
+        return {"ok": False, "err": "missing", "name": name}
+    with open(fp, "rb") as fh:
+        blob = fh.read()
     h = hashlib.sha256(blob).hexdigest()
     m = hashlib.md5(blob).hexdigest()
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
@@ -597,11 +607,13 @@ def do_action(p, auth_token=None):
         # diagnostics: return first 900 chars of a whitelisted state file
         f = p.get("file", "")
         ok = ("edge-core/lte_state.json", "edge-core/decoded_cells.json",
-              "edge-core/decode_state.json", "edge-core/watchdog_state.json")
+              "edge-core/decode_state.json", "edge-core/watchdog_state.json",
+              "edge-core/usb_pull_state.json")
         if not any(k in f and ".." not in f for k in ok):
             return {"ok": False, "err": "not whitelisted"}
         try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
+            with open("/data/adb/" + f if not f.startswith("/") else f) as fh:
+                d = fh.read()
             return {"ok": True, "len": len(d), "head": d[:900]}
         except Exception as e:
             return {"ok": False, "err": str(e)}
@@ -616,6 +628,35 @@ def do_action(p, auth_token=None):
 RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+USB_PULL_STATE = f"{SENT}/usb_pull_state.json"
+
+def usb_pull_state():
+    path = USB_PULL_STATE
+    if path == "/data/adb/edge-core/usb_pull_state.json" and SENT != "/data/adb/edge-core":
+        path = f"{SENT}/usb_pull_state.json"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+        err = "invalid usb_pull_state.json payload"
+        status = "error"
+    except FileNotFoundError:
+        err = "usb_pull_state.json not found"
+        status = "missing"
+    except Exception as e:
+        err = str(e)[:200]
+        status = "error"
+    return {
+        "status": status,
+        "ts": None,
+        "last_ok_ts": None,
+        "pulled": 0,
+        "updated": 0,
+        "rejected": 0,
+        "files": 0,
+        "error": err,
+    }
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -679,12 +720,14 @@ def s2_bundle():
         except Exception: b[k] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
     try:
-        fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
+        fresh = [p for p in glob.glob(USB_RING + "/*")
+                 if not p.endswith(".part") and time.time() - os.path.getmtime(p) < 900]
         if fresh and isinstance(b.get("state"), dict):
             b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
             b["state"]["lte_diag_bytes"] = sum(os.path.getsize(p) for p in fresh)
     except Exception:
         pass
+    b["usb_pull"] = usb_pull_state()
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
         dec = json.load(open(SENT + "/decoded_cells.json"))
@@ -1327,6 +1370,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps(wifi_rows(40)))
         elif path_only == "/api/ring":
             self._send(200, json.dumps(ring_files()))
+        elif path_only == "/api/usb_pull":
+            self._send(200, json.dumps(usb_pull_state()))
         elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
         elif path_only == "/api/heat":
