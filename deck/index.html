@@ -119,7 +119,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .h2 .r{color:#8b97ad;color:var(--ink-muted);font-size:11px;font-weight:400;letter-spacing:.3px;margin-left:10px;text-transform:none}
 
 /* ==== HERO SPECTRUM ANALYZER BAY (SPLASH-MATCHED PURE #000000 2.5D OPTICAL INSTRUMENT) ==== */
-#scopeBay{background:#000000;border:1px solid #1e273a;border-radius:2px;display:flex;flex-direction:column;margin-bottom:12px}
+#scopeBay{flex:0 0 auto;background:#000000;border:1px solid #1e273a;border-radius:2px;display:flex;flex-direction:column;margin-bottom:12px}
 #scopeHead{height:34px;display:flex;align-items:center;padding:0 14px;background:#05080f;border-bottom:1px solid #1a2234}
 .sc-title{font-size:10px;font-weight:800;letter-spacing:2px;color:#ffffff;margin-right:14px}
 .sc-meta{font-size:10px;letter-spacing:1.1px;color:#a8b4ca;margin-right:14px}
@@ -281,8 +281,8 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .op-mini:hover{border-color:#2dccd3;color:#ffffff}
 .op-mini.hot{border-color:#e21b79;color:#ff4d9e;color:var(--accent-hot);background:#120711}
 .op-mini.hot:hover{background:#e21b79;color:#ffffff}
-#opStage{position:relative;flex:0 0 auto;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center}
-#opCanvas{display:block;width:276px;max-width:100%;height:auto;background:#000000}
+#opStage{position:relative;flex:0 1 316px;min-height:220px;background:#000000;border-bottom:1px solid #1a2234;overflow:hidden;display:flex;justify-content:center}
+#opCanvas{display:block;width:auto;max-width:100%;height:100%;max-height:316px;background:#000000}
 #opBio{flex:1 1 0;min-height:0;display:flex;flex-direction:column;justify-content:space-between;padding:10px 12px;background:#05080f;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 .op-row{display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #131928;font-size:10px}
 .op-row:last-of-type{border-bottom:none}
@@ -316,9 +316,12 @@ body.night{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
 
 /* ==== SPECTRUM FIELD / PRESENCE / GRAPH ==== */
 #v-field{padding:12px 16px;overflow:hidden}
-#fbar{display:flex;align-items:center;height:36px;margin-bottom:8px}
+#v-field.on{display:flex;flex-direction:column;overflow:hidden}
+#fpBay2,#fpProv{flex:0 0 auto}
+#fbar{flex:0 0 auto;display:flex;align-items:center;height:36px;margin-bottom:8px}
 #fbar .tb{margin-right:8px}
-#field{background:#020409;border:1px solid #1a202e;border-radius:2px;cursor:crosshair;max-width:100%;height:auto}
+#fieldWrap{flex:1 1 0;min-height:0;min-width:0;position:relative;overflow:hidden;border:1px solid #1a202e;border-radius:2px;background:#020409}
+#field{display:block;background:#020409;cursor:crosshair}
 #presNow .chip{display:inline-block;padding:5px 11px;margin:0 8px 8px 0;background:#0a0f1c;border:1px solid #1e2536;border-radius:2px;color:#e8ecf4;font-size:11px;cursor:pointer}
 #presNow .chip.hot{border-color:#2dccd3;color:#2dccd3}
 #presGrid{max-height:780px;overflow-y:auto;overflow-x:auto;margin-top:10px;background:#050810;border:1px solid #1a202e;border-radius:2px;padding:4px 12px}
@@ -373,7 +376,7 @@ body.sleep .pulse{animation:none}
  opacity:0;animation:bootSnapIn .36s cubic-bezier(.16,1,.3,1) .34s forwards}
 .op-b-top{font-size:9px;letter-spacing:1.6px;color:#8c98b0;margin-bottom:4px}
 .op-b-val{font-size:12px;font-weight:700;letter-spacing:1.3px;color:#2dccd3}
-#bootHero .brand-title{font-size:74px;font-weight:900;letter-spacing:.26em;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
+#bootHero .brand-title{font-size:74px;font-weight:900;letter-spacing:.08em;transform-origin:left center;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
 #bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
@@ -407,7 +410,7 @@ body.sleep .pulse{animation:none}
 @keyframes logoLock{0%{opacity:0;transform:scale(.92)}60%{opacity:1;border-color:#2dccd3}100%{opacity:1;transform:scale(1);border-color:#222c40}}
 @keyframes laserCut{0%{transform:scaleX(0);opacity:1}55%{transform:scaleX(1);opacity:1}100%{transform:scaleX(1);opacity:0}}
 @keyframes logoImgIn{0%{opacity:0;transform:scale(.96)}100%{opacity:1;transform:scale(1)}}
-@keyframes trackLock{0%{letter-spacing:.26em}100%{letter-spacing:.08em}}
+@keyframes trackLock{0%{opacity:.85;transform:scaleX(1.06)}100%{opacity:1;transform:scaleX(1)}}
 @keyframes glyphLock{0%{opacity:0;transform:translateY(12px)}70%{opacity:1;color:#ffffff}100%{opacity:1;transform:translateY(0)}}
 
 /* Precision Hardware Ignition Actuator (zero outer halo, crisp machined keycap) */
@@ -690,7 +693,7 @@ body.sleep .pulse{animation:none}
       </div>
       <div class="card" id="lteTruthBay">
       <div class="h2">MODEM TRUTH LEDGER <span class="r" id="lteTruthMeta">24H CELL TIMELINE · SIM HONESTY</span></div>
-      <canvas id="lteC" width="1818" height="190"></canvas>
+      <canvas id="lteC" width="1782" height="190"></canvas>
       <div id="lteTruthKv" class="kv" style="margin-top:10px"></div>
       </div>
    </div>
@@ -739,7 +742,7 @@ body.sleep .pulse{animation:none}
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
-    <canvas id="field" width="1864" height="1010"></canvas>
+    <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
    </div>
    <div class="view" id="v-pres">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
@@ -754,7 +757,7 @@ body.sleep .pulse{animation:none}
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
     <label class="sr-only" for="sigSel">Signal Lab contact</label>
     <select id="sigSel" style="background:#080c17;color:#e8ecf4;border:1px solid #22293b;font-size:11px;padding:4px;margin-bottom:8px"></select>
-    <canvas id="sigC" width="1864" height="260"></canvas>
+    <canvas id="sigC" width="1816" height="260"></canvas>
    </div>
    <div class="view" id="v-act">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
@@ -890,7 +893,7 @@ body.sleep .pulse{animation:none}
   _authPromptOpen=true;
   var ov=document.createElement("div");
   ov.id="deckAuthOverlay";
-  ov.style.cssText="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
+  ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
    '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
@@ -990,10 +993,11 @@ function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  $("tmv").textContent=tmLbl;
  $("tmsl").value=minAgo;
  $("tmsl").setAttribute("aria-valuetext",tmLbl);
+ if(typeof syncFieldSize==="function")syncFieldSize();
  if(M)render();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG)startFieldLoop();}
 function tmLive(){TM.on=false;TM.t=0;TM.play=false;clearInterval(TM.iv);
  $("tmrail").style.display="flex";$("tmv").textContent="LIVE";
- $("tmsl").value=0;$("tmsl").setAttribute("aria-valuetext","LIVE");if(M)render();}
+ $("tmsl").value=0;$("tmsl").setAttribute("aria-valuetext","LIVE");if(typeof syncFieldSize==="function")syncFieldSize();if(M)render();}
 $("tmsl").oninput=function(){tmSet(parseInt(this.value,10)||0);};
 $("tmlv").onclick=tmLive;
 $("tmpb").onclick=function(){if(TM.play){TM.play=false;clearInterval(TM.iv);this.textContent="PLAY";return;}
@@ -1625,6 +1629,7 @@ function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").the
  h+='<div>EVIDENCE: RINGS <b>'+d.ring_n+'</b> · TALKS <b>'+d.talk_n+'</b> · ALERTS <b>'+d.alerts_n+'</b> · vault re-verify on FX tab</div>';
  el.innerHTML=h;
  var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
+ if(typeof syncFieldSize==="function")syncFieldSize();
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},3000);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},60000);
@@ -1942,14 +1947,25 @@ var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,59
 function fX(m){for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
  if(m>=g[0]&&m<=g[1])return (g[2]+(m-g[0])/(g[1]-g[0])*(g[3]-g[2]))*FW;}
  return m<FSEG[0][0]?0:FW;}
-function fInv(x){var fx=x/FW;for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
- if(fx>=g[2]&&fx<=g[3])return g[0]+(fx-g[2])/(g[3]-g[2])*(g[1]-g[0]);}
- return fx<0?FSEG[0][0]:FSEG[FSEG.length-1][1];}
+function fInv(x){var fx=FW>0?(x/FW):0;if(fx<0)fx=0;if(fx>1)fx=1;
+ for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
+  if(fx>=g[2]&&fx<=g[3])return g[0]+(fx-g[2])/(g[3]-g[2])*(g[1]-g[0]);}
+ return FSEG[FSEG.length-1][1];}
 function fY(mi){return (F.mins-1-mi+0.5)/F.mins*FH;}
 function fColor(v,a){var t=(v+100)/70;if(t<0)t=0;if(t>1)t=1;
  var r=45+181*t,g=204-177*t,b=211-90*t;
  return "rgba("+r.toFixed(0)+","+g.toFixed(0)+","+b.toFixed(0)+","+a.toFixed(2)+")";}
 function lastMi(row){for(var mi=row.length-1;mi>=0;mi--)if(row.charCodeAt(mi)!==32)return mi;return 0;}
+function syncFieldSize(){
+ var c=$("field"),wrap=$("fieldWrap");
+ if(!c||!wrap)return false;
+ var w=Math.floor(wrap.clientWidth),h=Math.floor(wrap.clientHeight);
+ if(w<1||h<1)return false;
+ var changed=(w!==FW||h!==FH||c.width!==w||c.height!==h);
+ if(changed){FW=w;FH=h;c.width=w;c.height=h;
+  if(F){buildField();if(FIMG){var ctx=c.getContext("2d");if(ctx){ctx.clearRect(0,0,FW,FH);ctx.drawImage(FIMG,0,0);}}}}
+ return changed;}
+addEventListener("resize",syncFieldSize);
 function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.width=FW;oc.height=FH;
  var x=oc.getContext("2d");x.fillStyle="#05070f";x.fillRect(0,0,FW,FH);
  var i,gx;
@@ -1959,10 +1975,11 @@ function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.wi
   x.fillStyle="#b6bcc9";x.font="bold 12px monospace";
   var lb=FT[i]<3000?(FT[i]+""):((FT[i]/1000).toFixed(2)+"G");
   x.fillText(lb,gx+3,15);}
- var mm,gy;
- for(mm=0;mm<=F.mins;mm+=120){gy=(F.mins-mm)/F.mins*FH;if(gy<8)gy=8;
-  if(mm>0){x.strokeStyle="#1a1f2c";x.beginPath();x.moveTo(0,gy);x.lineTo(FW,gy);x.stroke();}
-  x.fillStyle="#b6bcc9";x.font="bold 13px monospace";x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",FW-58,gy+16);}
+ var mm,gy,ly;
+ for(mm=0;mm<=F.mins;mm+=120){gy=(mm/F.mins)*FH;
+  if(mm>0&&mm<F.mins){x.strokeStyle="#1a1f2c";x.beginPath();x.moveTo(0,gy);x.lineTo(FW,gy);x.stroke();}
+  ly=mm===0?30:(mm>=F.mins?FH-6:Math.min(FH-6,Math.max(30,gy+16)));
+  x.fillStyle="#b6bcc9";x.font="bold 13px monospace";x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",FW-58,ly);}
  if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],ami=(F.t1-e.t)/60;
   if(ami>F.mins)continue;var ex=fX(e.mhz),eyy=fY(F.mins-1-ami);
   x.fillStyle="rgba(226,27,121,0.9)";x.fillRect(ex-3,eyy-3,6,6);
@@ -2012,11 +2029,11 @@ function fieldLoop(){if(VIEW!=="field"||!FIMG){FRAF=0;return;}
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
  FRAF=requestAnimationFrame(fieldLoop);}
 function startFieldLoop(){if(!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
-function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
+function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
  FNEXT=Date.now();
  fetch("/api/field").then(function(r){return r.json()}).then(function(d){
   if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");return;}
-  F=d;buildField();
+  F=d;if(!syncFieldSize())buildField();
   if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+F.evts.length+" EVENTS - 24H DEEP";
   startFieldLoop();
  }).catch(function(){if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;});}
@@ -2026,14 +2043,19 @@ function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
   if(k==="wifi"||k==="lte"||k==="evt")buildField();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
+ if(!r.width||!r.height)return;
  var px=(ev.clientX-r.left)*(FW/r.width),py=(ev.clientY-r.top)*(FH/r.height);
  var mhz=fInv(px),mi=F.mins-1-Math.floor(py/FH*F.mins),best=null,bd=1e9;
  for(var i=0;i<F.keys.length;i++){var ke=F.keys[i];
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
-  var d=Math.abs(Math.log(ke.mhz)-Math.log(mhz));if(d>0.02)continue;
+  var pd=Math.abs(fX(ke.mhz)-px);
+  var d=(mhz>0&&ke.mhz>0)?Math.abs(Math.log(ke.mhz)-Math.log(mhz)):1e9;
+  if(d>0.02&&pd>8)continue;
   var hit=0;for(var dm=0;dm<=5;dm++){var qq=mi+dm;
    if(qq>=0&&qq<F.mins&&ke.row.charCodeAt(qq)!==32){hit=1;break;}}
-  if(!hit)continue;if(d<bd){bd=d;best=ke;}}
+  if(!hit)continue;
+  var score=d<=0.02?d:(0.02+pd/(FW||1));
+  if(score<bd){bd=score;best=ke;}}
  if(best)openDrawer(best.k);
  else toast("NO EMITTER @ "+mhz.toFixed(0)+" MHZ / "+(F.mins-1-mi)+" MIN AGO");};
 /* WTF OS 1.0 Next-Gen Choreographed Ignition + Sweep-Triggered Spring Physics + Spatial Morph (zero gradients) */
@@ -2359,6 +2381,34 @@ function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),W=c.wi
   var tx=n2.x+12;if(tx+lb.length*8>W-14)tx=n2.x-12-lb.length*8;
   x.font=big?"bold 14px monospace":"11px monospace";
   x.fillStyle=big?"#f2f2f2":"#8a90a0";x.fillText(lb,tx,n2.y+4);}}
+(function(){
+ var gc=$("graphC");if(!gc)return;
+ function graphHit(ev){
+  if(!GN||!GN.nodes||!GN.nodes.length)return null;
+  var r=gc.getBoundingClientRect();
+  if(!r||!r.width||!r.height)return null;
+  var px=(ev.clientX-r.left)*(gc.width/r.width);
+  var py=(ev.clientY-r.top)*(gc.height/r.height);
+  var best=null,bd=1e9,i,n,rad,dx,dy,d;
+  for(i=0;i<GN.nodes.length;i++){
+   n=GN.nodes[i];
+   rad=Math.max(18,6+Math.min(8,n.deg||0)+10);
+   dx=px-n.x;dy=py-n.y;d=Math.sqrt(dx*dx+dy*dy);
+   if(d<=rad&&d<bd){bd=d;best=n;}
+  }
+  return best;
+ }
+ gc.onmousemove=function(ev){
+  gc.style.cursor=graphHit(ev)?"pointer":"default";
+ };
+ gc.onmouseleave=function(){
+  gc.style.cursor="default";
+ };
+ gc.onclick=function(ev){
+  var hit=graphHit(ev);
+  if(hit&&hit.k)openDrawer(hit.k);
+ };
+})();
 // ================= W5 SCENES =================
 var SCENE=localStorage.getItem("deck_scene")||"patrol";
 function applyScene(sc){SCENE=sc;localStorage.setItem("deck_scene",sc);
