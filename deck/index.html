@@ -683,6 +683,8 @@ body.sleep .pulse{animation:none}
  <div id="bootz">
   <div id="bootOpStage">
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.png?v=rig2" autoplay loop muted playsinline></video>
+   <img id="bootOpImg" alt="Operator portrait" style="display:none"/>
+   <div class="op-tag-tl" id="bootOpTag">OP // RECON01</div>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
   </div>
   <canvas id="bootCanvas" width="1920" height="1200"></canvas>
@@ -1815,6 +1817,8 @@ var BOOT_RAF=0;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}}
  function done(){if(exiting)return;exiting=true;setView("hud");morphing=true;morphStart=Date.now();relayTick(2400);
+  var bv=$("bootVid");
+  if(bv){try{bv.pause();bv.removeAttribute("src");bv.load();}catch(e){}}
   if(bz)bz.className="morph";
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
@@ -2174,7 +2178,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,portraitUrl:"",loadSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
  window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
 
  function applyOperator(op){
@@ -2192,15 +2196,27 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     bi.style.display="none";bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();bv.play();}catch(e){}}
    }else{
-    try{bv.pause();}catch(e){}
+    try{bv.pause();bv.removeAttribute("src");bv.load();}catch(e){}
     bv.style.display="none";bi.style.display="block";
-    if(op.portrait)bi.src=op.portrait+"?t="+Date.now();
+    if(op.portrait&&bi.getAttribute("src")!==op.portrait)bi.src=op.portrait;
    }
   }
   if(op.portrait){
-   var im=new Image();
-   im.onload=function(){OP_STATE.img=im;OP_STATE.imgReady=true;};
-   im.src=op.portrait+"?t="+Date.now();
+   if(OP_STATE.portraitUrl!==op.portrait||!OP_STATE.imgReady){
+    OP_STATE.portraitUrl=op.portrait;
+    OP_STATE.imgReady=false;
+    OP_STATE.img=null;
+    var seq=++OP_STATE.loadSeq;
+    var im=new Image();
+    im.onload=function(){if(seq!==OP_STATE.loadSeq)return;OP_STATE.img=im;OP_STATE.imgReady=true;};
+    im.onerror=function(){if(seq!==OP_STATE.loadSeq)return;OP_STATE.img=null;OP_STATE.imgReady=false;};
+    im.src=op.portrait;
+   }
+  }else{
+   OP_STATE.loadSeq++;
+   OP_STATE.portraitUrl="";
+   OP_STATE.img=null;
+   OP_STATE.imgReady=false;
   }
  }
 
@@ -2213,7 +2229,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
    h+='<div class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
     +'<img src="'+esc(it.portrait)+'" alt="'+esc(it.name)+'"/>'
-    +'<div class="op-cn">'+esc(it.name)+'</div></div>';
+    +'<div class="oc-n">'+esc(it.name)+'</div></div>';
   }
   box.innerHTML=h;
   var cards=box.querySelectorAll(".op-card");
@@ -2248,9 +2264,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  loadOperators();
 
- // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
+ // Tactile lock SFX on ENTER DECK (splash video teardown handled in done())
  var eb=$("enterB");
- if(eb){eb.addEventListener("click",function(){sfx("lock");var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}});}
+ if(eb){eb.addEventListener("click",function(){sfx("lock");});}
 
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");

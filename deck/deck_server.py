@@ -1202,8 +1202,11 @@ class H(BaseHTTPRequestHandler):
         os.makedirs(adir, exist_ok=True)
         items = []
         for fn in sorted(os.listdir(adir)):
+            if fn.lower() == 'operator_rig.png':
+                continue
             if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
+                name = 'RECON01' if fn == 'operator_hud.png' else os.path.splitext(fn)[0].upper()
+                items.append({'name': name, 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
         key_file = os.path.join(DECK_DIR, 'xai.key')
         grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
