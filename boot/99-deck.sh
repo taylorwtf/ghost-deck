@@ -1,13 +1,32 @@
 #!/system/bin/sh
 # 99-deck.sh - Magisk service.d boot hook: prepare chroot mounts, then supervise deck watchdog.
 
-CH="${DECK_CHROOT_DIR:-/data/local/linux}"
-CHROOT_DECK_DIR="${DECK_DIR:-/root/deck}"
-HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
-LOG_DIR="$HOST_DECK_DIR/logs"
-HOST_LOG="$LOG_DIR/deck.log"
-CHROOT_LOG="$CHROOT_DECK_DIR/logs/deck.log"
+CH="${CH:-${DECK_CHROOT_DIR:-/data/local/linux}}"
+CHROOT_DECK_DIR="${CHROOT_DECK_DIR:-/root/deck}"
+if [ -n "${DECK_DIR:-}" ]; then
+  case "$DECK_DIR" in
+    "$CH"/*)
+      HOST_DECK_DIR="$DECK_DIR"
+      CHROOT_DECK_DIR="${DECK_DIR#"$CH"}"
+      ;;
+    *)
+      CHROOT_DECK_DIR="$DECK_DIR"
+      HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+      ;;
+  esac
+else
+  HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+fi
+LOG_DIR="${LOG_DIR:-$HOST_DECK_DIR/logs}"
+HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
+CHROOT_LOG="${CHROOT_LOG:-$CHROOT_DECK_DIR/logs/deck.log}"
+PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
+MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
+LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
+BOOT_MAX_LOOPS="${BOOT_MAX_LOOPS:-0}"
 TRUST_ERR=""
+MOUNT_ERR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -174,6 +193,7 @@ load_deck_env() {
   _env_sh="${1:-${DECK_ENV_SH:-$HOST_DECK_DIR/deck_env.sh}}"
   _expected_uid="${2:-0}"
   _cfg_file="${3:-${DECK_CONFIG:-/etc/ghost-deck.env}}"
+  _orig_ch="$CH"
   if [ ! -e "$_env_sh" ] && [ ! -L "$_env_sh" ]; then
     _alt_env="$(dirname "$0")/../deck/deck_env.sh"
     if [ -e "$_alt_env" ] || [ -L "$_alt_env" ]; then
@@ -194,9 +214,23 @@ load_deck_env() {
       return 1
     fi
   fi
-  CH="${DECK_CHROOT_DIR:-$CH}"
-  CHROOT_DECK_DIR="${DECK_DIR:-$CHROOT_DECK_DIR}"
-  HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+  if [ -n "${DECK_CHROOT_DIR:-}" ] && { [ "$_orig_ch" = "/data/local/linux" ] || [ "$DECK_CHROOT_DIR" != "/data/local/linux" ]; }; then
+    CH="$DECK_CHROOT_DIR"
+  fi
+  if [ -n "${DECK_DIR:-}" ]; then
+    case "$DECK_DIR" in
+      "$CH"/*)
+        HOST_DECK_DIR="$DECK_DIR"
+        CHROOT_DECK_DIR="${DECK_DIR#"$CH"}"
+        ;;
+      *)
+        CHROOT_DECK_DIR="$DECK_DIR"
+        HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+        ;;
+    esac
+  else
+    HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+  fi
   LOG_DIR="$HOST_DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
   CHROOT_LOG="$CHROOT_DECK_DIR/logs/deck.log"
@@ -221,14 +255,149 @@ boot_log() {
   fi
 }
 
+# Exact field-2 match against /proc/mounts (or configurable test path).
+is_mounted() {
+  _im_target="${1:-}"
+  _im_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
+  [ -n "$_im_target" ] || return 1
+  [ -r "$_im_mounts" ] || return 1
+
+  _im_mnt=""
+  while IFS=' 	' read -r _im_src _im_mnt _im_rest || [ -n "${_im_mnt:-}" ]; do
+    if [ "${_im_mnt:-}" = "$_im_target" ]; then
+      return 0
+    fi
+    _im_mnt=""
+  done < "$_im_mounts"
+  return 1
+}
+
+# Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
+# and post-mount /proc/mounts verification.
+# Usage: mount_with_retry <target> <required|optional> <mount-args...>
+mount_with_retry() {
+  if [ $# -lt 3 ]; then
+    MOUNT_ERR="mount_with_retry requires target, mode, and mount arguments"
+    boot_log "[BOOT] ERROR $MOUNT_ERR"
+    return 1
+  fi
+
+  _mwr_target="$1"
+  _mwr_mode="$2"
+  shift 2
+
+  if is_mounted "$_mwr_target"; then
+    return 0
+  fi
+
+  _mwr_max="${MOUNT_MAX_ATTEMPTS:-4}"
+  case "$_mwr_max" in
+    ''|*[!0-9]*|0) _mwr_max=4 ;;
+  esac
+
+  _mwr_delay="${MOUNT_INITIAL_DELAY:-1}"
+  case "$_mwr_delay" in
+    ''|*[!0-9]*) _mwr_delay=1 ;;
+  esac
+
+  _mwr_attempt=1
+  _mwr_rc=1
+  _mwr_err=""
+
+  while [ "$_mwr_attempt" -le "$_mwr_max" ]; do
+    _mwr_err=$(mount "$@" 2>&1)
+    _mwr_rc=$?
+
+    if [ "$_mwr_rc" -eq 0 ]; then
+      if is_mounted "$_mwr_target"; then
+        return 0
+      fi
+      _mwr_rc=1
+      if [ -n "$_mwr_err" ]; then
+        _mwr_err="mount exited 0 but $_mwr_target not found in ${PROC_MOUNTS:-/proc/mounts} ($_mwr_err)"
+      else
+        _mwr_err="mount exited 0 but $_mwr_target not found in ${PROC_MOUNTS:-/proc/mounts}"
+      fi
+    fi
+
+    _mwr_err=$(printf '%s' "$_mwr_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] mount failed target=$_mwr_target mode=$_mwr_mode attempt=$_mwr_attempt/$_mwr_max rc=$_mwr_rc err=${_mwr_err:-<no stderr>}"
+
+    if [ "$_mwr_attempt" -lt "$_mwr_max" ]; then
+      sleep "$_mwr_delay"
+      _mwr_delay=$((_mwr_delay * 2))
+    fi
+    _mwr_attempt=$((_mwr_attempt + 1))
+  done
+
+  MOUNT_ERR="failed to mount $_mwr_target after $_mwr_max attempts (rc=$_mwr_rc: ${_mwr_err:-no stderr})"
+  if [ "$_mwr_mode" = "optional" ]; then
+    boot_log "[BOOT] WARN optional mount degraded: $MOUNT_ERR"
+  else
+    boot_log "[BOOT] ERROR required mount failed: $MOUNT_ERR"
+  fi
+  return 1
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
+  TRUST_ERR=""
+  MOUNT_ERR=""
   verify_trusted_dir "$CH" 0 || return 1
-  grep -q " $CH/proc " /proc/mounts 2>/dev/null || { mkdir -p "$CH/proc"; mount -t proc proc "$CH/proc" 2>/dev/null; }
-  grep -q " $CH/dev " /proc/mounts 2>/dev/null || { mkdir -p "$CH/dev/pts"; mount -o bind /dev "$CH/dev" 2>/dev/null; }
-  grep -q " $CH/dev/pts " /proc/mounts 2>/dev/null || mount -t devpts devpts "$CH/dev/pts" 2>/dev/null
-  mkdir -p "$CH/data/misc/wifi/sockets"
-  grep -q "linux/data/misc/wifi/sockets" /proc/mounts 2>/dev/null || mount -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" 2>/dev/null
+
+  # 1. /proc (required)
+  if ! is_mounted "$CH/proc"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/proc" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      MOUNT_ERR="failed to create $CH/proc (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+      return 1
+    fi
+    mount_with_retry "$CH/proc" required -t proc proc "$CH/proc" || return 1
+  fi
+
+  # 2. /dev bind mount (required)
+  if ! is_mounted "$CH/dev"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/dev" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      MOUNT_ERR="failed to create $CH/dev (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+      return 1
+    fi
+    mount_with_retry "$CH/dev" required -o bind /dev "$CH/dev" || return 1
+  fi
+
+  # 3. /dev/pts (required; create mount point ONLY after /dev bind mount succeeds)
+  if ! is_mounted "$CH/dev/pts"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/dev/pts" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      MOUNT_ERR="failed to create $CH/dev/pts (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+      return 1
+    fi
+    mount_with_retry "$CH/dev/pts" required -t devpts devpts "$CH/dev/pts" || return 1
+  fi
+
+  # 4. Android Wi-Fi control sockets bind mount (optional)
+  if ! is_mounted "$CH/data/misc/wifi/sockets"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/data/misc/wifi/sockets" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/data/misc/wifi/sockets (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    else
+      mount_with_retry "$CH/data/misc/wifi/sockets" optional -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" || true
+    fi
+  fi
+
+  MOUNT_ERR=""
+  return 0
 }
 
 main_loop() {
@@ -237,17 +406,31 @@ main_loop() {
 
   load_deck_env || printf '[BOOT] WARNING: deck_env load failed: %s\n' "$TRUST_ERR" >&2
 
-  prep || printf '[BOOT] REFUSED prep: %s\n' "$TRUST_ERR" >&2
+  if ! prep; then
+    _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
+    boot_log "[BOOT] REFUSED prep: $_ml_prep_err"
+  fi
 
   # --- supervise the deck watchdog ---
+  _ml_loops=0
   while true; do
+    if [ "${BOOT_MAX_LOOPS:-0}" -gt 0 ] && [ "$_ml_loops" -ge "$BOOT_MAX_LOOPS" ]; then
+      break
+    fi
+    _ml_loops=$((_ml_loops + 1))
+
     if ! verify_chroot_paths "$CH" 0; then
       printf '[BOOT] REFUSED chroot: %s\n' "$TRUST_ERR" >&2
-      sleep 20
+      sleep "${LOOP_INTERVAL:-20}"
       continue
     fi
 
-    prep
+    if ! prep; then
+      _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
+      boot_log "[BOOT] REFUSED chroot launch (prep failed): $_ml_prep_err"
+      sleep "${LOOP_INTERVAL:-20}"
+      continue
+    fi
 
     if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
       if verify_trusted_script "$HOST_DECK_DIR/deck_watchdog.sh" 0; then
@@ -271,7 +454,7 @@ main_loop() {
       fi
     fi
 
-    sleep 20
+    sleep "${LOOP_INTERVAL:-20}"
   done
 }
 

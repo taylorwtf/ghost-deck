@@ -26,6 +26,10 @@ def ensure_socks_mount():
 OUT = os.path.join(STATE_DIR, "deck_state.json")
 OUI = deck_config.OUI_FILE
 SCAN_S, POLL_S = 15, 5
+PRUNE_INTERVAL_S = 3600
+RETENTION_S = 7 * 86400
+PRUNE_BATCH = 10000
+PRUNE_MAX_BATCHES = 10
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -124,6 +128,30 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
+def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if now < RETENTION_S:
+        return 0
+    cutoff = now - RETENTION_S
+    total_deleted = 0
+    for _ in range(max_batches):
+        cur = db.execute(
+            "DELETE FROM rssi_hist WHERE rowid IN ("
+            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
+            ")",
+            (cutoff, batch_size),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        db.commit()
+        total_deleted += deleted
+        if deleted < batch_size:
+            break
+    if total_deleted > 0:
+        try:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    return total_deleted
+
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
@@ -151,8 +179,6 @@ def wifi_poll(db, oui, st):
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
             n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
@@ -244,12 +270,16 @@ def main():
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    last_prune = 0.0
     while True:
         t0 = time.time()
         if not os.path.exists(SOCK):
             ensure_socks_mount()
         st = {"ts": time.strftime("%FT%T%z")}
         wifi_poll(db, oui, st)
+        if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+            prune_rssi_hist(db, time.time())
+            last_prune = time.monotonic()
         usb_poll(db, st)
         lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
