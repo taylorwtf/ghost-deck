@@ -200,6 +200,33 @@ const STYLE = `
 .amap .chips .clk{font-size:32px;font-weight:600;letter-spacing:.04em;color:${P.txt};
  font-variant-numeric:tabular-nums;text-transform:none}
 .amap .chips .warn{color:${P.lamp}}
+.amap .conn-pill{display:inline-flex;align-items:center;flex:0 0 auto;padding:3px 7px;border-radius:4px;
+ border:1px solid ${P.line};background:${P.bg};color:${P.dim};font-size:10.5px;font-weight:600;
+ letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+.amap .conn-pill .cdot{width:7px;height:7px;border-radius:50%;background:${P.faint};margin-right:5px;flex:none}
+.amap .conn-pill.live{color:${P.good};border-color:rgba(94,192,138,.35)}
+.amap .conn-pill.live .cdot{background:${P.good};box-shadow:0 0 6px ${P.good}}
+.amap .conn-pill.warn{color:${P.lamp};border-color:rgba(242,179,61,.45);background:rgba(242,179,61,.08)}
+.amap .conn-pill.warn .cdot{background:${P.lamp}}
+.amap .conn-pill.bad{color:${P.bad};border-color:rgba(226,85,79,.5);background:rgba(226,85,79,.1)}
+.amap .conn-pill.bad .cdot{background:${P.bad}}
+.amap .conn-banner{display:flex;align-items:center;padding:6px 16px;flex:0 0 auto;
+ background:#101722;border-bottom:1px solid ${P.line};z-index:5;font-size:11.5px;letter-spacing:.08em;
+ text-transform:uppercase;white-space:nowrap}
+.amap .conn-banner>*+*{margin-left:10px}
+.amap .conn-banner.bad{background:rgba(226,85,79,.10);border-bottom-color:rgba(226,85,79,.45)}
+.amap .conn-banner.warn{background:rgba(242,179,61,.08);border-bottom-color:rgba(242,179,61,.4)}
+.amap .conn-banner .cdot{width:8px;height:8px;border-radius:50%;background:${P.lamp};flex:none}
+.amap .conn-banner.bad .cdot{background:${P.bad}}
+.amap .conn-banner .ctext{color:${P.lamp};font-weight:600}
+.amap .conn-banner.bad .ctext{color:#FF9A96}
+.amap .conn-banner .cspacer{flex:1 1 auto}
+.amap .sim-badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:4px;
+ border:1px solid ${P.bad};background:rgba(226,85,79,.22);color:#FFB2AE;font-size:11px;font-weight:700;
+ letter-spacing:.12em;text-transform:uppercase}
+.amap button.retry-btn{height:28px;padding:0 12px;font-size:11px;letter-spacing:.08em;
+ border-color:${P.lamp};color:${P.lamp};background:rgba(242,179,61,.1)}
+.amap button.retry-btn:hover{background:rgba(242,179,61,.2);border-color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
  background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
@@ -353,6 +380,7 @@ const SKELETON = `
 <header>
   <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
   <div class="chips" id="chips"></div>
+  <span class="conn-pill" id="connBadge"><span class="cdot"></span><span id="connPillText"></span></span>
   <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
@@ -364,6 +392,13 @@ const SKELETON = `
   <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
+<div class="conn-banner hide" id="connBanner">
+  <span class="cdot"></span>
+  <span class="ctext" id="connText"></span>
+  <span class="sim-badge hide" id="simBadge" title="Backend disconnected \u2014 displayed states are simulated locally">SIMULATED</span>
+  <span class="cspacer"></span>
+  <button id="bRetry" class="retry-btn hide" title="Retry backend connection now">Retry now</button>
+</div>
 <main>
   <div id="stage">
     <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
@@ -614,12 +649,72 @@ class MapCore {
   setBridge(bridge) {
     this.ha = bridge;
     this.el("#bGear").classList.toggle("hide", !(bridge && bridge.canSettings));
-    this.setConn(bridge ? bridge.label : "no backend");
+    this.setConn(bridge ? bridge.label : "no backend", false, {
+      state: bridge && bridge.connState || (bridge && bridge.sim ? "offline" : "live"),
+      sim: !!(bridge && bridge.sim)
+    });
   }
-  setConn(t, warn) {
+  setConn(t, warn, meta) {
     this.connLabel = t;
     this.connWarn = !!warn;
+    this.connMeta = meta || {};
+    this.updateConnBar();
     this.paintChips();
+  }
+  updateConnBar() {
+    const badge = this.el("#connBadge");
+    const pillTxt = this.el("#connPillText");
+    const banner = this.el("#connBanner");
+    const txt = this.el("#connText");
+    const sim = this.el("#simBadge");
+    const retry = this.el("#bRetry");
+    if (!badge || !txt) return;
+    const meta = this.connMeta || {};
+    const isSim = meta.sim !== undefined ? !!meta.sim : !!(this.ha && this.ha.sim);
+    const state = meta.state || (this.connWarn ? "warn" : (this.connLabel === "live" ? "live" : "connecting"));
+    const isBad = state === "auth_failed" || meta.kind === "offline";
+    const isLive = state === "live" && !this.connWarn && !isSim;
+    const shortLabel = isLive ? "LIVE"
+      : state === "auth_failed" ? "AUTH"
+      : state === "stale" ? "STALE"
+      : state === "reconnecting" ? "RETRY"
+      : state === "offline" ? "OFFLINE"
+      : "CONN";
+    if (pillTxt) pillTxt.textContent = shortLabel;
+    txt.textContent = this.connLabel || "";
+    badge.classList.remove("live", "warn", "bad");
+    if (isLive) badge.classList.add("live");
+    else if (isBad) badge.classList.add("bad");
+    else if (this.connWarn || isSim || state === "stale" || state === "reconnecting") badge.classList.add("warn");
+    if (banner) {
+      const showBanner = !isLive && (this.connWarn || isSim || state === "stale" || state === "reconnecting" || state === "auth_failed");
+      banner.classList.toggle("hide", !showBanner);
+      banner.classList.remove("warn", "bad");
+      if (showBanner) banner.classList.add(isBad ? "bad" : "warn");
+    }
+    if (sim) sim.classList.toggle("hide", !isSim);
+    if (retry) {
+      const canRetry = !!(this.ha && typeof this.ha.retryNow === "function") &&
+        (!!meta.canRetry || this.connWarn || isSim || state === "stale" || state === "reconnecting" || state === "auth_failed");
+      retry.classList.toggle("hide", !canRetry);
+    }
+  }
+  promptAuth(reason) {
+    this.toast(reason || "Authentication failed \u2014 check credentials", true);
+    if (!this.ha || !this.ha.canSettings || this.kiosk) return;
+    const dlg = this.el("#dlgSettings");
+    if (!dlg) return;
+    if (this.ha.settings) {
+      const s = this.ha.settings();
+      this.el("#tok").value = s.token || "";
+      this.el("#origin").value = s.origin || "";
+      this.el("#bmode").value = s.bmode || "instant";
+      this.el("#connState").textContent = reason || s.status;
+    }
+    try {
+      if (!dlg.open) dlg.showModal();
+    } catch (e) {
+    }
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
@@ -662,6 +757,7 @@ class MapCore {
   clock() {
     const d = /* @__PURE__ */ new Date();
     this.clockText = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (this.ha && typeof this.ha.refreshConnLabel === "function") this.ha.refreshConnLabel();
     this.paintChips();
   }
   /* ---------- state ---------- */
@@ -1376,7 +1472,6 @@ class MapCore {
     out.push(`<span><b>${on}</b>/${this.L.lights.length} lights</span>`);
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
     if (ur) out.push(`<span class="warn">${ur} no link</span>`);
-    if (this.connWarn) out.push(`<span class="warn">${this.connLabel}</span>`);
     this.el("#chips").innerHTML = out.join("");
   }
   toast(t, bad) {
@@ -1815,6 +1910,12 @@ class MapCore {
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
+    const retryBtn = this.el("#bRetry");
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        if (this.ha && typeof this.ha.retryNow === "function") this.ha.retryNow();
+      };
+    }
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();
@@ -2027,13 +2128,48 @@ class RestBridge {
     this.canSettings = true;
     this.sim = true;
     this.label = "offline";
+    this.connState = "connecting";
     this.ws = null;
     this.wsRetry = 0;
     this.token = null;
     this.base = "";
     this._pending = {};
     this._wsid = 100;
+    this.retryAttempt = 0;
+    this._retryTimer = null;
+    this.pollFailures = 0;
+    this.lastSuccessAt = 0;
+    this._lastErrInfo = null;
+    this._connectSeq = 0;
     this.init();
+  }
+  static get RETRY_BASE_MS() {
+    return 3e3;
+  }
+  static get RETRY_MAX_MS() {
+    return 3e4;
+  }
+  static classifyError(err) {
+    const status = err && typeof err.status === "number" ? err.status : 0;
+    if (status === 401 || status === 403) {
+      return { kind: "auth", label: "auth failed", retryable: false, status };
+    }
+    if (status >= 500 && status < 600) {
+      return { kind: "backend", label: "backend unavailable", retryable: true, status };
+    }
+    if (status > 0) {
+      return { kind: "http", label: "backend unavailable", retryable: true, status };
+    }
+    return { kind: "offline", label: "offline", retryable: true, status: 0 };
+  }
+  static formatAge(ts) {
+    if (!ts) return "";
+    const sec = Math.max(0, Math.round((Date.now() - ts) / 1e3));
+    if (sec < 60) return sec + "s ago";
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + "m ago";
+    const hr = Math.floor(min / 60);
+    return hr + "h ago";
   }
   static tokenFromSession() {
     try {
@@ -2045,6 +2181,36 @@ class RestBridge {
   }
   isProxyBase() {
     return this.base === location.origin + "/ham";
+  }
+  _clearRetryTimer() {
+    if (this._retryTimer) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
+    }
+  }
+  _nextRetryDelay() {
+    const exp = Math.min(this.retryAttempt, 10);
+    const delay = Math.min(RestBridge.RETRY_MAX_MS, RestBridge.RETRY_BASE_MS * Math.pow(2, exp));
+    this.retryAttempt++;
+    return delay;
+  }
+  _scheduleReconnect(info, fn) {
+    this._clearRetryTimer();
+    const delayMs = this._nextRetryDelay();
+    const secs = Math.max(1, Math.round(delayMs / 1e3));
+    this.connState = "reconnecting";
+    this._lastErrInfo = info;
+    this.core.setConn(info.label + " \xB7 retry in " + secs + "s", true, {
+      state: "reconnecting",
+      sim: this.sim,
+      canRetry: true,
+      retryMs: delayMs,
+      kind: info.kind
+    });
+    this._retryTimer = setTimeout(() => {
+      this._retryTimer = null;
+      fn();
+    }, delayMs);
   }
   init() {
     this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
@@ -2061,9 +2227,15 @@ class RestBridge {
      same origin instead of asking a human to paste one. Relative path follows the server when
      its IP moves; no-store means a rotated credential lands on the next load. */
   autoAuth() {
-    this.core.setConn("connecting\u2026");
+    this._clearRetryTimer();
+    this.connState = "connecting";
+    this.core.setConn("connecting\u2026", false, { state: "connecting", sim: this.sim, canRetry: false });
     fetch("amap.session", { cache: "no-store" }).then((r) => {
-      if (!r.ok) throw new Error("credential HTTP " + r.status);
+      if (!r.ok) {
+        const err = new Error("credential HTTP " + r.status);
+        err.status = r.status;
+        throw err;
+      }
       return r.text();
     }).then((t) => {
       const tok = (t || "").trim();
@@ -2073,7 +2245,32 @@ class RestBridge {
       return this.connect();
     }).catch((e) => {
       this.sim = true;
-      this.core.setConn("not connected (" + e.message + ")", true);
+      const info = RestBridge.classifyError(e);
+      if (info.kind === "auth") {
+        this._clearRetryTimer();
+        this.connState = "auth_failed";
+        this.core.setConn("auth failed (" + e.message + ")", true, {
+          state: "auth_failed",
+          sim: true,
+          canRetry: true,
+          authFailed: true
+        });
+        if (this.core && typeof this.core.promptAuth === "function") {
+          this.core.promptAuth("Authentication failed (" + e.message + ")");
+        }
+        return;
+      }
+      if (info.kind === "backend" || info.kind === "offline") {
+        this._scheduleReconnect(info, () => this.autoAuth());
+        return;
+      }
+      this.connState = "offline";
+      this.core.setConn("not connected (" + e.message + ")", true, {
+        state: "offline",
+        sim: true,
+        canRetry: true,
+        kind: info.kind
+      });
     });
   }
   async api(path, opts) {
@@ -2085,30 +2282,98 @@ class RestBridge {
       { headers },
       opts || {}
     ));
-    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (!r.ok) {
+      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+      err.status = r.status;
+      throw err;
+    }
     return r.json();
   }
   async connect() {
-    this.core.setConn("connecting\u2026");
+    this._clearRetryTimer();
+    const seq = ++this._connectSeq;
+    const isRetry = this.retryAttempt > 0;
+    this.connState = isRetry ? "reconnecting" : "connecting";
+    this.core.setConn(isRetry ? "reconnecting\u2026" : "connecting\u2026", isRetry, {
+      state: this.connState,
+      sim: this.sim,
+      canRetry: false
+    });
     try {
       const st = await this.api("/api/states");
+      if (seq !== this._connectSeq) return;
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
       this.sim = false;
-      this.core.setConn("live");
+      this.retryAttempt = 0;
+      this.pollFailures = 0;
+      this.lastSuccessAt = Date.now();
+      this._lastErrInfo = null;
+      this.connState = "live";
+      this.core.setConn("live", false, { state: "live", sim: false, canRetry: false });
       this.core.setStates(map);
       clearInterval(this._poll);
       this._poll = setInterval(() => this.poll(), 2e4);
       this.wsConnect();
       this.pullLayout();
     } catch (e) {
-      if (!this.isProxyBase() && !this.autoTried) {
+      if (seq !== this._connectSeq) return;
+      const info = RestBridge.classifyError(e);
+      if (!this.isProxyBase() && !this.autoTried && (info.kind === "auth" || !this.token)) {
         this.autoTried = true;
         return this.autoAuth();
       }
       this.sim = true;
-      this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true);
+      if (info.kind === "auth") {
+        this._clearRetryTimer();
+        clearInterval(this._poll);
+        this._poll = null;
+        this.connState = "auth_failed";
+        this._lastErrInfo = info;
+        this.core.setConn("auth failed (" + e.message + ")", true, {
+          state: "auth_failed",
+          sim: true,
+          canRetry: true,
+          authFailed: true,
+          kind: "auth"
+        });
+        if (this.core && typeof this.core.promptAuth === "function") {
+          this.core.promptAuth("Authentication failed (" + e.message + ")");
+        }
+        return;
+      }
+      this._scheduleReconnect(info, () => this.connect());
     }
+  }
+  retryNow() {
+    this._clearRetryTimer();
+    this.retryAttempt = 0;
+    if (this.sim || !this._poll) {
+      return this.connect();
+    }
+    this.connState = "reconnecting";
+    this.core.setConn("reconnecting\u2026", true, {
+      state: "reconnecting",
+      sim: false,
+      canRetry: false
+    });
+    return this.poll();
+  }
+  refreshConnLabel() {
+    if (this.sim || !this.lastSuccessAt) return;
+    if (this.connState !== "stale" && this.connState !== "reconnecting") return;
+    if (!this._lastErrInfo) return;
+    const age = RestBridge.formatAge(this.lastSuccessAt);
+    const prefix = this.connState === "stale" ? "stale" : "reconnecting";
+    const label = prefix + " \xB7 " + this._lastErrInfo.label + (age ? " \xB7 " + age : "");
+    this.core.setConn(label, true, {
+      state: this.connState,
+      sim: false,
+      canRetry: true,
+      kind: this._lastErrInfo.kind,
+      pollFailures: this.pollFailures,
+      lastSuccessAt: this.lastSuccessAt
+    });
   }
   wsConnect() {
     if (this.isProxyBase() || !this.token) return;
@@ -2123,12 +2388,17 @@ class RestBridge {
         const m = JSON.parse(ev.data);
         if (m.type === "auth_ok") {
           this.wsRetry = 0;
+          this.pollFailures = 0;
+          this.lastSuccessAt = Date.now();
+          this.connState = "live";
           ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
-          this.core.setConn("live");
+          this.core.setConn("live", false, { state: "live", sim: false, canRetry: false });
           this.core.connWarn = false;
         } else if (m.type === "event") {
           const s = m.event.new_state;
           if (!s) return;
+          this.lastSuccessAt = Date.now();
+          this.pollFailures = 0;
           this.core.states[s.entity_id] = s;
           if (s.entity_id === "sun.sun") this.core.setDay(s.state === "above_horizon");
           if (s.entity_id.startsWith("light.") || s.entity_id.startsWith("switch.")) this.core.paintEntity(s.entity_id);
@@ -2144,14 +2414,14 @@ class RestBridge {
       ws.onclose = () => {
         this.ws = null;
         const n = this.wsRetry++;
-        if (n === 3) this.core.setConn("live (websocket down, polling)", true);
+        if (n === 3) this.core.setConn("live (websocket down, polling)", true, { state: "live", sim: this.sim, canRetry: false });
         const dl = Math.min(3e4, 800 * 2 ** Math.min(n, 6)) + Math.random() * 900;
         setTimeout(() => this.wsConnect(), dl);
       };
       ws.onerror = () => {
       };
     } catch (e) {
-      this.core.setConn("live (websocket unavailable)", true);
+      this.core.setConn("live (websocket unavailable)", true, { state: "live", sim: this.sim, canRetry: false });
     }
   }
   async poll() {
@@ -2160,9 +2430,49 @@ class RestBridge {
       const st = await this.api("/api/states");
       const map = {};
       st.forEach((s) => map[s.entity_id] = s);
+      const wasDegraded = this.connState !== "live" || this.pollFailures > 0;
+      this.pollFailures = 0;
+      this.lastSuccessAt = Date.now();
+      this._lastErrInfo = null;
+      this.connState = "live";
+      if (wasDegraded) {
+        this.core.setConn("live", false, { state: "live", sim: false, canRetry: false });
+      }
       this.core.setStates(map);
       if (!this.ws || this.ws.readyState > 1) this.wsConnect();
     } catch (e) {
+      const info = RestBridge.classifyError(e);
+      this.pollFailures++;
+      this._lastErrInfo = info;
+      if (info.kind === "auth") {
+        clearInterval(this._poll);
+        this._poll = null;
+        this._clearRetryTimer();
+        this.connState = "auth_failed";
+        this.core.setConn("auth failed (" + e.message + ")", true, {
+          state: "auth_failed",
+          sim: this.sim,
+          canRetry: true,
+          authFailed: true,
+          kind: "auth"
+        });
+        if (this.core && typeof this.core.promptAuth === "function") {
+          this.core.promptAuth("Authentication failed (" + e.message + ")");
+        }
+        return;
+      }
+      this.connState = this.pollFailures >= 2 ? "reconnecting" : "stale";
+      const age = RestBridge.formatAge(this.lastSuccessAt);
+      const prefix = this.connState === "stale" ? "stale" : "reconnecting";
+      const label = prefix + " \xB7 " + info.label + (age ? " \xB7 " + age : "");
+      this.core.setConn(label, true, {
+        state: this.connState,
+        sim: false,
+        canRetry: true,
+        kind: info.kind,
+        pollFailures: this.pollFailures,
+        lastSuccessAt: this.lastSuccessAt
+      });
     }
   }
   async refresh(eid) {
@@ -2298,6 +2608,9 @@ class RestBridge {
     };
   }
   applySettings(s) {
+    this._clearRetryTimer();
+    this.retryAttempt = 0;
+    this.autoTried = false;
     if (s.token) localStorage.setItem("amap_token", s.token);
     else localStorage.removeItem("amap_token");
     if (s.origin) localStorage.setItem("amap_origin", s.origin);

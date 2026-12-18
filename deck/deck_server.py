@@ -1441,15 +1441,24 @@ class H(BaseHTTPRequestHandler):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
-                import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
-                except Exception:
-                    try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
-                            self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    if not os.path.isfile(MAP_CORE):
+                        raise FileNotFoundError("MAP_CORE missing")
+                    with open(MAP_CORE, "rb") as f:
+                        data = f.read()
+                    if not data:
+                        raise ValueError("MAP_CORE empty")
+                    self._send(200, data, "text/javascript")
+                except (OSError, ValueError):
+                    self._send(
+                        503,
+                        json.dumps({
+                            "ok": False,
+                            "err": "local map bundle unavailable",
+                            "detail": "MAP_CORE missing or unreadable; remote fallback disabled",
+                        }),
+                        "application/json",
+                    )
             else:
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
