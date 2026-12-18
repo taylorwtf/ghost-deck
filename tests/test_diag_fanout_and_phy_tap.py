@@ -2,6 +2,7 @@
 """Unit and integration tests for read-only DIAG fanout and opt-in lab PHY tap."""
 import json
 import os
+import shutil
 import socket
 import struct
 import sys
@@ -67,9 +68,18 @@ def _wait_for(pred, timeout=5.0, step=0.02):
     return pred()
 
 
+def _connect_unix(sock_path, timeout=2.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    return s
+
+
 class TestDiagBridgeFanout(unittest.TestCase):
     def setUp(self):
         # Use socketpair to simulate bidirectional /dev/diag fd (supports os.read/os.write/select)
+        self.tmpdir = tempfile.mkdtemp(prefix="diag_fanout_test_")
+        self.sock_path = os.path.join(self.tmpdir, "lte_watch", "diag.sock")
         self.diag_bridge_sock, self.diag_peer_sock = socket.socketpair()
         self.diag_bridge_sock.setblocking(False)
         self.diag_peer_sock.settimeout(2.0)
@@ -84,6 +94,7 @@ class TestDiagBridgeFanout(unittest.TestCase):
                 s.close()
             except Exception:
                 pass
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_parse_tap_port_defaults_disabled(self):
         self.assertIsNone(lte_watch.parse_tap_port(""))
@@ -95,26 +106,33 @@ class TestDiagBridgeFanout(unittest.TestCase):
 
     def test_fanout_disabled_by_default(self):
         self.bridge = lte_watch.DiagBridge(
-            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=None
+            self.diag_bridge_sock.fileno(),
+            self.st,
+            sock_path=self.sock_path,
+            allowed_uid=os.geteuid(),
+            tap_port=None,
         )
         self.bridge.start()
-        self.assertIsNotNone(self.bridge.bound_ctrl_port)
+        self.assertTrue(os.path.exists(self.sock_path))
         self.assertIsNone(self.bridge.bound_tap_port)
         self.assertIsNone(self.st["tap_port"])
 
     def test_exclusive_control_socket_rejects_concurrent_writer_and_allows_rotation(self):
         self.bridge = lte_watch.DiagBridge(
-            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=None
+            self.diag_bridge_sock.fileno(),
+            self.st,
+            sock_path=self.sock_path,
+            allowed_uid=os.geteuid(),
+            tap_port=None,
         )
         self.bridge.start()
-        port = self.bridge.bound_ctrl_port
 
-        c1 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        c1 = _connect_unix(self.sock_path)
         try:
             self.assertTrue(_wait_for(lambda: self.st["bridge_clients"] == 1))
 
             # Concurrent second client must be rejected immediately and never write to /dev/diag
-            c2 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            c2 = _connect_unix(self.sock_path)
             try:
                 self.assertTrue(_wait_for(lambda: self.st["control_rejected"] == 1))
                 try:
@@ -143,7 +161,7 @@ class TestDiagBridgeFanout(unittest.TestCase):
 
         # After c1 disconnects (600s QCSuper rotation), a new control client connects cleanly
         self.assertTrue(_wait_for(lambda: self.bridge._ctrl_sock is None))
-        c3 = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        c3 = _connect_unix(self.sock_path)
         try:
             self.assertTrue(_wait_for(lambda: self.st["bridge_clients"] == 2))
             self.diag_peer_sock.sendall(b"ROTATED_OK")
@@ -153,7 +171,11 @@ class TestDiagBridgeFanout(unittest.TestCase):
 
     def test_tap_client_write_attempt_is_closed_and_never_reaches_diag(self):
         self.bridge = lte_watch.DiagBridge(
-            self.diag_bridge_sock.fileno(), self.st, ctrl_port=0, tap_port=0
+            self.diag_bridge_sock.fileno(),
+            self.st,
+            sock_path=self.sock_path,
+            allowed_uid=os.geteuid(),
+            tap_port=0,
         )
         self.bridge.start()
         self.assertEqual(self.st["tap_port"], self.bridge.bound_tap_port)
@@ -180,13 +202,14 @@ class TestDiagBridgeFanout(unittest.TestCase):
         self.bridge = lte_watch.DiagBridge(
             self.diag_bridge_sock.fileno(),
             self.st,
-            ctrl_port=0,
+            sock_path=self.sock_path,
+            allowed_uid=os.geteuid(),
             tap_port=0,
             tap_queue_max=4,
         )
         self.bridge.start()
 
-        ctrl = socket.create_connection(("127.0.0.1", self.bridge.bound_ctrl_port), timeout=2.0)
+        ctrl = _connect_unix(self.sock_path)
         stalled = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         stalled.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         stalled.connect(("127.0.0.1", self.bridge.bound_tap_port))
@@ -290,10 +313,17 @@ class TestHdlcAndPhyTap(unittest.TestCase):
         diag_bridge_sock, diag_peer_sock = socket.socketpair()
         diag_bridge_sock.setblocking(False)
         st = {}
-        bridge = lte_watch.DiagBridge(diag_bridge_sock.fileno(), st, ctrl_port=0, tap_port=0)
-        bridge.start()
 
         with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "lte_watch", "diag.sock")
+            bridge = lte_watch.DiagBridge(
+                diag_bridge_sock.fileno(),
+                st,
+                sock_path=sock_path,
+                allowed_uid=os.geteuid(),
+                tap_port=0,
+            )
+            bridge.start()
             out_dir = os.path.join(td, "phy_tap")
             state_file = os.path.join(td, "state.json")
             missing_sidecar = os.path.join(td, "no_rf_state.json")
@@ -309,7 +339,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
             )
             wt = threading.Thread(target=worker.run, daemon=True)
             wt.start()
-            ctrl = socket.create_connection(("127.0.0.1", bridge.bound_ctrl_port), timeout=2.0)
+            ctrl = _connect_unix(sock_path)
 
             try:
                 self.assertTrue(_wait_for(lambda: st["bridge_clients"] == 1 and st["tap_clients"] == 1))
@@ -404,7 +434,13 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 diag_b, diag_p = socket.socketpair()
                 diag_b.setblocking(False)
                 bst = {}
-                bridge = lte_watch.DiagBridge(diag_b.fileno(), bst, ctrl_port=0, tap_port=tap_port)
+                bridge = lte_watch.DiagBridge(
+                    diag_b.fileno(),
+                    bst,
+                    sock_path=os.path.join(td, "lte_watch", "diag.sock"),
+                    allowed_uid=os.geteuid(),
+                    tap_port=tap_port,
+                )
                 bridge.start()
 
                 self.assertTrue(_wait_for(lambda: bst["tap_clients"] == 1))
