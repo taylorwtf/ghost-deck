@@ -904,7 +904,8 @@ function render(){
  html+=rbItem("BLE",s.ble,"");
  html+=rbItem("GNSS",s.gnss,"");
  html+=rbItem("SDR",s.rtl_sdr,"");
- html+=rbItem("LINK",staleSec<20?"WS LIVE":"WS DOWN",M.ha_ts?("HA "+ago(M.ha_ts)):"");
+ var linkSt=staleSec<20?(window.pollOn?"HTTP POLL":"WS LIVE"):(window.pollOn?"POLL DOWN":"WS DOWN");
+ html+=rbItem("LINK",linkSt,M.ha_ts?("HA "+ago(M.ha_ts)):"");
  $("ribbon").innerHTML=html;
  _renderCons=cons;
  var outHtml="";
@@ -1141,24 +1142,110 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  if(v==="hud"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
  if(v==="fx"){loadExports();drawFx2();}
  if(v==="field"){loadField();} if(v==="pres"){loadPres();} if(v==="graph"){loadGraph();}}
+var TRANSPORT="init",_wsRetryT=null,_pollT=null,_wsProbeT=null,_pollInFlight=false,WS_PROBE_MS=20000;
+function clearPollTimers(){
+ if(_pollT){clearTimeout(_pollT);_pollT=null;}
+ if(_wsProbeT){clearTimeout(_wsProbeT);_wsProbeT=null;}
+}
+function schedulePoll(ms){
+ if(!window.pollOn)return;
+ if(_pollT){clearTimeout(_pollT);_pollT=null;}
+ _pollT=setTimeout(function(){_pollT=null;poll();},ms||3000);
+}
+function scheduleWsProbe(){
+ if(!window.pollOn||_wsProbeT)return;
+ _wsProbeT=setTimeout(function(){
+  _wsProbeT=null;
+  if(window.pollOn)connect();
+ },WS_PROBE_MS);
+}
 function connect(){
+ if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=null;}
+ if(ws&&(ws.readyState===0||ws.readyState===1))return;
+ if(!window.pollOn)TRANSPORT="connecting";
  var _dt=window.deckToken?window.deckToken():"";
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
- try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""))}catch(e){poll();return}
- ws.onmessage=function(ev){lastMsg=Date.now();IS_CACHED=false;try{M=JSON.parse(ev.data);
-   if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;saveCache();render();});
-   saveCache();render();}catch(e){}};
- ws.onclose=function(){lastMsg=0;window.WCL=(window.WCL||0)+1;
-  if(window.WCL>=2){window.WCL=0;poll();return;}setTimeout(connect,2000)};}
-function poll(){window.pollOn=1;
- fetch("/api/stage2").then(function(r){return r.json()}).then(function(d){
-  M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ring:d.ring||[],mib:d.mib||null,
-     paging:d.paging||null,phy:d.phy||null,ha_ts:d.ha_ts||null,
-     cells_n:d.cells_n||0,gnss_n:d.gnss_n||0};
-  lastMsg=Date.now();render();
-  fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;render()});
-  setTimeout(poll,3000);
- }).catch(function(){setTimeout(poll,3000)});}
+ var sock;
+ try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));}
+ catch(e){if(!window.pollOn)poll();else scheduleWsProbe();return;}
+ ws=sock;
+ sock.onopen=function(){
+  if(ws!==sock)return;
+  window.WCL=0;
+  window.pollOn=0;
+  TRANSPORT="ws";
+  clearPollTimers();
+  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=null;}
+  if(M)render();
+ };
+ sock.onmessage=function(ev){
+  if(ws!==sock)return;
+  try{
+   var d=JSON.parse(ev.data);
+   if(!d||!d.state)return;
+   M=d;
+   lastMsg=Date.now();
+   IS_CACHED=false;
+   TRANSPORT="ws";
+   if(!Array.isArray(M.wifi)){
+    fetch("/api/wifi").then(function(r){if(!r.ok)throw new Error("HTTP "+r.status);return r.json();})
+     .then(function(wf){if(Array.isArray(wf)&&M){M.wifi=wf;saveCache();render();}})
+     .catch(function(){});
+   }
+   saveCache();render();
+  }catch(e){}
+ };
+ sock.onclose=function(){
+  if(ws!==sock)return;
+  ws=null;
+  if(window.pollOn){
+   scheduleWsProbe();
+   return;
+  }
+  lastMsg=0;
+  TRANSPORT="down";
+  window.WCL=(window.WCL||0)+1;
+  if(window.WCL>=2){window.WCL=0;poll();return;}
+  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=null;}
+  _wsRetryT=setTimeout(function(){_wsRetryT=null;connect();},2000);
+ };
+}
+function poll(){
+ if(_pollT){clearTimeout(_pollT);_pollT=null;}
+ window.pollOn=1;
+ TRANSPORT="poll";
+ scheduleWsProbe();
+ if(_pollInFlight)return;
+ _pollInFlight=true;
+ fetch("/api/stage2").then(function(r){
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  return r.json();
+ }).then(function(d){
+  _pollInFlight=false;
+  if(!window.pollOn)return;
+  if(d&&d.state){
+   M={state:d.state,watchdog:d.watchdog,
+      wifi:Array.isArray(d.wifi)?d.wifi:(M&&Array.isArray(M.wifi)?M.wifi:[]),
+      ring:d.ring||[],mib:d.mib||null,
+      paging:d.paging||null,phy:d.phy||null,ha_ts:d.ha_ts||null,
+      cells_n:d.cells_n||0,gnss_n:d.gnss_n||0};
+   lastMsg=Date.now();
+   IS_CACHED=false;
+   saveCache();
+   render();
+   fetch("/api/wifi").then(function(r){
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.json();
+   }).then(function(wf){
+    if(Array.isArray(wf)&&M){M.wifi=wf;saveCache();render();}
+   }).catch(function(){});
+  }
+  schedulePoll(3000);
+ }).catch(function(){
+  _pollInFlight=false;
+  if(window.pollOn)schedulePoll(3000);
+ });
+}
 setTimeout(function(){fetch("/api/hist").then(function(r){return r.json()}).then(function(h){HIST=h;if(M)render()}).catch(function(){});},1600);
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
@@ -1417,13 +1504,36 @@ function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).th
  var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
 }).catch(function(){})}
 setTimeout(drawACTLog,2500);
-function drawFPProv(){fetch("/api/field_prov").then(function(r){return r.json()}).then(function(d){
- var el=$("fpProv");if(!el)return;
- var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
- h+='<div>EVIDENCE: RINGS <b>'+d.ring_n+'</b> · TALKS <b>'+d.talk_n+'</b> · ALERTS <b>'+d.alerts_n+'</b> · vault re-verify on FX tab</div>';
- el.innerHTML=h;
- var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
-}).catch(function(){})}
+var _fpProvLoaded=false;
+function drawFPProv(){
+ fetch("/api/field_prov").then(function(r){
+  return r.json().catch(function(){return null;}).then(function(d){
+   return {ok:r.ok,status:r.status,data:d};
+  });
+ }).then(function(res){
+  var el=$("fpProv"),m=$("fpProvMeta"),d=res.data;
+  if(!el)return;
+  var valid=res.ok&&d&&typeof d.fix_n==="number"&&typeof d.streak==="number"&&typeof d.nofix_n==="number"&&typeof d.ring_n==="number"&&typeof d.talk_n==="number"&&typeof d.alerts_n==="number";
+  if(!valid){
+   var errMsg=(d&&(d.error||d.err))||("HTTP "+res.status);
+   if(!_fpProvLoaded){
+    el.innerHTML='<div class="dim">PROVENANCE UNAVAILABLE ('+esc(errMsg)+')</div>';
+    if(m)m.textContent="PROVENANCE ERROR: "+errMsg;
+   }
+   return;
+  }
+  _fpProvLoaded=true;
+  var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
+  h+='<div>EVIDENCE: RINGS <b>'+d.ring_n+'</b> · TALKS <b>'+d.talk_n+'</b> · ALERTS <b>'+d.alerts_n+'</b> · vault re-verify on FX tab</div>';
+  el.innerHTML=h;
+  if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
+ }).catch(function(){
+  var el=$("fpProv"),m=$("fpProvMeta");
+  if(!el||_fpProvLoaded)return;
+  el.innerHTML='<div class="dim">PROVENANCE UNAVAILABLE (network error)</div>';
+  if(m)m.textContent="PROVENANCE UNAVAILABLE";
+ });
+}
 setInterval(drawFPProv,60000);setTimeout(drawFPProv,3000);
 setInterval(fm,30000);fm();setInterval(fetchINS,60000);
 function sparkSvg(k){if(!k)return '';var pts=HISTS[k]||[];
@@ -1779,14 +1889,31 @@ function fieldLoop(){if(VIEW!=="field"||!FIMG){FRAF=0;return;}
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
  FRAF=requestAnimationFrame(fieldLoop);}
 function startFieldLoop(){if(!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
-function loadField(){if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
+function loadField(){
+ if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
  FNEXT=Date.now();
- fetch("/api/field").then(function(r){return r.json()}).then(function(d){
-  if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");return;}
+ fetch("/api/field").then(function(r){
+  return r.json().catch(function(){return null;}).then(function(d){
+   return {ok:r.ok,status:r.status,data:d};
+  });
+ }).then(function(res){
+  var d=res.data;
+  if(!res.ok||!d||!Array.isArray(d.keys)){
+   FNEXT=0;
+   var msg=(d&&(d.error||d.err))||("HTTP "+res.status);
+   if($("fstat"))$("fstat").textContent="FIELD ERR: "+msg;
+   if(F)startFieldLoop();
+   return;
+  }
   F=d;buildField();
-  if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+F.evts.length+" EVENTS - 24H DEEP";
+  if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+(F.evts?F.evts.length:0)+" EVENTS - 24H DEEP";
   startFieldLoop();
- }).catch(function(){if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;});}
+ }).catch(function(){
+  FNEXT=0;
+  if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";
+  if(F)startFieldLoop();
+ });
+}
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
