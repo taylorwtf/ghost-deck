@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, ssl, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +14,8 @@ DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
-HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
+DEFAULT_HA_URL = "https://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
+HA_URL = (os.environ.get("DECK_HA_URL") or DEFAULT_HA_URL).strip() or DEFAULT_HA_URL
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
@@ -70,6 +71,80 @@ def get_bind_port():
         return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
     except ValueError:
         return DEFAULT_PORT
+
+
+def _is_truthy_env(name):
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_tls_context(cert_file=None, key_file=None, bind_host=None, allow_insecure_http=None):
+    """Build a TLS 1.2+ SSLContext for the server listener, failing closed on non-loopback binds."""
+    cert = (os.environ.get("DECK_TLS_CERT") if cert_file is None else cert_file) or ""
+    key = (os.environ.get("DECK_TLS_KEY") if key_file is None else key_file) or ""
+    cert = cert.strip()
+    key = key.strip()
+    host = bind_host if bind_host is not None else get_bind_host()
+    allow_http = (
+        _is_truthy_env("DECK_ALLOW_INSECURE_HTTP")
+        if allow_insecure_http is None
+        else bool(allow_insecure_http)
+    )
+
+    if bool(cert) != bool(key):
+        raise RuntimeError(
+            "Both DECK_TLS_CERT and DECK_TLS_KEY must be set together to enable TLS"
+        )
+
+    if cert and key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(certfile=cert, keyfile=key)
+        except Exception as e:
+            raise RuntimeError(f"Failed to load TLS certificate/key: {e}") from e
+        return ctx
+
+    if not is_loopback_host(host) and not allow_http:
+        raise RuntimeError(
+            f"Refusing to bind non-loopback host {host!r} without TLS "
+            "(set DECK_TLS_CERT and DECK_TLS_KEY, or DECK_ALLOW_INSECURE_HTTP=1 to override)"
+        )
+    return None
+
+
+def validate_ha_url(url=None, allow_insecure_http=None):
+    """Validate Home Assistant target URL. Requires https:// unless explicit opt-in is set."""
+    target = (HA_URL if url is None else url) or ""
+    target = target.strip()
+    parsed = urlparse(target)
+    scheme = (parsed.scheme or "").lower()
+    allow_http = (
+        _is_truthy_env("DECK_ALLOW_INSECURE_HA_HTTP")
+        if allow_insecure_http is None
+        else bool(allow_insecure_http)
+    )
+    if scheme == "https" and parsed.netloc:
+        return target.rstrip("/")
+    if scheme == "http" and parsed.netloc:
+        if allow_http:
+            return target.rstrip("/")
+        raise ValueError(
+            "Refusing plaintext http:// Home Assistant URL; use https:// "
+            "(or set DECK_ALLOW_INSECURE_HA_HTTP=1 for local-only override)"
+        )
+    raise ValueError(f"Invalid Home Assistant URL scheme: {scheme or 'missing'!r}")
+
+
+def build_ha_ssl_context(ca_bundle=None):
+    """Build a verified TLS 1.2+ SSLContext for outbound Home Assistant requests."""
+    bundle = (os.environ.get("HA_CA_BUNDLE") if ca_bundle is None else ca_bundle) or ""
+    bundle = bundle.strip()
+    if bundle:
+        ctx = ssl.create_default_context(cafile=bundle)
+    else:
+        ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
 
 
 def init_auth_token(bind_host=None, token_file=None):
@@ -1074,6 +1149,17 @@ class H(BaseHTTPRequestHandler):
             or path_only.startswith("/map/")
             or path_only.startswith("/ham/")
         )
+    def _is_tls(self):
+        return isinstance(getattr(self, "connection", None), ssl.SSLSocket) or bool(
+            getattr(getattr(self, "server", None), "tls_enabled", False)
+        )
+
+    def _deck_token_cookie(self, token):
+        cookie = f"deck_token={token}; Path=/; SameSite=Strict"
+        if self._is_tls():
+            cookie += "; Secure"
+        return cookie
+
     def ha_proxy(self, body=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
@@ -1084,13 +1170,25 @@ class H(BaseHTTPRequestHandler):
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
+        try:
+            ha_base = validate_ha_url(HA_URL)
+        except ValueError as e:
+            self._send(502, json.dumps({"ok": False, "err": str(e)}))
+            return
+        url = ha_base + self.path[4:]
+        ssl_ctx = None
+        if urlparse(url).scheme.lower() == "https":
+            try:
+                ssl_ctx = build_ha_ssl_context()
+            except Exception as e:
+                self._send(502, json.dumps({"ok": False, "err": f"Home Assistant TLS config error: {e}"}))
+                return
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
+            with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as r:
                 self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
@@ -1303,7 +1401,7 @@ class H(BaseHTTPRequestHandler):
                     tok = get_active_auth_token()
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
-                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                    extra["Set-Cookie"] = self._deck_token_cookie(tok)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -1320,7 +1418,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
             if authed_tok:
-                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
+                self.send_header("Set-Cookie", self._deck_token_cookie(authed_tok))
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
@@ -1443,18 +1541,39 @@ class H(BaseHTTPRequestHandler):
             if path_only == "/map/apartment-map.js":
                 import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
-                except Exception:
+                    with open(MAP_CORE, "rb") as fh:
+                        self._send(200, fh.read(), "text/javascript")
+                except OSError:
+                    expected_sha = (os.environ.get("DECK_MAP_JS_SHA256") or "").strip().lower()
+                    if not expected_sha:
+                        self._send(503, json.dumps({"ok": False, "err": "local map bundle unavailable"}))
+                        return
+                    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                        self._send(503, json.dumps({"ok": False, "err": "invalid DECK_MAP_JS_SHA256"}))
+                        return
                     try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
-                            self._send(200, r.read(), "text/javascript")
+                        ha_base = validate_ha_url(HA_URL, allow_insecure_http=False)
+                        ssl_ctx = build_ha_ssl_context()
+                        with urllib.request.urlopen(
+                            ha_base + "/local/apartment-map/apartment-map.js",
+                            timeout=10,
+                            context=ssl_ctx,
+                        ) as r:
+                            js_bytes = r.read()
                     except Exception as e:
-                        self._send(502, str(e).encode())
+                        self._send(502, json.dumps({"ok": False, "err": f"remote map bundle unavailable: {e}"}))
+                        return
+                    actual_sha = hashlib.sha256(js_bytes).hexdigest()
+                    if not hmac.compare_digest(actual_sha, expected_sha):
+                        self._send(502, json.dumps({"ok": False, "err": "remote map bundle integrity verification failed"}))
+                        return
+                    self._send(200, js_bytes, "text/javascript")
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as fh:
+                        body = fh.read()
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {"Set-Cookie": self._deck_token_cookie(authed_tok)} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
@@ -1629,7 +1748,19 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    try:
+        tls_ctx = build_tls_context(bind_host=bind_host)
+    except Exception as e:
+        print(f"DECK SERVER TLS INIT FAILED: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
-    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
-    ThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
+    httpd = ThreadingHTTPServer((bind_host, bind_port), H)
+    if tls_ctx is not None:
+        httpd.socket = tls_ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.tls_enabled = True
+        print(f"DECK SERVER LISTENING ON https://{bind_host}:{httpd.server_address[1]}", flush=True)
+    else:
+        httpd.tls_enabled = False
+        print(f"DECK SERVER LISTENING ON {bind_host}:{httpd.server_address[1]}", flush=True)
+    httpd.serve_forever()

@@ -82,7 +82,9 @@ class TestHAProxySecurity(unittest.TestCase):
         self.orig_auth_token = deck_server.AUTH_TOKEN
         self.orig_deck_token_file = deck_server.DECK_TOKEN_FILE
         self.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
+        self.orig_allow_insecure_ha = os.environ.get("DECK_ALLOW_INSECURE_HA_HTTP")
         os.environ.pop("DECK_KIOSK_TOKEN", None)
+        os.environ["DECK_ALLOW_INSECURE_HA_HTTP"] = "1"
 
         self.deck_token = "test-deck-bearer-token-ha-proxy-001"
         deck_server.AUTH_TOKEN = self.deck_token
@@ -119,6 +121,10 @@ class TestHAProxySecurity(unittest.TestCase):
             os.environ.pop("DECK_KIOSK_TOKEN", None)
         else:
             os.environ["DECK_KIOSK_TOKEN"] = self.orig_kiosk_token
+        if self.orig_allow_insecure_ha is None:
+            os.environ.pop("DECK_ALLOW_INSECURE_HA_HTTP", None)
+        else:
+            os.environ["DECK_ALLOW_INSECURE_HA_HTTP"] = self.orig_allow_insecure_ha
 
         try:
             os.chmod(self.token_file, 0o600)
