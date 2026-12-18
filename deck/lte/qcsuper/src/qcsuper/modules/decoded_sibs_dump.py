@@ -3,6 +3,10 @@
 from pycrate_core.utils import pack_val, TYPE_UINT
 from collections import defaultdict, namedtuple
 from pycrate_asn1dir import RRC3G
+from ..protocol.frame_validator import (
+    log_validation_warning,
+    validate_and_parse_signalling_log,
+)
 from ..protocol.log_types import *
 from traceback import format_exc
 from struct import pack, unpack
@@ -80,8 +84,6 @@ SIBSchedule = namedtuple(
     'SIBSchedule', ['sib_period', 'sib_position', 'num_segments']
 )
 
-bearer_to_sib_schedule_to_sib_type = defaultdict(dict)
-
 """
     Class holding state about a specified SIB pending reassembly
 """
@@ -112,9 +114,16 @@ class SIB:
         segment_data_int,
         segment_data_bitlen,
         on_sib_decoding_error,
+        sib_schedule_to_sib_type=None,
     ):
 
-        if (self.last_sfn and not (1 <= sfn_prime - self.last_sfn <= 16)) or (
+        sfn_delta = (
+            (sfn_prime - self.last_sfn) % 4096
+            if self.last_sfn is not None
+            else None
+        )
+
+        if (sfn_delta is not None and not (1 <= sfn_delta <= 16)) or (
             len(self.segment_bitstrings) != segment_index
         ):
             on_sib_decoding_error(
@@ -123,7 +132,7 @@ class SIB:
                     getattr(self, 'sib_type', sib_type),
                     self.last_sfn,
                     sfn_prime,
-                    sfn_prime - (self.last_sfn or 0),
+                    sfn_delta if sfn_delta is not None else 0,
                     len(self.segment_bitstrings),
                     segment_index,
                 )
@@ -158,7 +167,7 @@ class SIB:
                 for (
                     sib_schedule,
                     sib_ext_type,
-                ) in bearer_to_sib_schedule_to_sib_type[radio_bearer].items():
+                ) in (sib_schedule_to_sib_type or {}).items():
                     if (
                         self.first_sfn % sib_schedule.sib_period
                         == sib_schedule.sib_position
@@ -194,8 +203,6 @@ class SIB:
             return sib_type, sib_dict, sib_byte_string
 
 
-bearer_to_sib_type_to_sib = defaultdict(lambda: defaultdict(SIB))
-
 """
     Default callbacks when a SIB is decoded
 """
@@ -226,28 +233,48 @@ class DecodedSibsDumper(EnableLogMixin):
         self.on_sib_decoding_error = on_sib_decoding_error
 
         self.limit_registered_logs = TYPES_FOR_RAW_PACKET_LOGGING
+        self._init_sib_state()
 
-    def on_log(self, log_type, log_payload, log_header, timestamp=0):
+    def _init_sib_state(self):
+        self._sub_to_bearer_to_sib_schedule = defaultdict(
+            lambda: defaultdict(dict)
+        )
+        self._sub_to_bearer_to_sib = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(SIB))
+        )
+
+    def _get_sib_state(self, sub_id):
+        if not hasattr(self, '_sub_to_bearer_to_sib_schedule') or not hasattr(
+            self, '_sub_to_bearer_to_sib'
+        ):
+            self._init_sib_state()
+        return (
+            self._sub_to_bearer_to_sib_schedule[sub_id],
+            self._sub_to_bearer_to_sib[sub_id],
+        )
+
+    def on_log(self, log_type, log_payload, log_header, timestamp=0, sub_id=0):
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
-            (channel_type, radio_bearer, length), signalling_message = (
-                unpack('<BBH', log_payload[:4]),
-                log_payload[4:],
+            validation = validate_and_parse_signalling_log(
+                log_type, log_payload
             )
-
-            packet = signalling_message[:length]
-
-            if channel_type == 254:
-                return  # Master Information Block, duplicated from the RRCLOG_SIG_DL_BCCH_BCH that was just logged
-
-            if channel_type == 255:
+            if not validation.valid:
+                log_validation_warning(
+                    'DecodedSibsDumper',
+                    validation.reason,
+                    log_type=f'0x{log_type:04x}',
+                    sub_id=sub_id,
+                )
                 return
 
-            if channel_type == RRCLOG_EXTENSION_SIB:
-                return  # Same for a limited number of extensions SIBs
+            parsed = validation.data
+            if parsed['ignored']:
+                return
 
-            if channel_type == RRCLOG_SIB_CONTAINER:
-                return  # Generally unimplemented, ignore
+            channel_type = parsed['channel_type']
+            radio_bearer = parsed['radio_bearer']
+            packet = parsed['packet']
 
             pycrate_class = {
                 RRCLOG_SIG_UL_CCCH: RRC3G.Class_definitions.UL_CCCH_Message,
@@ -336,10 +363,9 @@ class DecodedSibsDumper(EnableLogMixin):
                     else:
                         raise NotImplementedError
 
+                    bearer_schedules, bearer_sibs = self._get_sib_state(sub_id)
                     sib_type = rrc_item['sib-Type']
-                    sib_py_class = bearer_to_sib_type_to_sib[radio_bearer][
-                        sib_type
-                    ]
+                    sib_py_class = bearer_sibs[radio_bearer][sib_type]
                     decoded_sib = sib_py_class.add_segment_and_decode(
                         radio_bearer,
                         message['sfn-Prime'],
@@ -349,6 +375,9 @@ class DecodedSibsDumper(EnableLogMixin):
                         segment_data_int,
                         segment_data_bitlen,
                         self.on_sib_decoding_error,
+                        sib_schedule_to_sib_type=bearer_schedules[
+                            radio_bearer
+                        ],
                     )
 
                     if decoded_sib:
@@ -419,6 +448,6 @@ class DecodedSibsDumper(EnableLogMixin):
                                             num_segments,
                                         )
 
-                                        bearer_to_sib_schedule_to_sib_type[
-                                            radio_bearer
-                                        ][sib_schedule] = sib_type
+                                        bearer_schedules[radio_bearer][
+                                            sib_schedule
+                                        ] = sib_type

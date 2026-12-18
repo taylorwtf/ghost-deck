@@ -37,6 +37,10 @@ try:
 except Exception:
     IS_UNIX = False
 
+from ..protocol.frame_validator import (
+    log_validation_warning,
+    validate_and_parse_signalling_log,
+)
 from ..protocol.log_types import *
 from ..protocol.gsmtap import *
 
@@ -90,9 +94,11 @@ class PcapDumper(DecodedSibsDumper):
         if include_ip_traffic:
             self.limit_registered_logs += TYPES_FOR_IP_TRAFFIC_LOGGING
 
-        self.current_rat = (
-            None  # Radio access technology: "2g", "3g", "4g", "5g"
-        )
+        # Per-subscription radio access technology: {sub_id: "2g"|"3g"|"4g"|"5g"}
+        self.current_rat_by_sub = {}
+
+        # Initialize inherited DecodedSibsDumper per-instance, per-subscription state
+        self._init_sib_state()
 
         # Per-IFname DPL fragment reassembly state.
         # Keyed by IFname (DPL header bytes[2:3]); each value holds
@@ -154,17 +160,37 @@ class PcapDumper(DecodedSibsDumper):
         to be encapsulated into GSMTAP and append to the PCAP
     """
 
-    def on_log(self, log_type, log_payload, log_header, timestamp=0):
+    @property
+    def current_rat(self):
+        return self.current_rat_by_sub.get(0)
+
+    @current_rat.setter
+    def current_rat(self, value):
+        self.current_rat_by_sub[0] = value
+
+    def on_log(self, log_type, log_payload, log_header, timestamp=0, sub_id=0):
+
+        validation = validate_and_parse_signalling_log(log_type, log_payload)
+        if not validation.valid:
+            log_validation_warning(
+                'PcapDumper',
+                validation.reason,
+                log_type=f'0x{log_type:04x}',
+                sub_id=sub_id,
+            )
+            return
 
         packet = None
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
-            self.current_rat = '3g'
+            self.current_rat_by_sub[sub_id] = '3g'
 
-            (channel_type, radio_bearer, length), signalling_message = (
-                unpack('<BBH', log_payload[:4]),
-                log_payload[4:],
-            )
+            parsed = validation.data
+            if parsed['ignored']:
+                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
+
+            channel_type = parsed['channel_type']
+            packet = parsed['packet']
 
             is_uplink = channel_type in (
                 RRCLOG_SIG_UL_CCCH,
@@ -177,24 +203,6 @@ class PcapDumper(DecodedSibsDumper):
 
             # RRC channel types:
             # - https://github.com/fgsect/scat/blob/0e1d3a4/parsers/qualcomm/diagwcdmalogparser.py#L259
-
-            if channel_type in (
-                254,
-                255,
-                0x89,
-                0xF0,
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
-
-            if (
-                channel_type >= 0x80
-            ):  # We are in presence of an explicit ARFCN/PSC
-                channel_type -= 0x80
-                signalling_message = signalling_message[4:]
-
-            packet = signalling_message[:length]
 
             gsmtap_channel_type = {
                 RRCLOG_SIG_UL_CCCH: GSMTAP_RRC_SUB_UL_CCCH_Message,
@@ -220,14 +228,11 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_GSM_RR_SIGNALING_MESSAGE_C:  # 0x512f
-            self.current_rat = '2g'
+            self.current_rat_by_sub[sub_id] = '2g'
 
-            (channel_type, message_type, length), signalling_message = (
-                unpack('<BBB', log_payload[:3]),
-                log_payload[3:],
-            )
-
-            packet = signalling_message[:length]
+            parsed = validation.data
+            channel_type = parsed['channel_type']
+            packet = parsed['packet']
 
             is_uplink = not bool(channel_type & 0x80)
 
@@ -274,10 +279,9 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_GPRS_MAC_SIGNALLING_MESSAGE_C:  # 0x5226
-            (channel_type, message_type, length), signalling_message = (
-                unpack('<BBB', log_payload[:3]),
-                log_payload[3:],
-            )
+            parsed = validation.data
+            channel_type = parsed['channel_type']
+            message_type = parsed['message_type']
 
             if message_type == PACKET_CHANNEL_REQUEST:
                 return  # "Internal use", discard
@@ -290,7 +294,7 @@ class PcapDumper(DecodedSibsDumper):
             packet = bytes(
                 [
                     PAYLOAD_TYPE_CTRL_NO_OPT_OCTET << 6,
-                    *signalling_message[:length],
+                    *parsed['packet'],
                 ]
             )
 
@@ -317,52 +321,16 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_LTE_RRC_OTA_MSG_LOG_C:  # 0xb0c0
-            self.current_rat = '4g'
+            self.current_rat_by_sub[sub_id] = '4g'
 
             # Interesting structures are defined:
             # - By MobileInsight here: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L200
             # - By Moiji diag-parser here: https://github.com/moiji-mobile/diag-parser/blob/master/diag_input.c#L206
 
-            # Parse base header
-
-            (
-                (ext_header_ver, rrc_rel, rrc_ver, bearer_id, phy_cellid),
-                ext_header,
-            ) = (
-                unpack('<BBBBH', log_payload[:6]),
-                log_payload[6:],
-            )
-
-            if ext_header_ver >= 25:  # Handle post-NR releases
-                (
-                    (
-                        ext_header_ver,
-                        rrc_rel,
-                        rrc_ver,
-                        nc_rrc_rel,
-                        bearer_id,
-                        phy_cellid,
-                    ),
-                    ext_header,
-                ) = unpack('<BBBHBH', log_payload[:8]), log_payload[8:]
-
-            # Parse extended header
-
-            freq_type = 'H' if ext_header_ver < 8 else 'I'
-
-            header_spec = '<' + freq_type + 'HBH'
-
-            if unpack_from('<H', ext_header, calcsize(header_spec) - 2)[
-                0
-            ] != len(ext_header) - calcsize(
-                header_spec
-            ):  # SIB mask is present
-                header_spec = '<' + freq_type + 'HB4xH'
-
-            (freq, sfn, channel_type, length), packet = (
-                unpack_from(header_spec, ext_header),
-                ext_header[calcsize(header_spec) :],
-            )
+            parsed = validation.data
+            ext_header_ver = parsed['ext_header_ver']
+            channel_type = parsed['channel_type']
+            packet = parsed['packet']
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
@@ -405,7 +373,7 @@ class PcapDumper(DecodedSibsDumper):
                 }
             )
 
-            if ext_header_ver in (14, 15, 16, 20, 24, 25):
+            if ext_header_ver in (14, 15, 16, 17, 18, 20, 24, 25):
                 channel_lookup_table.update(
                     {
                         LTE_BCCH_BCH_v14: GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message,
@@ -419,7 +387,7 @@ class PcapDumper(DecodedSibsDumper):
                     }
                 )
 
-            elif ext_header_ver == 19 or ext_header_ver >= 26:
+            elif ext_header_ver in (19, 21, 22, 23) or ext_header_ver >= 26:
                 channel_lookup_table.update(
                     {
                         LTE_BCCH_BCH_v19: GSMTAP_LTE_RRC_SUB_BCCH_BCH_Message,
@@ -475,10 +443,7 @@ class PcapDumper(DecodedSibsDumper):
         ):  # 4G unencrypted NAS
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
-            (
-                (ext_header_ver, rrc_rel, rrc_ver_minor, rrc_ver_major),
-                signalling_message,
-            ) = unpack('<BBBB', log_payload[:4]), log_payload[4:]
+            signalling_message = validation.data['signalling_message']
 
             is_uplink = log_type in (
                 LOG_LTE_NAS_ESM_OTA_OUT_MSG_LOG_C,
@@ -584,25 +549,20 @@ class PcapDumper(DecodedSibsDumper):
             log_type == LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C
         ):  # 0x713a - 2G/3G DTAP from NAS
             if (
-                self.current_rat != '2g'
+                self.current_rat_by_sub.get(sub_id) != '2g'
             ):  # Not needed in 3G, where this is already embedded in RRC
                 return
 
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
-            (is_uplink, length), signalling_message = (
-                unpack('<BI', log_payload[:5]),
-                log_payload[5:],
-            )
-
-            packet = signalling_message[:length]
-
-            is_uplink = bool(is_uplink)
+            parsed = validation.data
+            packet = parsed['packet']
+            is_uplink = parsed['is_uplink']
 
             packet = build_gsmtap_ip(
                 GSMTAP_TYPE_ABIS,
                 GSMTAP_CHANNEL_SDCCH,
-                signalling_message,
+                packet,
                 is_uplink,
             )
 
@@ -611,7 +571,7 @@ class PcapDumper(DecodedSibsDumper):
         ):  # LOG_NR_RRC_OTA_MSG_LOG_C = 0xb821
             # WIP
 
-            self.current_rat = '5g'
+            self.current_rat_by_sub[sub_id] = '5g'
 
             packet = build_nr_rrc_log_ip(log_payload)
 
@@ -635,7 +595,7 @@ class PcapDumper(DecodedSibsDumper):
 
         if self.reassemble_sibs:
             DecodedSibsDumper.on_log(
-                self, log_type, log_payload, log_header, timestamp
+                self, log_type, log_payload, log_header, timestamp, sub_id=sub_id
             )
 
     """
