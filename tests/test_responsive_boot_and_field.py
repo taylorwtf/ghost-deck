@@ -351,20 +351,19 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             var fc = document.getElementById('field');
                             var vfr = vf.getBoundingClientRect();
                             var fcr = fc.getBoundingClientRect();
-                            var cs = window.getComputedStyle(vf);
                             return {
-                                overflowY: cs.overflowY,
                                 vfTop: vfr.top, vfBot: vfr.bottom, vfLeft: vfr.left, vfRight: vfr.right,
                                 fcTop: fcr.top, fcBot: fcr.bottom, fcLeft: fcr.left, fcRight: fcr.right,
                                 fcW: fcr.width, fcH: fcr.height,
                                 bw: fc.width, bh: fc.height,
-                                scrollH: vf.scrollHeight, clientH: vf.clientHeight
+                                FW: FW, FH: FH
                             };
                         }"""
                         )
-                        self.assertEqual(m["overflowY"], "auto")
-                        self.assertEqual(m["bw"], 1864)
-                        self.assertEqual(m["bh"], 1010)
+                        self.assertEqual(m["bw"], m["FW"])
+                        self.assertEqual(m["bh"], m["FH"])
+                        self.assertAlmostEqual(m["fcW"], m["bw"], delta=1.0)
+                        self.assertAlmostEqual(m["fcH"], m["bh"], delta=1.0)
                         self.assertLessEqual(
                             m["fcBot"],
                             m["vfBot"] + 1.0,
@@ -375,10 +374,6 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             m["vfRight"] + 1.0,
                             f"#field right {m['fcRight']} exceeds #v-field right {m['vfRight']}",
                         )
-                        # Aspect ratio preserved (1864:1010)
-                        expected_ar = 1864.0 / 1010.0
-                        actual_ar = m["fcW"] / m["fcH"]
-                        self.assertLess(abs(actual_ar - expected_ar) / expected_ar, 0.01)
 
                         # Click the emitter streak at 2437 MHz near the top (recent time)
                         pt = page.evaluate(
@@ -406,7 +401,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     finally:
                         ctx.close()
 
-    def test_field_view_scroll_fallback_when_provenance_grows(self):
+    def test_field_view_resizes_when_provenance_grows(self):
         ctx, page = self._open_page(1920, 1080)
         try:
             page.locator("#enterB").click()
@@ -418,10 +413,14 @@ class TestResponsiveBootAndField(unittest.TestCase):
             }"""
             )
             page.wait_for_timeout(300)
+            before_h = page.evaluate(
+                "document.getElementById('field').getBoundingClientRect().height"
+            )
             page.evaluate(
                 """() => {
                 var p = document.getElementById('fpProv');
-                p.innerHTML = '<div style="height:680px">LARGE PROVENANCE BLOCK</div>';
+                p.innerHTML = '<div style="height:400px">LARGE PROVENANCE BLOCK</div>';
+                if (typeof syncFieldSize === 'function') syncFieldSize();
             }"""
             )
             page.wait_for_timeout(100)
@@ -429,17 +428,22 @@ class TestResponsiveBootAndField(unittest.TestCase):
                 """() => {
                 var vf = document.getElementById('v-field');
                 var fc = document.getElementById('field');
+                var vfr = vf.getBoundingClientRect();
+                var fcr = fc.getBoundingClientRect();
                 return {
-                    overflowY: window.getComputedStyle(vf).overflowY,
-                    scrollH: vf.scrollHeight,
-                    clientH: vf.clientHeight,
-                    fcH: fc.getBoundingClientRect().height
+                    vfBot: vfr.bottom,
+                    fcBot: fcr.bottom,
+                    fcH: fcr.height,
+                    bh: fc.height,
+                    FH: FH
                 };
             }"""
             )
-            self.assertEqual(m["overflowY"], "auto")
-            self.assertGreater(m["scrollH"], m["clientH"])
-            self.assertGreaterEqual(m["fcH"], 250)
+            self.assertLess(m["fcH"], before_h)
+            self.assertGreater(m["fcH"], 100)
+            self.assertEqual(m["bh"], m["FH"])
+            self.assertAlmostEqual(m["fcH"], m["bh"], delta=1.0)
+            self.assertLessEqual(m["fcBot"], m["vfBot"] + 1.0)
         finally:
             ctx.close()
 
