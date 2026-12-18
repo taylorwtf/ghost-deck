@@ -23,6 +23,10 @@ def ensure_socks_mount():
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+PRUNE_INTERVAL_S = 3600
+RETENTION_S = 7 * 86400
+PRUNE_BATCH = 10000
+PRUNE_MAX_BATCHES = 10
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -108,6 +112,30 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
+def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if now < RETENTION_S:
+        return 0
+    cutoff = now - RETENTION_S
+    total_deleted = 0
+    for _ in range(max_batches):
+        cur = db.execute(
+            "DELETE FROM rssi_hist WHERE rowid IN ("
+            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
+            ")",
+            (cutoff, batch_size),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        db.commit()
+        total_deleted += deleted
+        if deleted < batch_size:
+            break
+    if total_deleted > 0:
+        try:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+    return total_deleted
+
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
@@ -135,27 +163,34 @@ def wifi_poll(db, oui, st):
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
             n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
         st["wifi_src"] = "dumpsys"
         return
-    lines = r.splitlines()[1:]
+    lines = r.splitlines()
+    if lines and lines[0].lower().startswith("bssid"):
+        lines = lines[1:]
     now = time.time()
     n = 0
     for ln in lines:
-        p = ln.split("\t")
-        if len(p) < 5:
+        if not ln.strip():
             continue
-        bssid, freq, q, lvl, ss_enc = p[0], p[1], p[2], p[3], p[4]
+        p = ln.split("\t", 4)
+        if len(p) < 4:
+            continue
+        bssid = p[0].strip()
+        if not bssid or ":" not in bssid:
+            continue
+        freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
+        ssid_raw = p[4].strip() if len(p) >= 5 else ""
         try:
             mhz = int(freq)
+            rssi = int(signal_level)
         except ValueError:
             continue
-        enc = ss_enc.split()[0] if ss_enc else "?"
-        ssid = ss_enc[len(enc):].strip() or "<hidden>"
+        enc = flags or "?"
+        ssid = ssid_raw or "<hidden>"
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -165,11 +200,11 @@ def wifi_poll(db, oui, st):
         row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
         if row:
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, int(lvl), now)
+                       (ssid, chan, mhz, rssi, enc, vend, now, bssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
+                       (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
         n += 1
     db.commit()
@@ -228,6 +263,7 @@ def main():
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    last_prune = 0.0
     while True:
         t0 = time.time()
         if not os.path.exists(SOCK):
@@ -235,6 +271,9 @@ def main():
         st = {"ts": time.strftime("%FT%T%z")}
         with rw_db(DB) as db:
             wifi_poll(db, oui, st)
+            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+                prune_rssi_hist(db, time.time())
+                last_prune = time.monotonic()
             usb_poll(db, st)
             lte_poll(db, st)
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report

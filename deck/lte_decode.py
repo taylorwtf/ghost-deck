@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import json, os, re, struct, subprocess, sys, threading, time
+import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
 from db import init_schema, rw_db
 
 for p in ("/root/deck/pylibs",):
@@ -63,6 +63,7 @@ LOG_PCCH_V9 = 0xB0CB
 
 import copy
 _rspec = None
+_rrc_cache = {}
 def _rrc_spec():
     global _rspec
     if _rspec is None:
@@ -77,21 +78,27 @@ def _adec(cls_name, b, maxoff=3):
     sp = _rrc_spec()
     if not sp:
         return None
-    cls = getattr(sp, cls_name, None)
-    if cls is None:
-        return None
+    v = _rrc_cache.get(cls_name)
+    if v is None:
+        cls = getattr(sp, cls_name, None)
+        if cls is None:
+            return None
+        v = copy.deepcopy(cls)
+        _rrc_cache[cls_name] = v
     for o in range(0, maxoff):
         bb = b[o:]
         if len(bb) < 3:
             continue
         try:
-            v = copy.deepcopy(cls)
+            v.reset_val()
             v.from_aper(bytes(bb))
             val = v.get_val()
             if isinstance(val, dict) and val:
                 return val
         except Exception:
             pass
+        finally:
+            v.reset_val()
     return None
 
 def mib_facts(val):
@@ -219,6 +226,13 @@ def save_state(st):
     json.dump(st, open(tmp, "w"))
     os.replace(tmp, STATE_F)
 
+def _sha256_file(path, chunk_size=65536):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(chunk_size), b""):
+            h.update(chunk)
+    return h.hexdigest()[:32]
+
 def db_upsert_obs(ts, sim, data):
     with rw_db(RFDB) as c:
         c.execute("INSERT INTO cells VALUES(?,?,?)", (ts, sim, json.dumps(data)))
@@ -235,7 +249,8 @@ def decode_once():
             pass
         cells = {}
         n_parsed = 0
-        phy_samples = []
+        phy_samples = collections.deque(maxlen=6000)
+        sib1_rows = []
         mibs = []
         pages = 0
         page_recs = 0
@@ -264,8 +279,6 @@ def decode_once():
                     rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                     if -140 <= rssi <= -20:
                         phy_samples.append((qc_ts(q), rssi))
-                        if len(phy_samples) > 6000:
-                            del phy_samples[:4000]
                 if lt == LOG_PCCH_V9:
                     v = _adec("PCCH_Message", body, 2)
                     if v:
@@ -295,21 +308,15 @@ def decode_once():
                                     if f2:
                                         rec.update(f2)
                                         if f2.get("cell_id") is not None:
-                                            try:
-                                                with rw_db(RFDB) as c2:
-                                                    c2.execute("INSERT INTO sib1 VALUES(?,?,?,?)",
-                                                               (time.time(), phy, freq, json.dumps(f2)))
-                                                    c2.commit()
-                                            except Exception:
-                                                pass
+                                            sib1_rows.append(
+                                                (time.time(), phy, freq, json.dumps(f2)))
                         cells[(phy, freq)] = rec
                         n_parsed += 1
             st["offsets"][path] = off
             f.close()
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
-                    import hashlib
-                    hsh = hashlib.sha256(open(p, "rb").read()).hexdigest()[:32]
+                    hsh = _sha256_file(p)
                     with rw_db(RFDB) as c2:
                         c2.execute("INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
                                    (path, sz, hsh, time.time()))
@@ -320,24 +327,33 @@ def decode_once():
         if n_parsed > 0:
             known.update(cells)
         cells = known
+        if sib1_rows:
+            try:
+                with rw_db(RFDB) as c2:
+                    c2.executemany("INSERT INTO sib1 VALUES(?,?,?,?)", sib1_rows)
+                    c2.commit()
+            except Exception:
+                pass
         if phy_samples:
+            samples = list(phy_samples)
             try:
                 st["qc_offset"] = round(
-                    phy_samples[-1][0] - os.path.getmtime(
+                    samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
             except Exception:
                 pass
             try:
-                step = max(1, len(phy_samples) // 240)
+                step = max(1, len(samples) // 240)
                 with rw_db(RFDB) as c:
                     c.executemany("INSERT INTO phy VALUES(?,?)",
-                                  phy_samples[::step][-240:])
+                                  samples[::step][-240:])
                     c.commit()
-                tail = phy_samples[::step][-180:]
+                tail = samples[::step][-180:]
                 tmp = PHY_F + ".tmp"
-                json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                           "last_rssi": phy_samples[-1][1],
-                           "n": len(phy_samples)}, open(tmp, "w"))
+                with open(tmp, "w") as tf:
+                    json.dump({"ts": time.time(), "vals": [v for _, v in tail],
+                               "last_rssi": samples[-1][1],
+                               "n": len(samples)}, tf)
                 os.replace(tmp, PHY_F)
             except Exception:
                 pass

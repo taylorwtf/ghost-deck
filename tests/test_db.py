@@ -158,8 +158,9 @@ class TestDeckDb(unittest.TestCase):
     def test_ast_audit_no_direct_sqlite_connect_outside_db_py(self):
         violations = []
         for root, _, files in os.walk(DECK_DIR):
-            if "lte" in root.split(os.sep):
-                # Exclude vendored third-party tools under deck/lte/
+            parts = root.split(os.sep)
+            if "lte" in parts or "lab" in parts:
+                # Exclude vendored third-party tools under deck/lte/ and experimental probes under deck/lab/
                 continue
             for fname in sorted(files):
                 if not fname.endswith(".py"):

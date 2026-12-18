@@ -22,14 +22,14 @@
 # Output: /data/local/modem.jsonl (chroot view; host path
 #   /data/local/linux/data/local/modem.jsonl; symlinked at /data/local/modem.jsonl
 #   for adb pull without chroot) + rf.db events(src='modem_log') for change lines.
-# Cadence: 30 s snapshots + event-driven change lines. Single instance: /tmp lockfile.
-import fcntl, json, os, struct, sys, time
+# Cadence: 30 s snapshots + event-driven change lines. Single instance: /root/deck lockfile.
+import errno, fcntl, json, os, struct, sys, time
 from db import init_schema, ro_db, rw_db
 
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
 OUT = "/data/local/modem.jsonl"
-LOCK = "/tmp/modem_log.lock"
+LOCK = "/root/deck/modem_log.lock"
 STATE_F = "/root/deck/modem_log_state.json"
 RFDB = "/root/deck/rf.db"
 EDGE = "/data/adb/edge-core"
@@ -222,15 +222,39 @@ def emit(fh, rec):
     fh.write(json.dumps(rec, sort_keys=True) + "\n")
     fh.flush()
 
-def main():
-    lf = open(LOCK, "w")
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
     try:
         fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
     lf.write(str(os.getpid()))
     lf.flush()
+    return lf
+
+def main():
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as e:
+        print("[modem_log] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lf is None:
+        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
+        sys.exit(0)
 
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     init_schema(RFDB)
