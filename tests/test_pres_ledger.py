@@ -199,6 +199,7 @@ class TestPresLedgerFrontend(unittest.TestCase):
     def test_draw_pres_ledger_counts_only_labeled_and_formats_last_ago(self):
         script = (
             "var NOW = 1770000000000;\n"
+            "var _LAST_FETCH = {};\n"
             "var els = { presLedger: { innerHTML: '' }, presLedgerMeta: { textContent: '' } };\n"
             "function $(id) { return els[id] || null; }\n"
             "var window = { INS: { contacts: {\n"
