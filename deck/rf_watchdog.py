@@ -3,12 +3,18 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, logging, os, sqlite3, time
+
+LOG = logging.getLogger("rf_watchdog")
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
+WD_RESET = "/data/adb/edge-core/wd_reset"
+LTE_STATE = "/data/adb/edge-core/lte_state.json"
+MIB_OBS = "/data/adb/edge-core/mib_obs.json"
+PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 CYCLE = 10
 _hb = 0
 
@@ -16,8 +22,8 @@ ALERT_T = {}
 def fresh(rule, key, cool=900):
     import hashlib
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
-    t = time.time()
-    if t - ALERT_T.get(k, 0) < cool:
+    t = time.monotonic()
+    if k in ALERT_T and (t - ALERT_T[k]) < cool:
         return False
     ALERT_T[k] = t
     return True
@@ -47,8 +53,10 @@ def main():
         pass
     alerts = []
     while True:
-        if os.path.exists("/data/adb/edge-core/wd_reset"):
-            os.unlink("/data/adb/edge-core/wd_reset")
+        ts = time.time()
+        if os.path.exists(WD_RESET):
+            os.unlink(WD_RESET)
+            ALERT_T.clear()
             base = {"bssids": {}, "ssid_bss": {}}
             alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         try:
@@ -56,7 +64,7 @@ def main():
         except Exception:
             st = {}
         try:
-            st["cells"] = json.load(open("/data/adb/edge-core/lte_state.json")).get("cells") or []
+            st["cells"] = json.load(open(LTE_STATE)).get("cells") or []
         except Exception:
             st["cells"] = []
         db = sqlite3.connect(DB)
@@ -71,8 +79,8 @@ def main():
                 prev = wl.get(k, {}).get("last", 0)
                 if prev and (r[0] - prev) > 1800 and (ts - r[0]) < 300:
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                                   "msg": k + " back after %dm offline" % int((r[0] - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
+                                   "data": k + " back after %dm offline" % int((r[0] - prev) / 60)}
+                    if fresh("WATCHLIST_SEEN", _d.get("data", "")):
                         alerts.append(_d)
                     db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                (ts, "watch", "WATCHLIST_SEEN", k))
@@ -81,9 +89,7 @@ def main():
             for k in list(wl):
                 if k not in wk: del wl[k]
         except Exception:
-            pass
-
-        ts = time.time()
+            LOG.exception("watchlist rule failed")
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
                 base["bssids"][bssid] = {"ssid": ssid, "first": last}
@@ -130,7 +136,7 @@ def main():
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
-            mob = json.load(open("/data/adb/edge-core/mib_obs.json"))
+            mob = json.load(open(MIB_OBS))
             fp = mob.get("last")
             if fp:
                 prev = base.get("mib")
@@ -155,11 +161,13 @@ def main():
                                 (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     db2.commit(); db2.close()
                     base["mib"] = fp
-        except Exception:
+        except FileNotFoundError:
             pass
+        except Exception:
+            LOG.exception("MIB rule failed")
         # --- paging volume: attach/paging traffic evidence per window
         try:
-            pob = json.load(open("/data/adb/edge-core/paging_obs.json"))
+            pob = json.load(open(PAGING_OBS))
             if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
                     pob["recs"] > 5 * base.get("paging_recs", 0):
                 alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
@@ -167,8 +175,10 @@ def main():
                                "data": "paging records %s vs baseline %s" % (
                                    pob["recs"], base.get("paging_recs"))})
             base["paging_recs"] = pob.get("recs", base.get("paging_recs", 0))
-        except Exception:
+        except FileNotFoundError:
             pass
+        except Exception:
+            LOG.exception("paging rule failed")
         db.commit()
         db.close()
         # push alerts newer than last cursor; HA link heartbeat once a minute
@@ -197,4 +207,6 @@ def main():
         time.sleep(CYCLE)
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     main()
