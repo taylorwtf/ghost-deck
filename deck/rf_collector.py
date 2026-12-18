@@ -22,6 +22,17 @@ def ensure_socks_mount():
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+PRUNE_INTERVAL_S = 3600
+RETENTION_S = {
+    "rssi_hist": 7 * 86400,
+    "events": 30 * 86400,
+    "cells": 7 * 86400,
+    "phy": 7 * 86400,
+    "sib1": 7 * 86400,
+    "mib": 7 * 86400,
+    "paging": 7 * 86400,
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -37,6 +48,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     c.commit()
     return c
@@ -147,8 +161,6 @@ def wifi_poll(db, oui, st):
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
             n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
@@ -234,10 +246,38 @@ def lte_poll(db, st):
     except Exception:
         pass
 
+def prune_db(db, now=None):
+    if now is None:
+        now = time.time()
+    try:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for table in LAZY_LTE_TABLES:
+            if table in existing:
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+        for table, window_s in RETENTION_S.items():
+            if table in existing:
+                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return True
+    except sqlite3.OperationalError as e:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        log("prune_db error:", e)
+        return False
+
 def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
+    last_prune_ts = 0.0
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     while True:
@@ -248,6 +288,10 @@ def main():
         wifi_poll(db, oui, st)
         usb_poll(db, st)
         lte_poll(db, st)
+        now = time.time()
+        if now - last_prune_ts >= PRUNE_INTERVAL_S:
+            prune_db(db, now)
+            last_prune_ts = now
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"
