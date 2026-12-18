@@ -2,12 +2,14 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, math, os, socket, sqlite3, subprocess, sys, threading, time
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/local/tmp/rf_state.json"
+BLE_SIDE = os.environ.get("DECK_BLE_SIDECAR", "/data/adb/edge-core/ble_state.json")
+BLE_MAX_AGE = 120
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -20,7 +22,7 @@ def ensure_socks_mount():
     except Exception:
         pass
 OUT = "/data/adb/edge-core/deck_state.json"
-OUI = "/root/deck/oui.txt"
+OUI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oui.txt")
 SCAN_S, POLL_S = 15, 5
 
 def log(*a): print("[collector]", *a, flush=True)
@@ -41,16 +43,31 @@ def db_init():
     c.commit()
     return c
 
-def load_oui():
+_HEX_CHARS = frozenset("0123456789ABCDEF")
+
+def load_oui(path=None):
     m = {}
+    oui_path = OUI if path is None else path
     try:
-        for ln in open(OUI):
-            if ln.startswith("#") or not ln.strip():
-                continue
-            p = ln.split(None, 2)
-            if len(p) >= 2:
-                hexs = p[0].replace("-", "").upper()
-                m[hexs[:6]] = (p[2].strip() if len(p) > 2 else p[1])
+        with open(oui_path, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split(None, 1)
+                if len(parts) < 2:
+                    continue
+                hexs = parts[0].replace("-", "").replace(":", "").upper()
+                if len(hexs) != 6 or not all(ch in _HEX_CHARS for ch in hexs):
+                    continue
+                rest = parts[1].strip()
+                low = rest.lower()
+                if low.startswith("(hex)"):
+                    rest = rest[5:].strip()
+                elif low.startswith("(base 16)"):
+                    rest = rest[9:].strip()
+                if rest:
+                    m[hexs] = rest
     except OSError:
         pass
     return m
@@ -136,10 +153,11 @@ def wifi_poll(db, oui, st):
                 chan = (mhz - 5000) // 5
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
-            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+            row = db.execute("SELECT first, vendor FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
+                new_vend = vend or (row[1] or "")
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, lvl, new_vend, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
@@ -174,10 +192,11 @@ def wifi_poll(db, oui, st):
             chan = (mhz - 5000) // 5
         b6 = bssid.replace(":", "")[:6].upper()
         vend = oui.get(b6, "")
-        row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+        row = db.execute("SELECT first, vendor FROM wifi WHERE bssid=?", (bssid,)).fetchone()
         if row:
+            new_vend = vend or (row[1] or "")
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
+                       (ssid, chan, mhz, int(lvl), enc, new_vend, now, bssid))
             hist_add(db, "w:" + bssid, int(lvl), now)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
@@ -234,6 +253,65 @@ def lte_poll(db, st):
     except Exception:
         pass
 
+_BLE_LIVE_STATUSES = frozenset(("LIVE", "OK", "ACTIVE"))
+
+def _parse_ble_sidecar(data, now, max_age):
+    if not isinstance(data, dict):
+        return None
+    ble_section = data.get("ble")
+    top_ts = data.get("ts")
+    if isinstance(ble_section, dict):
+        ts = ble_section.get("ts", top_ts)
+        devices = ble_section.get("devices")
+        status = ble_section.get("status", ble_section.get("state"))
+    elif isinstance(ble_section, list):
+        ts = top_ts
+        devices = ble_section
+        status = data.get("ble_status")
+    elif "devices" in data or "ble_devices" in data:
+        ts = top_ts
+        devices = data.get("devices") if "devices" in data else data.get("ble_devices")
+        status = data.get("status", data.get("state"))
+    else:
+        return None
+
+    if status is not None:
+        if not isinstance(status, str) or status.strip().upper() not in _BLE_LIVE_STATUSES:
+            return None
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return None
+    age = now - float(ts)
+    if age > max_age or age < -5:
+        return None
+    if not isinstance(devices, list) or not all(isinstance(item, dict) for item in devices):
+        return None
+    return (float(ts), len(devices))
+
+def ble_poll(db, st, now=None, max_age=BLE_MAX_AGE):
+    cur_now = time.time() if now is None else float(now)
+    seen = set()
+    for path in (BLE_SIDE, SIDE):
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        parsed = _parse_ble_sidecar(data, cur_now, max_age)
+        if parsed is not None:
+            ts, count = parsed
+            st["ble"] = "LIVE"
+            st["ble_devices"] = count
+            st["ble_ts"] = ts
+            st["ble_src"] = os.path.basename(path)
+            return
+    st["ble"] = "STANDBY_STACK_LOCKED"
+    st.pop("ble_devices", None)
+    st.pop("ble_ts", None)
+    st.pop("ble_src", None)
+
 def main():
     db = db_init()
     oui = load_oui()
@@ -248,7 +326,7 @@ def main():
         wifi_poll(db, oui, st)
         usb_poll(db, st)
         lte_poll(db, st)
-        st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+        ble_poll(db, st)
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"
         with open(tmp, "w") as f:

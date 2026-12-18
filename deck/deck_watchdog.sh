@@ -202,6 +202,33 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+# Supervise optional ble_poll.sh: launch when present and trusted, refuse untrusted or legacy paths,
+# and stay quiet when neither target nor legacy script is provisioned.
+supervise_ble_poll() {
+  _ble_script="${1:-$DECK/ble_poll.sh}"
+  _legacy_ble="${2:-/data/local/ble_poll.sh}"
+  _expected_uid="${3:-0}"
+
+  if pgrep -f ble_poll.sh >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if [ ! -e "$_ble_script" ] && [ ! -L "$_ble_script" ] && [ ! -e "$_legacy_ble" ] && [ ! -L "$_legacy_ble" ]; then
+    return 0
+  fi
+
+  if check_ble_poll_target "$_ble_script" "$_legacy_ble" "$_expected_uid"; then
+    if prepare_log_dir && verify_trusted_log "$LOG" "$_expected_uid"; then
+      setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
+    else
+      setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
+    fi
+    log_msg "[SUP] relaunched ble_poll pid=$!"
+  else
+    log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
+  fi
+}
+
 main_loop() {
   prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
 
@@ -222,19 +249,7 @@ main_loop() {
       fi
     done
 
-    if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
-      _ble_script="$DECK/ble_poll.sh"
-      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
-        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-          setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
-        else
-          setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
-        fi
-        log_msg "[SUP] relaunched ble_poll pid=$!"
-      else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
-      fi
-    fi
+    supervise_ble_poll "$DECK/ble_poll.sh" "/data/local/ble_poll.sh" 0
 
     if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
       /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1

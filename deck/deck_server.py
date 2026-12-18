@@ -306,28 +306,43 @@ def field_prov():
     except Exception: d["alerts_n"] = -1
     return d
 
+BLE_POLL_SCRIPT = os.path.join(DECK_DIR, "ble_poll.sh")
+
 def estate():
     d = {"ts": time.time()}
     try: d["battery_pct"] = int(rd("/sys/class/power_supply/battery/capacity", -1))
     except Exception: d["battery_pct"] = -1
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
-    names = {"deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
-             "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
-             "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
-             "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
-             "ble_poll": "ble_poll.sh"}
-    alive = dict((k, 0) for k in names)
+    core_names = {"deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
+                  "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
+                  "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
+                  "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh"}
+    optional_names = {"ble_poll": ("ble_poll.sh", BLE_POLL_SCRIPT)}
+    alive = dict((k, 0) for k in core_names)
+    opt_alive = dict((k, 0) for k in optional_names)
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue
         try:
-            c = open("/proc/" + p + "/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            with open("/proc/" + p + "/cmdline", "rb") as fh:
+                c = fh.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
         except Exception: continue
-        for k, v in names.items():
+        for k, v in core_names.items():
             if v in c: alive[k] += 1
+        for k, (pattern, _) in optional_names.items():
+            if pattern in c: opt_alive[k] += 1
+    optional_status = {}
+    for k, (_, script_path) in optional_names.items():
+        provisioned = bool(script_path and os.path.isfile(script_path))
+        if provisioned or opt_alive[k] > 0:
+            alive[k] = opt_alive[k]
+            optional_status[k] = "running" if opt_alive[k] > 0 else "stopped"
+        else:
+            optional_status[k] = "not_provisioned"
     d["daemons"] = alive
+    d["optional_daemons"] = optional_status
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
-    d["daemons_total"] = len(names)
+    d["daemons_total"] = len(alive)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
     except Exception: d["rfdb_bytes"] = -1
     try:

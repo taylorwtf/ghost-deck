@@ -1,0 +1,353 @@
+# Curated offline IEEE OUI table for Ghost Deck (TB-X704V chroot)
+# Format: XX-XX-XX   (hex)		Vendor Name
+# Compact, self-contained table covering common AP, router, and mobile/IoT vendors.
+
+# Cisco Systems / Meraki / Linksys
+00-00-0C   (hex)		Cisco Systems, Inc
+00-01-42   (hex)		Cisco Systems, Inc
+00-01-43   (hex)		Cisco Systems, Inc
+00-0C-29   (hex)		VMware, Inc.
+00-14-BF   (hex)		Cisco-Linksys, LLC
+00-18-0A   (hex)		Cisco Meraki
+00-1A-A1   (hex)		Cisco Systems, Inc
+00-1B-D4   (hex)		Cisco Systems, Inc
+00-23-69   (hex)		Cisco-Linksys, LLC
+00-25-9C   (hex)		Cisco-Linksys, LLC
+0C-8D-DB   (hex)		Cisco Meraki
+34-56-FE   (hex)		Cisco Meraki
+88-15-44   (hex)		Cisco Meraki
+E0-CB-BC   (hex)		Cisco Meraki
+F4-CF-E2   (hex)		Cisco Systems, Inc
+
+# Ubiquiti Inc.
+00-15-6D   (hex)		Ubiquiti Inc
+00-27-22   (hex)		Ubiquiti Inc
+04-18-D6   (hex)		Ubiquiti Inc
+18-E8-29   (hex)		Ubiquiti Inc
+24-5A-4C   (hex)		Ubiquiti Inc
+24-A4-3C   (hex)		Ubiquiti Inc
+44-D9-E7   (hex)		Ubiquiti Inc
+68-72-51   (hex)		Ubiquiti Inc
+74-83-C2   (hex)		Ubiquiti Inc
+78-8A-20   (hex)		Ubiquiti Inc
+80-2A-A8   (hex)		Ubiquiti Inc
+B4-FB-E4   (hex)		Ubiquiti Inc
+DC-9F-DB   (hex)		Ubiquiti Inc
+E0-63-DA   (hex)		Ubiquiti Inc
+F0-9F-C2   (hex)		Ubiquiti Inc
+FC-EC-DA   (hex)		Ubiquiti Inc
+
+# Aruba Networks / Hewlett Packard Enterprise
+00-0B-86   (hex)		Aruba, a Hewlett Packard Enterprise Company
+00-1A-1E   (hex)		Aruba, a Hewlett Packard Enterprise Company
+00-24-6C   (hex)		Aruba, a Hewlett Packard Enterprise Company
+18-64-72   (hex)		Aruba, a Hewlett Packard Enterprise Company
+20-4C-03   (hex)		Aruba, a Hewlett Packard Enterprise Company
+24-DE-C6   (hex)		Aruba, a Hewlett Packard Enterprise Company
+6C-F3-7F   (hex)		Aruba, a Hewlett Packard Enterprise Company
+9C-1C-12   (hex)		Aruba, a Hewlett Packard Enterprise Company
+AC-A3-1E   (hex)		Aruba, a Hewlett Packard Enterprise Company
+D8-C7-C8   (hex)		Aruba, a Hewlett Packard Enterprise Company
+
+# Ruckus Wireless / CommScope
+00-13-92   (hex)		Ruckus Wireless
+00-24-82   (hex)		Ruckus Wireless
+2C-E6-CC   (hex)		Ruckus Wireless
+58-93-96   (hex)		Ruckus Wireless
+74-91-1A   (hex)		Ruckus Wireless
+C4-10-8A   (hex)		Ruckus Wireless
+F0-B0-52   (hex)		Ruckus Wireless
+
+# Juniper / Mist Systems / Fortinet / Extreme / MikroTik
+00-05-85   (hex)		Juniper Networks
+5C-5B-35   (hex)		Mist Systems, Inc.
+00-09-0F   (hex)		Fortinet, Inc.
+08-5B-0E   (hex)		Fortinet, Inc.
+70-4C-A5   (hex)		Fortinet, Inc.
+90-6C-AC   (hex)		Fortinet, Inc.
+00-04-96   (hex)		Extreme Networks Headquarters
+00-0C-42   (hex)		Routerboard.com (MikroTik)
+08-55-31   (hex)		Routerboard.com (MikroTik)
+18-FD-74   (hex)		Routerboard.com (MikroTik)
+48-8F-5A   (hex)		Routerboard.com (MikroTik)
+4C-5E-0C   (hex)		Routerboard.com (MikroTik)
+64-D1-54   (hex)		Routerboard.com (MikroTik)
+6C-3B-6B   (hex)		Routerboard.com (MikroTik)
+B8-69-F4   (hex)		Routerboard.com (MikroTik)
+CC-2D-E0   (hex)		Routerboard.com (MikroTik)
+D4-CA-6D   (hex)		Routerboard.com (MikroTik)
+E4-8D-8C   (hex)		Routerboard.com (MikroTik)
+
+# TP-Link Technologies / TP-Link Corporation
+00-1D-0F   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+14-CC-20   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+18-A6-F7   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+30-B5-C2   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+50-C7-BF   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+60-E3-27   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+74-DA-88   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+98-DA-C4   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+A4-2B-B0   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+B0-4E-26   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+C0-25-E9   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+D8-0D-17   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+E8-94-F6   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+F4-F2-6D   (hex)		TP-LINK TECHNOLOGIES CO.,LTD.
+
+# NETGEAR
+00-09-5B   (hex)		NETGEAR
+00-0F-B5   (hex)		NETGEAR
+00-14-6C   (hex)		NETGEAR
+00-1B-2F   (hex)		NETGEAR
+00-1E-2A   (hex)		NETGEAR
+00-22-3F   (hex)		NETGEAR
+00-24-B2   (hex)		NETGEAR
+00-26-F2   (hex)		NETGEAR
+20-4E-7F   (hex)		NETGEAR
+28-C6-8E   (hex)		NETGEAR
+44-94-FC   (hex)		NETGEAR
+6C-B0-CE   (hex)		NETGEAR
+84-1B-5E   (hex)		NETGEAR
+9C-3D-CF   (hex)		NETGEAR
+A0-21-B7   (hex)		NETGEAR
+A4-2B-8C   (hex)		NETGEAR
+C0-3F-0E   (hex)		NETGEAR
+C4-04-15   (hex)		NETGEAR
+E0-46-9A   (hex)		NETGEAR
+E0-91-F5   (hex)		NETGEAR
+
+# ASUSTek Computer
+00-0C-6E   (hex)		ASUSTek COMPUTER INC.
+00-11-2F   (hex)		ASUSTek COMPUTER INC.
+00-15-F2   (hex)		ASUSTek COMPUTER INC.
+00-1D-60   (hex)		ASUSTek COMPUTER INC.
+00-22-15   (hex)		ASUSTek COMPUTER INC.
+04-92-26   (hex)		ASUSTek COMPUTER INC.
+08-60-6E   (hex)		ASUSTek COMPUTER INC.
+10-BF-48   (hex)		ASUSTek COMPUTER INC.
+14-DA-E9   (hex)		ASUSTek COMPUTER INC.
+1C-87-2C   (hex)		ASUSTek COMPUTER INC.
+2C-56-DC   (hex)		ASUSTek COMPUTER INC.
+30-85-A9   (hex)		ASUSTek COMPUTER INC.
+38-D5-47   (hex)		ASUSTek COMPUTER INC.
+40-16-7E   (hex)		ASUSTek COMPUTER INC.
+50-46-5D   (hex)		ASUSTek COMPUTER INC.
+60-45-CB   (hex)		ASUSTek COMPUTER INC.
+74-D0-2B   (hex)		ASUSTek COMPUTER INC.
+AC-22-0B   (hex)		ASUSTek COMPUTER INC.
+BC-AE-C5   (hex)		ASUSTek COMPUTER INC.
+D8-50-E6   (hex)		ASUSTek COMPUTER INC.
+F4-6D-04   (hex)		ASUSTek COMPUTER INC.
+
+# D-Link / Belkin / Linksys / Synology / Zyxel / Tenda / Buffalo
+00-05-5D   (hex)		D-Link Systems, Inc.
+00-17-9A   (hex)		D-Link Corporation
+00-1B-11   (hex)		D-Link Corporation
+00-26-5A   (hex)		D-Link Corporation
+1C-7E-E5   (hex)		D-Link International
+28-10-7B   (hex)		D-Link International
+90-94-E4   (hex)		D-Link International
+C8-BE-19   (hex)		D-Link International
+00-11-50   (hex)		Belkin Corporation
+08-86-3B   (hex)		Belkin International Inc.
+94-10-3E   (hex)		Belkin International Inc.
+EC-1A-59   (hex)		Belkin International Inc.
+00-11-32   (hex)		Synology Incorporated
+00-13-49   (hex)		Zyxel Communications Corporation
+00-19-CB   (hex)		Zyxel Communications Corporation
+CC-5D-4E   (hex)		Zyxel Communications Corporation
+C8-3A-35   (hex)		Tenda Technology Co., Ltd.
+00-0D-0B   (hex)		Buffalo Inc.
+00-1D-73   (hex)		Buffalo Inc.
+94-83-C4   (hex)		GL Technologies (Hong Kong) Limited
+
+# ISP Gateways: ARRIS / Motorola / Technicolor / Sagemcom / Actiontec / Huawei / ZTE
+00-15-96   (hex)		ARRIS Group, Inc.
+00-1D-D0   (hex)		ARRIS Group, Inc.
+20-3D-66   (hex)		ARRIS Group, Inc.
+5C-E3-0E   (hex)		ARRIS Group, Inc.
+84-61-A0   (hex)		ARRIS Group, Inc.
+00-04-BD   (hex)		Motorola Mobility LLC
+00-1A-AD   (hex)		Motorola Mobility LLC
+00-1E-46   (hex)		Motorola Mobility LLC
+00-24-17   (hex)		Technicolor CH USA Inc.
+10-13-31   (hex)		Technicolor CH USA Inc.
+A4-B1-E9   (hex)		Technicolor CH USA Inc.
+00-1E-74   (hex)		Sagemcom Broadband SAS
+34-8A-AE   (hex)		Sagemcom Broadband SAS
+7C-03-4C   (hex)		Sagemcom Broadband SAS
+00-0F-B3   (hex)		Actiontec Electronics, Inc
+00-15-05   (hex)		Actiontec Electronics, Inc
+00-18-82   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+00-25-9E   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+00-46-4B   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+28-31-52   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+48-46-FB   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+88-28-B3   (hex)		HUAWEI TECHNOLOGIES CO.,LTD
+00-19-C6   (hex)		zte corporation
+00-22-93   (hex)		zte corporation
+54-22-F8   (hex)		zte corporation
+
+# Eero / Amazon / Google / Nest / Sonos / Ring
+00-FC-8B   (hex)		Amazon Technologies Inc.
+18-74-2E   (hex)		Amazon Technologies Inc.
+34-D2-70   (hex)		Amazon Technologies Inc.
+40-B4-CD   (hex)		Amazon Technologies Inc.
+68-54-FD   (hex)		Amazon Technologies Inc.
+74-C2-46   (hex)		Amazon Technologies Inc.
+A0-02-DC   (hex)		Amazon Technologies Inc.
+F0-27-2D   (hex)		Amazon Technologies Inc.
+FC-65-DE   (hex)		Amazon Technologies Inc.
+3C-5C-C4   (hex)		eero inc.
+70-5A-0F   (hex)		eero inc.
+9C-B6-D0   (hex)		Rivet Networks
+00-1A-11   (hex)		Google, Inc.
+18-B4-30   (hex)		Nest Labs Inc.
+3C-5A-B4   (hex)		Google, Inc.
+54-60-09   (hex)		Google, Inc.
+64-16-66   (hex)		Nest Labs Inc.
+94-EB-2C   (hex)		Google, Inc.
+A4-77-33   (hex)		Google, Inc.
+D8-EB-46   (hex)		Google, Inc.
+F4-F5-D8   (hex)		Google, Inc.
+F4-F5-E8   (hex)		Google, Inc.
+00-0E-58   (hex)		Sonos, Inc.
+34-7E-5C   (hex)		Sonos, Inc.
+5C-AA-FD   (hex)		Sonos, Inc.
+78-28-CA   (hex)		Sonos, Inc.
+B8-E9-37   (hex)		Sonos, Inc.
+
+# Apple, Inc.
+00-03-93   (hex)		Apple, Inc.
+00-05-02   (hex)		Apple, Inc.
+00-0A-95   (hex)		Apple, Inc.
+00-14-51   (hex)		Apple, Inc.
+00-16-CB   (hex)		Apple, Inc.
+00-17-F2   (hex)		Apple, Inc.
+00-1B-63   (hex)		Apple, Inc.
+00-1C-B3   (hex)		Apple, Inc.
+00-1E-52   (hex)		Apple, Inc.
+00-1F-5B   (hex)		Apple, Inc.
+00-21-E9   (hex)		Apple, Inc.
+00-23-12   (hex)		Apple, Inc.
+00-25-00   (hex)		Apple, Inc.
+00-26-08   (hex)		Apple, Inc.
+10-DD-B1   (hex)		Apple, Inc.
+28-CF-E9   (hex)		Apple, Inc.
+3C-15-C2   (hex)		Apple, Inc.
+40-6C-8F   (hex)		Apple, Inc.
+60-03-08   (hex)		Apple, Inc.
+70-56-81   (hex)		Apple, Inc.
+78-31-C1   (hex)		Apple, Inc.
+8C-85-90   (hex)		Apple, Inc.
+A4-83-E7   (hex)		Apple, Inc.
+AC-BC-32   (hex)		Apple, Inc.
+BC-52-B7   (hex)		Apple, Inc.
+D0-E1-40   (hex)		Apple, Inc.
+DC-2B-2A   (hex)		Apple, Inc.
+F0-18-98   (hex)		Apple, Inc.
+F4-5C-89   (hex)		Apple, Inc.
+
+# Samsung Electronics
+00-07-AB   (hex)		Samsung Electronics Co.,Ltd
+00-12-47   (hex)		Samsung Electronics Co.,Ltd
+00-15-99   (hex)		Samsung Electronics Co.,Ltd
+00-1A-8A   (hex)		Samsung Electronics Co.,Ltd
+00-21-19   (hex)		Samsung Electronics Co.,Ltd
+00-24-54   (hex)		Samsung Electronics Co.,Ltd
+00-26-37   (hex)		Samsung Electronics Co.,Ltd
+08-D4-2B   (hex)		Samsung Electronics Co.,Ltd
+18-3A-2D   (hex)		Samsung Electronics Co.,Ltd
+34-23-BA   (hex)		Samsung Electronics Co.,Ltd
+50-CC-F8   (hex)		Samsung Electronics Co.,Ltd
+6C-F3-73   (hex)		Samsung Electronics Co.,Ltd
+84-25-DB   (hex)		Samsung Electronics Co.,Ltd
+94-35-0A   (hex)		Samsung Electronics Co.,Ltd
+A8-06-00   (hex)		Samsung Electronics Co.,Ltd
+BC-20-A4   (hex)		Samsung Electronics Co.,Ltd
+CC-07-AB   (hex)		Samsung Electronics Co.,Ltd
+D0-22-BE   (hex)		Samsung Electronics Co.,Ltd
+E4-7C-F9   (hex)		Samsung Electronics Co.,Ltd
+F4-7B-5E   (hex)		Samsung Electronics Co.,Ltd
+
+# Intel / Qualcomm / Broadcom / Realtek / MediaTek / Atheros / Murata
+00-02-B3   (hex)		Intel Corporation
+00-13-02   (hex)		Intel Corporate
+00-15-00   (hex)		Intel Corporate
+00-1B-21   (hex)		Intel Corporate
+00-1E-64   (hex)		Intel Corporate
+00-21-5C   (hex)		Intel Corporate
+00-24-D6   (hex)		Intel Corporate
+3C-A9-F4   (hex)		Intel Corporate
+48-51-B7   (hex)		Intel Corporate
+68-17-29   (hex)		Intel Corporate
+7C-7A-91   (hex)		Intel Corporate
+8C-8D-28   (hex)		Intel Corporate
+A4-34-D9   (hex)		Intel Corporate
+B4-B6-76   (hex)		Intel Corporate
+D4-3B-04   (hex)		Intel Corporate
+00-03-7F   (hex)		Atheros Communications, Inc.
+00-A0-C6   (hex)		Qualcomm Inc.
+00-10-18   (hex)		Broadcom
+00-E0-4C   (hex)		REALTEK SEMICONDUCTOR CORP.
+52-54-00   (hex)		QEMU/KVM
+00-0C-E7   (hex)		MediaTek Inc.
+00-13-E0   (hex)		Murata Manufacturing Co., Ltd.
+44-91-60   (hex)		Murata Manufacturing Co., Ltd.
+
+# Espressif / Raspberry Pi / IoT / SBC / Mobile & PC OEMs
+18-FE-34   (hex)		Espressif Inc.
+24-0A-C4   (hex)		Espressif Inc.
+24-6F-28   (hex)		Espressif Inc.
+30-AE-A4   (hex)		Espressif Inc.
+5C-CF-7F   (hex)		Espressif Inc.
+84-CC-A8   (hex)		Espressif Inc.
+A4-CF-12   (hex)		Espressif Inc.
+B4-E6-2D   (hex)		Espressif Inc.
+C4-4F-33   (hex)		Espressif Inc.
+DC-4F-22   (hex)		Espressif Inc.
+28-CD-C1   (hex)		Raspberry Pi Trading Ltd
+B8-27-EB   (hex)		Raspberry Pi Foundation
+D8-3A-DD   (hex)		Raspberry Pi Trading Ltd
+DC-A6-32   (hex)		Raspberry Pi Trading Ltd
+E4-5F-01   (hex)		Raspberry Pi Trading Ltd
+00-1C-25   (hex)		Hon Hai Precision Ind. Co.,Ltd.
+00-22-68   (hex)		Hon Hai Precision Ind. Co.,Ltd.
+00-26-5E   (hex)		Hon Hai Precision Ind. Co.,Ltd.
+00-19-D1   (hex)		Intel Corporation
+00-1D-7D   (hex)		GIGA-BYTE TECHNOLOGY CO.,LTD.
+00-1F-3B   (hex)		Intel Corporate
+00-21-70   (hex)		Dell Inc.
+00-14-22   (hex)		Dell Inc.
+00-1A-4B   (hex)		Hewlett Packard
+00-1B-78   (hex)		Hewlett Packard
+00-1E-67   (hex)		Intel Corporate
+00-21-5A   (hex)		Hewlett Packard
+00-50-56   (hex)		VMware, Inc.
+00-15-5D   (hex)		Microsoft Corporation
+00-50-F2   (hex)		MICROSOFT CORP.
+28-18-78   (hex)		Microsoft Corporation
+00-09-BF   (hex)		Nintendo Co., Ltd.
+00-1B-EA   (hex)		Nintendo Co., Ltd.
+00-19-C5   (hex)		Sony Interactive Entertainment Inc.
+00-1D-BA   (hex)		Sony Corporation
+00-1E-75   (hex)		LG Electronics (Mobile Communications)
+00-26-E2   (hex)		LG Electronics (Mobile Communications)
+10-68-3F   (hex)		LG Electronics (Mobile Communications)
+28-E3-1F   (hex)		Xiaomi Communications Co Ltd
+34-CE-00   (hex)		Xiaomi Communications Co Ltd
+64-09-80   (hex)		Xiaomi Communications Co Ltd
+7C-1D-D9   (hex)		Xiaomi Communications Co Ltd
+F8-A4-5F   (hex)		Xiaomi Communications Co Ltd
+AC-37-43   (hex)		HTC Corporation
+C0-EE-FB   (hex)		OnePlus Tech (Shenzhen) Ltd
+00-21-86   (hex)		Universal Global Scientific Industrial Co., Ltd.
+00-1F-16   (hex)		Wistron Corporation
+54-EE-75   (hex)		Wistron InfoComm(Kunshan)Co.,Ltd.
+60-D9-C7   (hex)		Apple, Inc.
+70-85-C2   (hex)		ASRock Incorporation
+00-17-88   (hex)		Signify B.V. (Philips Hue)
+00-12-4B   (hex)		Texas Instruments
+D4-AD-20   (hex)		Texas Instruments
+00-0B-57   (hex)		Silicon Laboratories
+F4-CE-36   (hex)		Nordic Semiconductor ASA

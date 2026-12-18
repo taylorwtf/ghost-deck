@@ -169,6 +169,34 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
+# 10b. supervise_ble_poll stays quiet across consecutive cycles when unprovisioned,
+# and still logs a clear refusal when legacy /data/local/ble_poll.sh is present.
+QUIET_LOG="$TMPDIR_ROOT/quiet_cycles.log"
+: > "$QUIET_LOG"
+supervise_ble_poll "$GOOD_DIR/missing_ble_poll.sh" "$TMPDIR_ROOT/no_legacy_ble_poll.sh" "$CURRENT_UID" 2>> "$QUIET_LOG"
+supervise_ble_poll "$GOOD_DIR/missing_ble_poll.sh" "$TMPDIR_ROOT/no_legacy_ble_poll.sh" "$CURRENT_UID" 2>> "$QUIET_LOG"
+if [ ! -s "$QUIET_LOG" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: two consecutive supervise_ble_poll cycles with no ble_poll.sh emit no refusal spam\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: expected silent unprovisioned supervise_ble_poll, got: %s\n' "$(cat "$QUIET_LOG")" >&2
+fi
+
+LEGACY_LOG="$TMPDIR_ROOT/legacy_refusal.log"
+: > "$LEGACY_LOG"
+supervise_ble_poll "$GOOD_DIR/missing_ble_poll.sh" "$LEGACY_BLE" "$CURRENT_UID" 2>> "$LEGACY_LOG"
+case "$(cat "$LEGACY_LOG")" in
+  *"REFUSED"*"migrate to"*)
+    PASS=$((PASS + 1))
+    printf 'PASS: supervise_ble_poll logs refusal warning when legacy ble_poll.sh is present\n'
+    ;;
+  *)
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: expected REFUSED migration warning in supervise_ble_poll, got: %s\n' "$(cat "$LEGACY_LOG")" >&2
+    ;;
+esac
+
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"
 mkdir -p "$MOCK_BIN"
