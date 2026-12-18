@@ -237,6 +237,107 @@ assert_fail "failing stat is rejected (fail-closed)" \
 
 PATH="$ORIG_PATH"
 
+# 12. deck/deck_watchdog.sh exponential backoff (20 -> 40 -> 80 -> 160 -> 300 -> 300) and stability reset
+backoff_reset "test_svc"
+assert_pass "deck_watchdog.sh initial launch allowed at t=1000" \
+  backoff_can_launch "test_svc" 1000
+backoff_record_launch "test_svc" 1000
+
+_t=1000
+for _delay in 20 40 80 160 300 300; do
+  _t=$((_t + 20))
+  assert_fail "deck_watchdog.sh throttles rapid crash (delay=${_delay}s) at t=$_t" \
+    backoff_can_launch "test_svc" "$_t"
+  _before=$((_t + _delay - 1))
+  assert_fail "deck_watchdog.sh still throttles 1s before retry (delay=${_delay}s) at t=$_before" \
+    backoff_can_launch "test_svc" "$_before"
+  _t=$((_t + _delay))
+  assert_pass "deck_watchdog.sh allows relaunch at retry deadline (delay=${_delay}s) at t=$_t" \
+    backoff_can_launch "test_svc" "$_t"
+  backoff_record_launch "test_svc" "$_t"
+done
+
+# Healthy daemon stays alive past 120s stability window -> backoff resets and relaunches immediately on stop
+backoff_mark_alive "test_svc" $((_t + 60))
+backoff_mark_alive "test_svc" $((_t + 125))
+assert_pass "deck_watchdog.sh resets backoff after 120s stability window and relaunches immediately" \
+  backoff_can_launch "test_svc" $((_t + 145))
+
+# 13. deck/deck_watchdog.sh copy-truncate log rotation & trust checks
+ROT_LOG="$LOG_DIR_TEST/rot_deck.log"
+: > "$ROT_LOG"
+chmod 600 "$ROT_LOG"
+_orig_ino=$(stat -c '%i' "$ROT_LOG" 2>/dev/null || stat -f '%i' "$ROT_LOG")
+
+# Hold an open O_APPEND fd (fd 3) across rotations
+exec 3>>"$ROT_LOG"
+_rot_i=0
+while [ "$_rot_i" -lt 5 ]; do
+  printf '%0200d\n' "$_rot_i" >&3
+  assert_pass "deck_watchdog.sh rotate_log succeeds on iteration $_rot_i" \
+    rotate_log "$ROT_LOG" "$CURRENT_UID" 128
+  _cur_ino=$(stat -c '%i' "$ROT_LOG" 2>/dev/null || stat -f '%i' "$ROT_LOG")
+  if [ "$_cur_ino" = "$_orig_ino" ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: deck_watchdog.sh copy-truncate preserves inode (iter %d)\n' "$_rot_i"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: deck_watchdog.sh inode changed (%s -> %s)\n' "$_orig_ino" "$_cur_ino" >&2
+  fi
+  _rot_i=$((_rot_i + 1))
+done
+printf 'post-rotate-fd-write\n' >&3
+exec 3>&-
+
+if [ ! -e "${ROT_LOG}.3" ] && [ -f "${ROT_LOG}.1" ] && [ -f "${ROT_LOG}.2" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog.sh keeps at most .1 and .2 archives\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog.sh archive count invalid\n' >&2
+fi
+
+_total_bytes=0
+for _p in "$ROT_LOG" "${ROT_LOG}.1" "${ROT_LOG}.2"; do
+  if [ -f "$_p" ]; then
+    _sz=$(get_size "$_p")
+    _total_bytes=$((_total_bytes + _sz))
+  fi
+done
+# Each rotated chunk was 201 bytes (2 archives = 402 bytes) + 21 bytes active = 423 <= 768
+if [ "$_total_bytes" -le 768 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog.sh total rotated log bytes (%d) within cap\n' "$_total_bytes"
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog.sh total rotated log bytes (%d) exceeded cap\n' "$_total_bytes" >&2
+fi
+
+if grep -q 'post-rotate-fd-write' "$ROT_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog.sh open O_APPEND fd writes into truncated active log\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog.sh open O_APPEND fd lost writes after rotation\n' >&2
+fi
+
+# Refuses to rotate symlinked log, symlinked .1 archive, or non-root-owned log
+assert_fail "deck_watchdog.sh refuses to rotate symlinked log" \
+  rotate_log "$LOG_DIR_TEST/sym.log" "$CURRENT_UID" 1
+SYM_ARCH_LOG="$LOG_DIR_TEST/sym_arch.log"
+printf '%0200d\n' 1 > "$SYM_ARCH_LOG"
+chmod 600 "$SYM_ARCH_LOG"
+ln -s "$ROT_LOG" "${SYM_ARCH_LOG}.1"
+assert_fail "deck_watchdog.sh refuses to rotate when .1 archive is a symlink" \
+  rotate_log "$SYM_ARCH_LOG" "$CURRENT_UID" 128
+
+if [ "$CURRENT_UID" != "0" ]; then
+  printf '%0200d\n' 2 > "$ROT_LOG"
+  assert_fail "deck_watchdog.sh refuses to rotate non-root-owned log by default uid 0" \
+    rotate_log "$ROT_LOG" 0 128
+  assert_err_contains "deck_watchdog.sh non-root rotate error mentions expected 0" "expected 0"
+fi
+
 # --- Source boot/99-deck.sh helpers without starting main_loop ---
 DECK_BOOT_LIB_ONLY=1
 # shellcheck source=../boot/99-deck.sh
@@ -271,6 +372,96 @@ chmod 755 "$SYM_DECK_CH" "$SYM_DECK_CH/root"
 ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
+
+# 14. boot/99-deck.sh exponential backoff & stability reset
+backoff_reset "deck_watchdog"
+assert_pass "boot/99-deck.sh initial deck_watchdog launch allowed" \
+  backoff_can_launch "deck_watchdog" 2000
+backoff_record_launch "deck_watchdog" 2000
+assert_fail "boot/99-deck.sh throttles deck_watchdog after rapid exit (delay=20s)" \
+  backoff_can_launch "deck_watchdog" 2020
+assert_pass "boot/99-deck.sh allows deck_watchdog retry after 20s delay" \
+  backoff_can_launch "deck_watchdog" 2040
+backoff_record_launch "deck_watchdog" 2040
+assert_fail "boot/99-deck.sh doubles deck_watchdog delay to 40s on second rapid exit" \
+  backoff_can_launch "deck_watchdog" 2060
+assert_fail "boot/99-deck.sh still throttles deck_watchdog at +39s" \
+  backoff_can_launch "deck_watchdog" 2099
+assert_pass "boot/99-deck.sh allows deck_watchdog retry at +40s" \
+  backoff_can_launch "deck_watchdog" 2100
+backoff_record_launch "deck_watchdog" 2100
+backoff_mark_alive "deck_watchdog" 2225
+assert_pass "boot/99-deck.sh resets deck_watchdog backoff after 120s stability" \
+  backoff_can_launch "deck_watchdog" 2245
+
+# 15. boot/99-deck.sh copy-truncate log rotation & trust checks
+BOOT_LOG_DIR="$FAKE_CH/root/deck/logs"
+mkdir -p "$BOOT_LOG_DIR"
+chmod 700 "$BOOT_LOG_DIR"
+BOOT_ROT_LOG="$BOOT_LOG_DIR/deck.log"
+printf '%0200d\n' 1 > "$BOOT_ROT_LOG"
+chmod 600 "$BOOT_ROT_LOG"
+_boot_ino=$(stat -c '%i' "$BOOT_ROT_LOG" 2>/dev/null || stat -f '%i' "$BOOT_ROT_LOG")
+
+assert_pass "boot/99-deck.sh rotate_log rotates oversized host log" \
+  rotate_log "$BOOT_ROT_LOG" "$CURRENT_UID" 128
+_boot_ino2=$(stat -c '%i' "$BOOT_ROT_LOG" 2>/dev/null || stat -f '%i' "$BOOT_ROT_LOG")
+if [ "$_boot_ino" = "$_boot_ino2" ] && [ "$(get_size "$BOOT_ROT_LOG")" -eq 0 ] && [ -f "${BOOT_ROT_LOG}.1" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/99-deck.sh copy-truncate preserved inode and truncated active log\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/99-deck.sh copy-truncate rotation failed\n' >&2
+fi
+
+ln -s "$BOOT_ROT_LOG" "$BOOT_LOG_DIR/sym_boot.log"
+assert_fail "boot/99-deck.sh refuses to rotate symlinked host log" \
+  rotate_log "$BOOT_LOG_DIR/sym_boot.log" "$CURRENT_UID" 1
+
+if [ "$CURRENT_UID" != "0" ]; then
+  printf '%0200d\n' 2 > "$BOOT_ROT_LOG"
+  assert_fail "boot/99-deck.sh refuses to rotate non-root-owned host log by default uid 0" \
+    rotate_log "$BOOT_ROT_LOG" 0 128
+fi
+
+# 16. boot/stage2-service.sh copy-truncate log rotation for stage2-boot.log and deck.log
+STAGE2_DIR="$TMPDIR_ROOT/stage2"
+mkdir -p "$STAGE2_DIR"
+STAGE2_BOOT_LOG="$STAGE2_DIR/stage2-boot.log"
+STAGE2_DECK_LOG="$STAGE2_DIR/deck.log"
+: > "$STAGE2_BOOT_LOG"
+: > "$STAGE2_DECK_LOG"
+
+DECK_STAGE2_LIB_ONLY=1
+# shellcheck source=../boot/stage2-service.sh
+. "$REPO_ROOT/boot/stage2-service.sh"
+
+for _s2log in "$STAGE2_BOOT_LOG" "$STAGE2_DECK_LOG"; do
+  _s2_ino=$(stat -c '%i' "$_s2log" 2>/dev/null || stat -f '%i' "$_s2log")
+  exec 4>>"$_s2log"
+  _k=0
+  while [ "$_k" -lt 4 ]; do
+    printf '%0200d\n' "$_k" >&4
+    assert_pass "boot/stage2-service.sh rotate_log succeeds for $(basename "$_s2log") iter $_k" \
+      rotate_log "$_s2log" 128
+    _k=$((_k + 1))
+  done
+  printf 'stage2-tail\n' >&4
+  exec 4>&-
+
+  _s2_ino2=$(stat -c '%i' "$_s2log" 2>/dev/null || stat -f '%i' "$_s2log")
+  if [ "$_s2_ino" = "$_s2_ino2" ] && [ ! -e "${_s2log}.3" ] && [ -f "${_s2log}.1" ] && [ -f "${_s2log}.2" ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: boot/stage2-service.sh copy-truncate preserves inode and caps archives for %s\n' "$(basename "$_s2log")"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: boot/stage2-service.sh rotation invariant violated for %s\n' "$(basename "$_s2log")" >&2
+  fi
+done
+
+ln -s "$STAGE2_BOOT_LOG" "$STAGE2_DIR/sym_stage2.log"
+assert_fail "boot/stage2-service.sh refuses to rotate symlinked log" \
+  rotate_log "$STAGE2_DIR/sym_stage2.log" 1
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
