@@ -570,7 +570,7 @@ def do_action(p, auth_token=None):
             src = open(sp).read()
             if "lte_decode" not in src:
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
                 open(sp, "w").write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
