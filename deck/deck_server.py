@@ -11,6 +11,14 @@ B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+RING_MANIFEST_FALLBACKS = (
+    "/root/deck/lte/ring_manifest.txt",
+    "/data/local/linux/root/deck/lte/ring_manifest.txt",
+)
+CPUFREQ_GOV_GLOB = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+BACKLIGHT_MAX = "/sys/class/leds/lcd-backlight/max_brightness"
+BACKLIGHT_CUR = "/sys/class/leds/lcd-backlight/brightness"
+GUARD_SH = "/data/adb/modules/tb-x704v-edge/guard.sh"
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -281,28 +289,53 @@ def alerts_export():
     out["sha256"] = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
     return out
 
+def _resolve_ring_manifest_path():
+    candidates = [os.path.join(DECK_DIR, "lte", "ring_manifest.txt")]
+    for p in RING_MANIFEST_FALLBACKS:
+        if p not in candidates:
+            candidates.append(p)
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
 def field_prov():
     d = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
     try:
-        for line in open("/data/local/gnss.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: j = json.loads(line)
-            except Exception: continue
-            if j.get("fix"):
-                d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
-            else:
-                d["nofix_n"] += 1; d["streak"] += 1
+        with open("/data/local/gnss.jsonl") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line: continue
+                try: j = json.loads(line)
+                except Exception: continue
+                if j.get("fix"):
+                    d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
+                else:
+                    d["nofix_n"] += 1; d["streak"] += 1
     except Exception:
         pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
-    except Exception:
+    manifest_path = _resolve_ring_manifest_path()
+    d["ring_manifest_path"] = manifest_path
+    if manifest_path is not None:
         try:
-            c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
-        except Exception: d["ring_n"] = -1
+            with open(manifest_path) as fh:
+                d["ring_n"] = sum(1 for _ in fh)
+        except Exception:
+            manifest_path = None
+    if manifest_path is None:
+        try:
+            c = s2_db()
+            try:
+                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+            finally:
+                c.close()
+        except Exception:
+            d["ring_n"] = -1
     try: d["talk_n"] = len([f for f in os.listdir("/data/local/talk") if f.endswith(".wav")])
     except Exception: d["talk_n"] = -1
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
+    try:
+        with open("/data/local/alerts.jsonl") as fh:
+            d["alerts_n"] = sum(1 for _ in fh)
     except Exception: d["alerts_n"] = -1
     return d
 
@@ -494,26 +527,62 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
+        for c in glob.glob(CPUFREQ_GOV_GLOB):
+            with open(c, "w") as fh:
+                fh.write(g)
+        STATE["gov"] = g
         evt("CTRL", f"governor -> {g}")
         return {"ok": True, "gov": g}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+        raw_v = p.get("value", 128)
+        if raw_v is None or isinstance(raw_v, bool):
+            v = 128
+        else:
+            try:
+                fv = float(raw_v)
+                v = 128 if (fv != fv or fv in (float("inf"), float("-inf"))) else int(fv)
+            except (TypeError, ValueError):
+                v = 128
+        try:
+            mx = int(rd(BACKLIGHT_MAX, 255))
+        except (TypeError, ValueError):
+            mx = 255
+        if mx < 10:
+            mx = 255
         v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
+        with open(BACKLIGHT_CUR, "w") as fh:
+            fh.write(str(v))
         evt("CTRL", f"brightness -> {v}/{mx}")
         return {"ok": True, "v": v}
     if a == "guard_toggle":
         pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        statef = f"{SENT}/guard.state"
+        pid = (rd(pidf) or "").strip()
+        cur_tokens = (rd(statef) or "").split()
+        is_on = bool(pid) or (bool(cur_tokens) and cur_tokens[0].lower() == "on")
+        val = p.get("value")
+        if isinstance(val, bool):
+            turn_on = val
+        elif isinstance(val, str) and val.strip().lower() in ("off", "false", "0"):
+            turn_on = False
+        elif isinstance(val, str) and val.strip().lower() in ("on", "true", "1"):
+            turn_on = True
+        else:
+            turn_on = not is_on
+        if not turn_on:
+            if pid:
+                subprocess.run(["kill", pid])
+            with open(pidf, "w") as fh:
+                fh.write("")
+            with open(statef, "w") as f:
+                f.write("off 0 now")
+            STATE["guard"] = "off"
+            evt("CTRL", "guard OFF")
+            return {"ok": True, "guard": "off"}
+        subprocess.run(["sh", GUARD_SH], start_new_session=True)
+        STATE["guard"] = "on"
+        evt("CTRL", "guard ON")
+        return {"ok": True, "guard": "on"}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
@@ -542,24 +611,29 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
+            d = os.path.join(SENT, "export", time.strftime("%Y%m%d_%H%M"))
+            os.makedirs(d, exist_ok=True)
             c = s2_db()
             man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
-                try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
-                        w.writerow(cols)
-                        w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
-                    pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
+            try:
+                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        rows = c.execute("select * from %s" % t).fetchall()
+                        fp = os.path.join(d, t + ".csv")
+                        with open(fp, "w") as fh:
+                            w = _csv.writer(fh)
+                            w.writerow(cols)
+                            w.writerows(rows)
+                        with open(fp, "rb") as rf:
+                            man[t] = [len(rows),
+                                      hashlib.sha256(rf.read()).hexdigest()[:32]]
+                    except Exception:
+                        pass
+            finally:
+                c.close()
+            with open(os.path.join(d, "manifest.json"), "w") as mf:
+                json.dump(man, mf)
             return {"ok": True, "dir": d, "tables": len(man)}
         except Exception as e:
             return {"ok": False, "err": str(e)}

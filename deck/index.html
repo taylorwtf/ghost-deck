@@ -1115,9 +1115,23 @@ var ACTS=[
  ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset"],
  ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
-function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
- toast(label+": "+(d.ok!==false?(d.msg||d.dir||"ok"):("ERR "+(d.err||"unknown"))));}).catch(function(e){toast(label+": network error "+e);});}
+var ACT_GOVS=["powersave","interactive","performance"];
+var ACT_GOV_I=1;
+var ACT_BRI_STEPS=[32,64,128,192,255];
+var ACT_BRI_I=2;
+var ACT_GUARD_ON=true;
+function act(a,label,v){
+ var payload={action:a};
+ if(v!==undefined)payload.value=v;
+ fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify(payload)}).then(function(r){return r.json()}).then(function(d){
+  if(d&&d.ok!==false){
+   if(d.gov){var gi=ACT_GOVS.indexOf(d.gov);if(gi>=0)ACT_GOV_I=gi;}
+   if(d.guard==="on"||d.guard===true)ACT_GUARD_ON=true;
+   else if(d.guard==="off"||d.guard===false)ACT_GUARD_ON=false;
+  }
+  var detail=d.msg||d.dir||(d.gov?("gov "+d.gov):(d.v!=null?("level "+d.v):(d.guard!=null?("guard "+d.guard):"ok")));
+  toast(label+": "+(d.ok!==false?detail:("ERR "+(d.err||"unknown"))));}).catch(function(e){toast(label+": network error "+e);});}
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  setTimeout(function(){el.style.display="none";},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
@@ -1129,7 +1143,12 @@ function renderActs(){if($("actGrid").childNodes.length)return;
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
-  if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent);};
+  if(t&&t.getAttribute("data-a")){
+   var a=t.getAttribute("data-a"),lbl=t.textContent,v;
+   if(a==="governor"){ACT_GOV_I=(ACT_GOV_I+1)%ACT_GOVS.length;v=ACT_GOVS[ACT_GOV_I];}
+   else if(a==="brightness"){ACT_BRI_I=(ACT_BRI_I+1)%ACT_BRI_STEPS.length;v=ACT_BRI_STEPS[ACT_BRI_I];}
+   else if(a==="guard_toggle"){ACT_GUARD_ON=!ACT_GUARD_ON;v=ACT_GUARD_ON;}
+   act(a,lbl,v);}};
  $("btnExport").onclick=function(){act("export","EXPORT");};}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
