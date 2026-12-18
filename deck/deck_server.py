@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
+import urllib.error, urllib.request
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -474,6 +475,219 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+SELFPULL_ALLOWED_FILES = (
+    "lte_decode.py",
+    "deck_server.py",
+    "usb_pull.py",
+    "rf_collector.py",
+    "rf_watchdog.py",
+    "lte_watch.py",
+    "index.html",
+)
+SELFPULL_ALLOWED_SET = frozenset(SELFPULL_ALLOWED_FILES)
+SELFPULL_SCRIPT_FILES = frozenset(n for n in SELFPULL_ALLOWED_FILES if n.endswith(".py"))
+SELFPULL_BASE_URL = "http://127.0.0.1:8099"
+SELFPULL_MANIFEST_NAME = "manifest.json"
+SELFPULL_SIG_NAME = "manifest.sig"
+SELFPULL_MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB per file
+SELFPULL_MAX_MANIFEST_BYTES = 64 * 1024    # 64 KiB for manifest JSON
+SELFPULL_MAX_SIG_BYTES = 1024              # 1 KiB for detached hex HMAC signature
+SELFPULL_MAX_KEY_BYTES = 4096
+SELFPULL_TIMEOUT = 20
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"HTTP redirects are disallowed ({code})", headers, fp
+        )
+
+
+def _selfpull_fetch_bounded(url, max_bytes, timeout=SELFPULL_TIMEOUT):
+    """Fetch a URL without following redirects or using env proxies, enforcing a strict byte cap."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    req = urllib.request.Request(url, method="GET")
+    with opener.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", None)
+        if status is None:
+            status = resp.getcode()
+        if status != 200:
+            raise ValueError(f"unexpected HTTP status {status}")
+        cl_hdr = resp.headers.get("Content-Length")
+        if cl_hdr is not None:
+            try:
+                cl_val = int(cl_hdr.strip())
+            except ValueError as exc:
+                raise ValueError("invalid Content-Length header") from exc
+            if cl_val < 0 or cl_val > max_bytes:
+                raise ValueError(f"response Content-Length {cl_val} exceeds limit {max_bytes}")
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"response body exceeds limit {max_bytes}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _load_selfpull_key(key_path, expected_uid=None):
+    """Load and validate the selfpull HMAC signing key file (no symlinks, owner-only permissions)."""
+    if expected_uid is None:
+        expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(key_path, flags)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, f"selfpull key unreadable: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "selfpull key must be a regular file"
+        if st.st_uid != expected_uid:
+            return None, f"selfpull key owner uid {st.st_uid} != expected {expected_uid}"
+        if (st.st_mode & 0o077) != 0:
+            return None, "selfpull key permissions must be owner-only (e.g. 0600)"
+        raw = os.read(fd, SELFPULL_MAX_KEY_BYTES + 1)
+        if len(raw) > SELFPULL_MAX_KEY_BYTES:
+            return None, "selfpull key exceeds maximum size"
+        key = raw.strip()
+        if not key:
+            return None, "selfpull key file is empty"
+        return key, None
+    finally:
+        os.close(fd)
+
+
+def _perform_selfpull(base_url=None, target_dir=None):
+    """Verify a signed SHA-256 manifest and atomically stage and replace allowed deck files."""
+    if os.environ.get("DECK_ENABLE_SELFPULL", "").strip() != "1":
+        return {"ok": False, "err": "selfpull disabled"}
+    key_path = os.environ.get("DECK_UPDATE_KEY_FILE", "").strip()
+    if not key_path:
+        return {"ok": False, "err": "selfpull disabled"}
+    key_bytes, key_err = _load_selfpull_key(key_path)
+    if key_err == "missing":
+        return {"ok": False, "err": "selfpull disabled"}
+    if key_err or not key_bytes:
+        evt("CTRL", f"selfpull rejected: {key_err}"[:180])
+        return {"ok": False, "err": key_err or "selfpull disabled"}
+
+    src_base = (base_url if base_url is not None else SELFPULL_BASE_URL).rstrip("/")
+    dst_dir = target_dir if target_dir is not None else (os.environ.get("DECK_DIR") or DECK_DIR)
+    if not dst_dir or not os.path.isdir(dst_dir):
+        return {"ok": False, "err": "invalid target directory"}
+
+    try:
+        manifest_bytes = _selfpull_fetch_bounded(
+            f"{src_base}/{SELFPULL_MANIFEST_NAME}", SELFPULL_MAX_MANIFEST_BYTES
+        )
+        sig_bytes = _selfpull_fetch_bounded(
+            f"{src_base}/{SELFPULL_SIG_NAME}", SELFPULL_MAX_SIG_BYTES
+        )
+    except Exception as exc:
+        err = f"manifest fetch failed: {str(exc)[:120]}"
+        evt("CTRL", "selfpull failed: " + err[:160])
+        return {"ok": False, "err": err}
+
+    try:
+        actual_sig = sig_bytes.decode("ascii").strip().lower()
+    except UnicodeDecodeError:
+        evt("CTRL", "selfpull failed: invalid signature encoding")
+        return {"ok": False, "err": "manifest signature invalid"}
+
+    expected_sig = hmac.new(key_bytes, manifest_bytes, hashlib.sha256).hexdigest()
+    if not _SHA256_HEX_RE.match(actual_sig) or not hmac.compare_digest(actual_sig, expected_sig):
+        evt("CTRL", "selfpull failed: signature mismatch")
+        return {"ok": False, "err": "manifest signature verification failed"}
+
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except Exception as exc:
+        err = f"invalid manifest JSON: {str(exc)[:120]}"
+        evt("CTRL", "selfpull failed: " + err[:160])
+        return {"ok": False, "err": err}
+
+    if not isinstance(manifest, dict) or not manifest:
+        evt("CTRL", "selfpull failed: manifest must be a non-empty object")
+        return {"ok": False, "err": "manifest must be a non-empty JSON object"}
+
+    for name, digest in manifest.items():
+        if not isinstance(name, str) or name not in SELFPULL_ALLOWED_SET:
+            evt("CTRL", f"selfpull failed: disallowed file {name!r}"[:180])
+            return {"ok": False, "err": f"manifest contains disallowed file: {name}"}
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+            evt("CTRL", f"selfpull failed: invalid digest for {name}"[:180])
+            return {"ok": False, "err": f"invalid sha256 digest for {name}"}
+
+    # Download and verify every file before modifying anything on disk.
+    ordered_names = [n for n in SELFPULL_ALLOWED_FILES if n in manifest]
+    verified_payloads = []
+    for name in ordered_names:
+        expected_sha = manifest[name]
+        try:
+            data = _selfpull_fetch_bounded(f"{src_base}/{name}", SELFPULL_MAX_FILE_BYTES)
+        except Exception as exc:
+            err = f"fetch failed for {name}: {str(exc)[:120]}"
+            evt("CTRL", "selfpull failed: " + err[:160])
+            return {"ok": False, "err": err}
+        actual_sha = hashlib.sha256(data).hexdigest()
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            err = f"sha256 mismatch for {name}"
+            evt("CTRL", "selfpull failed: " + err)
+            return {"ok": False, "err": err}
+        verified_payloads.append((name, data))
+
+    # Stage all verified payloads into temp files in dst_dir, fsync, then atomically replace.
+    staged = []
+    try:
+        for name, data in verified_payloads:
+            fd, tmp_path = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=dst_dir)
+            staged.append((tmp_path, os.path.join(dst_dir, name), name, len(data)))
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(data):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            mode = 0o700 if name in SELFPULL_SCRIPT_FILES else 0o600
+            os.chmod(tmp_path, mode)
+
+        out = []
+        for tmp_path, dst_path, name, size in staged:
+            os.replace(tmp_path, dst_path)
+            out.append([name, size])
+    except Exception as exc:
+        for tmp_path, _, _, _ in staged:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        err = f"atomic install failed: {str(exc)[:120]}"
+        evt("CTRL", "selfpull failed: " + err[:160])
+        return {"ok": False, "err": err}
+
+    try:
+        dir_fd = os.open(dst_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+    evt("CTRL", "selfpull: " + str(out)[:180])
+    return {"ok": True, "pulled": out}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -579,20 +793,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        import urllib.request
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
-            try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+        return _perform_selfpull()
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         f = p.get("file", "")
