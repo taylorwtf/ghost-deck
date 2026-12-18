@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RF SITUATIONAL DECK</title>
 <style>
+@font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
 
 /* ==== TAYLOR.WTF NEXT-GEN RF HARDWARE INSTRUMENT (V1.0 / ZERO GRADIENTS / CHROME 56 SAFE) ==== */
 /* True Black #000000 | Chassis #05080F | Recessed Well #080C17 | Milled Surface #0E1320 | Elevated #161C2C */
@@ -357,7 +359,7 @@ body.sleep .pulse{animation:none}
  opacity:0;animation:bootSnapIn .36s cubic-bezier(.16,1,.3,1) .34s forwards}
 .op-b-top{font-size:9px;letter-spacing:1.6px;color:#8c98b0;margin-bottom:4px}
 .op-b-val{font-size:12px;font-weight:700;letter-spacing:1.3px;color:#2dccd3}
-#bootHero .brand-title{font-size:74px;font-weight:900;letter-spacing:.26em;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
+#bootHero .brand-title{font-size:74px;font-weight:900;letter-spacing:.08em;transform-origin:left center;color:#ffffff;line-height:1;display:inline-flex;align-items:baseline;
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
 #bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
@@ -391,7 +393,7 @@ body.sleep .pulse{animation:none}
 @keyframes logoLock{0%{opacity:0;transform:scale(.92)}60%{opacity:1;border-color:#2dccd3}100%{opacity:1;transform:scale(1);border-color:#222c40}}
 @keyframes laserCut{0%{transform:scaleX(0);opacity:1}55%{transform:scaleX(1);opacity:1}100%{transform:scaleX(1);opacity:0}}
 @keyframes logoImgIn{0%{opacity:0;transform:scale(.96)}100%{opacity:1;transform:scale(1)}}
-@keyframes trackLock{0%{letter-spacing:.26em}100%{letter-spacing:.08em}}
+@keyframes trackLock{0%{opacity:.85;transform:scaleX(1.06)}100%{opacity:1;transform:scaleX(1)}}
 @keyframes glyphLock{0%{opacity:0;transform:translateY(12px)}70%{opacity:1;color:#ffffff}100%{opacity:1;transform:translateY(0)}}
 
 /* Precision Hardware Ignition Actuator (zero outer halo, crisp machined keycap) */
@@ -753,7 +755,7 @@ body.sleep .pulse{animation:none}
   _authPromptOpen=true;
   var ov=document.createElement("div");
   ov.id="deckAuthOverlay";
-  ov.style.cssText="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
+  ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
    '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>'+
@@ -2382,6 +2384,16 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  requestAnimationFrame(drawOpRig);
 })();
+if(document.fonts&&document.fonts.ready&&typeof document.fonts.ready.then==="function"){
+ document.fonts.ready.then(function(){
+  try{
+   if(typeof M!=="undefined"&&M&&typeof render==="function")render();
+   if(typeof DW!=="undefined"&&DW&&typeof drawDW==="function")drawDW();
+   if(typeof M!=="undefined"&&M&&typeof drawFx2==="function")drawFx2();
+   if(typeof GN!=="undefined"&&GN&&typeof drawGraph==="function")drawGraph();
+  }catch(e){}
+ });
+}
 
 </script>
 </body>

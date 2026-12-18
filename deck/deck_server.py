@@ -1136,7 +1136,9 @@ class H(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
@@ -1375,7 +1377,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
-                self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
+                self._send(
+                    200,
+                    open(f"{DECK_DIR}/fonts/{name}", "rb").read(),
+                    "font/woff2",
+                    extra_headers={"Cache-Control": "public, max-age=86400, immutable"},
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
