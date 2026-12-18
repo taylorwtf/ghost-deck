@@ -1,4 +1,5 @@
 #!/bin/sh
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 _env_sh="${DECK_ENV_SH:-$(dirname "$0")/deck_env.sh}"
 if [ -f "$_env_sh" ]; then
   # shellcheck source=./deck_env.sh
