@@ -1111,25 +1111,27 @@ var ACTS=[
  ["selfpull","SELF-PULL","tablet fetches latest captures from i9"],
  ["export","EXPORT","snapshot CSV bundle + hash manifest"],
  ["reload_kiosk","RELOAD KIOSK","refresh the kiosk webview"],
- ["brightness","BRIGHTNESS +","raise screen brightness one step"],
- ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset"],
- ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
+ ["brightness","BRIGHTNESS +","raise screen brightness one step","step"],
+ ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset","cycle"],
+ ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard","toggle"],
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
-function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+function act(a,label,val){var body={action:a};if(val!==undefined&&val!==null&&val!=="")body.value=val;
+ fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify(body)}).then(function(r){return r.json()}).then(function(d){
  toast(label+": "+(d.ok!==false?(d.msg||d.dir||"ok"):("ERR "+(d.err||"unknown"))));}).catch(function(e){toast(label+": network error "+e);});}
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  setTimeout(function(){el.style.display="none";},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'">'+ACTS[i][1]+'</span>'+
+  var dv=ACTS[i][3]?' data-val="'+ACTS[i][3]+'"':"";
+  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'"'+dv+'>'+ACTS[i][1]+'</span>'+
    '<div class="legend">'+ACTS[i][2]+'</div></div>';}
  $("actGrid").innerHTML=h;
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
-  if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent);};
+  if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent,t.getAttribute("data-val"));};
  $("btnExport").onclick=function(){act("export","EXPORT");};}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+

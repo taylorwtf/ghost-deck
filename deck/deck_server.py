@@ -10,6 +10,11 @@ from urllib.parse import parse_qs, urlparse
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+CPU_GOV_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+CPU_GOV_GLOB = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+BACKLIGHT_DIR = "/sys/class/leds/lcd-backlight"
+GUARD_SCRIPT = "/data/adb/modules/tb-x704v-edge/guard.sh"
+GOVERNOR_PRESETS = ("powersave", "interactive", "performance")
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -474,6 +479,22 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+def _pid_running(pid_str):
+    if not pid_str or not str(pid_str).strip().isdigit():
+        return False
+    pid = int(str(pid_str).strip())
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -493,27 +514,79 @@ def do_action(p, auth_token=None):
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
+        if g is None or g == "cycle":
+            cur = rd(CPU_GOV_PATH)
+            if cur in GOVERNOR_PRESETS:
+                g = GOVERNOR_PRESETS[(GOVERNOR_PRESETS.index(cur) + 1) % len(GOVERNOR_PRESETS)]
+            else:
+                g = GOVERNOR_PRESETS[0]
+        elif g not in GOVERNOR_PRESETS:
+            return {"ok": False, "err": "invalid governor"}
+        try:
+            for c in glob.glob(CPU_GOV_GLOB):
+                with open(c, "w") as f:
+                    f.write(g)
+        except OSError as e:
+            return {"ok": False, "err": str(e)}
         evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        return {"ok": True, "gov": g, "msg": f"governor -> {g}"}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
+        mx_raw = rd(f"{BACKLIGHT_DIR}/max_brightness", "255")
+        try:
+            mx = int(mx_raw)
+        except (TypeError, ValueError):
+            mx = 255
+        if mx < 10:
+            mx = 255
+        raw = p.get("value")
+        if raw is None or raw == "step":
+            cur_raw = rd(f"{BACKLIGHT_DIR}/brightness")
+            try:
+                cur = int(cur_raw)
+            except (TypeError, ValueError):
+                v = max(10, min(mx, 128))
+            else:
+                if cur >= mx:
+                    v = 10
+                else:
+                    step = max(1, mx // 5)
+                    v = max(10, min(mx, cur + step))
+        else:
+            if isinstance(raw, bool):
+                return {"ok": False, "err": "invalid brightness"}
+            try:
+                v = int(raw)
+            except (TypeError, ValueError):
+                return {"ok": False, "err": "invalid brightness"}
+            v = max(10, min(mx, v))
+        try:
+            with open(f"{BACKLIGHT_DIR}/brightness", "w") as f:
+                f.write(str(v))
+        except OSError as e:
+            return {"ok": False, "err": str(e)}
         evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        return {"ok": True, "v": v, "msg": f"brightness {v}/{mx}"}
     if a == "guard_toggle":
+        val = p.get("value")
+        if val not in (None, "toggle", "on", "off"):
+            return {"ok": False, "err": "invalid guard_toggle value"}
         pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        pid = (rd(pidf) or "").strip()
+        running = _pid_running(pid)
+        target = ("off" if running else "on") if val in (None, "toggle") else val
+        if target == "off":
+            if running:
+                subprocess.run(["kill", pid])
+            with open(pidf, "w") as f:
+                f.write("")
+            with open(f"{SENT}/guard.state", "w") as f:
+                f.write("off 0 now")
+            evt("CTRL", "guard OFF")
+            return {"ok": True, "guard": "off", "msg": "guard OFF"}
+        if not running:
+            subprocess.run(["sh", GUARD_SCRIPT], start_new_session=True)
+        evt("CTRL", "guard ON")
+        return {"ok": True, "guard": "on", "msg": "guard ON"}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
