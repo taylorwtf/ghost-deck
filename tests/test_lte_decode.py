@@ -1,14 +1,14 @@
-#!/usr/bin/env python3
-"""Regression tests for deck/lte_decode.py optimizations:
+"""Tests for deck/lte_decode.py:
+- 3GPP TS 36.331 UPER decoding, versioned 0xB0C0 channel dispatch, 0xB0CB parsing, per-cell MIB tracking
 - Cached and reset ASN.1 RRC decoder instances in _adec()
 - Batched SIB1 SQLite inserts in decode_once()
 - Bounded collections.deque(maxlen=6000) for phy_samples
 - Chunked 65,536-byte SHA-256 streaming for ring_manifest
 """
 
-import collections
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -20,28 +20,396 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DECK_DIR = os.path.join(REPO_ROOT, "deck")
-sys.path.insert(0, DECK_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
-import lte_decode  # noqa: E402
+from deck import lte_decode
+
+# Real 3GPP TS 36.331 UPER test vectors (verified against pycrate_asn1dir.RRCLTE):
+# MIB1: dl-Bandwidth=n25, phich-Duration=normal, phich-Resource=oneSixth, sfn=0x55
+VEC_MIB_N25 = bytes.fromhex("415400")
+# MIB2: dl-Bandwidth=n50, phich-Duration=normal, phich-Resource=half, sfn=0x2a
+VEC_MIB_N50 = bytes.fromhex("64a800")
+# SIB1: MCC 310, MNC 410, TAC 0x1234, cellIdentity 0x0123456, band 7
+VEC_SIB1 = bytes.fromhex("404c42821123401234568186010518")
+# SI: SystemInformation-r8 carrying SIB3
+VEC_SI_SIB3 = bytes.fromhex("000440a20d4a40")
+# PCCH: empty Paging (1 byte)
+VEC_PCCH_EMPTY = bytes.fromhex("00")
+# PCCH: Paging with 1 S-TMSI record (mmec=0x12, m-TMSI=0x3456789a, cn-Domain=ps)
+VEC_PCCH_1REC = bytes.fromhex("400123456789a0")
+
+
+def _has_pycrate():
+    try:
+        from pycrate_asn1dir import RRCLTE  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _pack_dlf_record(log_type, body, qc_ts_raw=0x0010000000000000):
+    ln = 12 + len(body)
+    return struct.pack("<HHQ", ln, log_type, qc_ts_raw) + body
+
+
+def _pack_b0c0_body(ev, phy, freq, sfn, chtype, msg, sib_mask=None):
+    if ev >= 25:
+        base = struct.pack("<BBBHBH", ev, 15, 0, 15, 0, phy)
+    else:
+        base = struct.pack("<BBBBH", ev, 12, 0, 0, phy)
+    fmt = "H" if ev < 8 else "I"
+    if sib_mask is None:
+        ext = struct.pack("<" + fmt + "HBH", freq, sfn, chtype, len(msg))
+    else:
+        ext = struct.pack("<" + fmt + "HBIH", freq, sfn, chtype, sib_mask, len(msg))
+    return base + ext + msg
+
+
+def _load_qcsuper_log_types():
+    path = os.path.join(
+        REPO_ROOT, "deck", "lte", "qcsuper", "src", "qcsuper", "protocol", "log_types.py"
+    )
+    spec = importlib.util.spec_from_file_location("qcsuper_log_types", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestChannelDispatchAndParsing(unittest.TestCase):
+    def test_parse_ext_returns_ext_header_ver_across_versions(self):
+        # v0 (16-bit freq, no SIB mask)
+        b_v0 = _pack_b0c0_body(0, 208, 2000, 100, 1, VEC_MIB_N25)
+        self.assertEqual(lte_decode.parse_ext(b_v0), (0, 208, 2000, 100, 1, VEC_MIB_N25))
+
+        # v9 (32-bit freq, with 4-byte SIB mask)
+        b_v9 = _pack_b0c0_body(9, 208, 66786, 200, 9, VEC_SIB1, sib_mask=0x00000001)
+        self.assertEqual(lte_decode.parse_ext(b_v9), (9, 208, 66786, 200, 9, VEC_SIB1))
+
+        # v14 (32-bit freq, 1-byte PCCH payload)
+        b_v14 = _pack_b0c0_body(14, 367, 1850, 50, 5, VEC_PCCH_EMPTY)
+        self.assertEqual(
+            lte_decode.parse_ext(b_v14), (14, 367, 1850, 50, 5, VEC_PCCH_EMPTY)
+        )
+
+        # v19 (32-bit freq)
+        b_v19 = _pack_b0c0_body(19, 367, 1850, 51, 3, VEC_SIB1)
+        self.assertEqual(lte_decode.parse_ext(b_v19), (19, 367, 1850, 51, 3, VEC_SIB1))
+
+        # v25 (8-byte base header with nc_rel)
+        b_v25 = _pack_b0c0_body(25, 400, 66786, 12, 2, VEC_SIB1)
+        self.assertEqual(lte_decode.parse_ext(b_v25), (25, 400, 66786, 12, 2, VEC_SIB1))
+
+        # v26+ (8-byte base header with nc_rel)
+        b_v26 = _pack_b0c0_body(26, 401, 66786, 13, 7, VEC_PCCH_1REC)
+        self.assertEqual(
+            lte_decode.parse_ext(b_v26), (26, 401, 66786, 13, 7, VEC_PCCH_1REC)
+        )
+
+    def test_resolve_channel_matches_qcsuper_pcap_dump(self):
+        lt = _load_qcsuper_log_types()
+
+        def qcsuper_reference(ev, ch):
+            if ch in (254, 255):
+                return None
+            if lt.LTE_UL_DCCH_NB < ch <= lt.LTE_UL_DCCH_NB + 9:
+                ch -= 9
+            tbl = {
+                lt.LTE_BCCH_BCH_NB: "BCCH_BCH_NB",
+                lt.LTE_BCCH_DL_SCH_NB: "BCCH_DL_SCH_NB",
+                lt.LTE_PCCH_NB: "PCCH_NB",
+                lt.LTE_DL_CCCH_NB: "DL_CCCH_NB",
+                lt.LTE_DL_DCCH_NB: "DL_DCCH_NB",
+                lt.LTE_UL_CCCH_NB: "UL_CCCH_NB",
+                lt.LTE_UL_DCCH_NB: "UL_DCCH_NB",
+            }
+            tbl.update(
+                {
+                    lt.LTE_BCCH_BCH_v9: "BCCH_BCH",
+                    lt.LTE_BCCH_DL_SCH_v9: "BCCH_DL_SCH",
+                    lt.LTE_MCCH_v9: "MCCH",
+                    lt.LTE_PCCH_v9: "PCCH",
+                    lt.LTE_DL_CCCH_v9: "DL_CCCH",
+                    lt.LTE_DL_DCCH_v9: "DL_DCCH",
+                    lt.LTE_UL_CCCH_v9: "UL_CCCH",
+                    lt.LTE_UL_DCCH_v9: "UL_DCCH",
+                }
+            )
+            if ev in (14, 15, 16, 20, 24, 25):
+                tbl.update(
+                    {
+                        lt.LTE_BCCH_BCH_v14: "BCCH_BCH",
+                        lt.LTE_BCCH_DL_SCH_v14: "BCCH_DL_SCH",
+                        lt.LTE_MCCH_v14: "MCCH",
+                        lt.LTE_PCCH_v14: "PCCH",
+                        lt.LTE_DL_CCCH_v14: "DL_CCCH",
+                        lt.LTE_DL_DCCH_v14: "DL_DCCH",
+                        lt.LTE_UL_CCCH_v14: "UL_CCCH",
+                        lt.LTE_UL_DCCH_v14: "UL_DCCH",
+                    }
+                )
+            elif ev == 19 or ev >= 26:
+                tbl.update(
+                    {
+                        lt.LTE_BCCH_BCH_v19: "BCCH_BCH",
+                        lt.LTE_BCCH_DL_SCH_v19: "BCCH_DL_SCH",
+                        lt.LTE_MCCH_v19: "MCCH",
+                        lt.LTE_PCCH_v19: "PCCH",
+                        lt.LTE_DL_CCCH_v19: "DL_CCCH",
+                        lt.LTE_DL_DCCH_v19: "DL_DCCH",
+                        lt.LTE_UL_CCCH_v19: "UL_CCCH",
+                        lt.LTE_UL_DCCH_v19: "UL_DCCH",
+                    }
+                )
+            elif ev not in (9, 12):
+                tbl.update(
+                    {
+                        lt.LTE_BCCH_BCH_v0: "BCCH_BCH",
+                        lt.LTE_BCCH_DL_SCH_v0: "BCCH_DL_SCH",
+                        lt.LTE_MCCH_v0: "MCCH",
+                        lt.LTE_PCCH_v0: "PCCH",
+                        lt.LTE_DL_CCCH_v0: "DL_CCCH",
+                        lt.LTE_DL_DCCH_v0: "DL_DCCH",
+                        lt.LTE_UL_CCCH_v0: "UL_CCCH",
+                        lt.LTE_UL_DCCH_v0: "UL_DCCH",
+                    }
+                )
+            return tbl.get(ch)
+
+        for ev in (0, 2, 7, 8, 9, 12, 14, 15, 16, 19, 20, 24, 25, 26, 30):
+            for ch in range(256):
+                self.assertEqual(
+                    lte_decode.resolve_channel(ev, ch),
+                    qcsuper_reference(ev, ch),
+                    f"Mismatch for ext_header_ver={ev}, chtype={ch}",
+                )
+
+    def test_parse_pcch_v9_strips_valid_subheaders_and_skips_unknown(self):
+        # v1: <BBBHHHH (11B)
+        v1 = struct.pack("<BBBHHHH", 1, 12, 0, 208, 2000, 100, len(VEC_PCCH_1REC)) + VEC_PCCH_1REC
+        self.assertEqual(lte_decode.parse_pcch_v9(v1), VEC_PCCH_1REC)
+
+        # v2: <BBBHIHH (13B)
+        v2 = struct.pack("<BBBHIHH", 2, 12, 0, 208, 66786, 100, len(VEC_PCCH_EMPTY)) + VEC_PCCH_EMPTY
+        self.assertEqual(lte_decode.parse_pcch_v9(v2), VEC_PCCH_EMPTY)
+
+        # v9: <BBBHIHH (13B)
+        v9 = struct.pack("<BBBHIHH", 9, 12, 0, 208, 66786, 100, len(VEC_PCCH_1REC)) + VEC_PCCH_1REC
+        self.assertEqual(lte_decode.parse_pcch_v9(v9), VEC_PCCH_1REC)
+
+        # v9: 0xB0C0-style extended header
+        v9_ext = _pack_b0c0_body(9, 208, 66786, 100, 11, VEC_PCCH_1REC)
+        self.assertEqual(lte_decode.parse_pcch_v9(v9_ext), VEC_PCCH_1REC)
+
+        # Unrecognized versions must return None
+        bad_ver = struct.pack("<BBBHIHH", 99, 12, 0, 208, 2000, 100, len(VEC_PCCH_1REC)) + VEC_PCCH_1REC
+        self.assertIsNone(lte_decode.parse_pcch_v9(bad_ver))
+        self.assertIsNone(lte_decode.parse_pcch_v9(VEC_PCCH_1REC))
+        self.assertIsNone(lte_decode.parse_pcch_v9(b"\x00" * 20))
+
+    def test_unused_decode_sib_removed(self):
+        self.assertFalse(hasattr(lte_decode, "decode_sib"))
+
+    def test_ensure_pycrate_offline_no_network_calls(self):
+        import urllib.request
+
+        with mock.patch.object(
+            urllib.request, "urlopen", side_effect=AssertionError("network call forbidden")
+        ):
+            if _has_pycrate():
+                self.assertTrue(lte_decode.ensure_pycrate())
+            with mock.patch.dict(sys.modules, {"pycrate_asn1dir": None}):
+                self.assertFalse(lte_decode.ensure_pycrate())
+
+
+@unittest.skipUnless(_has_pycrate(), "pycrate_asn1dir.RRCLTE not installed")
+class TestUPERVectorsAndDecodeOnce(unittest.TestCase):
+    def setUp(self):
+        self._orig_rspec = lte_decode._rspec
+        self._orig_cache = dict(lte_decode._rrc_cache)
+        lte_decode._rspec = None
+        lte_decode._rrc_cache.clear()
+
+    def tearDown(self):
+        lte_decode._rspec = self._orig_rspec
+        lte_decode._rrc_cache.clear()
+        lte_decode._rrc_cache.update(self._orig_cache)
+
+    def test_uper_mib_sib1_si_pcch_vectors(self):
+        # MIB n25
+        m1 = lte_decode._adec("BCCH_BCH_Message", VEC_MIB_N25)
+        self.assertIsNotNone(m1)
+        fp1 = lte_decode.mib_facts(m1)
+        self.assertEqual(fp1["dl_bw"], "n25")
+        self.assertEqual(fp1["phich"], "oneSixth")
+
+        # MIB n50
+        m2 = lte_decode._adec("BCCH_BCH_Message", VEC_MIB_N50)
+        self.assertIsNotNone(m2)
+        fp2 = lte_decode.mib_facts(m2)
+        self.assertEqual(fp2["dl_bw"], "n50")
+        self.assertEqual(fp2["phich"], "half")
+
+        # SIB1
+        s1 = lte_decode._adec("BCCH_DL_SCH_Message", VEC_SIB1)
+        self.assertIsNotNone(s1)
+        self.assertEqual(s1["message"][0], "c1")
+        self.assertEqual(s1["message"][1][0], "systemInformationBlockType1")
+        s1_body = s1["message"][1][1]
+        self.assertEqual(s1_body["freqBandIndicator"], 7)
+        self.assertEqual(s1_body["cellAccessRelatedInfo"]["trackingAreaCode"], (0x1234, 16))
+        self.assertEqual(s1_body["cellAccessRelatedInfo"]["cellIdentity"], (0x0123456, 28))
+
+        # SI (SIB3)
+        si = lte_decode._adec("BCCH_DL_SCH_Message", VEC_SI_SIB3)
+        self.assertIsNotNone(si)
+        self.assertEqual(si["message"][1][0], "systemInformation")
+
+        # PCCH empty and 1-record
+        p0 = lte_decode._adec("PCCH_Message", VEC_PCCH_EMPTY)
+        self.assertIsNotNone(p0)
+        self.assertEqual(lte_decode.page_count(p0), 0)
+
+        p1 = lte_decode._adec("PCCH_Message", VEC_PCCH_1REC)
+        self.assertIsNotNone(p1)
+        self.assertEqual(lte_decode.page_count(p1), 1)
+
+        # Offset 0 strictly: prepending 0xff (invalid dl-Bandwidth=7) must NOT
+        # silently probe offset 1 and decode the shifted MIB or SIB1.
+        self.assertIsNone(lte_decode._adec("BCCH_BCH_Message", b"\xff" + VEC_MIB_N25))
+        shifted_sib1 = lte_decode._adec("BCCH_DL_SCH_Message", b"\xff" + VEC_SIB1)
+        self.assertNotEqual(
+            (shifted_sib1 or {}).get("message", (None,))[0], "c1"
+        )
+
+    def test_decode_once_dispatches_by_channel_and_keys_mib_per_cell(self):
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir)
+            dlf_path = os.path.join(ring_dir, "0001.dlf")
+
+            # Construct multi-cell DLF:
+            # - Cell 208:2000: v14 BCCH_BCH (MIB n25), v14 BCCH_DL_SCH (SIB1),
+            #   v14 PCCH (1 rec), ignored chtype 254 & 255
+            # - Cell 367:1850: v19 BCCH_BCH (MIB n50), v19 BCCH_DL_SCH (SI SIB3)
+            # - 0xB0CB valid v1 PCCH (1 rec) + invalid v99 (skipped)
+            records = [
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(14, 208, 2000, 10, 1, VEC_MIB_N25),
+                ),
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(14, 208, 2000, 11, 2, VEC_SIB1),
+                ),
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(14, 208, 2000, 12, 5, VEC_PCCH_1REC),
+                ),
+                # Channel types 254 and 255 carrying valid MIB bytes must be skipped!
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(14, 999, 9999, 13, 254, VEC_MIB_N25),
+                ),
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(14, 998, 9998, 14, 255, VEC_MIB_N50),
+                ),
+                # Cell 367:1850 on v19
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(19, 367, 1850, 20, 1, VEC_MIB_N50),
+                ),
+                _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_b0c0_body(19, 367, 1850, 21, 3, VEC_SI_SIB3),
+                ),
+                # 0xB0CB valid v1 PCCH
+                _pack_dlf_record(
+                    lte_decode.LOG_PCCH_V9,
+                    struct.pack("<BBBHHHH", 1, 12, 0, 208, 2000, 30, len(VEC_PCCH_1REC))
+                    + VEC_PCCH_1REC,
+                ),
+                # 0xB0CB unrecognized version 99 (must be skipped)
+                _pack_dlf_record(
+                    lte_decode.LOG_PCCH_V9,
+                    struct.pack("<BBBHHHH", 99, 12, 0, 208, 2000, 31, len(VEC_PCCH_1REC))
+                    + VEC_PCCH_1REC,
+                ),
+            ]
+            with open(dlf_path, "wb") as f:
+                f.write(b"".join(records))
+
+            rfdb = os.path.join(td, "rf.db")
+            mib_f = os.path.join(td, "mib_obs.json")
+            page_f = os.path.join(td, "paging_obs.json")
+            cells_f = os.path.join(td, "decoded_cells.json")
+            state_f = os.path.join(td, "decode_state.json")
+            lte_state = os.path.join(td, "lte_state.json")
+
+            with mock.patch.multiple(
+                lte_decode,
+                RING=ring_dir,
+                RFDB=rfdb,
+                MIB_F=mib_f,
+                PAGE_F=page_f,
+                CELLS_F=cells_f,
+                STATE_F=state_f,
+                LTE_STATE=lte_state,
+            ):
+                lte_decode.decode_once()
+
+            # Verify mib_obs.json structure & per-cell keying
+            with open(mib_f) as f:
+                mob = json.load(f)
+            self.assertIn("ts", mob)
+            self.assertIn("last", mob)
+            self.assertIn("fps", mob)
+            self.assertIn("cells", mob)
+            # Only 2 real MIBs decoded (no false positives from SIB1/SI/PCCH/254/255)
+            self.assertEqual(len(mob["fps"]), 2)
+            self.assertEqual(set(mob["cells"].keys()), {"208:2000", "367:1850"})
+            self.assertEqual(mob["cells"]["208:2000"]["dl_bw"], "n25")
+            self.assertEqual(mob["cells"]["208:2000"]["phich"], "oneSixth")
+            self.assertEqual(mob["cells"]["367:1850"]["dl_bw"], "n50")
+            self.assertEqual(mob["cells"]["367:1850"]["phich"], "half")
+
+            # Verify decoded_cells.json attaches each MIB only to its matching cell
+            with open(cells_f) as f:
+                dcells = {(c["pci"], c["earfcn"]): c for c in json.load(f)}
+            self.assertEqual(set(dcells.keys()), {(208, 2000), (367, 1850)})
+            self.assertEqual(dcells[(208, 2000)]["mib"]["dl_bw"], "n25")
+            self.assertEqual(dcells[(367, 1850)]["mib"]["dl_bw"], "n50")
+
+            # Verify paging_obs.json counted 0xB0C0 PCCH + valid 0xB0CB (2 pages, 2 recs)
+            with open(page_f) as f:
+                pob = json.load(f)
+            self.assertEqual(pob["pages"], 2)
+            self.assertEqual(pob["recs"], 2)
+
+            # Verify SQLite mib table has exactly 2 rows
+            con = sqlite3.connect(rfdb)
+            mib_rows = con.execute("SELECT count(*) FROM mib").fetchone()[0]
+            con.close()
+            self.assertEqual(mib_rows, 2)
 
 
 class _FakeASN1Obj:
-    """Simulates a pycrate ASN.1 object with _val, from_aper(), get_val(), and reset_val()."""
+    """Simulates a pycrate ASN.1 object with _val, from_uper(), get_val(), and reset_val()."""
 
     def __init__(self, name, decoder_fn):
         self.name = name
         self._decoder_fn = decoder_fn
         self._val = None
         self.reset_calls = 0
-        self.from_aper_calls = 0
+        self.from_uper_calls = 0
 
     def reset_val(self):
         self.reset_calls += 1
         self._val = None
 
-    def from_aper(self, raw):
-        self.from_aper_calls += 1
+    def from_uper(self, raw):
+        self.from_uper_calls += 1
         self._decoder_fn(self, raw)
 
     def get_val(self):
@@ -52,11 +420,6 @@ class _FakeRRCSpec:
     def __init__(self, objects):
         for k, v in objects.items():
             setattr(self, k, v)
-
-
-def _pack_dlf_record(log_type, body, qc_time=0x1000000000):
-    ln = 12 + len(body)
-    return struct.pack("<HHQ", ln, log_type, qc_time) + body
 
 
 def _pack_rrc_ota_ext(phy, freq, sfn, chtype, msg, ev=1):
@@ -89,19 +452,20 @@ class TestAdecCachingAndReset(unittest.TestCase):
                 obj._val = {"payload": raw.decode("ascii")}
             else:
                 obj._val = {"stale": True}
-                raise ValueError("bad offset")
+                raise ValueError("bad payload")
 
         spec = _FakeRRCSpec({"BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", decode_ok)})
         lte_decode._rspec = spec
 
-        with mock.patch("lte_decode.copy.deepcopy", wraps=copy.deepcopy) as spy_deepcopy:
-            # First call fails at offset 0 (leaving partial state), succeeds at offset 1
-            res1 = lte_decode._adec("BCCH_DL_SCH_Message", b"\x00OK!one", maxoff=3)
-            res2 = lte_decode._adec("BCCH_DL_SCH_Message", b"\x00\x00OK!two", maxoff=3)
-            res3 = lte_decode._adec("BCCH_DL_SCH_Message", b"OK!three", maxoff=3)
+        with mock.patch.object(lte_decode.copy, "deepcopy", wraps=copy.deepcopy) as spy_deepcopy:
+            res_bad = lte_decode._adec("BCCH_DL_SCH_Message", b"\x00OK!one")
+            res1 = lte_decode._adec("BCCH_DL_SCH_Message", b"OK!one")
+            res2 = lte_decode._adec("BCCH_DL_SCH_Message", b"OK!two")
+            res3 = lte_decode._adec("BCCH_DL_SCH_Message", b"OK!three")
 
             self.assertEqual(spy_deepcopy.call_count, 1)
 
+        self.assertIsNone(res_bad)
         self.assertEqual(res1, {"payload": "OK!one"})
         self.assertEqual(res2, {"payload": "OK!two"})
         self.assertEqual(res3, {"payload": "OK!three"})
@@ -112,7 +476,7 @@ class TestAdecCachingAndReset(unittest.TestCase):
         # Original schema template was never mutated
         self.assertIsNone(spec.BCCH_DL_SCH_Message._val)
 
-    def test_adec_failed_offsets_do_not_leak_partial_state(self):
+    def test_adec_failed_decodes_do_not_leak_partial_state(self):
         seen_before_decode = []
 
         def decode_fn(obj, raw):
@@ -120,19 +484,19 @@ class TestAdecCachingAndReset(unittest.TestCase):
             if raw.startswith(b"BAD"):
                 # Mutate _val before raising, mimicking partial ASN.1 parse
                 obj._val = {"corrupted": "partial"}
-                raise RuntimeError("truncated APER")
+                raise RuntimeError("truncated UPER")
             if raw.startswith(b"GOOD"):
                 obj._val = {"message": {"ok": raw.decode("ascii")}}
 
         spec = _FakeRRCSpec({"PCCH_Message": _FakeASN1Obj("PCCH_Message", decode_fn)})
         lte_decode._rspec = spec
 
-        # Fails on all offsets
-        self.assertIsNone(lte_decode._adec("PCCH_Message", b"BAD1234", maxoff=3))
+        # Fails on malformed payload
+        self.assertIsNone(lte_decode._adec("PCCH_Message", b"BAD1234"))
         self.assertIsNone(lte_decode._rrc_cache["PCCH_Message"]._val)
 
-        # Next call succeeds at offset 1; every attempt must start with _val is None
-        res = lte_decode._adec("PCCH_Message", b"XGOOD99", maxoff=3)
+        # Next call succeeds; every attempt must start with _val is None
+        res = lte_decode._adec("PCCH_Message", b"GOOD99")
         self.assertEqual(res, {"message": {"ok": "GOOD99"}})
         self.assertTrue(all(v is None for v in seen_before_decode))
 
@@ -190,7 +554,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_batched_sib1_inserts_match_and_use_single_connection(self):
-        # Build a DLF file with 15 SIB1 RRC OTA packets
+        # Build a DLF file with 15 SIB1 RRC OTA packets (ev=1, chtype=2 => BCCH_DL_SCH)
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
         expected_rows = []
         with open(dlf_path, "wb") as fh:
@@ -198,7 +562,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 pci = 100 + i
                 earfcn = 5110 + i
                 msg = f"SIB1:{i:02d}".encode("ascii")
-                payload = _pack_rrc_ota_ext(pci, earfcn, i, lte_decode.CH_BCCH_DLSCH, msg)
+                payload = _pack_rrc_ota_ext(pci, earfcn, i, 2, msg)
                 fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
                 expected_rows.append((pci, earfcn, {
                     "cell_id": 1000 + i,
@@ -248,7 +612,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             connect_calls.append(args[0])
             return orig_connect(*args, **kwargs)
 
-        with mock.patch("lte_decode.sqlite3.connect", side_effect=counting_connect):
+        with mock.patch.object(lte_decode.sqlite3, "connect", side_effect=counting_connect):
             lte_decode.decode_once()
 
         # All tables (ring_manifest, sib1, cells) are flushed in a single WAL transaction per pass
@@ -268,7 +632,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
         with open(dlf_path, "wb") as fh:
             for i in range(3):
-                payload = _pack_rrc_ota_ext(10 + i, 5110, i, lte_decode.CH_BCCH_DLSCH, f"SIB1:{i}".encode())
+                payload = _pack_rrc_ota_ext(10 + i, 5110, i, 2, f"SIB1:{i}".encode())
                 fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
 
         calls = {"n": 0}
@@ -280,7 +644,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             return {"cell_id": calls["n"], "tac": 1, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}
 
         lte_decode._rspec = False
-        with mock.patch("lte_decode.dl_sch_facts", side_effect=flaky_dl_sch):
+        with mock.patch.object(lte_decode, "dl_sch_facts", side_effect=flaky_dl_sch):
             lte_decode.decode_once()
 
         # State file must not have been saved so next run replays cleanly
@@ -300,7 +664,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             for i in range(500):
                 q = (1000 + i) << 20
                 rssi = -110 + (i % 40)
-                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_ts_raw=q))
                 expected_pairs.append((lte_decode.qc_ts(q), rssi))
 
         lte_decode._rspec = False
@@ -331,7 +695,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             for i in range(7500):
                 q = (2000 + i) << 20
                 rssi = -120 + (i % 50)
-                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_ts_raw=q))
                 over_pairs.append((lte_decode.qc_ts(q), rssi))
 
         lte_decode.decode_once()
@@ -383,7 +747,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
         lte_decode._rspec = False
         full_data = bytearray()
-        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+        with mock.patch.object(lte_decode, "_sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
             for cycle in range(5):
                 with open(dlf_path, "ab") as fh:
                     fh.write(chunk)
@@ -413,7 +777,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85)) * 5
 
         lte_decode._rspec = False
-        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+        with mock.patch.object(lte_decode, "_sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
             # Cycle 1: initial write, streamed without _sha256_file
             with open(dlf_path, "wb") as fh:
                 fh.write(rec1)
@@ -463,16 +827,16 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         chunk2 = (
             _pack_dlf_record(
                 lte_decode.LOG_RRC_OTA,
-                _pack_rrc_ota_ext(10, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:1"),
+                _pack_rrc_ota_ext(10, 5110, 1, 2, b"SIB1:1"),
             )
             + _pack_dlf_record(
                 lte_decode.LOG_RRC_OTA,
-                _pack_rrc_ota_ext(11, 5110, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1:2"),
+                _pack_rrc_ota_ext(11, 5110, 2, 2, b"SIB1:2"),
             )
         )
 
         lte_decode._rspec = False
-        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+        with mock.patch.object(lte_decode, "_sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
             # Cycle 1 succeeds and populates _sha_cache
             with open(dlf_path, "wb") as fh:
                 fh.write(chunk1)
@@ -491,15 +855,16 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                     raise RuntimeError("boom mid-pass")
                 return {"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}
 
-            with mock.patch("lte_decode.dl_sch_facts", side_effect=flaky_dl_sch):
+            with mock.patch.object(lte_decode, "dl_sch_facts", side_effect=flaky_dl_sch):
                 lte_decode.decode_once()
 
             # Cached offset must remain at chunk1 length (uncorrupted)
             self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
 
             # Cycle 3 replays cleanly without calling _sha256_file
-            with mock.patch(
-                "lte_decode.dl_sch_facts",
+            with mock.patch.object(
+                lte_decode,
+                "dl_sch_facts",
                 return_value={"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]},
             ):
                 lte_decode.decode_once()
@@ -524,7 +889,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             fh.write(blob)
 
         lte_decode._rspec = False
-        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+        with mock.patch.object(lte_decode, "_sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 1)
 
@@ -593,19 +958,19 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
     def test_rrc_channel_dispatch_all_five_channels(self):
         dlf_path = os.path.join(self.ring_dir, "channels.dlf")
+        # ev=2 uses _CH_V0 channel IDs: 1=BCCH_BCH, 2=BCCH_DL_SCH, 4=PCCH, 5=DL_CCCH, 6=DL_DCCH
         records = [
-            _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_BCH, b"MIB_PKT", ev=2),
-            _pack_rrc_ota_ext(102, 2100, 2, lte_decode.CH_PCCH, b"PCCH_PKT", ev=2),
-            _pack_rrc_ota_ext(103, 2100, 3, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2),
-            _pack_rrc_ota_ext(104, 2100, 4, lte_decode.CH_CCCH, b"CCCH_PKT", ev=2),
-            _pack_rrc_ota_ext(105, 2100, 5, lte_decode.CH_DL_DCCH, b"DCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(101, 2100, 1, 1, b"MIB_PKT", ev=2),
+            _pack_rrc_ota_ext(102, 2100, 2, 4, b"PCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(103, 2100, 3, 2, b"SIB1_PKT", ev=2),
+            _pack_rrc_ota_ext(104, 2100, 4, 5, b"CCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(105, 2100, 5, 6, b"DCCH_PKT", ev=2),
         ]
         with open(dlf_path, "wb") as fh:
-            for payload in records:
-                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+            fh.writelines(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload) for payload in records)
 
         lte_decode._rspec = self._make_channel_spec()
-        with mock.patch("lte_decode._adec", wraps=lte_decode._adec) as spy_adec:
+        with mock.patch.object(lte_decode, "_adec", wraps=lte_decode._adec) as spy_adec:
             lte_decode.decode_once()
 
         called_classes = [c.args[0] for c in spy_adec.call_args_list]
@@ -614,13 +979,13 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             ["BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"],
         )
         for cls_name in ("BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"):
-            self.assertEqual(lte_decode._rrc_cache[cls_name].from_aper_calls, 1)
+            self.assertEqual(lte_decode._rrc_cache[cls_name].from_uper_calls, 1)
 
         with open(self.cells_f) as fh:
             cells = json.load(fh)
         by_pci = {c["pci"]: c for c in cells}
         self.assertEqual(set(by_pci.keys()), {101, 102, 103, 104, 105})
-        self.assertEqual(by_pci[104]["ch"], "CCCH")
+        self.assertEqual(by_pci[104]["ch"], "DL_CCCH")
         self.assertEqual(by_pci[105]["ch"], "DL_DCCH")
         self.assertEqual(by_pci[103]["cell_id"], 4242)
 
@@ -630,35 +995,34 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(state["mib_obs"], 1)
         self.assertEqual(state["paging_win"], 1)
 
-    def test_rrc_channel_fallback_for_ev0_and_unknown_chtype(self):
-        dlf_path = os.path.join(self.ring_dir, "fallback.dlf")
+    def test_rrc_channel_v0_and_unknown_chtype_strict_dispatch(self):
+        dlf_path = os.path.join(self.ring_dir, "strict.dlf")
         records = [
-            # ev == 0: must probe all classes even if chtype claims CCCH
-            _pack_rrc_ota_ext(201, 2200, 1, lte_decode.CH_CCCH, b"MIB_V0", ev=0),
-            _pack_rrc_ota_ext(202, 2200, 2, lte_decode.CH_CCCH, b"PCCH_V0", ev=0),
-            _pack_rrc_ota_ext(203, 2200, 3, lte_decode.CH_CCCH, b"SIB1_V0", ev=0),
-            # ev > 0 with unknown chtype (0x99): must probe all classes
+            # ev == 0 uses _CH_V0 strictly (1=BCCH_BCH, 4=PCCH, 2=BCCH_DL_SCH)
+            _pack_rrc_ota_ext(201, 2200, 1, 1, b"MIB_V0", ev=0),
+            _pack_rrc_ota_ext(202, 2200, 2, 4, b"PCCH_V0", ev=0),
+            _pack_rrc_ota_ext(203, 2200, 3, 2, b"SIB1_V0", ev=0),
+            # Unmapped chtype (0x99) and 254/255 must be skipped without blind probing
             _pack_rrc_ota_ext(204, 2200, 4, 0x99, b"MIB_UNK", ev=2),
-            _pack_rrc_ota_ext(205, 2200, 5, 0x99, b"PCCH_UNK", ev=2),
-            _pack_rrc_ota_ext(206, 2200, 6, 0x99, b"SIB1_UNK", ev=2),
+            _pack_rrc_ota_ext(205, 2200, 5, 254, b"PCCH_UNK", ev=2),
+            _pack_rrc_ota_ext(206, 2200, 6, 255, b"SIB1_UNK", ev=2),
         ]
         with open(dlf_path, "wb") as fh:
-            for payload in records:
-                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+            fh.writelines(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload) for payload in records)
 
         lte_decode._rspec = self._make_channel_spec()
         lte_decode.decode_once()
 
         with open(self.lte_state) as fh:
             state = json.load(fh)
-        self.assertEqual(state["rrc_logs_total"], 6)
-        self.assertEqual(state["mib_obs"], 2)
-        self.assertEqual(state["paging_win"], 2)
+        self.assertEqual(state["rrc_logs_total"], 3)
+        self.assertEqual(state["mib_obs"], 1)
+        self.assertEqual(state["paging_win"], 1)
 
         conn = sqlite3.connect(self.rfdb)
         sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
         conn.close()
-        self.assertEqual(sib1_pcis, [203, 206])
+        self.assertEqual(sib1_pcis, [203])
 
 
 if __name__ == "__main__":

@@ -44,11 +44,94 @@ def ha_push(entity, state, attrs):
         pass
 
 
+def normalize_mib_baseline(base):
+    mib = base.get("mib")
+    if not isinstance(mib, dict):
+        base["mib"] = {}
+        return base["mib"]
+    # Migrate/reset legacy flat fingerprint dict (e.g. {"dl_bw": ..., "phich": ...})
+    # to a per-cell "<pci>:<earfcn>" -> fingerprint map.
+    if any(k in mib for k in ("dl_bw", "phich", "part_earfcn", "sched_br", "siunchanged")) or any(
+        not isinstance(v, dict) for v in mib.values()
+    ):
+        base["mib"] = {}
+    return base["mib"]
+
+
+def check_mib_obs(mob, base, alerts, ts, db_path=None):
+    if not isinstance(mob, dict):
+        return False
+    mob_cells = mob.get("cells")
+    if not isinstance(mob_cells, dict):
+        if "cells" not in mob and isinstance(mob.get("last"), dict) and mob["last"]:
+            mob_cells = {"?:?": mob["last"]}
+        else:
+            return False
+    if not mob_cells:
+        return False
+    prev_mib = base.get("mib")
+    mib_base = normalize_mib_baseline(base)
+    dirty = prev_mib is not mib_base
+    for cell_key, fp in sorted(mob_cells.items()):
+        if not isinstance(fp, dict) or not fp:
+            continue
+        parts = str(cell_key).split(":", 1)
+        pci_s = parts[0]
+        earfcn_s = parts[1] if len(parts) > 1 else "?"
+        prev = mib_base.get(cell_key)
+        if prev is None:
+            mib_base[cell_key] = fp
+            dirty = True
+            alerts.append({
+                "ts": now(),
+                "sev": "INFO",
+                "rule": "MIB_BASELINE",
+                "key": "MIB:" + str(cell_key),
+                "pci": pci_s,
+                "earfcn": earfcn_s,
+                "data": "PCI %s EARFCN %s dl_bw %s phich %s partEARFCN %s" % (
+                    pci_s, earfcn_s,
+                    fp.get("dl_bw"), fp.get("phich"), fp.get("part_earfcn")),
+            })
+        elif prev != fp:
+            _d = {
+                "ts": now(),
+                "sev": "HIGH",
+                "rule": "CELL_RECONFIG",
+                "key": "MIB:" + str(cell_key),
+                "pci": pci_s,
+                "earfcn": earfcn_s,
+                "data": "PCI %s EARFCN %s MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                    pci_s, earfcn_s,
+                    prev.get("dl_bw"), fp.get("dl_bw"),
+                    prev.get("phich"), fp.get("phich"),
+                    prev.get("part_earfcn"), fp.get("part_earfcn")),
+            }
+            if fresh("CELL_RECONFIG", str(cell_key) + "|" + _d.get("data", "")):
+                alerts.append(_d)
+            try:
+                db2 = sqlite3.connect(db_path or DB, timeout=10)
+                db2.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,rule TEXT,data TEXT)")
+                db2.execute(
+                    "insert into events values(?,?,?,?)",
+                    (ts, "watchdog", "CELL_RECONFIG",
+                     json.dumps({"cell": cell_key, "pci": pci_s, "earfcn": earfcn_s,
+                                 "prev": prev, "fp": fp})),
+                )
+                db2.commit()
+                db2.close()
+            except Exception:
+                pass
+            mib_base[cell_key] = fp
+            dirty = True
+    return dirty
+
+
 def normalize_base(base):
-    """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
+    """Normalize baseline structure and migrate legacy list-formatted ssid_bss and flat mib entries."""
     dirty = False
     if not isinstance(base, dict):
-        return {"bssids": {}, "ssid_bss": {}}, True
+        return {"bssids": {}, "ssid_bss": {}, "mib": {}}, True
     if not isinstance(base.get("bssids"), dict):
         base["bssids"] = {}
         dirty = True
@@ -74,12 +157,19 @@ def normalize_base(base):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+    if "mib" in base:
+        orig_mib = base["mib"]
+        normalize_mib_baseline(base)
+        if base["mib"] is not orig_mib:
+            dirty = True
+    else:
+        base["mib"] = {}
     return base, dirty
 
 
 def load_base(path=None):
     target = BASE if path is None else path
-    base = {"bssids": {}, "ssid_bss": {}}
+    base = {"bssids": {}, "ssid_bss": {}, "mib": {}}
     loaded = False
     try:
         with open(target) as f:
@@ -94,7 +184,7 @@ def load_base(path=None):
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
-        base = {"bssids": {}, "ssid_bss": {}}
+        base = {"bssids": {}, "ssid_bss": {}, "mib": {}}
         alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         dirty = True
     try:
@@ -198,34 +288,10 @@ def run_cycle(base, alerts, dirty=False):
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
-            with open(MIB_OBS) as f:
-                mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
-                    dirty = True
+            with open(MIB_OBS) as mf:
+                mob = json.load(mf)
+            if check_mib_obs(mob, base, alerts, ts, db_path=DB):
+                dirty = True
         except Exception:
             pass
         # --- paging volume: attach/paging traffic evidence per window

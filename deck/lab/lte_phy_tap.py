@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         lab_runtime_path,
     )
 
-import lte_decode  # reuse qc_ts, parse_ext, CH_NAMES, LOG_PHY_SERING, LOG_RRC_OTA
+import lte_decode  # reuse qc_ts, parse_ext, resolve_channel, LOG_PHY_SERING, LOG_RRC_OTA
 import trusted_io
 
 DIAG_LOG_F = 16
@@ -245,7 +245,7 @@ def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"
         pr = lte_decode.parse_ext(log_payload)
         if not pr:
             return None
-        phy, freq, sfn, chtype, body = pr
+        ev, phy, freq, sfn, chtype, body = pr
         return {
             "type": "rrc_ota_0xb0c0",
             "log_code": "0xB0C0",
@@ -256,7 +256,7 @@ def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"
             "earfcn": freq,
             "sfn": sfn,
             "chtype": chtype,
-            "ch": lte_decode.CH_NAMES.get(chtype, hex(chtype)),
+            "ch": lte_decode.resolve_channel(ev, chtype) or hex(chtype),
             "msg_len": len(body),
             "msg_hex": body.hex(),
         }

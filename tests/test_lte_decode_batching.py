@@ -126,35 +126,49 @@ class TestLteDecodeBatching(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _write_multi_file_dlfs(self):
+    def _write_multi_file_dlfs(self, mod=lte_decode):
         file1 = os.path.join(self.ring_dir, "0001.dlf")
         file2 = os.path.join(self.ring_dir, "0002.dlf")
+        if hasattr(mod, "CH_BCCH_BCH"):
+            ch_bch = mod.CH_BCCH_BCH
+            ch_dlsch = mod.CH_BCCH_DLSCH
+            ch_pcch = mod.CH_PCCH
+            pcch_v9_body = b"PCCH_V9"
+        else:
+            # ev=2 uses _CH_V0 channel IDs (1=BCCH_BCH, 2=BCCH_DL_SCH, 4=PCCH)
+            # and 0xB0CB expects a recognized Qualcomm sub-header (v1) before the PDU.
+            ch_bch, ch_dlsch, ch_pcch = 1, 2, 4
+            pcch_v9_pdu = b"PCCH_V9"
+            pcch_v9_body = (
+                struct.pack("<BBBHHHH", 1, 10, 0, 101, 2100, 10, len(pcch_v9_pdu))
+                + pcch_v9_pdu
+            )
         p1 = b"".join([
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85)),
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-90)),
-            _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_V9"),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-85)),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-90)),
+            _dlf_packet(mod.LOG_PCCH_V9, pcch_v9_body),
             _dlf_packet(
-                lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(101, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+                mod.LOG_RRC_OTA,
+                _rrc_ota_body(101, 2100, 10, ch_bch, b"MIB_1"),
             ),
             _dlf_packet(
-                lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(101, 2100, 11, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+                mod.LOG_RRC_OTA,
+                _rrc_ota_body(101, 2100, 11, ch_dlsch, b"SIB1_1"),
             ),
         ])
         p2 = b"".join([
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82)),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-82)),
             _dlf_packet(
-                lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 12, lte_decode.CH_BCCH_BCH, b"MIB_2"),
+                mod.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 12, ch_bch, b"MIB_2"),
             ),
             _dlf_packet(
-                lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 13, lte_decode.CH_PCCH, b"PCCH_2"),
+                mod.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 13, ch_pcch, b"PCCH_2"),
             ),
             _dlf_packet(
-                lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 14, lte_decode.CH_BCCH_DLSCH, b"SIB1_2"),
+                mod.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 14, ch_dlsch, b"SIB1_2"),
             ),
         ])
         with open(file1, "wb") as f:
@@ -322,7 +336,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
     def test_ld_test_mirrors_batching_and_preserves_ring_path(self):
         self.assertEqual(ld_test.RING, "/root/deck/ld_test_ring")
-        self._write_multi_file_dlfs()
+        self._write_multi_file_dlfs(ld_test)
         connect_calls, spies, out, err = self._run_decode_with_spy(ld_test)
 
         self.assertEqual(err, "")
