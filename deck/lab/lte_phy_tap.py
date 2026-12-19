@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     )
 
 import lte_decode  # reuse qc_ts, parse_ext, resolve_channel, LOG_PHY_SERING, LOG_RRC_OTA
+import trusted_io
 
 DIAG_LOG_F = 16
 DIAG_MULTI_RADIO_CMD_F = 152
@@ -54,7 +55,7 @@ DEFAULT_TAP_PORT = 10000
 DEFAULT_OUT_DIR = str(lab_runtime_path("lte_phy_tap", "phy_tap"))
 DEFAULT_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap.lock"))
-DEFAULT_SIDECAR_FILE = "/data/local/tmp/rf_state.json"
+DEFAULT_SIDECAR_FILE = "/data/adb/edge-core/rf_state.json"
 DEFAULT_CAP_BYTES = 50 * 1024 * 1024          # 50 MB hard cap for lab JSONL store
 DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024      # 5 MB per JSONL rotation file
 DEFAULT_SILENCE_TIMEOUT_S = 15.0
@@ -337,11 +338,7 @@ class CappedJsonlWriter:
 
 
 def read_sim_state(sidecar_path=DEFAULT_SIDECAR_FILE):
-    try:
-        with open(sidecar_path, "r", encoding="utf-8") as f:
-            return json.load(f).get("sim", "UNKNOWN")
-    except Exception:
-        return "ABSENT"
+    return trusted_io.read_sim_state(sidecar_path, default="ABSENT")
 
 
 class LtePhyTapWorker:
