@@ -3166,6 +3166,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   OP_STATE.active=op;
   var nm=(op.name||"RECON01").toUpperCase();
   var bn=$("bootOpName");if(bn)bn.textContent=nm+" · "+(op.video?"LIVE FEED":"NEURAL RIG");
+  var bt=$("bootOpTag");if(bt)bt.textContent="OP // "+nm;
   var bs=$("bootOpStat");if(bs)bs.textContent=op.video?"OPTICAL SYNC · 24FPS":"STATIC LOCK";
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
