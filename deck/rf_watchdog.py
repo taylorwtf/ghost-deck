@@ -14,6 +14,7 @@ LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 CYCLE = 10
+EVIL_TWIN_RECENCY_S = 300
 _hb = 0
 
 ALERT_T = {}
@@ -160,14 +161,22 @@ def run_cycle(base, alerts, dirty=False):
                     ssid_map = {}
                     base["ssid_bss"][ssid] = ssid_map
                     dirty = True
-                for b2, m2 in ssid_map.items():
-                    if b2 != bssid and m2 is not None and mhz is not None and abs(m2 - mhz) <= 25:
-                        key = f"EVIL_TWIN:{ssid}:{bssid}"
+                if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
+                    for b2, m2 in ssid_map.items():
+                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                            continue
+                        b2_last = wifi_last.get(b2)
+                        if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                            continue
+                        b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
+                        key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
                         if not any(a.get("key") == key for a in alerts):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", _d.get("data", "")):
+                            if fresh("EVIL_TWIN", key):
                                 alerts.append(_d)
+                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                           (ts, "watchdog", "EVIL_TWIN", _d["data"]))
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True
