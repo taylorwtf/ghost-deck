@@ -3,7 +3,8 @@
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
-BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-$EDGE_CORE_DIR/boot-health.state}"
+STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
+BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
@@ -113,13 +114,120 @@ _s2_log() {
 }
 
 _s2_write_health() {
-  _s2h_phase="$1"
-  _s2h_status="$2"
-  _s2h_failures="$3"
-  _s2h_reason="$4"
+  _s2h_phase="${1:-unknown}"
+  _s2h_status="${2:-UNKNOWN}"
+  _s2h_failures="${3:-0}"
+  _s2h_reason="${4:-none}"
+  _s2h_uid="${5:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _s2h_file="${STAGE2_HEALTH_FILE:-}"
+
   if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
-    write_boot_health "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" || true
+    write_boot_health "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" "$_s2h_uid" "$_s2h_file"
+    return $?
   fi
+
+  case "$_s2h_failures" in
+    ''|*[!0-9]*) _s2h_failures=0 ;;
+  esac
+
+  if [ -z "$_s2h_file" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health: empty stage2 health path"
+    return 1
+  fi
+
+  _s2h_dir=$(dirname "$_s2h_file")
+  if [ ! -e "$_s2h_dir" ] && [ ! -L "$_s2h_dir" ]; then
+    mkdir -p "$_s2h_dir" 2>/dev/null && chmod 700 "$_s2h_dir" 2>/dev/null || true
+  fi
+
+  if [ -L "$_s2h_dir" ] || [ ! -d "$_s2h_dir" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): untrusted parent directory $_s2h_dir"
+    return 1
+  fi
+
+  _s2h_duid=$(stat -c '%u' "$_s2h_dir" 2>/dev/null) || _s2h_duid=$(stat -f '%u' "$_s2h_dir" 2>/dev/null) || {
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent uid"
+    return 1
+  }
+  case "$_s2h_duid" in
+    ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent uid"; return 1 ;;
+  esac
+  if [ "$_s2h_duid" != "$_s2h_uid" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): parent uid $_s2h_duid != $_s2h_uid"
+    return 1
+  fi
+
+  _s2h_dmode=$(stat -c '%a' "$_s2h_dir" 2>/dev/null) || _s2h_dmode=$(stat -f '%Lp' "$_s2h_dir" 2>/dev/null) || {
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent mode"
+    return 1
+  }
+  case "$_s2h_dmode" in
+    ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent mode"; return 1 ;;
+  esac
+  if [ $(( (0$_s2h_dmode) & 0022 )) -ne 0 ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
+    return 1
+  fi
+
+  _s2h_tmp="${_s2h_file}.tmp.$$"
+  for _s2h_f in "$_s2h_file" "$_s2h_tmp"; do
+    if [ -L "$_s2h_f" ]; then
+      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): symlink"
+      return 1
+    fi
+    if [ -e "$_s2h_f" ]; then
+      if [ ! -f "$_s2h_f" ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): not a regular file"
+        return 1
+      fi
+      _s2h_fuid=$(stat -c '%u' "$_s2h_f" 2>/dev/null) || _s2h_fuid=$(stat -f '%u' "$_s2h_f" 2>/dev/null) || {
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat uid"
+        return 1
+      }
+      case "$_s2h_fuid" in
+        ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid uid"; return 1 ;;
+      esac
+      if [ "$_s2h_fuid" != "$_s2h_uid" ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): uid $_s2h_fuid != $_s2h_uid"
+        return 1
+      fi
+      _s2h_fmode=$(stat -c '%a' "$_s2h_f" 2>/dev/null) || _s2h_fmode=$(stat -f '%Lp' "$_s2h_f" 2>/dev/null) || {
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat mode"
+        return 1
+      }
+      case "$_s2h_fmode" in
+        ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid mode"; return 1 ;;
+      esac
+      if [ $(( (0$_s2h_fmode) & 0022 )) -ne 0 ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): unsafe mode $_s2h_fmode"
+        return 1
+      fi
+    fi
+  done
+
+  _s2h_reason=$(printf '%s' "$_s2h_reason" | tr '\r\n' '  ')
+  [ -n "$_s2h_reason" ] || _s2h_reason="none"
+  _s2h_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
+
+  if ! (
+    umask 077
+    printf 'phase=%s\nstatus=%s\nconsecutive_failures=%s\nlast_error=%s\nupdated_utc=%s\n' \
+      "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" "$_s2h_ts" > "$_s2h_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_s2h_tmp" 2>/dev/null || true
+    stage2_kmsg_log "[STAGE2] ERROR failed to write stage2_health temp $_s2h_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_s2h_tmp" 2>/dev/null || true
+  if ! mv -f "$_s2h_tmp" "$_s2h_file" 2>/dev/null; then
+    rm -f "$_s2h_tmp" 2>/dev/null || true
+    stage2_kmsg_log "[STAGE2] ERROR failed to rename stage2_health temp $_s2h_tmp -> $_s2h_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  return 0
 }
 
 _s2_launch_py() {
@@ -239,7 +347,7 @@ stage2_main() {
 
     if [ "$_s2_cycle" -lt "$STAGE2_WAIT_MAX_CYCLES" ]; then
       _s2_log "[STAGE2] WARN: timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES, $STAGE2_WAIT_MAX_ATTEMPTS attempts); retrying in ${_s2_backoff}s"
-      _s2_write_health "stage2_wait_8400" "RETRYING" "$_s2_cycle" "timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES)"
+      _s2_write_health "stage2_wait_8400" "RETRYING" "$_s2_cycle" "timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES)" || true
       sleep "$_s2_backoff"
       _s2_backoff=$((_s2_backoff * 2))
       if [ "$_s2_backoff" -gt "$STAGE2_RETRY_BACKOFF_MAX" ]; then
@@ -252,25 +360,26 @@ stage2_main() {
   if [ "$_s2_ready" -ne 1 ]; then
     _s2_timeout_err="timed out waiting for :8400 after $STAGE2_WAIT_MAX_CYCLES cycle(s) x $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval)"
     _s2_log "[STAGE2] ERROR: $_s2_timeout_err; refusing chroot launches"
-    _s2_write_health "stage2_wait_8400" "DEGRADED" "$STAGE2_WAIT_MAX_CYCLES" "$_s2_timeout_err"
+    _s2_write_health "stage2_wait_8400" "DEGRADED" "$STAGE2_WAIT_MAX_CYCLES" "$_s2_timeout_err" || true
     return 1
   fi
 
   if [ "$_s2_lib_loaded" -ne 1 ]; then
     _s2_log "[STAGE2] ERROR: boot library unavailable ($DECK_BOOT_LIB); refusing chroot launches"
+    _s2_write_health "stage2_lib" "DEGRADED" 1 "boot library unavailable ($DECK_BOOT_LIB)" || true
     return 1
   fi
 
   if ! verify_chroot_paths "$CH" 0; then
     _s2_log "[STAGE2] ERROR: REFUSED chroot launch: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
-    _s2_write_health "stage2_trust" "DEGRADED" 1 "REFUSED chroot launch: ${TRUST_ERR:-untrusted chroot}"
+    _s2_write_health "stage2_trust" "DEGRADED" 1 "REFUSED chroot launch: ${TRUST_ERR:-untrusted chroot}" || true
     return 1
   fi
 
   for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
     if ! is_mounted "$_s2_req_mnt"; then
       _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
-      _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt"
+      _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt" || true
       return 1
     fi
   done
@@ -280,16 +389,42 @@ stage2_main() {
   fi
   rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
 
+  _s2_refused_count=0
+  _s2_refused_targets=""
+
   pkill -f hq_ftm 2>/dev/null
   if ! pgrep -f lte_watch.py >/dev/null; then
-    _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1
+    if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
+    fi
   else
     stage2_log "lte_watch already up"
   fi
-  pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1
-  pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1
-  pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
-  pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
+  if ! pgrep -f rf_collector >/dev/null; then
+    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
+    fi
+  fi
+  if ! pgrep -f rf_watchdog >/dev/null; then
+    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
+    fi
+  fi
+  if ! pgrep -f usb_pull >/dev/null; then
+    if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
+    fi
+  fi
+  if ! pgrep -f lte_decode >/dev/null; then
+    if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
+    fi
+  fi
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
@@ -297,10 +432,17 @@ stage2_main() {
     chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
   else
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
-  _s2_write_health "stage2_complete" "HEALTHY" 0 "none"
-  stage2_log "stage2 service complete"
+  if [ "$_s2_refused_count" -gt 0 ]; then
+    _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
+    stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"
+  else
+    _s2_write_health "stage2_complete" "HEALTHY" 0 "none" || true
+    stage2_log "stage2 service complete"
+  fi
   sync 2>/dev/null || true
 }
 
