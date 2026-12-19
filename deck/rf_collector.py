@@ -4,10 +4,15 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import trusted_io
+
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"
+SIDE = "/data/adb/edge-core/rf_state.json"
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -87,13 +92,13 @@ def wpa(cmd):
         out = []
         while True:
             try:
-                d = s.recv(4096)
+                d = s.recv(65536)
             except socket.timeout:
                 break
             if not d: break
             out.append(d.decode("utf-8", "replace"))
-            if len(d) < 4096: break
-        return "\n".join(out)
+            if len(d) < 65536: break
+        return "".join(out)
     except Exception as e:
         return "ERR " + str(e)
     finally:
@@ -187,6 +192,7 @@ def wifi_poll(db, oui, st):
                            (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
+                hist_add(db, "w:" + bssid, lvl, now)
             n += 1
         db.commit()
         st["wifi"] = "LIVE"
@@ -231,6 +237,7 @@ def wifi_poll(db, oui, st):
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
                        (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         n += 1
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
@@ -276,8 +283,8 @@ def lte_poll(db, st):
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        s = json.load(open(SIDE))
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
+        sim, cells = trusted_io.read_rf_state(SIDE)
+        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), sim, json.dumps(cells)))
         db.commit()
     except Exception:
         pass
@@ -318,23 +325,31 @@ def main():
     last_prune = 0.0
     while True:
         t0 = time.time()
-        if not os.path.exists(SOCK):
-            ensure_socks_mount()
-        st = {"ts": time.strftime("%FT%T%z")}
-        wifi_poll(db, oui, st)
-        usb_poll(db, st)
-        lte_poll(db, st)
-        if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-            prune_db(db, time.time())
-            last_prune = time.monotonic()
-        st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-        st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, OUT)
-        wpa("SCAN")
-        time.sleep(max(1, SCAN_S - (time.time() - t0)))
+        try:
+            if not os.path.exists(SOCK):
+                ensure_socks_mount()
+            st = {"ts": time.strftime("%FT%T%z")}
+            wifi_poll(db, oui, st)
+            usb_poll(db, st)
+            lte_poll(db, st)
+            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+                prune_db(db, time.time())
+                last_prune = time.monotonic()
+            st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+            st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+            tmp = OUT + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, OUT)
+            wpa("SCAN")
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            log("loop error:", e)
+        finally:
+            time.sleep(max(1, SCAN_S - (time.time() - t0)))
 
 if __name__ == "__main__":
     main()
