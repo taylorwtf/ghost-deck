@@ -373,6 +373,36 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn("startFieldLoop()", self.tm_js)
         self.assertNotIn("fieldLoop()", self.tm_js)
 
+    def test_field_loop_dedup_and_visibility_guards(self):
+        self.assertIn(
+            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}",
+            self.field_js,
+        )
+        self.assertIn(
+            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}',
+            self.field_js,
+        )
+        self.assertIn(
+            'function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}',
+            self.field_js,
+        )
+        set_view_start = self.html.index("function setView(")
+        set_view_end = self.html.index("function connect(", set_view_start)
+        set_view_js = self.html[set_view_start:set_view_end]
+        self.assertIn('v!=="field"', set_view_js)
+        self.assertIn("stopFieldLoop()", set_view_js)
+
+        vis_match = re.search(
+            r'document\.addEventListener\("visibilitychange",[^\n]+\);',
+            self.html,
+        )
+        self.assertIsNotNone(vis_match, "visibilitychange listener not found")
+        vis_js = vis_match.group(0)
+        self.assertIn("document.hidden", vis_js)
+        self.assertIn("stopFieldLoop()", vis_js)
+        self.assertIn('VIEW==="field"', vis_js)
+        self.assertIn("startFieldLoop()", vis_js)
+
     def test_chrome_56_strict_es5_and_css_avoids_gap(self):
         # Check #v-field CSS block has no CSS gap property
         m_css = re.search(
@@ -711,6 +741,177 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertFalse(guard["res"])
             self.assertEqual(guard["FW"], guard["prevW"])
             self.assertEqual(guard["FH"], guard["prevH"])
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_field_loop_single_raf_across_40_tmset_hidden_and_view_switch(self):
+        page, errors = self._open_field_page()
+        try:
+            # Instrument requestAnimationFrame/cancelAnimationFrame to track queued fieldLoop callbacks
+            page.evaluate(
+                """() => {
+                    var origRaf = window.requestAnimationFrame.bind(window);
+                    var origCaf = window.cancelAnimationFrame.bind(window);
+                    window._rafState = {
+                        queued: {},
+                        maxQueued: 0,
+                        fieldRuns: 0,
+                        hidden: false
+                    };
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() { return window._rafState.hidden; }
+                    });
+                    // Cancel any pre-existing FRAF from initial load and restart under instrumentation
+                    stopFieldLoop();
+                    window.requestAnimationFrame = function(cb) {
+                        var id = origRaf(function(ts) {
+                            if (window._rafState.queued[id]) {
+                                delete window._rafState.queued[id];
+                            }
+                            if (cb === fieldLoop) {
+                                window._rafState.fieldRuns++;
+                            }
+                            cb(ts);
+                        });
+                        if (cb === fieldLoop) {
+                            window._rafState.queued[id] = true;
+                            var cnt = Object.keys(window._rafState.queued).length;
+                            if (cnt > window._rafState.maxQueued) {
+                                window._rafState.maxQueued = cnt;
+                            }
+                        }
+                        return id;
+                    };
+                    window.cancelAnimationFrame = function(id) {
+                        if (window._rafState.queued[id]) {
+                            delete window._rafState.queued[id];
+                        }
+                        return origCaf(id);
+                    };
+                    startFieldLoop();
+                }"""
+            )
+
+            # 1. Run 40 tmSet calls and verify at most 1 queued fieldLoop callback remains
+            after_tmset = page.evaluate(
+                """() => {
+                    for (var i = 1; i <= 40; i++) {
+                        tmSet(i * 6);
+                    }
+                    return {
+                        queued: Object.keys(window._rafState.queued).length,
+                        maxQueued: window._rafState.maxQueued,
+                        fraf: FRAF
+                    };
+                }"""
+            )
+            self.assertEqual(after_tmset["queued"], 1)
+            self.assertLessEqual(after_tmset["maxQueued"], 1)
+            self.assertNotEqual(after_tmset["fraf"], 0)
+
+            # 2. Direct fieldLoop() calls must cancel previous FRAF and never multiply chains
+            after_direct = page.evaluate(
+                """() => {
+                    for (var i = 0; i < 5; i++) {
+                        fieldLoop();
+                    }
+                    return {
+                        queued: Object.keys(window._rafState.queued).length,
+                        maxQueued: window._rafState.maxQueued,
+                        fraf: FRAF
+                    };
+                }"""
+            )
+            self.assertEqual(after_direct["queued"], 1)
+            self.assertLessEqual(after_direct["maxQueued"], 1)
+            self.assertNotEqual(after_direct["fraf"], 0)
+
+            # 3. Toggle document.hidden -> true and verify loop stops and stays stopped
+            hidden_state = page.evaluate(
+                """() => {
+                    window._rafState.hidden = true;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    window._rafState.fieldRuns = 0;
+                    tmSet(30);
+                    startFieldLoop();
+                    fieldLoop();
+                    return {
+                        queued: Object.keys(window._rafState.queued).length,
+                        fraf: FRAF,
+                        runs: window._rafState.fieldRuns
+                    };
+                }"""
+            )
+            self.assertEqual(hidden_state["queued"], 0)
+            self.assertEqual(hidden_state["fraf"], 0)
+            self.assertEqual(hidden_state["runs"], 0)
+            page.wait_for_timeout(120)
+            hidden_after_wait = page.evaluate(
+                """() => ({
+                    queued: Object.keys(window._rafState.queued).length,
+                    fraf: FRAF,
+                    runs: window._rafState.fieldRuns
+                })"""
+            )
+            self.assertEqual(hidden_after_wait["queued"], 0)
+            self.assertEqual(hidden_after_wait["fraf"], 0)
+            self.assertEqual(hidden_after_wait["runs"], 0)
+
+            # 4. Toggle document.hidden -> false and verify loop resumes cleanly
+            page.evaluate(
+                """() => {
+                    window._rafState.hidden = false;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }"""
+            )
+            page.wait_for_timeout(120)
+            resumed = page.evaluate(
+                """() => ({
+                    queued: Object.keys(window._rafState.queued).length,
+                    maxQueued: window._rafState.maxQueued,
+                    fraf: FRAF,
+                    runs: window._rafState.fieldRuns
+                })"""
+            )
+            self.assertEqual(resumed["queued"], 1)
+            self.assertLessEqual(resumed["maxQueued"], 1)
+            self.assertNotEqual(resumed["fraf"], 0)
+            self.assertGreaterEqual(resumed["runs"], 1)
+
+            # 5. Switch away via setView('hud') and verify loop cancels immediately
+            after_leave = page.evaluate(
+                """() => {
+                    setView('hud');
+                    window._rafState.fieldRuns = 0;
+                    return {
+                        queued: Object.keys(window._rafState.queued).length,
+                        fraf: FRAF
+                    };
+                }"""
+            )
+            self.assertEqual(after_leave["queued"], 0)
+            self.assertEqual(after_leave["fraf"], 0)
+            page.wait_for_timeout(100)
+            self.assertEqual(page.evaluate("window._rafState.fieldRuns"), 0)
+
+            # 6. Switch back via setView('field') and verify single chain resumes
+            page.evaluate("setView('field');")
+            page.wait_for_timeout(120)
+            after_return = page.evaluate(
+                """() => ({
+                    queued: Object.keys(window._rafState.queued).length,
+                    maxQueued: window._rafState.maxQueued,
+                    fraf: FRAF,
+                    runs: window._rafState.fieldRuns
+                })"""
+            )
+            self.assertEqual(after_return["queued"], 1)
+            self.assertLessEqual(after_return["maxQueued"], 1)
+            self.assertNotEqual(after_return["fraf"], 0)
+            self.assertGreaterEqual(after_return["runs"], 1)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

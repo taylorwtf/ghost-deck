@@ -220,7 +220,9 @@ class TestHudTerrainAndDomReconcile(unittest.TestCase):
                 if (this.canvas && this.canvas.id === "bootCanvas") {
                     ensureBoot().fills++;
                 } else if (this.canvas && this.canvas.id === "hudScopeC") {
-                    ensureHud().fills++;
+                    if (this.fillStyle === "#000000") {
+                        ensureHud().fills++;
+                    }
                 }
                 return origFill.apply(this, arguments);
             };
