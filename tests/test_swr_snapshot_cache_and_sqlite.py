@@ -144,11 +144,13 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
         deck_server.AUTH_TOKEN = self.token
         deck_server.evt = lambda *args, **kwargs: None
         deck_server.invalidate_s2_cache()
+        deck_server.reset_projection_cache()
 
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(deck_server, k, v)
         deck_server.invalidate_s2_cache()
+        deck_server.reset_projection_cache()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_warm_stale_callers_return_under_5ms_without_blocking_on_50ms_refresh(self):
@@ -417,6 +419,7 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
                 self.assertEqual(opens, closes, f"{name} leaked DB connection on success")
 
             # 2. Query error path for every handler
+            deck_server.reset_projection_cache()
             fail_execute = True
             for name, fn in direct_handlers:
                 before_opens = opens
