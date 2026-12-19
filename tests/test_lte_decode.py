@@ -24,24 +24,26 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 sys.path.insert(0, DECK_DIR)
 
 import lte_decode  # noqa: E402
+import ld_test  # noqa: E402
+import modem_log  # noqa: E402
 
 
 class _FakeASN1Obj:
-    """Simulates a pycrate ASN.1 object with _val, from_aper(), get_val(), and reset_val()."""
+    """Simulates a pycrate ASN.1 object with _val, from_uper(), get_val(), and reset_val()."""
 
     def __init__(self, name, decoder_fn):
         self.name = name
         self._decoder_fn = decoder_fn
         self._val = None
         self.reset_calls = 0
-        self.from_aper_calls = 0
+        self.from_uper_calls = 0
 
     def reset_val(self):
         self.reset_calls += 1
         self._val = None
 
-    def from_aper(self, raw):
-        self.from_aper_calls += 1
+    def from_uper(self, raw):
+        self.from_uper_calls += 1
         self._decoder_fn(self, raw)
 
     def get_val(self):
@@ -109,6 +111,7 @@ class TestAdecCachingAndReset(unittest.TestCase):
         # Cached object must have been reset after the last call (no lingering _val)
         cached = lte_decode._rrc_cache["BCCH_DL_SCH_Message"]
         self.assertIsNone(cached._val)
+        self.assertGreater(cached.from_uper_calls, 0)
         # Original schema template was never mutated
         self.assertIsNone(spec.BCCH_DL_SCH_Message._val)
 
@@ -120,7 +123,7 @@ class TestAdecCachingAndReset(unittest.TestCase):
             if raw.startswith(b"BAD"):
                 # Mutate _val before raising, mimicking partial ASN.1 parse
                 obj._val = {"corrupted": "partial"}
-                raise RuntimeError("truncated APER")
+                raise RuntimeError("truncated UPER")
             if raw.startswith(b"GOOD"):
                 obj._val = {"message": {"ok": raw.decode("ascii")}}
 
@@ -167,7 +170,9 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             "_rspec": lte_decode._rspec,
         }
         self._saved_cache = dict(lte_decode._rrc_cache)
+        self._saved_sha_cache = dict(lte_decode._sha_cache)
         lte_decode._rrc_cache.clear()
+        lte_decode._sha_cache.clear()
 
         lte_decode.RING = self.ring_dir
         lte_decode.RFDB = self.rfdb
@@ -184,6 +189,8 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             setattr(lte_decode, k, v)
         lte_decode._rrc_cache.clear()
         lte_decode._rrc_cache.update(self._saved_cache)
+        lte_decode._sha_cache.clear()
+        lte_decode._sha_cache.update(self._saved_sha_cache)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_batched_sib1_inserts_match_and_use_single_connection(self):
@@ -208,23 +215,27 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             if raw.startswith(b"SIB1:"):
                 idx = int(raw.split(b":")[1])
                 obj._val = {
-                    "message": {
-                        "c1": {
-                            "systemInformationBlockType1": {
-                                "criticalExtensions": {
-                                    "cellIdentity": 1000 + idx,
-                                    "trackingAreaCode": 200 + idx,
-                                    "cellAccessRelatedInfo": {
-                                        "plmn-Identity": {
-                                            "plmn-IdentityList": [
-                                                {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
-                                            ]
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (1000 + idx, 28),
+                                    "trackingAreaCode": (200 + idx, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            },
+                                            "cellReservedForOperatorUse": "notReserved",
                                         }
-                                    },
+                                    ],
                                 }
-                            }
-                        }
-                    }
+                            },
+                        ),
+                    )
                 }
             else:
                 raise ValueError("not sib1")
@@ -290,15 +301,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             self.assertEqual(rows, 0)
 
     def test_phy_samples_deque_slicing_matches_list_under_and_over_maxlen(self):
-        # Under maxlen (500 samples): identical to list slicing
+        # Under maxlen (500 samples) with non-zero 20-bit mantissa stepping by 1.25 ms (1 << 16)
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
         expected_pairs = []
+        base_q = 1000 << 20
         with open(dlf_path, "wb") as fh:
             for i in range(500):
-                q = (1000 + i) << 20
+                q = base_q + (i << 16)
                 rssi = -110 + (i % 40)
                 fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
-                expected_pairs.append((lte_decode.qc_ts(q), rssi))
+                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                expected_pairs.append((expected_ts, rssi))
 
         lte_decode._rspec = False
         lte_decode.decode_once()
@@ -311,9 +324,13 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         db_rows = conn.execute("SELECT ts, rssi FROM phy").fetchall()
         conn.close()
         self.assertEqual(len(db_rows), len(exp_db))
+        prev_ts = None
         for (ts, rssi), (ets, erssi) in zip(db_rows, exp_db):
             self.assertAlmostEqual(ts, ets, places=6)
             self.assertEqual(rssi, erssi)
+            if prev_ts is not None:
+                self.assertGreater(ts, prev_ts)
+            prev_ts = ts
 
         with open(self.phy_f) as fh:
             phy_json = json.load(fh)
@@ -321,15 +338,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(phy_json["last_rssi"], expected_pairs[-1][1])
         self.assertEqual(phy_json["vals"], exp_tail)
 
-        # Over maxlen (7500 new samples in a second file): bounded to last 6000
+        # Over maxlen (7500 new samples in a second file): bounded to last 6000, non-zero mantissa
         dlf_path2 = os.path.join(self.ring_dir, "0002.dlf")
         over_pairs = []
+        base_q2 = 2000 << 20
         with open(dlf_path2, "wb") as fh:
             for i in range(7500):
-                q = (2000 + i) << 20
+                q = base_q2 + (i << 16)
                 rssi = -120 + (i % 50)
                 fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
-                over_pairs.append((lte_decode.qc_ts(q), rssi))
+                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                over_pairs.append((expected_ts, rssi))
 
         lte_decode.decode_once()
 
@@ -371,6 +390,457 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         ).fetchone()
         conn.close()
         self.assertEqual(row, (dlf_name, len(blob), expected_sha))
+
+    def test_incremental_sha256_multi_cycle_appends_and_pruning(self):
+        dlf_name = "growing.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88))
+        chunk = rec * 20
+
+        lte_decode._rspec = False
+        full_data = bytearray()
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            for cycle in range(5):
+                with open(dlf_path, "ab") as fh:
+                    fh.write(chunk)
+                full_data.extend(chunk)
+                lte_decode.decode_once()
+
+                expected_sha = hashlib.sha256(full_data).hexdigest()[:32]
+                conn = sqlite3.connect(self.rfdb)
+                row = conn.execute(
+                    "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
+
+            self.assertEqual(spy_sha.call_count, 0)
+            self.assertIn(dlf_name, lte_decode._sha_cache)
+
+            # Removing the file from RING must prune its cache entry on the next pass
+            os.unlink(dlf_path)
+            lte_decode.decode_once()
+            self.assertNotIn(dlf_name, lte_decode._sha_cache)
+
+    def test_incremental_sha256_fallback_after_restart_and_inode_change(self):
+        dlf_name = "restart.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        rec1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-80)) * 5
+        rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85)) * 5
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            # Cycle 1: initial write, streamed without _sha256_file
+            with open(dlf_path, "wb") as fh:
+                fh.write(rec1)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 0)
+
+            # Simulate mid-file daemon restart: clear in-memory _sha_cache, append more data
+            lte_decode._sha_cache.clear()
+            with open(dlf_path, "ab") as fh:
+                fh.write(rec2)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 1)
+
+            expected_after_restart = hashlib.sha256(rec1 + rec2).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (len(rec1 + rec2), expected_after_restart))
+
+            # Seed cache with current state, then replace file with a new inode that is larger
+            rec3 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-92)) * 15
+            # Prime cache for current inode/offset first so mismatch is strictly due to inode change
+            st_now = os.stat(dlf_path)
+            lte_decode._sha_cache[dlf_name] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
+
+            tmp_new = dlf_path + ".new"
+            with open(tmp_new, "wb") as fh:
+                fh.write(rec3)
+            os.replace(tmp_new, dlf_path)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 2)
+
+            expected_after_replace = hashlib.sha256(rec3).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row2 = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row2, (len(rec3), expected_after_replace))
+
+    def test_incremental_sha256_mid_pass_exception_does_not_corrupt_cache(self):
+        dlf_name = "flaky.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        chunk1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84)) * 4
+        chunk2 = (
+            _pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(10, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:1"),
+            )
+            + _pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(11, 5110, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1:2"),
+            )
+        )
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            # Cycle 1 succeeds and populates _sha_cache
+            with open(dlf_path, "wb") as fh:
+                fh.write(chunk1)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 0)
+            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+
+            # Cycle 2 appends chunk2 and crashes mid-file
+            with open(dlf_path, "ab") as fh:
+                fh.write(chunk2)
+            calls = {"n": 0}
+
+            def flaky_dl_sch(msg):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("boom mid-pass")
+                return {"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}
+
+            with mock.patch("lte_decode.dl_sch_facts", side_effect=flaky_dl_sch):
+                lte_decode.decode_once()
+
+            # Cached offset must remain at chunk1 length (uncorrupted)
+            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+
+            # Cycle 3 replays cleanly without calling _sha256_file
+            with mock.patch(
+                "lte_decode.dl_sch_facts",
+                return_value={"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+            ):
+                lte_decode.decode_once()
+
+            self.assertEqual(spy_sha.call_count, 0)
+            expected_sha = hashlib.sha256(chunk1 + chunk2).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (len(chunk1 + chunk2), expected_sha))
+
+    def test_incremental_sha256_truncated_trailing_packet_falls_back(self):
+        dlf_name = "truncated.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        good_rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-86))
+        # Header claims ln=64 (52B body), but only 10B of body are present
+        trunc_rec = struct.pack("<HHQ", 64, lte_decode.LOG_PHY_SERING, 0x1000000000) + b"\x00" * 10
+        blob = good_rec + trunc_rec
+        with open(dlf_path, "wb") as fh:
+            fh.write(blob)
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 1)
+
+        expected_sha = hashlib.sha256(blob).hexdigest()[:32]
+        conn = sqlite3.connect(self.rfdb)
+        row = conn.execute(
+            "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, (len(blob), expected_sha))
+
+    def _make_channel_spec(self):
+        def dec_bch(obj, raw):
+            if raw.startswith(b"MIB"):
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        def dec_pcch(obj, raw):
+            if raw.startswith(b"PCCH"):
+                obj._val = {
+                    "message": {
+                        "c1": ("paging", {"paging-RecordList": [{"ue": 1}]})
+                    }
+                }
+            else:
+                raise ValueError("not pcch")
+
+        def dec_dlsch(obj, raw):
+            if raw.startswith(b"SIB1"):
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (4242, 28),
+                                    "trackingAreaCode": (77, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            },
+                                            "cellReservedForOperatorUse": "notReserved",
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not sib1")
+
+        return _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_dlsch),
+        })
+
+    def test_rrc_channel_dispatch_all_five_channels(self):
+        dlf_path = os.path.join(self.ring_dir, "channels.dlf")
+        records = [
+            _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_BCH, b"MIB_PKT", ev=2),
+            _pack_rrc_ota_ext(102, 2100, 2, lte_decode.CH_PCCH, b"PCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(103, 2100, 3, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2),
+            _pack_rrc_ota_ext(104, 2100, 4, lte_decode.CH_CCCH, b"CCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(105, 2100, 5, lte_decode.CH_DL_DCCH, b"DCCH_PKT", ev=2),
+        ]
+        with open(dlf_path, "wb") as fh:
+            for payload in records:
+                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        lte_decode._rspec = self._make_channel_spec()
+        with mock.patch("lte_decode._adec", wraps=lte_decode._adec) as spy_adec:
+            lte_decode.decode_once()
+
+        called_classes = [c.args[0] for c in spy_adec.call_args_list]
+        self.assertEqual(
+            called_classes,
+            ["BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"],
+        )
+        for cls_name in ("BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"):
+            self.assertEqual(lte_decode._rrc_cache[cls_name].from_uper_calls, 1)
+
+        with open(self.cells_f) as fh:
+            cells = json.load(fh)
+        by_pci = {c["pci"]: c for c in cells}
+        self.assertEqual(set(by_pci.keys()), {101, 102, 103, 104, 105})
+        self.assertEqual(by_pci[104]["ch"], "CCCH")
+        self.assertEqual(by_pci[105]["ch"], "DL_DCCH")
+        self.assertEqual(by_pci[103]["cell_id"], 4242)
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["rrc_logs_total"], 5)
+        self.assertEqual(state["mib_obs"], 1)
+        self.assertEqual(state["paging_win"], 1)
+
+    def test_rrc_channel_fallback_for_ev0_and_unknown_chtype(self):
+        dlf_path = os.path.join(self.ring_dir, "fallback.dlf")
+        records = [
+            # ev == 0: must probe all classes even if chtype claims CCCH
+            _pack_rrc_ota_ext(201, 2200, 1, lte_decode.CH_CCCH, b"MIB_V0", ev=0),
+            _pack_rrc_ota_ext(202, 2200, 2, lte_decode.CH_CCCH, b"PCCH_V0", ev=0),
+            _pack_rrc_ota_ext(203, 2200, 3, lte_decode.CH_CCCH, b"SIB1_V0", ev=0),
+            # ev > 0 with unknown chtype (0x99): must probe all classes
+            _pack_rrc_ota_ext(204, 2200, 4, 0x99, b"MIB_UNK", ev=2),
+            _pack_rrc_ota_ext(205, 2200, 5, 0x99, b"PCCH_UNK", ev=2),
+            _pack_rrc_ota_ext(206, 2200, 6, 0x99, b"SIB1_UNK", ev=2),
+        ]
+        with open(dlf_path, "wb") as fh:
+            for payload in records:
+                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        lte_decode._rspec = self._make_channel_spec()
+        lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["rrc_logs_total"], 6)
+        self.assertEqual(state["mib_obs"], 2)
+        self.assertEqual(state["paging_win"], 2)
+
+        conn = sqlite3.connect(self.rfdb)
+        sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
+        conn.close()
+        self.assertEqual(sib1_pcis, [203, 206])
+
+
+class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
+    def setUp(self):
+        self._orig_rspec = lte_decode._rspec
+        self._orig_cache = dict(lte_decode._rrc_cache)
+        lte_decode._rrc_cache.clear()
+
+    def tearDown(self):
+        lte_decode._rspec = self._orig_rspec
+        lte_decode._rrc_cache.clear()
+        lte_decode._rrc_cache.update(self._orig_cache)
+
+    def test_qc_ts_monotonic_across_20ms_boundary_and_mantissa_rollover(self):
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        prev = None
+        for step in range(64):
+            q = base_q + (step << 16)
+            ts = lte_decode.qc_ts(q)
+            expected = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+            self.assertAlmostEqual(ts, expected, delta=1e-6)
+            if prev is not None:
+                self.assertGreater(ts, prev)
+                self.assertAlmostEqual(ts - prev, 1.25e-3, delta=1e-6)
+            prev = ts
+
+        # Worst-case mantissa rollover: 0xFFFFF -> 0x100000 (19 ns true delta, sub-ULP in float64
+        # at Unix epoch; previously jumped backwards by -0.979999 s)
+        for q_before, q_after in (
+            (0xFFFFF, 0x100000),
+            (base_q | 0xFFFFF, (base_ticks + 1) << 20),
+        ):
+            t0 = lte_decode.qc_ts(q_before)
+            t1 = lte_decode.qc_ts(q_after)
+            self.assertGreaterEqual(t1, t0)
+            self.assertLess(t1 - t0, 1e-6)
+
+        # ld_test shares the exact same monotonic qc_ts implementation
+        self.assertAlmostEqual(
+            ld_test.qc_ts(base_q + (15 << 16)),
+            lte_decode.QC_EPOCH + ((base_q + (15 << 16)) >> 16) * 1.25e-3,
+            delta=1e-6,
+        )
+
+    def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
+        import io
+        qcsuper_src = os.path.join(DECK_DIR, "lte", "qcsuper", "src")
+        if qcsuper_src not in sys.path:
+            sys.path.insert(0, qcsuper_src)
+        from qcsuper.inputs.dlf_read import DlfReader
+
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        qs = [base_q + (i << 16) for i in range(20)] + [base_q | 0xFFFFF, (base_ticks + 1) << 20]
+        stream = b"".join(_pack_dlf_record(0xB112, b"\x00" * 4, qc_time=q) for q in qs)
+
+        reader = DlfReader(io.BytesIO(stream))
+        dispatched_ts = []
+        reader.dispatch_diag_log = lambda lt, data, hdr, ts: dispatched_ts.append(ts)
+        with self.assertRaises(SystemExit) as cm:
+            reader.read_loop()
+        self.assertEqual(cm.exception.code, 0)
+
+        self.assertEqual(len(dispatched_ts), len(qs))
+        for i in range(1, 20):
+            self.assertAlmostEqual(dispatched_ts[i] - dispatched_ts[i - 1], 1.25e-3, delta=1e-6)
+        self.assertGreaterEqual(dispatched_ts[-1], dispatched_ts[-2])
+        self.assertLess(dispatched_ts[-1] - dispatched_ts[-2], 1e-6)
+
+    def test_sib1_facts_and_dl_sch_facts_unwrap_pycrate_choice_tuples(self):
+        sib1_msg = {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1",
+                    {
+                        "cellAccessRelatedInfo": {
+                            "plmn-IdentityList": [
+                                {
+                                    "plmn-Identity": {"mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+                                    "cellReservedForOperatorUse": "notReserved",
+                                }
+                            ],
+                            "trackingAreaCode": (0x1A2B, 16),
+                            "cellIdentity": (0x0123456, 28),
+                        }
+                    },
+                ),
+            )
+        }
+        facts = lte_decode.sib1_facts(sib1_msg)
+        self.assertEqual(
+            facts,
+            {"cell_id": 0x0123456, "tac": 0x1A2B, "mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+        )
+
+        si_msg = {
+            "message": (
+                "c1",
+                (
+                    "systemInformation",
+                    {
+                        "criticalExtensions": (
+                            "systemInformation-r8",
+                            {
+                                "sib-TypeAndInfo": [
+                                    ("sib3", {"cellReselectionInfoCommon": {}}),
+                                    ("sib2", {"radioResourceConfigCommon": {}}),
+                                ]
+                            },
+                        )
+                    },
+                ),
+            )
+        }
+
+        def decode_dlsch(obj, raw):
+            if raw == b"SIB1_RAW":
+                obj._val = sib1_msg
+            elif raw == b"SI_RAW":
+                obj._val = si_msg
+            else:
+                raise ValueError("malformed UPER")
+
+        lte_decode._rspec = _FakeRRCSpec(
+            {"BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", decode_dlsch)}
+        )
+
+        self.assertEqual(
+            lte_decode.dl_sch_facts(b"SIB1_RAW"),
+            {"cell_id": 0x0123456, "tac": 0x1A2B, "mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+        )
+        self.assertEqual(lte_decode.dl_sch_facts(b"SI_RAW"), {"si_types": ["sib2", "sib3"]})
+        self.assertIsNone(lte_decode.dl_sch_facts(b"GARBAGE"))
+        self.assertIsNone(lte_decode.sib1_facts({"message": ("messageClassExtension", {})}))
+
+    def test_decode_sib_removed_from_lte_decode_and_ld_test(self):
+        self.assertFalse(hasattr(lte_decode, "decode_sib"))
+        self.assertFalse(hasattr(ld_test, "decode_sib"))
+
+    def test_modem_log_scan_ring_dirs_inherits_monotonic_qc_ts(self):
+        with tempfile.TemporaryDirectory() as td:
+            dlf_path = os.path.join(td, "0001.dlf")
+            base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+            base_q = base_ticks << 20
+            qs = [base_q + (step << 16) for step in range(14, 19)]
+            with open(dlf_path, "wb") as fh:
+                for idx, q in enumerate(qs):
+                    body = bytearray(24)
+                    body[modem_log.PHY_RSSI_OFF] = (-88 + idx) & 0xFF
+                    body[modem_log.PHY_RSSI2_OFF] = (-79 + idx) & 0xFF
+                    fh.write(_pack_dlf_record(modem_log.LOG_PHY_SERING, bytes(body), qc_time=q))
+
+            state = {}
+            with mock.patch.object(modem_log, "RING_DIRS", (td,)):
+                _, stats = modem_log.scan_ring_dirs(state)
+
+            self.assertIsNotNone(stats)
+            self.assertEqual(stats["n"], len(qs))
+            expected_last = lte_decode.QC_EPOCH + (qs[-1] >> 16) * 1.25e-3
+            self.assertAlmostEqual(stats["t_last"], expected_last, delta=1e-6)
 
 
 if __name__ == "__main__":
