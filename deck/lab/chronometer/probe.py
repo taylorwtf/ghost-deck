@@ -28,13 +28,21 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
         0,
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
+
+try:
+    from deck.lab.runtime import LabInstanceLock, RotatingJsonlWriter, lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import LabInstanceLock, RotatingJsonlWriter, lab_runtime_dir  # type: ignore
 
 from deck.lab.chronometer import (
     DEFAULT_CAPABILITIES_PATH,
@@ -62,12 +70,9 @@ from deck.lab.chronometer import (
 from deck.lab.chronometer.capabilities import run_capability_probe
 from deck.lab.chronometer.discipline import ClockDiscipliner
 from deck.lab.chronometer.io_utils import (
-    acquire_exclusive_lock,
-    append_jsonl_bounded,
     is_apply_enabled,
     is_opt_in_enabled,
     measure_self_rss_mb,
-    release_exclusive_lock,
     utc_iso,
     write_json_atomic,
 )
@@ -143,9 +148,9 @@ def _build_cycle_status(
 
 def run_chronometer(
     *,
-    out_dir: Path = DEFAULT_OUT_DIR,
-    gnss_status_path: Path = DEFAULT_GNSS_STATUS_PATH,
-    gnss_jsonl_path: Path = DEFAULT_GNSS_JSONL_PATH,
+    out_dir: Optional[Union[str, Path]] = None,
+    gnss_status_path: Optional[Union[str, Path]] = None,
+    gnss_jsonl_path: Optional[Union[str, Path]] = None,
     decode_state_path: Path = DEFAULT_DECODE_STATE_PATH,
     rtc_path: Path = DEFAULT_RTC_PATH,
     max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
@@ -162,7 +167,21 @@ def run_chronometer(
 ) -> Dict[str, Any]:
     """Run the isolated chronometer probe (single pass or continuous loop)."""
     env_map = os.environ if env is None else env
-    out_path = Path(out_dir)
+    out_path = (
+        Path(out_dir)
+        if out_dir is not None
+        else lab_runtime_dir("chronometer", env=env_map)
+    )
+    resolved_gnss_status = (
+        Path(gnss_status_path)
+        if gnss_status_path is not None
+        else lab_runtime_dir("gnss_probe", env=env_map) / DEFAULT_GNSS_STATUS_PATH.name
+    )
+    resolved_gnss_jsonl = (
+        Path(gnss_jsonl_path)
+        if gnss_jsonl_path is not None
+        else lab_runtime_dir("gnss_probe", env=env_map) / DEFAULT_GNSS_JSONL_PATH.name
+    )
     status_path = out_path / DEFAULT_STATUS_PATH.name
     jsonl_path = out_path / DEFAULT_JSONL_PATH.name
     caps_path = out_path / DEFAULT_CAPABILITIES_PATH.name
@@ -177,12 +196,13 @@ def run_chronometer(
         write_json_atomic(status_path, snap)
         return snap
 
-    # 2. Non-blocking flock lockfile guard
-    lock_fd = acquire_exclusive_lock(lock_path)
-    if lock_fd is None:
+    # 2. Non-blocking flock lockfile guard via shared LabInstanceLock
+    instance_lock = LabInstanceLock(lock_path)
+    lock_res = instance_lock.try_acquire()
+    if not lock_res.acquired:
         snap = _build_standby_status(
             STATE_STANDBY_LOCK_CONTENTION,
-            f"exclusive lock held on {lock_path}",
+            f"exclusive lock held on {lock_path} ({lock_res.reason})",
         )
         write_json_atomic(status_path, snap)
         return snap
@@ -190,6 +210,11 @@ def run_chronometer(
     ntp_server: Optional[LanNtpServer] = None
     stopper = stop_event or threading.Event()
     last_snapshot: Dict[str, Any] = {}
+    jsonl_writer = RotatingJsonlWriter(
+        jsonl_path,
+        max_file_bytes=jsonl_max_bytes,
+        backup_count=jsonl_max_backups,
+    )
 
     try:
         # 3. Startup non-destructive capability probe
@@ -198,12 +223,13 @@ def run_chronometer(
 
         # 4. Initialize fusion & discipline
         fusion = ChronometerFusion(
-            gnss_status_path=gnss_status_path,
-            gnss_jsonl_path=gnss_jsonl_path,
+            gnss_status_path=resolved_gnss_status,
+            gnss_jsonl_path=resolved_gnss_jsonl,
             decode_state_path=decode_state_path,
             rtc_path=rtc_path,
             max_gnss_age_s=max_gnss_age_s,
             max_decode_state_age_s=max_decode_state_age_s,
+            env=env_map,
         )
         discipliner = ClockDiscipliner(
             apply_enabled=is_apply_enabled(env_map),
@@ -256,12 +282,7 @@ def run_chronometer(
                 "ntp_queries_total": ntp_status.get("queries_total", 0),
                 "rss_mb": last_snapshot["rss_mb"],
             }
-            append_jsonl_bounded(
-                jsonl_path,
-                jsonl_record,
-                max_bytes=jsonl_max_bytes,
-                max_backups=jsonl_max_backups,
-            )
+            jsonl_writer.append(jsonl_record)
 
             iteration += 1
             if max_iterations is not None and iteration >= max_iterations:
@@ -272,7 +293,7 @@ def run_chronometer(
     finally:
         if ntp_server is not None:
             ntp_server.stop()
-        release_exclusive_lock(lock_fd)
+        instance_lock.release()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -282,20 +303,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=DEFAULT_OUT_DIR,
-        help="Output directory for status.json, capabilities.json, and chronometer_lab.jsonl.",
+        default=None,
+        help=(
+            f"Output directory for status.json, capabilities.json, and "
+            f"chronometer_lab.jsonl (default {DEFAULT_OUT_DIR}, honors DECK_LAB_RUNTIME_ROOT)."
+        ),
     )
     parser.add_argument(
         "--gnss-status",
         type=Path,
-        default=DEFAULT_GNSS_STATUS_PATH,
-        help="Path to gnss_probe out/status.json.",
+        default=None,
+        help=f"Path to gnss_probe status.json (default {DEFAULT_GNSS_STATUS_PATH}).",
     )
     parser.add_argument(
         "--gnss-jsonl",
         type=Path,
-        default=DEFAULT_GNSS_JSONL_PATH,
-        help="Path to gnss_probe out/gnss_lab.jsonl.",
+        default=None,
+        help=f"Path to gnss_probe gnss_lab.jsonl (default {DEFAULT_GNSS_JSONL_PATH}).",
     )
     parser.add_argument(
         "--decode-state",

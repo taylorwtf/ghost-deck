@@ -7,11 +7,20 @@ import errno
 import fcntl
 import json
 import os
-import shutil
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
+
+try:
+    from deck.lab.runtime import LabInstanceLock, RotatingJsonlWriter
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import LabInstanceLock, RotatingJsonlWriter  # type: ignore
 
 from . import (
     DEFAULT_JSONL_MAX_BACKUPS,
@@ -19,6 +28,9 @@ from . import (
     ENV_APPLY,
     ENV_OPT_IN,
 )
+
+_ACTIVE_LOCKS_GUARD = threading.Lock()
+_ACTIVE_LOCKS: Dict[int, LabInstanceLock] = {}
 
 
 def utc_iso(ts: Optional[float] = None) -> str:
@@ -86,38 +98,31 @@ def is_apply_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
 def acquire_exclusive_lock(lockfile_path: Union[str, Path]) -> Optional[int]:
     """Acquire a non-blocking exclusive ``flock`` on ``lockfile_path``.
 
-    Refuses symlinks via ``O_NOFOLLOW``. Returns open fd on success, or ``None``
-    on contention or unsafe path.
+    Delegates to ``deck.lab.runtime.LabInstanceLock`` (refuses symlinks via
+    ``O_NOFOLLOW``). Returns open fd on success, or ``None`` on contention or
+    unsafe path.
     """
-    path_str = str(lockfile_path)
-    parent = os.path.dirname(os.path.abspath(path_str))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    if os.path.islink(path_str):
+    lock = LabInstanceLock(lockfile_path)
+    res = lock.try_acquire()
+    if not res.acquired or lock._fd is None:
         return None
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(path_str, flags, 0o600)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    try:
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-    except OSError:
-        pass
+    fd = lock._fd
+    with _ACTIVE_LOCKS_GUARD:
+        _ACTIVE_LOCKS[fd] = lock
     return fd
 
 
 def release_exclusive_lock(fd: Optional[int]) -> None:
     """Release and close an exclusive lock file descriptor."""
     if fd is None:
+        return
+    if isinstance(fd, LabInstanceLock):
+        fd.release()
+        return
+    with _ACTIVE_LOCKS_GUARD:
+        lock = _ACTIVE_LOCKS.pop(fd, None)
+    if lock is not None:
+        lock.release()
         return
     try:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -155,11 +160,7 @@ def copy_truncate_rotate(
     max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
     max_backups: int = DEFAULT_JSONL_MAX_BACKUPS,
 ) -> bool:
-    """Copy-truncate ``path`` when its size reaches ``max_bytes``.
-
-    Preserves the file inode so active tail readers do not break, while bounding
-    total on-disk telemetry size.
-    """
+    """Rotate ``path`` via ``RotatingJsonlWriter`` when its size reaches ``max_bytes``."""
     path_str = str(path)
     if max_bytes <= 0:
         return False
@@ -170,36 +171,12 @@ def copy_truncate_rotate(
     if os.path.islink(path_str) or st.st_size < max_bytes:
         return False
 
-    if max_backups > 0:
-        oldest = f"{path_str}.{max_backups}"
-        if os.path.lexists(oldest):
-            try:
-                os.unlink(oldest)
-            except OSError:
-                pass
-        for idx in range(max_backups - 1, 0, -1):
-            src = f"{path_str}.{idx}"
-            dst = f"{path_str}.{idx + 1}"
-            if os.path.isfile(src) and not os.path.islink(src):
-                if os.path.lexists(dst):
-                    try:
-                        os.unlink(dst)
-                    except OSError:
-                        pass
-                os.replace(src, dst)
-        first = f"{path_str}.1"
-        if os.path.lexists(first):
-            try:
-                os.unlink(first)
-            except OSError:
-                pass
-        shutil.copyfile(path_str, first)
-        try:
-            os.chmod(first, 0o644)
-        except OSError:
-            pass
-
-    os.truncate(path_str, 0)
+    writer = RotatingJsonlWriter(
+        path_str,
+        max_file_bytes=max(256, int(max_bytes)),
+        backup_count=max(0, int(max_backups)),
+    )
+    writer._rotate()
     return True
 
 
@@ -209,18 +186,25 @@ def append_jsonl_bounded(
     max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
     max_backups: int = DEFAULT_JSONL_MAX_BACKUPS,
 ) -> bool:
-    """Append a JSONL record after enforcing copy-truncate rotation.
+    """Append a JSONL record via ``deck.lab.runtime.RotatingJsonlWriter``.
 
-    Returns True if a copy-truncate rotation occurred before appending.
+    Returns True if a rotation occurred before appending.
     """
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    rotated = copy_truncate_rotate(target, max_bytes=max_bytes, max_backups=max_backups)
-    line = json.dumps(record, sort_keys=True) + "\n"
-    with open(target, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
-    return rotated
+    writer = RotatingJsonlWriter(
+        path,
+        max_file_bytes=max_bytes,
+        backup_count=max_backups,
+    )
+    line_len = len(
+        (json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+    )
+    try:
+        current_size = os.path.getsize(writer.path)
+    except OSError:
+        current_size = 0
+    will_rotate = current_size > 0 and current_size + line_len > writer.segment_cap
+    writer.append(record)
+    return will_rotate
 
 
 def errno_name(code: Optional[int]) -> Optional[str]:
