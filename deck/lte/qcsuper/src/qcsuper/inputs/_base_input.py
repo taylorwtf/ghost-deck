@@ -10,6 +10,14 @@ from subprocess import run
 from shutil import which
 from struct import pack
 
+from ..modules._enable_log_mixin import (
+    EnableLogMixin,
+    LOG_CONFIG_RETRIEVE_ID_RANGES_OP,
+    LOG_CONFIG_SET_MASK_OP,
+    LOG_CONFIG_SUCCESS_S,
+    LOG_TYPE_NAMES,
+    build_log_mask,
+)
 from ..modules.cli import CommandLineInterface
 from ..protocol.messages import *
 
@@ -71,20 +79,33 @@ class BaseInput:
 
         self.deinitialization_lock = Lock()
 
+        self.modules_lock = Lock()
+
+        self.log_mask_lock = Lock()
+
+        # Session-level Diag log mask state owned centrally by BaseInput
+        self._log_type_to_mask_bitsize = None
+        self._active_log_masks = {}
+
+        # Thread identifier of _read_thread so remove_module() never blocks
+        # synchronously on send_recv() from inside the read loop.
+        self._read_thread_ident = None
+
     """
         add_module: Add a module to self.modules.
     """
 
     def add_module(self, module):
 
-        self.modules.append(module)
+        with self.modules_lock:
+            self.modules.append(module)
 
         # Call the "on_init" callback if the initial step where we initialize
         # all modules was already taken (because we're adding a module through
         # the interactive prompt)
 
         if self.modules_already_initialized:
-            self._init_single_module(module)
+            self._init_single_module(module, sync_log_masks=True)
 
     """
         Processing loop.
@@ -135,7 +156,8 @@ class BaseInput:
                 self.program_is_terminating = True
 
                 with self.deinitialization_lock:
-                    modules_remain = len(self.modules) > 0
+                    with self.modules_lock:
+                        modules_remain = len(self.modules) > 0
 
                 if not self.read_thread_did_shutdown and modules_remain:
                     Thread(target=self._deinit_modules, daemon=True).start()
@@ -155,6 +177,7 @@ class BaseInput:
 
     def _read_thread(self):
 
+        self._read_thread_ident = current_thread().ident
         try:
             self.read_loop()
 
@@ -162,6 +185,7 @@ class BaseInput:
             error(format_exc())
 
         finally:
+            self._read_thread_ident = None
             with self.shutdown_event:
                 self.read_thread_did_shutdown = True
 
@@ -170,15 +194,14 @@ class BaseInput:
     """
         _init_modules: if the current input is a Diag device to which we can
         send messages, send Diag commands to disable preexisting logging,
-        then call the "on_init" method for each module.
-        
+        then call the "on_init" method for each module and program the unioned
+        log masks in a single batched pass.
+
         Must be called in another thread than the main thread (which is reserved
         for reading on the Diag device).
     """
 
     def _init_modules(self):
-
-        self.modules_already_initialized = True
 
         try:
             if hasattr(self, 'send_request'):
@@ -196,8 +219,23 @@ class BaseInput:
                     accept_error=True,
                 )
 
-                for module in self.modules:
-                    self._init_single_module(module)
+                with self.modules_lock:
+                    initial_modules = list(self.modules)
+
+                cli_modules = []
+                for module in initial_modules:
+                    if isinstance(module, CommandLineInterface):
+                        cli_modules.append(module)
+                    else:
+                        self._init_single_module(module, sync_log_masks=False)
+
+                self.modules_already_initialized = True
+                self._sync_log_masks()
+
+                for module in cli_modules:
+                    self._init_single_module(module, sync_log_masks=False)
+            else:
+                self.modules_already_initialized = True
 
         except Exception:
             error(format_exc())
@@ -205,13 +243,15 @@ class BaseInput:
             with self.shutdown_event:
                 self.shutdown_event.notify()
 
-    def _init_single_module(self, module):
+    def _init_single_module(self, module, sync_log_masks=True):
 
         # Don't call "on_init" if the current input isn't a Diag device we
         # can send messages to
 
         if not hasattr(self, 'send_request'):
             return
+
+        init_failed = False
 
         if hasattr(module, 'on_init'):
             try:
@@ -220,6 +260,7 @@ class BaseInput:
                 module.on_init()
 
             except Exception:
+                init_failed = True
                 error(format_exc())
                 self.remove_module(module)
 
@@ -227,10 +268,151 @@ class BaseInput:
                 # Once "on_init" has been done running, deregister the module if it
                 # does not have asynchronous callbacks.
 
-                if not hasattr(module, 'on_log') and not hasattr(
-                    module, 'on_message'
+                if not init_failed and (
+                    not hasattr(module, 'on_log')
+                    and not hasattr(module, 'on_message')
                 ):
                     self.remove_module(module)
+
+        if (
+            sync_log_masks
+            and not init_failed
+            and isinstance(module, EnableLogMixin)
+        ):
+            with self.modules_lock:
+                still_registered = module in self.modules
+            if still_registered:
+                self._sync_log_masks()
+
+    def _retrieve_log_id_ranges(self):
+
+        opcode, payload = self.send_recv(
+            DIAG_LOG_CONFIG_F, pack('<3xI', LOG_CONFIG_RETRIEVE_ID_RANGES_OP)
+        )
+
+        header_spec = '<3xII'
+        operation, status = unpack_from(header_spec, payload)
+
+        assert operation == LOG_CONFIG_RETRIEVE_ID_RANGES_OP
+
+        if status != LOG_CONFIG_SUCCESS_S:
+            warning(
+                'Warning: log operation %d resulted in status %d'
+                % (operation, status)
+            )
+
+        log_masks = unpack_from('<16I', payload, calcsize(header_spec))
+
+        self._log_type_to_mask_bitsize = {
+            log_type: log_mask_bitsize
+            for log_type, log_mask_bitsize in enumerate(log_masks)
+            if log_mask_bitsize
+        }
+
+    def _compute_desired_log_masks(self, log_modules):
+
+        desired_masks = {}
+
+        if not log_modules:
+            for log_type, num_bits in self._log_type_to_mask_bitsize.items():
+                desired_masks[log_type] = build_log_mask(
+                    log_type, num_bits, allowed_codes=None, bit_value=0
+                )
+            return desired_masks
+
+        unrestricted = any(
+            getattr(module, 'limit_registered_logs', None) is None
+            for module in log_modules
+        )
+
+        if unrestricted:
+            allowed_codes = None
+        else:
+            allowed_codes = set()
+            for module in log_modules:
+                allowed_codes.update(module.limit_registered_logs)
+
+        for log_type, num_bits in self._log_type_to_mask_bitsize.items():
+            desired_masks[log_type] = build_log_mask(
+                log_type, num_bits, allowed_codes=allowed_codes, bit_value=1
+            )
+
+        return desired_masks
+
+    def _sync_log_masks(self):
+
+        if not hasattr(self, 'send_request'):
+            return
+
+        with self.log_mask_lock:
+            with self.modules_lock:
+                log_modules = [
+                    module
+                    for module in self.modules
+                    if isinstance(module, EnableLogMixin)
+                ]
+
+            if self._log_type_to_mask_bitsize is None:
+                if not log_modules:
+                    return
+                self._retrieve_log_id_ranges()
+
+            desired_masks = self._compute_desired_log_masks(log_modules)
+
+            header_spec = '<3xII'
+            enabled_log_types = []
+
+            for log_type, num_bits in self._log_type_to_mask_bitsize.items():
+                desired_mask = desired_masks[log_type]
+                if self._active_log_masks.get(log_type) == desired_mask:
+                    continue
+
+                opcode, payload = self.send_recv(
+                    DIAG_LOG_CONFIG_F,
+                    pack(
+                        '<3xIII',
+                        LOG_CONFIG_SET_MASK_OP,
+                        log_type,
+                        num_bits,
+                    )
+                    + desired_mask,
+                )
+
+                operation, status = unpack_from(header_spec, payload)
+
+                assert operation == LOG_CONFIG_SET_MASK_OP
+
+                if status != LOG_CONFIG_SUCCESS_S:
+                    warning(
+                        'Warning: log operation %d resulted in status %d'
+                        % (operation, status)
+                    )
+
+                self._active_log_masks[log_type] = desired_mask
+
+                if log_modules:
+                    enabled_log_types.append(
+                        '%s (%d)'
+                        % (LOG_TYPE_NAMES.get(log_type, 'UNKNOWN'), log_type)
+                    )
+
+            if enabled_log_types:
+                info('Enabled logging for: ' + ', '.join(enabled_log_types))
+
+    def _sync_log_masks_async(self):
+
+        try:
+            self._sync_log_masks()
+
+        except Exception:
+            error(format_exc())
+
+        finally:
+            with self.modules_lock:
+                no_modules = not self.modules
+            if no_modules:
+                with self.shutdown_event:
+                    self.shutdown_event.notify()
 
     """
         This function will send a message on the diag socket, and wait for
@@ -413,7 +595,10 @@ class BaseInput:
             % (log_type, len(log_payload), repr(log_payload))
         )
 
-        for module in self.modules:
+        with self.modules_lock:
+            modules_snapshot = list(self.modules)
+
+        for module in modules_snapshot:
             if hasattr(module, 'on_log'):
                 module.on_log(log_type, log_payload, log_header, timestamp)
 
@@ -428,23 +613,34 @@ class BaseInput:
             )
         )
 
-        for module in self.modules:
+        with self.modules_lock:
+            modules_snapshot = list(self.modules)
+
+        for module in modules_snapshot:
             if hasattr(module, 'on_message'):
                 module.on_message(opcode, payload)
 
     """
         remove_module: Remove a module from self.modules. If the current input
         allows to send diag messages to a device, call "on_deinit" for this
-        module. In all cases, call "__del__" for this module.
+        module and recompute the unioned log masks. In all cases, call
+        "__del__" for this module.
     """
 
     def remove_module(self, module):
 
+        removed = False
+        is_log_module = isinstance(module, EnableLogMixin)
+        deferred_sync = False
+
         try:
             with self.deinitialization_lock:
-                if module in self.modules:
-                    self.modules.remove(module)
+                with self.modules_lock:
+                    if module in self.modules:
+                        self.modules.remove(module)
+                        removed = True
 
+                if removed:
                     try:
                         if hasattr(module, 'on_deinit') and hasattr(
                             self, 'send_request'
@@ -458,13 +654,30 @@ class BaseInput:
                         if hasattr(module, '__del__'):
                             module.__del__()
 
+            if (
+                removed
+                and is_log_module
+                and hasattr(self, 'send_request')
+                and self.modules_already_initialized
+            ):
+                if current_thread().ident == self._read_thread_ident:
+                    deferred_sync = True
+                    Thread(
+                        target=self._sync_log_masks_async, daemon=True
+                    ).start()
+                else:
+                    self._sync_log_masks()
+
         finally:
             # When all modules have been removed and deinitialized successfully,
             # interrupt the main thread.
 
-            if not self.modules:
-                with self.shutdown_event:
-                    self.shutdown_event.notify()
+            if not deferred_sync:
+                with self.modules_lock:
+                    no_modules = not self.modules
+                if no_modules:
+                    with self.shutdown_event:
+                        self.shutdown_event.notify()
 
     """
         _deinit_modules: call remove_module() for all modules.
@@ -472,7 +685,10 @@ class BaseInput:
 
     def _deinit_modules(self):
 
-        for module in list(self.modules):
+        with self.modules_lock:
+            modules_snapshot = list(self.modules)
+
+        for module in modules_snapshot:
             self.remove_module(module)
 
     def dispose(self, disposing=True):

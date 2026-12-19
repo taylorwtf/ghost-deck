@@ -136,6 +136,13 @@ LineageOS 18.1 (Android 11) for TB-X704   +   Magisk 27.0 rooted boot image
 > mode on this hardware — skip the phone entirely. Patch the stock `boot.img` offline with
 > `magiskboot` on any x86_64 Linux box and `fastboot flash boot` the result. Full procedure in
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch).
+>
+> **Boot recovery runbooks.** Before wiping `/data` or reflashing partitions, check the post-Dec-18
+> recovery procedures in `docs/reconstruction.md`:
+> - [GPU firmware recovery (`a506_zap` logo hang)](docs/reconstruction.md#gpu-firmware-recovery-a506_zap-logo-hang) — fix modem-reflash GPU firmware mismatches in `/firmware/image`
+> - [Recovery bootloop (`misc` and BCB)](docs/reconstruction.md#recovery-bootloop-misc-and-bcb) — inspect, back up, and clear stale `boot-recovery` flags
+> - [ADB key survival (`adb_keys`)](docs/reconstruction.md#adb-key-survival-adb_keys) — back up and restore `/data/misc/adb/adb_keys` across `/data` wipes
+> - [Boot-log and `pstore` triage](docs/reconstruction.md#boot-log-and-pstore-triage) — pull `console-ramoops`, `last_kmsg`, `dmesg`, `logcat`, and host boot logs
 
 ### 2 — Build the chroot
 
@@ -153,14 +160,38 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ### 3 — Deploy
 
 ```
-deck/                        ->  /root/deck                       (inside the chroot)
-boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh   (chmod 755)
+deck/                        ->  /root/deck                                     (inside the chroot)
+boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
+boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
+Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_zap.b00`,
+`a506_zap.b01`, `a506_zap.b02`) and its SHA-256 manifest (formatted per
+`boot/a506_zap.sha256.template`) under `/data/adb/a506_zap/` (`chown -R 0:0`, dir `0700`, files
+`0644`). Proprietary firmware blobs are never committed to git.
+
+> **Modem reflash trap.** Reflashing the `modem` partition on TB-X704V overwrites
+> `/firmware/image/a506_zap.*` and hangs the tablet at the boot logo if the GPU firmware mismatches
+> the kernel PIL loader. Use `sh boot/flash-modem.sh --manifest <a506_zap.sha256> <modem.img>` when
+> flashing modem images; `10-a506-zap-pil.sh` automatically restores the verified staged copy on the
+> next boot. Full procedure in
+> [`docs/reconstruction.md`](docs/reconstruction.md#modem-partition-reflash-trap-a506_zap-gpu-firmware--pil).
+
+> **Surviving `/data` wipes.** Everything above lives on `/data` and vanishes on a wipe, along with
+> `/data/misc/adb/adb_keys`. To keep unattended USB ADB working on the first boot after a wipe,
+> bundle your local `~/.android/adbkey.pub` into the boot image `overlay.d` ramdisk with
+> `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
+> [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
+> During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
+> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+
 ### 4 — Reboot. Walk away.
 
-The boot hook prepares every chroot mount and relaunches every daemon with no manual steps.
+The early-boot `post-fs-data.d` hook verifies `/firmware/image` and `/vendor/firmware` before KGSL
+init (restoring `a506_zap` idempotently only if missing or mismatched), and the `service.d` boot
+hook prepares every chroot mount, logs PIL guard status, and relaunches every daemon with no manual
+steps.
 
 ### Verify
 
@@ -178,8 +209,14 @@ ssh -p 2222 root@<tablet-ip>
 # safe daemon restart cycle (root, Android shell)
 chroot /data/local/linux /usr/bin/python3 /root/deck/deck_cycle.py
 
-# watch what is happening
-cat /data/local/deck.log
+# watch what is happening (Android host)
+tail -f /data/local/linux/root/deck/logs/deck.log
+
+# watch what is happening (inside the chroot)
+tail -f /root/deck/logs/deck.log
+
+# inspect harvested kernel panic / ramoops captures (inside the chroot)
+ls -la /root/deck/logs/pstore/
 ```
 
 ---
@@ -192,8 +229,16 @@ cat /data/local/deck.log
 ├── docs/
 │   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
 ├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + watchdog
-│   └── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
+│   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
+│   ├── bcb_hygiene.sh         #   one-shot BCB inspection + surgical clearing
+│   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
+│   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
+│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
+│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
+│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── overlay.d/
+│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
 └── deck/                      # deployed to /root/deck    (inside the chroot)
     ├── deck_server.py         #   telemetry server + API
     ├── index.html             #   the deck UI (single file, offline assets)
@@ -202,7 +247,7 @@ cat /data/local/deck.log
     ├── rf_watchdog.py         #   alert engine
     ├── lte/
     │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool
+    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
@@ -229,7 +274,7 @@ automatically and the armed alert rules activate. No reconfiguration required.
 
 ## Attribution
 
-- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` (see its own LICENSE / README)
+- [qcsuper](https://github.com/P1sec/QCSuper) — LTE DIAG capture tool, vendored under `deck/lte/qcsuper/` with unused cross-platform host ADB binaries stripped (see its own LICENSE / README)
 - [LineageOS 18.1](https://lineageos.org) — base ROM
 - [Magisk 27.0](https://github.com/topjohnwu/Magisk/releases/tag/v27.0) — root
 - [Ubuntu 22.04 arm64 base](http://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/) — chroot rootfs
