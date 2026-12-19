@@ -22,13 +22,14 @@
   #deckAuthBtn{border:1px solid #2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,#tray:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
   #tray:focus{outline-offset:-2px}
-  .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+  .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap .amap-modal-card input:focus,.amap .amap-modal-card select:focus,.amap .amap-modal-card textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
 </style>
 </head>
 <body>
 <!-- ES56 kiosk shell served by the deck server (tablet origin 192.168.0.111:8400).
-     Core is the UNMODIFIED HA apartment-map.js, streamed through the deck proxy.
+     Core is HA apartment-map.js transpiled to Chrome 56 (deck/amap_es56.js) with local
+     ES5 ARIA semantics, div modal focus management, and keyboard navigation patches.
      HA REST goes through /ham (same-origin -> no CORS); the core's websocket has no
      proxy and falls back to REST polling (supported mode). Chrome 56 constraints:
      no dynamic import(), no flex `gap:`, no padStart/flatMap -> handled below. -->
@@ -39,6 +40,7 @@
   .amap #sheet .hd>*+*{margin-left:12px}
   .amap .row>*+*{margin-left:8px}
   .amap .swatches>*+*{margin-left:7px}
+  .amap .achips>*+*{margin-left:6px}
   .amap .trow>*+*{margin-left:8px}
 </style>
 <script>

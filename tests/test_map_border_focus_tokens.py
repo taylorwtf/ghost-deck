@@ -298,9 +298,9 @@ class TestMapBorderAndFocusTokensBrowser(unittest.TestCase):
                 self.assertEqual(_parse_rgb(c), self.EXPECTED_DEFAULT_BORDER, "Unexpected border on .amap .achip")
 
             # Verify #dlgSettings dialog border, form controls, and solid Save button
-            page.evaluate("() => { const d = document.getElementById('dlgSettings'); if (d.showModal) d.showModal(); else d.setAttribute('open', ''); if (document.activeElement) document.activeElement.blur(); }")
-            page.wait_for_selector("#dlgSettings[open]")
-            for sel in ("#dlgSettings", "#tok", "#origin", "#bmode"):
+            page.evaluate("() => { window.amap.core.openDialog('#dlgSettings'); if (document.activeElement) document.activeElement.blur(); }")
+            page.wait_for_selector("#dlgSettings:not(.hide)")
+            for sel in ("#dlgSettings .amap-modal-card", "#tok", "#origin", "#bmode"):
                 c = page.evaluate("(s) => getComputedStyle(document.querySelector(s)).borderTopColor", sel)
                 self.assertEqual(_parse_rgb(c), self.EXPECTED_DEFAULT_BORDER, f"Unexpected border on {sel}")
             for sel in ("#tok", "#origin", "#bmode"):
