@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, socket, sqlite3, stat, subprocess, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -183,6 +183,158 @@ def _write_op_active(adir, data):
         except OSError:
             pass
         raise
+
+
+OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MiB cap for generated operator images
+OP_IMAGE_MAX_REDIRECTS = 5
+
+
+def _write_secret_file_atomic(path, content):
+    """Atomically write secret text to path with 0o600 permissions without following symlinks."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(abs_path)
+    tmp_path = os.path.join(
+        parent,
+        f".{base}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(8)}.tmp",
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _is_public_ip(ip_str):
+    try:
+        ip = ipaddress.ip_address(str(ip_str).split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def _validate_public_https_url(url):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("image URL must be a non-empty string")
+    if any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError("image URL contains control characters")
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"unsupported image URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("image URL must not contain credentials")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("image URL missing hostname")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise ValueError(f"invalid image URL port: {e}") from e
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"invalid image URL port: {port}")
+    try:
+        addrinfo = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise ValueError(f"failed to resolve image host {host!r}: {e}") from e
+    if not addrinfo:
+        raise ValueError(f"image host {host!r} resolved to no addresses")
+    for _family, _socktype, _proto, _canonname, sockaddr in addrinfo:
+        ip_str = sockaddr[0]
+        if not _is_public_ip(ip_str):
+            raise ValueError(f"image host {host!r} resolved to non-public IP {ip_str!r}")
+    return parsed
+
+
+def _is_valid_image_bytes(data):
+    if not data or len(data) < 4:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    return False
+
+
+def _fetch_safe_image_url(url, timeout=30, max_bytes=OP_IMAGE_MAX_BYTES):
+    import urllib.request
+
+    _validate_public_https_url(url)
+
+    class _SafeHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_redirections = OP_IMAGE_MAX_REDIRECTS
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target = urljoin(req.full_url, newurl)
+            _validate_public_https_url(target)
+            return super().redirect_request(req, fp, code, msg, headers, target)
+
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_SafeHTTPSRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.UnknownHandler())
+
+    req = urllib.request.Request(url, method="GET")
+    with opener.open(req, timeout=timeout) as resp:
+        cl_header = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+        if cl_header is not None:
+            try:
+                cl_val = int(str(cl_header).strip())
+            except ValueError:
+                cl_val = None
+            if cl_val is not None and (cl_val < 0 or cl_val > max_bytes):
+                raise ValueError(f"image payload exceeds {max_bytes} byte limit")
+        chunks = []
+        total = 0
+        while True:
+            chunk = resp.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"image payload exceeds {max_bytes} byte limit")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    if not _is_valid_image_bytes(raw):
+        raise ValueError("downloaded payload is not a supported image format")
+    return raw
 
 
 def is_loopback_host(host):
@@ -2131,14 +2283,15 @@ class H(BaseHTTPRequestHandler):
         api_key = (p.get('api_key') or '').strip()
         if api_key and p.get('save_key', True):
             try:
-                with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                os.chmod(key_file, 0o600)
-            except Exception:
-                pass
+                _write_secret_file_atomic(key_file, api_key + '\n')
+            except OSError as e:
+                LOGGER.warning("failed to save xAI key to %s: %s", key_file, e)
+                return {'ok': False, 'err': f'failed to save xAI key: {e}'}
         if not api_key:
             api_key = os.environ.get('XAI_API_KEY', '').strip()
         if not api_key and os.path.isfile(key_file):
-            api_key = open(key_file).read().strip()
+            with open(key_file, 'r', encoding='utf-8') as kf:
+                api_key = kf.read().strip()
         if not api_key:
             return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
         styled = (
@@ -2170,8 +2323,10 @@ class H(BaseHTTPRequestHandler):
         if item.get('b64_json'):
             raw = base64.b64decode(item['b64_json'])
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                raw = ir.read()
+            try:
+                raw = _fetch_safe_image_url(item['url'], timeout=30)
+            except Exception as e:
+                return {'ok': False, 'err': f'image download rejected: {e}'}
         if not raw:
             return {'ok': False, 'err': 'no image bytes returned'}
         adir = os.path.join(DECK_DIR, 'assets')
