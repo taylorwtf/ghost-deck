@@ -3,6 +3,7 @@
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
+BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-$EDGE_CORE_DIR/boot-health.state}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
@@ -23,6 +24,18 @@ esac
 STAGE2_WAIT_INTERVAL="${STAGE2_WAIT_INTERVAL:-2}"
 case "$STAGE2_WAIT_INTERVAL" in
   ''|*[!0-9]*) STAGE2_WAIT_INTERVAL=2 ;;
+esac
+STAGE2_WAIT_MAX_CYCLES="${STAGE2_WAIT_MAX_CYCLES:-3}"
+case "$STAGE2_WAIT_MAX_CYCLES" in
+  ''|*[!0-9]*|0) STAGE2_WAIT_MAX_CYCLES=3 ;;
+esac
+STAGE2_RETRY_BACKOFF_INITIAL="${STAGE2_RETRY_BACKOFF_INITIAL:-15}"
+case "$STAGE2_RETRY_BACKOFF_INITIAL" in
+  ''|*[!0-9]*|0) STAGE2_RETRY_BACKOFF_INITIAL=15 ;;
+esac
+STAGE2_RETRY_BACKOFF_MAX="${STAGE2_RETRY_BACKOFF_MAX:-60}"
+case "$STAGE2_RETRY_BACKOFF_MAX" in
+  ''|*[!0-9]*|0) STAGE2_RETRY_BACKOFF_MAX=60 ;;
 esac
 
 stage2_kmsg_log() {
@@ -223,6 +236,16 @@ _s2_prepare_deck_log() {
   return 0
 }
 
+_s2_write_health() {
+  _s2h_phase="$1"
+  _s2h_status="$2"
+  _s2h_failures="$3"
+  _s2h_reason="$4"
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
+    write_boot_health "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" || true
+  fi
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
@@ -351,20 +374,45 @@ stage2_main() {
   fi
 
   _s2_ready=0
-  _s2_i=0
-  while [ "$_s2_i" -lt "$STAGE2_WAIT_MAX_ATTEMPTS" ]; do
-    if netstat -tln 2>/dev/null | grep -q ':8400 '; then
+  _s2_cycle=1
+  _s2_backoff="$STAGE2_RETRY_BACKOFF_INITIAL"
+  if [ "$_s2_backoff" -gt "$STAGE2_RETRY_BACKOFF_MAX" ]; then
+    _s2_backoff="$STAGE2_RETRY_BACKOFF_MAX"
+  fi
+
+  while [ "$_s2_cycle" -le "$STAGE2_WAIT_MAX_CYCLES" ]; do
+    _s2_i=0
+    while [ "$_s2_i" -lt "$STAGE2_WAIT_MAX_ATTEMPTS" ]; do
+      if netstat -tln 2>/dev/null | grep -q ':8400 '; then
+        _s2_ready=1
+        break
+      fi
+      sleep "$STAGE2_WAIT_INTERVAL"
+      _s2_i=$((_s2_i + 1))
+    done
+    if [ "$_s2_ready" -ne 1 ] && netstat -tln 2>/dev/null | grep -q ':8400 '; then
       _s2_ready=1
+    fi
+    if [ "$_s2_ready" -eq 1 ]; then
       break
     fi
-    sleep "$STAGE2_WAIT_INTERVAL"
-    _s2_i=$((_s2_i + 1))
+
+    if [ "$_s2_cycle" -lt "$STAGE2_WAIT_MAX_CYCLES" ]; then
+      _s2_log "[STAGE2] WARN: timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES, $STAGE2_WAIT_MAX_ATTEMPTS attempts); retrying in ${_s2_backoff}s"
+      _s2_write_health "stage2_wait_8400" "RETRYING" "$_s2_cycle" "timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES)"
+      sleep "$_s2_backoff"
+      _s2_backoff=$((_s2_backoff * 2))
+      if [ "$_s2_backoff" -gt "$STAGE2_RETRY_BACKOFF_MAX" ]; then
+        _s2_backoff="$STAGE2_RETRY_BACKOFF_MAX"
+      fi
+    fi
+    _s2_cycle=$((_s2_cycle + 1))
   done
-  if [ "$_s2_ready" -ne 1 ] && netstat -tln 2>/dev/null | grep -q ':8400 '; then
-    _s2_ready=1
-  fi
+
   if [ "$_s2_ready" -ne 1 ]; then
-    _s2_log "[STAGE2] ERROR: timed out waiting for :8400 after $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval); refusing chroot launches"
+    _s2_timeout_err="timed out waiting for :8400 after $STAGE2_WAIT_MAX_CYCLES cycle(s) x $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval)"
+    _s2_log "[STAGE2] ERROR: $_s2_timeout_err; refusing chroot launches"
+    _s2_write_health "stage2_wait_8400" "DEGRADED" "$STAGE2_WAIT_MAX_CYCLES" "$_s2_timeout_err"
     return 1
   fi
 
@@ -375,12 +423,14 @@ stage2_main() {
 
   if ! verify_chroot_paths "$CH" 0; then
     _s2_log "[STAGE2] ERROR: REFUSED chroot launch: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+    _s2_write_health "stage2_trust" "DEGRADED" 1 "REFUSED chroot launch: ${TRUST_ERR:-untrusted chroot}"
     return 1
   fi
 
   for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
     if ! is_mounted "$_s2_req_mnt"; then
       _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
+      _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt"
       return 1
     fi
   done
@@ -402,7 +452,11 @@ stage2_main() {
   pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
   pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
 
-  _s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 1
+  if ! pgrep -f deck_supervisor.py >/dev/null 2>&1; then
+    _s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 1
+  else
+    stage2_log "deck_supervisor already up"
+  fi
 
   if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
     chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
@@ -410,6 +464,7 @@ stage2_main() {
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
+  _s2_write_health "stage2_complete" "HEALTHY" 0 "none"
   stage2_log "stage2 service complete"
   sync 2>/dev/null || true
 }
