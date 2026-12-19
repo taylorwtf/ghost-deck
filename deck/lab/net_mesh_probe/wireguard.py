@@ -1,0 +1,413 @@
+"""Stage 2A ephemeral WireGuard tunnel verification (offline-first, zero-mock).
+
+Creates an ephemeral ``wg-lab0`` interface on a dedicated non-conflicting
+subnet (default ``10.99.77.1/30``), generates ephemeral Curve25519 keys in
+``0600`` runtime files under ``/data/local/lab/net_mesh_probe/keys/``,
+completes a real handshake against either a local loopback peer (``wg-lab1``
+on ``10.99.77.2/30``) or an explicit LAN/Scout peer endpoint, and verifies real
+encrypted packet counters from ``wg show <iface> dump``.
+
+Constraints:
+- Never uses ``veth``, ``vxlan``, ``nftables``, or loadable kernel modules.
+- Never fabricates handshake timestamps or RX/TX byte counters.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import socket
+import subprocess
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import (
+    DEFAULT_WG_IFACE,
+    DEFAULT_WG_LOCAL_CIDR,
+    DEFAULT_WG_LOCAL_PORT,
+    DEFAULT_WG_PEER_CIDR,
+    DEFAULT_WG_PEER_IFACE,
+    DEFAULT_WG_PEER_PORT,
+    STANDBY_BINARY_MISSING,
+    STANDBY_HANDSHAKE_TIMEOUT,
+    STANDBY_PERMISSION_DENIED,
+    STANDBY_WG_SETUP_FAILED,
+)
+from .capabilities import CommandRunner, default_run_command
+
+
+def _write_secret_file(path: str, secret: str) -> None:
+    """Write a private key with strict 0600 permissions (refusing symlinks)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    if os.path.islink(path):
+        os.unlink(path)
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (secret.strip() + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def generate_wg_keypair(
+    wg_path: str,
+    *,
+    run_cmd: CommandRunner = default_run_command,
+    pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Generate an ephemeral Curve25519 (private, public) keypair via ``wg``."""
+    rc, priv_out, priv_err = run_cmd([wg_path, "genkey"], 5.0)
+    if rc != 0 or not priv_out.strip():
+        return None, None, priv_err.strip() or f"wg genkey failed (rc={rc})"
+    priv = priv_out.strip()
+
+    if pubkey_runner is not None:
+        prc, pub_out, pub_err = pubkey_runner(wg_path, priv)
+    else:
+        try:
+            proc = subprocess.run(
+                [wg_path, "pubkey"],
+                input=priv + "\n",
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            prc, pub_out, pub_err = proc.returncode, proc.stdout or "", proc.stderr or ""
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, None, str(exc)
+
+    if prc != 0 or not pub_out.strip():
+        return None, None, pub_err.strip() or f"wg pubkey failed (rc={prc})"
+    return priv, pub_out.strip(), None
+
+
+def parse_wg_dump(stdout: str) -> Dict[str, Any]:
+    """Parse tab-separated ``wg show <iface> dump`` output.
+
+    Line 0 (interface): private-key, public-key, listen-port, fwmark
+    Lines 1+ (peers): public-key, preshared-key, endpoint, allowed-ips,
+                      latest-handshake, transfer-rx, transfer-tx,
+                      persistent-keepalive
+    """
+    lines = [ln for ln in stdout.splitlines() if ln.strip()]
+    if not lines:
+        return {"interface": None, "peers": []}
+
+    iface_fields = lines[0].split("\t")
+    iface_info: Optional[Dict[str, Any]] = None
+    if len(iface_fields) >= 4:
+        try:
+            listen_port: Optional[int] = int(iface_fields[2])
+        except ValueError:
+            listen_port = None
+        iface_info = {
+            "public_key": iface_fields[1],
+            "listen_port": listen_port,
+            "fwmark": iface_fields[3],
+        }
+
+    peers: List[Dict[str, Any]] = []
+    for raw in lines[1:]:
+        cols = raw.split("\t")
+        if len(cols) < 8:
+            continue
+        try:
+            latest_hs = int(cols[4])
+        except ValueError:
+            latest_hs = 0
+        try:
+            rx_bytes = int(cols[5])
+        except ValueError:
+            rx_bytes = 0
+        try:
+            tx_bytes = int(cols[6])
+        except ValueError:
+            tx_bytes = 0
+
+        peers.append(
+            {
+                "public_key": cols[0],
+                "endpoint": None if cols[2] in ("(none)", "") else cols[2],
+                "allowed_ips": cols[3],
+                "latest_handshake_epoch": latest_hs,
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "persistent_keepalive": cols[7],
+            }
+        )
+
+    return {"interface": iface_info, "peers": peers}
+
+
+def _send_udp_probe(target_ip: str, port: int = 51899, payload: bytes = b"ghost-deck-wg-lab") -> None:
+    """Send a small local UDP datagram across the tunnel subnet to trigger handshake."""
+    sock: Optional[socket.socket] = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.sendto(payload, (target_ip, port))
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _is_perm_error(stderr: str) -> bool:
+    low = stderr.lower()
+    return "operation not permitted" in low or "permission denied" in low
+
+
+def _cidr_host_ip(cidr: str) -> str:
+    return cidr.split("/", 1)[0].strip()
+
+
+def run_wireguard_stage2(
+    *,
+    wg_iface: str = DEFAULT_WG_IFACE,
+    peer_iface: str = DEFAULT_WG_PEER_IFACE,
+    local_cidr: str = DEFAULT_WG_LOCAL_CIDR,
+    peer_cidr: str = DEFAULT_WG_PEER_CIDR,
+    local_port: int = DEFAULT_WG_LOCAL_PORT,
+    peer_port: int = DEFAULT_WG_PEER_PORT,
+    peer_endpoint: Optional[str] = None,
+    peer_public_key: Optional[str] = None,
+    key_dir: str,
+    handshake_timeout_s: float = 8.0,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    run_cmd: CommandRunner = default_run_command,
+    pubkey_runner: Optional[Callable[[str, str], Tuple[int, str, str]]] = None,
+    udp_probe_fn: Callable[[str, int, bytes], None] = _send_udp_probe,
+    registered_interfaces: Optional[List[str]] = None,
+    registered_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Bring up ephemeral ``wg-lab0`` (and optional loopback peer), verify handshake."""
+    ip_path = which_fn("ip")
+    wg_path = which_fn("wg")
+    missing = [name for name, path in (("ip", ip_path), ("wg", wg_path)) if not path]
+    if missing:
+        return {
+            "status": "STANDBY",
+            "reason": f"{STANDBY_BINARY_MISSING}:{','.join(missing)}",
+            "interface": wg_iface,
+            "mode": "remote_peer" if peer_endpoint else "local_loopback",
+            "handshake_verified": False,
+            "latest_handshake_epoch": None,
+            "rx_bytes": None,
+            "tx_bytes": None,
+            "created_interfaces": [],
+            "key_files": [],
+        }
+
+    assert ip_path is not None and wg_path is not None
+    loopback_mode = not (peer_endpoint and peer_public_key)
+    created_ifaces: List[str] = []
+    key_files: List[str] = []
+
+    def _track_iface(name: str) -> None:
+        if name not in created_ifaces:
+            created_ifaces.append(name)
+        if registered_interfaces is not None and name not in registered_interfaces:
+            registered_interfaces.append(name)
+
+    def _track_file(path: str) -> None:
+        if path not in key_files:
+            key_files.append(path)
+        if registered_files is not None and path not in registered_files:
+            registered_files.append(path)
+
+    # 1. Generate ephemeral local keypair.
+    local_priv, local_pub, err = generate_wg_keypair(
+        wg_path, run_cmd=run_cmd, pubkey_runner=pubkey_runner
+    )
+    if not local_priv or not local_pub:
+        return {
+            "status": "STANDBY",
+            "reason": STANDBY_WG_SETUP_FAILED,
+            "detail": f"local keygen failed: {err}",
+            "interface": wg_iface,
+            "mode": "local_loopback" if loopback_mode else "remote_peer",
+            "handshake_verified": False,
+            "latest_handshake_epoch": None,
+            "rx_bytes": None,
+            "tx_bytes": None,
+            "created_interfaces": created_ifaces,
+            "key_files": key_files,
+        }
+
+    local_key_path = os.path.join(key_dir, f"{wg_iface}.key")
+    _write_secret_file(local_key_path, local_priv)
+    _track_file(local_key_path)
+
+    effective_peer_pub = peer_public_key
+    effective_peer_endpoint = peer_endpoint
+    peer_key_path: Optional[str] = None
+
+    if loopback_mode:
+        peer_priv, gen_peer_pub, perr = generate_wg_keypair(
+            wg_path, run_cmd=run_cmd, pubkey_runner=pubkey_runner
+        )
+        if not peer_priv or not gen_peer_pub:
+            return {
+                "status": "STANDBY",
+                "reason": STANDBY_WG_SETUP_FAILED,
+                "detail": f"loopback peer keygen failed: {perr}",
+                "interface": wg_iface,
+                "mode": "local_loopback",
+                "handshake_verified": False,
+                "latest_handshake_epoch": None,
+                "rx_bytes": None,
+                "tx_bytes": None,
+                "created_interfaces": created_ifaces,
+                "key_files": key_files,
+            }
+        peer_key_path = os.path.join(key_dir, f"{peer_iface}.key")
+        _write_secret_file(peer_key_path, peer_priv)
+        _track_file(peer_key_path)
+        effective_peer_pub = gen_peer_pub
+        effective_peer_endpoint = f"127.0.0.1:{peer_port}"
+
+    assert effective_peer_pub is not None and effective_peer_endpoint is not None
+    local_ip = _cidr_host_ip(local_cidr)
+    peer_ip = _cidr_host_ip(peer_cidr)
+
+    # 2. Create and configure wg-lab0.
+    setup_cmds: List[Tuple[str, List[str]]] = [
+        ("create_wg0", [ip_path, "link", "add", "dev", wg_iface, "type", "wireguard"]),
+        ("addr_wg0", [ip_path, "addr", "add", local_cidr, "dev", wg_iface]),
+        (
+            "cfg_wg0",
+            [
+                wg_path,
+                "set",
+                wg_iface,
+                "listen-port",
+                str(local_port),
+                "private-key",
+                local_key_path,
+                "peer",
+                effective_peer_pub,
+                "allowed-ips",
+                f"{peer_ip}/32",
+                "endpoint",
+                effective_peer_endpoint,
+            ],
+        ),
+        ("up_wg0", [ip_path, "link", "set", "up", "dev", wg_iface]),
+    ]
+
+    if loopback_mode and peer_key_path:
+        setup_cmds.extend(
+            [
+                ("create_wg1", [ip_path, "link", "add", "dev", peer_iface, "type", "wireguard"]),
+                ("addr_wg1", [ip_path, "addr", "add", peer_cidr, "dev", peer_iface]),
+                (
+                    "cfg_wg1",
+                    [
+                        wg_path,
+                        "set",
+                        peer_iface,
+                        "listen-port",
+                        str(peer_port),
+                        "private-key",
+                        peer_key_path,
+                        "peer",
+                        local_pub,
+                        "allowed-ips",
+                        f"{local_ip}/32",
+                        "endpoint",
+                        f"127.0.0.1:{local_port}",
+                    ],
+                ),
+                ("up_wg1", [ip_path, "link", "set", "up", "dev", peer_iface]),
+            ]
+        )
+
+    for step, cmd in setup_cmds:
+        if step == "create_wg0":
+            _track_iface(wg_iface)
+        elif step == "create_wg1":
+            _track_iface(peer_iface)
+        rc, _, stderr = run_cmd(cmd, 5.0)
+        if rc != 0:
+            reason = (
+                STANDBY_PERMISSION_DENIED if _is_perm_error(stderr) else STANDBY_WG_SETUP_FAILED
+            )
+            return {
+                "status": "STANDBY",
+                "reason": reason,
+                "detail": f"step {step} failed (rc={rc}): {stderr.strip()[:256]}",
+                "interface": wg_iface,
+                "mode": "local_loopback" if loopback_mode else "remote_peer",
+                "handshake_verified": False,
+                "latest_handshake_epoch": None,
+                "rx_bytes": None,
+                "tx_bytes": None,
+                "created_interfaces": created_ifaces,
+                "key_files": key_files,
+            }
+
+    # 3. Trigger real handshake and poll kernel counters via `wg show <iface> dump`.
+    deadline = time.monotonic() + max(0.2, float(handshake_timeout_s))
+    last_dump: Dict[str, Any] = {"interface": None, "peers": []}
+    matched_peer: Optional[Dict[str, Any]] = None
+
+    while True:
+        udp_probe_fn(peer_ip, 51899, b"ghost-deck-wg-lab-probe")
+        rc, out, _ = run_cmd([wg_path, "show", wg_iface, "dump"], 5.0)
+        if rc == 0:
+            last_dump = parse_wg_dump(out)
+            for peer in last_dump["peers"]:
+                if (
+                    peer.get("latest_handshake_epoch", 0) > 0
+                    and peer.get("rx_bytes", 0) > 0
+                    and peer.get("tx_bytes", 0) > 0
+                ):
+                    matched_peer = peer
+                    break
+        if matched_peer is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+
+    if matched_peer is None:
+        first_peer = last_dump["peers"][0] if last_dump["peers"] else None
+        return {
+            "status": "STANDBY",
+            "reason": STANDBY_HANDSHAKE_TIMEOUT,
+            "detail": f"no completed handshake with non-zero rx/tx counters within {handshake_timeout_s}s",
+            "interface": wg_iface,
+            "mode": "local_loopback" if loopback_mode else "remote_peer",
+            "handshake_verified": False,
+            "latest_handshake_epoch": (
+                first_peer["latest_handshake_epoch"] if first_peer else None
+            ),
+            "rx_bytes": first_peer["rx_bytes"] if first_peer else None,
+            "tx_bytes": first_peer["tx_bytes"] if first_peer else None,
+            "created_interfaces": created_ifaces,
+            "key_files": key_files,
+        }
+
+    return {
+        "status": "VERIFIED",
+        "reason": "OK",
+        "detail": "real WireGuard handshake completed with non-zero kernel RX/TX counters",
+        "interface": wg_iface,
+        "mode": "local_loopback" if loopback_mode else "remote_peer",
+        "local_cidr": local_cidr,
+        "peer_endpoint": matched_peer.get("endpoint"),
+        "handshake_verified": True,
+        "latest_handshake_epoch": matched_peer["latest_handshake_epoch"],
+        "rx_bytes": matched_peer["rx_bytes"],
+        "tx_bytes": matched_peer["tx_bytes"],
+        "created_interfaces": created_ifaces,
+        "key_files": key_files,
+    }
