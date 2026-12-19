@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, errno, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, stat, subprocess, sys, threading, time
+import base64, errno, glob, hashlib, hmac, html, ipaddress, json, logging, os, re, secrets, select, sqlite3, stat, subprocess, sys, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+LOGGER = logging.getLogger("deck_server")
+
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+READF_BASE_DIR = "/data/adb"
+READF_MAX_CHARS = 900
+READF_MAX_BYTES = 4096
+READF_ALLOWED_FILENAMES = (
+    "lte_state.json",
+    "decoded_cells.json",
+    "decode_state.json",
+    "watchdog_state.json",
+)
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
@@ -126,6 +137,55 @@ DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+
+ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
+ALLOWED_OP_SOURCES = ("local", "grok")
+
+
+def _validate_op_asset(path, kind, assets_dir=None):
+    if not isinstance(path, str):
+        raise ValueError(f"invalid {kind} path")
+    if kind == "video" and path == "":
+        return ""
+    if not path or "\x00" in path or "?" in path or "#" in path or ":" in path or "\\" in path:
+        raise ValueError(f"invalid {kind} path")
+    if not path.startswith("/assets/"):
+        raise ValueError(f"{kind} path must start with /assets/")
+    rel = path[len("/assets/"):]
+    parts = rel.split("/")
+    if not rel or any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"invalid {kind} path segments")
+    exts = ALLOWED_OP_IMAGE_EXTS if kind == "image" else ALLOWED_OP_VIDEO_EXTS
+    _, ext = os.path.splitext(parts[-1])
+    if ext.lower() not in exts:
+        raise ValueError(f"unsupported {kind} extension")
+    adir = os.path.realpath(assets_dir or os.path.join(DECK_DIR, "assets"))
+    candidate = os.path.realpath(os.path.join(adir, *parts))
+    if os.path.commonpath([adir, candidate]) != adir or candidate == adir:
+        raise ValueError(f"{kind} path escapes assets directory")
+    if not os.path.isfile(candidate):
+        raise ValueError(f"{kind} asset does not exist")
+    return "/assets/" + "/".join(parts)
+
+
+def _write_op_active(adir, data):
+    os.makedirs(adir, exist_ok=True)
+    ap = os.path.join(adir, "active.json")
+    tmp = os.path.join(adir, f".active.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as af:
+            af.write(json.dumps(data))
+            af.flush()
+            os.fsync(af.fileno())
+        os.replace(tmp, ap)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def is_loopback_host(host):
@@ -287,15 +347,28 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi():
+def wifi(proc_path="/proc/net/wireless"):
     try:
-        with open("/proc/net/wireless") as f:
+        with open(proc_path) as f:
             for line in f:
-                if not line.startswith("wlan"): continue
-                nums = line.split(":")[-1].split()
-                if len(nums) >= 3:
-                    return {"link": float(nums[0]), "rssi": float(nums[1])}
-    except Exception: pass
+                stripped = line.lstrip()
+                if not stripped.startswith("wlan") or ":" not in stripped:
+                    continue
+                nums = stripped.split(":", 1)[1].split()
+                if len(nums) < 3:
+                    continue
+                try:
+                    res = {"link": float(nums[1]), "rssi": float(nums[2])}
+                except ValueError:
+                    continue
+                if len(nums) >= 4:
+                    try:
+                        res["noise"] = float(nums[3])
+                    except ValueError:
+                        pass
+                return res
+    except Exception:
+        pass
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -907,6 +980,64 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+def _readf_allowlist_map(base_dir=None):
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    mapping = {}
+    for name in READF_ALLOWED_FILENAMES:
+        target = os.path.join(root, "edge-core", name)
+        mapping[f"edge-core/{name}"] = target
+        mapping[f"/data/adb/edge-core/{name}"] = target
+    return mapping
+
+
+def _read_allowed_state_file(requested_file, base_dir=None):
+    if not isinstance(requested_file, str):
+        return {"ok": False, "err": "not whitelisted"}
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    target = _readf_allowlist_map(root).get(requested_file)
+    if target is None:
+        return {"ok": False, "err": "not whitelisted"}
+    real_root = os.path.realpath(root)
+    real_base = os.path.realpath(os.path.join(root, "edge-core"))
+    real_target = os.path.realpath(target)
+    try:
+        if (
+            os.path.commonpath([real_root, real_base]) != real_root
+            or os.path.commonpath([real_base, real_target]) != real_base
+            or real_target == real_base
+        ):
+            return {"ok": False, "err": "not whitelisted"}
+    except ValueError:
+        return {"ok": False, "err": "not whitelisted"}
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(target, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "err": "not whitelisted"}
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(READF_MAX_BYTES)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return {"ok": False, "err": "not whitelisted"}
+        return {"ok": False, "err": str(e)}
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    text = raw.decode("utf-8", errors="replace")
+    total_len = len(text) if st.st_size <= READF_MAX_BYTES else st.st_size
+    return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1041,7 +1172,7 @@ def do_action(p, auth_token=None):
             src = open(sp).read()
             if "lte_decode" not in src:
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
                 open(sp, "w").write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
@@ -1066,16 +1197,7 @@ def do_action(p, auth_token=None):
         return {"ok": True, "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
-        f = p.get("file", "")
-        ok = ("edge-core/lte_state.json", "edge-core/decoded_cells.json",
-              "edge-core/decode_state.json", "edge-core/watchdog_state.json")
-        if not any(k in f and ".." not in f for k in ok):
-            return {"ok": False, "err": "not whitelisted"}
-        try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
-            return {"ok": True, "len": len(d), "head": d[:900]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
@@ -1343,52 +1465,64 @@ def insights_bundle():
     now = time.time()
     t24 = now - 86400
     c = s2_db()
-    per = {}
-    for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-        d = per.setdefault(key, [])
-        d.append((ts, v))
-    names = {}
     try:
-        for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-            names["w:" + b] = nm or "<hidden>"
-    except Exception:
-        pass
-    out = {"now": now, "contacts": {}}
-    for key, pts in per.items():
-        n = len(pts)
-        if n < 5:
-            continue
-        pts.sort()
-        last = pts[-1][0]
-        sx = sy = sxx = sxy = 0.0
-        m60 = 0
-        for ts, v in pts:
-            if ts >= now - 3600:
-                x = (ts - now) / 3600.0
-                sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
-        slope = 0.0
-        if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
-            slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
-        ci = max(range(n), key=lambda i: pts[i][1])
-        out["contacts"][key] = {
-            "n": n, "last_ago": int(now - last),
-            "slope": round(slope, 2),
-            "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
-            "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
-            "label": names.get(key, key[:16]),
-        }
-    arr = []
-    for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
-        if mn and now - mn < 900 and key in out["contacts"]:
-            arr.append(key)
-    out["arrivals"] = arr[:50]
-    out["approaching"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
-        key=lambda k: -out["contacts"][k]["slope"])[:50]
-    out["receding"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
-        key=lambda k: out["contacts"][k]["slope"])[:50]
-    return out
+        per = {}
+        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+            d = per.setdefault(key, [])
+            d.append((ts, v))
+        names = {}
+        try:
+            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
+                names["w:" + b] = nm or "<hidden>"
+        except Exception:
+            pass
+        notes = {}
+        try:
+            for k, t in c.execute("SELECT key, txt FROM notes"):
+                notes[k] = (t or "").strip()
+        except Exception:
+            pass
+        out = {"now": now, "contacts": {}}
+        for key, pts in per.items():
+            n = len(pts)
+            if n < 5:
+                continue
+            pts.sort()
+            last = pts[-1][0]
+            sx = sy = sxx = sxy = 0.0
+            m60 = 0
+            for ts, v in pts:
+                if ts >= now - 3600:
+                    x = (ts - now) / 3600.0
+                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+            slope = 0.0
+            if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
+                slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
+            ci = max(range(n), key=lambda i: pts[i][1])
+            note = notes.get(key, "")
+            out["contacts"][key] = {
+                "n": n, "last_ago": int(now - last),
+                "slope": round(slope, 2),
+                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "note": note,
+                "labeled": bool(note),
+                "label": note or names.get(key, key[:16]),
+            }
+        arr = []
+        for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
+            if mn and now - mn < 900 and key in out["contacts"]:
+                arr.append(key)
+        out["arrivals"] = arr[:50]
+        out["approaching"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
+            key=lambda k: -out["contacts"][k]["slope"])[:50]
+        out["receding"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
+            key=lambda k: out["contacts"][k]["slope"])[:50]
+        return out
+    finally:
+        c.close()
 
 def field_bundle():
     import time as _t
@@ -1457,7 +1591,7 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
+        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
         keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
                          "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
     evts.sort(key=lambda x: x["t"])
@@ -1726,7 +1860,9 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         if code != 304:
             self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
@@ -1737,6 +1873,8 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_json_error(self, code, message, key="error"):
+        self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
         import mimetypes
         if not os.path.isfile(fp):
@@ -1796,33 +1934,47 @@ class H(BaseHTTPRequestHandler):
         ap = os.path.join(adir, 'active.json')
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.webp','source':'local'}
         try:
-            with open(ap) as af:
+            with open(ap, 'r', encoding='utf-8') as af:
                 d = json.loads(af.read())
-            default.update(d)
+            if not isinstance(d, dict):
+                return default
+            merged = dict(default)
+            merged.update(d)
+            portrait = merged.get('portrait')
+            if isinstance(portrait, str):
+                p_path, _, p_qs = portrait.partition('?')
+                if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
+                    old_fn = os.path.basename(p_path)
+                    new_fn = os.path.splitext(old_fn)[0] + '.webp'
+                    if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
+                        merged['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
+            merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
+            merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
+            if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
+                return default
+            if not isinstance(merged.get('name'), str) or not merged['name'].strip():
+                merged['name'] = default['name']
+            return merged
         except Exception:
-            pass
-        portrait = default.get('portrait')
-        if isinstance(portrait, str):
-            p_path, _, p_qs = portrait.partition('?')
-            if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
-                old_fn = os.path.basename(p_path)
-                new_fn = os.path.splitext(old_fn)[0] + '.webp'
-                if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
-                    default['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
-        return default
+            return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         items = []
         for fn in sorted(os.listdir(adir)):
-            if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''})
+            if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
+                items.append({
+                    'name': os.path.splitext(fn)[0].upper(),
+                    'portrait': '/assets/' + fn,
+                    'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else '',
+                    'source': 'grok' if fn.lower().startswith('grok_') else 'local',
+                })
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        key_val = ''
+        key_text = ''
         if os.path.isfile(key_file):
-            with open(key_file) as kf:
-                key_val = kf.read().strip()
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_val)
+            with open(key_file, 'r', encoding='utf-8') as kf:
+                key_text = kf.read().strip()
+        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
@@ -1884,8 +2036,7 @@ class H(BaseHTTPRequestHandler):
         with open(fp, 'wb') as out:
             out.write(raw)
         active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        with open(os.path.join(adir, 'active.json'), 'w') as af:
-            af.write(json.dumps(active))
+        _write_op_active(adir, active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
@@ -1991,15 +2142,21 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
-                self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
+                self._send(
+                    200,
+                    open(f"{DECK_DIR}/fonts/{name}", "rb").read(),
+                    "font/woff2",
+                    extra_headers={"Cache-Control": "public, max-age=86400, immutable"},
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
             try:
                 payload_bytes, _ = get_s2_snapshot()
                 self._send(200, payload_bytes)
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/exports":
             try:
                 base = EXPORT_DIR
@@ -2015,8 +2172,9 @@ class H(BaseHTTPRequestHandler):
                         pass
                     out.append({"dir": d, "tables": m})
                 self._send(200, json.dumps({"exports": out[:20]}))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/exportfile"):
             try:
                 q = parse_qs(urlparse(self.path).query)
@@ -2039,20 +2197,23 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
@@ -2087,7 +2248,7 @@ class H(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         key = (q.get("key") or [""])[0]
         if not key:
-            self._send(400, '{"err":"key"}'); return
+            self._send_json_error(400, "key", key="err"); return
         c = s2_db()
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         if key.startswith("w:"):
@@ -2149,15 +2310,28 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    raise ValueError('invalid payload')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
-                if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
-                if 'name' in p: cur['name'] = p['name']
-                cur['source'] = p.get('source', 'local')
-                with open(os.path.join(adir, 'active.json'), 'w') as af:
-                    af.write(json.dumps(cur))
+                if 'portrait' in p:
+                    cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
+                else:
+                    cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
+                if 'video' in p:
+                    cur['video'] = _validate_op_asset(p['video'], 'video', adir)
+                else:
+                    cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
+                if 'name' in p:
+                    if not isinstance(p['name'], str) or not p['name'].strip():
+                        raise ValueError('invalid name')
+                    cur['name'] = p['name']
+                src = p.get('source', 'local')
+                if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
+                    raise ValueError('invalid source')
+                cur['source'] = src
+                _write_op_active(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
