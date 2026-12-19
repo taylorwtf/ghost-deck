@@ -962,9 +962,10 @@ var NOW=Date.now();
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
 function midMac(s){s=String(s||"");if(s.length===17&&s.charAt(2)===":"&&s.charAt(14)===":")return s.slice(0,6)+"…"+s.slice(12);return s;}
-function ago(ts){if(!ts)return "-";var d=NOW/1000-ts;if(d<0)d=0;
+function fmtDur(sec){if(sec==null||sec===""||typeof sec==="boolean")return "-";var d=Number(sec);if(!isFinite(d))return "-";if(d<0)d=0;
  if(d<90)return Math.round(d)+"s";if(d<5400)return Math.round(d/60)+"m";
  if(d<172800)return (d/3600).toFixed(1)+"h";return Math.round(d/86400)+"d";}
+function ago(ts){if(!ts)return "-";return fmtDur(NOW/1000-ts);}
 function fit(){}
 function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1399,"B3"],[1400,1649,"B5"],[1650,1714,"B8"],[1750,1784,"B20"],[1850,1919,"B28"],[1950,1999,"B25"],[2000,2149,"B7"],[2150,2179,"B13"],[2180,2249,"B14"],[2250,2299,"B12"],[2300,2399,"B17"],[2600,2649,"B38"],[2650,2729,"B41"],[2730,2849,"B42"],[2850,2919,"B43"],[2920,3019,"B48"]];
  for(var i=0;i<r.length;i++)if(e>=r[i][0]&&e<=r[i][1])return r[i][2];return "?";}
@@ -1778,7 +1779,7 @@ function drawHeat(){_LAST_FETCH.heat=Date.now();fetch("/api/heat").then(function
  var hm=$("heatMeta");if(hm)hm.textContent="6H · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},2500);
-function fmtDur(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
+function fmtDwell(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
 function drawFP(){_LAST_FETCH.fp=Date.now();fetch("/api/atlas").then(function(r){return r.json()}).then(function(rows){
  var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
  var html="",i,d;
@@ -1787,7 +1788,7 @@ function drawFP(){_LAST_FETCH.fp=Date.now();fetch("/api/atlas").then(function(r)
   html+='<div class="fp-id">'+esc(d.label||d.ssid||(d.probe_only?"PROBE-ONLY":"(hidden ssid)"))+'</div>';
   html+='<div class="fp-mac">'+d.bssid+' · OUI '+d.oui+'</div>';
   html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
-  html+='<div class="fp-row">DWELL <b>'+fmtDur(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
+  html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
   html+='</div>';}
  grid.innerHTML=html;
  var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · probe-only outlined hot";
@@ -1880,7 +1881,7 @@ function drawPresLedger(){
  var el=$("presLedger");if(!el)return;
  var cs=(window.INS&&window.INS.contacts)||{};
  var tracked=0,labeled=0,here=0,silent=0,rows=[];
- for(var k in cs){var c=cs[k];tracked++;if(c.label)labeled++;
+ for(var k in cs){var c=cs[k];tracked++;if(Boolean(c.labeled))labeled++;
   if(c.last_ago<=120)here++;if(c.last_ago>900&&c.last_ago<5400)silent++;
   rows.push([k,c]);}
  rows.sort(function(a,b){return (b[1].n||0)-(a[1].n||0);});
@@ -1890,8 +1891,8 @@ function drawPresLedger(){
    '<span style="flex:1;color:#e8ecf4">'+esc(c2.label||k2.slice(2,16))+'</span>'+
    '<span style="width:60px;color:#98a2b6">n '+c2.n+'</span>'+
    '<span style="width:70px;color:#98a2b6">dwell '+c2.dwell_h+'h</span>'+
-   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">last '+ago(c2.last_ago)+'</span>'+
-   '<span style="width:60px;color:'+(c2.label?"#2dccd3":"#8b97ad")+'">'+(c2.label?"LABELED":"--")+'</span></div>';}
+   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">last '+fmtDur(c2.last_ago)+'</span>'+
+   '<span style="width:60px;color:'+(Boolean(c2.labeled)?"#2dccd3":"#8b97ad")+'">'+(Boolean(c2.labeled)?"LABELED":"--")+'</span></div>';}
  el.innerHTML=h;
  var m=$("presLedgerMeta");if(m)m.textContent=tracked+" tracked · "+labeled+" labeled";
 }

@@ -1412,52 +1412,64 @@ def insights_bundle():
     now = time.time()
     t24 = now - 86400
     c = s2_db()
-    per = {}
-    for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-        d = per.setdefault(key, [])
-        d.append((ts, v))
-    names = {}
     try:
-        for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-            names["w:" + b] = nm or "<hidden>"
-    except Exception:
-        pass
-    out = {"now": now, "contacts": {}}
-    for key, pts in per.items():
-        n = len(pts)
-        if n < 5:
-            continue
-        pts.sort()
-        last = pts[-1][0]
-        sx = sy = sxx = sxy = 0.0
-        m60 = 0
-        for ts, v in pts:
-            if ts >= now - 3600:
-                x = (ts - now) / 3600.0
-                sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
-        slope = 0.0
-        if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
-            slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
-        ci = max(range(n), key=lambda i: pts[i][1])
-        out["contacts"][key] = {
-            "n": n, "last_ago": int(now - last),
-            "slope": round(slope, 2),
-            "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
-            "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
-            "label": names.get(key, key[:16]),
-        }
-    arr = []
-    for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
-        if mn and now - mn < 900 and key in out["contacts"]:
-            arr.append(key)
-    out["arrivals"] = arr[:50]
-    out["approaching"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
-        key=lambda k: -out["contacts"][k]["slope"])[:50]
-    out["receding"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
-        key=lambda k: out["contacts"][k]["slope"])[:50]
-    return out
+        per = {}
+        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+            d = per.setdefault(key, [])
+            d.append((ts, v))
+        names = {}
+        try:
+            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
+                names["w:" + b] = nm or "<hidden>"
+        except Exception:
+            pass
+        notes = {}
+        try:
+            for k, t in c.execute("SELECT key, txt FROM notes"):
+                notes[k] = (t or "").strip()
+        except Exception:
+            pass
+        out = {"now": now, "contacts": {}}
+        for key, pts in per.items():
+            n = len(pts)
+            if n < 5:
+                continue
+            pts.sort()
+            last = pts[-1][0]
+            sx = sy = sxx = sxy = 0.0
+            m60 = 0
+            for ts, v in pts:
+                if ts >= now - 3600:
+                    x = (ts - now) / 3600.0
+                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+            slope = 0.0
+            if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
+                slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
+            ci = max(range(n), key=lambda i: pts[i][1])
+            note = notes.get(key, "")
+            out["contacts"][key] = {
+                "n": n, "last_ago": int(now - last),
+                "slope": round(slope, 2),
+                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "note": note,
+                "labeled": bool(note),
+                "label": note or names.get(key, key[:16]),
+            }
+        arr = []
+        for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
+            if mn and now - mn < 900 and key in out["contacts"]:
+                arr.append(key)
+        out["arrivals"] = arr[:50]
+        out["approaching"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
+            key=lambda k: -out["contacts"][k]["slope"])[:50]
+        out["receding"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
+            key=lambda k: out["contacts"][k]["slope"])[:50]
+        return out
+    finally:
+        c.close()
 
 def field_bundle():
     import time as _t
