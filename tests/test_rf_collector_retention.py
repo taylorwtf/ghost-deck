@@ -214,7 +214,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertEqual(st.get("wifi"), "LIVE")
         self.assertEqual(st.get("wifi_src"), "dumpsys")
         # Old row must still be present because wifi_poll no longer prunes rssi_hist
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist WHERE key='w:old'").fetchone()[0], 1)
 
     def test_main_loop_respects_pruning_interval_across_st_resets(self):
         out_path = os.path.join(self.tmpdir, "deck_state.json")
