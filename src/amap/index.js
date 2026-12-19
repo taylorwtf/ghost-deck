@@ -40,7 +40,7 @@ import { RestBridge } from "./rest-bridge.js";
       if (sc) core.runScene(sc);
       else core.toast("no scene named " + name, true);
     },
-    allOff: () => core.wrap.querySelector("#bAllOff").click()
+    allOff: () => core.allOff()
   };
   if (q.get("edit") === "1" && !core.kiosk) core.setEdit(true);
 })();
