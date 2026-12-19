@@ -12,8 +12,13 @@ FASTBOOT_BIN="${FASTBOOT_BIN:-fastboot}"
 DEVICE_STAGE_DIR="${DEVICE_STAGE_DIR:-/data/adb/a506_zap}"
 DEVICE_MANIFEST_FILE="${DEVICE_MANIFEST_FILE:-$DEVICE_STAGE_DIR/a506_zap.sha256}"
 DEVICE_HOOK_PATH="${DEVICE_HOOK_PATH:-/data/adb/post-fs-data.d/10-a506-zap-pil.sh}"
+DEVICE_EXPECTED_UID="${DEVICE_EXPECTED_UID:-0}"
 FLASH_SEGMENTS="a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02"
 FLASH_ERR=""
+
+flash_sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
 
 flash_usage() {
   cat <<'EOF'
@@ -155,17 +160,148 @@ flash_verify_device_stage() {
   _fvd_serial="${1:-}"
   FLASH_ERR=""
 
-  _fvd_remote_cmd="su -c '
-    set -e
-    [ -f \"$DEVICE_HOOK_PATH\" ] && [ -x \"$DEVICE_HOOK_PATH\" ] || { echo \"MISSING_HOOK:$DEVICE_HOOK_PATH\"; exit 11; }
-    [ -d \"$DEVICE_STAGE_DIR\" ] && [ ! -L \"$DEVICE_STAGE_DIR\" ] || { echo \"MISSING_STAGE_DIR:$DEVICE_STAGE_DIR\"; exit 12; }
-    [ -f \"$DEVICE_MANIFEST_FILE\" ] && [ ! -L \"$DEVICE_MANIFEST_FILE\" ] || { echo \"MISSING_MANIFEST:$DEVICE_MANIFEST_FILE\"; exit 13; }
-    for s in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
-      [ -f \"$DEVICE_STAGE_DIR/\$s\" ] && [ ! -L \"$DEVICE_STAGE_DIR/\$s\" ] || { echo \"MISSING_SEGMENT:\$s\"; exit 14; }
-    done
-    (cd \"$DEVICE_STAGE_DIR\" && sha256sum -c \"$DEVICE_MANIFEST_FILE\") >/dev/null 2>&1 || { echo \"MANIFEST_VERIFY_FAILED\"; exit 15; }
-    echo \"STAGE_OK\"
-  '"
+  case "${DEVICE_EXPECTED_UID:-}" in
+    ''|*[!0-9]*)
+      FLASH_ERR="invalid DEVICE_EXPECTED_UID: ${DEVICE_EXPECTED_UID:-<empty>}"
+      return 1
+      ;;
+  esac
+
+  _fvd_hook_q=$(flash_sh_quote "$DEVICE_HOOK_PATH")
+  _fvd_stage_q=$(flash_sh_quote "$DEVICE_STAGE_DIR")
+  _fvd_manifest_q=$(flash_sh_quote "$DEVICE_MANIFEST_FILE")
+  _fvd_uid_q=$(flash_sh_quote "$DEVICE_EXPECTED_UID")
+
+  _fvd_script=$(cat <<'EOF'
+set -e
+set -f
+
+get_uid() {
+  _u=$(stat -c '%u' "$1" 2>/dev/null) || _u=$(stat -f '%u' "$1" 2>/dev/null) || return 1
+  case "$_u" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_u"
+}
+
+get_mode() {
+  _m=$(stat -c '%a' "$1" 2>/dev/null) || _m=$(stat -f '%Lp' "$1" 2>/dev/null) || return 1
+  case "$_m" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%s\n' "$_m"
+}
+
+verify_dir() {
+  _vd_d="$1"
+  _vd_label="$2"
+  [ -n "$_vd_d" ] || { echo "UNTRUSTED_${_vd_label}:empty_dir"; return 1; }
+  [ ! -L "$_vd_d" ] || { echo "UNTRUSTED_${_vd_label}:symlink:$_vd_d"; return 1; }
+  [ -d "$_vd_d" ] || { echo "MISSING_${_vd_label}:$_vd_d"; return 1; }
+  _vd_uid=$(get_uid "$_vd_d") || { echo "UNTRUSTED_${_vd_label}:stat_uid_failed:$_vd_d"; return 1; }
+  [ "$_vd_uid" = "$DEVICE_EXPECTED_UID" ] || { echo "UNTRUSTED_${_vd_label}:uid_${_vd_uid}_expected_${DEVICE_EXPECTED_UID}:$_vd_d"; return 1; }
+  _vd_mode=$(get_mode "$_vd_d") || { echo "UNTRUSTED_${_vd_label}:stat_mode_failed:$_vd_d"; return 1; }
+  [ $(( (0$_vd_mode) & 0022 )) -eq 0 ] || { echo "UNTRUSTED_${_vd_label}:unsafe_mode_${_vd_mode}:$_vd_d"; return 1; }
+  return 0
+}
+
+verify_file() {
+  _vf_f="$1"
+  _vf_label="$2"
+  [ -n "$_vf_f" ] || { echo "UNTRUSTED_${_vf_label}:empty_file"; return 1; }
+  _vf_p=$(dirname "$_vf_f")
+  verify_dir "$_vf_p" "${_vf_label}_PARENT" || return 1
+  [ ! -L "$_vf_f" ] || { echo "UNTRUSTED_${_vf_label}:symlink:$_vf_f"; return 1; }
+  [ -f "$_vf_f" ] || { echo "MISSING_${_vf_label}:$_vf_f"; return 1; }
+  _vf_uid=$(get_uid "$_vf_f") || { echo "UNTRUSTED_${_vf_label}:stat_uid_failed:$_vf_f"; return 1; }
+  [ "$_vf_uid" = "$DEVICE_EXPECTED_UID" ] || { echo "UNTRUSTED_${_vf_label}:uid_${_vf_uid}_expected_${DEVICE_EXPECTED_UID}:$_vf_f"; return 1; }
+  _vf_mode=$(get_mode "$_vf_f") || { echo "UNTRUSTED_${_vf_label}:stat_mode_failed:$_vf_f"; return 1; }
+  [ $(( (0$_vf_mode) & 0022 )) -eq 0 ] || { echo "UNTRUSTED_${_vf_label}:unsafe_mode_${_vf_mode}:$_vf_f"; return 1; }
+  return 0
+}
+
+sha256_file() {
+  _sf="$1"
+  [ -n "$_sf" ] && [ ! -L "$_sf" ] && [ -f "$_sf" ] || return 1
+  _so=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    _so=$(sha256sum "$_sf" 2>/dev/null) || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    _so=$(shasum -a 256 "$_sf" 2>/dev/null) || return 1
+  elif command -v toybox >/dev/null 2>&1; then
+    _so=$(toybox sha256sum "$_sf" 2>/dev/null) || return 1
+  elif command -v busybox >/dev/null 2>&1; then
+    _so=$(busybox sha256sum "$_sf" 2>/dev/null) || return 1
+  else
+    return 1
+  fi
+  _sh="${_so%% *}"
+  _sh="${_sh%%	*}"
+  case "$_sh" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ "${#_sh}" -eq 64 ] || return 1
+  printf '%s\n' "$_sh" | tr 'A-F' 'a-f'
+}
+
+manifest_hash_for() {
+  _mf="$1"
+  _mt="$2"
+  _mfound=""
+  _mcount=0
+  [ -n "$_mf" ] && [ ! -L "$_mf" ] && [ -f "$_mf" ] || return 1
+  while IFS= read -r _mline || [ -n "$_mline" ]; do
+    _mline=$(printf '%s' "$_mline" | tr -d '\r')
+    case "$_mline" in
+      ''|'#'*) continue ;;
+    esac
+    _mh=""
+    _mname=""
+    _mextra=""
+    IFS=$(printf ' \t') read -r _mh _mname _mextra <<MLINE_EOF
+$_mline
+MLINE_EOF
+    if [ -z "$_mh" ] || [ -z "$_mname" ] || [ -n "$_mextra" ]; then
+      return 1
+    fi
+    _mname="${_mname#\*}"
+    _mname="${_mname#./}"
+    if [ "$_mname" = "$_mt" ]; then
+      case "$_mh" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+      esac
+      [ "${#_mh}" -eq 64 ] || return 1
+      _mfound=$(printf '%s' "$_mh" | tr 'A-F' 'a-f')
+      _mcount=$((_mcount + 1))
+    fi
+  done < "$_mf"
+  [ "$_mcount" -eq 1 ] && [ -n "$_mfound" ] || return 1
+  printf '%s\n' "$_mfound"
+}
+
+verify_file "$DEVICE_HOOK_PATH" HOOK || exit 11
+[ -x "$DEVICE_HOOK_PATH" ] || { echo "HOOK_NOT_EXECUTABLE:$DEVICE_HOOK_PATH"; exit 11; }
+verify_dir "$DEVICE_STAGE_DIR" STAGE_DIR || exit 12
+verify_file "$DEVICE_MANIFEST_FILE" MANIFEST || exit 13
+
+for s in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
+  expected=$(manifest_hash_for "$DEVICE_MANIFEST_FILE" "$s") || { echo "MANIFEST_INVALID:$s"; exit 15; }
+  verify_file "$DEVICE_STAGE_DIR/$s" SEGMENT || exit 14
+  actual=$(sha256_file "$DEVICE_STAGE_DIR/$s") || { echo "HASH_FAILED:$s"; exit 16; }
+  [ "$actual" = "$expected" ] || { echo "HASH_MISMATCH:$s"; exit 17; }
+done
+
+echo "STAGE_OK"
+EOF
+)
+
+  _fvd_inner="DEVICE_HOOK_PATH=$_fvd_hook_q
+DEVICE_STAGE_DIR=$_fvd_stage_q
+DEVICE_MANIFEST_FILE=$_fvd_manifest_q
+DEVICE_EXPECTED_UID=$_fvd_uid_q
+$_fvd_script"
+
+  _fvd_remote_cmd="su -c $(flash_sh_quote "$_fvd_inner")"
 
   if [ -n "$_fvd_serial" ]; then
     _fvd_out=$("$ADB_BIN" -s "$_fvd_serial" shell "$_fvd_remote_cmd" 2>&1)
@@ -199,16 +335,31 @@ flash_modem_main() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --image)
+        if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+          printf '[ERROR] Option %s requires a value\n' "$1" >&2
+          flash_usage >&2
+          return 2
+        fi
         shift
-        _fm_image="${1:-}"
+        _fm_image="$1"
         ;;
       --manifest)
+        if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+          printf '[ERROR] Option %s requires a value\n' "$1" >&2
+          flash_usage >&2
+          return 2
+        fi
         shift
-        _fm_manifest="${1:-}"
+        _fm_manifest="$1"
         ;;
       --serial)
+        if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+          printf '[ERROR] Option %s requires a value\n' "$1" >&2
+          flash_usage >&2
+          return 2
+        fi
         shift
-        _fm_serial="${1:-}"
+        _fm_serial="$1"
         ;;
       --verify-only)
         _fm_verify_only=1

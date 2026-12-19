@@ -490,6 +490,238 @@ assert_eq "flash-modem --dry-run succeeds" "0" "$DRY_RC"
 assert_str_contains "flash-modem --dry-run prints a506_zap warning" "$DRY_OUT" "a506_zap"
 assert_str_contains "flash-modem --dry-run prints fastboot flash modem" "$DRY_OUT" "flash modem $FAKE_MODEM_IMG"
 
+# 9b. Remote verification hardening via mock adb + mock su against local temp dirs
+cat > "$MOCK_BIN/su" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-c" ]; then
+  shift
+  exec sh -c "$1"
+fi
+exec sh -c "$*"
+EOF
+chmod 755 "$MOCK_BIN/su"
+
+cat > "$MOCK_BIN/adb_exec" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-s" ]; then
+  shift 2
+fi
+if [ "\${1:-}" = "shell" ]; then
+  shift
+  PATH="$MOCK_BIN:\$PATH" exec sh -c "\$*"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/adb_exec"
+
+ORIG_DEVICE_STAGE_DIR="$DEVICE_STAGE_DIR"
+ORIG_DEVICE_MANIFEST_FILE="$DEVICE_MANIFEST_FILE"
+ORIG_DEVICE_HOOK_PATH="$DEVICE_HOOK_PATH"
+ORIG_DEVICE_EXPECTED_UID="$DEVICE_EXPECTED_UID"
+
+setup_flash_device_case() {
+  _fdc_name="$1"
+  _fdc_root="$TMPDIR_ROOT/flash_dev_$_fdc_name"
+  rm -rf "$_fdc_root"
+  mkdir -p "$_fdc_root/post-fs-data.d" "$_fdc_root/stage"
+  chmod 755 "$_fdc_root/post-fs-data.d"
+  chmod 700 "$_fdc_root/stage"
+
+  DEVICE_HOOK_PATH="$_fdc_root/post-fs-data.d/10-a506-zap-pil.sh"
+  DEVICE_STAGE_DIR="$_fdc_root/stage"
+  DEVICE_MANIFEST_FILE="$DEVICE_STAGE_DIR/a506_zap.sha256"
+  DEVICE_EXPECTED_UID="$CURRENT_UID"
+  ADB_BIN="$MOCK_BIN/adb_exec"
+
+  printf '#!/system/bin/sh\nexit 0\n' > "$DEVICE_HOOK_PATH"
+  chmod 755 "$DEVICE_HOOK_PATH"
+
+  printf 'DEV-MDT-V1\n' > "$DEVICE_STAGE_DIR/a506_zap.mdt"
+  printf 'DEV-B00-V1\n' > "$DEVICE_STAGE_DIR/a506_zap.b00"
+  printf 'DEV-B01-V1\n' > "$DEVICE_STAGE_DIR/a506_zap.b01"
+  printf 'DEV-B02-V1\n' > "$DEVICE_STAGE_DIR/a506_zap.b02"
+  chmod 644 "$DEVICE_STAGE_DIR/a506_zap.mdt" "$DEVICE_STAGE_DIR/a506_zap.b00" \
+            "$DEVICE_STAGE_DIR/a506_zap.b01" "$DEVICE_STAGE_DIR/a506_zap.b02"
+
+  : > "$DEVICE_MANIFEST_FILE"
+  for _fdc_seg in $FLASH_SEGMENTS; do
+    _fdc_h=$(flash_sha256_file "$DEVICE_STAGE_DIR/$_fdc_seg")
+    printf '%s  %s\n' "$_fdc_h" "$_fdc_seg" >> "$DEVICE_MANIFEST_FILE"
+  done
+  chmod 644 "$DEVICE_MANIFEST_FILE"
+}
+
+# Healthy local device stage passes --verify-only
+setup_flash_device_case "healthy"
+assert_pass "flash-modem remote verify passes on healthy trusted device stage" \
+  flash_verify_device_stage "TBX704V"
+
+# Binary-mode *filename manifest entries pass without pathname globbing
+setup_flash_device_case "binary_manifest"
+printf 'decoy\n' > "$DEVICE_STAGE_DIR/decoy_a506_zap.mdt"
+: > "$DEVICE_MANIFEST_FILE"
+for _fdc_seg in $FLASH_SEGMENTS; do
+  _fdc_h=$(flash_sha256_file "$DEVICE_STAGE_DIR/$_fdc_seg")
+  printf '%s *%s\n' "$_fdc_h" "$_fdc_seg" >> "$DEVICE_MANIFEST_FILE"
+done
+chmod 644 "$DEVICE_MANIFEST_FILE"
+assert_pass "flash-modem remote verify accepts *filename entries without globbing" \
+  flash_verify_device_stage
+
+# Symlink rejections
+setup_flash_device_case "symlink_hook"
+REAL_HOOK="$TMPDIR_ROOT/real_hook.sh"
+cp "$DEVICE_HOOK_PATH" "$REAL_HOOK"
+chmod 755 "$REAL_HOOK"
+rm -f "$DEVICE_HOOK_PATH"
+ln -s "$REAL_HOOK" "$DEVICE_HOOK_PATH"
+assert_fail "flash-modem remote verify rejects symlinked hook" flash_verify_device_stage
+assert_str_contains "symlinked hook error mentions symlink" "$FLASH_ERR" "UNTRUSTED_HOOK:symlink"
+
+setup_flash_device_case "symlink_hook_parent"
+REAL_HOOK_DIR="$TMPDIR_ROOT/real_post_fs_data_d"
+mkdir -p "$REAL_HOOK_DIR"
+chmod 755 "$REAL_HOOK_DIR"
+cp "$DEVICE_HOOK_PATH" "$REAL_HOOK_DIR/10-a506-zap-pil.sh"
+chmod 755 "$REAL_HOOK_DIR/10-a506-zap-pil.sh"
+_hp_dir=$(dirname "$DEVICE_HOOK_PATH")
+rm -rf "$_hp_dir"
+ln -s "$REAL_HOOK_DIR" "$_hp_dir"
+assert_fail "flash-modem remote verify rejects symlinked hook parent dir" flash_verify_device_stage
+assert_str_contains "symlinked hook parent error mentions symlink" "$FLASH_ERR" "UNTRUSTED_HOOK_PARENT:symlink"
+
+setup_flash_device_case "symlink_stage_dir"
+REAL_STAGE_DIR="$TMPDIR_ROOT/real_stage_dir"
+rm -rf "$REAL_STAGE_DIR"
+mv "$DEVICE_STAGE_DIR" "$REAL_STAGE_DIR"
+ln -s "$REAL_STAGE_DIR" "$DEVICE_STAGE_DIR"
+assert_fail "flash-modem remote verify rejects symlinked stage dir" flash_verify_device_stage
+assert_str_contains "symlinked stage dir error mentions symlink" "$FLASH_ERR" "UNTRUSTED_STAGE_DIR:symlink"
+
+setup_flash_device_case "symlink_manifest"
+REAL_MANIFEST="$TMPDIR_ROOT/real_manifest.sha256"
+cp "$DEVICE_MANIFEST_FILE" "$REAL_MANIFEST"
+chmod 644 "$REAL_MANIFEST"
+rm -f "$DEVICE_MANIFEST_FILE"
+ln -s "$REAL_MANIFEST" "$DEVICE_MANIFEST_FILE"
+assert_fail "flash-modem remote verify rejects symlinked manifest" flash_verify_device_stage
+assert_str_contains "symlinked manifest error mentions symlink" "$FLASH_ERR" "UNTRUSTED_MANIFEST:symlink"
+
+setup_flash_device_case "symlink_segment"
+rm -f "$DEVICE_STAGE_DIR/a506_zap.b02"
+ln -s "$DEVICE_STAGE_DIR/a506_zap.b01" "$DEVICE_STAGE_DIR/a506_zap.b02"
+assert_fail "flash-modem remote verify rejects symlinked segment" flash_verify_device_stage
+assert_str_contains "symlinked segment error mentions symlink" "$FLASH_ERR" "UNTRUSTED_SEGMENT:symlink"
+
+# Bad modes (group/world-writable, non-executable hook)
+setup_flash_device_case "bad_mode_hook_parent"
+chmod 775 "$(dirname "$DEVICE_HOOK_PATH")"
+assert_fail "flash-modem remote verify rejects group-writable hook parent dir" flash_verify_device_stage
+assert_str_contains "group-writable hook parent error mentions unsafe_mode" "$FLASH_ERR" "UNTRUSTED_HOOK_PARENT:unsafe_mode"
+chmod 755 "$(dirname "$DEVICE_HOOK_PATH")"
+
+setup_flash_device_case "bad_mode_hook"
+chmod 777 "$DEVICE_HOOK_PATH"
+assert_fail "flash-modem remote verify rejects world-writable hook" flash_verify_device_stage
+assert_str_contains "world-writable hook error mentions unsafe_mode" "$FLASH_ERR" "UNTRUSTED_HOOK:unsafe_mode"
+chmod 755 "$DEVICE_HOOK_PATH"
+
+setup_flash_device_case "nonexec_hook"
+chmod 644 "$DEVICE_HOOK_PATH"
+assert_fail "flash-modem remote verify rejects non-executable hook" flash_verify_device_stage
+assert_str_contains "non-executable hook error mentions HOOK_NOT_EXECUTABLE" "$FLASH_ERR" "HOOK_NOT_EXECUTABLE"
+chmod 755 "$DEVICE_HOOK_PATH"
+
+setup_flash_device_case "bad_mode_stage_dir"
+chmod 775 "$DEVICE_STAGE_DIR"
+assert_fail "flash-modem remote verify rejects group-writable stage dir" flash_verify_device_stage
+assert_str_contains "group-writable stage dir error mentions unsafe_mode" "$FLASH_ERR" "UNTRUSTED_STAGE_DIR:unsafe_mode"
+chmod 700 "$DEVICE_STAGE_DIR"
+
+setup_flash_device_case "bad_mode_manifest"
+chmod 664 "$DEVICE_MANIFEST_FILE"
+assert_fail "flash-modem remote verify rejects group-writable manifest" flash_verify_device_stage
+assert_str_contains "group-writable manifest error mentions unsafe_mode" "$FLASH_ERR" "UNTRUSTED_MANIFEST:unsafe_mode"
+chmod 644 "$DEVICE_MANIFEST_FILE"
+
+setup_flash_device_case "bad_mode_segment"
+chmod 666 "$DEVICE_STAGE_DIR/a506_zap.b00"
+assert_fail "flash-modem remote verify rejects world-writable segment" flash_verify_device_stage
+assert_str_contains "world-writable segment error mentions unsafe_mode" "$FLASH_ERR" "UNTRUSTED_SEGMENT:unsafe_mode"
+chmod 644 "$DEVICE_STAGE_DIR/a506_zap.b00"
+
+# Wrong UID rejection
+setup_flash_device_case "wrong_uid"
+if [ "$CURRENT_UID" != "0" ]; then
+  DEVICE_EXPECTED_UID=0
+else
+  DEVICE_EXPECTED_UID=1
+fi
+assert_fail "flash-modem remote verify rejects wrong UID" flash_verify_device_stage
+assert_str_contains "wrong UID error mentions expected uid" "$FLASH_ERR" "expected_${DEVICE_EXPECTED_UID}"
+
+# Partial, duplicate, and malformed manifests
+setup_flash_device_case "partial_manifest"
+grep -v 'a506_zap.b02' "$DEVICE_MANIFEST_FILE" > "${DEVICE_MANIFEST_FILE}.tmp"
+mv -f "${DEVICE_MANIFEST_FILE}.tmp" "$DEVICE_MANIFEST_FILE"
+chmod 644 "$DEVICE_MANIFEST_FILE"
+assert_fail "flash-modem remote verify rejects partial 3-segment manifest" flash_verify_device_stage
+assert_str_contains "partial manifest error mentions a506_zap.b02" "$FLASH_ERR" "MANIFEST_INVALID:a506_zap.b02"
+
+setup_flash_device_case "duplicate_manifest"
+_dup_line=$(grep 'a506_zap.mdt' "$DEVICE_MANIFEST_FILE")
+printf '%s\n' "$_dup_line" >> "$DEVICE_MANIFEST_FILE"
+assert_fail "flash-modem remote verify rejects duplicate manifest entry" flash_verify_device_stage
+assert_str_contains "duplicate manifest error mentions a506_zap.mdt" "$FLASH_ERR" "MANIFEST_INVALID:a506_zap.mdt"
+
+setup_flash_device_case "malformed_manifest"
+_bad_h=$(flash_sha256_file "$DEVICE_STAGE_DIR/a506_zap.mdt")
+printf '%s  a506_zap.mdt  extra_field\n' "$_bad_h" >> "$DEVICE_MANIFEST_FILE"
+assert_fail "flash-modem remote verify rejects malformed manifest line" flash_verify_device_stage
+assert_str_contains "malformed manifest error mentions MANIFEST_INVALID" "$FLASH_ERR" "MANIFEST_INVALID"
+
+# Hash mismatch on staged segment
+setup_flash_device_case "hash_mismatch"
+printf 'CORRUPTED-B01-DATA\n' > "$DEVICE_STAGE_DIR/a506_zap.b01"
+chmod 644 "$DEVICE_STAGE_DIR/a506_zap.b01"
+assert_fail "flash-modem remote verify rejects segment hash mismatch" flash_verify_device_stage
+assert_str_contains "hash mismatch error mentions a506_zap.b01" "$FLASH_ERR" "HASH_MISMATCH:a506_zap.b01"
+
+# Restore default device variables after remote verify tests
+DEVICE_STAGE_DIR="$ORIG_DEVICE_STAGE_DIR"
+DEVICE_MANIFEST_FILE="$ORIG_DEVICE_MANIFEST_FILE"
+DEVICE_HOOK_PATH="$ORIG_DEVICE_HOOK_PATH"
+DEVICE_EXPECTED_UID="$ORIG_DEVICE_EXPECTED_UID"
+
+# 9c. CLI option value guards (--image, --manifest, --serial)
+for _opt in --image --manifest --serial; do
+  _miss_out=$(flash_modem_main "$_opt" 2>&1)
+  _miss_rc=$?
+  assert_eq "flash-modem $_opt without value exits 2" "2" "$_miss_rc"
+  assert_str_contains "flash-modem $_opt without value prints missing-value error" "$_miss_out" "Option $_opt requires a value"
+  assert_str_contains "flash-modem $_opt without value prints usage" "$_miss_out" "Usage: flash-modem.sh"
+  case "$_miss_out" in
+    *"shift"*)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: flash-modem %s without value triggered shell shift error: %s\n' "$_opt" "$_miss_out" >&2
+      ;;
+    *)
+      PASS=$((PASS + 1))
+      printf 'PASS: flash-modem %s without value has no shell shift error\n' "$_opt"
+      ;;
+  esac
+
+  _empty_out=$(flash_modem_main "$_opt" "" 2>&1)
+  _empty_rc=$?
+  assert_eq "flash-modem $_opt with empty value exits 2" "2" "$_empty_rc"
+  assert_str_contains "flash-modem $_opt with empty value prints missing-value error" "$_empty_out" "Option $_opt requires a value"
+done
+
+_cli_serial_out=$(sh "$REPO_ROOT/boot/flash-modem.sh" --serial 2>&1)
+_cli_serial_rc=$?
+assert_eq "sh boot/flash-modem.sh --serial exits 2" "2" "$_cli_serial_rc"
+assert_str_contains "sh boot/flash-modem.sh --serial prints missing-value error" "$_cli_serial_out" "Option --serial requires a value"
+
 # ============================================================================
 # 10. vfat / msdos best-effort chmod/chown vs strict POSIX filesystem behavior
 # ============================================================================
