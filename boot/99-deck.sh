@@ -12,6 +12,7 @@ PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 PSTORE_DIR="${PSTORE_DIR:-/sys/fs/pstore}"
 PSTORE_ARCHIVE_DIR="${PSTORE_ARCHIVE_DIR:-$LOG_DIR/pstore}"
 PSTORE_MAX_FILES="${PSTORE_MAX_FILES:-20}"
+PSTORE_CONSUME_SOURCE="${PSTORE_CONSUME_SOURCE:-0}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
@@ -386,7 +387,181 @@ check_pil_guard_status() {
   boot_log "$_pil_line" "$_pil_uid"
 }
 
-# Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded UTC-timestamped archive.
+# Compute a portable content digest for pstore deduplication (sha256sum with POSIX cksum fallback).
+pstore_file_digest() {
+  _pfd_path="$1"
+  [ -f "$_pfd_path" ] && [ ! -L "$_pfd_path" ] || return 1
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    if _pfd_out=$(sha256sum "$_pfd_path" 2>/dev/null); then
+      _pfd_hex="${_pfd_out%%[ 	]*}"
+      case "$_pfd_hex" in
+        ''|*[!0-9a-fA-F]*) ;;
+        *)
+          if [ "${#_pfd_hex}" -eq 64 ]; then
+            printf 'sha256:%s\n' "$_pfd_hex"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  fi
+
+  if command -v cksum >/dev/null 2>&1; then
+    if _pfd_out=$(cksum "$_pfd_path" 2>/dev/null); then
+      _pfd_crc="${_pfd_out%%[ 	]*}"
+      _pfd_rest="${_pfd_out#*[ 	]}"
+      while [ "${_pfd_rest# }" != "$_pfd_rest" ]; do
+        _pfd_rest="${_pfd_rest# }"
+      done
+      while [ "${_pfd_rest#	}" != "$_pfd_rest" ]; do
+        _pfd_rest="${_pfd_rest#	}"
+      done
+      _pfd_len="${_pfd_rest%%[ 	]*}"
+      case "$_pfd_crc" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      case "$_pfd_len" in
+        ''|*[!0-9]*) return 1 ;;
+      esac
+      printf 'cksum:%s:%s\n' "$_pfd_crc" "$_pfd_len"
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# Validate a single line in the trusted pstore hash index.
+pstore_validate_hash_line() {
+  _pvh_line="$1"
+  case "$_pvh_line" in
+    sha256:*)
+      _pvh_val="${_pvh_line#sha256:}"
+      case "$_pvh_val" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+      esac
+      [ "${#_pvh_val}" -eq 64 ] || return 1
+      return 0
+      ;;
+    cksum:*)
+      _pvh_rest="${_pvh_line#cksum:}"
+      case "$_pvh_rest" in
+        *:*)
+          _pvh_crc="${_pvh_rest%%:*}"
+          _pvh_len="${_pvh_rest#*:}"
+          case "$_pvh_crc" in
+            ''|*[!0-9]*) return 1 ;;
+          esac
+          case "$_pvh_len" in
+            ''|*[!0-9]*) return 1 ;;
+          esac
+          return 0
+          ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Check whether a digest already exists in the trusted pstore hash index.
+pstore_hash_exists() {
+  _phe_file="$1"
+  _phe_digest="$2"
+  [ -f "$_phe_file" ] && [ ! -L "$_phe_file" ] || return 1
+  while IFS= read -r _phe_line || [ -n "$_phe_line" ]; do
+    if [ "$_phe_line" = "$_phe_digest" ]; then
+      return 0
+    fi
+  done < "$_phe_file"
+  return 1
+}
+
+# Atomically write a trusted state file inside PSTORE_ARCHIVE_DIR with mode 0600 and sync.
+pstore_write_trusted_file() {
+  _pwt_file="$1"
+  _pwt_content="$2"
+  _pwt_uid="${3:-0}"
+
+  if ! verify_trusted_log "$_pwt_file" "$_pwt_uid"; then
+    boot_log "[BOOT] REFUSED pstore state ($_pwt_file): $TRUST_ERR" "$_pwt_uid"
+    return 1
+  fi
+
+  _pwt_tmp="${_pwt_file}.tmp.$$"
+  if ! verify_trusted_log "$_pwt_tmp" "$_pwt_uid"; then
+    boot_log "[BOOT] REFUSED pstore state temp ($_pwt_tmp): $TRUST_ERR" "$_pwt_uid"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    printf '%s\n' "$_pwt_content" > "$_pwt_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_pwt_tmp" 2>/dev/null || true
+    boot_log "[BOOT] ERROR failed to write pstore state temp $_pwt_tmp" "$_pwt_uid"
+    return 1
+  fi
+
+  chmod 600 "$_pwt_tmp" 2>/dev/null || true
+  if ! mv -f "$_pwt_tmp" "$_pwt_file" 2>/dev/null; then
+    rm -f "$_pwt_tmp" 2>/dev/null || true
+    boot_log "[BOOT] ERROR failed to rename pstore state temp $_pwt_tmp -> $_pwt_file" "$_pwt_uid"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  return 0
+}
+
+# Atomically append a validated digest entry to the trusted pstore hash index.
+pstore_append_hash_index() {
+  _pah_file="$1"
+  _pah_digest="$2"
+  _pah_uid="${3:-0}"
+
+  if ! verify_trusted_log "$_pah_file" "$_pah_uid"; then
+    boot_log "[BOOT] REFUSED pstore hash index ($_pah_file): $TRUST_ERR" "$_pah_uid"
+    return 1
+  fi
+
+  _pah_tmp="${_pah_file}.tmp.$$"
+  if ! verify_trusted_log "$_pah_tmp" "$_pah_uid"; then
+    boot_log "[BOOT] REFUSED pstore hash index temp ($_pah_tmp): $TRUST_ERR" "$_pah_uid"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    : > "$_pah_tmp" || exit 1
+    if [ -f "$_pah_file" ]; then
+      while IFS= read -r _pah_line || [ -n "$_pah_line" ]; do
+        printf '%s\n' "$_pah_line" >> "$_pah_tmp" || exit 1
+      done < "$_pah_file"
+    fi
+    printf '%s\n' "$_pah_digest" >> "$_pah_tmp" || exit 1
+  ) 2>/dev/null; then
+    rm -f "$_pah_tmp" 2>/dev/null || true
+    boot_log "[BOOT] ERROR failed to write pstore hash index temp $_pah_tmp" "$_pah_uid"
+    return 1
+  fi
+
+  chmod 600 "$_pah_tmp" 2>/dev/null || true
+  if ! mv -f "$_pah_tmp" "$_pah_file" 2>/dev/null; then
+    rm -f "$_pah_tmp" 2>/dev/null || true
+    boot_log "[BOOT] ERROR failed to rename pstore hash index temp $_pah_tmp -> $_pah_file" "$_pah_uid"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  return 0
+}
+
+# Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded, sequence-numbered archive
+# with content-digest deduplication and legacy-first pruning.
 harvest_pstore() {
   _expected_uid="${1:-0}"
   if [ ! -d "$PSTORE_DIR" ] || [ -L "$PSTORE_DIR" ]; then
@@ -418,22 +593,101 @@ harvest_pstore() {
     return 1
   fi
 
+  _seq_file="$PSTORE_ARCHIVE_DIR/.pstore_seq"
+  _hash_file="$PSTORE_ARCHIVE_DIR/.pstore_hashes"
+
+  if ! verify_trusted_log "$_seq_file" "$_expected_uid"; then
+    boot_log "[BOOT] REFUSED pstore sequence state ($_seq_file): $TRUST_ERR" "$_expected_uid"
+    return 1
+  fi
+  if ! verify_trusted_log "$_hash_file" "$_expected_uid"; then
+    boot_log "[BOOT] REFUSED pstore hash index ($_hash_file): $TRUST_ERR" "$_expected_uid"
+    return 1
+  fi
+
+  _seq=0
+  if [ -e "$_seq_file" ]; then
+    _seq_raw=$(cat "$_seq_file" 2>/dev/null) || {
+      boot_log "[BOOT] REFUSED pstore sequence state: failed to read $_seq_file" "$_expected_uid"
+      return 1
+    }
+    case "$_seq_raw" in
+      ''|*[!0-9]*)
+        boot_log "[BOOT] REFUSED pstore sequence state: corrupt sequence counter in $_seq_file" "$_expected_uid"
+        return 1
+        ;;
+    esac
+    _seq="$_seq_raw"
+    while [ "${#_seq}" -gt 1 ] && [ "${_seq#0}" != "$_seq" ]; do
+      _seq="${_seq#0}"
+    done
+  else
+    for _f in "$PSTORE_ARCHIVE_DIR"/seq[0-9]*_*; do
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      _bn=$(basename "$_f")
+      _s="${_bn#seq}"
+      _s="${_s%%_*}"
+      case "$_s" in
+        ''|*[!0-9]*) continue ;;
+      esac
+      while [ "${#_s}" -gt 1 ] && [ "${_s#0}" != "$_s" ]; do
+        _s="${_s#0}"
+      done
+      if [ "$_s" -gt "$_seq" ]; then
+        _seq="$_s"
+      fi
+    done
+  fi
+
+  if [ -e "$_hash_file" ]; then
+    while IFS= read -r _hline || [ -n "$_hline" ]; do
+      if ! pstore_validate_hash_line "$_hline"; then
+        boot_log "[BOOT] REFUSED pstore hash index: corrupt entry in $_hash_file" "$_expected_uid"
+        return 1
+      fi
+    done < "$_hash_file"
+  fi
+
   _ts=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || echo "00000000T000000Z")
   _copied=0
   for _src in "$PSTORE_DIR"/console-ramoops* "$PSTORE_DIR"/dmesg-ramoops*; do
     if [ -f "$_src" ] && [ ! -L "$_src" ]; then
+      _digest=$(pstore_file_digest "$_src") || {
+        boot_log "[BOOT] WARN pstore digest failed for $_src; skipping" "$_expected_uid"
+        continue
+      }
+      if pstore_hash_exists "$_hash_file" "$_digest"; then
+        continue
+      fi
+
+      _next_seq=$((_seq + 1))
+      _seq_tag=$(printf 'seq%06d' "$_next_seq")
       _base=$(basename "$_src")
-      _dst="$PSTORE_ARCHIVE_DIR/${_ts}_${_base}"
-      if [ -e "$_dst" ]; then
+      _dst="$PSTORE_ARCHIVE_DIR/${_seq_tag}_${_ts}_${_base}"
+      if [ -e "$_dst" ] || [ -L "$_dst" ]; then
         _n=1
-        while [ -e "${_dst}.${_n}" ]; do
+        while [ -e "${_dst}.${_n}" ] || [ -L "${_dst}.${_n}" ]; do
           _n=$((_n + 1))
         done
         _dst="${_dst}.${_n}"
       fi
-      if cp "$_src" "$_dst" 2>/dev/null; then
+
+      if ( umask 077; cp "$_src" "$_dst" ) 2>/dev/null; then
         chmod 600 "$_dst" 2>/dev/null || true
+        if ! pstore_write_trusted_file "$_seq_file" "$_next_seq" "$_expected_uid"; then
+          rm -f "$_dst" 2>/dev/null || true
+          return 1
+        fi
+        if ! pstore_append_hash_index "$_hash_file" "$_digest" "$_expected_uid"; then
+          rm -f "$_dst" 2>/dev/null || true
+          return 1
+        fi
+        _seq="$_next_seq"
         _copied=$((_copied + 1))
+        sync 2>/dev/null || true
+        if [ "${PSTORE_CONSUME_SOURCE:-0}" = "1" ]; then
+          rm -f "$_src" 2>/dev/null || true
+        fi
       fi
     fi
   done
@@ -445,9 +699,12 @@ harvest_pstore() {
   if [ "$_max" -gt 0 ]; then
     _count=0
     for _f in "$PSTORE_ARCHIVE_DIR"/*; do
-      if [ -f "$_f" ] && [ ! -L "$_f" ]; then
-        _count=$((_count + 1))
-      fi
+      [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+      _bn=$(basename "$_f")
+      case "$_bn" in
+        .*) continue ;;
+      esac
+      _count=$((_count + 1))
     done
     if [ "$_count" -gt "$_max" ]; then
       _excess=$((_count - _max))
@@ -456,11 +713,24 @@ harvest_pstore() {
         if [ "$_removed" -ge "$_excess" ]; then
           break
         fi
-        if [ -f "$_f" ] && [ ! -L "$_f" ]; then
+        [ -f "$_f" ] && [ ! -L "$_f" ] || continue
+        _bn=$(basename "$_f")
+        case "$_bn" in
+          .*|seq[0-9]*_*) continue ;;
+        esac
+        rm -f "$_f" 2>/dev/null || true
+        _removed=$((_removed + 1))
+      done
+      if [ "$_removed" -lt "$_excess" ]; then
+        for _f in "$PSTORE_ARCHIVE_DIR"/seq[0-9]*_*; do
+          if [ "$_removed" -ge "$_excess" ]; then
+            break
+          fi
+          [ -f "$_f" ] && [ ! -L "$_f" ] || continue
           rm -f "$_f" 2>/dev/null || true
           _removed=$((_removed + 1))
-        fi
-      done
+        done
+      fi
     fi
   fi
 

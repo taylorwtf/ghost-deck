@@ -149,6 +149,249 @@ fi
 assert_file_contains "pstore harvest mirrored to kmsg" "$KMSG" "[ghost-deck] [BOOT] harvested 2 pstore file(s)"
 assert_file_contains "pstore harvest written to host deck.log" "$HOST_LOG" "[BOOT] harvested 2 pstore file(s)"
 
+# Helper to reset an isolated pstore test case environment
+setup_pstore_case() {
+  _spc_dir="$TMPDIR_ROOT/pstore_case_$1"
+  mkdir -p "$_spc_dir/ch/root/deck/logs/pstore" "$_spc_dir/pstore"
+  chmod 755 "$_spc_dir/ch"
+  chmod 700 "$_spc_dir/ch/root" "$_spc_dir/ch/root/deck" "$_spc_dir/ch/root/deck/logs" "$_spc_dir/ch/root/deck/logs/pstore"
+  CH="$_spc_dir/ch"
+  DECK_DIR="$CH/root/deck"
+  LOG_DIR="$DECK_DIR/logs"
+  HOST_LOG="$LOG_DIR/deck.log"
+  PSTORE_ARCHIVE_DIR="$LOG_DIR/pstore"
+  PSTORE_DIR="$_spc_dir/pstore"
+  PSTORE_MAX_FILES="${2:-3}"
+  PSTORE_CONSUME_SOURCE=0
+  KMSG="$_spc_dir/kmsg"
+  : > "$KMSG"
+  : > "$HOST_LOG"
+  chmod 600 "$HOST_LOG"
+}
+
+count_pstore_archives() {
+  _cpa_dir="$1"
+  _cpa_n=0
+  for _cpa_f in "$_cpa_dir"/*; do
+    if [ -f "$_cpa_f" ] && [ ! -L "$_cpa_f" ]; then
+      _cpa_n=$((_cpa_n + 1))
+    fi
+  done
+  printf '%s\n' "$_cpa_n"
+}
+
+# Save original env vars before isolated pstore sub-tests
+_ORIG_CH="$CH"
+_ORIG_DECK_DIR="$DECK_DIR"
+_ORIG_LOG_DIR="$LOG_DIR"
+_ORIG_HOST_LOG="$HOST_LOG"
+_ORIG_PSTORE_ARCHIVE_DIR="$PSTORE_ARCHIVE_DIR"
+_ORIG_PSTORE_DIR="$PSTORE_DIR"
+_ORIG_PSTORE_MAX_FILES="$PSTORE_MAX_FILES"
+_ORIG_KMSG="$KMSG"
+_ORIG_PATH="$PATH"
+
+# Mock date binary returning a 1970 RTC-reset UTC timestamp
+MOCK_DATE_BIN="$TMPDIR_ROOT/mock_date_bin"
+mkdir -p "$MOCK_DATE_BIN"
+cat > "$MOCK_DATE_BIN/date" <<'EOF'
+#!/bin/sh
+printf '19700101T000012Z\n'
+EOF
+chmod 755 "$MOCK_DATE_BIN/date"
+
+# 1c2. 1970-clock test with full legacy archive retains fresh dump and prunes oldest legacy first
+setup_pstore_case "rtc1970" 3
+printf 'legacy_oldest\n' > "$PSTORE_ARCHIVE_DIR/20200101T000001Z_console-ramoops-0"
+printf 'legacy_middle\n' > "$PSTORE_ARCHIVE_DIR/20250601T120000Z_console-ramoops-0"
+printf 'legacy_newest\n' > "$PSTORE_ARCHIVE_DIR/20261201T235959Z_dmesg-ramoops-0"
+printf 'CRITICAL_NEW_PANIC_STACK\n' > "$PSTORE_DIR/console-ramoops-0"
+
+PATH="$MOCK_DATE_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+assert_eq "1970-clock harvest_pstore returns 0" "0" "$?"
+assert_eq "1970-clock archive count capped at 3" "3" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+_seq1_file="$PSTORE_ARCHIVE_DIR/seq000001_19700101T000012Z_console-ramoops-0"
+assert_file_contains "1970-clock fresh dump retained under seq000001" "$_seq1_file" "CRITICAL_NEW_PANIC_STACK"
+assert_eq "1970-clock fresh dump has mode 600" "600" "$(get_mode "$_seq1_file")"
+if [ ! -e "$PSTORE_ARCHIVE_DIR/20200101T000001Z_console-ramoops-0" ]; then
+  pass "1970-clock pruned oldest legacy archive first"
+else
+  fail "1970-clock did not prune oldest legacy archive"
+fi
+if [ -f "$PSTORE_ARCHIVE_DIR/20250601T120000Z_console-ramoops-0" ] && [ -f "$PSTORE_ARCHIVE_DIR/20261201T235959Z_dmesg-ramoops-0" ]; then
+  pass "1970-clock retained newer legacy archives"
+else
+  fail "1970-clock unexpectedly pruned newer legacy archives"
+fi
+assert_eq "pstore sequence state file has mode 600" "600" "$(get_mode "$PSTORE_ARCHIVE_DIR/.pstore_seq")"
+assert_eq "pstore hash index file has mode 600" "600" "$(get_mode "$PSTORE_ARCHIVE_DIR/.pstore_hashes")"
+assert_file_contains "1970-clock harvest logged true count to kmsg" "$KMSG" "[ghost-deck] [BOOT] harvested 1 pstore file(s)"
+assert_file_contains "1970-clock harvest logged true count to deck.log" "$HOST_LOG" "[BOOT] harvested 1 pstore file(s)"
+
+# Continue adding 3 more unique dumps under 1970 clock to verify legacy-first then ascending-seq pruning
+printf 'PANIC_SEQ_2\n' > "$PSTORE_DIR/console-ramoops-0"
+PATH="$MOCK_DATE_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+printf 'PANIC_SEQ_3\n' > "$PSTORE_DIR/console-ramoops-0"
+PATH="$MOCK_DATE_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+printf 'PANIC_SEQ_4\n' > "$PSTORE_DIR/console-ramoops-0"
+PATH="$MOCK_DATE_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+
+assert_eq "sequence-pruned archive count stays capped at 3" "3" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+if [ ! -e "$PSTORE_ARCHIVE_DIR/20250601T120000Z_console-ramoops-0" ] && \
+   [ ! -e "$PSTORE_ARCHIVE_DIR/20261201T235959Z_dmesg-ramoops-0" ] && \
+   [ ! -e "$PSTORE_ARCHIVE_DIR/seq000001_19700101T000012Z_console-ramoops-0" ]; then
+  pass "pruning removes remaining legacy archives then lowest seq000001"
+else
+  fail "pruning did not remove legacy archives and seq000001 in expected order"
+fi
+if [ -f "$PSTORE_ARCHIVE_DIR/seq000002_19700101T000012Z_console-ramoops-0" ] && \
+   [ -f "$PSTORE_ARCHIVE_DIR/seq000003_19700101T000012Z_console-ramoops-0" ] && \
+   [ -f "$PSTORE_ARCHIVE_DIR/seq000004_19700101T000012Z_console-ramoops-0" ]; then
+  pass "pruning retained newest seq000002..seq000004 archives"
+else
+  fail "pruning did not retain newest seq000002..seq000004 archives"
+fi
+
+# 1c3. Three repeated runs against unchanged pstore files deduplicate without evicting older unique dumps
+setup_pstore_case "dedup3" 4
+printf 'UNIQUE_OLD_CRASH_1\n' > "$PSTORE_ARCHIVE_DIR/20240101T000001Z_console-ramoops-0"
+printf 'UNIQUE_OLD_CRASH_2\n' > "$PSTORE_ARCHIVE_DIR/20240101T000002Z_dmesg-ramoops-0"
+printf 'NEW_PANIC_A\n' > "$PSTORE_DIR/console-ramoops-0"
+printf 'NEW_PANIC_B\n' > "$PSTORE_DIR/dmesg-ramoops-0"
+
+harvest_pstore "$CURRENT_UID"
+_rc1=$?
+harvest_pstore "$CURRENT_UID"
+_rc2=$?
+harvest_pstore "$CURRENT_UID"
+_rc3=$?
+assert_eq "3-run deduplication runs all return 0" "0:0:0" "${_rc1}:${_rc2}:${_rc3}"
+assert_eq "3-run deduplication keeps exact 4 unique archives" "4" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+assert_file_contains "3-run deduplication retains UNIQUE_OLD_CRASH_1" "$PSTORE_ARCHIVE_DIR/20240101T000001Z_console-ramoops-0" "UNIQUE_OLD_CRASH_1"
+assert_file_contains "3-run deduplication retains UNIQUE_OLD_CRASH_2" "$PSTORE_ARCHIVE_DIR/20240101T000002Z_dmesg-ramoops-0" "UNIQUE_OLD_CRASH_2"
+assert_eq "3-run deduplication advances sequence only once per unique file" "2" "$(cat "$PSTORE_ARCHIVE_DIR/.pstore_seq")"
+assert_eq "3-run deduplication logs harvest count only on first run" "1" "$(grep -c 'harvested 2 pstore file(s)' "$HOST_LOG")"
+if [ -f "$PSTORE_DIR/console-ramoops-0" ] && [ -f "$PSTORE_DIR/dmesg-ramoops-0" ]; then
+  pass "default PSTORE_CONSUME_SOURCE=0 leaves /sys/fs/pstore files intact"
+else
+  fail "default PSTORE_CONSUME_SOURCE=0 unexpectedly removed source files"
+fi
+
+# 1c4. Pre-existing dangling symlink at target filename triggers .1 fallback with mode 0600
+setup_pstore_case "dangling" 3
+_dangling_target="$TMPDIR_ROOT/dangling_target_must_not_exist"
+rm -f "$_dangling_target"
+_expected_dst="$PSTORE_ARCHIVE_DIR/seq000001_19700101T000012Z_console-ramoops-0"
+ln -s "$_dangling_target" "$_expected_dst"
+printf 'DANGLING_SAFE_PANIC\n' > "$PSTORE_DIR/console-ramoops-0"
+
+PATH="$MOCK_DATE_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+assert_eq "dangling symlink harvest_pstore returns 0" "0" "$?"
+if [ ! -e "$_dangling_target" ] && [ ! -L "$_dangling_target" ]; then
+  pass "dangling symlink target was left untouched"
+else
+  fail "dangling symlink target was created or modified"
+fi
+if [ -f "${_expected_dst}.1" ] && [ ! -L "${_expected_dst}.1" ]; then
+  pass "dangling symlink collision archived to .1 regular file"
+else
+  fail "dangling symlink collision did not create .1 regular file"
+fi
+assert_file_contains "dangling symlink .1 archive contains panic payload" "${_expected_dst}.1" "DANGLING_SAFE_PANIC"
+assert_eq "dangling symlink .1 archive has mode 600" "600" "$(get_mode "${_expected_dst}.1")"
+
+# 1c5. Corrupted or symlinked sequence and hash state files fail closed with diagnostics in boot_log and kmsg
+setup_pstore_case "bad_seq_symlink" 3
+printf 'PAYLOAD_A\n' > "$PSTORE_DIR/console-ramoops-0"
+ln -s "$TMPDIR_ROOT/nowhere_seq" "$PSTORE_ARCHIVE_DIR/.pstore_seq"
+if harvest_pstore "$CURRENT_UID"; then
+  fail "symlinked .pstore_seq should fail closed"
+else
+  pass "symlinked .pstore_seq fails closed"
+fi
+assert_eq "symlinked .pstore_seq writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+assert_file_contains "symlinked .pstore_seq refusal logged to deck.log" "$HOST_LOG" "[BOOT] REFUSED pstore sequence state"
+assert_file_contains "symlinked .pstore_seq refusal logged to kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED pstore sequence state"
+
+setup_pstore_case "bad_seq_corrupt" 3
+printf 'PAYLOAD_B\n' > "$PSTORE_DIR/console-ramoops-0"
+printf 'not-a-number\n' > "$PSTORE_ARCHIVE_DIR/.pstore_seq"
+chmod 600 "$PSTORE_ARCHIVE_DIR/.pstore_seq"
+if harvest_pstore "$CURRENT_UID"; then
+  fail "corrupted .pstore_seq should fail closed"
+else
+  pass "corrupted .pstore_seq fails closed"
+fi
+assert_eq "corrupted .pstore_seq writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+assert_file_contains "corrupted .pstore_seq diagnostic logged to deck.log" "$HOST_LOG" "corrupt sequence counter"
+assert_file_contains "corrupted .pstore_seq diagnostic logged to kmsg" "$KMSG" "corrupt sequence counter"
+
+setup_pstore_case "bad_hash_symlink" 3
+printf 'PAYLOAD_C\n' > "$PSTORE_DIR/console-ramoops-0"
+ln -s "$TMPDIR_ROOT/nowhere_hashes" "$PSTORE_ARCHIVE_DIR/.pstore_hashes"
+if harvest_pstore "$CURRENT_UID"; then
+  fail "symlinked .pstore_hashes should fail closed"
+else
+  pass "symlinked .pstore_hashes fails closed"
+fi
+assert_eq "symlinked .pstore_hashes writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+assert_file_contains "symlinked .pstore_hashes refusal logged to deck.log" "$HOST_LOG" "[BOOT] REFUSED pstore hash index"
+assert_file_contains "symlinked .pstore_hashes refusal logged to kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED pstore hash index"
+
+setup_pstore_case "bad_hash_corrupt" 3
+printf 'PAYLOAD_D\n' > "$PSTORE_DIR/console-ramoops-0"
+printf 'corrupt-digest-line\n' > "$PSTORE_ARCHIVE_DIR/.pstore_hashes"
+chmod 600 "$PSTORE_ARCHIVE_DIR/.pstore_hashes"
+if harvest_pstore "$CURRENT_UID"; then
+  fail "corrupted .pstore_hashes should fail closed"
+else
+  pass "corrupted .pstore_hashes fails closed"
+fi
+assert_eq "corrupted .pstore_hashes writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+assert_file_contains "corrupted .pstore_hashes diagnostic logged to deck.log" "$HOST_LOG" "corrupt entry"
+assert_file_contains "corrupted .pstore_hashes diagnostic logged to kmsg" "$KMSG" "corrupt entry"
+
+# 1c6. POSIX cksum fallback when sha256sum is unavailable
+setup_pstore_case "cksum_fallback" 3
+NO_SHA_BIN="$TMPDIR_ROOT/no_sha_bin"
+mkdir -p "$NO_SHA_BIN"
+cat > "$NO_SHA_BIN/sha256sum" <<'EOF'
+#!/bin/sh
+exit 127
+EOF
+chmod 755 "$NO_SHA_BIN/sha256sum"
+printf 'CKSUM_PANIC_PAYLOAD\n' > "$PSTORE_DIR/console-ramoops-0"
+PATH="$NO_SHA_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+assert_eq "cksum fallback harvest_pstore returns 0" "0" "$?"
+assert_file_contains "cksum fallback records cksum digest in .pstore_hashes" "$PSTORE_ARCHIVE_DIR/.pstore_hashes" "cksum:"
+PATH="$NO_SHA_BIN:$_ORIG_PATH" harvest_pstore "$CURRENT_UID"
+assert_eq "cksum fallback deduplicates on second run" "1" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+
+# 1c7. Opt-in PSTORE_CONSUME_SOURCE=1 removes source only after archive and metadata sync
+setup_pstore_case "consume_optin" 3
+PSTORE_CONSUME_SOURCE=1
+printf 'CONSUME_ME_PANIC\n' > "$PSTORE_DIR/console-ramoops-0"
+harvest_pstore "$CURRENT_UID"
+assert_eq "PSTORE_CONSUME_SOURCE=1 harvest returns 0" "0" "$?"
+assert_eq "PSTORE_CONSUME_SOURCE=1 archived the dump" "1" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
+if [ ! -e "$PSTORE_DIR/console-ramoops-0" ]; then
+  pass "PSTORE_CONSUME_SOURCE=1 removed source file after sync"
+else
+  fail "PSTORE_CONSUME_SOURCE=1 did not remove source file"
+fi
+
+# Restore original env vars for subsequent tests
+CH="$_ORIG_CH"
+DECK_DIR="$_ORIG_DECK_DIR"
+LOG_DIR="$_ORIG_LOG_DIR"
+HOST_LOG="$_ORIG_HOST_LOG"
+PSTORE_ARCHIVE_DIR="$_ORIG_PSTORE_ARCHIVE_DIR"
+PSTORE_DIR="$_ORIG_PSTORE_DIR"
+PSTORE_MAX_FILES="$_ORIG_PSTORE_MAX_FILES"
+PSTORE_CONSUME_SOURCE=0
+KMSG="$_ORIG_KMSG"
+PATH="$_ORIG_PATH"
+
 # 1d. Copy-truncate rotation in boot/99-deck.sh preserves inode and caps backups at 3
 : > "$HOST_LOG"
 chmod 600 "$HOST_LOG"
