@@ -14,11 +14,20 @@ Enforces:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Dict, Tuple
 
+try:
+    from deck.lab.runtime import lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import lab_runtime_dir  # type: ignore
+
 LAB_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = LAB_DIR / "out"
+DEFAULT_OUT_DIR = lab_runtime_dir("gnss_probe")
 DEFAULT_STATUS_PATH = DEFAULT_OUT_DIR / "status.json"
 DEFAULT_JSONL_PATH = DEFAULT_OUT_DIR / "gnss_lab.jsonl"
 DEFAULT_EVENTS_PATH = DEFAULT_OUT_DIR / "events.jsonl"
