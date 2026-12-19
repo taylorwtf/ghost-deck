@@ -96,7 +96,7 @@ class PcapDumper(DecodedSibsDumper):
 
         # Per-IFname DPL fragment reassembly state.
         # Keyed by IFname (DPL header bytes[2:3]); each value holds
-        # [reassembly_buf, reassembly_seq, reassembly_ts].
+        # [reassembly_buf, reassembly_seq, reassembly_ts, expected_frag_index].
         # Separate buffers are needed because fragments from different
         # IFnames can interleave.
         self._dpl_reassembly = {}
@@ -515,22 +515,31 @@ class PcapDumper(DecodedSibsDumper):
             # Per-IFname fragment reassembly
             st = self._dpl_reassembly.get(ifname)
             if st is None:
-                st = [bytearray(), None, 0]
+                st = [bytearray(), None, 0, 0]
                 self._dpl_reassembly[ifname] = st
 
             if frag_index == 0:
                 st[0] = bytearray(data)
                 st[1] = seq_num
                 st[2] = timestamp
-            elif seq_num == st[1]:
+                st[3] = 1
+            elif seq_num == st[1] and frag_index == st[3]:
                 st[0].extend(data)
+                st[3] += 1
             else:
                 debug(
-                    '[DPL] Out-of-sequence fragment (ifname=0x%04x, seq=0x%02x, expected=0x%02x), dropping'
-                    % (ifname, seq_num, st[1] if st[1] is not None else -1)
+                    '[DPL] Out-of-sequence fragment (ifname=0x%04x, seq=0x%02x, expected_seq=0x%02x, frag=%d, expected_frag=%d), dropping'
+                    % (
+                        ifname,
+                        seq_num,
+                        st[1] if st[1] is not None else -1,
+                        frag_index,
+                        st[3],
+                    )
                 )
                 st[0] = bytearray()
                 st[1] = None
+                st[3] = 0
                 return
 
             if not is_last:
@@ -541,6 +550,7 @@ class PcapDumper(DecodedSibsDumper):
             timestamp = st[2]
             st[0] = bytearray()
             st[1] = None
+            st[3] = 0
 
             if len(packet) < 1:
                 return
@@ -549,13 +559,23 @@ class PcapDumper(DecodedSibsDumper):
             ip_version = (packet[0] >> 4) & 0xF
             if ip_version == 4 and len(packet) >= 20:
                 ip_total_len = (packet[2] << 8) | packet[3]
-                if 20 <= ip_total_len <= len(packet):
-                    packet = packet[:ip_total_len]
+                if ip_total_len < 20 or len(packet) < ip_total_len:
+                    debug(
+                        '[DPL] Dropping invalid/truncated IPv4 packet (len=%d, ip_total_len=%d)'
+                        % (len(packet), ip_total_len)
+                    )
+                    return
+                packet = packet[:ip_total_len]
             elif ip_version == 6 and len(packet) >= 40:
                 ip_payload_len = (packet[4] << 8) | packet[5]
                 ip_total_len = ip_payload_len + 40
-                if ip_total_len <= len(packet):
-                    packet = packet[:ip_total_len]
+                if len(packet) < ip_total_len:
+                    debug(
+                        '[DPL] Dropping truncated IPv6 packet (len=%d, ip_total_len=%d)'
+                        % (len(packet), ip_total_len)
+                    )
+                    return
+                packet = packet[:ip_total_len]
             else:
                 debug(
                     '[DPL] Reassembled packet not valid IP (first_byte=0x%02x)'
