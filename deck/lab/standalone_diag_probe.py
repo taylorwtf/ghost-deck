@@ -40,13 +40,21 @@ import threading
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
+try:
+    from deck.lab.runtime import lab_runtime_path
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import lab_runtime_path  # type: ignore
+
 # Default paths and constants matching the TB-X704V Ghost Deck layout.
 ENV_OPT_IN = "DECK_LAB_STANDALONE_DIAG"
 DEFAULT_DIAG_PATH = "/dev/diag"
-DEFAULT_LOCKFILE = "/data/adb/edge-core/diag_lab.lock"
-DEFAULT_REPORT_PATH = "/data/adb/edge-core/diag_lab_report.json"
+DEFAULT_LOCKFILE = str(lab_runtime_path("standalone_diag_probe", "diag_lab.lock"))
+DEFAULT_REPORT_PATH = str(lab_runtime_path("standalone_diag_probe", "diag_lab_report.json"))
 DEFAULT_BRIDGE_DST = "/data/adb/edge-core/run/adb_bridge_lab"
-DEFAULT_RING_DIR = "/root/deck/lab/ring"
+DEFAULT_RING_DIR = str(lab_runtime_path("standalone_diag_probe", "ring"))
 DEFAULT_RING_CAP_BYTES = 50 * 1024 * 1024  # 50 MB hard cap
 DEFAULT_TCP_HOST = "127.0.0.1"
 DEFAULT_TCP_PORT = 43555
