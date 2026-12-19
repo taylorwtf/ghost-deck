@@ -169,15 +169,17 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
-# 10b. Verify production deck/deck_watchdog.sh has zero deck/lab coupling and
+# 10b. Verify production supervisors have zero deck/lab coupling and
 #      test optional wifi_motion_lab trust checks in isolated deck/lab/wifi_motion_lab_ctl.sh
-if grep -q 'deck/lab\|wifi_motion_lab' "$REPO_ROOT/deck/deck_watchdog.sh"; then
-  FAIL=$((FAIL + 1))
-  printf 'FAIL: deck/deck_watchdog.sh still references deck/lab or wifi_motion_lab\n' >&2
-else
-  PASS=$((PASS + 1))
-  printf 'PASS: deck/deck_watchdog.sh contains zero deck/lab or wifi_motion_lab references\n'
-fi
+for _sup in deck/deck_watchdog.sh deck/deck_supervisor.py; do
+  if grep -q 'deck/lab\|wifi_motion_lab' "$REPO_ROOT/$_sup"; then
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s still references deck/lab or wifi_motion_lab\n' "$_sup" >&2
+  else
+    PASS=$((PASS + 1))
+    printf 'PASS: %s contains zero deck/lab or wifi_motion_lab references\n' "$_sup"
+  fi
+done
 
 DECK_LAB_CTL_LIB_ONLY=1
 # shellcheck source=../deck/lab/wifi_motion_lab_ctl.sh

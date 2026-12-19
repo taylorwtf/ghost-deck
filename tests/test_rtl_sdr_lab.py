@@ -442,9 +442,13 @@ class TestSoakAndGates:
 class TestIsolationAndDirectCli:
     def test_production_supervisors_untouched(self) -> None:
         watchdog = (REPO_ROOT / "deck" / "deck_watchdog.sh").read_text(encoding="utf-8")
+        supervisor = (REPO_ROOT / "deck" / "deck_supervisor.py").read_text(encoding="utf-8")
         boot_sh = (REPO_ROOT / "boot" / "99-deck.sh").read_text(encoding="utf-8")
         assert "rtl_sdr" not in watchdog
         assert "deck/lab" not in watchdog
+        assert "rtl_sdr" not in supervisor
+        assert "deck/lab" not in supervisor
+        assert "wifi_motion_lab" not in supervisor
         assert "rtl_sdr" not in boot_sh
 
     def test_direct_script_execution_chroot_style(self, tmp_path: Path) -> None:
