@@ -291,11 +291,7 @@ stage2_main() {
   pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
   pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
 
-  if ! pgrep -f deck_supervisor.py >/dev/null 2>&1; then
-    _s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 1
-  else
-    stage2_log "deck_supervisor already up"
-  fi
+  # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
   if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
     chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
