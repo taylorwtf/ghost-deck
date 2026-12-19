@@ -388,6 +388,182 @@ else
 fi
 
 # ============================================================================
+# 3b. Cross-process lock serialization, symlink refusal, flock-absent fallback,
+#     stale-lock recovery, and concurrent 2 MiB rotation
+# ============================================================================
+LOCK_TEST_DIR="$TMPDIR_ROOT/lock_tests"
+mkdir -p "$LOCK_TEST_DIR"
+chmod 700 "$LOCK_TEST_DIR"
+
+# Re-source 99-deck.sh for clean rotate_log
+DECK_BOOT_LIB_ONLY=1
+. "$REPO_ROOT/boot/99-deck.sh"
+
+# 3b-1. Lock file has 0600 permissions and symlinked .lock is refused
+LOCK_LOG="$LOCK_TEST_DIR/deck.log"
+printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$LOCK_LOG"
+chmod 600 "$LOCK_LOG"
+rotate_log "$LOCK_LOG" 64 3
+if [ -f "${LOCK_LOG}.lock" ]; then
+  LOCK_MODE=$(stat -c '%a' "${LOCK_LOG}.lock" 2>/dev/null || stat -f '%Lp' "${LOCK_LOG}.lock" 2>/dev/null)
+  assert_eq "shell rotate_log creates .lock with 0600 permissions" "600" "$LOCK_MODE"
+else
+  fail "shell rotate_log did not create ${LOCK_LOG}.lock when flock is present"
+fi
+if [ -f "${LOCK_LOG}.1" ]; then
+  BAK_MODE=$(stat -c '%a' "${LOCK_LOG}.1" 2>/dev/null || stat -f '%Lp' "${LOCK_LOG}.1" 2>/dev/null)
+  assert_eq "shell rotate_log creates .1 archive with 0600 permissions" "600" "$BAK_MODE"
+else
+  fail "shell rotate_log did not create ${LOCK_LOG}.1"
+fi
+
+SYM_LOCK_LOG="$LOCK_TEST_DIR/symlock.log"
+SYM_LOCK_TARGET="$LOCK_TEST_DIR/symlock_target"
+printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$SYM_LOCK_LOG"
+printf 'untouched\n' > "$SYM_LOCK_TARGET"
+ln -s "$SYM_LOCK_TARGET" "${SYM_LOCK_LOG}.lock"
+rotate_log "$SYM_LOCK_LOG" 64 3
+if [ -s "$SYM_LOCK_LOG" ] && [ ! -e "${SYM_LOCK_LOG}.1" ]; then
+  pass "shell rotate_log refuses symlinked .lock file"
+else
+  fail "shell rotate_log followed symlinked .lock file"
+fi
+
+# 3b-2. Fallback to mkdir lock.d when flock is absent from PATH
+NOFLOCK_BIN="$TMPDIR_ROOT/noflock_bin"
+mkdir -p "$NOFLOCK_BIN"
+for _cmd in sh stat wc tr rm mv cp chmod mkdir rmdir cat date kill grep sleep; do
+  _cmd_path=$(command -v "$_cmd" 2>/dev/null || true)
+  if [ -n "$_cmd_path" ]; then
+    ln -sf "$_cmd_path" "$NOFLOCK_BIN/$_cmd"
+  fi
+done
+
+NOFLOCK_LOG="$LOCK_TEST_DIR/noflock.log"
+printf 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n' > "$NOFLOCK_LOG"
+chmod 600 "$NOFLOCK_LOG"
+NF_INODE=$(get_inode "$NOFLOCK_LOG")
+PATH="$NOFLOCK_BIN" sh -c '
+  DECK_BOOT_LIB_ONLY=1
+  . "$1"
+  rotate_log "$2" 64 3
+' _ "$REPO_ROOT/boot/99-deck.sh" "$NOFLOCK_LOG"
+NF_NEW_INODE=$(get_inode "$NOFLOCK_LOG")
+assert_eq "flock-absent fallback preserves log inode" "$NF_INODE" "$NF_NEW_INODE"
+if [ -f "${NOFLOCK_LOG}.1" ] && [ ! -s "$NOFLOCK_LOG" ] && [ ! -d "${NOFLOCK_LOG}.lock.d" ]; then
+  pass "flock-absent fallback rotates log and cleans up .lock.d"
+else
+  fail "flock-absent fallback did not rotate cleanly or left .lock.d behind"
+fi
+
+# 3b-3. Stale-lock recovery (dead PID) and active-lock non-blocking skip
+STALE_LOG="$LOCK_TEST_DIR/stale_pid.log"
+printf 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n' > "$STALE_LOG"
+mkdir -p "${STALE_LOG}.lock.d"
+printf '999999\n' > "${STALE_LOG}.lock.d/pid"
+PATH="$NOFLOCK_BIN" sh -c '
+  DECK_BOOT_LIB_ONLY=1
+  . "$1"
+  rotate_log "$2" 64 3
+' _ "$REPO_ROOT/boot/99-deck.sh" "$STALE_LOG"
+if [ -f "${STALE_LOG}.1" ] && [ ! -s "$STALE_LOG" ] && [ ! -d "${STALE_LOG}.lock.d" ]; then
+  pass "flock-absent fallback recovers stale .lock.d with dead PID"
+else
+  fail "flock-absent fallback failed to recover stale .lock.d with dead PID"
+fi
+
+ACTIVE_LOG="$LOCK_TEST_DIR/active_pid.log"
+printf 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE\n' > "$ACTIVE_LOG"
+mkdir -p "${ACTIVE_LOG}.lock.d"
+printf '%s\n' "$$" > "${ACTIVE_LOG}.lock.d/pid"
+PATH="$NOFLOCK_BIN" sh -c '
+  DECK_BOOT_LIB_ONLY=1
+  . "$1"
+  rotate_log "$2" 64 3
+' _ "$REPO_ROOT/boot/99-deck.sh" "$ACTIVE_LOG"
+if [ -s "$ACTIVE_LOG" ] && [ ! -e "${ACTIVE_LOG}.1" ] && [ -d "${ACTIVE_LOG}.lock.d" ]; then
+  pass "flock-absent fallback skips rotation non-blockingly when live PID holds .lock.d"
+else
+  fail "flock-absent fallback broke active .lock.d held by live PID"
+fi
+rm -rf "${ACTIVE_LOG}.lock.d"
+
+# 3b-4. Concurrent 2 MiB rotation race across shell rotators + Python (with flock)
+RACE_DIR="$LOCK_TEST_DIR/race_2m"
+mkdir -p "$RACE_DIR"
+chmod 700 "$RACE_DIR"
+RACE_LOG="$RACE_DIR/deck.log"
+TWO_MIB=2097152
+RACE_CORRUPT=0
+_trial=1
+while [ "$_trial" -le 10 ]; do
+  rm -f "${RACE_LOG}.1" "${RACE_LOG}.2" "${RACE_LOG}.3"
+  python3 -c '
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.write(b"L" * (2 * 1024 * 1024))
+' "$RACE_LOG"
+  chmod 600 "$RACE_LOG"
+  _orig_ino=$(get_inode "$RACE_LOG")
+
+  sh -c 'DECK_BOOT_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/boot/99-deck.sh" "$RACE_LOG" "$TWO_MIB" &
+  _p1=$!
+  sh -c 'DECK_STAGE2_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/boot/stage2-service.sh" "$RACE_LOG" "$TWO_MIB" &
+  _p2=$!
+  sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$RACE_LOG" "$TWO_MIB" &
+  _p3=$!
+  python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import deck_supervisor
+deck_supervisor.rotate_log(sys.argv[2], max_bytes=int(sys.argv[3]), max_backups=3)
+' "$REPO_ROOT/deck" "$RACE_LOG" "$TWO_MIB" &
+  _p4=$!
+
+  wait "$_p1" "$_p2" "$_p3" "$_p4"
+
+  _cur_ino=$(get_inode "$RACE_LOG")
+  _bak_size=$(get_size "${RACE_LOG}.1" 2>/dev/null || printf '0')
+  _log_size=$(get_size "$RACE_LOG" 2>/dev/null || printf '-1')
+  if [ "$_bak_size" != "$TWO_MIB" ] || [ "$_log_size" != "0" ] || [ "$_cur_ino" != "$_orig_ino" ]; then
+    RACE_CORRUPT=$((RACE_CORRUPT + 1))
+  fi
+  _trial=$((_trial + 1))
+done
+assert_eq "concurrent 2 MiB shell+Python rotation produces zero corrupted archives (10 trials)" "0" "$RACE_CORRUPT"
+
+# 3b-5. Concurrent 2 MiB shell rotation race without flock (mkdir fallback)
+NF_RACE_LOG="$RACE_DIR/noflock_race.log"
+NF_RACE_CORRUPT=0
+_trial=1
+while [ "$_trial" -le 5 ]; do
+  rm -f "${NF_RACE_LOG}.1" "${NF_RACE_LOG}.2" "${NF_RACE_LOG}.3"
+  python3 -c '
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.write(b"M" * (2 * 1024 * 1024))
+' "$NF_RACE_LOG"
+  chmod 600 "$NF_RACE_LOG"
+
+  PATH="$NOFLOCK_BIN" sh -c 'DECK_BOOT_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/boot/99-deck.sh" "$NF_RACE_LOG" "$TWO_MIB" &
+  _p1=$!
+  PATH="$NOFLOCK_BIN" sh -c 'DECK_STAGE2_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/boot/stage2-service.sh" "$NF_RACE_LOG" "$TWO_MIB" &
+  _p2=$!
+  PATH="$NOFLOCK_BIN" sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; rotate_log "$2" "$3" 3' _ "$REPO_ROOT/deck/deck_watchdog.sh" "$NF_RACE_LOG" "$TWO_MIB" &
+  _p3=$!
+
+  wait "$_p1" "$_p2" "$_p3"
+
+  _bak_size=$(get_size "${NF_RACE_LOG}.1" 2>/dev/null || printf '0')
+  _log_size=$(get_size "$NF_RACE_LOG" 2>/dev/null || printf '-1')
+  if [ "$_bak_size" != "$TWO_MIB" ] || [ "$_log_size" != "0" ]; then
+    NF_RACE_CORRUPT=$((NF_RACE_CORRUPT + 1))
+  fi
+  _trial=$((_trial + 1))
+done
+assert_eq "concurrent 2 MiB flock-absent shell rotation produces zero corrupted archives (5 trials)" "0" "$NF_RACE_CORRUPT"
+
+# ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================
 for _target in \
