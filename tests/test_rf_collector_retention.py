@@ -264,6 +264,96 @@ class TestRfCollectorRetention(unittest.TestCase):
 
         self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
 
+    def test_prune_db_batches_deletes_across_tables_with_multiple_commits(self):
+        self._create_lazy_lte_tables()
+        now = 1_700_000_000.0
+        batch_size = rf_collector.PRUNE_BATCH
+        # Exceed PRUNE_BATCH across multiple tables to verify multi-batch commits
+        rssi_expired = batch_size + 250
+        phy_expired = batch_size + 100
+        events_expired = 150
+
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [("w:old", now - 8 * DAY - i, -70.0) for i in range(rssi_expired)]
+            + [("w:keep", now - 1 * DAY - i, -55.0) for i in range(5)],
+        )
+        self.db.executemany(
+            "INSERT INTO phy VALUES(?, ?)",
+            [(now - 8 * DAY - i, -85) for i in range(phy_expired)]
+            + [(now - 1 * DAY - i, -65) for i in range(3)],
+        )
+        self.db.executemany(
+            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            [(now - 31 * DAY - i, "wifi", "old", str(i)) for i in range(events_expired)]
+            + [(now - 5 * DAY - i, "wifi", "keep", str(i)) for i in range(4)],
+        )
+        self.db.commit()
+
+        ops = []
+
+        class _RecordingDB:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                ops.append(("execute", sql))
+                return self._conn.execute(sql, *args)
+
+            def commit(self):
+                ops.append(("commit", None))
+                return self._conn.commit()
+
+            def rollback(self):
+                ops.append(("rollback", None))
+                return self._conn.rollback()
+
+        proxy = _RecordingDB(self.db)
+        with mock.patch.object(rf_collector.time, "sleep") as mock_sleep:
+            ok = rf_collector.prune_db(proxy, now)
+
+        self.assertTrue(ok)
+        # Active rows preserved, all expired rows deleted
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 5)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 4)
+
+        # Lazy LTE index DDL committed in a separate step before the first DELETE
+        first_delete_idx = next(
+            i for i, (kind, sql) in enumerate(ops) if kind == "execute" and sql.startswith("DELETE ")
+        )
+        commits_before_delete = [
+            i for i, (kind, _) in enumerate(ops[:first_delete_idx]) if kind == "commit"
+        ]
+        self.assertEqual(len(commits_before_delete), 1)
+
+        # Multiple commits: 1 for lazy indexes + 2 for rssi_hist + 1 for events + 2 for phy = 6
+        delete_sqls = [sql for kind, sql in ops if kind == "execute" and sql.startswith("DELETE ")]
+        commit_count = sum(1 for kind, _ in ops if kind == "commit")
+        self.assertGreater(commit_count, 2)
+        self.assertEqual(commit_count, 6)
+        self.assertTrue(delete_sqls)
+        for sql in delete_sqls:
+            self.assertIn("WHERE rowid IN (SELECT rowid FROM ", sql)
+            self.assertIn("LIMIT ?", sql)
+
+        # Brief yield called between consecutive batches (once for rssi_hist, once for phy)
+        self.assertEqual(mock_sleep.call_count, 2)
+        # Passive WAL checkpoint executed
+        self.assertIn(("execute", "PRAGMA wal_checkpoint(PASSIVE)"), ops)
+
+    def test_prune_db_respects_clock_sync_guard_per_table(self):
+        # Clock at 10 days after epoch: >= 7-day retention, < 30-day events retention
+        now = 10 * DAY
+        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:old", 1 * DAY, -70.0))
+        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (1 * DAY, "wifi", "old", "x"))
+        self.db.commit()
+
+        ok = rf_collector.prune_db(self.db, now)
+        self.assertTrue(ok)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
