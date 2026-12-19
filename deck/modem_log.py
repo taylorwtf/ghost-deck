@@ -28,6 +28,8 @@ import errno, fcntl, json, os, sqlite3, struct, sys, time
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
 OUT = "/data/local/modem.jsonl"
+MAX_LOG_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 1
 LOCK = "/root/deck/modem_log.lock"
 STATE_F = "/root/deck/modem_log_state.json"
 RFDB = "/root/deck/rf.db"
@@ -36,8 +38,11 @@ LOG_RRC_OTA, LOG_PHY_SERING = 0xB0C0, 0xB112
 PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
-sys.path.insert(0, "/root/deck")
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
+from state_io import RotatingJsonlWriter, atomic_write_json
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
 BAND_TABLE = [
@@ -219,10 +224,20 @@ def evts_insert(kind, data):
     except Exception:
         pass
 
+def open_log_writer(path=None, max_bytes=None, backup_count=None):
+    return RotatingJsonlWriter(
+        path or OUT,
+        max_bytes=MAX_LOG_BYTES if max_bytes is None else max_bytes,
+        backup_count=LOG_BACKUPS if backup_count is None else backup_count,
+    )
+
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())
-    fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    fh.flush()
+    if hasattr(fh, "write_record"):
+        fh.write_record(rec)
+    else:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        fh.flush()
 
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
@@ -261,7 +276,7 @@ def main():
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})
     state.setdefault("cells_seen", {})
-    fh = open(OUT, "a")
+    fh = open_log_writer()
 
     emit(fh, {"type": "init", "ts": time.time(), "pid": os.getpid(),
               "cadence_s": CADENCE_S,
@@ -385,9 +400,7 @@ def main():
 
         # state save
         try:
-            tmp = STATE_F + ".tmp"
-            json.dump(state, open(tmp, "w"))
-            os.replace(tmp, STATE_F)
+            atomic_write_json(STATE_F, state)
         except Exception:
             pass
 
