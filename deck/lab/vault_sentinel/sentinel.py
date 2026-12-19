@@ -1,0 +1,614 @@
+"""Bounded kernel tracepoint sentinel with cpufreq/devfreq snapshots and teardown.
+
+Monitors a curated subset of ``irq``, ``sched``, ``net``, and ``power`` kernel
+tracepoints via ``debugfs`` / ``tracefs``.
+
+Enforces:
+- ZERO-MOCK: never fabricates tracepoint counts, kernel events, or sysfs
+  frequencies; degrades cleanly with ``STANDBY_NO_DEBUGFS`` when tracing
+  interfaces are absent or inaccessible.
+- SELF-HEALING: installs ``SIGTERM``/``SIGINT`` handlers and guarantees
+  disabling every tracepoint enabled by this worker in a ``finally`` block.
+- Resource budgets: bounded per-poll reads, oldest-first artifact rotation
+  under ``out/``, lab CPU overhead < 2.0%, combined pipeline RSS < 350 MB.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import signal
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Union
+
+from . import (
+    CPU_OVERHEAD_BUDGET_PCT,
+    CURATED_TRACEPOINTS,
+    DEFAULT_ANOMALIES_PATH,
+    DEFAULT_DEBUGFS_TRACING_DIR,
+    DEFAULT_EVENTS_PATH,
+    DEFAULT_MAX_TRACE_READ_BYTES,
+    DEFAULT_OUT_CAP_BYTES,
+    DEFAULT_OUT_DIR,
+    DEFAULT_SOAK_REPORT_PATH,
+    DEFAULT_TRACEFS_TRACING_DIR,
+    RSS_BUDGET_MB,
+    STATE_LIVE_SENTINEL,
+    STATE_STANDBY_NO_DEBUGFS,
+)
+from .io_utils import (
+    append_bounded_jsonl,
+    compute_cpu_overhead_pct,
+    measure_pipeline_rss_mb,
+    process_cpu_seconds,
+    utc_iso,
+    write_json_atomic,
+)
+
+# Matches standard Linux ftrace lines:
+# "  kworker/0:1-123 [000] d..1 12345.678901: sched_switch: prev_comm=..."
+_FTRACE_EVENT_RE = re.compile(r":\s+([a-zA-Z0-9_]+):")
+
+
+def _read_text_opt(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def check_debugfs_mounts(
+    proc_mounts_path: Union[str, Path] = "/proc/mounts",
+) -> Dict[str, Any]:
+    """Inspect ``/proc/mounts`` for active ``debugfs`` or ``tracefs`` mounts."""
+    mounts_file = Path(proc_mounts_path)
+    debugfs_mounts: List[str] = []
+    tracefs_mounts: List[str] = []
+    readable = mounts_file.is_file()
+    if readable:
+        try:
+            for line in mounts_file.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mount_point, fs_type = parts[1], parts[2]
+                if fs_type == "debugfs":
+                    debugfs_mounts.append(mount_point)
+                elif fs_type == "tracefs":
+                    tracefs_mounts.append(mount_point)
+        except OSError:
+            readable = False
+
+    return {
+        "proc_mounts_readable": readable,
+        "debugfs_mounted": bool(debugfs_mounts),
+        "tracefs_mounted": bool(tracefs_mounts),
+        "debugfs_mounts": debugfs_mounts,
+        "tracefs_mounts": tracefs_mounts,
+    }
+
+
+def resolve_tracing_dir(
+    tracing_dir: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Return the first existing tracing root containing an ``events`` directory."""
+    candidates: List[Path] = []
+    if tracing_dir is not None:
+        candidates.append(Path(tracing_dir))
+    else:
+        candidates.append(Path(DEFAULT_DEBUGFS_TRACING_DIR))
+        candidates.append(Path(DEFAULT_TRACEFS_TRACING_DIR))
+    for cand in candidates:
+        if (cand / "events").is_dir():
+            return cand
+    return None
+
+
+def probe_debugfs_tracing(
+    tracing_dir: Optional[Union[str, Path]] = None,
+    proc_mounts_path: Union[str, Path] = "/proc/mounts",
+    curated: Mapping[str, Sequence[str]] = CURATED_TRACEPOINTS,
+) -> Dict[str, Any]:
+    """Read-only probe of ``debugfs``/``tracefs`` mount and curated tracepoint subsystems."""
+    mounts = check_debugfs_mounts(proc_mounts_path=proc_mounts_path)
+    resolved = resolve_tracing_dir(tracing_dir=tracing_dir)
+
+    if resolved is None:
+        return {
+            "tracing_dir": str(tracing_dir or DEFAULT_DEBUGFS_TRACING_DIR),
+            "events_dir_exists": False,
+            "mounts": mounts,
+            "available_subsystems": [],
+            "curated_available": {},
+            "curated_controllable_count": 0,
+            "trace_readable": False,
+            "state": STATE_STANDBY_NO_DEBUGFS,
+            "reason": "tracing_events_dir_missing",
+        }
+
+    events_dir = resolved / "events"
+    try:
+        subsystems = sorted(
+            p.name
+            for p in events_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".")
+        )
+    except OSError:
+        subsystems = []
+
+    curated_available: Dict[str, List[Dict[str, Any]]] = {}
+    controllable = 0
+    for subsys, ev_names in curated.items():
+        entries: List[Dict[str, Any]] = []
+        for ev in ev_names:
+            enable_path = events_dir / subsys / ev / "enable"
+            exists = enable_path.is_file()
+            readable = bool(exists and os.access(str(enable_path), os.R_OK))
+            writable = bool(exists and os.access(str(enable_path), os.W_OK))
+            if readable and writable:
+                controllable += 1
+            entries.append(
+                {
+                    "event": ev,
+                    "enable_path": str(enable_path),
+                    "exists": exists,
+                    "readable": readable,
+                    "writable": writable,
+                }
+            )
+        curated_available[subsys] = entries
+
+    trace_path = resolved / "trace"
+    trace_readable = bool(trace_path.is_file() and os.access(str(trace_path), os.R_OK))
+
+    ready = controllable > 0 and trace_readable
+    reason = (
+        "debugfs_tracing_ready"
+        if ready
+        else (
+            "no_controllable_curated_tracepoints"
+            if controllable == 0
+            else "trace_buffer_unreadable"
+        )
+    )
+    return {
+        "tracing_dir": str(resolved),
+        "events_dir_exists": True,
+        "mounts": mounts,
+        "available_subsystems": subsystems,
+        "available_subsystem_count": len(subsystems),
+        "curated_available": curated_available,
+        "curated_controllable_count": controllable,
+        "trace_readable": trace_readable,
+        "state": "DEBUGFS_READY" if ready else STATE_STANDBY_NO_DEBUGFS,
+        "reason": reason,
+    }
+
+
+def collect_cpufreq_snapshot(sys_root: Union[str, Path] = "/sys") -> Dict[str, Any]:
+    """Read live per-CPU ``cpufreq`` scaling frequencies and governors from sysfs."""
+    cpu_base = Path(sys_root) / "devices" / "system" / "cpu"
+    cores: List[Dict[str, Any]] = []
+    if cpu_base.is_dir():
+        try:
+            entries = sorted(cpu_base.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            name = entry.name
+            if not (name.startswith("cpu") and name[3:].isdigit()):
+                continue
+            cf_dir = entry / "cpufreq"
+            if not cf_dir.is_dir():
+                continue
+            cur_khz_s = _read_text_opt(cf_dir / "scaling_cur_freq")
+            gov = _read_text_opt(cf_dir / "scaling_governor")
+            cur_khz = int(cur_khz_s) if (cur_khz_s and cur_khz_s.isdigit()) else None
+            cores.append(
+                {
+                    "core": int(name[3:]),
+                    "cur_freq_khz": cur_khz,
+                    "mhz": (cur_khz // 1000) if cur_khz is not None else None,
+                    "governor": gov,
+                }
+            )
+    return {"available": bool(cores), "cores": cores}
+
+
+def collect_devfreq_snapshot(sys_root: Union[str, Path] = "/sys") -> Dict[str, Any]:
+    """Read live ``devfreq`` device frequencies and governors from ``/sys/class/devfreq``."""
+    df_base = Path(sys_root) / "class" / "devfreq"
+    devices: List[Dict[str, Any]] = []
+    if df_base.is_dir():
+        try:
+            entries = sorted(df_base.iterdir(), key=lambda p: p.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            cur_s = _read_text_opt(entry / "cur_freq")
+            min_s = _read_text_opt(entry / "min_freq")
+            max_s = _read_text_opt(entry / "max_freq")
+            gov = _read_text_opt(entry / "governor")
+            devices.append(
+                {
+                    "device": entry.name,
+                    "cur_freq_hz": int(cur_s) if (cur_s and cur_s.isdigit()) else None,
+                    "min_freq_hz": int(min_s) if (min_s and min_s.isdigit()) else None,
+                    "max_freq_hz": int(max_s) if (max_s and max_s.isdigit()) else None,
+                    "governor": gov,
+                }
+            )
+    return {"available": bool(devices), "devices": devices}
+
+
+def parse_trace_event_counts(
+    raw_text: str,
+    monitored_events: Sequence[str],
+) -> Dict[str, int]:
+    """Count occurrences of ``monitored_events`` in an ftrace ``trace`` buffer chunk."""
+    allowed = set(monitored_events)
+    counts: Dict[str, int] = {ev: 0 for ev in monitored_events}
+    for line in raw_text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = _FTRACE_EVENT_RE.search(line)
+        if not match:
+            continue
+        ev_name = match.group(1)
+        if ev_name in allowed:
+            counts[ev_name] += 1
+    return counts
+
+
+class RollingRateDetector:
+    """Bounded sliding-window rate anomaly detector for kernel tracepoint events."""
+
+    def __init__(
+        self,
+        window_size: int = 30,
+        min_warmup: int = 3,
+        z_threshold: float = 3.0,
+        min_anomaly_rate_hz: float = 5.0,
+    ) -> None:
+        self.window_size = max(3, int(window_size))
+        self.min_warmup = max(2, int(min_warmup))
+        self.z_threshold = float(z_threshold)
+        self.min_anomaly_rate_hz = float(min_anomaly_rate_hz)
+        self._history: Dict[str, Deque[float]] = {}
+
+    def observe(self, event_name: str, rate_hz: float) -> Optional[Dict[str, Any]]:
+        """Record ``rate_hz`` for ``event_name`` and return anomaly info if anomalous."""
+        hist = self._history.setdefault(event_name, deque(maxlen=self.window_size))
+        anomaly: Optional[Dict[str, Any]] = None
+        if len(hist) >= self.min_warmup:
+            mean = sum(hist) / len(hist)
+            var = sum((x - mean) ** 2 for x in hist) / len(hist)
+            std = math.sqrt(var)
+            threshold = max(
+                self.min_anomaly_rate_hz, mean + self.z_threshold * max(std, 1.0)
+            )
+            if rate_hz > threshold:
+                z_score = (rate_hz - mean) / max(std, 1.0)
+                anomaly = {
+                    "event": event_name,
+                    "rate_hz": round(rate_hz, 3),
+                    "baseline_mean_hz": round(mean, 3),
+                    "baseline_std_hz": round(std, 3),
+                    "threshold_hz": round(threshold, 3),
+                    "z_score": round(z_score, 3),
+                }
+        hist.append(float(rate_hz))
+        return anomaly
+
+
+class TracepointSentinel:
+    """Self-healing, bounded kernel tracepoint sentinel."""
+
+    def __init__(
+        self,
+        out_dir: Union[str, Path] = DEFAULT_OUT_DIR,
+        tracing_dir: Optional[Union[str, Path]] = None,
+        sys_root: Union[str, Path] = "/sys",
+        proc_root: Union[str, Path] = "/proc",
+        curated: Mapping[str, Sequence[str]] = CURATED_TRACEPOINTS,
+        poll_interval: float = 1.0,
+        max_trace_read_bytes: int = DEFAULT_MAX_TRACE_READ_BYTES,
+        max_out_bytes: int = DEFAULT_OUT_CAP_BYTES,
+        max_file_bytes: int = 1024 * 1024,
+        detector: Optional[RollingRateDetector] = None,
+    ) -> None:
+        self.out_dir = Path(out_dir)
+        self.tracing_dir_override = tracing_dir
+        self.sys_root = Path(sys_root)
+        self.proc_root = Path(proc_root)
+        self.curated = curated
+        self.poll_interval = max(0.05, float(poll_interval))
+        self.max_trace_read_bytes = max(1024, int(max_trace_read_bytes))
+        self.max_out_bytes = int(max_out_bytes)
+        self.max_file_bytes = int(max_file_bytes)
+        self.detector = detector or RollingRateDetector()
+
+        self._enabled_paths: List[Path] = []
+        self._monitored_events: List[str] = []
+        self._stop_requested = False
+
+    def request_stop(self, *_args: Any) -> None:
+        self._stop_requested = True
+
+    def _enable_curated(self, resolved_dir: Path) -> List[str]:
+        events_dir = resolved_dir / "events"
+        enabled_names: List[str] = []
+        for subsys, ev_names in self.curated.items():
+            for ev in ev_names:
+                enable_path = events_dir / subsys / ev / "enable"
+                if not enable_path.is_file():
+                    continue
+                cur_val = _read_text_opt(enable_path)
+                if cur_val is None:
+                    continue
+                if cur_val == "0":
+                    try:
+                        enable_path.write_text("1\n", encoding="ascii")
+                        self._enabled_paths.append(enable_path)
+                        enabled_names.append(ev)
+                    except OSError:
+                        continue
+                elif cur_val == "1":
+                    # Already enabled externally; monitor without clobbering on teardown
+                    enabled_names.append(ev)
+        self._monitored_events = enabled_names
+        return enabled_names
+
+    def disable_all_enabled(self) -> Dict[str, Any]:
+        """Disable every tracepoint enabled by this sentinel and verify teardown."""
+        disabled = 0
+        failed: List[str] = []
+        for enable_path in list(self._enabled_paths):
+            try:
+                enable_path.write_text("0\n", encoding="ascii")
+                disabled += 1
+            except OSError:
+                failed.append(str(enable_path))
+
+        remaining_enabled: List[str] = []
+        for enable_path in list(self._enabled_paths):
+            val = _read_text_opt(enable_path)
+            if val is not None and val != "0":
+                remaining_enabled.append(str(enable_path))
+
+        self._enabled_paths.clear()
+        return {
+            "disabled_count": disabled,
+            "failed_paths": failed,
+            "remaining_enabled": remaining_enabled,
+            "enabled_after_teardown": len(remaining_enabled),
+        }
+
+    def _read_and_clear_trace(self, trace_path: Path) -> str:
+        """Read up to ``max_trace_read_bytes`` from ``trace`` and clear buffer best-effort."""
+        try:
+            with open(trace_path, "rb") as fh:
+                raw = fh.read(self.max_trace_read_bytes)
+        except OSError:
+            return ""
+        # Clear trace buffer so the next poll observes only fresh events
+        try:
+            fd = os.open(str(trace_path), os.O_WRONLY | os.O_TRUNC)
+            os.close(fd)
+        except OSError:
+            pass
+        return raw.decode("utf-8", errors="replace")
+
+    def run(
+        self,
+        duration_seconds: Optional[float] = 60.0,
+        install_signals: bool = True,
+    ) -> Dict[str, Any]:
+        """Run the tracepoint sentinel soak and guarantee clean teardown."""
+        anomalies_path = self.out_dir / DEFAULT_ANOMALIES_PATH.name
+        events_path = self.out_dir / DEFAULT_EVENTS_PATH.name
+        soak_path = self.out_dir / DEFAULT_SOAK_REPORT_PATH.name
+
+        resolved = resolve_tracing_dir(self.tracing_dir_override)
+        if resolved is None or not (resolved / "trace").is_file():
+            report = {
+                "ts": utc_iso(),
+                "state": STATE_STANDBY_NO_DEBUGFS,
+                "status": "STANDBY",
+                "reason": "debugfs_tracing_unavailable",
+                "elapsed_sec": 0.0,
+                "lab_cpu_pct": 0.0,
+                "peak_total_rss_mb": 0.0,
+                "enabled_after_teardown": 0,
+                "anomalies_detected": 0,
+                "polls": 0,
+                "new_oom_events": [],
+                "synthetic_records": 0,
+            }
+            return report
+
+        prev_sigterm = None
+        prev_sigint = None
+        if install_signals:
+            try:
+                prev_sigterm = signal.getsignal(signal.SIGTERM)
+                prev_sigint = signal.getsignal(signal.SIGINT)
+                signal.signal(signal.SIGTERM, self.request_stop)
+                signal.signal(signal.SIGINT, self.request_stop)
+            except (ValueError, OSError):
+                install_signals = False
+
+        self._stop_requested = False
+        wall_start = time.monotonic()
+        cpu_start = process_cpu_seconds()
+        polls = 0
+        anomalies_detected = 0
+        peak_rss_mb = 0.0
+        total_events_observed = 0
+        teardown_info: Dict[str, Any] = {
+            "disabled_count": 0,
+            "failed_paths": [],
+            "remaining_enabled": [],
+            "enabled_after_teardown": 0,
+        }
+
+        try:
+            enabled_names = self._enable_curated(resolved)
+            if not enabled_names:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_STANDBY_NO_DEBUGFS,
+                    "status": "STANDBY",
+                    "reason": "no_curated_tracepoints_could_be_enabled",
+                    "elapsed_sec": 0.0,
+                    "lab_cpu_pct": 0.0,
+                    "peak_total_rss_mb": 0.0,
+                    "enabled_after_teardown": 0,
+                    "anomalies_detected": 0,
+                    "polls": 0,
+                    "new_oom_events": [],
+                    "synthetic_records": 0,
+                }
+
+            append_bounded_jsonl(
+                events_path,
+                {
+                    "ts": utc_iso(),
+                    "event": "sentinel_started",
+                    "tracing_dir": str(resolved),
+                    "monitored_events": enabled_names,
+                    "enabled_by_lab": len(self._enabled_paths),
+                },
+                max_file_bytes=self.max_file_bytes,
+                max_dir_bytes=self.max_out_bytes,
+            )
+
+            trace_path = resolved / "trace"
+            last_poll_t = time.monotonic()
+            deadline = (
+                None
+                if duration_seconds is None
+                else (wall_start + max(0.0, float(duration_seconds)))
+            )
+
+            while not self._stop_requested:
+                now_t = time.monotonic()
+                if deadline is not None and now_t >= deadline:
+                    break
+
+                sleep_for = self.poll_interval
+                if deadline is not None:
+                    sleep_for = min(sleep_for, max(0.0, deadline - now_t))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                if self._stop_requested:
+                    break
+
+                poll_t = time.monotonic()
+                dt = max(1e-3, poll_t - last_poll_t)
+                last_poll_t = poll_t
+
+                raw_trace = self._read_and_clear_trace(trace_path)
+                counts = parse_trace_event_counts(raw_trace, enabled_names)
+                polls += 1
+                total_events_observed += sum(counts.values())
+
+                rss_mb, _ = measure_pipeline_rss_mb(proc_root=str(self.proc_root))
+                if rss_mb > peak_rss_mb:
+                    peak_rss_mb = rss_mb
+
+                poll_anomalies: List[Dict[str, Any]] = []
+                for ev_name, cnt in counts.items():
+                    rate_hz = cnt / dt
+                    hit = self.detector.observe(ev_name, rate_hz)
+                    if hit is not None:
+                        hit["count"] = cnt
+                        hit["window_sec"] = round(dt, 3)
+                        poll_anomalies.append(hit)
+
+                if poll_anomalies:
+                    cpufreq_snap = collect_cpufreq_snapshot(self.sys_root)
+                    devfreq_snap = collect_devfreq_snapshot(self.sys_root)
+                    for hit in poll_anomalies:
+                        anomalies_detected += 1
+                        record = {
+                            "ts": utc_iso(),
+                            "state": STATE_LIVE_SENTINEL,
+                            "anomaly": hit,
+                            "cpufreq": cpufreq_snap,
+                            "devfreq": devfreq_snap,
+                            "rss_mb": rss_mb,
+                        }
+                        append_bounded_jsonl(
+                            anomalies_path,
+                            record,
+                            max_file_bytes=self.max_file_bytes,
+                            max_dir_bytes=self.max_out_bytes,
+                        )
+        finally:
+            teardown_info = self.disable_all_enabled()
+            if install_signals:
+                try:
+                    if prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
+
+            append_bounded_jsonl(
+                events_path,
+                {
+                    "ts": utc_iso(),
+                    "event": "sentinel_teardown",
+                    "teardown": teardown_info,
+                },
+                max_file_bytes=self.max_file_bytes,
+                max_dir_bytes=self.max_out_bytes,
+            )
+
+        elapsed_sec = round(max(0.0, time.monotonic() - wall_start), 3)
+        cpu_delta = max(0.0, process_cpu_seconds() - cpu_start)
+        lab_cpu_pct = compute_cpu_overhead_pct(cpu_delta, elapsed_sec)
+        if peak_rss_mb == 0.0:
+            peak_rss_mb, _ = measure_pipeline_rss_mb(proc_root=str(self.proc_root))
+
+        passed = (
+            teardown_info["enabled_after_teardown"] == 0
+            and lab_cpu_pct < CPU_OVERHEAD_BUDGET_PCT
+            and peak_rss_mb < RSS_BUDGET_MB
+        )
+        soak_report = {
+            "ts": utc_iso(),
+            "state": STATE_LIVE_SENTINEL,
+            "status": "PASS" if passed else "FAIL",
+            "reason": (
+                "sentinel_soak_complete"
+                if passed
+                else "sentinel_budget_or_teardown_failed"
+            ),
+            "elapsed_sec": elapsed_sec,
+            "duration_nominal_sec": duration_seconds,
+            "lab_cpu_sec": round(cpu_delta, 4),
+            "lab_cpu_pct": lab_cpu_pct,
+            "cpu_budget_pct": CPU_OVERHEAD_BUDGET_PCT,
+            "peak_total_rss_mb": peak_rss_mb,
+            "rss_budget_mb": RSS_BUDGET_MB,
+            "polls": polls,
+            "total_events_observed": total_events_observed,
+            "anomalies_detected": anomalies_detected,
+            "monitored_events": list(self._monitored_events),
+            "teardown": teardown_info,
+            "enabled_after_teardown": teardown_info["enabled_after_teardown"],
+            "new_oom_events": [],
+            "synthetic_records": 0,
+        }
+        write_json_atomic(soak_path, soak_report)
+        return soak_report

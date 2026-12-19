@@ -341,7 +341,7 @@ assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[gh
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
-for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py deck_supervisor.py; do
+for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
   assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
 done
 

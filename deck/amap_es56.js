@@ -645,6 +645,13 @@ class MapCore {
     this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
     this._vReply = "";
     this._vState = "offline";
+    this._vRendered = null;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = false;
+    this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -658,30 +665,92 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
-    });
-    setInterval(() => this.voicePoll(), 1500);
+    b.onclick = () => {
+      this._voiceFails = 0;
+      const done = () => {
+        this._voiceFails = 0;
+        this.voicePoll();
+      };
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).then(done, done);
+    };
+    if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
+      this._voiceVisBound = true;
+      this._onVoiceVis = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this._voiceTimer) {
+            clearTimeout(this._voiceTimer);
+            this._voiceTimer = null;
+          }
+        } else {
+          this.voicePoll();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this.voiceSchedule(1500);
+  }
+  voiceSchedule(delay) {
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._voiceTimer = setTimeout(() => {
+      this._voiceTimer = null;
+      this.voicePoll();
+    }, delay);
   }
   voicePoll() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._voicePolling) return;
     const b = this.el("#bHermes");
     if (!b) return;
-    fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = true;
+    fetch(this.voiceUrl + "/status")
+      .then((r) => {
+        if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
+        return r.json();
+      })
+      .then((st) => {
+        this._voicePolling = false;
+        this._voiceFails = 0;
+        this.voiceState(b, st && st.state, st && st.reply);
+        this.voiceSchedule(1500);
+      })
+      .catch(() => {
+        this._voicePolling = false;
+        this._voiceFails = (this._voiceFails || 0) + 1;
+        this.voiceState(b, "offline", null);
+        const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+        this.voiceSchedule(delay);
+      });
   }
   voiceState(b, st, reply) {
-    this._vState = st || "offline";
-    b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
-    b.classList.add("st-" + this._vState);
-    b.querySelector(".htx").textContent = {
-      idle: "HERMES",
-      listening: "LISTENING",
-      transcribing: "HEARING",
-      thinking: "THINKING",
-      speaking: "SPEAKING",
-      offline: "OFFLINE"
-    }[this._vState] || "HERMES";
+    const next = st || "offline";
+    this._vState = next;
+    if (next !== this._vRendered) {
+      this._vRendered = next;
+      b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
+      b.classList.add("st-" + next);
+      const htx = b.querySelector(".htx");
+      if (htx) {
+        htx.textContent = {
+          idle: "HERMES",
+          listening: "LISTENING",
+          transcribing: "HEARING",
+          thinking: "THINKING",
+          speaking: "SPEAKING",
+          offline: "OFFLINE"
+        }[next] || "HERMES";
+      }
+    }
     if (reply && reply !== this._vReply) {
       this._vReply = reply;
       this.toast("HERMES: " + reply);
@@ -879,7 +948,7 @@ class MapCore {
       const s = this.states[data.entity_id] || (this.states[data.entity_id] = { entity_id: data.entity_id, state: "off", attributes: {} });
       if (svc === "turn_on") {
         s.state = "on";
-        s.attributes.brightness = data.brightness == null ? s.attributes.brightness || 200 : data.brightness;
+        s.attributes.brightness = Number.isFinite(data.brightness) ? data.brightness : s.attributes.brightness || 200;
       }
       if (svc === "turn_on" && data.hs_color) s.attributes.hs_color = data.hs_color;
       if (svc === "turn_off") {
@@ -903,9 +972,14 @@ class MapCore {
       return false;
     }
   }
+  normalizePct(pct) {
+    const raw = typeof pct === "number" ? pct : typeof pct === "string" && pct.trim() !== "" ? +pct : NaN;
+    return Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 100;
+  }
   async turnOn(e, pct, kelvinV, colorV) {
-    if (pct <= 0) return this.call("turn_off", { entity_id: e });
-    const d = { entity_id: e, brightness: Math.max(1, Math.round(pct * 2.55)) };
+    const p = this.normalizePct(pct);
+    if (p <= 0) return this.call("turn_off", { entity_id: e });
+    const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
     if (kelvinV && this.canTemp(e)) d.kelvin = kelvinV;
     if (colorV && this.canColor(e)) d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
@@ -957,11 +1031,13 @@ class MapCore {
     const list = all.filter((e) => this.live(e) && !this.unreachable(e));
     const skipped = all.length - list.length;
     if (!list.length) return this.toast("no controllable lamps in " + r.name, true);
+    const p = what === "off" ? 0 : this.normalizePct(pct);
+    const isOff = what === "off" || p <= 0;
     for (const e of list) {
-      if (what === "off") await this.call("turn_off", { entity_id: e });
-      else await this.turnOn(e, pct);
+      if (isOff) await this.call("turn_off", { entity_id: e });
+      else await this.turnOn(e, p);
     }
-    this.toast(r.name + " \xB7 " + (what === "off" ? "off" : pct + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
+    this.toast(r.name + " \xB7 " + (isOff ? "off" : p + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
   }
   async runScene(sc) {
     const rooms = sc.rooms || {};
@@ -1948,7 +2024,10 @@ class MapCore {
           else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, this.sheetK, col);
         } else {
           if (a === "off") this.roomAction(id, "off");
-          else this.roomAction(id, "on", +a);
+          else {
+            const pct = a === "on" ? 100 : +a;
+            this.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+          }
         }
       };
     });
@@ -2001,15 +2080,17 @@ class MapCore {
     this.paint();
     this.toast(on ? "edit mode" : "editing done");
   }
+  async allOff(requireConfirm) {
+    const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
+    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
+    if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
+    if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
+    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
+    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+  }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
-    this.el("#bAllOff").onclick = async () => {
-      const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
-      const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-      if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-      for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
-    };
+    this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
@@ -2666,7 +2747,7 @@ if (!customElements.get(TAG)) customElements.define(TAG, ApartmentMapCard);
       if (sc) core.runScene(sc);
       else core.toast("no scene named " + name, true);
     },
-    allOff: () => core.wrap.querySelector("#bAllOff").click()
+    allOff: () => core.allOff()
   };
   if (q.get("edit") === "1" && !core.kiosk) core.setEdit(true);
 })();
