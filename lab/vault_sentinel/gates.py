@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Graduation gate evaluator for promoting vault_sentinel into production.
+
+Modeled on ``lab/gnss_probe/gates.py``. Evaluates recorded on-device
+artifacts under ``lab/vault_sentinel/out/`` against:
+
+- Gate 1: On-device capability preflight verified ``/dev/hwrng``, ``debugfs``
+          tracepoints, and ``ring_manifest``; signed ledger seals >= 5 real
+          ring segments and passes 1-byte file & ledger tamper detection.
+- Gate 2: 20-minute (1200s) tracepoint sentinel soak keeps lab CPU < 2.0%,
+          combined pipeline RSS < 350 MB, zero OOM events, and leaves zero
+          tracepoints enabled after teardown.
+- Gate 3: Offline ledger chain & signature verification passes with zero
+          synthetic records.
+- Gate 4: Production promotion into ``deck/lte_decode.py``,
+          ``deck/deck_server.py``, ``deck/rf_watchdog.py``, and
+          ``boot/99-deck.sh`` (BLOCKED until Gates 1–3 all PASS).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+if __package__ in (None, ""):
+    sys.path.insert(
+        0,
+        str(Path(__file__).resolve().parent.parent.parent),
+    )
+
+from lab.vault_sentinel import (
+    CPU_OVERHEAD_BUDGET_PCT,
+    DEFAULT_KEY_PATH,
+    DEFAULT_LEDGER_PATH,
+    DEFAULT_OUT_DIR,
+    DEFAULT_PROBE_REPORT_PATH,
+    DEFAULT_RING_DIR,
+    DEFAULT_SOAK_REPORT_PATH,
+    DEFAULT_TAMPER_REPORT_PATH,
+    DEFAULT_USB_RING_DIR,
+    MIN_SEALED_SEGMENTS,
+    MIN_SOAK_DURATION_SEC,
+    RSS_BUDGET_MB,
+)
+from lab.vault_sentinel.io_utils import load_json_opt
+from lab.vault_sentinel.verify import verify_ledger_and_files
+
+
+def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
+    """Gate 1: Preflight verified interfaces + >=5 sealed segments + 1-byte tamper check."""
+    probe_path = out_dir / DEFAULT_PROBE_REPORT_PATH.name
+    tamper_path = out_dir / DEFAULT_TAMPER_REPORT_PATH.name
+    probe = load_json_opt(probe_path)
+    tamper = load_json_opt(tamper_path)
+
+    if not probe or not probe.get("preflight"):
+        return {
+            "gate": 1,
+            "name": "preflight_and_tamper_detection",
+            "status": "PENDING",
+            "reason": f"no on-device preflight report found at {probe_path}",
+        }
+    if not tamper:
+        return {
+            "gate": 1,
+            "name": "preflight_and_tamper_detection",
+            "status": "PENDING",
+            "reason": f"no tamper check report found at {tamper_path}",
+        }
+
+    pre = probe["preflight"]
+    failures: List[str] = []
+    if not pre.get("hwrng", {}).get("live_read_ok"):
+        failures.append("preflight /dev/hwrng live_read_ok=False")
+    if pre.get("debugfs", {}).get("state") != "DEBUGFS_READY":
+        failures.append(
+            f"preflight debugfs state={pre.get('debugfs', {}).get('state')}"
+        )
+    if not pre.get("ring_manifest", {}).get("accessible"):
+        failures.append("preflight ring_manifest accessible=False")
+
+    verified_segs = int(tamper.get("verified_segments") or 0)
+    if verified_segs < MIN_SEALED_SEGMENTS:
+        failures.append(
+            f"verified segments {verified_segs} < required {MIN_SEALED_SEGMENTS}"
+        )
+    if not tamper.get("passed"):
+        failures.append(f"tamper check failed: {tamper.get('reason')}")
+    if not tamper.get("file_tamper_detected"):
+        failures.append("1-byte ring file tamper not detected")
+    if not tamper.get("ledger_tamper_detected"):
+        failures.append("1-byte ledger row tamper not detected")
+
+    if failures:
+        return {
+            "gate": 1,
+            "name": "preflight_and_tamper_detection",
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+            "verified_segments": verified_segs,
+        }
+
+    return {
+        "gate": 1,
+        "name": "preflight_and_tamper_detection",
+        "status": "PASS",
+        "reason": (
+            f"preflight verified hwrng/debugfs/ring_manifest; {verified_segs} segments "
+            "passed 1-byte file & ledger tamper detection"
+        ),
+        "verified_segments": verified_segs,
+    }
+
+
+def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
+    """Gate 2: 20-minute soak keeps lab CPU < 2%, RSS < 350 MB, and 0 enabled tracepoints."""
+    soak_path = out_dir / DEFAULT_SOAK_REPORT_PATH.name
+    soak = load_json_opt(soak_path)
+    if not soak:
+        return {
+            "gate": 2,
+            "name": "soak_20m_cpu_rss_teardown",
+            "status": "PENDING",
+            "reason": f"no soak report found at {soak_path}",
+        }
+
+    elapsed = float(soak.get("elapsed_sec") or 0.0)
+    cpu_pct = float(soak.get("lab_cpu_pct") or 0.0)
+    peak_rss = float(soak.get("peak_total_rss_mb") or 0.0)
+    remaining_tp = int(soak.get("enabled_after_teardown") or 0)
+    oom_events = soak.get("new_oom_events") or []
+
+    failures: List[str] = []
+    if soak.get("status") != "PASS":
+        failures.append(f"soak status={soak.get('status')}")
+    if elapsed < MIN_SOAK_DURATION_SEC:
+        failures.append(
+            f"soak duration {elapsed}s < required {MIN_SOAK_DURATION_SEC}s (20 min)"
+        )
+    if cpu_pct >= CPU_OVERHEAD_BUDGET_PCT:
+        failures.append(
+            f"lab CPU overhead {cpu_pct}% >= {CPU_OVERHEAD_BUDGET_PCT}% budget"
+        )
+    if peak_rss >= RSS_BUDGET_MB:
+        failures.append(f"peak total RSS {peak_rss} MB >= {RSS_BUDGET_MB} MB budget")
+    if remaining_tp != 0:
+        failures.append(f"{remaining_tp} tracepoint(s) still enabled after teardown")
+    if oom_events:
+        failures.append(f"{len(oom_events)} OOM event(s) detected")
+
+    if failures:
+        return {
+            "gate": 2,
+            "name": "soak_20m_cpu_rss_teardown",
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+            "elapsed_sec": elapsed,
+            "lab_cpu_pct": cpu_pct,
+            "peak_total_rss_mb": peak_rss,
+            "enabled_after_teardown": remaining_tp,
+        }
+
+    return {
+        "gate": 2,
+        "name": "soak_20m_cpu_rss_teardown",
+        "status": "PASS",
+        "reason": (
+            f"soak passed ({elapsed}s, CPU {cpu_pct}% < {CPU_OVERHEAD_BUDGET_PCT}%, "
+            f"RSS {peak_rss} MB < {RSS_BUDGET_MB} MB, 0 tracepoints left enabled)"
+        ),
+        "elapsed_sec": elapsed,
+        "lab_cpu_pct": cpu_pct,
+        "peak_total_rss_mb": peak_rss,
+        "enabled_after_teardown": remaining_tp,
+    }
+
+
+def evaluate_gate_3(
+    out_dir: Path,
+    ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    check_files: bool = True,
+) -> Dict[str, Any]:
+    """Gate 3: Offline chain, signature, and ring-file verification."""
+    ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
+    key_path = out_dir / DEFAULT_KEY_PATH.name
+    if not ledger_path.is_file() or not key_path.is_file():
+        return {
+            "gate": 3,
+            "name": "offline_vault_verification",
+            "status": "PENDING",
+            "reason": f"ledger or key missing under {out_dir}",
+        }
+
+    effective_rings = (
+        tuple(ring_dirs)
+        if ring_dirs is not None
+        else (DEFAULT_RING_DIR, DEFAULT_USB_RING_DIR)
+    )
+    res = verify_ledger_and_files(
+        ledger_path=ledger_path,
+        key_path=key_path,
+        ring_dirs=effective_rings,
+        check_files=check_files,
+    )
+    failures: List[str] = []
+    if not res["passed"]:
+        failures.append(f"offline verification failed ({len(res['errors'])} error(s))")
+    if res["verified_count"] < MIN_SEALED_SEGMENTS:
+        failures.append(
+            f"verified segments {res['verified_count']} < required {MIN_SEALED_SEGMENTS}"
+        )
+    if res.get("synthetic_records", 0) != 0:
+        failures.append("synthetic records detected")
+
+    if failures:
+        return {
+            "gate": 3,
+            "name": "offline_vault_verification",
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+            "verified_count": res["verified_count"],
+            "errors": res["errors"],
+        }
+
+    return {
+        "gate": 3,
+        "name": "offline_vault_verification",
+        "status": "PASS",
+        "reason": (
+            f"verified {res['verified_count']} sealed segments offline "
+            f"(key_id={res['key_id']}, 0 errors)"
+        ),
+        "verified_count": res["verified_count"],
+        "key_id": res["key_id"],
+    }
+
+
+def evaluate_all_gates(
+    out_dir: Path = DEFAULT_OUT_DIR,
+    ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    check_files: bool = True,
+) -> Dict[str, Any]:
+    g1 = evaluate_gate_1(out_dir)
+    g2 = evaluate_gate_2(out_dir)
+    g3 = evaluate_gate_3(out_dir, ring_dirs=ring_dirs, check_files=check_files)
+    ready = all(g["status"] == "PASS" for g in (g1, g2, g3))
+    g4 = {
+        "gate": 4,
+        "name": "production_promotion",
+        "status": "READY" if ready else "BLOCKED",
+        "reason": (
+            "Gates 1-3 passed; eligible for production promotion into deck/lte_decode.py, "
+            "deck/deck_server.py, deck/rf_watchdog.py, and boot/99-deck.sh"
+            if ready
+            else "blocked until Gates 1, 2, and 3 all PASS"
+        ),
+        "targets": [
+            "deck/lte_decode.py:L318-L330 (signed hash-chained ring_manifest sealing)",
+            "deck/deck_server.py:L548-L626 (/api/vault & /api/verify signature + chain checks)",
+            "deck/rf_watchdog.py (curated kernel tracepoint anomaly alerting)",
+            "boot/99-deck.sh:L482-L540 (optional read-only /sys and debugfs mount)",
+        ],
+    }
+    return {
+        "out_dir": str(out_dir),
+        "graduation_ready": ready,
+        "gates": [g1, g2, g3, g4],
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Evaluate vault_sentinel lab graduation gates (Gates 1-4)."
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help="Lab output directory to inspect.",
+    )
+    parser.add_argument(
+        "--ring-dir",
+        action="append",
+        dest="ring_dirs",
+        default=None,
+        help="Ring directory for Gate 3 file verification.",
+    )
+    parser.add_argument(
+        "--chain-only",
+        action="store_true",
+        help="Verify chain/signatures only in Gate 3.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    result = evaluate_all_gates(
+        out_dir=args.out_dir,
+        ring_dirs=args.ring_dirs,
+        check_files=not args.chain_only,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"[VAULT-SENTINEL GATES] graduation_ready={result['graduation_ready']}")
+        for g in result["gates"]:
+            print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
+    return 0 if result["graduation_ready"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

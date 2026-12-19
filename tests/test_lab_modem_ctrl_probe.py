@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for deck/lab/modem_ctrl_probe/."""
+"""Offline unit tests for lab/modem_ctrl_probe/."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from deck.lab import modem_ctrl_probe as pkg  # noqa: E402
-from deck.lab.modem_ctrl_probe import at_probe, inventory, probe, qmi_qmux  # noqa: E402
+from lab import modem_ctrl_probe as pkg  # noqa: E402
+from lab.modem_ctrl_probe import at_probe, inventory, probe, qmi_qmux  # noqa: E402
 
 
 def _make_qmi_result_tlv(result: int = 0, error: int = 0) -> bytes:

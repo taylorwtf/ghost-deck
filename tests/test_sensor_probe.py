@@ -20,7 +20,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from deck.lab.sensor_probe import (  # noqa: E402
+from lab.sensor_probe import (  # noqa: E402
     STATUS_LIVE,
     STATUS_READY,
     STATUS_STANDBY_NO_HARDWARE,
@@ -28,13 +28,13 @@ from deck.lab.sensor_probe import (  # noqa: E402
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
 )
-from deck.lab.sensor_probe.discovery import (  # noqa: E402
+from lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
     classify_sensor_name,
     probe_hardware,
     read_iio_sample,
 )
-from deck.lab.sensor_probe.evdev import (  # noqa: E402
+from lab.sensor_probe.evdev import (  # noqa: E402
     ABS_PRESSURE,
     ABS_X,
     ABS_Y,
@@ -48,21 +48,21 @@ from deck.lab.sensor_probe.evdev import (  # noqa: E402
     pack_input_event,
     unpack_input_events,
 )
-from deck.lab.sensor_probe.fusion import (  # noqa: E402
+from lab.sensor_probe.fusion import (  # noqa: E402
     Complementary9DOFFilter,
     accel_to_roll_pitch_rad,
     pressure_to_altitude_m,
     tilt_compensated_heading_rad,
 )
-from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon  # noqa: E402
-from deck.lab.sensor_probe.io_utils import (  # noqa: E402
+from lab.sensor_probe.fusion_daemon import LabFusionDaemon  # noqa: E402
+from lab.sensor_probe.io_utils import (  # noqa: E402
     LockBusyError,
     SingleInstanceLock,
     atomic_write_json,
     is_lock_held,
 )
-from deck.lab.sensor_probe.probe import run_probe  # noqa: E402
-from deck.lab.sensor_probe.verify import (  # noqa: E402
+from lab.sensor_probe.probe import run_probe  # noqa: E402
+from lab.sensor_probe.verify import (  # noqa: E402
     verify_barometer,
     verify_gravity,
     verify_heading_sweep,
@@ -517,7 +517,7 @@ class TestIOAndDaemonLifecycle(unittest.TestCase):
         old_fd = handle.fd
 
         with mock.patch(
-            "deck.lab.sensor_probe.fusion_daemon.read_nonblocking_events",
+            "lab.sensor_probe.fusion_daemon.read_nonblocking_events",
             side_effect=OSError(errno.EIO, "transient I/O error"),
         ):
             daemon.poll_once()
@@ -555,7 +555,7 @@ class TestIOAndDaemonLifecycle(unittest.TestCase):
         proc = subprocess.Popen(
             [
                 sys.executable,
-                os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "fusion_daemon.py"),
+                os.path.join(REPO_ROOT, "lab", "sensor_probe", "fusion_daemon.py"),
                 "--sys-root",
                 self.sys_root,
                 "--proc-root",

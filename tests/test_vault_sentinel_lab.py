@@ -1,4 +1,4 @@
-"""Unit tests for the isolated vault_sentinel lab spike (deck/lab/vault_sentinel/)."""
+"""Unit tests for the isolated vault_sentinel lab spike (lab/vault_sentinel/)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab.vault_sentinel import (
+from lab.vault_sentinel import (
     CURATED_TRACEPOINTS,
     ENV_OPT_IN,
     STATE_LIVE_SENTINEL,
@@ -30,28 +30,28 @@ from deck.lab.vault_sentinel import (
     STATE_STANDBY_NO_HWRNG,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
-from deck.lab.vault_sentinel.gates import evaluate_all_gates
-from deck.lab.vault_sentinel.io_utils import (
+from lab.vault_sentinel.gates import evaluate_all_gates
+from lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
     release_exclusive_lock,
     write_json_atomic,
 )
-from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
-from deck.lab.vault_sentinel.sentinel import (
+from lab.vault_sentinel.probe import run_capability_preflight, run_probe
+from lab.vault_sentinel.sentinel import (
     RollingRateDetector,
     TracepointSentinel,
     collect_cpufreq_snapshot,
     collect_devfreq_snapshot,
     parse_trace_event_counts,
 )
-from deck.lab.vault_sentinel.vault_ledger import (
+from lab.vault_sentinel.vault_ledger import (
     HwrngUnavailableError,
     hash_confined_ring_file,
     read_hwrng_bytes,
     seal_ring_manifest,
 )
-from deck.lab.vault_sentinel.verify import (
+from lab.vault_sentinel.verify import (
     run_tamper_detection_check,
     verify_ledger_and_files,
 )
@@ -150,7 +150,7 @@ class TestVaultSentinelOptInAndGuards(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "probe.py"),
+                str(REPO_ROOT / "lab" / "vault_sentinel" / "probe.py"),
                 "--out-dir",
                 str(self.out_dir),
                 "--json",

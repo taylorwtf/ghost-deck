@@ -1,4 +1,4 @@
-"""Unit and integration tests for deck/lab/wifi_motion_lab.py."""
+"""Unit and integration tests for lab/wifi_motion_lab.py."""
 
 import json
 import os
@@ -15,7 +15,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from deck.lab import wifi_motion_lab as wml
+from lab import wifi_motion_lab as wml
 
 
 class FakeWpaServer:
@@ -722,7 +722,7 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.addCleanup(shutil.rmtree, td, True)
         state_file = os.path.join(td, "wifi_motion_state.json")
         events_file = os.path.join(td, "wifi_motion_events.jsonl")
-        script = os.path.join(REPO_ROOT, "deck", "lab", "wifi_motion_lab.py")
+        script = os.path.join(REPO_ROOT, "lab", "wifi_motion_lab.py")
 
         # 1. Missing state file -> explicit STANDBY, never creates files
         cp = subprocess.run(
@@ -794,7 +794,7 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_no_dumpsys_or_rf_db_references_in_runtime_code(self):
         import ast
 
-        script = os.path.join(REPO_ROOT, "deck", "lab", "wifi_motion_lab.py")
+        script = os.path.join(REPO_ROOT, "lab", "wifi_motion_lab.py")
         with open(script, "r", encoding="utf-8") as fh:
             source = fh.read()
         tree = ast.parse(source, filename=script)

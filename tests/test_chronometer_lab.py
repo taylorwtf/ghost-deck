@@ -1,4 +1,4 @@
-"""Offline unit and protocol tests for deck/lab/chronometer/."""
+"""Offline unit and protocol tests for lab/chronometer/."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab.chronometer import (
+from lab.chronometer import (
     CAP_NET_BIND_SERVICE,
     CAP_SYS_TIME,
     ENV_OPT_IN,
@@ -31,7 +31,7 @@ from deck.lab.chronometer import (
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
-from deck.lab.chronometer.capabilities import (
+from lab.chronometer.capabilities import (
     RTC_TIME_STRUCT_FMT,
     decode_rtc_time_bytes,
     parse_proc_status_capabilities,
@@ -40,15 +40,15 @@ from deck.lab.chronometer.capabilities import (
     probe_rtc,
     run_capability_probe,
 )
-from deck.lab.chronometer.discipline import ClockDiscipliner
-from deck.lab.chronometer.io_utils import (
+from lab.chronometer.discipline import ClockDiscipliner
+from lab.chronometer.io_utils import (
     acquire_exclusive_lock,
     append_jsonl_bounded,
     parse_utc_iso,
     release_exclusive_lock,
     write_json_atomic,
 )
-from deck.lab.chronometer.ntp_server import (
+from lab.chronometer.ntp_server import (
     LanNtpServer,
     NTP_LI_NONE,
     NTP_LI_UNSYNC,
@@ -64,8 +64,8 @@ from deck.lab.chronometer.ntp_server import (
     unix_to_ntp_ts,
     validate_lan_bind_address,
 )
-from deck.lab.chronometer.probe import run_chronometer
-from deck.lab.chronometer.sources import (
+from lab.chronometer.probe import run_chronometer
+from lab.chronometer.sources import (
     ChronometerFusion,
     RtcDriftMonitor,
     TimeSample,
@@ -76,8 +76,8 @@ from deck.lab.chronometer.sources import (
     read_gnss_status_file,
     read_modem_qc_offset,
 )
-from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_STANDBY_NO_FIX
-from deck.lab.gnss_probe.nmea_capture import (
+from lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_STANDBY_NO_FIX
+from lab.gnss_probe.nmea_capture import (
     UBX_CLASS_NAV,
     UBX_ID_NAV_PVT,
     UBX_NAV_PVT_LEN,
@@ -559,7 +559,7 @@ class TestChronometerLab(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "deck" / "lab" / "chronometer" / "probe.py"),
+                    str(REPO_ROOT / "lab" / "chronometer" / "probe.py"),
                     "--out-dir",
                     str(out_dir),
                     "--gnss-status",

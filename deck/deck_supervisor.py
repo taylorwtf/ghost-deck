@@ -167,18 +167,6 @@ def check_ble_poll_target(ble_script, legacy_ble=LEGACY_BLE_POLL, expected_uid=0
     return verify_trusted_script(ble_script, expected_uid=expected_uid)
 
 
-def check_wifi_motion_lab_target(lab_script, expected_uid=0):
-    """Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks."""
-    if not lab_script:
-        return False, "empty lab script path"
-    lab_dir = os.path.dirname(lab_script)
-    deck_dir = os.path.dirname(lab_dir)
-    ok, err = verify_trusted_dir(deck_dir, expected_uid=expected_uid)
-    if not ok:
-        return False, "deck %s" % err
-    return verify_trusted_script(lab_script, expected_uid=expected_uid)
-
-
 def ensure_log_dir(log_path=None, expected_uid=None):
     """Ensure the parent log directory exists with mode 0700 and refuse symlinks.
     When expected_uid is set, also enforce full owner/mode trust checks."""
@@ -522,7 +510,6 @@ def run_cycle(
     now=None,
     run_periodic=True,
     kiosk_wait=2.0,
-    enable_wifi_motion_lab=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -570,33 +557,7 @@ def run_cycle(
         _clear_refusal(path, state)
         log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
 
-    # 2. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
-    if enable_wifi_motion_lab is None:
-        env_opt_in = os.environ.get("DECK_ENABLE_WIFI_MOTION_LAB", "0") == "1"
-    else:
-        env_opt_in = bool(enable_wifi_motion_lab)
-    lab_flag = os.path.join(base_deck, "lab", ".enable_wifi_motion_lab")
-    lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
-    if lab_opted_in:
-        lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
-        if is_python_daemon_alive(lab_script, snapshot):
-            _clear_refusal("wifi_motion_lab", state)
-        else:
-            ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
-            if ok:
-                try:
-                    p = _spawn_daemon([PYTHON_BIN, "-u", lab_script], target_log, kmsg_path, uid)
-                except OSError as exc:
-                    _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
-                else:
-                    _clear_refusal("wifi_motion_lab", state)
-                    log_line("[SUP] relaunched %s pid=%d" % (lab_script, p.pid))
-            else:
-                _record_refusal("wifi_motion_lab", lab_script, err, state, log_line)
-    else:
-        _clear_refusal("wifi_motion_lab", state)
-
-    # 3. Optional BLE presence daemon (ble_poll.sh)
+    # 2. Optional BLE presence daemon (ble_poll.sh)
     ble_script = os.path.join(base_deck, "ble_poll.sh")
     if is_shell_daemon_alive(ble_script, snapshot):
         _clear_refusal("ble_poll", state)
@@ -613,7 +574,7 @@ def run_cycle(
         else:
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
-    # 4. Android kiosk app (com.local.deckkiosk)
+    # 3. Android kiosk app (com.local.deckkiosk)
     if is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
@@ -633,7 +594,7 @@ def run_cycle(
             kiosk_pid = find_kiosk_pid(KIOSK_PKG, snapshot_proc(proc_root)) or ""
             log_line("[SUP] kiosk check relaunch pid=%s" % kiosk_pid)
 
-    # 5. Periodic clock discipline and daily export
+    # 4. Periodic clock discipline and daily export
     if run_periodic:
         ts = time.time() if now is None else now
         if ts - last_sntp > 1800:

@@ -13,7 +13,7 @@ from unittest import mock
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 LTE_DIR = os.path.join(DECK_DIR, "lte")
-LAB_DIR = os.path.join(DECK_DIR, "lab")
+LAB_DIR = os.path.join(REPO_ROOT, "lab")
 for _p in (DECK_DIR, LTE_DIR, LAB_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)

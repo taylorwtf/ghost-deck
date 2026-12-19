@@ -1,4 +1,4 @@
-"""Unit and subprocess integration tests for deck/lab/power_profile/."""
+"""Unit and subprocess integration tests for lab/power_profile/."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab.power_profile import (
+from lab.power_profile import (
     ENV_OPT_IN,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_CONTROLS,
@@ -32,20 +32,20 @@ from deck.lab.power_profile import (
     VERIFY_UNVERIFIED,
     VERIFY_WRITABLE,
 )
-from deck.lab.power_profile.battery_guard import (
+from lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
     format_guard_state,
 )
-from deck.lab.power_profile.io_utils import SingleInstanceLock, check_sysfs_available
-from deck.lab.power_profile.probe import (
+from lab.power_profile.io_utils import SingleInstanceLock, check_sysfs_available
+from lab.power_profile.probe import (
     read_battery_telemetry,
     read_thermal_zones,
     read_zram_stats,
     run_benchmark,
     run_capability_probe,
 )
-from deck.lab.power_profile.profiles import PowerProfileSession
+from lab.power_profile.profiles import PowerProfileSession
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -166,7 +166,7 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "deck/lab/power_profile/probe.py"),
+                    str(REPO_ROOT / "lab/power_profile/probe.py"),
                     "--sys-root",
                     str(sys_root),
                 ],
@@ -413,7 +413,7 @@ class TestStage2PowerProfiles(unittest.TestCase):
             proc = subprocess.Popen(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    str(REPO_ROOT / "lab/power_profile/profiles.py"),
                     "--profile",
                     "recon_low_heat",
                     "--deadman-seconds",
@@ -656,7 +656,7 @@ class TestBatteryGuard(unittest.TestCase):
             proc = subprocess.Popen(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    str(REPO_ROOT / "lab/power_profile/battery_guard.py"),
                     "--interval",
                     "0.1",
                     "--sys-root",

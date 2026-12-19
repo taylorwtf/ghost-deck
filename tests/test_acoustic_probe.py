@@ -17,7 +17,7 @@ import wave
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
-LAB_DIR = os.path.join(DECK_DIR, "lab")
+LAB_DIR = os.path.join(REPO_ROOT, "lab")
 sys.path.insert(0, DECK_DIR)
 sys.path.insert(0, LAB_DIR)
 

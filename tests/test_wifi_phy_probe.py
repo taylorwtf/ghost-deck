@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for deck/lab/wifi_phy_probe.py."""
+"""Offline unit tests for lab/wifi_phy_probe.py."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import threading
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LAB_DIR = os.path.join(REPO_ROOT, "deck", "lab")
+LAB_DIR = os.path.join(REPO_ROOT, "lab")
 if LAB_DIR not in sys.path:
     sys.path.insert(0, LAB_DIR)
 

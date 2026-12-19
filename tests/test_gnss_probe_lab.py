@@ -1,4 +1,4 @@
-"""Unit tests for the isolated dual-path GNSS lab probe (deck/lab/gnss_probe/)."""
+"""Unit tests for the isolated dual-path GNSS lab probe (lab/gnss_probe/)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab.gnss_probe import (
+from lab.gnss_probe import (
     DIAG_GNSS_LOG_CODES,
     DIAG_SUBSYS_GNSS_SOC,
     ENV_OPT_IN,
@@ -31,15 +31,15 @@ from deck.lab.gnss_probe import (
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
 )
-from deck.lab.gnss_probe.gates import evaluate_all_gates
-from deck.lab.gnss_probe.io_utils import (
+from lab.gnss_probe.gates import evaluate_all_gates
+from lab.gnss_probe.io_utils import (
     acquire_exclusive_lock,
     append_jsonl,
     release_exclusive_lock,
     write_json_atomic,
 )
-from deck.lab.gnss_probe.modem_audit import find_diag_conflicts, run_modem_audit
-from deck.lab.gnss_probe.nmea_capture import (
+from lab.gnss_probe.modem_audit import find_diag_conflicts, run_modem_audit
+from lab.gnss_probe.nmea_capture import (
     GnssFixAggregator,
     PosixSerialReader,
     SelfHealingGnssCapture,
@@ -56,8 +56,8 @@ from deck.lab.gnss_probe.nmea_capture import (
     parse_ubx_nav_pvt,
     verify_nmea_checksum,
 )
-from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
-from deck.lab.gnss_probe.verify import verify_run
+from lab.gnss_probe.probe import run_hardware_preflight, run_probe
+from lab.gnss_probe.verify import verify_run
 
 
 def make_nmea(body: str) -> str:
@@ -220,7 +220,7 @@ class TestOptInLockAndPreflight(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(REPO_ROOT / "deck" / "lab" / "gnss_probe" / "probe.py"),
+                    str(REPO_ROOT / "lab" / "gnss_probe" / "probe.py"),
                     "--out-dir",
                     str(out_dir),
                     "--json",

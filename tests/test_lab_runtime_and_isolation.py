@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for deck/lab/runtime.py, bounded lab storage, flock guards, and path isolation."""
+"""Unit tests for lab/runtime.py, bounded lab storage, flock guards, and path isolation."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab import (
+from lab import (
     acoustic_probe,
     gnss_probe,
     lte_phy_tap,
@@ -31,8 +31,8 @@ from deck.lab import (
     wifi_motion_lab,
     wifi_phy_probe,
 )
-from deck.lab.rtl_sdr.capture import RtlCaptureRunner
-from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon
+from lab.rtl_sdr.capture import RtlCaptureRunner
+from lab.sensor_probe.fusion_daemon import LabFusionDaemon
 
 
 class TestRuntimeHelper(unittest.TestCase):
@@ -396,20 +396,50 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
                 f"{label} expected under /data/local/lab/, got {path_val!r}",
             )
             self.assertNotIn("/root/deck/lab", path_val, f"{label} leaked into /root/deck/lab")
+            self.assertNotIn("/root/lab", path_val, f"{label} leaked into /root/lab")
             self.assertNotIn("/data/adb/edge-core", path_val, f"{label} leaked into /data/adb/edge-core")
 
         # Shared hardware ALSA arbitration lock must remain untouched for talk_ptt.py coordination
         self.assertEqual(acoustic_probe.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
 
+    def test_repo_production_trees_isolated_from_lab(self) -> None:
+        self.assertFalse(
+            (REPO_ROOT / "deck" / "lab").exists(),
+            "deck/lab must not exist; all lab spikes must live under top-level lab/",
+        )
+        forbidden_tokens = (
+            "deck/lab",
+            "deck.lab",
+            "lab/",
+            "wifi_motion_lab",
+            "DECK_ENABLE_WIFI_MOTION_LAB",
+        )
+        text_suffixes = {".py", ".sh", ".html", ".js", ".md", ".rc", ".template", ".txt", ".json"}
+        for prod_dir_name in ("deck", "boot"):
+            prod_dir = REPO_ROOT / prod_dir_name
+            for path in sorted(prod_dir.rglob("*")):
+                if not path.is_file() or path.suffix not in text_suffixes:
+                    continue
+                try:
+                    content = path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                for token in forbidden_tokens:
+                    self.assertNotIn(
+                        token,
+                        content,
+                        f"Production file {path.relative_to(REPO_ROOT)} references forbidden lab token {token!r}",
+                    )
+
     def test_direct_script_execution_chroot_style(self) -> None:
         scripts = [
-            REPO_ROOT / "deck" / "lab" / "wifi_phy_probe.py",
-            REPO_ROOT / "deck" / "lab" / "wifi_motion_lab.py",
-            REPO_ROOT / "deck" / "lab" / "lte_phy_tap.py",
-            REPO_ROOT / "deck" / "lab" / "standalone_diag_probe.py",
-            REPO_ROOT / "deck" / "lab" / "acoustic_probe.py",
-            REPO_ROOT / "deck" / "lab" / "sensor_probe" / "fusion_daemon.py",
-            REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "capture.py",
+            REPO_ROOT / "lab" / "wifi_phy_probe.py",
+            REPO_ROOT / "lab" / "wifi_motion_lab.py",
+            REPO_ROOT / "lab" / "lte_phy_tap.py",
+            REPO_ROOT / "lab" / "standalone_diag_probe.py",
+            REPO_ROOT / "lab" / "acoustic_probe.py",
+            REPO_ROOT / "lab" / "sensor_probe" / "fusion_daemon.py",
+            REPO_ROOT / "lab" / "rtl_sdr" / "capture.py",
         ]
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)

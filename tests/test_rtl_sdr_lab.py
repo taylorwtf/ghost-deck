@@ -1,4 +1,4 @@
-"""Tests for isolated userspace libusb RTL-SDR lab spike (deck/lab/rtl_sdr)."""
+"""Tests for isolated userspace libusb RTL-SDR lab spike (lab/rtl_sdr)."""
 
 from __future__ import annotations
 
@@ -16,18 +16,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from deck.lab.rtl_sdr import STATE_STANDBY
-from deck.lab.rtl_sdr.capture import (
+from lab.rtl_sdr import STATE_STANDBY
+from lab.rtl_sdr.capture import (
     RtlCaptureRunner,
     build_capture_command,
     compute_backoff_delay,
     parse_adsb1090_avr_line,
     parse_ism433_line,
 )
-from deck.lab.rtl_sdr.gates import evaluate_all_gates
-from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe
-from deck.lab.rtl_sdr.soak import run_soak
-from deck.lab.rtl_sdr.usb_env import (
+from lab.rtl_sdr.gates import evaluate_all_gates
+from lab.rtl_sdr.probe import parse_rtl_test_output, run_probe
+from lab.rtl_sdr.soak import run_soak
+from lab.rtl_sdr.usb_env import (
     USB_DESC_STRUCT_FMT,
     discover_rtl_devices,
     inspect_dev_bus_usb,
@@ -36,7 +36,7 @@ from deck.lab.rtl_sdr.usb_env import (
     parse_usb_device_descriptor,
 )
 
-LAB_DIR = REPO_ROOT / "deck" / "lab" / "rtl_sdr"
+LAB_DIR = REPO_ROOT / "lab" / "rtl_sdr"
 
 
 def _make_usb_descriptor(vid: int, pid: int) -> bytes:
@@ -441,11 +441,16 @@ class TestSoakAndGates:
 
 class TestIsolationAndDirectCli:
     def test_production_supervisors_untouched(self) -> None:
+        assert not (REPO_ROOT / "deck" / "lab").exists()
         watchdog = (REPO_ROOT / "deck" / "deck_watchdog.sh").read_text(encoding="utf-8")
+        supervisor = (REPO_ROOT / "deck" / "deck_supervisor.py").read_text(encoding="utf-8")
         boot_sh = (REPO_ROOT / "boot" / "99-deck.sh").read_text(encoding="utf-8")
-        assert "rtl_sdr" not in watchdog
-        assert "deck/lab" not in watchdog
-        assert "rtl_sdr" not in boot_sh
+        for src in (watchdog, supervisor, boot_sh):
+            assert "rtl_sdr" not in src
+            assert "deck/lab" not in src
+            assert "lab/" not in src
+            assert "wifi_motion_lab" not in src
+            assert "DECK_ENABLE_WIFI_MOTION_LAB" not in src
 
     def test_direct_script_execution_chroot_style(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "cli_out"

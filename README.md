@@ -160,11 +160,16 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ### 3 — Deploy
 
 ```
-deck/                        ->  /root/deck                                     (inside the chroot)
+deck/                        ->  /root/deck                                     (production-only, inside the chroot)
 boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
 boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
+
+> **Isolated R&D spikes (`lab/`).** Ungraduated hardware probes live in top-level `lab/` and are
+> excluded from default production chroot deploys. During a maintenance window, stage them
+> explicitly (`lab/ -> /root/lab`) and run each opt-in probe with its documented `DECK_LAB_*`
+> guard. See [`lab/README.md`](lab/README.md).
 
 Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_zap.b00`,
 `a506_zap.b01`, `a506_zap.b02`) and its SHA-256 manifest (formatted per
@@ -239,24 +244,36 @@ ls -la /root/deck/logs/pstore/
 │   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
 │   └── overlay.d/
 │       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
-└── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
-    ├── index.html             #   the deck UI (single file, offline assets)
-    ├── map_es56.html · amap_es56.js
-    ├── rf_collector.py        #   sensor fusion -> rf.db
-    ├── rf_watchdog.py         #   alert engine
-    ├── lte/
-    │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
-    ├── lte_decode.py · modem_log.py · gnss_log.py
-    ├── talk_ptt.py · usb_pull.py
-    ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
-    ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
-    ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
-    ├── assets/                #   operator portraits, splash video
-    ├── fonts/                 #   JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md       #   measured phase-status report
-    └── STAGE2_5_REPORT.md
+├── deck/                      # deployed to /root/deck    (production-only, inside the chroot)
+│   ├── deck_server.py         #   telemetry server + API
+│   ├── index.html             #   the deck UI (single file, offline assets)
+│   ├── map_es56.html · amap_es56.js
+│   ├── rf_collector.py        #   sensor fusion -> rf.db
+│   ├── rf_watchdog.py         #   alert engine
+│   ├── lte/
+│   │   ├── lte_watch.py       #   diag supervisor
+│   │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
+│   ├── lte_decode.py · modem_log.py · gnss_log.py
+│   ├── talk_ptt.py · usb_pull.py
+│   ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
+│   ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
+│   ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
+│   ├── assets/                #   operator portraits, splash video
+│   ├── fonts/                 #   JetBrains Mono woff2 (offline)
+│   ├── STAGE2_REPORT.md       #   measured phase-status report
+│   └── STAGE2_5_REPORT.md
+└── lab/                       # optional R&D spikes       (excluded from default chroot deploys; stage to /root/lab)
+    ├── README.md              #   opt-in lab rules, guards, and graduation gates
+    ├── runtime.py             #   shared /data/local/lab/<module> runtime paths & flock guards
+    ├── standalone_diag_probe.py · lte_phy_tap.py · acoustic_probe.py
+    ├── wifi_motion_lab.py · wifi_motion_lab_ctl.sh · wifi_phy_probe.py
+    ├── chronometer/           #   offline time-discipline & stratum-1 NTP lab
+    ├── gnss_probe/            #   dual-path GNSS feasibility probe
+    ├── modem_ctrl_probe/      #   AT/QMI modem control-plane probe
+    ├── power_profile/         #   CPU/GPU governor & battery guard probe
+    ├── rtl_sdr/               #   userspace libusb RTL-SDR probe & capture spike
+    ├── sensor_probe/          #   9-DOF inertial sensor fusion spike
+    └── vault_sentinel/        #   evidence-vault integrity & tamper sentinel spike
 ```
 
 Runtime data — `rf.db`, capture rings, logs, tokens — is gitignored and regenerates on device.

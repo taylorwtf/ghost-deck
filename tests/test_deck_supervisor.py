@@ -145,37 +145,6 @@ class TestDeckSupervisorTrustChecks(unittest.TestCase):
         )
         self.assertTrue(ok, err)
 
-    def test_wifi_motion_lab_target_checks_deck_lab_and_script(self):
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
-        ok, err = deck_supervisor.check_wifi_motion_lab_target(
-            lab_script, expected_uid=self.uid
-        )
-        self.assertTrue(ok, err)
-
-        os.chmod(self.deck, 0o770)
-        ok, err = deck_supervisor.check_wifi_motion_lab_target(
-            lab_script, expected_uid=self.uid
-        )
-        self.assertFalse(ok)
-        self.assertIn("deck", err)
-        os.chmod(self.deck, 0o700)
-
-        os.chmod(os.path.dirname(lab_script), 0o770)
-        ok, _ = deck_supervisor.check_wifi_motion_lab_target(
-            lab_script, expected_uid=self.uid
-        )
-        self.assertFalse(ok)
-        os.chmod(os.path.dirname(lab_script), 0o700)
-
-        sym_lab = os.path.join(self.deck, "sym_lab")
-        os.symlink(os.path.dirname(lab_script), sym_lab)
-        ok, err = deck_supervisor.check_wifi_motion_lab_target(
-            os.path.join(sym_lab, "wifi_motion_lab.py"), expected_uid=self.uid
-        )
-        self.assertFalse(ok)
-        self.assertIn("symlink", err)
-
 
 class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
     def setUp(self):
@@ -230,7 +199,6 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
                     refusal_state=refusal_state,
                     run_periodic=False,
                     kiosk_wait=0,
-                    enable_wifi_motion_lab=False,
                 )
 
         self.assertEqual(len(proc_scans), 10, "expected exactly 1 /proc scan per cycle")
@@ -262,7 +230,6 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
                     refusal_state=refusal_state,
                     run_periodic=False,
                     kiosk_wait=0,
-                    enable_wifi_motion_lab=False,
                 )
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(m_call.call_count, 0)
@@ -286,13 +253,9 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         snap2 = deck_supervisor.snapshot_proc(self.proc_root)
         self.assertTrue(deck_supervisor.is_python_daemon_alive(server_path, snap2))
 
-    def test_relaunches_all_core_daemons_optional_ble_lab_and_kiosk(self):
+    def test_relaunches_all_core_daemons_optional_ble_and_kiosk(self):
         ble_script = os.path.join(self.deck, "ble_poll.sh")
         _make_script(ble_script, 0o700)
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
-        lab_flag = os.path.join(self.deck, "lab", ".enable_wifi_motion_lab")
-        _make_script(lab_flag, 0o700, content="1\n")
 
         spawned = []
         next_pid = [1000]
@@ -322,13 +285,11 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
                 refusal_state={},
                 run_periodic=False,
                 kiosk_wait=0,
-                enable_wifi_motion_lab=False,
             )
 
         expected_cmds = [
             ["/usr/bin/python3", "-u", path] for path in self.core_paths
         ] + [
-            ["/usr/bin/python3", "-u", lab_script],
             ["/system/bin/sh", ble_script],
         ]
         self.assertEqual(spawned, expected_cmds)
@@ -337,16 +298,10 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
             [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
         )
 
-    def test_refuses_untrusted_core_daemon_and_untrusted_lab_flag(self):
+    def test_refuses_untrusted_core_daemon(self):
         # Make talk_ptt.py world-writable -> must be refused, not spawned
         talk_path = os.path.join(self.deck, "talk_ptt.py")
         os.chmod(talk_path, 0o777)
-
-        # Make lab flag world-writable -> lab must NOT be opted in
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
-        lab_flag = os.path.join(self.deck, "lab", ".enable_wifi_motion_lab")
-        _make_script(lab_flag, 0o777, content="1\n")
 
         self._populate_all_core_and_kiosk_running()
         # Remove talk_ptt from running /proc so supervisor attempts to relaunch it
@@ -369,7 +324,6 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
                 refusal_state={},
                 run_periodic=False,
                 kiosk_wait=0,
-                enable_wifi_motion_lab=False,
             )
 
         self.assertEqual(m_popen.call_count, 0)
@@ -377,7 +331,48 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         with open(self.log_path, "r", encoding="utf-8") as fh:
             content = fh.read()
         self.assertIn("REFUSED %s" % talk_path, content)
-        self.assertNotIn("wifi_motion_lab.py", content)
+
+    def test_ignores_wifi_motion_lab_even_when_opted_in(self):
+        self.assertFalse(hasattr(deck_supervisor, "check_wifi_motion_lab_target"))
+        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "deck", "lab")))
+
+        with open(os.path.join(REPO_ROOT, "deck", "deck_supervisor.py"), "r", encoding="utf-8") as fh:
+            sup_src = fh.read()
+        for forbidden in ("deck/lab", "lab/", "wifi_motion_lab", "DECK_ENABLE_WIFI_MOTION_LAB"):
+            self.assertNotIn(forbidden, sup_src)
+
+        ble_script = os.path.join(self.deck, "ble_poll.sh")
+        _make_script(ble_script, 0o700)
+        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
+        _make_script(lab_script, 0o700, content="#!/usr/bin/env python3\n")
+        lab_flag = os.path.join(self.deck, "lab", ".enable_wifi_motion_lab")
+        _make_script(lab_flag, 0o700, content="1\n")
+
+        self._populate_all_core_and_kiosk_running()
+        _make_fake_proc(self.proc_root, {"600": ["/system/bin/sh", ble_script]})
+
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_WIFI_MOTION_LAB": "1"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+            )
+
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+        if os.path.exists(self.log_path):
+            with open(self.log_path, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertNotIn("wifi_motion_lab", content)
+            self.assertNotIn("deck/lab", content)
 
     def test_boot_hooks_prevent_dual_supervisor_launch(self):
         with open(os.path.join(REPO_ROOT, "boot", "99-deck.sh"), "r", encoding="utf-8") as fh:

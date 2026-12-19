@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for deck/lab/standalone_diag_probe.py."""
+"""Unit and integration tests for lab/standalone_diag_probe.py."""
 
 import fcntl
 import json
@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LAB_DIR = os.path.join(REPO_ROOT, "deck", "lab")
+LAB_DIR = os.path.join(REPO_ROOT, "lab")
 sys.path.insert(0, LAB_DIR)
 
 import standalone_diag_probe as probe_mod  # noqa: E402
