@@ -181,6 +181,130 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         with self.assertRaises(PermissionError):
             probe_mod.stage_adb_bridge(vendored, sym_dst)
 
+    def test_default_bridge_dst_is_root_only_under_edge_core(self):
+        dst = probe_mod.DEFAULT_BRIDGE_DST
+        self.assertTrue(
+            dst.startswith("/data/adb/edge-core/"),
+            f"Expected DEFAULT_BRIDGE_DST under /data/adb/edge-core/, got {dst}",
+        )
+        self.assertFalse(dst.startswith("/data/local/tmp"))
+        self.assertFalse(dst.startswith("/tmp"))
+
+    def test_stage_adb_bridge_rejects_writable_and_symlink_directories(self):
+        vendored = probe_mod.DEFAULT_BRIDGE_SRC
+
+        for bad_mode in (0o770, 0o775, 0o777):
+            bad_dir = os.path.join(self.tmpdir, f"bad_dir_{oct(bad_mode)}")
+            os.mkdir(bad_dir, 0o700)
+            os.chmod(bad_dir, bad_mode)
+            with self.assertRaises(PermissionError, msg=f"mode={oct(bad_mode)}"):
+                probe_mod.stage_adb_bridge(vendored, os.path.join(bad_dir, "adb_bridge_lab"))
+
+        # World-writable ancestor containing a 0700 child must also be rejected.
+        writable_parent = os.path.join(self.tmpdir, "writable_parent")
+        os.mkdir(writable_parent, 0o700)
+        os.chmod(writable_parent, 0o777)
+        safe_child = os.path.join(writable_parent, "safe_child")
+        os.mkdir(safe_child, 0o700)
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(vendored, os.path.join(safe_child, "adb_bridge_lab"))
+
+        # Symlink staging directory and symlink ancestor must be rejected.
+        real_dir = os.path.join(self.tmpdir, "real_dir")
+        os.mkdir(real_dir, 0o700)
+        sym_dir = os.path.join(self.tmpdir, "sym_dir")
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(vendored, os.path.join(sym_dir, "adb_bridge_lab"))
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(
+                vendored, os.path.join(sym_dir, "nested", "adb_bridge_lab")
+            )
+
+        # Staging directly into /tmp (1777) must be rejected.
+        if os.path.isdir("/tmp"):
+            with self.assertRaises(PermissionError):
+                probe_mod.stage_adb_bridge(
+                    vendored, "/tmp/adb_bridge_lab_should_not_exist"
+                )
+
+        # Missing nested directories under a trusted parent are created with 0700.
+        nested_dir = os.path.join(self.tmpdir, "nested_a", "nested_b")
+        nested_dst = os.path.join(nested_dir, "adb_bridge_lab")
+        staged = probe_mod.stage_adb_bridge(vendored, nested_dst)
+        self.assertEqual(staged, nested_dst)
+        self.assertEqual(stat.S_IMODE(os.lstat(nested_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(staged).st_mode), 0o700)
+
+    def test_verify_staged_binary_checks_regular_file_owner_and_mode(self):
+        staged = probe_mod.stage_adb_bridge(probe_mod.DEFAULT_BRIDGE_SRC, self.bridge_dst)
+        probe_mod._verify_staged_binary(staged)
+
+        # Reject non-0700 permissions.
+        os.chmod(staged, 0o755)
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(staged)
+        os.chmod(staged, 0o700)
+
+        # Reject symlink.
+        sym_path = os.path.join(self.tmpdir, "sym_staged")
+        os.symlink(staged, sym_path)
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(sym_path)
+
+        # Reject directory.
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(self.tmpdir)
+
+    def test_run_installs_iptables_guard_before_staging_and_rejects_untrusted_dir(self):
+        canary_out = os.path.join(self.tmpdir, "canary.out")
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_untrusted.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho EXECUTED > {canary_out}\n")
+        os.chmod(mock_bridge, 0o700)
+
+        bad_stage_dir = os.path.join(self.tmpdir, "world_writable_stage")
+        os.mkdir(bad_stage_dir, 0o700)
+        os.chmod(bad_stage_dir, 0o777)
+
+        call_order = []
+        orig_stage = probe_mod.stage_adb_bridge
+
+        def _tracking_stage(src, dst):
+            call_order.append("stage")
+            return orig_stage(src, dst)
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            bridge_dst=os.path.join(bad_stage_dir, "adb_bridge_lab"),
+            enable_iptables_guard=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        orig_install = runner._iptables_guard.install
+        orig_remove = runner._iptables_guard.remove
+
+        def _tracking_install():
+            call_order.append("iptables_install")
+            return False
+
+        def _tracking_remove():
+            call_order.append("iptables_remove")
+            return orig_remove()
+
+        runner._iptables_guard.install = _tracking_install
+        runner._iptables_guard.remove = _tracking_remove
+        probe_mod.stage_adb_bridge = _tracking_stage
+        try:
+            with self.assertRaises(PermissionError):
+                runner.run()
+        finally:
+            probe_mod.stage_adb_bridge = orig_stage
+            runner._iptables_guard.install = orig_install
+            runner._iptables_guard.remove = orig_remove
+
+        self.assertEqual(call_order, ["iptables_install", "stage", "iptables_remove"])
+        self.assertFalse(os.path.exists(canary_out))
+
     def test_ring_size_capping_trims_oldest_files(self):
         self.assertEqual(probe_mod.DEFAULT_RING_CAP_BYTES, 50 * 1024 * 1024)
         os.makedirs(self.ring_dir, exist_ok=True)
@@ -242,8 +366,13 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(empty_stats["phy_rssi_0xb112"], 0)
 
     def test_readonly_efs_command_guard_rejects_writes(self):
-        allowed = probe_mod.validate_readonly_efs_commands(["device_info", "ls /"])
-        self.assertEqual(allowed, ["device_info", "ls /"])
+        allowed = probe_mod.validate_readonly_efs_commands(
+            ["device_info", "ls /", "  stat   /nv/item  ", "cat /policyman/policy.xml", "", "   "]
+        )
+        self.assertEqual(
+            allowed,
+            ["device_info", "ls /", "stat /nv/item", "cat /policyman/policy.xml"],
+        )
 
         for bad_cmd in (
             "put /tmp/a /nv/item",
@@ -253,9 +382,87 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "mv /a /b",
             "ln /a /b",
             "unknown_cmd",
+            "ls /\nrm /efs/inert_canary",
+            "ls /\rput /a /b",
+            "device_info\r\nchmod 777 /",
+            "\nls /",
+            "ls /\n",
+            "\n",
+            "\r\n",
+            "ls /\x00rm /efs/inert_canary",
+            "ls /\x1b[31m",
+            "ls /\x7f",
+            "ls\t/",
+            "ls /\u2028rm /efs/inert_canary",
+            "ls /\u2029rm /efs/inert_canary",
+            "ls /\u0085rm /efs/inert_canary",
+            "ls /\u2028",
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_cmd!r}"):
                 probe_mod.validate_readonly_efs_commands([bad_cmd])
+
+    def test_cli_efs_probe_rejects_multiline_injection_before_launching_subprocesses(self):
+        injected_cmd = "ls /\nrm /efs/inert_canary"
+        bridge_marker = os.path.join(self.tmpdir, "bridge_started")
+        qcsuper_stdin_log = os.path.join(self.tmpdir, "qcsuper_stdin.txt")
+
+        mock_bridge = os.path.join(self.tmpdir, "inert_bridge.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                f"touch {bridge_marker!r}\n"
+                "echo 'Connection to Diag established'\n"
+                "sleep 30\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "inert_qcsuper.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                f"with open({qcsuper_stdin_log!r}, 'w', encoding='utf-8') as out:\n"
+                "    out.write(sys.stdin.read())\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--capture-seconds",
+            "1",
+            "--no-iptables-guard",
+            "--efs-probe",
+            "--efs-cmd",
+            injected_cmd,
+        ]
+        res = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ValueError", res.stderr)
+        self.assertFalse(os.path.exists(bridge_marker), "adb_bridge stub must not be launched")
+        self.assertFalse(os.path.exists(qcsuper_stdin_log), "qcsuper stub must not be launched")
+        self.assertFalse(os.path.exists(self.bridge_dst), "adb_bridge must not be staged")
 
     def test_end_to_end_real_signal_pass_and_optional_efs_probe(self):
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge.sh")

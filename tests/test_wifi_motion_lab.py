@@ -19,11 +19,12 @@ from deck.lab import wifi_motion_lab as wml
 
 
 class FakeWpaServer:
-    """In-process AF_UNIX SOCK_DGRAM responder emulating wpa_supplicant SIGNAL_POLL."""
+    """In-process AF_UNIX SOCK_DGRAM responder emulating wpa_supplicant commands."""
 
     def __init__(self, sock_path: str, replies):
         self.sock_path = sock_path
-        self._replies = list(replies)
+        self._handler = replies if callable(replies) else None
+        self._replies = [] if callable(replies) else list(replies)
         self._idx = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -38,7 +39,12 @@ class FakeWpaServer:
 
     def set_replies(self, replies):
         with self._lock:
-            self._replies = list(replies)
+            if callable(replies):
+                self._handler = replies
+                self._replies = []
+            else:
+                self._handler = None
+                self._replies = list(replies)
             self._idx = 0
 
     def _serve(self):
@@ -52,7 +58,9 @@ class FakeWpaServer:
             cmd = data.decode("utf-8", "replace").strip()
             self.received_cmds.append(cmd)
             with self._lock:
-                if not self._replies:
+                if self._handler is not None:
+                    reply = self._handler(cmd)
+                elif not self._replies:
                     reply = "FAIL\n"
                 else:
                     reply = self._replies[min(self._idx, len(self._replies) - 1)]
@@ -140,6 +148,39 @@ class TestWifiMotionLabParsing(unittest.TestCase):
         self.assertIsNone(reading)
         self.assertEqual(err, "WIFI_DISCONNECTED")
 
+    def test_parse_wpa_status_bssid_and_state(self):
+        raw = (
+            "bssid=AA:BB:CC:DD:EE:01\n"
+            "freq=5180\n"
+            "ssid=LabNet\n"
+            "wpa_state=completed\n"
+        )
+        parsed = wml.parse_wpa_status(raw)
+        self.assertEqual(parsed["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(parsed["wpa_state"], "COMPLETED")
+
+        self.assertEqual(wml.parse_wpa_status("bssid=00:00:00:00:00:00\nwpa_state=DISCONNECTED\n"), {"wpa_state": "DISCONNECTED"})
+        self.assertEqual(wml.parse_wpa_status("FAIL\n"), {})
+        self.assertEqual(wml.parse_wpa_status(""), {})
+
+    def test_parse_scan_results_tab_separated(self):
+        raw = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tOffice5G\n"
+            "aa:bb:cc:dd:ee:02\t2437\t-64\t[WPA2-PSK-CCMP][ESS]\t\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-58\t[WPA2-PSK-CCMP][ESS]\tOffice5G\n"
+            "badline_no_tabs\n"
+            "aa:bb:cc:dd:ee:03\t2412\t0\t[ESS]\tInvalidRssi\n"
+        )
+        rows = wml.parse_scan_results(raw)
+        self.assertEqual(len(rows), 2)
+        by_bssid = {r["bssid"]: r for r in rows}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -52.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["ssid"], "Office5G")
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["rssi_dbm"], -64.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["ssid"], "<hidden>")
+        self.assertEqual(wml.parse_scan_results("FAIL\n"), [])
+
 
 class TestMotionDetectorLogic(unittest.TestCase):
     def test_stationary_then_walkthrough_triggers_motion_within_3s(self):
@@ -222,6 +263,128 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertEqual(res["state"], "STILL")
         self.assertTrue(res["warmup_complete"])
 
+    def test_bssid_roam_resets_window_without_false_motion(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Steady -55 dBm on AP1 -> warms up to STILL
+        t = 100.0
+        for i in range(8):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(res["roam_count"], 0)
+
+        # Roam to AP2 at -72 dBm (17 dB step that previously caused false MOTION)
+        t_roam = t + 8 * 0.5
+        states_during_roam = []
+        for i in range(6):
+            res = det.update(
+                t_roam + i * 0.5,
+                {"rssi_dbm": -72.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:02"},
+            )
+            states_during_roam.append((res["state"], res["reason"]))
+            if i == 0:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "AP_ROAM_WARMUP")
+                self.assertEqual(res["roam_count"], 1)
+                self.assertEqual(res["ewma_dbm"], -72.0)
+                self.assertEqual(res["window_samples"], 1)
+                self.assertIsNone(res["variance"])
+                self.assertIsNone(res["z_score"])
+                self.assertTrue(res["state_changed"])
+            elif i < 3:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "AP_ROAM_WARMUP")
+            else:
+                self.assertEqual(res["state"], "STILL")
+                self.assertEqual(res["reason"], "OK")
+
+        # Zero false MOTION transitions across the roam
+        self.assertNotIn("MOTION", [s for s, _ in states_during_roam])
+        self.assertEqual(det.current_bssid, "aa:bb:cc:dd:ee:02")
+        self.assertEqual(det.roam_count, 1)
+
+    def test_unassociated_scan_variance_stationary_motion_and_insufficient_bss(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=3,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Fewer than 2 ambient BSSIDs -> STANDBY (INSUFFICIENT_AMBIENT_BSS)
+        res = det.update(
+            10.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}],
+            },
+        )
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["link_status"], "STANDBY")
+        self.assertEqual(res["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(res["sensing_mode"], "unassociated_scan")
+        self.assertEqual(res["ambient_bssid_count"], 1)
+        self.assertIsNone(res["variance"])
+
+        # Stationary across 3 ambient BSSIDs -> warms up to STILL
+        for i in range(4):
+            res = det.update(
+                20.0 + i * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -70.0},
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertEqual(res["sensing_mode"], "unassociated_scan")
+        self.assertEqual(res["ambient_bssid_count"], 3)
+        self.assertTrue(res["warmup_complete"])
+
+        # Walk-through multipath perturbation across ambient APs -> MOTION
+        walk_scans = [
+            [("aa:bb:cc:dd:ee:01", -61.0), ("aa:bb:cc:dd:ee:02", -56.0), ("aa:bb:cc:dd:ee:03", -77.0)],
+            [("aa:bb:cc:dd:ee:01", -51.0), ("aa:bb:cc:dd:ee:02", -68.0), ("aa:bb:cc:dd:ee:03", -64.0)],
+        ]
+        saw_motion = False
+        for idx, entries in enumerate(walk_scans):
+            res = det.update(
+                40.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [{"bssid": b, "rssi_dbm": r} for b, r in entries],
+                },
+            )
+            if res["state"] == "MOTION":
+                saw_motion = True
+        self.assertTrue(saw_motion, "Expected MOTION during ambient walk-through")
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
@@ -232,29 +395,34 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         state_file = os.path.join(td, "wifi_motion_state.json")
         events_file = os.path.join(td, "wifi_motion_events.jsonl")
 
-        mount_calls = []
+        verifier_calls = []
 
-        def fake_mount():
-            mount_calls.append(1)
-            return False
+        def tracked_verifier(path: str) -> bool:
+            verifier_calls.append(path)
+            return wml.verify_socks_available(path)
 
-        # Start fake wpa_supplicant server
-        server = FakeWpaServer(
-            sock_path,
-            [
-                "RSSI=-53\nLINKSPEED=65\nNOISE=-90\nFREQUENCY=5180\n",
-                "RSSI=-53\nLINKSPEED=65\nNOISE=-90\nFREQUENCY=5180\n",
-                "RSSI=-54\nLINKSPEED=65\nNOISE=-90\nFREQUENCY=5180\n",
-                "RSSI=-53\nLINKSPEED=65\nNOISE=-90\nFREQUENCY=5180\n",
-            ],
-        )
+        # Start fake wpa_supplicant server responding to SIGNAL_POLL and STATUS
+        state = {"connected": True}
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                if state["connected"]:
+                    return "RSSI=-53\nLINKSPEED=65\nNOISE=-90\nFREQUENCY=5180\n"
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "STATUS":
+                if state["connected"]:
+                    return "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+                return "wpa_state=DISCONNECTED\n"
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
         server.start()
         self.addCleanup(server.close)
 
         client = wml.WpaSignalClient(
             sock_path=sock_path,
             timeout_s=0.2,
-            mount_helper=fake_mount,
+            sock_verifier=tracked_verifier,
             client_dir=td,
         )
         sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
@@ -269,25 +437,19 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         )
         self.addCleanup(sampler.close)
 
-        # 4 live samples over SIGNAL_POLL -> STILL
+        # 4 live samples over SIGNAL_POLL + STATUS -> STILL
         for _ in range(4):
             doc = daemon.step()
         self.assertEqual(doc["source"], "signal_poll")
         self.assertEqual(doc["state"], "STILL")
         self.assertEqual(doc["link_status"], "LIVE")
+        self.assertEqual(doc["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(doc["sensing_mode"], "associated")
         self.assertIn("SIGNAL_POLL", server.received_cmds)
+        self.assertIn("STATUS", server.received_cmds)
 
-        # Simulate wpa socket disappearing while /proc/net/wireless still has link -> fallback
-        server.close()
-        with open(proc_file, "w", encoding="utf-8") as fh:
-            fh.write(" wlan0: 0000   55.  -54.  -94.  0 0 0 0 0 0\n")
-
-        doc = daemon.step()
-        self.assertEqual(doc["source"], "proc_wireless")
-        self.assertEqual(doc["link_status"], "LIVE")
-        self.assertGreaterEqual(len(mount_calls), 1, "Expected self-healing mount recovery attempt")
-
-        # Simulate Wi-Fi disconnect -> STANDBY with clear reason within 2 s
+        # Simulate Wi-Fi disconnect while socket is still present -> WIFI_DISCONNECTED within 2 s
+        state["connected"] = False
         with open(proc_file, "w", encoding="utf-8") as fh:
             fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
         t0 = time.monotonic()
@@ -298,10 +460,238 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertEqual(doc["link_status"], "STANDBY")
         self.assertEqual(doc["reason"], "WIFI_DISCONNECTED")
 
+        # Simulate wpa socket disappearing while /proc/net/wireless has live link -> fallback
+        server.close()
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   55.  -54.  -94.  0 0 0 0 0 0\n")
+
+        doc = daemon.step()
+        self.assertEqual(doc["source"], "proc_wireless")
+        self.assertEqual(doc["link_status"], "LIVE")
+        self.assertGreaterEqual(len(verifier_calls), 1)
+
+        # Missing socket + disconnected /proc/net/wireless -> STANDBY (WPA_SOCKET_MOUNT_MISSING)
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+        doc = daemon.step()
+        self.assertEqual(doc["state"], "STANDBY")
+        self.assertEqual(doc["link_status"], "STANDBY")
+        self.assertEqual(doc["reason"], "WPA_SOCKET_MOUNT_MISSING")
+
         # Verify atomic state file on disk matches
         persisted = wml.read_motion_state(state_file)
         self.assertEqual(persisted["state"], "STANDBY")
-        self.assertEqual(persisted["reason"], "WIFI_DISCONNECTED")
+        self.assertEqual(persisted["reason"], "WPA_SOCKET_MOUNT_MISSING")
+
+    def test_missing_socket_never_creates_nested_dirs_and_reports_mount_missing(self):
+        td = tempfile.mkdtemp(prefix="mlab_nosock_")
+        self.addCleanup(shutil.rmtree, td, True)
+        missing_sock = os.path.join(td, "data", "misc", "wifi", "sockets", "wlan0")
+        regular_file = os.path.join(td, "not_a_socket")
+        with open(regular_file, "w", encoding="utf-8") as fh:
+            fh.write("plain")
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+
+        self.assertFalse(wml.verify_socks_available(missing_sock))
+        self.assertFalse(wml.verify_socks_available(regular_file))
+        self.assertFalse(os.path.exists(os.path.join(td, "data")))
+
+        client = wml.WpaSignalClient(sock_path=missing_sock, timeout_s=0.1, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+        detector = wml.MotionDetector()
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_SOCKET_MOUNT_MISSING")
+        res = detector.update(1.0, reading, error_reason=err)
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["reason"], "WPA_SOCKET_MOUNT_MISSING")
+        self.assertFalse(os.path.exists(os.path.join(td, "data")))
+        self.assertFalse(os.path.exists("/data/local/linux/data/misc/wifi/sockets"))
+
+    def test_end_to_end_roam_and_unassociated_scan_mode_bounded_cadence(self):
+        td = tempfile.mkdtemp(prefix="mlab_e2e_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+
+        scan_payloads = [
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+            ),
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+            ),
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+            ),
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-64\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-54\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+            ),
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-69\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+            ),
+        ]
+        scan_idx = {"i": 0}
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                idx = min(scan_idx["i"], len(scan_payloads) - 1)
+                scan_idx["i"] += 1
+                return scan_payloads[idx]
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 100.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=proc_file,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=3, ambient_short_window_s=20.0)
+        )
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.addCleanup(sampler.close)
+
+        # First scan at t=100.0 triggers SCAN; rapid polls at t=100.5, 101.0 must NOT trigger SCAN
+        daemon.step()
+        clock["t"] = 100.5
+        daemon.step()
+        clock["t"] = 101.0
+        daemon.step()
+        self.assertEqual(server.received_cmds.count("SCAN"), 1)
+
+        # Advance by 5.0 s per scan through stationary warm-up -> STILL
+        clock["t"] = 105.0
+        daemon.step()
+        clock["t"] = 110.0
+        doc_still = daemon.step()
+        self.assertEqual(doc_still["state"], "STILL")
+        self.assertEqual(doc_still["sensing_mode"], "unassociated_scan")
+        self.assertEqual(doc_still["ambient_bssid_count"], 2)
+        self.assertEqual(server.received_cmds.count("SCAN"), 3)
+
+        # Next two scans have strong multipath swing -> MOTION
+        clock["t"] = 115.0
+        doc_m1 = daemon.step()
+        clock["t"] = 120.0
+        doc_m2 = daemon.step()
+        self.assertIn("MOTION", (doc_m1["state"], doc_m2["state"]))
+
+        # Verify events JSONL contains new fields
+        events = wml.read_motion_events(events_file, limit=50)
+        self.assertGreater(len(events), 0)
+        for ev in events:
+            self.assertIn("bssid", ev)
+            self.assertIn("roam_count", ev)
+            self.assertIn("sensing_mode", ev)
+            self.assertIn("ambient_bssid_count", ev)
+
+    def test_end_to_end_ap_roam_over_unix_socket_and_cli_flags(self):
+        td = tempfile.mkdtemp(prefix="mlab_roam_e2e_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        link = {"bssid": "aa:bb:cc:dd:ee:01", "rssi": -55}
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return f"RSSI={link['rssi']}\nLINKSPEED=72\nNOISE=-92\nFREQUENCY=5180\n"
+            if cmd == "STATUS":
+                return f"bssid={link['bssid']}\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 50.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=3))
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.addCleanup(sampler.close)
+
+        # Warm up on AP1 at -55 dBm -> STILL
+        for _ in range(5):
+            doc = daemon.step()
+            clock["t"] += 0.5
+        self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(doc["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(doc["roam_count"], 0)
+
+        # Roam to AP2 at -72 dBm
+        link["bssid"] = "aa:bb:cc:dd:ee:02"
+        link["rssi"] = -72
+        doc_roam = daemon.step()
+        clock["t"] += 0.5
+        self.assertEqual(doc_roam["state"], "STANDBY")
+        self.assertEqual(doc_roam["reason"], "AP_ROAM_WARMUP")
+        self.assertEqual(doc_roam["roam_count"], 1)
+        self.assertEqual(doc_roam["bssid"], "aa:bb:cc:dd:ee:02")
+
+        # Complete warm-up on AP2 -> STILL, zero MOTION events in JSONL
+        for _ in range(4):
+            doc = daemon.step()
+            clock["t"] += 0.5
+        self.assertEqual(doc["state"], "STILL")
+        events = wml.read_motion_events(events_file, limit=100)
+        self.assertNotIn("MOTION", [ev["state"] for ev in events])
+        self.assertTrue(any(ev.get("reason") == "AP_ROAM_WARMUP" for ev in events))
+
+        # Verify CLI parser defaults and opt-in flags
+        default_args = wml.build_arg_parser().parse_args([])
+        self.assertFalse(default_args.unassociated_scan_mode)
+        self.assertEqual(default_args.scan_interval_s, 5.0)
+        optin_args = wml.build_arg_parser().parse_args(["--unassociated-scan-mode", "--scan-interval-s", "7.5"])
+        self.assertTrue(optin_args.unassociated_scan_mode)
+        self.assertEqual(optin_args.scan_interval_s, 7.5)
 
     def test_jsonl_rotation_respects_disk_cap(self):
         td = tempfile.mkdtemp(prefix="mlab_rot_")
@@ -356,6 +746,10 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 "link_status": "LIVE",
                 "reason": "VARIANCE_EXCEEDED",
                 "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "aa:bb:cc:dd:ee:01",
+                "roam_count": 2,
+                "ambient_bssid_count": 0,
                 "rssi_dbm": -61.0,
                 "ewma_dbm": -55.2,
                 "variance": 6.4,
@@ -380,14 +774,30 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertIn("Wi-Fi Motion Lab Summary", cp_text.stdout)
         self.assertIn("MOTION", cp_text.stdout)
         self.assertIn("VARIANCE_EXCEEDED", cp_text.stdout)
+        self.assertIn("aa:bb:cc:dd:ee:01", cp_text.stdout)
+        self.assertIn("Roams: 2", cp_text.stdout)
+        self.assertIn("associated", cp_text.stdout)
         self.assertFalse(os.path.exists(os.path.join(td, "rf.db")))
+
+        cp_json = subprocess.run(
+            [sys.executable, script, "--summary", "--json", "--state-file", state_file, "--events-file", events_file],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        summary_data = json.loads(cp_json.stdout)
+        self.assertEqual(summary_data["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(summary_data["roam_count"], 2)
+        self.assertEqual(summary_data["sensing_mode"], "associated")
+        self.assertEqual(summary_data["ambient_bssid_count"], 0)
 
     def test_no_dumpsys_or_rf_db_references_in_runtime_code(self):
         import ast
 
         script = os.path.join(REPO_ROOT, "deck", "lab", "wifi_motion_lab.py")
         with open(script, "r", encoding="utf-8") as fh:
-            tree = ast.parse(fh.read(), filename=script)
+            source = fh.read()
+        tree = ast.parse(source, filename=script)
         imported = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -397,6 +807,9 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 imported.add(node.module.split(".")[0])
         self.assertNotIn("subprocess", imported)
         self.assertNotIn("sqlite3", imported)
+        self.assertNotIn("ctypes", imported)
+        self.assertNotIn("libc.mount", source)
+        self.assertNotIn("/data/local/linux/data/misc/wifi/sockets", source)
 
 
 if __name__ == "__main__":
