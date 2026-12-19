@@ -27,11 +27,13 @@
 </style>
 </head>
 <body>
-<!-- ES56 kiosk shell served by the deck server (tablet origin 192.168.0.111:8400).
-     Core is the UNMODIFIED HA apartment-map.js, streamed through the deck proxy.
-     HA REST goes through /ham (same-origin -> no CORS); the core's websocket has no
-     proxy and falls back to REST polling (supported mode). Chrome 56 constraints:
-     no dynamic import(), no flex `gap:`, no padStart/flatMap -> handled below. -->
+<!-- Chrome 56 kiosk shell served by deck_server.py.
+     Core bundle (deck/amap_es56.js) is built from first-party sources under src/amap/
+     via `npm run build:amap` (esbuild --target=chrome56 --bundle --minify).
+     Runtime map configuration is injected by deck_server.py (<script id="amap-config">).
+     HA REST goes through /ham (same-origin -> no CORS); WebSocket is disabled in proxy
+     mode and REST polling is used. Chrome 56 constraints: no dynamic import(), no flex
+     `gap:`, no padStart/flat/flatMap -> polyfilled below. -->
 <div id="amap-root"></div>
 <style>
   .amap button.scene>*+*{margin-left:9px}
@@ -73,7 +75,6 @@ if (!Array.prototype.flatMap) {
     }
     try { return sessionStorage.getItem("deck_token") || ""; } catch (e) { return ""; }
   }
-
   function isDeckUrl(url) {
     if (!url) return false;
     return (
@@ -83,6 +84,8 @@ if (!Array.prototype.flatMap) {
       url === "/ham" ||
       url.indexOf(location.origin + "/map") === 0 ||
       url.indexOf("/map") === 0 ||
+      url.indexOf(location.origin + "/api/map") === 0 ||
+      url.indexOf("/api/map") === 0 ||
       url === "apartment-map.js" ||
       url.indexOf("apartment-map.js?") === 0
     );

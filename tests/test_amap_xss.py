@@ -200,22 +200,18 @@ class TestAmapXSS(unittest.TestCase):
             self.skipTest("node not installed")
 
         js_test = r"""
-const fs = require("fs");
-const vm = require("vm");
-const assert = require("assert");
+import assert from "node:assert";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 
-const src = fs.readFileSync(process.argv[1], "utf8");
-const escStart = src.indexOf("const escHtml =");
-const escEnd = src.indexOf("const P =");
-assert.ok(escStart > 0 && escEnd > escStart, "escHtml and safeImageUrl helpers must be defined before P");
+const themeSrc = fs.readFileSync(process.argv[1], "utf8");
+const bundleSrc = fs.readFileSync(process.argv[2], "utf8");
+assert.ok(!themeSrc.includes("??"), "Helpers must stay Chrome 56 compatible (no ??)");
+assert.ok(!themeSrc.includes("?."), "Helpers must stay Chrome 56 compatible (no ?.)");
+assert.ok(!bundleSrc.includes("??"), "Built bundle must stay Chrome 56 compatible (no ??)");
+assert.ok(!bundleSrc.includes("?."), "Built bundle must stay Chrome 56 compatible (no ?.)");
 
-const helperCode = src.slice(escStart, escEnd) + "\nmodule.exports = { escHtml, safeImageUrl };";
-assert.ok(!helperCode.includes("??"), "Helpers must stay Chrome 56 compatible (no ??)");
-assert.ok(!helperCode.includes("?."), "Helpers must stay Chrome 56 compatible (no ?.)");
-
-const sandbox = { module: { exports: null } };
-vm.runInNewContext(helperCode, sandbox);
-const { escHtml, safeImageUrl } = sandbox.module.exports;
+const { escHtml, safeImageUrl } = await import(pathToFileURL(process.argv[1]).href);
 
 assert.strictEqual(escHtml(null), "");
 assert.strictEqual(escHtml(undefined), "");
@@ -240,7 +236,14 @@ assert.strictEqual(safeImageUrl(""), null);
 assert.strictEqual(safeImageUrl(null), null);
 """
         proc = subprocess.run(
-            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                js_test,
+                os.path.join(REPO_ROOT, "src", "amap", "theme.js"),
+                os.path.join(DECK_DIR, "amap_es56.js"),
+            ],
             capture_output=True,
             text=True,
             timeout=10,

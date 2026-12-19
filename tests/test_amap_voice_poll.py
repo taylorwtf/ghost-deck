@@ -6,11 +6,12 @@ import unittest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 AMAP_JS = os.path.join(DECK_DIR, "amap_es56.js")
+MAP_CORE_JS = os.path.join(REPO_ROOT, "src", "amap", "map-core.js")
 
 
 class TestAmapVoicePolling(unittest.TestCase):
     def test_chrome56_compatibility_no_finally_or_abort_controller(self):
-        with open(AMAP_JS, "r", encoding="utf-8") as f:
+        with open(MAP_CORE_JS, "r", encoding="utf-8") as f:
             src = f.read()
         start = src.index("voiceInit() {")
         end = src.index("clock() {", start)
@@ -19,21 +20,21 @@ class TestAmapVoicePolling(unittest.TestCase):
         self.assertNotIn("AbortController", voice_block)
         self.assertNotIn("setInterval(", voice_block)
 
+        with open(AMAP_JS, "r", encoding="utf-8") as f:
+            bundle = f.read()
+        self.assertNotIn(".finally(", bundle)
+        self.assertNotIn("AbortController", bundle)
+
     def test_voice_polling_visibility_inflight_backoff_recovery_and_dom_diff(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
 
         js_test = r"""
-const fs = require("fs");
-const vm = require("vm");
-const assert = require("assert");
+import assert from "node:assert";
+import { pathToFileURL } from "node:url";
 
-const src = fs.readFileSync(process.argv[1], "utf8");
-const start = src.indexOf("class MapCore {");
-const end = src.indexOf("class RestBridge {");
-assert(start > 0 && end > start, "Could not locate MapCore class");
-const mapCoreCode = src.slice(start, end) + "\nmodule.exports = MapCore;";
+const { MapCore } = await import(pathToFileURL(process.argv[1]).href);
 
 function flushMicrotasks() {
   return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
@@ -94,20 +95,13 @@ function makeHarness(opts) {
     return fetchHandler(url, init);
   };
 
-  const sandbox = {
-    localStorage,
-    document: doc,
-    fetch: fetchMock,
-    setTimeout: setTimeoutMock,
-    clearTimeout: clearTimeoutMock,
-    setInterval: setIntervalMock,
-    clearInterval: () => {},
-    safeImageUrl: () => null,
-    module: { exports: null },
-  };
-
-  vm.runInNewContext(mapCoreCode, sandbox);
-  const MapCore = sandbox.module.exports;
+  globalThis.localStorage = localStorage;
+  globalThis.document = doc;
+  globalThis.fetch = fetchMock;
+  globalThis.setTimeout = setTimeoutMock;
+  globalThis.clearTimeout = clearTimeoutMock;
+  globalThis.setInterval = setIntervalMock;
+  globalThis.clearInterval = () => {};
 
   // Build instrumented #bHermes button stub
   const domStats = {
@@ -384,7 +378,7 @@ function makeHarness(opts) {
 });
 """
         proc = subprocess.run(
-            [node, "-e", js_test, AMAP_JS],
+            [node, "--input-type=module", "-e", js_test, MAP_CORE_JS],
             check=False,
             capture_output=True,
             text=True,
@@ -412,42 +406,55 @@ function makeHarness(opts) {
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 800})
                 page.route(
-                    "http://127.0.0.1/test-voice",
+                    "http://127.0.0.1/test-voice?kiosk=1",
                     lambda route: route.fulfill(
                         status=200,
                         content_type="text/html",
                         body=(
-                            "<!doctype html><html><body>"
-                            '<div id="test-root" style="position:fixed;inset:0"></div>'
+                            "<!doctype html><html><head>"
+                            '<script id="amap-config" type="application/json">'
+                            '{"voiceUrl":"http://127.0.0.1:8321"}'
+                            "</script></head><body>"
+                            '<div id="amap-root" style="position:fixed;inset:0"></div>'
                             "</body></html>"
                         ),
                     ),
                 )
-                page.goto("http://127.0.0.1/test-voice")
-                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
-
-                result = page.evaluate(
-                    """async () => {
-                      const root = document.getElementById("test-root");
-                      let nextPayload = { ok: true, state: "idle", reply: "" };
-                      let fetchCount = 0;
+                page.goto("http://127.0.0.1/test-voice?kiosk=1")
+                page.evaluate(
+                    """() => {
+                      window.__nextVoicePayload = { ok: true, state: "idle", reply: "" };
+                      window.__voiceFetchCount = 0;
                       window.fetch = (url) => {
-                        fetchCount += 1;
-                        if (!nextPayload.ok) {
-                          return Promise.reject(new Error("offline"));
+                        if (String(url).indexOf("/status") !== -1) {
+                          window.__voiceFetchCount += 1;
+                          if (!window.__nextVoicePayload.ok) {
+                            return Promise.reject(new Error("offline"));
+                          }
+                          const snap = Object.assign({}, window.__nextVoicePayload);
+                          return Promise.resolve({
+                            ok: true,
+                            status: 200,
+                            json: () => Promise.resolve({ state: snap.state, reply: snap.reply }),
+                          });
                         }
-                        const snap = Object.assign({}, nextPayload);
                         return Promise.resolve({
                           ok: true,
                           status: 200,
-                          json: () => Promise.resolve({ state: snap.state, reply: snap.reply }),
+                          headers: { get: () => null },
+                          json: () => Promise.resolve([]),
                         });
                       };
+                    }"""
+                )
+                page.add_script_tag(content=amap_src)
 
-                      const core = new window.__MapCore(root, { kiosk: true });
+                result = page.evaluate(
+                    """async () => {
+                      const root = document.getElementById("amap-root");
+                      const core = window.amap.core;
                       const toasts = [];
                       core.toast = (msg) => toasts.push(msg);
-                      core.voiceInit();
 
                       const flush = () => new Promise((r) => setTimeout(r, 15));
 
@@ -478,13 +485,13 @@ function makeHarness(opts) {
                       const steadyBtnMutations = btnAttrMutations;
 
                       // Same state ("idle") with a new reply -> still 0 button mutations, 1 toast
-                      nextPayload = { ok: true, state: "idle", reply: "Front door locked" };
+                      window.__nextVoicePayload = { ok: true, state: "idle", reply: "Front door locked" };
                       core.voicePoll();
                       await flush();
                       const afterReplyBtnMutations = btnAttrMutations;
 
                       // State change ("idle" -> "listening") -> updates DOM
-                      nextPayload = { ok: true, state: "listening", reply: "Front door locked" };
+                      window.__nextVoicePayload = { ok: true, state: "listening", reply: "Front door locked" };
                       core.voicePoll();
                       await flush();
                       const listeningLabel = core.el("#bHermes .htx").textContent;
@@ -496,7 +503,7 @@ function makeHarness(opts) {
                       if (core._voiceTimer) clearTimeout(core._voiceTimer);
 
                       return {
-                        fetchCount,
+                        fetchCount: window.__voiceFetchCount,
                         initialLabel,
                         initialHasIdle,
                         steadyRootMutations,

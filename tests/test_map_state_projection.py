@@ -319,18 +319,11 @@ class TestClientRestBridgeAndLayeredSvg(unittest.TestCase):
             self.skipTest("node not available")
 
         js_test = r"""
-const fs = require("fs");
-const vm = require("vm");
-const assert = require("assert");
-
-const src = fs.readFileSync(process.argv[1], "utf8");
-const start = src.indexOf("class RestBridge {");
-const end = src.indexOf("class HassBridge {");
-assert(start > 0 && end > start, "Could not locate RestBridge class");
-const restBridgeCode = src.slice(start, end) + "\nmodule.exports = RestBridge;";
+import assert from "node:assert";
+import { pathToFileURL } from "node:url";
 
 const store = { amap_origin: "http://127.0.0.1:8400/ham" };
-const localStorage = {
+globalThis.localStorage = {
   getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
   setItem: (k, v) => { store[k] = String(v); },
   removeItem: (k) => { delete store[k]; },
@@ -341,35 +334,27 @@ const doc = {
   hidden: false,
   addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
 };
+globalThis.document = doc;
+globalThis.location = { origin: "http://127.0.0.1:8400", search: "?kiosk=1" };
 
 let fetchCalls = [];
 let nextResponse = null;
 let holdResolve = null;
 
-const fetch = (url, opts) => {
+globalThis.fetch = (url, opts) => {
   fetchCalls.push({ url, opts });
   if (typeof nextResponse === "function") {
     return nextResponse(url, opts);
   }
   return Promise.resolve(nextResponse);
 };
+globalThis.WebSocket = class {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
 
-const sandbox = {
-  localStorage,
-  document: doc,
-  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
-  URLSearchParams,
-  fetch,
-  WebSocket: class {},
-  setInterval: () => 1,
-  clearInterval: () => {},
-  setTimeout: () => 1,
-  clearTimeout: () => {},
-  module: { exports: null },
-};
-
-vm.runInNewContext(restBridgeCode, sandbox);
-const RestBridge = sandbox.module.exports;
+const { RestBridge } = await import(pathToFileURL(process.argv[1]).href);
 
 const statesReceived = [];
 const core = {
@@ -377,6 +362,7 @@ const core = {
   setConn: () => {},
   setStates: (m) => statesReceived.push(m),
   L: { rooms: [], lights: [] },
+  defaultLayout: { meta: { planRev: 0 }, rooms: [], lights: [] },
   paint: () => {},
   toast: () => {},
 };
@@ -452,7 +438,7 @@ function makeHeaders(map) {
 });
 """
         proc = subprocess.run(
-            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            [node, "--input-type=module", "-e", js_test, os.path.join(REPO_ROOT, "src", "amap", "rest-bridge.js")],
             capture_output=True,
             text=True,
             timeout=10,
@@ -488,17 +474,47 @@ function makeHeaders(map) {
                     lambda route: route.fulfill(
                         status=200,
                         content_type="text/html",
-                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                        body='<!doctype html><html><body><div id="amap-root" style="position:fixed;inset:0"></div></body></html>',
                     ),
                 )
+                page.route(
+                    "http://127.0.0.1/amap.session",
+                    lambda route: route.fulfill(status=404, body=""),
+                )
                 page.goto("http://127.0.0.1/test-map")
-                # Inject amap_es56.js without #amap-root so standalone() does not auto-boot RestBridge
-                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+                page.evaluate(
+                    """() => {
+                      window.__AMAP_CONFIG__ = {
+                        layout: {
+                          meta: { name: "Test Apt", grid: 25, planRev: 1 },
+                          rooms: [
+                            { id: "living_room", name: "Living Room", p: [[0,0],[400,0],[400,300],[0,300]] },
+                            { id: "kitchen", name: "Kitchen", p: [[400,0],[700,0],[700,300],[400,300]] },
+                            { id: "bedroom", name: "Bedroom", p: [[0,300],[400,300],[400,600],[0,600]] },
+                            { id: "hallway", name: "Hallway", p: [[400,300],[700,300],[700,450],[400,450]] },
+                            { id: "dining_room", name: "Dining", p: [[700,0],[1000,0],[1000,300],[700,300]] },
+                            { id: "bathroom", name: "Bath", p: [[400,450],[700,450],[700,600],[400,600]] },
+                            { id: "closet", name: "Closet", p: [[700,300],[900,300],[900,450],[700,450]] },
+                            { id: "patio", name: "Patio", p: [[700,450],[1000,450],[1000,600],[700,600]] },
+                          ],
+                          lights: [
+                            { e: "light.living_room_lr1", x: 200, y: 150, kind: "spot" },
+                            { e: "light.kitchen_ki1", x: 550, y: 150, kind: "spot" },
+                          ],
+                          furn: [{ kind: "rect", x: 50, y: 50, w: 120, h: 60 }],
+                          doors: [{ p: [400, 100], q: [400, 180], side: 1 }],
+                          scenes: [{ name: "Evening", id: "scene.evening" }],
+                        },
+                        knownLights: { "light.living_room_lr1": "Living 1", "light.kitchen_ki1": "Kitchen 1" },
+                        voiceUrl: "",
+                      };
+                    }"""
+                )
+                page.add_script_tag(content=amap_src)
 
                 result = page.evaluate(
                     """([s1, s2, s3]) => {
-                      const root = document.getElementById("test-root");
-                      const core = new window.__MapCore(root, { kiosk: false });
+                      const core = window.amap.core;
                       core.setStates(s1);
 
                       // Snapshot references to static elements

@@ -154,14 +154,58 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         with open(cls.token_file, "w", encoding="utf-8") as f:
             f.write("TEST_HA_TOKEN_AMAP\n")
 
+        cls.map_config_file = os.path.join(cls.tmpdir, "map_config.json")
+        test_lights = []
+        kitchen_idx = 0
+        other_idx = 0
+        for eid, _name in KNOWN_LIGHTS:
+            if eid in KITCHEN_LIGHTS:
+                test_lights.append(
+                    {
+                        "e": eid,
+                        "x": 50 + (kitchen_idx % 2) * 100,
+                        "y": 50 + (kitchen_idx // 2) * 100,
+                        "kind": "spot",
+                    }
+                )
+                kitchen_idx += 1
+            else:
+                test_lights.append(
+                    {
+                        "e": eid,
+                        "x": 350 + (other_idx % 4) * 80,
+                        "y": 50 + (other_idx // 4) * 60,
+                        "kind": "spot",
+                    }
+                )
+                other_idx += 1
+        test_map_config = {
+            "layout": {
+                "meta": {"name": "Test Apartment", "grid": 25, "planRev": 1},
+                "rooms": [
+                    {"id": "kitchen", "name": "Kitchen", "p": [[0, 0], [300, 0], [300, 250], [0, 250]]},
+                    {"id": "other", "name": "Other", "p": [[300, 0], [700, 0], [700, 300], [300, 300]]},
+                ],
+                "lights": test_lights,
+                "furn": [],
+                "doors": [],
+                "scenes": [],
+            },
+            "knownLights": {eid: name for eid, name in KNOWN_LIGHTS},
+        }
+        with open(cls.map_config_file, "w", encoding="utf-8") as f:
+            json.dump(test_map_config, f)
+
         cls.orig_token_file = deck_server.HA_TOKEN_FILE
         cls.orig_ha_url = deck_server.HA_URL
         cls.orig_auth_token = deck_server.AUTH_TOKEN
+        cls.orig_map_config_file = deck_server.MAP_CONFIG_FILE
         cls.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
         os.environ.pop("DECK_KIOSK_TOKEN", None)
 
         cls.deck_token = "test-deck-token-amap-regression"
         deck_server.AUTH_TOKEN = cls.deck_token
+        deck_server.MAP_CONFIG_FILE = cls.map_config_file
 
         cls.mock_ha_store = MockHAStateServer()
         cls.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), cls.mock_ha_store.make_handler())
@@ -195,6 +239,7 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         deck_server.HA_TOKEN_FILE = cls.orig_token_file
         deck_server.HA_URL = cls.orig_ha_url
         deck_server.AUTH_TOKEN = cls.orig_auth_token
+        deck_server.MAP_CONFIG_FILE = cls.orig_map_config_file
         if cls.orig_kiosk_token is not None:
             os.environ["DECK_KIOSK_TOKEN"] = cls.orig_kiosk_token
         shutil.rmtree(cls.tmpdir, ignore_errors=True)

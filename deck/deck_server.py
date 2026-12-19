@@ -28,7 +28,8 @@ WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
-MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # built from src/amap/ via `npm run build:amap` (esbuild, target chrome56)
+MAP_CONFIG_FILE = os.environ.get("DECK_MAP_CONFIG", f"{DECK_DIR}/map_config.json")
 
 def _is_loopback(addr):
     try:
@@ -286,6 +287,53 @@ def _inject_deck_token_meta(raw_html, token):
     if idx != -1:
         return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
     return meta + b"\n" + raw_html
+
+
+_DEFAULT_MAP_LAYOUT = {
+    "meta": {"name": "Apartment", "grid": 25, "planRev": 0},
+    "rooms": [],
+    "lights": [],
+    "furn": [],
+    "doors": [],
+    "scenes": [],
+}
+_DEFAULT_ORIGIN_PLACEHOLDER = "http://homeassistant.local:8123"
+
+
+def _load_map_config():
+    cfg = {
+        "layout": json.loads(json.dumps(_DEFAULT_MAP_LAYOUT)),
+        "knownLights": {},
+        "voiceUrl": "",
+        "originPlaceholder": _DEFAULT_ORIGIN_PLACEHOLDER,
+    }
+    try:
+        with open(MAP_CONFIG_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            if isinstance(raw.get("layout"), dict):
+                cfg["layout"] = raw["layout"]
+            if isinstance(raw.get("knownLights"), dict):
+                cfg["knownLights"] = raw["knownLights"]
+            if isinstance(raw.get("voiceUrl"), str):
+                cfg["voiceUrl"] = raw["voiceUrl"].strip()
+            if isinstance(raw.get("originPlaceholder"), str) and raw["originPlaceholder"].strip():
+                cfg["originPlaceholder"] = raw["originPlaceholder"].strip()
+    except (OSError, ValueError):
+        pass
+    env_voice = os.environ.get("DECK_VOICE_URL", "").strip()
+    if env_voice:
+        cfg["voiceUrl"] = env_voice
+    return cfg
+
+
+def _inject_map_config_script(raw_html, cfg):
+    payload = json.dumps(cfg, separators=(",", ":")).replace("</", "<\\/")
+    tag = ('<script id="amap-config" type="application/json">' + payload + "</script>").encode("utf-8")
+    idx = raw_html.lower().find(b"</head>")
+    if idx != -1:
+        return raw_html[:idx] + tag + b"\n" + raw_html[idx:]
+    return tag + b"\n" + raw_html
 
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
@@ -2408,27 +2456,31 @@ class H(BaseHTTPRequestHandler):
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
+        elif path_only == "/api/map/config":
+            if not self._is_ha_authorized(authed_tok=authed_tok):
+                self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+                return
+            self._send(200, json.dumps(_load_map_config()), extra_headers={"Cache-Control": "no-store"})
         elif path_only.startswith("/map/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
-                import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
-                except Exception:
-                    try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
-                            self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    with open(MAP_CORE, "rb") as f:
+                        self._send(200, f.read(), "text/javascript")
+                except OSError:
+                    self._send(500, b"amap_es56.js missing; build with `npm run build:amap`")
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as f:
+                        body = f.read()
                     body = _inject_deck_token_meta(body, authed_tok)
+                    body = _inject_map_config_script(body, _load_map_config())
                     extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
-                except Exception: self._send(500, b"map_es56.html missing")
+                except OSError:
+                    self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))

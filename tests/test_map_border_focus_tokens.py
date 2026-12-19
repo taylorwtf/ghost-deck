@@ -49,6 +49,15 @@ class _MockHAHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/status":
+            raw = json.dumps({"state": "idle", "reply": ""}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if self.path == "/api/states":
             payload = [
                 {
@@ -98,19 +107,22 @@ class TestMapTokenStaticGuards(unittest.TestCase):
     def test_amap_core_uses_tokens_and_keeps_structural_strokes(self):
         with open(os.path.join(DECK_DIR, "amap_es56.js"), "r", encoding="utf-8") as f:
             js = f.read()
+        with open(os.path.join(REPO_ROOT, "src", "amap", "theme.js"), "r", encoding="utf-8") as f:
+            theme_js = f.read()
 
-        self.assertIn("var(--ui-border-default,#627394)", js)
-        self.assertIn("var(--ui-border-hover,#8aa0c8)", js)
-        self.assertIn("var(--ui-border-active,#2dccd3)", js)
-        self.assertIn(".amap .item input{", js)
-        self.assertIn(".amap button.solid:focus{box-shadow:0 0 0 2px #05070B}", js)
-        self.assertNotIn(":focus-visible", js)
-        self.assertNotIn("border:1px solid #2A3A4E", js)
+        for text in (theme_js, js):
+            self.assertIn("var(--ui-border-default,#627394)", text)
+            self.assertIn("var(--ui-border-hover,#8aa0c8)", text)
+            self.assertIn("var(--ui-border-active,#2dccd3)", text)
+            self.assertIn(".amap .item input{", text)
+            self.assertIn(".amap button.solid:focus{box-shadow:0 0 0 2px #05070B}", text)
+            self.assertNotIn(":focus-visible", text)
+            self.assertNotIn("border:1px solid #2A3A4E", text)
         # Non-interactive structural dividers and SVG floorplan grid strokes stay on P.line / P.line2
-        self.assertIn("background:${P.panel};border-bottom:1px solid ${P.line};z-index:6", js)
-        self.assertIn(".amap .grid path{stroke:${P.line2}", js)
-        self.assertIn("background:${P.panel};border-left:1px solid ${P.line};", js)
-        self.assertIn("border-top:1px solid ${P.line};", js)
+        self.assertIn("background:${P.panel};border-bottom:1px solid ${P.line};z-index:6", theme_js)
+        self.assertIn(".amap .grid path{stroke:${P.line2}", theme_js)
+        self.assertIn("background:${P.panel};border-left:1px solid ${P.line};", theme_js)
+        self.assertIn("border-top:1px solid ${P.line};", theme_js)
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
@@ -136,6 +148,7 @@ class TestMapBorderAndFocusTokensBrowser(unittest.TestCase):
         cls.orig_token_file = deck_server.HA_TOKEN_FILE
         cls.orig_ha_url = deck_server.HA_URL
         cls.orig_auth_token = deck_server.AUTH_TOKEN
+        cls.orig_map_config_file = deck_server.MAP_CONFIG_FILE
         cls.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
         os.environ.pop("DECK_KIOSK_TOKEN", None)
 
@@ -146,8 +159,41 @@ class TestMapBorderAndFocusTokensBrowser(unittest.TestCase):
         cls.mock_ha_thread = threading.Thread(target=cls.mock_ha.serve_forever, daemon=True)
         cls.mock_ha_thread.start()
 
+        cls.map_config_file = os.path.join(cls.tmpdir, "map_config.json")
+        with open(cls.map_config_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "voiceUrl": f"http://127.0.0.1:{cls.mock_ha.server_port}",
+                    "layout": {
+                        "meta": {"name": "Apartment", "grid": 25, "planRev": 1},
+                        "rooms": [
+                            {
+                                "id": "living_room",
+                                "name": "Living Room",
+                                "p": [[50, 50], [450, 50], [450, 350], [50, 350]],
+                            }
+                        ],
+                        "lights": [
+                            {"e": "light.living_room_lr1", "x": 200, "y": 150, "name": "Living 1"},
+                            {"e": "light.kitchen_ki1", "x": 320, "y": 200, "name": "Kitchen 1"},
+                        ],
+                        "furn": [],
+                        "doors": [],
+                        "scenes": [
+                            {"id": "relax", "name": "Relax", "icon": "moon", "actions": []}
+                        ],
+                    },
+                    "knownLights": [
+                        ["light.living_room_lr1", "Living 1"],
+                        ["light.kitchen_ki1", "Kitchen 1"],
+                    ],
+                },
+                f,
+            )
+
         deck_server.HA_TOKEN_FILE = cls.token_file
         deck_server.HA_URL = f"http://127.0.0.1:{cls.mock_ha.server_port}"
+        deck_server.MAP_CONFIG_FILE = cls.map_config_file
 
         cls.deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         cls.deck_thread = threading.Thread(target=cls.deck_srv.serve_forever, daemon=True)
@@ -173,6 +219,7 @@ class TestMapBorderAndFocusTokensBrowser(unittest.TestCase):
         deck_server.HA_TOKEN_FILE = cls.orig_token_file
         deck_server.HA_URL = cls.orig_ha_url
         deck_server.AUTH_TOKEN = cls.orig_auth_token
+        deck_server.MAP_CONFIG_FILE = cls.orig_map_config_file
         if cls.orig_kiosk_token is not None:
             os.environ["DECK_KIOSK_TOKEN"] = cls.orig_kiosk_token
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
