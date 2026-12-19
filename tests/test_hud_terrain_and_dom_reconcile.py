@@ -144,8 +144,8 @@ class TestHudTerrainAndDomReconcile(unittest.TestCase):
         self.assertNotIn("for(var _hr=0;_hr<12;_hr++)", src)
         self.assertNotIn("for(var hi=0;hi<16;hi++)", src)
 
-        # Ensure new reconciler helpers are strict ES5 (no let/const/=>/backticks/Map/Set)
-        start = src.index("var _cbNodes={}")
+        # Ensure reconciler helpers are strict ES5 (no let/const/=>/backticks/Map/Set)
+        start = src.index('var _HUD_SVG_NS="http://www.w3.org/2000/svg";')
         end = src.index("function render(){")
         reconciler_block = src[start:end]
         for forbidden in (
