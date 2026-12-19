@@ -1,0 +1,35 @@
+# TB-X704V (MSM8953 / 3.18.140) Tier-1 Zero-Risk Kernel Kconfig Fragment
+# Pinned base: lukaspieper/msm8953 @ f21bb40e154a (lineageos_tbx704_defconfig)
+#
+# Scope: ONLY the six zero-porting-risk Tier-1 feature flips verified in
+# TB-X704V Kernel Opportunity Map (Sections 04 and 08, Lane A & Lane C).
+#
+# Explicitly excluded (rejected by kconfig.py):
+#   - KPROBES / KPROBE_EVENTS (requires arm64 arch backport from 4.8+)
+#   - BPF_SYSCALL (3.18 skeleton only; no map types until 3.19)
+#   - IIO (no on-bus kernel IIO sensors; TB-X704V uses SLPI/QMI userspace)
+#   - schedutil (absent from 3.18 tree)
+#   - f_hid / USB_G_HID / USB_CONFIGFS_F_HID (orphaned source; requires wiring patch)
+
+# 1. Loadable kernel modules with ABI symbol versioning and unload support
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_MODVERSIONS=y
+
+# 2. Function tracer + graph, syscall, and stack tracers
+CONFIG_FUNCTION_TRACER=y
+CONFIG_FUNCTION_GRAPH_TRACER=y
+CONFIG_FTRACE_SYSCALLS=y
+CONFIG_STACK_TRACER=y
+
+# 3. Netfilter nf_tables policy engine
+CONFIG_NF_TABLES=y
+
+# 4. Virtual Ethernet pairs
+CONFIG_VETH=y
+
+# 5. VXLAN overlay tunneling
+CONFIG_VXLAN=y
+
+# 6. USB ConfigFS gadget framework
+CONFIG_USB_CONFIGFS=y
