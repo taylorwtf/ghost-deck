@@ -613,8 +613,20 @@ prep() {
       _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
       boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/data/misc/wifi/sockets (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
     else
-      mount_with_retry "$CH/data/misc/wifi/sockets" optional -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" || true
+      mount_with_retry "$CH/data/misc/wifi/sockets" optional -o bind /data/vendor/wifi/wpa/sockets "$CH/data/misc/wifi/sockets" || true
     fi
+  fi
+
+  # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
+  if ! is_mounted "$CH/system"; then
+    mkdir -p "$CH/system" 2>/dev/null
+    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
+  fi
+
+  # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
+  if ! is_mounted "$CH/apex/com.android.runtime"; then
+    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
+    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
   fi
 
   MOUNT_ERR=""
@@ -818,6 +830,11 @@ main_loop() {
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null 9>&- &
 
+  # --- battery governor (graceful load shedding instead of brownout) ---
+  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
+    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null 9>&- &
+  fi
+
   sync 2>/dev/null || true
 
   # --- supervise the deck supervisor ---
@@ -904,10 +921,10 @@ main_loop() {
         if ! is_supervisor_alive; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &" 9>&-
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &" 9>&-
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &' 9>&-
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &' 9>&-
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

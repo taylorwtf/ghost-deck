@@ -296,10 +296,11 @@ class TestLteDecodeBatching(unittest.TestCase):
         finally:
             conn.close()
 
-        # Verify st["sha"] was NOT updated
+        # Verify st["sha"] and st["offsets"] were NOT updated
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
         self.assertEqual(state.get("sha", {}), {})
+        self.assertEqual(state.get("offsets", {}), {})
 
         # Verify JSON sidecars were still written so downstream readers do not stall
         for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
@@ -351,6 +352,140 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(len(spies[0].executemany_calls), 6)
         summary = json.loads(out.strip())
         self.assertEqual(summary["rrc_parsed"], 5)
+
+    def test_commit_failure_preserves_offsets_and_healthy_retry_populates_all_six_tables(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                with tempfile.TemporaryDirectory() as td:
+                    ring_dir = os.path.join(td, "ring")
+                    os.makedirs(ring_dir, exist_ok=True)
+                    orig_ring, orig_db, orig_paths = self.ring_dir, self.db_path, self.paths
+                    self.ring_dir = ring_dir
+                    self.db_path = os.path.join(td, "rf.db")
+                    self.paths = {
+                        "RING": ring_dir,
+                        "RFDB": self.db_path,
+                        "PHY_F": os.path.join(td, "phy_rssi.json"),
+                        "LTE_STATE": os.path.join(td, "lte_state.json"),
+                        "STATE_F": os.path.join(td, "decode_state.json"),
+                        "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                        "MIB_F": os.path.join(td, "mib_obs.json"),
+                        "PAGE_F": os.path.join(td, "paging_obs.json"),
+                    }
+                    try:
+                        sizes = self._write_multi_file_dlfs()
+
+                        # Pass 1: commit fails -> offsets and sha must remain empty
+                        connect_calls, spies, _, err = self._run_decode_with_spy(
+                            mod, fail_on_commit=True
+                        )
+                        self.assertEqual(len(connect_calls), 1)
+                        self.assertIn("db_err", err)
+                        self.assertIn("ROLLBACK", spies[0].executed)
+                        with open(self.paths["STATE_F"]) as sf:
+                            state_after_fail = json.load(sf)
+                        self.assertEqual(state_after_fail.get("offsets", {}), {})
+                        self.assertEqual(state_after_fail.get("sha", {}), {})
+
+                        # Pass 2: healthy retry -> all six tables, offsets, and sha populate
+                        connect_calls, spies, out, err = self._run_decode_with_spy(
+                            mod, fail_on_commit=False
+                        )
+                        self.assertEqual(err, "")
+                        self.assertEqual(len(connect_calls), 1)
+                        self.assertIn("COMMIT", spies[0].executed)
+
+                        conn = sqlite3.connect(self.db_path)
+                        try:
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT n, recs FROM paging").fetchone(), (2, 4)
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1
+                            )
+                        finally:
+                            conn.close()
+
+                        with open(self.paths["STATE_F"]) as sf:
+                            state_after_retry = json.load(sf)
+                        self.assertEqual(state_after_retry["offsets"], sizes)
+                        self.assertEqual(state_after_retry["sha"], sizes)
+                        summary = json.loads(out.strip())
+                        self.assertEqual(
+                            summary, {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2}
+                        )
+                    finally:
+                        self.ring_dir, self.db_path, self.paths = orig_ring, orig_db, orig_paths
+
+    def test_commit_failure_preserves_nonzero_prior_offset_and_retries_only_new_bytes(self):
+        dlf_path = os.path.join(self.ring_dir, "0001.dlf")
+        chunk1 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85))
+        with open(dlf_path, "wb") as f:
+            f.write(chunk1)
+
+        # Pass 1 succeeds and commits chunk1
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
+        self.assertEqual(err, "")
+        with open(self.paths["STATE_F"]) as sf:
+            st1 = json.load(sf)
+        self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
+
+        # Append chunk2 and fail commit on Pass 2
+        chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77))
+        with open(dlf_path, "ab") as f:
+            f.write(chunk2)
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=True)
+        self.assertIn("db_err", err)
+        with open(self.paths["STATE_F"]) as sf:
+            st2 = json.load(sf)
+        self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+
+        # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
+        self.assertEqual(err, "")
+        with open(self.paths["STATE_F"]) as sf:
+            st3 = json.load(sf)
+        self.assertEqual(st3["offsets"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rssi_vals = [r[0] for r in conn.execute("SELECT rssi FROM phy").fetchall()]
+            self.assertEqual(rssi_vals, [-85, -77])
+        finally:
+            conn.close()
+
+    def test_zero_row_pass_advances_offsets_without_opening_sqlite(self):
+        # Unrecognized packet type + incomplete trailing header (< 12 bytes)
+        # keeps off < sz so manifest_rows is empty and _flush_rfdb() returns False.
+        ignored_pkt = _dlf_packet(0x9999, b"\x00" * 8)
+        trailing_incomplete = b"\x01\x02\x03\x04"
+        dlf_path = os.path.join(self.ring_dir, "ignored.dlf")
+        with open(dlf_path, "wb") as f:
+            f.write(ignored_pkt + trailing_incomplete)
+
+        connect_calls, spies, _, err = self._run_decode_with_spy(lte_decode)
+        self.assertEqual(err, "")
+        self.assertEqual(len(connect_calls), 0)
+        self.assertEqual(len(spies), 0)
+        self.assertFalse(os.path.exists(self.db_path))
+
+        with open(self.paths["STATE_F"]) as sf:
+            state = json.load(sf)
+        self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
+        self.assertEqual(state.get("sha", {}), {})
 
 
 if __name__ == "__main__":

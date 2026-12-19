@@ -348,6 +348,8 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+ext4 $CH/system ext4 ro 0 0
+ext4 $CH/apex/com.android.runtime ext4 ro 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh

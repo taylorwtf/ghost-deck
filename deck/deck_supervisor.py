@@ -66,6 +66,8 @@ CORE_DAEMON_REL = (
     "lte_decode.py",
     "rf_watchdog.py",
     "usb_pull.py",
+    "modem_log.py",
+    "gnss_log.py",
     "talk_ptt.py",
 )
 
