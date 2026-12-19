@@ -338,6 +338,41 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
         self.assertNotIn(self.marker_token, headers.get("Location", ""))
 
+    def test_ham_strips_deck_token_and_token_query_params_from_upstream_url(self):
+        # Query-only auth on /ham/* must be rejected with 401 and never reach upstream HA
+        status, _, _ = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            f"/ham/api/states?deck_token={self.deck_token}",
+            auth=False,
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+        # Authenticated requests with query tokens must strip deck_token and token before forwarding
+        status, _, _ = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            f"/ham/api/states?deck_token={self.deck_token}&filter=living&token=leakme",
+        )
+        self.assertEqual(status, 200)
+
+        status, _, _ = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            f"/ham/api/states?deck_token={self.deck_token}",
+        )
+        self.assertEqual(status, 200)
+
+        self.assertEqual(len(MockHAHandler.recorded_requests), 2)
+        self.assertEqual(MockHAHandler.recorded_requests[0]["path"], "/api/states?filter=living")
+        self.assertEqual(MockHAHandler.recorded_requests[1]["path"], "/api/states")
+        for upstream in MockHAHandler.recorded_requests:
+            self.assertNotIn("deck_token", upstream["path"])
+            self.assertNotIn("token=", upstream["path"])
+            self.assertNotIn(self.deck_token, upstream["path"])
+            self.assertNotIn("leakme", upstream["path"])
+
     def test_map_es56_fetch_wrapper_headers_and_401_auth_prompt(self):
         node = shutil.which("node")
         if not node:

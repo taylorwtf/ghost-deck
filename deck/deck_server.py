@@ -5,7 +5,7 @@ import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, lo
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -1923,8 +1923,10 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
+        if not allow_query_token:
+            return None
         q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
+        for qk in ("deck_token", "token"):
             vals = q.get(qk)
             if vals and verify_auth_token(vals[0].strip()):
                 return vals[0].strip()
@@ -1969,7 +1971,17 @@ class H(BaseHTTPRequestHandler):
             and ha_path == "/api/states"
             and "map" in qs.get("scope", [])
         )
-        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
+        if is_map_scope:
+            upstream_target = "/api/states"
+        else:
+            filtered_q = [
+                (k, v)
+                for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                if k not in ("deck_token", "token")
+            ]
+            clean_query = urlencode(filtered_q)
+            upstream_target = f"{ha_path}?{clean_query}" if clean_query else ha_path
+        url = HA_URL + upstream_target
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
@@ -2240,11 +2252,12 @@ class H(BaseHTTPRequestHandler):
         if path_only == "/ws":
             self._ws()
             return
-        is_loopback_map_doc = path_only in ("/map", "/map/") and self._client_is_loopback()
+        is_map_doc = path_only in ("/map", "/map/")
+        is_loopback_map_doc = is_map_doc and self._client_is_loopback()
         authed_tok = None
         if self._is_protected_path(path_only):
             if is_loopback_map_doc:
-                authed_tok = self._extract_auth_token(allow_query_token=False) or get_active_auth_token()
+                authed_tok = self._extract_auth_token(allow_query_token=True) or get_active_auth_token()
                 if not authed_tok:
                     self._send(
                         401,
@@ -2253,7 +2266,7 @@ class H(BaseHTTPRequestHandler):
                     )
                     return
             else:
-                authed_tok = self._require_auth(allow_query_token=False)
+                authed_tok = self._require_auth(allow_query_token=is_map_doc)
                 if not authed_tok:
                     return
         try:
@@ -2266,7 +2279,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
                 extra = {}
-                tok = self._extract_auth_token(allow_query_token=False)
+                tok = self._extract_auth_token(allow_query_token=True)
                 if not tok and self._client_is_loopback():
                     tok = get_active_auth_token()
                 if tok:

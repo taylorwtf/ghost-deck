@@ -630,6 +630,103 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
+    def test_query_token_rejected_on_api_ring_ham_and_post_routes(self):
+        """Regression test for CWE-598: allow_query_token=False must reject URL query tokens."""
+        post_cases = [
+            (f"/api/verify?deck_token={self.token}", {"name": "inert", "sha": ""}),
+            (f"/api/verify?token={self.token}", {"name": "inert", "sha": ""}),
+            (f"/api/action?deck_token={self.token}", {"action": "watch_add", "key": "query-unauth"}),
+            (f"/ham/api/services/light/turn_on?deck_token={self.token}", {"entity_id": "light.a"}),
+        ]
+        for path, body in post_cases:
+            code, _, _ = self._request("POST", path, body=body)
+            self.assertEqual(code, 401, f"Expected 401 for query-only POST {path}, got {code}")
+
+        get_cases = [
+            f"/api/vault?deck_token={self.token}",
+            f"/api/vault?token={self.token}",
+            f"/api/exportfile?dir=20261217_120000&table=wifi&deck_token={self.token}",
+            f"/ring/sample.pcap?deck_token={self.token}",
+            f"/map/apartment-map.js?deck_token={self.token}",
+            f"/ham/api/states?deck_token={self.token}",
+            f"/ham/api/states?token={self.token}",
+        ]
+        for path in get_cases:
+            code, _, _ = self._request("GET", path)
+            self.assertEqual(code, 401, f"Expected 401 for query-only GET {path}, got {code}")
+
+        # Header and cookie auth continue to succeed on restricted routes
+        for hdrs in (
+            {"Authorization": f"Bearer {self.token}"},
+            {"X-Deck-Token": self.token},
+            {"Cookie": f"deck_token={self.token}"},
+        ):
+            code, _, _ = self._request("POST", "/api/verify", body={"name": "inert", "sha": ""}, headers=hdrs)
+            self.assertEqual(code, 200, f"Expected 200 for POST /api/verify with {hdrs}, got {code}")
+            code, _, _ = self._request("GET", "/api/vault", headers=hdrs)
+            self.assertEqual(code, 200, f"Expected 200 for GET /api/vault with {hdrs}, got {code}")
+            code, body, _ = self._request("GET", "/ring/sample.pcap", headers=hdrs)
+            self.assertEqual(code, 200, f"Expected 200 for GET /ring/sample.pcap with {hdrs}, got {code}")
+            self.assertEqual(body, b"PCAPDATA")
+
+    def test_query_token_bootstrap_succeeds_on_html_docs_and_ws(self):
+        """Bootstrap HTML loads and WebSocket upgrades continue to accept query tokens."""
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+
+            for doc_path in (f"/?deck_token={self.token}", f"/index.html?deck_token={self.token}"):
+                code, body, hdrs = self._request("GET", doc_path)
+                self.assertEqual(code, 200, f"Expected 200 for {doc_path}, got {code}")
+                self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+                cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={self.token}", cookie)
+                self.assertIn("SameSite=Strict", cookie)
+
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", f"/map?deck_token={self.token}")
+                resp = conn.getresponse()
+                resp.read()
+                hdrs = dict(resp.getheaders())
+                self.assertEqual(resp.status, 302)
+                self.assertEqual(hdrs.get("Location"), "/map/?kiosk=1")
+                cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={self.token}", cookie)
+                self.assertIn("SameSite=Strict", cookie)
+            finally:
+                conn.close()
+
+            code, body, hdrs = self._request("GET", f"/map/?deck_token={self.token}")
+            self.assertEqual(code, 200)
+            self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
+
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        for qparam in ("token", "deck_token"):
+            raw = (
+                f"GET /ws?{qparam}={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+
+    def test_index_html_export_links_omit_query_token_and_auth_prompt_sets_cookie(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertNotIn("&deck_token=", html_src)
+        self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'"', html_src)
+        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict"', html_src)
+
 
 if __name__ == "__main__":
     unittest.main()
