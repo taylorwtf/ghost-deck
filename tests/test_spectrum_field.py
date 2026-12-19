@@ -160,19 +160,19 @@ class TestEarfcnMhz(unittest.TestCase):
                 )
 
     def test_out_of_range_and_invalid_inputs_return_none(self):
+        # Unallocated/gap EARFCNs outside 3GPP TS 36.101 Table 5.7.3-1 (B1-B48, B66, B71)
+        # plus non-numeric / non-integral / boolean inputs.
         invalid = [
             -1,
-            0,
-            599,
-            2650,
-            2749,
-            3450,
+            4950,
             5009,
-            5280,
-            9769,
-            9870,
-            39649,
-            41590,
+            5380,
+            5729,
+            7400,
+            7499,
+            10360,
+            35999,
+            56740,
             66435,
             67336,
             68585,
@@ -181,7 +181,7 @@ class TestEarfcnMhz(unittest.TestCase):
             None,
             True,
             False,
-            "1950",
+            "",
             "bad",
             1950.5,
             [],
