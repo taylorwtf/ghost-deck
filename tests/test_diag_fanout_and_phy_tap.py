@@ -575,8 +575,11 @@ class TestDiagBridgeFanout(unittest.TestCase):
         self.assertEqual(saved["diag_error"], "bridge_ready_timeout")
 
     def test_write_state_loop_survives_oserror_and_preserves_diag_unavailable(self):
-        missing_dir = os.path.join(self.tmpdir, "nonexistent_parent")
-        state_file = os.path.join(missing_dir, "lte_state.json")
+        blocked_parent = os.path.join(self.tmpdir, "blocked_parent")
+        # Create a regular file at blocked_parent so makedirs/open inside it raises OSError (even as root)
+        with open(blocked_parent, "w", encoding="utf-8") as fh:
+            fh.write("blocker")
+        state_file = os.path.join(blocked_parent, "lte_state.json")
         state_lock = threading.Lock()
         st = {"diag_open": False, "status": "DIAG_UNAVAILABLE", "bytes": 0}
         stop_event = threading.Event()
@@ -596,7 +599,8 @@ class TestDiagBridgeFanout(unittest.TestCase):
                 self.assertTrue(_wait_for(lambda: any("write_state failed" in m for m in logged), timeout=2.0))
                 self.assertTrue(t.is_alive())
                 # Now make path writable and verify next tick writes cleanly
-                os.makedirs(missing_dir, exist_ok=True)
+                os.unlink(blocked_parent)
+                os.makedirs(blocked_parent, exist_ok=True)
                 self.assertTrue(_wait_for(lambda: os.path.exists(state_file), timeout=2.0))
                 with open(state_file, "r", encoding="utf-8") as fh:
                     saved = json.load(fh)

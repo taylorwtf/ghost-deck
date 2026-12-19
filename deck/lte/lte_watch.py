@@ -10,6 +10,7 @@ import collections, fcntl, json, os, queue, re, select, signal, socket, struct, 
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+from state_io import atomic_update_json
 import trusted_io
 
 DIAG = "/dev/diag"
@@ -77,30 +78,18 @@ def write_state(st, lock=None):
     else:
         snap = dict(st)
     # preserve diag-decoded fields from lte_decode if fresh
-    try:
-        with open(STATE) as f:
-            old = json.load(f)
-        if time.time() - old.get("diag_decode_ts", 0) < 900:
-            if old.get("cells") and not snap.get("cells"):
-                snap["cells"] = old["cells"]
+    def _merge(old):
+        merged = dict(snap)
+        if isinstance(old, dict) and time.time() - old.get("diag_decode_ts", 0) < 900:
+            if old.get("cells") and not merged.get("cells"):
+                merged["cells"] = old["cells"]
                 if old.get("state") == "DIAG_SIB_LIVE":
-                    snap["state"] = old["state"]
-            snap["diag_decode_ts"] = old.get("diag_decode_ts")
-            snap["rrc_logs_total"] = old.get("rrc_logs_total")
-    except Exception:
-        pass
-    tmp = "%s.tmp.%d.%d" % (STATE, os.getpid(), threading.get_ident())
-    try:
-        with open(tmp, "w") as f:
-            json.dump(snap, f)
-        os.replace(tmp, STATE)
-    except BaseException:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+                    merged["state"] = old["state"]
+            for k in ("diag_decode_ts", "rrc_logs_total", "mib_obs", "paging_win"):
+                if k in old:
+                    merged[k] = old[k]
+        return merged
+    return atomic_update_json(STATE, _merge, default=dict)
 
 def open_diag():
     for attempt in range(1, 40):
