@@ -12,7 +12,6 @@ import os
 import sys
 import struct
 import time
-import json
 import fcntl
 import subprocess
 import signal
@@ -22,10 +21,21 @@ ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
 TALK_DIR = "/data/local/talk"
 TALK_JSONL = "/data/local/talk.jsonl"
 ALERTS = "/data/local/alerts.jsonl"
+TALK_LOG_MAX_BYTES = int(os.environ.get("TALK_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+TALK_LOG_BACKUPS = int(os.environ.get("TALK_LOG_BACKUPS", "1"))
+ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
+TALK_MAX_BYTES = int(os.environ.get("TALK_MAX_BYTES", str(50 * 1024 * 1024)))
+TALK_MAX_FILES = int(os.environ.get("TALK_MAX_FILES", "200"))
 GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
 TRACKING_ID = 57   # ABS_MT_TRACKING_ID on goodix-ts (0x39)
+
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
+from state_io import RotatingJsonlWriter
 
 EVT = struct.Struct("<qqHHi")
 
@@ -91,6 +101,90 @@ def _acquire_alsa_lock():
     alsa_lock_fh = fh
 
 
+def append_talk_jsonl(rec, path=None, max_bytes=None, backup_count=None):
+    writer = RotatingJsonlWriter(
+        path or TALK_JSONL,
+        max_bytes=TALK_LOG_MAX_BYTES if max_bytes is None else max_bytes,
+        backup_count=TALK_LOG_BACKUPS if backup_count is None else backup_count,
+        keep_open=False,
+    )
+    writer.write_record(rec)
+
+
+def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None):
+    writer = RotatingJsonlWriter(
+        path or ALERTS,
+        max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
+        backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
+        keep_open=False,
+    )
+    writer.write_record(rec)
+
+
+def prune_talk_wavs(talk_dir=None, max_bytes=None, max_files=None, active_path=None):
+    """Prune oldest completed talk_*.wav files until within byte and count caps.
+
+    Never deletes ``active_path`` (or the current in-progress ``rec_path`` when
+    ``active`` is True) and ignores symlinks.
+    """
+    target_dir = TALK_DIR if talk_dir is None else talk_dir
+    byte_cap = TALK_MAX_BYTES if max_bytes is None else int(max_bytes)
+    file_cap = TALK_MAX_FILES if max_files is None else int(max_files)
+
+    if not target_dir or not os.path.isdir(target_dir):
+        return []
+
+    if active_path is None and active and rec_path:
+        active_abs = os.path.abspath(rec_path)
+    elif active_path:
+        active_abs = os.path.abspath(active_path)
+    else:
+        active_abs = None
+
+    completed = []
+    total_bytes = 0
+    total_files = 0
+    try:
+        entries = os.listdir(target_dir)
+    except OSError:
+        return []
+
+    for name in entries:
+        if not (name.startswith("talk_") and name.endswith(".wav")):
+            continue
+        full = os.path.join(target_dir, name)
+        if os.path.islink(full):
+            continue
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not os.path.isfile(full):
+            continue
+        size = st.st_size
+        total_bytes += size
+        total_files += 1
+        if active_abs is not None and os.path.abspath(full) == active_abs:
+            continue
+        completed.append((st.st_mtime, name, full, size))
+
+    completed.sort(key=lambda item: (item[0], item[1]))
+    pruned = []
+    for _mtime, _name, full, size in completed:
+        over_bytes = byte_cap > 0 and total_bytes > byte_cap
+        over_files = file_cap > 0 and total_files > file_cap
+        if not over_bytes and not over_files:
+            break
+        try:
+            os.unlink(full)
+        except OSError:
+            continue
+        total_bytes -= size
+        total_files -= 1
+        pruned.append(full)
+    return pruned
+
+
 def stop_rec(now, why):
     global rec_proc, rec_start, rec_path, n_events, active
     if rec_proc is None:
@@ -109,14 +203,13 @@ def stop_rec(now, why):
                 pass
         dur = round(now - rec_start, 2) if rec_start else 0
         size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
-        with open(TALK_JSONL, "a") as f:
-            f.write(json.dumps({"ts": rec_start, "ts_end": now, "type": "talk",
-                                "dur": dur, "events": n_events, "wav": rec_path,
-                                "wav_bytes": size, "why": why}) + "\n")
-        with open(ALERTS, "a") as f:
-            f.write(json.dumps({"ts": now, "type": "talk",
-                                "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
-                                % (why, dur, rec_path, size)}) + "\n")
+        append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
+                           "dur": dur, "events": n_events, "wav": rec_path,
+                           "wav_bytes": size, "why": why})
+        append_alerts_jsonl({"ts": now, "type": "talk",
+                             "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
+                             % (why, dur, rec_path, size)})
+        prune_talk_wavs(active_path=None)
     finally:
         rec_proc = None
         rec_start = None
@@ -131,6 +224,7 @@ def start_rec(now):
     os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
     rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
+    prune_talk_wavs(active_path=rec_path)
     try:
         rec_proc = subprocess.Popen(
             [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
@@ -178,9 +272,8 @@ def main():
         except OSError:
             pass
 
-    with open(TALK_JSONL, "a") as f:
-        f.write(json.dumps({"ts": time.time(), "type": "init",
-                            "nodes": list(nodes), "gap": GAP}) + "\n")
+    append_talk_jsonl({"ts": time.time(), "type": "init",
+                       "nodes": list(nodes), "gap": GAP})
 
     while True:
         now = time.time()

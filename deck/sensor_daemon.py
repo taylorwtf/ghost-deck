@@ -15,29 +15,45 @@ import fcntl
 
 LOCK = "/root/deck/sensor_daemon.lock"
 OUT = "/data/local/sensors.jsonl"
+MAX_LOG_BYTES = int(os.environ.get("SENSOR_MAX_LOG_BYTES", str(10 * 1024 * 1024)))
+LOG_BACKUPS = int(os.environ.get("SENSOR_LOG_BACKUPS", "1"))
 
-lock = open(LOCK, "w")
-try:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    sys.exit(0)
-lock.write(str(os.getpid()))
-lock.flush()
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
+from state_io import RotatingJsonlWriter
+
+
+def open_log_writer(path=None, max_bytes=None, backup_count=None):
+    return RotatingJsonlWriter(
+        path or OUT,
+        max_bytes=MAX_LOG_BYTES if max_bytes is None else max_bytes,
+        backup_count=LOG_BACKUPS if backup_count is None else backup_count,
+    )
+
+
+def emit(writer, rec):
+    if hasattr(writer, "write_record"):
+        writer.write_record(rec)
+    else:
+        writer.write(json.dumps(rec, sort_keys=True) + "\n")
+        writer.flush()
 
 
 def input_map():
     """Map device name -> /dev/input/eventX from /proc/bus/input/devices."""
     m = {}
     cur = None
-    for line in open("/proc/bus/input/devices"):
-        line = line.strip()
-        if line.startswith("N: Name="):
-            cur = line[8:].strip('"')
-        elif line.startswith("H: Handlers=") and cur:
-            for tok in line.split("=", 1)[1].split():
-                if tok.startswith("event"):
-                    m[cur] = "/dev/input/" + tok
-                    cur = None
+    with open("/proc/bus/input/devices") as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("N: Name="):
+                cur = line[8:].strip('"')
+            elif line.startswith("H: Handlers=") and cur:
+                for tok in line.split("=", 1)[1].split():
+                    if tok.startswith("event"):
+                        m[cur] = "/dev/input/" + tok
+                        cur = None
     return m
 
 
@@ -57,56 +73,68 @@ def open_node(path):
     return os.fdopen(fd, "rb", buffering=0)
 
 
-m = input_map()
-want = {"accel": ("accel",), "gyro": ("gyro",), "light": ("light", "als"),
-        "mag": ("magn", "compass"), "prox": ("prox", "prs")}
-nodes = {}
-for name, path in m.items():
-    n = name.lower()
-    for label, keys in want.items():
-        if label in nodes:
-            continue
-        if any(k in n for k in keys):
-            try:
-                nodes[label] = open_node(path)
-            except OSError:
-                pass
+def main():
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(0)
+    lock.write(str(os.getpid()))
+    lock.flush()
 
-if not nodes:
-    with open(OUT, "a") as f:
-        f.write(json.dumps({"ts": time.time(), "type": "init",
-                            "error": "no input nodes", "seen": list(m)}) + "\n")
-    sys.exit(1)
+    m = input_map()
+    want = {"accel": ("accel",), "gyro": ("gyro",), "light": ("light", "als"),
+            "mag": ("magn", "compass"), "prox": ("prox", "prs")}
+    nodes = {}
+    for name, path in m.items():
+        n = name.lower()
+        for label, keys in want.items():
+            if label in nodes:
+                continue
+            if any(k in n for k in keys):
+                try:
+                    nodes[label] = open_node(path)
+                except OSError:
+                    pass
 
-with open(OUT, "a") as f:
-    f.write(json.dumps({"ts": time.time(), "type": "init",
-                        "nodes": {k: v.name for k, v in nodes.items()}}) + "\n")
+    writer = open_log_writer()
+    if not nodes:
+        emit(writer, {"ts": time.time(), "type": "init",
+                      "error": "no input nodes", "seen": list(m)})
+        writer.close()
+        sys.exit(1)
 
-agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
-last_write = 0.0
-while True:
-    for label, f in nodes.items():
-        for _ in range(64):
-            ev = read_ev(f)
-            if ev is None:
-                break
-            typ, code, val = ev
-            if typ in (1, 3):  # EV_KEY / EV_ABS
-                a = agg[label]
-                a["n"] += 1
-                av = abs(val)
-                if av > a["max_abs"]:
-                    a["max_abs"] = av
-                a["last"] = val
-    now = time.time()
-    if now - last_write >= 1.0:
-        rec = {"ts": now, "type": "sensor_tick"}
-        for label, a in agg.items():
-            rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
-                          "last": a["last"]}
-            a["n"] = 0
-            a["max_abs"] = 0.0
-        with open(OUT, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-        last_write = now
-    time.sleep(0.25)
+    emit(writer, {"ts": time.time(), "type": "init",
+                  "nodes": {k: v.name for k, v in nodes.items()}})
+
+    agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
+    last_write = 0.0
+    while True:
+        for label, f in nodes.items():
+            for _ in range(64):
+                ev = read_ev(f)
+                if ev is None:
+                    break
+                typ, code, val = ev
+                if typ in (1, 3):  # EV_KEY / EV_ABS
+                    a = agg[label]
+                    a["n"] += 1
+                    av = abs(val)
+                    if av > a["max_abs"]:
+                        a["max_abs"] = av
+                    a["last"] = val
+        now = time.time()
+        if now - last_write >= 1.0:
+            rec = {"ts": now, "type": "sensor_tick"}
+            for label, a in agg.items():
+                rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
+                              "last": a["last"]}
+                a["n"] = 0
+                a["max_abs"] = 0.0
+            emit(writer, rec)
+            last_write = now
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()
