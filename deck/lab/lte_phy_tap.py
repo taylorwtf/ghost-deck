@@ -5,7 +5,7 @@
 # Guardrails:
 #   - ZERO-MOCK: never generates synthetic RSSI/RSRP/RSRQ; emits STANDBY when
 #     the tap socket is unavailable, disconnected, or silent past timeout.
-#   - OFFLINE-FIRST: strictly loopback 127.0.0.1, local size-capped JSONL store.
+#   - OFFLINE-FIRST: strictly local root-only Unix domain socket, local size-capped JSONL store.
 #   - SELF-HEALING: reconnects cleanly across lte_watch restarts and QCSuper
 #     600s rotations without leaking sockets or crashing.
 #   - PRODUCTION ISOLATION: opt-in lab worker; never writes to /dev/diag,
@@ -50,8 +50,7 @@ LOG_PHY_SERING = lte_decode.LOG_PHY_SERING    # 0xB112
 PHY_RSSI_OFF = lte_decode.PHY_RSSI_OFF        # 17 (field-verified)
 PHY_RSSI2_OFF = 22                            # uncertified plausible 2nd antenna
 
-DEFAULT_TAP_HOST = "127.0.0.1"
-DEFAULT_TAP_PORT = 10000
+DEFAULT_TAP_SOCK = "/run/lte_watch/diag_tap.sock"
 DEFAULT_OUT_DIR = str(lab_runtime_path("lte_phy_tap", "phy_tap"))
 DEFAULT_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap.lock"))
@@ -61,7 +60,6 @@ DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024      # 5 MB per JSONL rotation file
 DEFAULT_SILENCE_TIMEOUT_S = 15.0
 DEFAULT_BACKOFF_MIN_S = 1.0
 DEFAULT_BACKOFF_MAX_S = 30.0
-LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
 
 _ESCAPE_BYTE = 0x7D
 _TRAILER_BYTE = 0x7E
@@ -346,8 +344,7 @@ class LtePhyTapWorker:
 
     def __init__(
         self,
-        tap_host=DEFAULT_TAP_HOST,
-        tap_port=DEFAULT_TAP_PORT,
+        tap_sock=DEFAULT_TAP_SOCK,
         out_dir=DEFAULT_OUT_DIR,
         state_file=DEFAULT_STATE_FILE,
         sidecar_file=DEFAULT_SIDECAR_FILE,
@@ -357,10 +354,9 @@ class LtePhyTapWorker:
         backoff_min_s=DEFAULT_BACKOFF_MIN_S,
         backoff_max_s=DEFAULT_BACKOFF_MAX_S,
     ):
-        if tap_host not in LOOPBACK_HOSTS:
-            raise ValueError("OFFLINE-FIRST violation: tap_host must be loopback, got %r" % (tap_host,))
-        self.tap_host = tap_host
-        self.tap_port = int(tap_port)
+        if not isinstance(tap_sock, str) or not tap_sock.strip() or not os.path.isabs(tap_sock.strip()):
+            raise ValueError("OFFLINE-FIRST violation: tap_sock must be an absolute Unix socket path, got %r" % (tap_sock,))
+        self.tap_sock = tap_sock.strip()
         self.out_dir = out_dir
         self.state_file = state_file
         self.sidecar_file = sidecar_file
@@ -376,8 +372,7 @@ class LtePhyTapWorker:
             "status": "STANDBY",
             "reason": "initializing",
             "ts": time.time(),
-            "tap_host": self.tap_host,
-            "tap_port": self.tap_port,
+            "tap_sock": self.tap_sock,
             "connected": False,
             "frames_total": 0,
             "frames_0xb112": 0,
@@ -499,9 +494,9 @@ class LtePhyTapWorker:
             while not self._stop_flag:
                 sock = None
                 try:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     sock.settimeout(min(2.0, self.backoff_max_s))
-                    sock.connect((self.tap_host, self.tap_port))
+                    sock.connect(self.tap_sock)
                     self._sock = sock
                     backoff = self.backoff_min_s
                     self._consume_socket(sock)
@@ -552,9 +547,9 @@ def _env_float(name, default):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Opt-in read-only LTE PHY/RRC-OTA DIAG tap worker")
-    ap.add_argument("--host", default=DEFAULT_TAP_HOST, help="Loopback tap host (default: 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=_env_int("LTE_DIAG_TAP_PORT", DEFAULT_TAP_PORT),
-                    help="Read-only DIAG tap port (default: LTE_DIAG_TAP_PORT or 10000)")
+    ap.add_argument("--tap-sock", default=os.environ.get("LTE_DIAG_TAP_SOCK", DEFAULT_TAP_SOCK),
+                    help="Root-only read-only DIAG tap Unix socket path (default: LTE_DIAG_TAP_SOCK or %s)"
+                    % DEFAULT_TAP_SOCK)
     ap.add_argument("--out-dir", default=os.environ.get("LTE_LAB_DIR", DEFAULT_OUT_DIR),
                     help="Local size-capped JSONL output directory")
     ap.add_argument("--state-file", default=os.environ.get("LTE_LAB_STATE_FILE", DEFAULT_STATE_FILE),
@@ -582,8 +577,7 @@ def main(argv=None):
         return 0
 
     worker = LtePhyTapWorker(
-        tap_host=args.host,
-        tap_port=args.port,
+        tap_sock=args.tap_sock,
         out_dir=args.out_dir,
         state_file=args.state_file,
         cap_bytes=args.cap_bytes,

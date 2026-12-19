@@ -2,8 +2,8 @@
 # lte_watch.py - LTE/DIAG single-consumer owner + QCSuper ring for TB-X704V STAGE2
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over a root-only Unix domain socket (/run/lte_watch/diag.sock) with
-# an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
-# unix:... into a size-capped ring, and publishes lte_state.json for the deck.
+# an opt-in read-only root-only Unix fanout tap (LTE_DIAG_TAP_SOCK / LTE_DIAG_TAP_ENABLE),
+# runs qcsuper --tcp unix:... into a size-capped ring, and publishes lte_state.json for the deck.
 # No simulated data: state reflects reality.
 import collections, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
@@ -23,27 +23,42 @@ CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilitie
 ROTATE_S = 600
 SOCK_DIR = "/run/lte_watch"
 SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
+TAP_SOCK_PATH = os.path.join(SOCK_DIR, "diag_tap.sock")
 ALLOWED_UID = 0
-TAP_PORT_ENV = "LTE_DIAG_TAP_PORT"
+TAP_SOCK_ENV = "LTE_DIAG_TAP_SOCK"
+TAP_ENABLE_ENV = "LTE_DIAG_TAP_ENABLE"
+TAP_MAX_CLIENTS_ENV = "LTE_DIAG_TAP_MAX_CLIENTS"
+DEFAULT_TAP_MAX_CLIENTS = 4
 TAP_QUEUE_MAX_ENV = "LTE_DIAG_TAP_QUEUE_MAX"
 DEFAULT_TAP_QUEUE_MAX = 256
 CTRL_QUEUE_MAX_ENV = "LTE_DIAG_CTRL_QUEUE_MAX"
 DEFAULT_CTRL_QUEUE_MAX = 512
 log = lambda *a: print("[lte_watch]", *a, flush=True)
 
-def parse_tap_port(val=None):
-    raw = os.environ.get(TAP_PORT_ENV, "") if val is None else str(val)
+def parse_tap_sock(val=None, enable=None):
+    raw = os.environ.get(TAP_SOCK_ENV, "") if val is None else str(val)
+    raw = raw.strip()
+    if raw:
+        if not os.path.isabs(raw):
+            log("ignoring invalid %s=%r (must be absolute path)" % (TAP_SOCK_ENV, raw))
+            return None
+        return raw
+    if val is None or enable is not None:
+        en_raw = os.environ.get(TAP_ENABLE_ENV, "") if enable is None else str(enable)
+        if en_raw.strip().lower() in ("1", "true", "yes", "on"):
+            return TAP_SOCK_PATH
+    return None
+
+def parse_tap_max_clients(val=None):
+    raw = os.environ.get(TAP_MAX_CLIENTS_ENV, "") if val is None else str(val)
     raw = raw.strip()
     if not raw:
-        return None
+        return DEFAULT_TAP_MAX_CLIENTS
     try:
-        p = int(raw, 10)
+        n = int(raw, 10)
     except ValueError:
-        log("ignoring invalid %s=%r" % (TAP_PORT_ENV, raw))
-        return None
-    if p <= 0 or p > 65535:
-        return None
-    return p
+        return DEFAULT_TAP_MAX_CLIENTS
+    return max(1, n)
 
 def parse_tap_queue_max(val=None):
     raw = os.environ.get(TAP_QUEUE_MAX_ENV, "") if val is None else str(val)
@@ -220,14 +235,15 @@ class _TapSubscriber:
 class DiagBridge:
     """Single /dev/diag reader with root-only Unix control socket and opt-in read-only fanout."""
 
-    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_port=None, tap_queue_max=None, ctrl_queue_max=None):
+    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_sock_path=None, tap_queue_max=None, ctrl_queue_max=None, tap_max_clients=None):
         self.fd = fd
         self.st = st
         self.sock_path = SOCK_PATH if sock_path is None else sock_path
         self.allowed_uid = ALLOWED_UID if allowed_uid is None else allowed_uid
-        self.tap_port = tap_port
+        self.tap_sock_path = tap_sock_path
         self.tap_queue_max = parse_tap_queue_max(tap_queue_max)
         self.ctrl_queue_max = parse_ctrl_queue_max(ctrl_queue_max)
+        self.tap_max_clients = parse_tap_max_clients(tap_max_clients)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._consumer_cond = threading.Condition(self._lock)
@@ -238,7 +254,8 @@ class DiagBridge:
         self._ctrl_srv = None
         self._tap_srv = None
         self._ctrl_bound = False
-        self.bound_tap_port = None
+        self._tap_bound = False
+        self.bound_tap_sock = None
         self._threads = []
 
         self.st.setdefault("bytes", 0)
@@ -248,11 +265,13 @@ class DiagBridge:
         self.st.setdefault("bridge_rejected_uid", 0)
         self.st.setdefault("ctrl_overflow_disconnects", 0)
         self.st.setdefault("diag_error", None)
-        self.st["tap_port"] = None
+        self.st["tap_sock"] = None
         self.st["tap_error"] = None
         self.st.setdefault("tap_clients", 0)
         self.st.setdefault("tap_dropped", 0)
         self.st.setdefault("tap_write_rejected", 0)
+        self.st.setdefault("tap_rejected_uid", 0)
+        self.st.setdefault("tap_rejected_max_clients", 0)
 
     def start(self):
         try:
@@ -274,29 +293,56 @@ class DiagBridge:
             self._ctrl_srv.listen(5)
             self._ctrl_srv.settimeout(0.2)
 
-            if self.tap_port is not None:
+            if self.tap_sock_path is not None:
                 tap_srv = None
+                tap_bound = False
                 try:
-                    tap_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    tap_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    tap_srv.bind(("127.0.0.1", self.tap_port))
+                    if not isinstance(self.tap_sock_path, str) or not os.path.isabs(self.tap_sock_path):
+                        raise OSError("tap_sock_path must be an absolute path: %r" % (self.tap_sock_path,))
+                    if os.path.abspath(self.tap_sock_path) == os.path.abspath(self.sock_path):
+                        raise OSError("tap_sock_path must differ from control sock_path")
+                    tap_dir = os.path.dirname(os.path.abspath(self.tap_sock_path))
+                    _prepare_socket_dir(tap_dir)
+                    if os.path.realpath(self.tap_sock_path) == os.path.realpath(self.sock_path):
+                        raise OSError("tap_sock_path must differ from control sock_path")
+                    if os.path.lexists(self.tap_sock_path):
+                        os.unlink(self.tap_sock_path)
+
+                    tap_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    old_umask = os.umask(0o177)
+                    try:
+                        tap_srv.bind(self.tap_sock_path)
+                        tap_bound = True
+                    finally:
+                        os.umask(old_umask)
+                    os.chmod(self.tap_sock_path, 0o600)
+                    if os.geteuid() == 0:
+                        os.chown(self.tap_sock_path, 0, 0)
                     tap_srv.listen(8)
                     tap_srv.settimeout(0.2)
                     self._tap_srv = tap_srv
-                    self.bound_tap_port = self._tap_srv.getsockname()[1]
-                    self.st["tap_port"] = self.bound_tap_port
+                    self._tap_bound = True
+                    self.bound_tap_sock = self.tap_sock_path
+                    self.st["tap_sock"] = self.bound_tap_sock
                     self.st["tap_error"] = None
-                    log("read-only DIAG tap listening on 127.0.0.1:%d (queue=%d)"
-                        % (self.bound_tap_port, self.tap_queue_max))
+                    log("read-only DIAG tap listening on unix:%s (queue=%d, max_clients=%d)"
+                        % (self.bound_tap_sock, self.tap_queue_max, self.tap_max_clients))
                 except OSError as e:
                     if tap_srv is not None:
                         _close_sock(tap_srv)
+                    if tap_bound:
+                        try:
+                            if os.path.lexists(self.tap_sock_path):
+                                os.unlink(self.tap_sock_path)
+                        except OSError:
+                            pass
                     self._tap_srv = None
-                    self.bound_tap_port = None
-                    self.st["tap_port"] = None
+                    self._tap_bound = False
+                    self.bound_tap_sock = None
+                    self.st["tap_sock"] = None
                     self.st["tap_error"] = str(e)
-                    log("WARNING: failed to bind read-only DIAG tap on 127.0.0.1:%d (%s); continuing without tap"
-                        % (self.tap_port, e))
+                    log("WARNING: failed to bind read-only DIAG tap on unix:%s (%s); continuing without tap"
+                        % (self.tap_sock_path, e))
 
             targets = [self._diag_reader_loop, self._ctrl_accept_loop]
             if self._tap_srv is not None:
@@ -323,6 +369,9 @@ class DiagBridge:
             subs = list(self._tap_subs)
             threads = list(self._threads)
             ctrl_bound = self._ctrl_bound
+            tap_bound = self._tap_bound
+            self._ctrl_bound = False
+            self._tap_bound = False
             self._consumer_cond.notify_all()
         for srv in (ctrl_srv, tap_srv):
             if srv is not None:
@@ -343,6 +392,12 @@ class DiagBridge:
             try:
                 if os.path.lexists(self.sock_path):
                     os.unlink(self.sock_path)
+            except OSError:
+                pass
+        if tap_bound and self.tap_sock_path:
+            try:
+                if os.path.lexists(self.tap_sock_path):
+                    os.unlink(self.tap_sock_path)
             except OSError:
                 pass
 
@@ -529,23 +584,42 @@ class DiagBridge:
             except OSError:
                 break
 
-            sub = _TapSubscriber(
-                c,
-                maxlen=self.tap_queue_max,
-                on_close=self._remove_tap_sub,
-                on_write_reject=self._inc_tap_write_reject,
-            )
+            uid = _get_peer_uid(c)
+            if uid is None or uid != self.allowed_uid:
+                with self._lock:
+                    self.st["tap_rejected_uid"] = self.st.get("tap_rejected_uid", 0) + 1
+                log("reject diag tap client uid=%s" % uid)
+                _close_sock(c)
+                continue
+
+            stopping = False
+            capped = False
+            sub = None
             with self._lock:
                 if self._stop.is_set():
                     stopping = True
+                elif len(self._tap_subs) >= self.tap_max_clients:
+                    self.st["tap_rejected_max_clients"] = (
+                        self.st.get("tap_rejected_max_clients", 0) + 1
+                    )
+                    capped = True
                 else:
-                    stopping = False
+                    sub = _TapSubscriber(
+                        c,
+                        maxlen=self.tap_queue_max,
+                        on_close=self._remove_tap_sub,
+                        on_write_reject=self._inc_tap_write_reject,
+                    )
                     self._tap_subs.append(sub)
                     self.st["tap_clients"] = len(self._tap_subs)
                     self._consumer_cond.notify_all()
             if stopping:
                 _close_sock(c)
                 break
+            if capped:
+                log("reject diag tap client: max clients (%d) reached" % self.tap_max_clients)
+                _close_sock(c)
+                continue
             sub.start()
 
     def _remove_tap_sub(self, sub):
@@ -558,16 +632,17 @@ class DiagBridge:
         with self._lock:
             self.st["tap_write_rejected"] = self.st.get("tap_write_rejected", 0) + 1
 
-def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_event=None, tap_port=None, ctrl_queue_max=None, exit_event=None):
-    if tap_port is None:
-        tap_port = parse_tap_port()
+def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_event=None, tap_sock_path=None, ctrl_queue_max=None, exit_event=None, tap_max_clients=None):
+    if tap_sock_path is None:
+        tap_sock_path = parse_tap_sock()
     bridge = DiagBridge(
         fd,
         st,
         sock_path=sock_path,
         allowed_uid=allowed_uid,
-        tap_port=tap_port,
+        tap_sock_path=tap_sock_path,
         ctrl_queue_max=ctrl_queue_max,
+        tap_max_clients=tap_max_clients,
     )
     try:
         bridge.start()
