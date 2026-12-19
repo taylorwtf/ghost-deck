@@ -124,7 +124,7 @@ ADB_DST_1="$ADB_DIR_1/adb_keys"
 assert_pass "restore missing /data/misc/adb and adb_keys succeeds" \
   restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" "$CURRENT_UID" "$CURRENT_UID"
 
-assert_eq "created /data/misc/adb has mode 750" "750" "$(get_mode "$ADB_DIR_1")"
+assert_eq "created /data/misc/adb has mode 2750" "2750" "$(get_mode "$ADB_DIR_1")"
 assert_eq "restored adb_keys has mode 640" "640" "$(get_mode "$ADB_DST_1")"
 
 # Check no leftover sibling temp files
@@ -139,7 +139,7 @@ assert_eq "restored adb_keys has deduplicated keys without CR or comments" "$EXP
 # Check ownership and SELinux helper invocations
 CALLS_1=$(cat "$MOCK_LOG")
 assert_contains "chown 1000:2000 invoked on created /data/misc/adb" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1"
-assert_contains "chown 0:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 0:2000 $ADB_DIR_1/.adb_keys.tmp."
+assert_contains "chown 1000:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1/.adb_keys.tmp."
 assert_contains "chcon u:object_r:adb_keys_file:s0 invoked on adb_keys" "$CALLS_1" "chcon u:object_r:adb_keys_file:s0 $ADB_DST_1"
 assert_contains "restorecon invoked on adb_keys" "$CALLS_1" "restorecon $ADB_DST_1"
 
@@ -153,6 +153,65 @@ assert_pass "re-running restore on populated adb_keys succeeds" \
 INODE_AFTER=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
 assert_eq "idempotent re-run skips file rewrite (inode unchanged)" "$INODE_BEFORE" "$INODE_AFTER"
 assert_eq "idempotent re-run preserves exact content without duplication" "$EXPECTED_1" "$(cat "$ADB_DST_1")"
+
+# --- Test 2b: Idempotent fast path preserves 1000:2000 and converges 0:2000 to 1000:2000 ---
+MOCK_STAT_OWNER="$TMPDIR_ROOT/mock_stat_owner"
+mkdir -p "$MOCK_STAT_OWNER"
+cat > "$MOCK_STAT_OWNER/stat" <<EOF
+#!/bin/sh
+_fmt="\$2"
+_path="\$3"
+if [ "\$1" != "-c" ]; then exit 1; fi
+if [ "\$_path" = "$ADB_DST_1" ]; then
+  case "\$_fmt" in
+    %u) printf '%s\n' "\${MOCK_DST_UID:-1000}" ;;
+    %g) printf '%s\n' "\${MOCK_DST_GID:-2000}" ;;
+    %a) printf '640\n' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+if [ "\$_path" = "$ADB_DIR_1" ]; then
+  case "\$_fmt" in
+    %u) printf '1000\n' ;;
+    %g) printf '2000\n' ;;
+    %a) printf '2750\n' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+case "\$_fmt" in
+  %u) printf '0\n' ;;
+  %g) printf '0\n' ;;
+  %a) printf '750\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 755 "$MOCK_STAT_OWNER/stat"
+PATH="$MOCK_STAT_OWNER:$MOCK_BIN:$ORIG_PATH"
+
+: > "$MOCK_LOG"
+MOCK_DST_UID=1000 MOCK_DST_GID=2000 assert_pass "idempotent fast path succeeds when adb_keys is already 1000:2000" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1"
+CALLS_2B=$(cat "$MOCK_LOG")
+case "$CALLS_2B" in
+  *"chown "*)
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: idempotent fast path should not chown when adb_keys is already 1000:2000 (got: %s)\n' "$CALLS_2B" >&2
+    ;;
+  *)
+    PASS=$((PASS + 1))
+    printf 'PASS: idempotent fast path preserves 1000:2000 without calling chown\n'
+    ;;
+esac
+
+: > "$MOCK_LOG"
+MOCK_DST_UID=0 MOCK_DST_GID=2000 assert_pass "idempotent fast path succeeds when adb_keys has legacy 0:2000 ownership" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1"
+CALLS_2C=$(cat "$MOCK_LOG")
+assert_contains "idempotent fast path converges legacy 0:2000 to 1000:2000" "$CALLS_2C" "chown 1000:2000 $ADB_DST_1"
+
+PATH="$MOCK_BIN:$ORIG_PATH"
 
 # --- Test 3: Key merging preserves extra existing operator keys ---
 DATA_MISC_3="$TMPDIR_ROOT/case3/misc"
@@ -373,6 +432,47 @@ assert_contains "patched boot.img contains overlay.d/sbin/deck_adb_keys" "$MANIF
 assert_contains "patched boot.img preserves overlay.d/sbin/magisk64.xz" "$MANIFEST_OUT" "FILE 0644 overlay.d/sbin/magisk64.xz"
 assert_contains "patched boot.img preserves overlay.d/sbin/magisk32.xz" "$MANIFEST_OUT" "FILE 0644 overlay.d/sbin/magisk32.xz"
 assert_contains "patched boot.img preserves overlay.d/sbin/stub.xz" "$MANIFEST_OUT" "FILE 0644 overlay.d/sbin/stub.xz"
+
+# Reject stock boot.img when --magisk-dir is omitted
+STOCK_NO_MAGISK_OUT="$PKG_DIR/stock-no-magisk.img"
+STOCK_NO_MAGISK_ERR=$(sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+  --boot "$STOCK_BOOT" \
+  --keys "$PUB_KEY_FILE" \
+  --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+  --out "$STOCK_NO_MAGISK_OUT" 2>&1)
+STOCK_NO_MAGISK_RC=$?
+if [ "$STOCK_NO_MAGISK_RC" -ne 0 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: patch-boot-adb-keys.sh rejects stock boot.img without --magisk-dir\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: patch-boot-adb-keys.sh should reject stock boot.img without --magisk-dir\n' >&2
+fi
+assert_contains "stock boot.img rejection error instructs passing --magisk-dir" "$STOCK_NO_MAGISK_ERR" "--magisk-dir"
+assert_eq "no output image written when stock boot.img is rejected" "0" "$([ -e "$STOCK_NO_MAGISK_OUT" ] && printf 1 || printf 0)"
+
+# Succeed on a pre-patched Magisk boot.img without --magisk-dir (including 64-bit-only without magisk32.xz)
+PREPATCHED_BOOT="$PKG_DIR/prepatched-magisk-boot.img"
+cat > "$PREPATCHED_BOOT" <<'MANIFEST'
+DIR 0750 overlay.d
+DIR 0750 overlay.d/sbin
+FILE 0644 overlay.d/sbin/magisk64.xz
+FILE 0644 overlay.d/sbin/stub.xz
+MANIFEST
+PREPATCHED_OUT="$PKG_DIR/prepatched-out.img"
+assert_pass "patch-boot-adb-keys.sh succeeds on pre-patched Magisk boot.img without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$PREPATCHED_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PREPATCHED_OUT"
+
+PREPATCHED_MANIFEST=$(cat "$PREPATCHED_OUT")
+assert_contains "pre-patched boot.img contains overlay.d/init.deck_adb.rc" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/init.deck_adb.rc"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/restore-adb-keys.sh" "$PREPATCHED_MANIFEST" "FILE 0750 overlay.d/sbin/restore-adb-keys.sh"
+assert_contains "pre-patched boot.img contains overlay.d/sbin/deck_adb_keys" "$PREPATCHED_MANIFEST" "FILE 0600 overlay.d/sbin/deck_adb_keys"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/magisk64.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/magisk64.xz"
+assert_contains "pre-patched boot.img preserves overlay.d/sbin/stub.xz" "$PREPATCHED_MANIFEST" "FILE 0644 overlay.d/sbin/stub.xz"
 
 # Reject private key material
 PRIV_KEY_FILE="$PKG_DIR/adbkey"

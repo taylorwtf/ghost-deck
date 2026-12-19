@@ -184,7 +184,7 @@ Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_z
 > `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
 > During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
-> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+> (`0640`, `system:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
 
 ### 4 — Reboot. Walk away.
 

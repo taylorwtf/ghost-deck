@@ -39,7 +39,8 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
      --out new-boot.img
    ```
    (If patching an already-Magisk-patched `boot.img`, omit `--magisk-dir` and
-   pass `--magiskboot /path/to/magiskboot`.)
+   pass `--magiskboot /path/to/magiskboot`; the script still verifies that
+   Magisk binaries exist in `ramdisk.cpio` and rejects stock boot images.)
    Internally this runs `KEEPVERITY=false KEEPFORCEENCRYPT=false
    PATCHVBMETAFLAG=false sh boot_patch.sh boot.img` and then injects
    `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
@@ -52,7 +53,7 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
      "exists <path>"`)
 4. `fastboot flash boot new-boot.img` — 0.5 s, boots clean, `su` works
    immediately (uid=0, Magisk 27.0), and `post-fs-data` restores
-   `/data/misc/adb/adb_keys` (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`)
+   `/data/misc/adb/adb_keys` (`0640`, `1000:2000` / `system:shell`, `u:object_r:adb_keys_file:s0`)
    before `adbd` accepts USB connections. Key rotation requires re-running
    `boot/patch-boot-adb-keys.sh` with the updated `adbkey.pub` and reflashing
    `boot.img` via `fastboot`.
@@ -147,12 +148,12 @@ locking out unattended ADB access until the screen prompt can be accepted.
    chown 1000:2000 /data/misc/adb
    chmod 02750 /data/misc/adb
    cp /data/local/tmp/adb_keys /data/misc/adb/adb_keys
-   chown 0:2000 /data/misc/adb/adb_keys
+   chown 1000:2000 /data/misc/adb/adb_keys
    chmod 0640 /data/misc/adb/adb_keys
    chcon u:object_r:adb_keys_file:s0 /data/misc/adb/adb_keys
    sync
    ```
-3. Verify `ls -laZ /data/misc/adb/adb_keys` shows `0:2000` (`root:shell`),
+3. Verify `ls -laZ /data/misc/adb/adb_keys` shows `1000:2000` (`system:shell`),
    `-rw-r-----` (`0640`), and `u:object_r:adb_keys_file:s0` before rebooting.
 
 ## Boot-log and pstore triage

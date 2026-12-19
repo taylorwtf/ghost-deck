@@ -161,7 +161,6 @@ STAGED_KEYS="$WORK_DIR/deck_adb_keys"
 validate_public_keys_file "$KEYS_FILE_ABS" "$STAGED_KEYS"
 
 BASE_IMG="$BOOT_IMG_ABS"
-MAGISK_PATCHED=0
 
 # Step 1 (optional): Run offline Magisk boot_patch.sh on stock boot.img
 if [ -n "$MAGISK_DIR_ABS" ] && [ -f "$MAGISK_DIR_ABS/boot_patch.sh" ]; then
@@ -176,7 +175,6 @@ if [ -n "$MAGISK_DIR_ABS" ] && [ -f "$MAGISK_DIR_ABS/boot_patch.sh" ]; then
   )
   [ -f "$MAGISK_WORK/new-boot.img" ] || die "Magisk boot_patch.sh did not produce new-boot.img"
   BASE_IMG="$MAGISK_WORK/new-boot.img"
-  MAGISK_PATCHED=1
 fi
 
 # Step 2: Unpack boot image and inject overlay.d ADB key payload + restore hook
@@ -205,14 +203,19 @@ mkdir -p "$UNPACK_DIR"
       die "verification failed: $_entry missing from ramdisk.cpio"
   done
 
-  if [ "$MAGISK_PATCHED" -eq 1 ]; then
-    for _magisk_entry in \
-      overlay.d/sbin/magisk32.xz \
-      overlay.d/sbin/magisk64.xz \
-      overlay.d/sbin/stub.xz; do
-      "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists $_magisk_entry" || \
-        die "verification failed: Magisk binary $_magisk_entry missing from ramdisk.cpio"
-    done
+  # Always verify Magisk binaries exist in ramdisk.cpio before repacking; stock
+  # /init ignores overlay.d/ so injecting keys into a non-Magisk image would
+  # silently fail after a /data wipe.
+  _has_magisk_bin=0
+  for _magisk_bin in \
+    overlay.d/sbin/magisk64.xz \
+    overlay.d/sbin/magisk32.xz; do
+    if "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists $_magisk_bin"; then
+      _has_magisk_bin=1
+    fi
+  done
+  if [ "$_has_magisk_bin" -ne 1 ] || ! "$MAGISKBOOT_ABS" cpio ramdisk.cpio "exists overlay.d/sbin/stub.xz"; then
+    die "verification failed: Magisk binaries (overlay.d/sbin/magisk64.xz or magisk32.xz, and overlay.d/sbin/stub.xz) missing from ramdisk.cpio; pass --magisk-dir when patching a stock boot.img"
   fi
 
   printf '[PATCH] Repacking boot image to %s...\n' "$OUT_IMG_ABS"
