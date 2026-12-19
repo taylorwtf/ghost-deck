@@ -54,12 +54,26 @@ class TestChrome56CssGuardrails(unittest.TestCase):
             (r"\bclamp\s*\(", "CSS clamp()"),
             (r"(?<![a-zA-Z-])min\s*\(", "CSS min()"),
             (r"(?<![a-zA-Z-])max\s*\(", "CSS max()"),
+            (r":focus-visible\b", "CSS :focus-visible"),
         )
         for pattern, label in forbidden:
             self.assertIsNone(
                 re.search(pattern, css),
                 f"Forbidden Chrome 56 CSS feature detected ({label})",
             )
+
+    def test_scrollable_region_focus_rules_and_field_exclusion(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        style_match = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
+        self.assertIsNotNone(style_match)
+        css = style_match.group(1)
+        for selector in (".scroll-region:focus", ".view:focus", ".tbl-scroll:focus", ".ovl:focus"):
+            self.assertIn(selector, css, f"Missing focus selector {selector}")
+        self.assertRegex(css, r"outline-offset\s*:\s*-2px")
+        field_tag = re.search(r'<div[^>]*id="v-field"[^>]*>', html)
+        self.assertIsNotNone(field_tag, "Expected #v-field markup")
+        self.assertNotIn("tabindex=", field_tag.group(0), "#v-field must not set tabindex")
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -326,6 +340,189 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                     self.assertLessEqual(tm["mainOverflowPx"], 0.5)
         finally:
             context.close()
+
+    def _find_overflowing_containers(self, page):
+        return page.evaluate(
+            """() => {
+                var results = [];
+                var els = document.querySelectorAll('#stage *');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+                    var r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) continue;
+                    var canY = (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && (el.scrollHeight > el.clientHeight + 1);
+                    var canX = (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && (el.scrollWidth > el.clientWidth + 1);
+                    if (!canY && !canX) continue;
+                    results.push({
+                        tag: el.tagName.toLowerCase(),
+                        id: el.id || '',
+                        cls: el.className || '',
+                        tabindex: el.getAttribute('tabindex'),
+                        ariaLabel: el.getAttribute('aria-label') || '',
+                        canY: canY,
+                        canX: canX,
+                        scrollHeight: el.scrollHeight,
+                        clientHeight: el.clientHeight,
+                        scrollWidth: el.scrollWidth,
+                        clientWidth: el.clientWidth
+                    });
+                }
+                return results;
+            }"""
+        )
+
+    def _tab_until_focused(self, page, selector, max_tabs=80):
+        page.evaluate("() => { if (document.activeElement) document.activeElement.blur(); document.body.focus(); }")
+        for _ in range(max_tabs):
+            page.keyboard.press("Tab")
+            matched = page.evaluate(
+                """(sel) => {
+                    var target = document.querySelector(sel);
+                    return !!target && document.activeElement === target;
+                }""",
+                selector,
+            )
+            if matched:
+                return True
+        return False
+
+    def _get_focus_outline(self, page, selector):
+        return page.evaluate(
+            """(sel) => {
+                var el = document.querySelector(sel);
+                if (!el) return null;
+                var cs = getComputedStyle(el);
+                return {
+                    isFocused: document.activeElement === el,
+                    outlineStyle: cs.outlineStyle,
+                    outlineWidth: parseFloat(cs.outlineWidth) || 0,
+                    outlineOffset: cs.outlineOffset,
+                    outlineColor: cs.outlineColor,
+                    hasScrollRegionClass: el.classList.contains('scroll-region'),
+                    tabindex: el.getAttribute('tabindex'),
+                    ariaLabel: el.getAttribute('aria-label') || ''
+                };
+            }""",
+            selector,
+        )
+
+    def test_scrollable_regions_focusable_with_visible_outline_and_arrow_scroll(self):
+        for width, height in ((1280, 800), (1024, 768)):
+            context, page = self._open_deck(width, height)
+            try:
+                # 1. Verify every overflowing container across all views has tabindex="0" (axe scrollable-region-focusable).
+                for view_name in ALL_VIEWS:
+                    with self.subTest(viewport=f"{width}x{height}", view=view_name, check="overflow_tabindex"):
+                        self._switch_view(page, view_name)
+                        overflowing = self._find_overflowing_containers(page)
+                        for item in overflowing:
+                            self.assertEqual(
+                                item["tabindex"],
+                                "0",
+                                f"Overflowing container missing tabindex='0' at {width}x{height} on {view_name}: {item}",
+                            )
+                            self.assertIn(
+                                "scroll-region",
+                                item["cls"].split(),
+                                f"Overflowing container missing .scroll-region at {width}x{height} on {view_name}: {item}",
+                            )
+                            self.assertTrue(
+                                item["ariaLabel"],
+                                f"Overflowing container missing aria-label at {width}x{height} on {view_name}: {item}",
+                            )
+
+                # Confirm #v-field stays excluded from tabindex="0".
+                field_tabindex = page.evaluate("() => document.getElementById('v-field').getAttribute('tabindex')")
+                self.assertIsNone(field_tabindex)
+
+                # 2. Verify Tab focus, visible outline, and Arrow-key scrolling on key views.
+                for view_name, selector in (
+                    ("hud", "#v-hud"),
+                    ("hud", "#conWrap > .tbl-scroll"),
+                    ("fx", "#v-fx"),
+                    ("graph", "#v-graph"),
+                ):
+                    with self.subTest(viewport=f"{width}x{height}", view=view_name, selector=selector):
+                        self._switch_view(page, view_name)
+                        reached = self._tab_until_focused(page, selector)
+                        self.assertTrue(
+                            reached,
+                            f"Could not reach {selector} via Tab at {width}x{height} on {view_name}",
+                        )
+                        style = self._get_focus_outline(page, selector)
+                        self.assertIsNotNone(style)
+                        self.assertTrue(style["isFocused"])
+                        self.assertTrue(style["hasScrollRegionClass"])
+                        self.assertEqual(style["tabindex"], "0")
+                        self.assertEqual(style["outlineStyle"], "solid")
+                        self.assertGreaterEqual(style["outlineWidth"], 2.0)
+                        self.assertEqual(style["outlineOffset"], "-2px")
+                        self.assertEqual(style["outlineColor"], "rgb(45, 204, 211)")
+
+                        dims = page.evaluate(
+                            """(sel) => {
+                                var el = document.querySelector(sel);
+                                el.scrollTop = 0;
+                                el.scrollLeft = 0;
+                                var cs = getComputedStyle(el);
+                                return {
+                                    canY: (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && (el.scrollHeight > el.clientHeight + 1),
+                                    canX: (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && (el.scrollWidth > el.clientWidth + 1)
+                                };
+                            }""",
+                            selector,
+                        )
+                        if dims["canY"]:
+                            page.keyboard.press("ArrowDown")
+                            page.wait_for_timeout(60)
+                            top = page.evaluate("(sel) => document.querySelector(sel).scrollTop", selector)
+                            self.assertGreater(
+                                top,
+                                0,
+                                f"ArrowDown did not scroll {selector} at {width}x{height} on {view_name}",
+                            )
+                        if dims["canX"]:
+                            page.keyboard.press("ArrowRight")
+                            page.wait_for_timeout(60)
+                            left = page.evaluate("(sel) => document.querySelector(sel).scrollLeft", selector)
+                            self.assertGreater(
+                                left,
+                                0,
+                                f"ArrowRight did not scroll {selector} at {width}x{height} on {view_name}",
+                            )
+
+                # 3. Verify #pal overlay is keyboard-focusable, shows focus ring, and scrolls with ArrowDown when overflowing.
+                with self.subTest(viewport=f"{width}x{height}", overlay="#pal"):
+                    self._switch_view(page, "hud")
+                    page.evaluate(
+                        """() => {
+                            var pal = document.getElementById('pal');
+                            var palL = document.getElementById('palL');
+                            pal.style.display = 'block';
+                            pal.style.maxHeight = '220px';
+                            var rows = '';
+                            for (var i = 0; i < 30; i++) rows += '<div class="pr">CONTACT-' + i + '</div>';
+                            palL.innerHTML = rows;
+                        }"""
+                    )
+                    overflowing = self._find_overflowing_containers(page)
+                    pal_matches = [item for item in overflowing if item["id"] == "pal"]
+                    self.assertEqual(len(pal_matches), 1, f"Expected #pal to overflow at {width}x{height}")
+                    self.assertEqual(pal_matches[0]["tabindex"], "0")
+                    reached = self._tab_until_focused(page, "#pal")
+                    self.assertTrue(reached, f"Could not reach #pal via Tab at {width}x{height}")
+                    style = self._get_focus_outline(page, "#pal")
+                    self.assertEqual(style["outlineStyle"], "solid")
+                    self.assertGreaterEqual(style["outlineWidth"], 2.0)
+                    self.assertEqual(style["outlineOffset"], "-2px")
+                    page.keyboard.press("ArrowDown")
+                    page.wait_for_timeout(60)
+                    pal_top = page.evaluate("() => document.getElementById('pal').scrollTop")
+                    self.assertGreater(pal_top, 0, f"ArrowDown did not scroll #pal at {width}x{height}")
+            finally:
+                context.close()
 
 
 if __name__ == "__main__":

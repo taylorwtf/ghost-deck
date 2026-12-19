@@ -304,26 +304,30 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
 
     def test_post_malformed_json_returns_400_without_parser_internals(self):
         """Malformed JSON on POST endpoints returns HTTP 400 with generic message."""
-        for path in (
-            "/api/action",
-            "/api/ack",
-            "/api/verify",
-            "/api/operator/select",
-            "/api/operator/generate",
-        ):
+        expected_errs = {
+            "/api/action": "invalid JSON payload",
+            "/api/ack": "invalid_json",
+            "/api/verify": "invalid JSON payload",
+            "/api/operator/select": "invalid JSON payload",
+            "/api/operator/generate": "invalid JSON payload",
+        }
+        for path, expected_err in expected_errs.items():
             with self.subTest(path=path):
                 status, body, headers = self._post_raw(path, b"{bad")
                 self.assertEqual(status, 400)
                 self._assert_security_and_json_headers(headers)
                 parsed = json.loads(body)
-                self.assertEqual(parsed, {"ok": False, "err": "invalid JSON payload"})
+                self.assertEqual(parsed, {"ok": False, "err": expected_err})
                 self.assertNotIn("Expecting property name", body)
 
     def test_baseline_and_ack_missing_canary_dir_omit_internal_path(self):
-        """Missing canary dirs in POST /api/action (baseline) and POST /api/ack do not leak paths."""
+        """Failing filesystem paths in POST /api/action (baseline) and POST /api/ack do not leak paths."""
         canary = "canary_secret_dir_9f8e7d"
         deck_server.SENT = os.path.join(self.tmpdir, canary, "edge-core")
-        deck_server.ACKS_FILE = os.path.join(self.tmpdir, canary, "acks.json")
+        blocker = os.path.join(self.tmpdir, canary)
+        with open(blocker, "w", encoding="utf-8") as fh:
+            fh.write("not a dir")
+        deck_server.ACKS_FILE = os.path.join(blocker, "acks.json")
 
         with self.assertLogs("deck_server", level="ERROR") as cm:
             status, body, headers = self._post_json("/api/action", {"action": "baseline"})
@@ -337,7 +341,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
             status, body, headers = self._post_json("/api/ack", {"id": "alert-1", "state": "ACK"})
         self.assertEqual(status, 500)
         self._assert_security_and_json_headers(headers)
-        self.assertEqual(json.loads(body), {"ok": False, "err": "internal server error"})
+        self.assertEqual(json.loads(body), {"ok": False, "err": "ack_write_failed"})
         self.assertNotIn(canary, body)
         self.assertTrue(any("/api/ack" in msg for msg in cm.output))
 
