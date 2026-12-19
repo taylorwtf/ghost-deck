@@ -150,17 +150,20 @@ class TestDrawPresLedgerES5(unittest.TestCase):
         with open(index_path, "r", encoding="utf-8") as fh:
             cls.html_text = fh.read()
         cls.esc_src = _extract_js_function(cls.html_text, "esc")
+        cls.fmtdur_src = _extract_js_function(cls.html_text, "fmtDur")
         cls.ago_src = _extract_js_function(cls.html_text, "ago")
         cls.draw_src = _extract_js_function(cls.html_text, "drawPresLedger")
 
     def _run_draw_pres_ledger(self, ins_payload, now_ms):
         script = "\n".join(
             [
+                "var _LAST_FETCH = {};",
                 "var elems = { presLedger: { innerHTML: '' }, presLedgerMeta: { textContent: '' } };",
                 "function $(id) { return elems[id] || null; }",
                 f"var NOW = {json.dumps(now_ms)};",
                 f"var window = {{ INS: {json.dumps(ins_payload)} }};",
                 self.esc_src,
+                self.fmtdur_src,
                 self.ago_src,
                 self.draw_src,
                 "drawPresLedger();",

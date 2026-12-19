@@ -1,0 +1,475 @@
+"""Tests for isolated userspace libusb RTL-SDR lab spike (deck/lab/rtl_sdr)."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from deck.lab.rtl_sdr import STATE_STANDBY
+from deck.lab.rtl_sdr.capture import (
+    RtlCaptureRunner,
+    build_capture_command,
+    compute_backoff_delay,
+    parse_adsb1090_avr_line,
+    parse_ism433_line,
+)
+from deck.lab.rtl_sdr.gates import evaluate_all_gates
+from deck.lab.rtl_sdr.probe import parse_rtl_test_output, run_probe
+from deck.lab.rtl_sdr.soak import run_soak
+from deck.lab.rtl_sdr.usb_env import (
+    USB_DESC_STRUCT_FMT,
+    discover_rtl_devices,
+    inspect_dev_bus_usb,
+    inspect_otg_vbus_power,
+    inspect_sysfs_usb,
+    parse_usb_device_descriptor,
+)
+
+LAB_DIR = REPO_ROOT / "deck" / "lab" / "rtl_sdr"
+
+
+def _make_usb_descriptor(vid: int, pid: int) -> bytes:
+    return struct.pack(
+        USB_DESC_STRUCT_FMT,
+        18,      # bLength
+        0x01,    # bDescriptorType (DEVICE)
+        0x0200,  # bcdUSB (2.00)
+        0x00,    # bDeviceClass
+        0x00,    # bDeviceSubClass
+        0x00,    # bDeviceProtocol
+        64,      # bMaxPacketSize0
+        vid,     # idVendor
+        pid,     # idProduct
+        0x0100,  # bcdDevice
+        1,       # iManufacturer
+        2,       # iProduct
+        3,       # iSerialNumber
+        1,       # bNumConfigurations
+    )
+
+
+def _create_fake_usbfs_rtl(tmp_path: Path, bus: int = 1, dev: int = 2, mode: int = 0o600) -> Path:
+    usbfs = tmp_path / "dev_bus_usb"
+    node = usbfs / f"{bus:03d}" / f"{dev:03d}"
+    node.parent.mkdir(parents=True, exist_ok=True)
+    node.write_bytes(_make_usb_descriptor(0x0BDA, 0x2838))
+    os.chmod(node, mode)
+    return usbfs
+
+
+def _create_fake_sysfs_rtl(tmp_path: Path, bus: int = 1, dev: int = 2) -> Path:
+    sysfs = tmp_path / "sys_usb"
+    d = sysfs / f"{bus}-1"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "idVendor").write_text("0bda\n")
+    (d / "idProduct").write_text("2838\n")
+    (d / "busnum").write_text(f"{bus}\n")
+    (d / "devnum").write_text(f"{dev}\n")
+    (d / "bMaxPower").write_text("500mA\n")
+    (d / "product").write_text("RTL2838UHIDIR\n")
+    (d / "manufacturer").write_text("Realtek\n")
+    (d / "speed").write_text("480\n")
+    return sysfs
+
+
+def _write_exec_script(path: Path, body: str) -> Path:
+    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    os.chmod(path, 0o700)
+    return path
+
+
+class TestUsbEnv:
+    def test_parse_usb_descriptor_and_chroot_without_sysfs(self, tmp_path: Path) -> None:
+        raw = _make_usb_descriptor(0x0BDA, 0x2838)
+        desc = parse_usb_device_descriptor(raw)
+        assert desc is not None
+        assert desc["vid"] == "0bda"
+        assert desc["pid"] == "2838"
+
+        # Simulate chroot where /dev/bus/usb is bind-mounted (boot/99-deck.sh:L194)
+        # while /sys/bus/usb/devices is absent.
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=4, mode=0o600)
+        missing_sysfs = tmp_path / "no_sysfs"
+
+        devices, checks = discover_rtl_devices(
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(missing_sysfs),
+            use_libusb=False,
+        )
+        assert checks["sysfs_usb"]["visible"] is False
+        assert checks["dev_bus_usb"]["rw_nodes"] == 1
+        assert len(devices) == 1
+        assert devices[0]["vid_pid"] == "0bda:2838"
+        assert devices[0]["devnode_readable"] is True
+        assert devices[0]["devnode_writable"] is True
+
+    def test_sysfs_scan_and_vbus_ignores_input_current_max(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=3)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=3)
+        sys_res = inspect_sysfs_usb(sys_usb_root=str(sysfs), dev_bus_usb_root=str(usbfs))
+        assert sys_res["visible"] is True
+        assert len(sys_res["rtl_devices"]) == 1
+        assert sys_res["rtl_devices"][0]["bmax_power"] == "500mA"
+
+        ps_root = tmp_path / "power_supply"
+        usb_ps = ps_root / "usb"
+        usb_ps.mkdir(parents=True)
+        (usb_ps / "input_current_max").write_text("1000000\n")
+        (usb_ps / "voltage_now").write_text("5000000\n")
+        (usb_ps / "usb_otg").write_text("1\n")
+
+        vbus = inspect_otg_vbus_power(
+            power_mode="powered-y-cable",
+            power_supply_root=str(ps_root),
+            rtl_devices=sys_res["rtl_devices"],
+            check_dmesg=False,
+        )
+        assert vbus["power_mode"] == "powered-y-cable"
+        assert vbus["otg_sysfs_active"] is True
+        assert "input_current_max" not in vbus["supplies"]["usb"]
+        assert "input_current_max" in vbus["caution"]
+
+
+class TestProbe:
+    def test_parse_rtl_test_healthy_and_faulty(self) -> None:
+        healthy = (
+            "Found 1 device(s):\n"
+            "  0:  Realtek, RTL2838UHIDIR, SN: 00000001\n"
+            "Using device 0: Generic RTL2832U OEM\n"
+            "Found Rafael Micro R820T tuner\n"
+            "Supported gain values (29): 0.0 0.9 1.4 2.7 3.7\n"
+            "Sampling at 2048000 S/s.\n"
+            "real sample rate: 2048012 current PPM: 6 cumulative PPM: 5\n"
+        )
+        m = parse_rtl_test_output(healthy, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m["tuner"] == "Rafael Micro R820T"
+        assert m["ppm_offset"] == 5.0
+        assert m["total_lost_bytes"] == 0
+        assert m["fatal_usb_errors"] == []
+
+        faulty = (
+            "Found 1 device(s):\n"
+            "Using device 0: Generic RTL2832U OEM\n"
+            "Found Rafael Micro R820T tuner\n"
+            "lost at least 131072 bytes\n"
+            "cb transfer status: 5, canceling...\n"
+            "LIBUSB_ERROR_NO_DEVICE\n"
+        )
+        m2 = parse_rtl_test_output(faulty, requested_sample_rate=2048000, elapsed_sec=5.0)
+        assert m2["total_lost_bytes"] == 131072
+        assert len(m2["fatal_usb_errors"]) >= 2
+
+    def test_probe_no_dongle_reports_standby(self, tmp_path: Path) -> None:
+        empty_usbfs = tmp_path / "empty_usbfs"
+        empty_usbfs.mkdir()
+        out_dir = tmp_path / "out"
+        report = run_probe(
+            power_mode="direct-otg",
+            duration_sec=1.0,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(empty_usbfs),
+            sys_usb_root=str(tmp_path / "empty_sysfs"),
+            power_supply_root=str(tmp_path / "empty_ps"),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report["overall_status"] == STATE_STANDBY
+        assert report["rtl_devices"] == []
+        assert (out_dir / "latest_probe.json").is_file()
+
+    def test_probe_with_stub_rtl_test_passes(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_test.py",
+            """
+import signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Supported gain values (29): 0.0 0.9 1.4", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.05)
+print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
+""",
+        )
+        out_dir = tmp_path / "out"
+        report = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(stub),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report["overall_status"] == "PASS"
+        assert report["checks"]["rtl_test"]["status"] == "PASS"
+        assert report["checks"]["rtl_test"]["metrics"]["tuner"] == "Rafael Micro R820T"
+        assert report["checks"]["rtl_test"]["metrics"]["ppm_offset"] == 4.0
+        assert report["checks"]["otg_vbus"]["status"] == "PASS"
+
+    def test_probe_permission_denied_fails_closed(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o400)  # read-only, not writable
+        out_dir = tmp_path / "out"
+        report = run_probe(
+            power_mode="direct-otg",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            power_supply_root=str(tmp_path / "no_ps"),
+            use_libusb=False,
+            check_dmesg=False,
+        )
+        assert report["overall_status"] == "FAIL"
+        assert report["checks"]["dev_bus_usb_permissions"]["status"] == "FAIL"
+
+
+class TestCapture:
+    def test_parsers_and_offline_commands(self) -> None:
+        ism_line = '{"time":"2026-12-17 12:00:00","model":"Acurite-Tower","id":1234,"channel":"A","temperature_C":21.5,"rssi":-12.3}'
+        ism = parse_ism433_line(ism_line)
+        assert ism is not None
+        assert ism["mode"] == "ism433"
+        assert ism["source"] == "rtl_433"
+        assert ism["model"] == "Acurite-Tower"
+        assert parse_ism433_line("not json") is None
+
+        # Valid 112-bit DF17 ADS-B Extended Squitter AVR line
+        avr_line = "*8D4840D6202CC371C32CE0576098;"
+        adsb = parse_adsb1090_avr_line(avr_line)
+        assert adsb is not None
+        assert adsb["mode"] == "adsb1090"
+        assert adsb["df"] == 17
+        assert adsb["icao"] == "4840D6"
+        assert adsb["bits"] == 112
+        assert parse_adsb1090_avr_line("garbage") is None
+
+        cmd_adsb = build_capture_command("adsb1090", "/usr/bin/dump1090")
+        assert "--net" not in cmd_adsb
+        assert "--raw" in cmd_adsb
+
+    def test_backoff_capped_exponential(self) -> None:
+        seq = [compute_backoff_delay(i, base_sec=2.0, cap_sec=10.0) for i in range(1, 6)]
+        assert seq == [2.0, 4.0, 8.0, 10.0, 10.0]
+
+    def test_capture_no_dongle_reports_standby_zero_frames(self, tmp_path: Path) -> None:
+        empty_usbfs = tmp_path / "empty_usbfs"
+        empty_usbfs.mkdir()
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            dev_bus_usb_root=str(empty_usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"] == "NO_DONGLE_ATTACHED"
+        assert res["frames_captured"] == 0
+        assert list(out_dir.glob("capture_*.jsonl")) == []
+        status = json.loads((out_dir / "status.json").read_text())
+        assert status["state"] == STATE_STANDBY
+        assert status["frames_captured"] == 0
+
+    def test_capture_ism433_and_self_healing_disconnect_backoff(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Stub emits one authentic JSON line then simulates USB disconnect via stderr + non-zero exit
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433.py",
+            """
+import sys
+print('{"time":"2026-12-17 12:00:01","model":"Oregon-THGR122N","id":42,"rssi":-9.5}', flush=True)
+print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=True)
+sys.exit(1)
+""",
+        )
+        out_dir = tmp_path / "out"
+        sleeps = []
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            backoff_base_sec=1.0,
+            backoff_cap_sec=3.0,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        res = runner.run(max_cycles=3)
+        assert res["state"] == STATE_STANDBY
+        assert res["disconnect_count"] == 3
+        assert res["frames_captured"] == 3
+        assert res["backoff_history"] == [1.0, 2.0, 3.0]
+        assert sleeps == [1.0, 2.0]
+
+        # Disconnect events logged separately from RF frame JSONL
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text().splitlines()]
+        assert len(events) == 3
+        assert all(e["event"] == "usb_disconnect" for e in events)
+
+        capture_files = list(out_dir.glob("capture_ism433_*.jsonl"))
+        assert len(capture_files) >= 1
+
+    def test_capture_rss_ceiling_blocks_launch(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(tmp_path / "fake_dump1090.py", "print('*8D4840D6202CC371C32CE0576098;')\n")
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="adsb1090",
+            out_dir=out_dir,
+            binary=str(stub),
+            rss_ceiling_mb=340.0,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+            rss_fn=lambda _pids: {"total_rss_mb": 345.0},
+        )
+        res = runner.run(once=True)
+        assert res["state"] == STATE_STANDBY
+        assert res["reason"].startswith("RSS_BUDGET_EXCEEDED")
+        assert res["frames_captured"] == 0
+
+
+class TestSoakAndGates:
+    def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        # Initially all pending -> Gate 4 blocked
+        res0 = evaluate_all_gates(out_dir)
+        assert res0["graduation_ready"] is False
+        assert res0["gates"][3]["status"] == "BLOCKED"
+
+        # Write passing Gate 1 (>= 60s), Gate 2 (>= 1 real frame), Gate 3 (20m soak < 350 MB, 0 OOM)
+        (out_dir / "latest_probe.json").write_text(
+            json.dumps({
+                "overall_status": "PASS",
+                "power_mode": "powered-y-cable",
+                "checks": {
+                    "dev_bus_usb_permissions": {"status": "PASS"},
+                    "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                    "rtl_test": {
+                        "status": "PASS",
+                        "elapsed_sec": 62.5,
+                        "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
+                    },
+                },
+            })
+        )
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl").write_text(
+            json.dumps({
+                "ts": "2026-12-17T00:00:05Z",
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "df": 17,
+                "icao": "4840D6",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",
+            }) + "\n"
+        )
+        soak_report = run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: {
+                "ts": "2026-12-17T00:00:00Z",
+                "production_rss_mb": 110.0,
+                "lab_rss_mb": 22.0,
+                "total_rss_mb": 132.0,
+                "mem_available_mb": 2200.0,
+                "process_count": 6,
+            },
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _s: None,
+        )
+        assert soak_report["status"] == "PASS"
+
+        res1 = evaluate_all_gates(out_dir)
+        assert res1["graduation_ready"] is True
+        assert [g["status"] for g in res1["gates"]] == ["PASS", "PASS", "PASS", "READY"]
+
+    def test_gate1_rejects_short_probe_and_gate3_rejects_rss_breach(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        (out_dir / "latest_probe.json").write_text(
+            json.dumps({
+                "overall_status": "PASS",
+                "power_mode": "direct-otg",
+                "checks": {
+                    "dev_bus_usb_permissions": {"status": "PASS"},
+                    "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+                    "rtl_test": {"status": "PASS", "elapsed_sec": 15.0, "metrics": {}},
+                },
+            })
+        )
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps({
+                "status": "FAIL",
+                "peak_total_rss_mb": 362.0,
+                "duration_nominal_sec": 1200.0,
+                "new_oom_events": [],
+            })
+        )
+        res = evaluate_all_gates(out_dir)
+        assert res["graduation_ready"] is False
+        assert res["gates"][0]["status"] == "FAIL"
+        assert res["gates"][2]["status"] == "FAIL"
+        assert res["gates"][3]["status"] == "BLOCKED"
+
+
+class TestIsolationAndDirectCli:
+    def test_production_supervisors_untouched(self) -> None:
+        watchdog = (REPO_ROOT / "deck" / "deck_watchdog.sh").read_text(encoding="utf-8")
+        boot_sh = (REPO_ROOT / "boot" / "99-deck.sh").read_text(encoding="utf-8")
+        assert "rtl_sdr" not in watchdog
+        assert "deck/lab" not in watchdog
+        assert "rtl_sdr" not in boot_sh
+
+    def test_direct_script_execution_chroot_style(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "cli_out"
+        for script_args in (
+            [str(LAB_DIR / "probe.py"), "--out-dir", str(out_dir)],
+            [str(LAB_DIR / "capture.py"), "--mode", "ism433", "--once", "--out-dir", str(out_dir)],
+            [str(LAB_DIR / "capture.py"), "--mode", "adsb1090", "--once", "--out-dir", str(out_dir)],
+        ):
+            proc = subprocess.run(
+                [sys.executable, *script_args],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode == 0, f"{script_args} failed: {proc.stderr}"
+
+        # gates.py returns exit code 1 while graduation gates are not yet passed
+        proc_gates = subprocess.run(
+            [sys.executable, str(LAB_DIR / "gates.py"), "--out-dir", str(out_dir)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc_gates.returncode == 1
+        assert "BLOCKED" in proc_gates.stdout

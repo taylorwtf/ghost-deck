@@ -71,135 +71,69 @@ TYPES_FOR_IP_TRAFFIC_LOGGING = [
 ]
 
 
+LOG_TYPE_NAMES = {
+    0x1: '1X',
+    0x4: 'WCDMA',
+    0x5: 'GSM',
+    0x6: 'LBS',
+    0x7: 'UMTS',
+    0x8: 'TDMA',
+    0xA: 'DTV',
+    0xB: 'APPS/LTE/WIMAX',
+    0xC: 'DSP',
+    0xD: 'TDSCDMA',
+    0xF: 'TOOLS',
+}
+
+
+def build_log_mask(log_type, num_bits, allowed_codes=None, bit_value=1):
+    """
+    Build a Qualcomm Diag log bitmask for a single equipment ID (log_type).
+
+    :param log_type: 4-bit equipment ID (0x0..0xF).
+    :param num_bits: Highest valid item count reported by the baseband.
+    :param allowed_codes: Iterable of 16-bit log codes to enable, or None for
+        unrestricted logging (all bits set when bit_value=1).
+    :param bit_value: 1 to enable matching bits, 0 to produce an all-zero mask.
+    """
+    num_bytes = (num_bits + 7) // 8
+    if not bit_value or num_bits <= 0:
+        return bytes(num_bytes)
+
+    if allowed_codes is None:
+        full_bytes, rem_bits = divmod(num_bits, 8)
+        mask = bytearray(b'\xff' * full_bytes)
+        if rem_bits:
+            mask.append((1 << rem_bits) - 1)
+        return bytes(mask)
+
+    mask = bytearray(num_bytes)
+    for code in allowed_codes:
+        if (code >> 12) == log_type:
+            bit_idx = code & 0x0FFF
+            if bit_idx < num_bits:
+                mask[bit_idx >> 3] |= 1 << (bit_idx & 7)
+    return bytes(mask)
+
+
 class EnableLogMixin:
+    # When None, the module requests unrestricted logging across all supported
+    # equipment IDs. Subclasses may override this with an iterable of 16-bit
+    # log codes to restrict their requested mask.
+    limit_registered_logs = None
+
     def on_init(self):
-
-        self.log_type_to_mask_bitsize = {}
-
-        # Send the message for receiving the highest valid log code for
-        # each existing log type (see defintions above).
-
-        opcode, payload = self.diag_input.send_recv(
-            DIAG_LOG_CONFIG_F, pack('<3xI', LOG_CONFIG_RETRIEVE_ID_RANGES_OP)
-        )
-
-        header_spec = '<3xII'
-        operation, status = unpack_from(header_spec, payload)
-
-        assert operation == LOG_CONFIG_RETRIEVE_ID_RANGES_OP
-
-        if status != LOG_CONFIG_SUCCESS_S:
-            warning(
-                'Warning: log operation %d resulted in status %d'
-                % (operation, status)
-            )
-
-        log_masks = unpack_from('<16I', payload, calcsize(header_spec))
-
-        # Iterate on information contained in the packet for each log type
-
-        log_types = {
-            0x1: '1X',
-            0x4: 'WCDMA',
-            0x5: 'GSM',
-            0x6: 'LBS',
-            0x7: 'UMTS',
-            0x8: 'TDMA',
-            0xA: 'DTV',
-            0xB: 'APPS/LTE/WIMAX',
-            0xC: 'DSP',
-            0xD: 'TDSCDMA',
-            0xF: 'TOOLS',
-        }
-
-        information_string = 'Enabled logging for: '
-
-        for log_type, log_mask_bitsize in enumerate(log_masks):
-            # Register logging for each supported log type
-
-            if log_mask_bitsize:
-                self.log_type_to_mask_bitsize[log_type] = log_mask_bitsize
-
-                log_mask = self._fill_log_mask(log_type, log_mask_bitsize)
-
-                opcode, payload = self.diag_input.send_recv(
-                    DIAG_LOG_CONFIG_F,
-                    pack(
-                        '<3xIII',
-                        LOG_CONFIG_SET_MASK_OP,
-                        log_type,
-                        log_mask_bitsize,
-                    )
-                    + log_mask,
-                )
-
-                operation, status = unpack_from(header_spec, payload)
-
-                assert operation == LOG_CONFIG_SET_MASK_OP
-
-                if status != LOG_CONFIG_SUCCESS_S:
-                    warning(
-                        'Warning: log operation %d resulted in status %d'
-                        % (operation, status)
-                    )
-
-                information_string += '%s (%d), ' % (
-                    log_types.get(log_type, 'UNKNOWN'),
-                    log_type,
-                )
-
-        info(information_string.strip(', '))
+        # Log mask configuration is owned centrally by BaseInput.
+        pass
 
     def _fill_log_mask(self, log_type, num_bits, bit_value=1):
-
-        log_mask = b''
-
-        current_byte = 0
-        num_bits_written = 0
-
-        for i in range(num_bits):
-            enable_this_log_type = True
-
-            # limit_registered_logs: When set by a module inheriting this
-            # class, this attribute may instruct to limit the logs to register
-            # interest for a restricted set of log codes, in order to limit the
-            # bulk of data sent from the device to the Diag client.
-
-            if (
-                hasattr(self, 'limit_registered_logs')
-                and ((log_type << 12) | i) not in self.limit_registered_logs
-            ):
-                enable_this_log_type = False
-
-            current_byte |= (
-                bit_value & enable_this_log_type
-            ) << num_bits_written
-            num_bits_written += 1
-
-            if num_bits_written == 8 or i == num_bits - 1:
-                log_mask += bytes([current_byte])
-
-                current_byte = 0
-                num_bits_written = 0
-
-        return log_mask
+        return build_log_mask(
+            log_type,
+            num_bits,
+            allowed_codes=getattr(self, 'limit_registered_logs', None),
+            bit_value=bit_value,
+        )
 
     def on_deinit(self):
-
-        for log_type, log_mask_bitsize in getattr(
-            self, 'log_type_to_mask_bitsize', {}
-        ).items():
-            log_mask = self._fill_log_mask(
-                log_type, log_mask_bitsize, bit_value=0
-            )
-
-            self.diag_input.send_recv(
-                DIAG_LOG_CONFIG_F,
-                pack(
-                    '<3xIII',
-                    LOG_CONFIG_SET_MASK_OP,
-                    log_type,
-                    log_mask_bitsize,
-                )
-                + log_mask,
-            )
+        # Log mask teardown/recomputation is owned centrally by BaseInput.
+        pass
