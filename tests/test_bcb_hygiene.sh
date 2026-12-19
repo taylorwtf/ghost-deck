@@ -133,6 +133,9 @@ BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
 # shellcheck source=../boot/bcb_hygiene.sh
 . "$REPO_ROOT/boot/bcb_hygiene.sh"
 
+assert_eq "default BCB_EXPECTED_UID is 0" "$BCB_EXPECTED_UID" "0"
+assert_eq "default BCB_MISC_EXPECTED_UIDS is '0 1000'" "$BCB_MISC_EXPECTED_UIDS" "0 1000"
+
 # Shared trusted log + kmsg files for tests
 LOG_DIR_TEST="$TMPDIR_ROOT/logs"
 mkdir -p "$LOG_DIR_TEST"
@@ -156,6 +159,7 @@ reset_env() {
   BCB_LOG_FILE="$TEST_LOG"
   BCB_KMSG_PATH="$TEST_KMSG"
   BCB_EXPECTED_UID="$CURRENT_UID"
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID"
   BCB_MIN_PART_BYTES=2048
   BCB_MAX_PART_BYTES=8388608
   BCB_BOOT_TIMEOUT_SECS=2
@@ -307,9 +311,109 @@ if [ "$CURRENT_UID" != "0" ]; then
   make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
   ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
   BCB_EXPECTED_UID=0
-  assert_fail "non-root misc target rejected under default uid 0" bcb_hygiene_run
+  BCB_MISC_EXPECTED_UIDS="0"
+  assert_fail "non-root misc target rejected under explicit uid 0 allowlist" bcb_hygiene_run
   assert_contains "uid mismatch error mentions expected 0" "$BCB_ERR" "expected 0"
 fi
+
+# ============================================================================
+# 6b. Decoupled misc UID allowlist (BCB_MISC_EXPECTED_UIDS) vs backup dir UID
+# ============================================================================
+assert_pass "bcb_uid_in_list accepts 0 in '0 1000'" bcb_uid_in_list "0" "0 1000"
+assert_pass "bcb_uid_in_list accepts 1000 in '0 1000'" bcb_uid_in_list "1000" "0 1000"
+assert_fail "bcb_uid_in_list rejects unlisted uid 2000" bcb_uid_in_list "2000" "0 1000"
+assert_fail "bcb_uid_in_list rejects empty allowlist" bcb_uid_in_list "0" ""
+assert_fail "bcb_uid_in_list rejects whitespace-only allowlist" bcb_uid_in_list "0" "   "
+assert_fail "bcb_uid_in_list rejects non-numeric allowlist" bcb_uid_in_list "0" "root"
+assert_fail "bcb_uid_in_list rejects mixed non-numeric allowlist" bcb_uid_in_list "0" "0 root"
+assert_fail "bcb_uid_in_list rejects glob character in allowlist" bcb_uid_in_list "0" "0 *"
+
+REAL_STAT=$(PATH="$ORIG_PATH" command -v stat)
+
+make_uid_stat_shim() {
+  _shim_dir="$1"
+  _misc_path="$2"
+  _misc_uid="$3"
+  _backup_path="$4"
+  _backup_uid="$5"
+  mkdir -p "$_shim_dir"
+  cat > "$_shim_dir/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$_misc_path") printf '%s\n' "$_misc_uid"; exit 0 ;;
+    "$_backup_path"|"$_backup_path"/*|"$LOG_DIR_TEST"|"$TEST_LOG") printf '%s\n' "$_backup_uid"; exit 0 ;;
+  esac
+fi
+if [ "\$1" = "-f" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$_misc_path") printf '%s\n' "$_misc_uid"; exit 0 ;;
+    "$_backup_path"|"$_backup_path"/*|"$LOG_DIR_TEST"|"$TEST_LOG") printf '%s\n' "$_backup_uid"; exit 0 ;;
+  esac
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+  chmod 755 "$_shim_dir/stat"
+}
+
+# uid 1000 misc target with uid 0 backup directory succeeds under defaults
+reset_env "case_misc_uid1000_backup_uid0"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_TAIL=$(hash_tail_from_2048 "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "1000" "$BCB_BACKUP_DIR" "0"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_pass "uid 1000 misc target with uid 0 backup dir clears under default allowlist" bcb_hygiene_run
+PATH="$MOCK_BIN:$ORIG_PATH"
+AFTER_HDR=$(dd if="$CASE_DIR/misc.img" bs=2048 count=1 2>/dev/null | sha256sum | awk '{print $1}')
+assert_eq "uid 1000 misc target first 2048 bytes are zeroed" "$AFTER_HDR" "$BCB_ZERO2048_SHA256"
+assert_eq "uid 1000 misc target preserves tail bytes" "$(hash_tail_from_2048 "$CASE_DIR/misc.img")" "$BEFORE_TAIL"
+
+# Unlisted misc UID (2000) fails closed with zero writes
+reset_env "case_misc_uid_unlisted"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "2000" "$BCB_BACKUP_DIR" "0"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_fail "unlisted misc uid 2000 fails closed" bcb_hygiene_run
+assert_contains "unlisted misc uid error mentions expected 0 1000" "$BCB_ERR" "expected 0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+assert_eq "unlisted misc uid makes zero writes" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
+assert_eq "unlisted misc uid creates no backup" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+# Empty, whitespace-only, and non-numeric allowlists fail closed with zero writes
+for _bad_label_list in "empty:" "spaces:   " "non_numeric:root" "mixed:0 root"; do
+  _bad_label="${_bad_label_list%%:*}"
+  _bad_list="${_bad_label_list#*:}"
+  reset_env "case_misc_allowlist_${_bad_label}"
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+  ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+  BCB_MISC_EXPECTED_UIDS="$_bad_list"
+  assert_fail "allowlist '${_bad_label}' fails closed" bcb_hygiene_run
+  assert_eq "allowlist '${_bad_label}' makes zero writes" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
+  assert_eq "allowlist '${_bad_label}' creates no backup" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+done
+
+# uid 1000 backup directory is still rejected under strict BCB_EXPECTED_UID=0
+reset_env "case_backup_uid1000_rejected"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "1000" "$BCB_BACKUP_DIR" "1000"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_fail "uid 1000 backup directory is rejected despite misc allowlist" bcb_hygiene_run
+assert_contains "uid 1000 backup dir rejection mentions untrusted backup directory" "$BCB_ERR" "untrusted backup directory"
+assert_contains "uid 1000 backup dir rejection mentions expected 0" "$BCB_ERR" "expected 0"
+PATH="$MOCK_BIN:$ORIG_PATH"
+assert_eq "uid 1000 backup dir rejection makes zero writes to misc" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
 
 reset_env "case_disagreeing_byname"
 make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
@@ -423,7 +527,7 @@ assert_fail "99-deck.sh run_bcb_hygiene_once refuses symlinked helper" run_bcb_h
 # Trusted helper executes end-to-end when invoked by 99-deck.sh
 BCB_HELPER="$TRUSTED_HELPER_DIR/bcb_hygiene.sh"
 export BCB_MISC_LINK BCB_MISC_ALT_LINK BCB_BACKUP_DIR BCB_LOG_FILE BCB_KMSG_PATH
-export BCB_EXPECTED_UID BCB_MIN_PART_BYTES BCB_MAX_PART_BYTES
+export BCB_EXPECTED_UID BCB_MISC_EXPECTED_UIDS BCB_MIN_PART_BYTES BCB_MAX_PART_BYTES
 export BCB_BOOT_TIMEOUT_SECS BCB_BOOT_POLL_SECS BCB_ALLOW_REGULAR_FILE_FOR_TEST
 export BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
 unset BCB_HYGIENE_LIB_ONLY
