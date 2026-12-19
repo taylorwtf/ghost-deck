@@ -2004,7 +2004,6 @@ export class MapCore {
       sw.className = "sw";
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
-      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
       inp.value = r.name == null ? "" : String(r.name);
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
