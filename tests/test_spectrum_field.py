@@ -363,11 +363,17 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
             any(1700 <= t < 2380 for t in ticks), "Expected mid-band LTE ticks in FT"
         )
 
-    def test_evt_toggle_rebuilds_field(self):
+    def test_evt_toggle_decoupled_from_build_field(self):
         self.assertRegex(
+            self.field_js,
+            r'if\(k==="wifi"\|\|k==="lte"\)buildField\(\);',
+        )
+        self.assertNotRegex(
             self.field_js,
             r'if\(k==="wifi"\|\|k==="lte"\|\|k==="evt"\)buildField\(\);',
         )
+        self.assertIn("addEventListener(\"resize\",onFieldResize);", self.field_js)
+        self.assertIn("putImageData(FIMG_DATA,0,0)", self.field_js)
 
     def test_tmset_calls_start_field_loop(self):
         self.assertIn("startFieldLoop()", self.tm_js)
@@ -386,7 +392,7 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
             'function startFieldLoop(){if(VIEW==="field"&&F&&!document.hidden&&!FRAF){FOVL_FORCE=true;FRAF=requestAnimationFrame(fieldLoop);}}',
             self.field_js,
         )
-        self.assertNotIn("FIMG", self.field_js)
+        self.assertNotRegex(self.field_js, r"\bFIMG\b")
         self.assertNotIn("FIMG", self.tm_js)
         self.assertNotIn("drawImage", self.field_js)
         self.assertIn("Object.create(null)", self.field_js)
@@ -605,7 +611,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 opened = page.evaluate("window._opened[window._opened.length - 1]")
                 self.assertEqual(opened, expected_key)
 
-            # 3. Verify EVENTS toggle removes static magenta markers from FIMG and canvas
+            # 3. Verify EVENTS toggle removes static magenta markers from #fieldOvl
             evt_pt = page.evaluate(
                 """() => {
                     var e = F.evts[0];
@@ -615,7 +621,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             )
             px_on = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
@@ -635,12 +641,12 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.wait_for_timeout(120)
             px_off = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
             )
-            # Background #05070f = [5, 7, 15, 255]
+            # Transparent on #fieldOvl = [0, 0, 0, 0]
             self.assertLess(
                 px_off[0], 25, f"Expected event pixel removed when OFF, got {px_off}"
             )
@@ -656,7 +662,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.wait_for_timeout(120)
             px_restored = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
@@ -1110,7 +1116,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
 
             # 5. Narrow viewport (<1280px): #fieldOvl aligns pixel-for-pixel with #field
             page.set_viewport_size({"width": 800, "height": 1280})
-            page.wait_for_timeout(180)
+            page.wait_for_timeout(280)
             narrow = page.evaluate(
                 """() => {
                     var c = document.getElementById('field');
@@ -1133,6 +1139,121 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertLessEqual(narrow["dy"], 0.5)
             self.assertLessEqual(narrow["dw"], 0.5)
             self.assertLessEqual(narrow["dh"], 0.5)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_imagedata_reuse_zero_fillrect_evt_decouple_and_debounced_resize(self):
+        field_data = _make_mock_field()
+        page, errors = self._open_field_page(field_data)
+        try:
+            # 1. Zero fillRect() calls, zero fColor() calls, and zero canvas/ImageData
+            #    reallocations when rebuilding with unchanged FW and FH.
+            rebuild_audit = page.evaluate(
+                """() => {
+                    var fillRectCalls = 0;
+                    var fColorCalls = 0;
+                    var createCanvasCalls = 0;
+                    var createImageDataCalls = 0;
+                    var putImageDataCalls = 0;
+                    var prevData = FIMG_DATA;
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var origCreateImageData = CanvasRenderingContext2D.prototype.createImageData;
+                    var origPutImageData = CanvasRenderingContext2D.prototype.putImageData;
+                    var origCreateEl = document.createElement;
+                    var origFColor = window.fColor;
+                    CanvasRenderingContext2D.prototype.fillRect = function() {
+                        fillRectCalls++;
+                        return origFillRect.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.createImageData = function() {
+                        createImageDataCalls++;
+                        return origCreateImageData.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.putImageData = function() {
+                        putImageDataCalls++;
+                        return origPutImageData.apply(this, arguments);
+                    };
+                    document.createElement = function(tag) {
+                        if (String(tag).toLowerCase() === 'canvas') createCanvasCalls++;
+                        return origCreateEl.apply(this, arguments);
+                    };
+                    window.fColor = function() {
+                        fColorCalls++;
+                        return origFColor.apply(this, arguments);
+                    };
+                    try {
+                        buildField();
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        CanvasRenderingContext2D.prototype.createImageData = origCreateImageData;
+                        CanvasRenderingContext2D.prototype.putImageData = origPutImageData;
+                        document.createElement = origCreateEl;
+                        window.fColor = origFColor;
+                    }
+                    // Also verify fPack() matches Uint8ClampedArray RGBA bytes
+                    var testBuf = new ArrayBuffer(4);
+                    new Uint32Array(testBuf)[0] = fPack(12, 34, 56, 255);
+                    var bytes = Array.from(new Uint8ClampedArray(testBuf));
+                    return {
+                        fillRectCalls: fillRectCalls,
+                        fColorCalls: fColorCalls,
+                        createCanvasCalls: createCanvasCalls,
+                        createImageDataCalls: createImageDataCalls,
+                        putImageDataCalls: putImageDataCalls,
+                        hasFimg: typeof FIMG !== 'undefined',
+                        sameData: FIMG_DATA === prevData,
+                        packBytes: bytes
+                    };
+                }"""
+            )
+            self.assertEqual(rebuild_audit["fillRectCalls"], 0)
+            self.assertEqual(rebuild_audit["fColorCalls"], 0)
+            self.assertEqual(rebuild_audit["createCanvasCalls"], 0)
+            self.assertEqual(rebuild_audit["createImageDataCalls"], 0)
+            self.assertEqual(rebuild_audit["putImageDataCalls"], 2)
+            self.assertFalse(rebuild_audit["hasFimg"])
+            self.assertTrue(rebuild_audit["sameData"])
+            self.assertEqual(rebuild_audit["packBytes"], [12, 34, 56, 255])
+
+            # 2. Clicking EVENTS toggles FL.evt and updates canvas without calling buildField(),
+            #    while clicking WIFI still invokes buildField().
+            page.evaluate(
+                """() => {
+                    window._bfCalls = 0;
+                    var orig = window.buildField;
+                    window.buildField = function() {
+                        window._bfCalls++;
+                        return orig.apply(this, arguments);
+                    };
+                }"""
+            )
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("window._bfCalls"), 0)
+            self.assertEqual(page.evaluate("FL.evt"), 0)
+
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("window._bfCalls"), 0)
+            self.assertEqual(page.evaluate("FL.evt"), 1)
+
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(50)
+            self.assertEqual(page.evaluate("window._bfCalls"), 1)
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(50)
+            self.assertEqual(page.evaluate("window._bfCalls"), 2)
+
+            # 3. Firing 5 rapid viewport resizes invokes buildField() once after 150ms debounce.
+            page.evaluate("window._bfCalls = 0;")
+            for w, h in [(1800, 1100), (1700, 1050), (1600, 1000), (1500, 950), (1440, 900)]:
+                page.set_viewport_size({"width": w, "height": h})
+                page.wait_for_timeout(20)
+            page.wait_for_timeout(300)
+            self.assertEqual(page.evaluate("window._bfCalls"), 1)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
