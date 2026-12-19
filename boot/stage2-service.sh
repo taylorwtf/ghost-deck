@@ -40,9 +40,11 @@ case "$STAGE2_RETRY_BACKOFF_MAX" in
 esac
 
 stage2_kmsg_log() {
-  _msg="$1"
-  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  _s2km_msg="$1"
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_s2km_msg" >> "$KMSG" 2>/dev/null || true
+    fi
   fi
   return 0
 }
@@ -101,9 +103,9 @@ rotate_log() {
 }
 
 stage2_log() {
-  _msg="$1"
-  stage2_kmsg_log "[STAGE2] $_msg"
-  printf '%s\n' "$_msg"
+  _s2l_msg="$1"
+  stage2_kmsg_log "[STAGE2] $_s2l_msg"
+  printf '%s\n' "$_s2l_msg"
 }
 
 _s2_log() {
@@ -168,6 +170,82 @@ _s2_verify_trusted_dir() {
     TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
     return 1
   fi
+
+  return 0
+}
+
+_s2_verify_dir_ancestors() {
+  _s2va_dir="$1"
+  _s2va_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_s2va_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+
+  _s2va_cur="$_s2va_dir"
+  while [ "$_s2va_cur" != "/" ]; do
+    case "$_s2va_cur" in
+      */) _s2va_cur="${_s2va_cur%/}" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$_s2va_cur" ] || _s2va_cur="/"
+
+  _s2va_nearest=""
+  while :; do
+    if [ -L "$_s2va_cur" ]; then
+      TRUST_ERR="ancestor $_s2va_cur is a symlink"
+      return 1
+    fi
+    if [ -z "$_s2va_nearest" ] && [ -e "$_s2va_cur" ]; then
+      _s2va_nearest="$_s2va_cur"
+    fi
+    _s2va_parent=$(dirname "$_s2va_cur")
+    if [ "$_s2va_parent" = "$_s2va_cur" ]; then
+      break
+    fi
+    _s2va_cur="$_s2va_parent"
+  done
+
+  if [ -z "$_s2va_nearest" ]; then
+    TRUST_ERR="no existing ancestor for directory $_s2va_dir"
+    return 1
+  fi
+
+  _s2_verify_trusted_dir "$_s2va_nearest" "$_s2va_uid"
+}
+
+_s2_verify_rel_no_symlink() {
+  _s2vr_base="$1"
+  _s2vr_rel="$2"
+  TRUST_ERR=""
+
+  if [ -z "$_s2vr_base" ] || [ -z "$_s2vr_rel" ]; then
+    TRUST_ERR="empty mount target path"
+    return 1
+  fi
+
+  _s2vr_cur="${_s2vr_base%/}"
+  _s2vr_rest="$_s2vr_rel"
+  while [ -n "$_s2vr_rest" ]; do
+    _s2vr_part="${_s2vr_rest%%/*}"
+    case "$_s2vr_rest" in
+      */*) _s2vr_rest="${_s2vr_rest#*/}" ;;
+      *) _s2vr_rest="" ;;
+    esac
+    [ -n "$_s2vr_part" ] || continue
+    _s2vr_cur="$_s2vr_cur/$_s2vr_part"
+    if [ -L "$_s2vr_cur" ]; then
+      TRUST_ERR="mount target component $_s2vr_cur is a symlink"
+      return 1
+    fi
+    if [ -e "$_s2vr_cur" ] && [ ! -d "$_s2vr_cur" ]; then
+      TRUST_ERR="mount target component $_s2vr_cur is not a directory"
+      return 1
+    fi
+  done
 
   return 0
 }
@@ -260,36 +338,16 @@ _s2_write_health() {
   fi
 
   _s2h_dir=$(dirname "$_s2h_file")
+  if ! _s2_verify_dir_ancestors "$_s2h_dir" "$_s2h_uid"; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): $TRUST_ERR"
+    return 1
+  fi
   if [ ! -e "$_s2h_dir" ] && [ ! -L "$_s2h_dir" ]; then
-    mkdir -p "$_s2h_dir" 2>/dev/null && chmod 700 "$_s2h_dir" 2>/dev/null || true
+    (umask 077 && mkdir -p "$_s2h_dir" 2>/dev/null && chmod 700 "$_s2h_dir" 2>/dev/null) || true
   fi
 
-  if [ -L "$_s2h_dir" ] || [ ! -d "$_s2h_dir" ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): untrusted parent directory $_s2h_dir"
-    return 1
-  fi
-
-  _s2h_duid=$(stat -c '%u' "$_s2h_dir" 2>/dev/null) || _s2h_duid=$(stat -f '%u' "$_s2h_dir" 2>/dev/null) || {
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent uid"
-    return 1
-  }
-  case "$_s2h_duid" in
-    ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent uid"; return 1 ;;
-  esac
-  if [ "$_s2h_duid" != "$_s2h_uid" ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): parent uid $_s2h_duid != $_s2h_uid"
-    return 1
-  fi
-
-  _s2h_dmode=$(stat -c '%a' "$_s2h_dir" 2>/dev/null) || _s2h_dmode=$(stat -f '%Lp' "$_s2h_dir" 2>/dev/null) || {
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent mode"
-    return 1
-  }
-  case "$_s2h_dmode" in
-    ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent mode"; return 1 ;;
-  esac
-  if [ $(( (0$_s2h_dmode) & 0022 )) -ne 0 ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
+  if ! _s2_verify_trusted_dir "$_s2h_dir" "$_s2h_uid"; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): $TRUST_ERR"
     return 1
   fi
 
@@ -377,15 +435,45 @@ _s2_launch_py() {
 
 stage2_main() {
   if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
-    if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
-      mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
+    _s2_log_uid="${BOOT_HEALTH_EXPECTED_UID:-0}"
+    if [ -n "${EDGE_CORE_DIR:-}" ] && [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
+      if _s2_verify_dir_ancestors "$EDGE_CORE_DIR" "$_s2_log_uid"; then
+        (umask 077 && mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null) || true
+      fi
     fi
 
-    if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
+    _s2_log_ok=0
+    _s2_log_err=""
+    if [ -z "${STAGE2_LOG:-}" ]; then
+      _s2_log_err="empty STAGE2_LOG path"
+    else
+      _s2_log_dir=$(dirname "$STAGE2_LOG")
+      if ! _s2_verify_dir_ancestors "$_s2_log_dir" "$_s2_log_uid"; then
+        _s2_log_err="$TRUST_ERR"
+      else
+        if [ ! -e "$_s2_log_dir" ] && [ ! -L "$_s2_log_dir" ]; then
+          (umask 077 && mkdir -p "$_s2_log_dir" 2>/dev/null && chmod 700 "$_s2_log_dir" 2>/dev/null) || true
+        fi
+        if ! _s2_verify_trusted_dir "$_s2_log_dir" "$_s2_log_uid"; then
+          _s2_log_err="$TRUST_ERR"
+        elif [ -L "$STAGE2_LOG" ]; then
+          _s2_log_err="log $STAGE2_LOG is a symlink"
+        elif [ -e "$STAGE2_LOG" ] && ! _s2_verify_trusted_file "$STAGE2_LOG" "$_s2_log_uid"; then
+          _s2_log_err="$TRUST_ERR"
+        elif ( umask 077 && : >> "$STAGE2_LOG" ) 2>/dev/null; then
+          _s2_log_ok=1
+        else
+          _s2_log_err="unable to open $STAGE2_LOG for append"
+        fi
+      fi
+    fi
+
+    if [ "$_s2_log_ok" -eq 1 ]; then
       rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS"
       exec >>"$STAGE2_LOG" 2>&1
     else
-      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare ${STAGE2_LOG:-<empty>} (${_s2_log_err:-untrusted}); logging to kmsg/stderr only"
+      printf '[STAGE2] WARNING: unable to prepare %s (%s); logging to kmsg/stderr only\n' "${STAGE2_LOG:-<empty>}" "${_s2_log_err:-untrusted}" >&2
     fi
   fi
 
@@ -418,9 +506,43 @@ stage2_main() {
     fi
   fi
 
-  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
-    _s2_ch_trusted=0
-    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  if [ "$_s2_ch_trusted" -eq 1 ]; then
+    _s2_ch_prefix="${CH%/}/"
+    case "$WIFI_SOCKETS_DST" in
+      "${_s2_ch_prefix}"*)
+        _s2_wifi_rel="${WIFI_SOCKETS_DST#"$_s2_ch_prefix"}"
+        if ! _s2_verify_rel_no_symlink "$CH" "$_s2_wifi_rel"; then
+          _s2_ch_trusted=0
+        fi
+        ;;
+      *)
+        _s2_wcur="$WIFI_SOCKETS_DST"
+        while [ "$_s2_wcur" != "/" ]; do
+          case "$_s2_wcur" in
+            */) _s2_wcur="${_s2_wcur%/}" ;;
+            *) break ;;
+          esac
+        done
+        [ -n "$_s2_wcur" ] || _s2_wcur="/"
+        if [ -e "$_s2_wcur" ] && [ ! -d "$_s2_wcur" ]; then
+          _s2_ch_trusted=0
+          TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is not a directory"
+        else
+          while :; do
+            if [ -L "$_s2_wcur" ]; then
+              _s2_ch_trusted=0
+              TRUST_ERR="wifi sockets target component $_s2_wcur is a symlink"
+              break
+            fi
+            _s2_wpar=$(dirname "$_s2_wcur")
+            if [ "$_s2_wpar" = "$_s2_wcur" ]; then
+              break
+            fi
+            _s2_wcur="$_s2_wpar"
+          done
+        fi
+        ;;
+    esac
   fi
 
   if [ "$_s2_ch_trusted" -ne 1 ]; then

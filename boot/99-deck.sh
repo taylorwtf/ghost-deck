@@ -90,6 +90,86 @@ verify_trusted_dir() {
   return 0
 }
 
+# Verify no existing ancestor of a directory path is a symlink, and that the
+# nearest existing ancestor passes verify_trusted_dir.
+verify_dir_ancestors() {
+  _va_dir="$1"
+  _va_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_va_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+
+  _va_cur="$_va_dir"
+  while [ "$_va_cur" != "/" ]; do
+    case "$_va_cur" in
+      */) _va_cur="${_va_cur%/}" ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$_va_cur" ] || _va_cur="/"
+
+  _va_nearest=""
+  while :; do
+    if [ -L "$_va_cur" ]; then
+      TRUST_ERR="ancestor $_va_cur is a symlink"
+      return 1
+    fi
+    if [ -z "$_va_nearest" ] && [ -e "$_va_cur" ]; then
+      _va_nearest="$_va_cur"
+    fi
+    _va_parent=$(dirname "$_va_cur")
+    if [ "$_va_parent" = "$_va_cur" ]; then
+      break
+    fi
+    _va_cur="$_va_parent"
+  done
+
+  if [ -z "$_va_nearest" ]; then
+    TRUST_ERR="no existing ancestor for directory $_va_dir"
+    return 1
+  fi
+
+  verify_trusted_dir "$_va_nearest" "$_va_uid"
+}
+
+# Verify no intermediate or leaf component of a relative path under a base dir
+# is a symlink or a non-directory file.
+verify_rel_no_symlink() {
+  _vr_base="$1"
+  _vr_rel="$2"
+  TRUST_ERR=""
+
+  if [ -z "$_vr_base" ] || [ -z "$_vr_rel" ]; then
+    TRUST_ERR="empty mount target path"
+    return 1
+  fi
+
+  _vr_cur="${_vr_base%/}"
+  _vr_rest="$_vr_rel"
+  while [ -n "$_vr_rest" ]; do
+    _vr_part="${_vr_rest%%/*}"
+    case "$_vr_rest" in
+      */*) _vr_rest="${_vr_rest#*/}" ;;
+      *) _vr_rest="" ;;
+    esac
+    [ -n "$_vr_part" ] || continue
+    _vr_cur="$_vr_cur/$_vr_part"
+    if [ -L "$_vr_cur" ]; then
+      TRUST_ERR="mount target component $_vr_cur is a symlink"
+      return 1
+    fi
+    if [ -e "$_vr_cur" ] && [ ! -d "$_vr_cur" ]; then
+      TRUST_ERR="mount target component $_vr_cur is not a directory"
+      return 1
+    fi
+  done
+
+  return 0
+}
+
 verify_trusted_script() {
   _script="$1"
   _expected_uid="${2:-0}"
@@ -301,8 +381,12 @@ write_boot_health() {
   fi
 
   _bh_dir=$(dirname "$_bh_file")
+  if ! verify_dir_ancestors "$_bh_dir" "$_bh_uid"; then
+    kmsg_log "[BOOT] REFUSED boot_health ($_bh_file): $TRUST_ERR"
+    return 1
+  fi
   if [ ! -e "$_bh_dir" ] && [ ! -L "$_bh_dir" ]; then
-    mkdir -p "$_bh_dir" 2>/dev/null && chmod 700 "$_bh_dir" 2>/dev/null || true
+    (umask 077 && mkdir -p "$_bh_dir" 2>/dev/null && chmod 700 "$_bh_dir" 2>/dev/null) || true
   fi
 
   if ! verify_trusted_dir "$_bh_dir" "$_bh_uid"; then
@@ -562,6 +646,11 @@ prep() {
   verify_trusted_dir "$CH" 0 || return 1
 
   # 1. /proc (required)
+  if ! verify_rel_no_symlink "$CH" "proc"; then
+    MOUNT_ERR="refused mount target $CH/proc: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/proc"; then
     _prep_mkdir_err=$(mkdir -p "$CH/proc" 2>&1)
     _prep_mkdir_rc=$?
@@ -575,6 +664,11 @@ prep() {
   fi
 
   # 2. /dev bind mount (required)
+  if ! verify_rel_no_symlink "$CH" "dev"; then
+    MOUNT_ERR="refused mount target $CH/dev: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev" 2>&1)
     _prep_mkdir_rc=$?
@@ -588,6 +682,11 @@ prep() {
   fi
 
   # 3. /dev/pts (required; create mount point ONLY after /dev bind mount succeeds)
+  if ! verify_rel_no_symlink "$CH" "dev/pts"; then
+    MOUNT_ERR="refused mount target $CH/dev/pts: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev/pts"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev/pts" 2>&1)
     _prep_mkdir_rc=$?
@@ -601,7 +700,9 @@ prep() {
   fi
 
   # 4. Android Wi-Fi control sockets bind mount (optional)
-  if ! is_mounted "$CH/data/misc/wifi/sockets"; then
+  if ! verify_rel_no_symlink "$CH" "data/misc/wifi/sockets"; then
+    boot_log "[BOOT] WARN optional mount degraded: refused $CH/data/misc/wifi/sockets: $TRUST_ERR"
+  elif ! is_mounted "$CH/data/misc/wifi/sockets"; then
     _prep_mkdir_err=$(mkdir -p "$CH/data/misc/wifi/sockets" 2>&1)
     _prep_mkdir_rc=$?
     if [ "$_prep_mkdir_rc" -ne 0 ]; then

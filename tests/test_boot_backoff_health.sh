@@ -998,5 +998,255 @@ for _f in "$FB_DIR"/*.tmp.* "$TMPDIR_ROOT/s2_fb_trust/gw_parent"/*.tmp.*; do
 done
 assert_eq "inline fallback writer leaves zero temp files after refusals" "0" "$_fb_leftover_tmp"
 
+# ==============================================================================
+# 14. stage2-service.sh: STAGE2_LOG directory, FIFO, symlink, and untrusted file
+# ==============================================================================
+# 14a. STAGE2_LOG is a directory -> no exit 2, warns to kmsg/stderr, writes health
+setup_stage2_case "stage2_log_is_dir"
+BAD_LOG_DIR="$EDGE_CORE_DIR/stage2-boot.log"
+mkdir -p "$BAD_LOG_DIR"
+chmod 700 "$BAD_LOG_DIR"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_LOG="$BAD_LOG_DIR" \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+KMSG_CONTENT=$(cat "$KMSG")
+
+assert_eq "stage2 with directory STAGE2_LOG does not abort (exits 0)" "0" "$S2_RC"
+assert_contains "stage2 with directory STAGE2_LOG warns to kmsg" "WARNING: unable to prepare" "$KMSG_CONTENT"
+assert_contains "stage2 with directory STAGE2_LOG warns to stderr/stdout" "WARNING: unable to prepare" "$S2_OUT"
+assert_eq "stage2 with directory STAGE2_LOG still writes HEALTHY health state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+# 14b. STAGE2_LOG is a FIFO -> does not hang or exit 2, warns to kmsg, writes health
+setup_stage2_case "stage2_log_is_fifo"
+BAD_LOG_FIFO="$EDGE_CORE_DIR/stage2-boot.log"
+mkfifo "$BAD_LOG_FIFO"
+chmod 600 "$BAD_LOG_FIFO"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_LOG="$BAD_LOG_FIFO" \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+KMSG_CONTENT=$(cat "$KMSG")
+
+assert_eq "stage2 with FIFO STAGE2_LOG does not hang or abort (exits 0)" "0" "$S2_RC"
+assert_contains "stage2 with FIFO STAGE2_LOG warns to kmsg" "WARNING: unable to prepare" "$KMSG_CONTENT"
+assert_eq "stage2 with FIFO STAGE2_LOG still writes HEALTHY health state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+# 14c. STAGE2_LOG is a symlink or world-writable file -> untouched, warns to kmsg, continues
+setup_stage2_case "stage2_log_is_symlink"
+DECOY_S2_LOG="$CASE_DIR/decoy_s2.log"
+printf 'UNTOUCHED\n' > "$DECOY_S2_LOG"
+chmod 600 "$DECOY_S2_LOG"
+SYM_S2_LOG="$EDGE_CORE_DIR/stage2-boot.log"
+ln -s "$DECOY_S2_LOG" "$SYM_S2_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_LOG="$SYM_S2_LOG" \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+KMSG_CONTENT=$(cat "$KMSG")
+
+assert_eq "stage2 with symlink STAGE2_LOG exits 0" "0" "$S2_RC"
+assert_eq "stage2 with symlink STAGE2_LOG leaves decoy target untouched" "UNTOUCHED" "$(cat "$DECOY_S2_LOG")"
+assert_contains "stage2 with symlink STAGE2_LOG warns to kmsg" "WARNING: unable to prepare" "$KMSG_CONTENT"
+assert_eq "stage2 with symlink STAGE2_LOG still writes HEALTHY health state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+setup_stage2_case "stage2_log_world_writable"
+WW_S2_LOG="$EDGE_CORE_DIR/stage2-boot.log"
+printf 'WW_ORIGINAL\n' > "$WW_S2_LOG"
+chmod 666 "$WW_S2_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_LOG="$WW_S2_LOG" \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+KMSG_CONTENT=$(cat "$KMSG")
+
+assert_eq "stage2 with world-writable STAGE2_LOG exits 0" "0" "$S2_RC"
+assert_eq "stage2 with world-writable STAGE2_LOG leaves file untouched" "WW_ORIGINAL" "$(cat "$WW_S2_LOG")"
+assert_contains "stage2 with world-writable STAGE2_LOG warns to kmsg" "WARNING: unable to prepare" "$KMSG_CONTENT"
+teardown_case
+
+# ==============================================================================
+# 15. Ancestor symlink & untrusted nearest-parent checks before mkdir -p
+# ==============================================================================
+ANC_ROOT="$TMPDIR_ROOT/ancestor_guard"
+ATTACKER_DIR="$ANC_ROOT/attacker_0777"
+mkdir -p "$ATTACKER_DIR"
+chmod 777 "$ATTACKER_DIR"
+ANC_SYM="$ANC_ROOT/sym_edge"
+ln -s "$ATTACKER_DIR" "$ANC_SYM"
+ANC_KMSG="$ANC_ROOT/kmsg"
+: > "$ANC_KMSG"
+
+# 15a. write_boot_health refuses symlinked ancestor before mkdir -p
+KMSG="$ANC_KMSG"
+if write_boot_health "stage1_prep" "DEGRADED" 1 "anc sym" "$CURRENT_UID" "$ANC_SYM/nested/boot-health.state"; then
+  fail "write_boot_health refuses symlinked ancestor before mkdir -p" "returned 0"
+else
+  pass "write_boot_health refuses symlinked ancestor before mkdir -p"
+fi
+assert_contains "write_boot_health symlinked ancestor error mentions symlink" "symlink" "$TRUST_ERR"
+if [ ! -e "$ATTACKER_DIR/nested" ]; then
+  pass "write_boot_health creates 0 dirs/files inside attacker target via symlinked ancestor"
+else
+  fail "write_boot_health creates 0 dirs/files inside attacker target via symlinked ancestor" "nested dir created"
+fi
+
+# 15b. write_boot_health refuses untrusted 0777 nearest existing parent before mkdir -p
+if write_boot_health "stage1_prep" "DEGRADED" 1 "anc mode" "$CURRENT_UID" "$ATTACKER_DIR/direct_nested/boot-health.state"; then
+  fail "write_boot_health refuses 0777 nearest existing parent before mkdir -p" "returned 0"
+else
+  pass "write_boot_health refuses 0777 nearest existing parent before mkdir -p"
+fi
+if [ ! -e "$ATTACKER_DIR/direct_nested" ]; then
+  pass "write_boot_health creates 0 dirs/files inside 0777 nearest parent"
+else
+  fail "write_boot_health creates 0 dirs/files inside 0777 nearest parent" "direct_nested created"
+fi
+
+# 15c. _s2_write_health (standalone fallback) refuses symlinked ancestor & 0777 nearest parent
+(
+  DECK_STAGE2_LIB_ONLY=1
+  KMSG="$ANC_KMSG"
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  _s2_lib_loaded=0
+
+  STAGE2_HEALTH_FILE="$ANC_SYM/s2_nested/stage2-health.state"
+  if _s2_write_health "stage2_lib" "DEGRADED" 1 "s2 anc sym" "$CURRENT_UID"; then
+    exit 21
+  fi
+  [ ! -e "$ATTACKER_DIR/s2_nested" ] || exit 22
+
+  STAGE2_HEALTH_FILE="$ATTACKER_DIR/s2_direct/stage2-health.state"
+  if _s2_write_health "stage2_lib" "DEGRADED" 1 "s2 anc mode" "$CURRENT_UID"; then
+    exit 23
+  fi
+  [ ! -e "$ATTACKER_DIR/s2_direct" ] || exit 24
+  exit 0
+)
+S2_ANC_RC=$?
+assert_eq "_s2_write_health refuses symlinked ancestor and 0777 nearest parent without mkdir" "0" "$S2_ANC_RC"
+chmod 700 "$ATTACKER_DIR"
+
+# ==============================================================================
+# 16. stage2_log prefix preservation & stage2_kmsg_log symlink/dir refusal
+# ==============================================================================
+LOG_TEST_DIR="$TMPDIR_ROOT/s2_log_prefix"
+mkdir -p "$LOG_TEST_DIR"
+LT_KMSG="$LOG_TEST_DIR/kmsg"
+: > "$LT_KMSG"
+
+LT_STDOUT=$(
+  DECK_STAGE2_LIB_ONLY=1
+  KMSG="$LT_KMSG"
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  stage2_log "hello"
+)
+LT_KMSG_CONTENT=$(cat "$LT_KMSG")
+assert_eq "stage2_log prints caller message once without duplicating [STAGE2]" "hello" "$LT_STDOUT"
+assert_eq "stage2_log writes [ghost-deck] [STAGE2] hello to KMSG" "[ghost-deck] [STAGE2] hello" "$LT_KMSG_CONTENT"
+
+# stage2_kmsg_log refuses symlinked KMSG and directory KMSG
+LT_SYM_TARGET="$LOG_TEST_DIR/sym_kmsg_target"
+LT_SYM_KMSG="$LOG_TEST_DIR/sym_kmsg"
+LT_DIR_KMSG="$LOG_TEST_DIR/dir_kmsg"
+: > "$LT_SYM_TARGET"
+ln -s "$LT_SYM_TARGET" "$LT_SYM_KMSG"
+mkdir -p "$LT_DIR_KMSG"
+
+(
+  DECK_STAGE2_LIB_ONLY=1
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  KMSG="$LT_SYM_KMSG"
+  stage2_kmsg_log "should not write through symlink" || exit 31
+  [ ! -s "$LT_SYM_TARGET" ] || exit 32
+  KMSG="$LT_DIR_KMSG"
+  stage2_kmsg_log "should not fail on directory" || exit 33
+  exit 0
+)
+LT_KMSG_RC=$?
+assert_eq "stage2_kmsg_log refuses symlink and directory KMSG targets" "0" "$LT_KMSG_RC"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

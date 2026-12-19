@@ -1212,5 +1212,169 @@ assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "dec
 chmod 700 "$WW_LOG_DIR"
 teardown_case
 
+# ==============================================================================
+# 13. prep() refuses symlinked required and optional mount target components
+# ==============================================================================
+for _sym_req in proc dev dev/pts; do
+  _sym_safe=$(printf '%s' "$_sym_req" | tr '/' '_')
+  setup_case "prep_symlink_req_${_sym_safe}"
+  ESCAPE_DIR="$CASE_DIR/escape_req_${_sym_safe}"
+  mkdir -p "$ESCAPE_DIR"
+  chmod 700 "$ESCAPE_DIR"
+  if [ "$_sym_req" = "dev/pts" ]; then
+    mkdir -p "$CH/dev"
+    ln -s "$ESCAPE_DIR" "$CH/dev/pts"
+  else
+    ln -s "$ESCAPE_DIR" "$CH/$_sym_req"
+  fi
+  cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/mount"
+
+  if prep; then
+    fail "prep() refuses symlinked required mount target /$_sym_req" "returned 0"
+  else
+    pass "prep() refuses symlinked required mount target /$_sym_req"
+  fi
+  assert_contains "prep() /$_sym_req symlink error mentions symlink" "symlink" "$MOUNT_ERR"
+  MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+  assert_not_contains "prep() does not mount symlinked /$_sym_req" "$CH/$_sym_req" "$MOUNT_LOG_CONTENT"
+  teardown_case
+done
+
+# Optional wifi/sockets with intermediate symlink ($CH/data/misc -> escape)
+setup_case "prep_symlink_wifi_intermediate"
+ESCAPE_DIR="$CASE_DIR/escape_wifi_inter"
+mkdir -p "$ESCAPE_DIR" "$CH/data"
+chmod 700 "$ESCAPE_DIR"
+ln -s "$ESCAPE_DIR" "$CH/data/misc"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional wifi/sockets has intermediate symlink"
+else
+  fail "prep() returns 0 when optional wifi/sockets has intermediate symlink" "returned non-zero: $MOUNT_ERR"
+fi
+if [ ! -e "$ESCAPE_DIR/wifi" ]; then
+  pass "prep() does not mkdir through intermediate wifi/sockets symlink"
+else
+  fail "prep() does not mkdir through intermediate wifi/sockets symlink" "wifi dir created inside escape target"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() skips mount for intermediate-symlink wifi/sockets" "wifi/sockets" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs optional mount refusal for intermediate wifi symlink" "WARN optional mount degraded: refused" "$LOG_CONTENT"
+teardown_case
+
+# Optional wifi/sockets with leaf symlink ($CH/data/misc/wifi/sockets -> escape)
+setup_case "prep_symlink_wifi_leaf"
+ESCAPE_DIR="$CASE_DIR/escape_wifi_leaf"
+mkdir -p "$ESCAPE_DIR" "$CH/data/misc/wifi"
+chmod 700 "$ESCAPE_DIR"
+ln -s "$ESCAPE_DIR" "$CH/data/misc/wifi/sockets"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional wifi/sockets leaf is a symlink"
+else
+  fail "prep() returns 0 when optional wifi/sockets leaf is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() skips mount for leaf-symlink wifi/sockets" "wifi/sockets" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs optional mount refusal for leaf wifi symlink" "WARN optional mount degraded: refused" "$LOG_CONTENT"
+teardown_case
+
+# ==============================================================================
+# 14. stage2-service.sh refuses intermediate symlink in WIFI_SOCKETS_DST
+# ==============================================================================
+setup_stage2_full_case "stage2_wifi_intermediate_symlink_mount_only"
+rm -rf "$CH/data"
+ESCAPE_DIR="$CASE_DIR/escape_s2_wifi"
+mkdir -p "$ESCAPE_DIR" "$CH/data"
+chmod 700 "$ESCAPE_DIR"
+ln -s "$ESCAPE_DIR" "$CH/data/misc"
+: > "$PROC_MOUNTS"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$CASE_DIR/missing_99_deck.sh" \
+  CH="$CH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 STAGE2_MOUNT_ONLY intermediate wifi symlink exits 1" "1" "$S2_RC"
+if [ ! -e "$ESCAPE_DIR/wifi" ]; then
+  pass "stage2 STAGE2_MOUNT_ONLY does not mkdir through intermediate wifi symlink"
+else
+  fail "stage2 STAGE2_MOUNT_ONLY does not mkdir through intermediate wifi symlink" "wifi dir created inside escape target"
+fi
+assert_eq "stage2 STAGE2_MOUNT_ONLY intermediate wifi symlink invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_contains "stage2 STAGE2_MOUNT_ONLY logs wifi mount refusal" "REFUSED wifi sockets mount" "$S2_OUT"
+assert_contains "stage2 STAGE2_MOUNT_ONLY logs symlink reason" "symlink" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_wifi_intermediate_symlink_nonfatal"
+rm -rf "$CH/data"
+ESCAPE_DIR="$CASE_DIR/escape_s2_wifi_nf"
+mkdir -p "$ESCAPE_DIR" "$CH/data"
+chmod 700 "$ESCAPE_DIR"
+ln -s "$ESCAPE_DIR" "$CH/data/misc"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 normal mode intermediate wifi symlink remains non-fatal (exits 0)" "0" "$S2_RC"
+if [ ! -e "$ESCAPE_DIR/wifi" ]; then
+  pass "stage2 normal mode does not mkdir through intermediate wifi symlink"
+else
+  fail "stage2 normal mode does not mkdir through intermediate wifi symlink" "wifi dir created inside escape target"
+fi
+assert_eq "stage2 normal mode intermediate wifi symlink invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_contains "stage2 normal mode logs wifi mount refusal" "REFUSED wifi sockets mount" "$S2_OUT"
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
