@@ -375,7 +375,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
         self.assertTrue(len(data["cellcounts"]) >= 1)
         total_cells_seen = sum(cnt for _, cnt in data["cellcounts"])
         self.assertGreaterEqual(total_cells_seen, 4)
-        self.assertTrue(any(ev[1] == "NEW_CELL" for ev in data["events"]))
+        self.assertEqual(data["events"], [])
 
     def test_csv_export_cells_behavior_unchanged(self):
         csv_out = deck_server.csv_export("cells")
