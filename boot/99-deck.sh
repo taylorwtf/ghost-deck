@@ -28,6 +28,10 @@ BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+POWER_GOVERNOR="${POWER_GOVERNOR:-/data/adb/sentinel-core/power-governor.sh}"
+POWER_GOVERNOR_LOG="${POWER_GOVERNOR_LOG:-/data/adb/sentinel-core/power-governor.log}"
+POWER_GOVERNOR_EXPECTED_UID="${POWER_GOVERNOR_EXPECTED_UID:-0}"
+POWER_GOVERNOR_SHELL="${POWER_GOVERNOR_SHELL:-/system/bin/sh}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -655,6 +659,30 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+# --- battery governor (graceful load shedding instead of brownout) ---
+start_power_governor() {
+  _pg_uid="${1:-${POWER_GOVERNOR_EXPECTED_UID:-0}}"
+  if ! verify_trusted_script "$POWER_GOVERNOR" "$_pg_uid"; then
+    boot_log "[BOOT] REFUSED power-governor.sh: $TRUST_ERR"
+    return 1
+  fi
+  if pgrep -f "$POWER_GOVERNOR" >/dev/null 2>&1; then
+    return 0
+  fi
+  _pg_sh="${POWER_GOVERNOR_SHELL:-/system/bin/sh}"
+  if [ ! -x "$_pg_sh" ]; then
+    _pg_sh="sh"
+  fi
+  if verify_trusted_log "$POWER_GOVERNOR_LOG" "$_pg_uid"; then
+    rotate_log "$POWER_GOVERNOR_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+    setsid "$_pg_sh" "$POWER_GOVERNOR" >> "$POWER_GOVERNOR_LOG" 2>&1 </dev/null &
+  else
+    boot_log "[BOOT] WARNING: power-governor log untrusted ($TRUST_ERR); launching power-governor.sh without log file"
+    setsid "$_pg_sh" "$POWER_GOVERNOR" >/dev/null 2>&1 </dev/null &
+  fi
+  return 0
+}
+
 main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
@@ -672,9 +700,7 @@ main_loop() {
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   # --- battery governor (graceful load shedding instead of brownout) ---
-  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
-    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null &
-  fi
+  start_power_governor || true
 
   sync 2>/dev/null || true
 

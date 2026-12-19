@@ -4,6 +4,15 @@
 DECK="${DECK:-/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK/logs}"
 LOG="${LOG:-$LOG_DIR/deck.log}"
+STATE_DIR="${STATE_DIR:-}"
+SHED_UI_FLAG="${SHED_UI_FLAG:-}"
+SHED_DAEMONS_FLAG="${SHED_DAEMONS_FLAG:-}"
+WATCHDOG_EXPECTED_UID="${WATCHDOG_EXPECTED_UID:-0}"
+WATCHDOG_LOOP_INTERVAL="${WATCHDOG_LOOP_INTERVAL:-20}"
+WATCHDOG_MAX_LOOPS="${WATCHDOG_MAX_LOOPS:-0}"
+PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+AM_BIN="${AM_BIN:-/system/bin/am}"
+KIOSK_WAIT="${KIOSK_WAIT:-2}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
@@ -272,52 +281,120 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+is_sheddable_daemon() {
+  case "$1" in
+    lte_decode|modem_log|gnss_log|talk_ptt) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_shed_state_dir() {
+  if [ -n "${STATE_DIR:-}" ]; then
+    printf '%s\n' "$STATE_DIR"
+  else
+    printf '%s/state\n' "$DECK"
+  fi
+}
+
+is_trusted_shed_flag() {
+  _sf_path="$1"
+  _sf_uid="${2:-${WATCHDOG_EXPECTED_UID:-0}}"
+  TRUST_ERR=""
+
+  if [ -z "$_sf_path" ]; then
+    return 1
+  fi
+  if [ ! -e "$_sf_path" ] && [ ! -L "$_sf_path" ]; then
+    return 1
+  fi
+  if ! verify_trusted_dir "$DECK" "$_sf_uid"; then
+    TRUST_ERR="deck $TRUST_ERR"
+    return 1
+  fi
+  verify_trusted_script "$_sf_path" "$_sf_uid"
+}
+
 main_loop() {
-  if ! prepare_log_dir; then
+  _wd_uid="${WATCHDOG_EXPECTED_UID:-0}"
+  if ! prepare_log_dir "$_wd_uid"; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
     printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
   fi
 
+  _wd_loops=0
   while true; do
-    if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+    if [ "${WATCHDOG_MAX_LOOPS:-0}" -gt 0 ] && [ "$_wd_loops" -ge "$WATCHDOG_MAX_LOOPS" ]; then
+      break
+    fi
+    _wd_loops=$((_wd_loops + 1))
+
+    if prepare_log_dir "$_wd_uid" && verify_trusted_log "$LOG" "$_wd_uid"; then
       rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     fi
+
+    _wd_state_dir=$(resolve_shed_state_dir)
+    _wd_daemons_flag="${SHED_DAEMONS_FLAG:-$_wd_state_dir/shed_daemons}"
+    _wd_ui_flag="${SHED_UI_FLAG:-$_wd_state_dir/shed_ui}"
+
+    _shed_daemons=0
+    if is_trusted_shed_flag "$_wd_daemons_flag" "$_wd_uid"; then
+      _shed_daemons=1
+    elif [ -n "$TRUST_ERR" ]; then
+      log_msg "[SUP] WARNING: ignoring untrusted shed_daemons flag ($TRUST_ERR)" "$_wd_uid"
+    fi
+
+    _shed_ui=0
+    if is_trusted_shed_flag "$_wd_ui_flag" "$_wd_uid"; then
+      _shed_ui=1
+    elif [ -n "$TRUST_ERR" ]; then
+      log_msg "[SUP] WARNING: ignoring untrusted shed_ui flag ($TRUST_ERR)" "$_wd_uid"
+    fi
+
     for f in $FILES; do
+      if [ "$_shed_daemons" -eq 1 ] && is_sheddable_daemon "$f"; then
+        continue
+      fi
       _script=$(resolve_daemon_script "$f" "$DECK")
       if ! pgrep -f "$_script" >/dev/null 2>&1; then
-        if verify_trusted_script "$_script" 0; then
-          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-            setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &
+        if verify_trusted_script "$_script" "$_wd_uid"; then
+          if prepare_log_dir "$_wd_uid" && verify_trusted_log "$LOG" "$_wd_uid"; then
+            setsid "$PYTHON_BIN" -u "$_script" >> "$LOG" 2>&1 </dev/null &
           else
-            setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null &
+            setsid "$PYTHON_BIN" -u "$_script" >/dev/null 2>&1 </dev/null &
           fi
-          log_msg "[SUP] relaunched $f pid=$!"
+          log_msg "[SUP] relaunched $f pid=$!" "$_wd_uid"
         else
-          log_msg "[SUP] REFUSED $_script: $TRUST_ERR"
+          log_msg "[SUP] REFUSED $_script: $TRUST_ERR" "$_wd_uid"
         fi
       fi
     done
 
     if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
       _ble_script="$DECK/ble_poll.sh"
-      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
-        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" "$_wd_uid"; then
+        if prepare_log_dir "$_wd_uid" && verify_trusted_log "$LOG" "$_wd_uid"; then
           setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null &
         else
           setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
         fi
-        log_msg "[SUP] relaunched ble_poll pid=$!"
+        log_msg "[SUP] relaunched ble_poll pid=$!" "$_wd_uid"
       else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
+        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR" "$_wd_uid"
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+    if [ "$_shed_ui" -eq 0 ] && ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
+      "$AM_BIN" start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
+      if [ "${KIOSK_WAIT:-2}" -gt 0 ]; then
+        sleep "$KIOSK_WAIT"
+      fi
+      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)" "$_wd_uid"
     fi
-    sleep 20
+
+    if [ "${WATCHDOG_MAX_LOOPS:-0}" -gt 0 ] && [ "$_wd_loops" -ge "$WATCHDOG_MAX_LOOPS" ]; then
+      break
+    fi
+    sleep "$WATCHDOG_LOOP_INTERVAL"
   done
 }
 

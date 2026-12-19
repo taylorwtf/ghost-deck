@@ -10,6 +10,7 @@ import urllib.request
 DECK = os.environ.get("DECK_DIR", "/root/deck")
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
+STATE_DIR = os.environ.get("DECK_STATE_DIR", os.path.join(DECK, "state"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
@@ -69,6 +70,13 @@ CORE_DAEMON_REL = (
     "gnss_log.py",
     "talk_ptt.py",
 )
+
+SHED_DAEMON_REL = frozenset((
+    "lte_decode.py",
+    "modem_log.py",
+    "gnss_log.py",
+    "talk_ptt.py",
+))
 
 
 def verify_trusted_dir(path, expected_uid=0):
@@ -177,6 +185,37 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     if not ok:
         return False, "deck %s" % err
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
+
+
+def is_shed_flag_active(flag_path, expected_uid=0, deck_dir=None):
+    """Return (True, '') only when flag_path exists and passes full trust checks.
+
+    Fails open to normal supervision (returns False) if the flag is absent,
+    symlinked, non-root, or group/world-writable (including its state/deck dirs).
+    Returns a non-empty warning string only when an untrusted flag is present.
+    """
+    if not flag_path or not os.path.lexists(flag_path):
+        return False, ""
+    if deck_dir:
+        ok, err = verify_trusted_dir(deck_dir, expected_uid=expected_uid)
+        if not ok:
+            return False, "deck %s" % err
+    ok, err = verify_trusted_script(flag_path, expected_uid=expected_uid)
+    if not ok:
+        return False, err
+    return True, ""
+
+
+def is_sheddable_daemon(path, base_deck=None):
+    """Return True if path is one of the four power-governor shed daemon targets."""
+    if base_deck:
+        try:
+            rel = os.path.relpath(path, base_deck)
+        except ValueError:
+            rel = ""
+        if rel in SHED_DAEMON_REL:
+            return True
+    return os.path.basename(path) in SHED_DAEMON_REL
 
 
 def ensure_log_dir(log_path=None, expected_uid=None):
@@ -523,6 +562,7 @@ def run_cycle(
     run_periodic=True,
     kiosk_wait=2.0,
     enable_wifi_motion_lab=None,
+    state_dir=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -531,6 +571,12 @@ def run_cycle(
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
+    if state_dir is None:
+        target_state_dir = (
+            STATE_DIR if deck_dir is None else os.path.join(base_deck, "state")
+        )
+    else:
+        target_state_dir = state_dir
 
     if daemons is None:
         daemon_list = (
@@ -551,10 +597,44 @@ def run_cycle(
         except OSError:
             pass
 
+    shed_daemons_flag = os.path.join(target_state_dir, "shed_daemons")
+    shed_ui_flag = os.path.join(target_state_dir, "shed_ui")
+
+    shed_daemons_active, shed_daemons_err = is_shed_flag_active(
+        shed_daemons_flag, expected_uid=uid, deck_dir=base_deck
+    )
+    if shed_daemons_err:
+        _record_refusal(
+            "shed_daemons_flag",
+            shed_daemons_flag,
+            "ignoring untrusted shed_daemons flag (%s)" % shed_daemons_err,
+            state,
+            log_line,
+        )
+    else:
+        _clear_refusal("shed_daemons_flag", state)
+
+    shed_ui_active, shed_ui_err = is_shed_flag_active(
+        shed_ui_flag, expected_uid=uid, deck_dir=base_deck
+    )
+    if shed_ui_err:
+        _record_refusal(
+            "shed_ui_flag",
+            shed_ui_flag,
+            "ignoring untrusted shed_ui flag (%s)" % shed_ui_err,
+            state,
+            log_line,
+        )
+    else:
+        _clear_refusal("shed_ui_flag", state)
+
     snapshot = snapshot_proc(proc_root)
 
     # 1. Core Python daemons
     for path in daemon_list:
+        if shed_daemons_active and is_sheddable_daemon(path, base_deck=base_deck):
+            _clear_refusal(path, state)
+            continue
         if is_python_daemon_alive(path, snapshot):
             _clear_refusal(path, state)
             continue
@@ -614,7 +694,9 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if is_kiosk_alive(KIOSK_PKG, snapshot):
+    if shed_ui_active:
+        _clear_refusal("kiosk", state)
+    elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
         try:
