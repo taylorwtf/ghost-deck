@@ -147,12 +147,12 @@ locking out unattended ADB access until the screen prompt can be accepted.
    chown 1000:2000 /data/misc/adb
    chmod 02750 /data/misc/adb
    cp /data/local/tmp/adb_keys /data/misc/adb/adb_keys
-   chown 1000:2000 /data/misc/adb/adb_keys
+   chown 0:2000 /data/misc/adb/adb_keys
    chmod 0640 /data/misc/adb/adb_keys
    chcon u:object_r:adb_keys_file:s0 /data/misc/adb/adb_keys
    sync
    ```
-3. Verify `ls -laZ /data/misc/adb/adb_keys` shows `1000:2000` (`system:shell`),
+3. Verify `ls -laZ /data/misc/adb/adb_keys` shows `0:2000` (`root:shell`),
    `-rw-r-----` (`0640`), and `u:object_r:adb_keys_file:s0` before rebooting.
 
 ## Boot-log and pstore triage
@@ -184,7 +184,7 @@ the device with `adb pull` for offline triage.
 |---|---|---|
 | `/data/local/linux/root/deck/logs/deck.log` | `boot/99-deck.sh` (chroot path: `/root/deck/logs/deck.log`) | Magisk `service.d` mount prep, trust checks, `deck_watchdog.sh` and `sshd` relaunches |
 | `/data/adb/edge-core/stage2-boot.log` | `boot/stage2-service.sh` | Stage 2 boot hook: deck `:8400` wait gate, `hq_ftm` eviction, daemon launch PIDs |
-| `/data/local/deck.log` | `boot/stage2-service.sh` | Stdout/stderr of chroot daemons (`lte_watch`, `rf_collector`, `rf_watchdog`, `usb_pull`, `lte_decode`, `deck_supervisor`) |
+| `/data/local/linux/root/deck/logs/deck.log` | `boot/stage2-service.sh` | Stdout/stderr of chroot daemons (`lte_watch`, `rf_collector`, `rf_watchdog`, `usb_pull`, `lte_decode`, `deck_supervisor`) |
 
 ## Chroot repair
 
