@@ -1991,7 +1991,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
  var cells=d.cells||[];var nb=144;
  g.font="9px Menlo,monospace";
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
-  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b></div>";return;}
+  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b></div>";return;}
  var labW=110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4),colW=Math.max(2,Math.floor((W-labW-10)/nb));
  var winS=(d.hours?d.hours*3600:86400)||1;
  var absNow=Math.max(Date.now()/1000,d.mib_ts||0);
@@ -2026,7 +2026,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
  var m1=$("lteTruthMeta");if(m1)m1.textContent="24H · "+cells.length+" PCI TRACED · SIM "+(d.sim||"ABSENT");
  var kv=$("lteTruthKv");
  if(kv){var h="";var m=d.mib||{};
-  h+="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b> · MIB: <b>"+(m.dl_bw||"?")+" / phich "+(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
+  h+="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b> · MIB: <b>"+esc(m.dl_bw||"?")+" / phich "+esc(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
   for(var i=0;i<cells.length;i++)h+="<div>PCI <b>"+cells[i].pci+"</b> EARFCN <b>"+cells[i].earfcn+"</b> HITS <b>"+cells[i].n+"</b> FIRST "+new Date(cells[i].first*1000).toISOString().slice(5,16).replace("T"," ")+" LAST "+new Date(cells[i].last*1000).toISOString().slice(5,16).replace("T"," ")+"</div>";
   kv.innerHTML=h;}
 }).catch(function(){})}
