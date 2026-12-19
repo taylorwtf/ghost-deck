@@ -5,10 +5,30 @@ Offline-first, stdlib-only, zero-mock sensor discovery, evdev/IIO ingestion,
 """
 from __future__ import annotations
 
-DEFAULT_LAB_DIR = "/data/local/lab"
+import os
+import sys
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        lab_runtime_dir,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        lab_runtime_dir,
+    )
+
+DEFAULT_LAB_DIR = str(lab_runtime_dir("sensor_probe"))
 DEFAULT_STATE_FILE = f"{DEFAULT_LAB_DIR}/sensor_state.json"
 DEFAULT_JSONL_FILE = f"{DEFAULT_LAB_DIR}/sensor_fusion.jsonl"
 DEFAULT_LOCK_FILE = f"{DEFAULT_LAB_DIR}/sensor_probe.lock"
+DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 
 SENSOR_TYPES = ("accel", "gyro", "mag", "baro")
 

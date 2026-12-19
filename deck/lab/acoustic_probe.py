@@ -27,10 +27,18 @@ import tempfile
 import time
 import wave
 
+try:
+    from deck.lab.runtime import lab_runtime_path
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import lab_runtime_path  # type: ignore
+
 TINYCAP = "/system/bin/tinycap"
 TINYPLAY = "/system/bin/tinyplay"
 ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
-OUT_PATH = "/data/local/lab_acoustic.json"
+OUT_PATH = str(lab_runtime_path("acoustic_probe", "lab_acoustic.json"))
 
 ALSA_CARD = 0
 ALSA_CAPTURE_DEV = 8
@@ -863,7 +871,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--output",
         default=OUT_PATH,
-        help="Output JSON path (default: /data/local/lab_acoustic.json)",
+        help=f"Output JSON path (default: {OUT_PATH})",
     )
     return parser.parse_args(argv)
 

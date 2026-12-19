@@ -645,6 +645,13 @@ class MapCore {
     this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
     this._vReply = "";
     this._vState = "offline";
+    this._vRendered = null;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = false;
+    this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -658,30 +665,92 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
-    });
-    setInterval(() => this.voicePoll(), 1500);
+    b.onclick = () => {
+      this._voiceFails = 0;
+      const done = () => {
+        this._voiceFails = 0;
+        this.voicePoll();
+      };
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).then(done, done);
+    };
+    if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
+      this._voiceVisBound = true;
+      this._onVoiceVis = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this._voiceTimer) {
+            clearTimeout(this._voiceTimer);
+            this._voiceTimer = null;
+          }
+        } else {
+          this.voicePoll();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this.voiceSchedule(1500);
+  }
+  voiceSchedule(delay) {
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._voiceTimer = setTimeout(() => {
+      this._voiceTimer = null;
+      this.voicePoll();
+    }, delay);
   }
   voicePoll() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._voicePolling) return;
     const b = this.el("#bHermes");
     if (!b) return;
-    fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = true;
+    fetch(this.voiceUrl + "/status")
+      .then((r) => {
+        if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
+        return r.json();
+      })
+      .then((st) => {
+        this._voicePolling = false;
+        this._voiceFails = 0;
+        this.voiceState(b, st && st.state, st && st.reply);
+        this.voiceSchedule(1500);
+      })
+      .catch(() => {
+        this._voicePolling = false;
+        this._voiceFails = (this._voiceFails || 0) + 1;
+        this.voiceState(b, "offline", null);
+        const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+        this.voiceSchedule(delay);
+      });
   }
   voiceState(b, st, reply) {
-    this._vState = st || "offline";
-    b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
-    b.classList.add("st-" + this._vState);
-    b.querySelector(".htx").textContent = {
-      idle: "HERMES",
-      listening: "LISTENING",
-      transcribing: "HEARING",
-      thinking: "THINKING",
-      speaking: "SPEAKING",
-      offline: "OFFLINE"
-    }[this._vState] || "HERMES";
+    const next = st || "offline";
+    this._vState = next;
+    if (next !== this._vRendered) {
+      this._vRendered = next;
+      b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
+      b.classList.add("st-" + next);
+      const htx = b.querySelector(".htx");
+      if (htx) {
+        htx.textContent = {
+          idle: "HERMES",
+          listening: "LISTENING",
+          transcribing: "HEARING",
+          thinking: "THINKING",
+          speaking: "SPEAKING",
+          offline: "OFFLINE"
+        }[next] || "HERMES";
+      }
+    }
     if (reply && reply !== this._vReply) {
       this._vReply = reply;
       this.toast("HERMES: " + reply);
