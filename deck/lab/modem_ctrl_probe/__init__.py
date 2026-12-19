@@ -16,14 +16,24 @@ Operating rules:
 
 from __future__ import annotations
 
+import os
+import sys
 from typing import Dict, Tuple
+
+try:
+    from deck.lab.runtime import lab_runtime_path
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import lab_runtime_path  # type: ignore
 
 # Opt-in environment variable gating Stage 2 active I/O.
 ENV_OPT_IN = "DECK_LAB_MODEM_PROBE"
 
 # Default TB-X704V Ghost Deck lab paths.
-DEFAULT_LOCKFILE = "/data/adb/edge-core/modem_ctrl_lab.lock"
-DEFAULT_REPORT_PATH = "/data/adb/edge-core/modem_ctrl_lab_report.json"
+DEFAULT_LOCKFILE = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab.lock"))
+DEFAULT_REPORT_PATH = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab_report.json"))
 
 # Default Stage 1 passive inventory glob patterns.
 DEFAULT_SMD_GLOBS: Tuple[str, ...] = (
