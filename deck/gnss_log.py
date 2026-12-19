@@ -18,14 +18,21 @@
 #
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
-#   for adb pull without chroot). Cadence 10 s. Single instance: /tmp lockfile.
-import fcntl, json, os, re, sqlite3, subprocess, sys, time
+#   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
+import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
-LOCK = "/tmp/gnss_log.lock"
+MAX_LOG_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 1
+LOCK = "/root/deck/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
+
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
+from state_io import RotatingJsonlWriter
 
 def dumpsys_location():
     for cmd in (["/system/bin/dumpsys", "location"],
@@ -91,23 +98,57 @@ def db_insert_fix(ts, f):
     except Exception:
         return False
 
+def open_log_writer(path=None, max_bytes=None, backup_count=None):
+    return RotatingJsonlWriter(
+        path or OUT,
+        max_bytes=MAX_LOG_BYTES if max_bytes is None else max_bytes,
+        backup_count=LOG_BACKUPS if backup_count is None else backup_count,
+    )
+
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())
-    fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    fh.flush()
+    if hasattr(fh, "write_record"):
+        fh.write_record(rec)
+    else:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        fh.flush()
 
-def main():
-    lf = open(LOCK, "w")
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
     try:
         fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
-        sys.exit(0)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
     lf.write(str(os.getpid()))
     lf.flush()
+    return lf
+
+def main():
+    try:
+        lf = acquire_lock(LOCK)
+    except OSError as e:
+        print("[gnss_log] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lf is None:
+        print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
+        sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    fh = open(OUT, "a")
+    fh = open_log_writer()
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
               "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "

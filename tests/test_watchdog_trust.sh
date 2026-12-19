@@ -169,6 +169,50 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
+# 10b. Verify production deck/deck_watchdog.sh has zero deck/lab coupling and
+#      test optional wifi_motion_lab trust checks in isolated deck/lab/wifi_motion_lab_ctl.sh
+if grep -q 'deck/lab\|wifi_motion_lab' "$REPO_ROOT/deck/deck_watchdog.sh"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck/deck_watchdog.sh still references deck/lab or wifi_motion_lab\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: deck/deck_watchdog.sh contains zero deck/lab or wifi_motion_lab references\n'
+fi
+
+DECK_LAB_CTL_LIB_ONLY=1
+# shellcheck source=../deck/lab/wifi_motion_lab_ctl.sh
+. "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh"
+
+LAB_DIR="$GOOD_DIR/lab"
+mkdir -p "$LAB_DIR"
+chmod 700 "$LAB_DIR"
+LAB_SCRIPT="$LAB_DIR/wifi_motion_lab.py"
+printf '#!/usr/bin/env python3\nprint("ok")\n' > "$LAB_SCRIPT"
+chmod 700 "$LAB_SCRIPT"
+
+assert_pass "0700 lab/wifi_motion_lab.py in 0700 lab and 0700 deck passes isolated check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+
+chmod 770 "$LAB_DIR"
+assert_fail "lab/wifi_motion_lab.py in group-writable lab dir is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LAB_DIR"
+
+chmod 777 "$LAB_SCRIPT"
+assert_fail "world-writable lab/wifi_motion_lab.py is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LAB_SCRIPT"
+
+SYM_LAB_DIR="$GOOD_DIR/sym_lab"
+ln -s "$LAB_DIR" "$SYM_LAB_DIR"
+assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
+
+# Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"
 mkdir -p "$MOCK_BIN"
@@ -271,6 +315,51 @@ chmod 755 "$SYM_DECK_CH" "$SYM_DECK_CH/root"
 ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
+
+# 12. Relative daemon path resolution (lte/lte_watch -> /root/deck/lte/lte_watch.py) and FILES manifest
+RESOLVED_LTE=$(resolve_daemon_script "lte/lte_watch" "/root/deck")
+if [ "$RESOLVED_LTE" = "/root/deck/lte/lte_watch.py" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: resolve_daemon_script resolves lte/lte_watch to /root/deck/lte/lte_watch.py\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: resolve_daemon_script returned "%s" (expected /root/deck/lte/lte_watch.py)\n' "$RESOLVED_LTE" >&2
+fi
+
+for _req in lte/lte_watch rf_watchdog usb_pull modem_log gnss_log; do
+  case " $FILES " in
+    *" $_req "*)
+      PASS=$((PASS + 1))
+      printf 'PASS: FILES includes %s\n' "$_req"
+      ;;
+    *)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: FILES missing %s (FILES="%s")\n' "$_req" "$FILES" >&2
+      ;;
+  esac
+done
+
+# 13. Trust checks on /root/deck/lte subdirectory for lte/lte_watch.py
+LTE_SUBDIR="$GOOD_DIR/lte"
+mkdir -p "$LTE_SUBDIR"
+chmod 700 "$LTE_SUBDIR"
+LTE_SCRIPT=$(resolve_daemon_script "lte/lte_watch" "$GOOD_DIR")
+printf '#!/usr/bin/python3\nprint("ok")\n' > "$LTE_SCRIPT"
+chmod 700 "$LTE_SCRIPT"
+
+assert_pass "0700 lte/lte_watch.py in 0700 lte subdir passes verify_trusted_script" \
+  verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
+
+if [ "$CURRENT_UID" != "0" ]; then
+  assert_fail "non-root-owned lte/ subdir is rejected by default uid 0 check" \
+    verify_trusted_script "$LTE_SCRIPT"
+  assert_err_contains "non-root lte/ rejection mentions uid mismatch" "expected 0"
+fi
+
+chmod 770 "$LTE_SUBDIR"
+assert_fail "group-writable lte/ subdir is rejected" \
+  verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LTE_SUBDIR"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

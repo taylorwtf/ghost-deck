@@ -1,10 +1,13 @@
 #!/bin/sh
 # Deck supervisor v3: relaunch any dead daemon within 20s. Own log line, low cost.
 # v3: also supervises talk_ptt (push-to-talk) and ble_poll (BLE presence).
-DECK=/root/deck
-LOG_DIR="$DECK/logs"
-LOG="$LOG_DIR/deck.log"
-FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt"
+DECK="${DECK:-/root/deck}"
+LOG_DIR="${LOG_DIR:-$DECK/logs}"
+LOG="${LOG:-$LOG_DIR/deck.log}"
+KMSG="${KMSG:-/dev/kmsg}"
+LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
+LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
+FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
@@ -164,21 +167,82 @@ verify_trusted_log() {
   return 0
 }
 
+get_size() {
+  _path="$1"
+  if [ ! -f "$_path" ] || [ -L "$_path" ]; then
+    return 1
+  fi
+  _out=$(stat -c '%s' "$_path" 2>/dev/null) || _out=$(stat -f '%z' "$_path" 2>/dev/null) || _out=$(wc -c < "$_path" 2>/dev/null | tr -d '[:space:]') || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+kmsg_log() {
+  _msg="$1"
+  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
+    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  fi
+  return 0
+}
+
+rotate_log() {
+  _log="$1"
+  _max_bytes="${2:-$LOG_MAX_BYTES}"
+  _max_backups="${3:-$LOG_MAX_BACKUPS}"
+
+  [ -n "$_log" ] || return 0
+  [ ! -L "$_log" ] && [ -f "$_log" ] || return 0
+  case "$_max_bytes" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_max_bytes" -gt 0 ] || return 0
+  case "$_max_backups" in
+    ''|*[!0-9]*) _max_backups=3 ;;
+  esac
+
+  _size=$(get_size "$_log") || return 0
+  if [ "$_size" -lt "$_max_bytes" ]; then
+    return 0
+  fi
+
+  if [ "$_max_backups" -gt 0 ]; then
+    rm -f "${_log}.${_max_backups}" 2>/dev/null
+    _i=$((_max_backups - 1))
+    while [ "$_i" -ge 1 ]; do
+      _next=$((_i + 1))
+      if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+        mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+      fi
+      _i=$((_i - 1))
+    done
+    rm -f "${_log}.1" 2>/dev/null
+    cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+  fi
+  : > "${_log}" 2>/dev/null || true
+  return 0
+}
+
 prepare_log_dir() {
-  if ! verify_trusted_dir "$DECK" 0; then
+  _expected_uid="${1:-0}"
+  if ! verify_trusted_dir "$DECK" "$_expected_uid"; then
     return 1
   fi
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
   fi
-  verify_trusted_dir "$LOG_DIR" 0
+  verify_trusted_dir "$LOG_DIR" "$_expected_uid"
 }
 
 log_msg() {
   _msg="$1"
-  if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+  _expected_uid="${2:-0}"
+  if prepare_log_dir "$_expected_uid" && verify_trusted_log "$LOG" "$_expected_uid"; then
+    rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     printf '%s\n' "$_msg" >> "$LOG"
   else
+    kmsg_log "$_msg"
     printf '%s\n' "$_msg" >&2
   fi
 }
@@ -202,13 +266,25 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+resolve_daemon_script() {
+  _entry="$1"
+  _base="${2:-$DECK}"
+  printf '%s/%s.py\n' "$_base" "$_entry"
+}
+
 main_loop() {
-  prepare_log_dir || printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
+  if ! prepare_log_dir; then
+    kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
+    printf '[SUP] WARNING: log dir %s untrusted: %s\n' "$LOG_DIR" "$TRUST_ERR" >&2
+  fi
 
   while true; do
+    if prepare_log_dir && verify_trusted_log "$LOG" 0; then
+      rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+    fi
     for f in $FILES; do
-      if ! pgrep -f "$f.py" >/dev/null 2>&1; then
-        _script="$DECK/$f.py"
+      _script=$(resolve_daemon_script "$f" "$DECK")
+      if ! pgrep -f "$_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_script" 0; then
           if prepare_log_dir && verify_trusted_log "$LOG" 0; then
             setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &

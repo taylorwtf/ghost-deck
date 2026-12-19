@@ -267,14 +267,14 @@ def test_sidecar_routes_gnss_and_ble_into_tables(isolated_collector):
     rf_collector.ble_poll(db, st, now=now)
     rf_collector.gnss_poll(db, st, now=now)
 
-    # Cells row stored without raw gnss/ble blobs
+    # Cells row stored as canonical list without raw gnss/ble blobs
     cell_rows = db.execute("SELECT sim, data FROM cells").fetchall()
     assert len(cell_rows) == 1
     assert cell_rows[0][0] == "READY"
     stored_cell_json = json.loads(cell_rows[0][1])
-    assert "cells" in stored_cell_json
-    assert "gnss" not in stored_cell_json
-    assert "ble" not in stored_cell_json
+    assert stored_cell_json == [{"pci": 208, "earfcn": 2000}]
+    assert "gnss" not in cell_rows[0][1]
+    assert "ble" not in cell_rows[0][1]
 
     # GNSS routed and live
     assert st["gnss"] == "LIVE"
