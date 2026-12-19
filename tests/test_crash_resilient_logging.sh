@@ -204,6 +204,24 @@ if kmsg_log "should not fail on missing kmsg"; then
 else
   fail "kmsg_log failed when /dev/kmsg is absent"
 fi
+SYM_KMSG_TARGET="$TMPDIR_ROOT/sym_kmsg_target"
+SYM_KMSG="$TMPDIR_ROOT/sym_kmsg"
+: > "$SYM_KMSG_TARGET"
+ln -s "$SYM_KMSG_TARGET" "$SYM_KMSG"
+KMSG="$SYM_KMSG"
+if kmsg_log "should not write through symlink kmsg" && [ ! -s "$SYM_KMSG_TARGET" ]; then
+  pass "kmsg_log skips symlink KMSG silently and returns 0"
+else
+  fail "kmsg_log wrote through or failed on symlink KMSG"
+fi
+DIR_KMSG="$TMPDIR_ROOT/dir_kmsg"
+mkdir -p "$DIR_KMSG"
+KMSG="$DIR_KMSG"
+if kmsg_log "should not fail on directory kmsg"; then
+  pass "kmsg_log skips directory KMSG silently and returns 0"
+else
+  fail "kmsg_log failed when KMSG is a directory"
+fi
 
 # ============================================================================
 # 2. deck/deck_watchdog.sh tests (sourced with DECK_WATCHDOG_LIB_ONLY=1)
