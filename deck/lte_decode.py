@@ -48,7 +48,7 @@ PHY_F = "/data/adb/edge-core/phy_rssi.json"
 QC_EPOCH = 315964800             # 1980-01-06
 
 def qc_ts(q):
-    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / 0x100000
+    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / (0x100000 * 50.0)
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
@@ -91,7 +91,7 @@ def _adec(cls_name, b, maxoff=3):
             continue
         try:
             v.reset_val()
-            v.from_aper(bytes(bb))
+            v.from_uper(bytes(bb))
             val = v.get_val()
             if isinstance(val, dict) and val:
                 return val
@@ -156,64 +156,119 @@ def parse_ext(payload):
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body
 
-def decode_sib(body):
-    # try BCCH_DL_SCH_Message wrapper, then bare MessageType
-    from pycrate_lte import RRC_DECODE
-    for spec in (None, "BCCH_DL_SCH_MessageType"):
-        try:
-            dec = RRC_DECODE(spec) if spec else RRC_DECODE()
-            top, _ = dec.from_per(body)
-            return top
-        except Exception:
-            continue
+def _choice_get(obj, key):
+    if isinstance(obj, tuple) and len(obj) == 2:
+        return obj[1] if obj[0] == key else None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return None
+
+def _bitstr_val(v):
+    if isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], int) and isinstance(v[1], int):
+        return v[0]
+    return v
+
+def _extract_sib1_fields(s1):
+    if not isinstance(s1, dict):
+        return None
+    if "criticalExtensions" in s1:
+        ce = s1["criticalExtensions"]
+        s1 = _choice_get(ce, "systemInformationBlockType1") or (ce if isinstance(ce, dict) else s1)
+    if not isinstance(s1, dict):
+        return None
+    cari = s1.get("cellAccessRelatedInfo")
+    if not isinstance(cari, dict):
+        cari = {}
+    cell_id = _bitstr_val(cari["cellIdentity"] if "cellIdentity" in cari else s1.get("cellIdentity"))
+    tac = _bitstr_val(cari["trackingAreaCode"] if "trackingAreaCode" in cari else s1.get("trackingAreaCode"))
+    plmn_list = cari.get("plmn-IdentityList")
+    if not isinstance(plmn_list, list):
+        pl_wrap = cari.get("plmn-Identity") or s1.get("plmn-Identity")
+        plmn_list = pl_wrap.get("plmn-IdentityList") if isinstance(pl_wrap, dict) else None
+    pl = {}
+    if isinstance(plmn_list, list) and plmn_list:
+        first = plmn_list[0]
+        if isinstance(first, dict):
+            inner = first.get("plmn-Identity")
+            pl = inner if isinstance(inner, dict) else first
+    out = {
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": pl.get("mcc"),
+        "mnc": pl.get("mnc"),
+    }
+    if any(v is not None for v in out.values()):
+        return out
+    return None
+
+def _si_items_from_c1(c1):
+    si = _choice_get(c1, "systemInformation")
+    if not isinstance(si, dict):
+        return []
+    ce = si.get("criticalExtensions")
+    r8 = _choice_get(ce, "systemInformation-r8")
+    if r8 is None:
+        r8 = _choice_get(_choice_get(ce, "c1"), "systemInformation-r8")
+    if not isinstance(r8, dict):
+        return []
+    items = r8.get("sib-TypeAndInfo")
+    if not isinstance(items, list):
+        items = r8.get("si-MessageList")
+    return items if isinstance(items, list) else []
+
+def _dl_sch_facts_from_val(v):
+    if not isinstance(v, dict):
+        return None
+    f = sib1_facts(v)
+    if f is not None:
+        return f
+    try:
+        c1 = _choice_get(v.get("message"), "c1")
+        items = _si_items_from_c1(c1)
+        si_types = []
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                if item[0].lower().startswith("sib"):
+                    si_types.append(item[0])
+            elif isinstance(item, dict):
+                si_types.extend(k for k in item if isinstance(k, str) and k.lower().startswith("sib"))
+        if si_types:
+            return {"si_types": sorted(set(si_types))}
+    except Exception:
+        pass
     return None
 
 def dl_sch_facts(msg):
-    # strict APER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
+    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
         v = _adec("BCCH_DL_SCH_Message", msg, 2)
         if not v:
             return None
-        m = v.get("message", {})
-        f = sib1_facts({"message": m})
-        if f is None:
-            try:
-                ce = m["c1"]["systemInformation"]["criticalExtensions"]["c1"]
-                if isinstance(ce, dict):
-                    lst = (ce.get("systemInformation-r8", {}) or {}).get("si-MessageList", [])
-                    if lst:
-                        f = {"si_types": sorted(k for k in lst[0] if k.startswith("sIB"))}
-            except Exception:
-                pass
-        return f
+        return _dl_sch_facts_from_val(v)
     except Exception:
         return None
 
 def sib1_facts(top):
-    out = {}
+    if not isinstance(top, dict):
+        return None
     try:
-        ce = top["message"]["c1"]["systemInformationBlockType1"]["criticalExtensions"]
-        s1 = ce.get("systemInformationBlockType1", ce)
-        out["cell_id"] = s1.get("cellIdentity")
-        out["tac"] = s1.get("trackingAreaCode")
-        pl = s1.get("cellAccessRelatedInfo", {}).get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-        out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
+        c1 = _choice_get(top.get("message"), "c1")
+        s1 = _choice_get(c1, "systemInformationBlockType1")
+        out = _extract_sib1_fields(s1)
+        if out:
+            return out
     except Exception:
         pass
-    if not out:
-        try:
-            si = top["message"]["c1"]["systemInformation"]["criticalExtensions"]\
-                   ["c1"]["systemInformation-r8"]["si-MessageList"]
-            for item in si:
-                if "sIB1" in item:
-                    s1 = item["sIB1"]
-                    out["cell_id"] = s1.get("cellIdentity")
-                    out["tac"] = s1.get("trackingAreaCode")
-                    pl = s1.get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-                    out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-        except Exception:
-            return None
-    return out or None
+    try:
+        c1 = _choice_get(top.get("message"), "c1")
+        for item in _si_items_from_c1(c1):
+            s1 = _choice_get(item, "sib1") or _choice_get(item, "sIB1")
+            out = _extract_sib1_fields(s1)
+            if out:
+                return out
+    except Exception:
+        return None
+    return None
 
 def load_state():
     try:
@@ -352,7 +407,7 @@ def decode_once():
                                "ch": CH_NAMES.get(chtype, hex(chtype)),
                                "t": time.time()}
                         if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
+                            # chtype unreliable in v0 logs; strict UPER class-tries
                             v = _adec("BCCH_BCH_Message", msg, 2)
                             if v:
                                 mfp = mib_facts(v)
