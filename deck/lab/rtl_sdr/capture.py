@@ -39,7 +39,12 @@ try:
         STATE_STANDBY,
     )
     from .usb_env import discover_rtl_devices, sample_pipeline_rss
-    from ..runtime import LabInstanceLock, STANDBY_LOCK_CONTENDED
+    from ..runtime import (
+        LabInstanceLock,
+        STANDBY_LOCK_CONTENDED,
+        append_jsonl as _runtime_append_jsonl,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _pkg_dir = Path(__file__).resolve().parent
     _lab_dir = _pkg_dir.parent
@@ -57,7 +62,12 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         STATE_STANDBY,
     )
     from usb_env import discover_rtl_devices, sample_pipeline_rss  # type: ignore
-    from runtime import LabInstanceLock, STANDBY_LOCK_CONTENDED  # type: ignore
+    from runtime import (  # type: ignore
+        LabInstanceLock,
+        STANDBY_LOCK_CONTENDED,
+        append_jsonl as _runtime_append_jsonl,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 
 
 DEFAULT_FREQS = {
@@ -198,21 +208,11 @@ def build_capture_command(
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _runtime_write_json_atomic(path, payload, dir_mode=0o700)
 
 
 def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True) + "\n")
-        fh.flush()
+    _runtime_append_jsonl(path, record)
 
 
 def _reap_subprocess_cleanly(proc: subprocess.Popen[str], grace_sec: float = 3.0) -> int:

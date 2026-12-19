@@ -9,8 +9,6 @@ and writes structured JSON to deck/lab/rtl_sdr/out/latest_soak.json.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import re
 import subprocess
 import sys
@@ -21,10 +19,17 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 try:
     from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB
     from .usb_env import sample_pipeline_rss
+    from ..runtime import write_json_atomic as _runtime_write_json_atomic
 except ImportError:  # pragma: no cover - direct script execution inside chroot
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    _pkg_dir = Path(__file__).resolve().parent
+    _lab_dir = _pkg_dir.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    if str(_pkg_dir) not in sys.path:
+        sys.path.insert(0, str(_pkg_dir))
     from __init__ import DEFAULT_OUT_DIR, RSS_BUDGET_MB  # type: ignore
     from usb_env import sample_pipeline_rss  # type: ignore
+    from runtime import write_json_atomic as _runtime_write_json_atomic  # type: ignore
 
 
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
@@ -42,14 +47,7 @@ def _check_dmesg_oom() -> Dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _runtime_write_json_atomic(path, payload, dir_mode=0o700)
 
 
 def run_soak(

@@ -20,7 +20,6 @@ artifacts under ``deck/lab/vault_sentinel/out/`` against:
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -31,6 +30,11 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.lab.gates import (
+    assemble_gate_report,
+    evaluate_soak_gate,
+    run_gates_cli,
+)
 from deck.lab.vault_sentinel import (
     CPU_OVERHEAD_BUDGET_PCT,
     DEFAULT_KEY_PATH,
@@ -117,65 +121,17 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
 
 def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     """Gate 2: 20-minute soak keeps lab CPU < 2%, RSS < 350 MB, and 0 enabled tracepoints."""
-    soak_path = out_dir / DEFAULT_SOAK_REPORT_PATH.name
-    soak = load_json_opt(soak_path)
-    if not soak:
-        return {
-            "gate": 2,
-            "name": "soak_20m_cpu_rss_teardown",
-            "status": "PENDING",
-            "reason": f"no soak report found at {soak_path}",
-        }
-
-    elapsed = float(soak.get("elapsed_sec") or 0.0)
-    cpu_pct = float(soak.get("lab_cpu_pct") or 0.0)
-    peak_rss = float(soak.get("peak_total_rss_mb") or 0.0)
-    remaining_tp = int(soak.get("enabled_after_teardown") or 0)
-    oom_events = soak.get("new_oom_events") or []
-
-    failures: List[str] = []
-    if soak.get("status") != "PASS":
-        failures.append(f"soak status={soak.get('status')}")
-    if elapsed < MIN_SOAK_DURATION_SEC:
-        failures.append(
-            f"soak duration {elapsed}s < required {MIN_SOAK_DURATION_SEC}s (20 min)"
-        )
-    if cpu_pct >= CPU_OVERHEAD_BUDGET_PCT:
-        failures.append(
-            f"lab CPU overhead {cpu_pct}% >= {CPU_OVERHEAD_BUDGET_PCT}% budget"
-        )
-    if peak_rss >= RSS_BUDGET_MB:
-        failures.append(f"peak total RSS {peak_rss} MB >= {RSS_BUDGET_MB} MB budget")
-    if remaining_tp != 0:
-        failures.append(f"{remaining_tp} tracepoint(s) still enabled after teardown")
-    if oom_events:
-        failures.append(f"{len(oom_events)} OOM event(s) detected")
-
-    if failures:
-        return {
-            "gate": 2,
-            "name": "soak_20m_cpu_rss_teardown",
-            "status": "FAIL",
-            "reason": "; ".join(failures),
-            "elapsed_sec": elapsed,
-            "lab_cpu_pct": cpu_pct,
-            "peak_total_rss_mb": peak_rss,
-            "enabled_after_teardown": remaining_tp,
-        }
-
-    return {
-        "gate": 2,
-        "name": "soak_20m_cpu_rss_teardown",
-        "status": "PASS",
-        "reason": (
-            f"soak passed ({elapsed}s, CPU {cpu_pct}% < {CPU_OVERHEAD_BUDGET_PCT}%, "
-            f"RSS {peak_rss} MB < {RSS_BUDGET_MB} MB, 0 tracepoints left enabled)"
-        ),
-        "elapsed_sec": elapsed,
-        "lab_cpu_pct": cpu_pct,
-        "peak_total_rss_mb": peak_rss,
-        "enabled_after_teardown": remaining_tp,
-    }
+    return evaluate_soak_gate(
+        out_dir,
+        gate_number=2,
+        gate_name="soak_20m_cpu_rss_teardown",
+        soak_filename=DEFAULT_SOAK_REPORT_PATH.name,
+        min_duration_sec=MIN_SOAK_DURATION_SEC,
+        rss_budget_mb=RSS_BUDGET_MB,
+        use_nominal_duration=False,
+        max_cpu_pct=CPU_OVERHEAD_BUDGET_PCT,
+        require_zero_tracepoints=True,
+    )
 
 
 def evaluate_gate_3(
@@ -246,41 +202,24 @@ def evaluate_all_gates(
     g1 = evaluate_gate_1(out_dir)
     g2 = evaluate_gate_2(out_dir)
     g3 = evaluate_gate_3(out_dir, ring_dirs=ring_dirs, check_files=check_files)
-    ready = all(g["status"] == "PASS" for g in (g1, g2, g3))
-    g4 = {
-        "gate": 4,
-        "name": "production_promotion",
-        "status": "READY" if ready else "BLOCKED",
-        "reason": (
+    return assemble_gate_report(
+        out_dir,
+        [g1, g2, g3],
+        gate4_name="production_promotion",
+        ready_reason=(
             "Gates 1-3 passed; eligible for production promotion into deck/lte_decode.py, "
             "deck/deck_server.py, deck/rf_watchdog.py, and boot/99-deck.sh"
-            if ready
-            else "blocked until Gates 1, 2, and 3 all PASS"
         ),
-        "targets": [
+        targets=[
             "deck/lte_decode.py:L318-L330 (signed hash-chained ring_manifest sealing)",
             "deck/deck_server.py:L548-L626 (/api/vault & /api/verify signature + chain checks)",
             "deck/rf_watchdog.py (curated kernel tracepoint anomaly alerting)",
             "boot/99-deck.sh:L482-L540 (optional read-only /sys and debugfs mount)",
         ],
-    }
-    return {
-        "out_dir": str(out_dir),
-        "graduation_ready": ready,
-        "gates": [g1, g2, g3, g4],
-    }
+    )
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Evaluate vault_sentinel lab graduation gates (Gates 1-4)."
-    )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=DEFAULT_OUT_DIR,
-        help="Lab output directory to inspect.",
-    )
+def _add_vault_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ring-dir",
         action="append",
@@ -293,21 +232,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Verify chain/signatures only in Gate 3.",
     )
-    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
-    args = parser.parse_args(argv)
 
-    result = evaluate_all_gates(
-        out_dir=args.out_dir,
-        ring_dirs=args.ring_dirs,
-        check_files=not args.chain_only,
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return run_gates_cli(
+        description="Evaluate vault_sentinel lab graduation gates (Gates 1-4).",
+        banner="VAULT-SENTINEL GATES",
+        default_out_dir=DEFAULT_OUT_DIR,
+        evaluate_fn=lambda args: evaluate_all_gates(
+            out_dir=args.out_dir,
+            ring_dirs=args.ring_dirs,
+            check_files=not args.chain_only,
+        ),
+        extra_args_fn=_add_vault_cli_args,
+        argv=argv,
     )
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"[VAULT-SENTINEL GATES] graduation_ready={result['graduation_ready']}")
-        for g in result["gates"]:
-            print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
-    return 0 if result["graduation_ready"] else 1
 
 
 if __name__ == "__main__":

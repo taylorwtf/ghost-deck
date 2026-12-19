@@ -15,7 +15,6 @@ Operating rules:
 """
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -28,12 +27,20 @@ import time
 import wave
 
 try:
-    from deck.lab.runtime import lab_runtime_path
+    from deck.lab.runtime import (
+        LabInstanceLock,
+        lab_runtime_path,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
-    from runtime import lab_runtime_path  # type: ignore
+    from runtime import (  # type: ignore
+        LabInstanceLock,
+        lab_runtime_path,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 
 TINYCAP = "/system/bin/tinycap"
 TINYPLAY = "/system/bin/tinyplay"
@@ -90,40 +97,24 @@ def is_executable(path):
 
 
 def acquire_alsa_lock_nb(lock_path=ALSA_LOCK):
-    """Attempt a non-blocking exclusive flock on ALSA_LOCK.
+    """Attempt a non-blocking exclusive flock on ALSA_LOCK via ``LabInstanceLock``.
 
-    Returns an open file handle on success, or None if another process (e.g. talk_ptt.py)
-    holds the lock.
+    Returns an acquired ``LabInstanceLock`` handle on success, or ``None`` if
+    another process (e.g. talk_ptt.py) holds the lock or the path is unsafe.
     """
-    lock_dir = os.path.dirname(lock_path)
-    if lock_dir:
-        os.makedirs(lock_dir, exist_ok=True)
-    fh = open(lock_path, "a+")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        try:
-            fh.close()
-        except OSError:
-            pass
+    lock = LabInstanceLock(lock_path)
+    res = lock.try_acquire()
+    if not res.acquired:
         return None
-    try:
-        fh.seek(0)
-        fh.truncate()
-        fh.write("acoustic_probe:%d\n" % os.getpid())
-        fh.flush()
-    except OSError:
-        pass
-    return fh
+    return lock
 
 
 def release_alsa_lock(fh):
     if fh is None:
         return
-    try:
-        fcntl.flock(fh, fcntl.LOCK_UN)
-    except OSError:
-        pass
+    if hasattr(fh, "release"):
+        fh.release()
+        return
     try:
         fh.close()
     except OSError:
@@ -708,14 +699,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
 
 
 def atomic_write_json(path, payload):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    _runtime_write_json_atomic(path, payload)
 
 
 def run_probe_suite(

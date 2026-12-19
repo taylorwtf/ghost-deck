@@ -29,8 +29,9 @@ import os
 import re
 import sqlite3
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
@@ -57,6 +58,21 @@ UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def utc_iso(ts: Optional[float] = None) -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    when = time.time() if ts is None else ts
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+
+def is_opt_in_enabled(
+    env_var: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Return True iff ``env_var`` is explicitly set to ``"1"``."""
+    source = os.environ if env is None else env
+    return str(source.get(env_var, "")).strip() == "1"
 
 
 def get_runtime_root(env: Optional[Mapping[str, str]] = None) -> Path:
@@ -185,7 +201,16 @@ class LabInstanceLock:
         abs_path = os.path.abspath(self.lock_path)
         parent = os.path.dirname(abs_path)
         if parent:
-            os.makedirs(parent, exist_ok=True)
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError as exc:
+                return LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=f"STANDBY_LOCK_IO_ERROR:{exc.errno}",
+                    lock_path=self.lock_path,
+                    owner_pid=None,
+                )
 
         if os.path.islink(abs_path):
             return LockResult(
@@ -295,23 +320,224 @@ class LabInstanceLock:
         self.release()
 
 
+def acquire_exclusive_lock(
+    lockfile_path: Union[str, os.PathLike[str]],
+) -> Optional[int]:
+    """Acquire a non-blocking exclusive ``flock`` via ``LabInstanceLock``.
+
+    Refuses symlinks via ``os.path.islink`` and ``os.O_NOFOLLOW`` with mode
+    ``0o600``. Returns the open file descriptor on success, or ``None`` on
+    contention or unsafe path.
+    """
+    lock = LabInstanceLock(lockfile_path)
+    res = lock.try_acquire()
+    if not res.acquired:
+        return None
+    fd = lock._fd
+    lock._fd = None
+    return fd
+
+
+def release_exclusive_lock(fd: Optional[int]) -> None:
+    """Release and close an exclusive lock file descriptor."""
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 def is_lock_held(lock_path: Union[str, os.PathLike[str]]) -> bool:
     """Return True if another process currently holds an ``flock`` on ``lock_path``."""
     path = os.fspath(lock_path)
     if not os.path.exists(path) or os.path.islink(path):
         return False
-    fd = os.open(path, os.O_RDONLY)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
-            raise
+            return False
         fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def atomic_write_text(
+    path: Union[str, os.PathLike[str]],
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    dir_mode: Optional[int] = None,
+    prefix: str = ".tmp_lab_",
+) -> None:
+    """Atomically write UTF-8 text via sibling temp file + ``os.fsync`` + ``os.replace``."""
+    abs_path = os.path.abspath(os.fspath(path))
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+        if dir_mode is not None:
+            try:
+                os.chmod(parent, dir_mode)
+            except OSError:
+                pass
+    tmp_path = os.path.join(
+        parent, f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+    )
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_json_atomic(
+    path: Union[str, os.PathLike[str]],
+    payload: Any,
+    *,
+    indent: Optional[int] = 2,
+    sort_keys: bool = True,
+    separators: Optional[Tuple[str, str]] = None,
+    mode: Optional[int] = None,
+    dir_mode: Optional[int] = None,
+    prefix: str = ".tmp_lab_",
+) -> None:
+    """Atomically write JSON to ``path`` via ``atomic_write_text``."""
+    text = (
+        json.dumps(
+            payload,
+            indent=indent,
+            sort_keys=sort_keys,
+            separators=separators,
+        )
+        + "\n"
+    )
+    atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
+
+
+def load_json_opt(path: Union[str, os.PathLike[str]]) -> Optional[Dict[str, Any]]:
+    """Load a JSON object file if present and valid, else return None."""
+    target = Path(path)
+    if not target.is_file():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_jsonl(
+    path: Union[str, os.PathLike[str]],
+    *,
+    skip_invalid: bool = False,
+) -> List[Dict[str, Any]]:
+    """Read a JSONL file into a list of dicts, skipping blank lines."""
+    target = Path(path)
+    if not target.is_file():
+        return []
+    out: List[Dict[str, Any]] = []
+    with open(target, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                if skip_invalid:
+                    continue
+                raise
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def _read_vmrss_kb(status_path: Path) -> Optional[int]:
+    try:
+        text = status_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return None
+
+
+def measure_self_rss_mb(
+    proc_root: Union[str, os.PathLike[str]] = "/proc",
+) -> Optional[float]:
+    """Return current process VmRSS in MiB, or None if unreadable."""
+    kb = _read_vmrss_kb(Path(proc_root) / str(os.getpid()) / "status")
+    if kb is None:
+        return None
+    return round(kb / 1024.0, 2)
+
+
+def measure_pipeline_rss_mb(
+    proc_root: Union[str, os.PathLike[str]] = "/proc",
+    patterns: Sequence[str] = (),
+) -> Tuple[float, Dict[str, float]]:
+    """Measure combined RSS (MiB) of matching processes in ``proc_root``."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return 0.0, {}
+
+    per_proc: Dict[str, float] = {}
+    total_kb = 0
+    my_pid = os.getpid()
+
+    for entry in os.listdir(root):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        pdir = root / entry
+        try:
+            raw_cmd = (pdir / "cmdline").read_bytes()
+        except OSError:
+            continue
+        cmdline = " ".join(
+            tok.decode("utf-8", "replace") for tok in raw_cmd.split(b"\0") if tok
+        )
+        matched = pid == my_pid or any(pat in cmdline for pat in patterns)
+        if not matched:
+            continue
+        kb = _read_vmrss_kb(pdir / "status")
+        if kb is None:
+            continue
+        total_kb += kb
+        label = f"{pid}:{cmdline[:60]}" if cmdline else f"{pid}:self"
+        per_proc[label] = round(kb / 1024.0, 2)
+
+    return round(total_kb / 1024.0, 2), per_proc
 
 
 class RotatingJsonlWriter:
@@ -427,6 +653,25 @@ class RotatingJsonlWriter:
             except OSError:
                 pass
         return total
+
+
+def append_jsonl(
+    path: Union[str, os.PathLike[str]],
+    record: Any,
+    *,
+    max_file_bytes: Optional[int] = None,
+    max_total_bytes: Optional[int] = None,
+    backup_count: int = DEFAULT_JSONL_BACKUPS,
+    writer: Optional[RotatingJsonlWriter] = None,
+) -> int:
+    """Append a single compact JSON record through ``RotatingJsonlWriter``."""
+    target_writer = writer or RotatingJsonlWriter(
+        path,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        backup_count=backup_count,
+    )
+    return target_writer.append(record)
 
 
 def _validate_identifier(name: str, kind: str) -> str:
@@ -599,10 +844,21 @@ __all__ = [
     "RotatingJsonlWriter",
     "STANDBY_LOCK_CONTENDED",
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
+    "acquire_exclusive_lock",
+    "append_jsonl",
+    "atomic_write_text",
     "get_runtime_root",
     "is_lock_held",
+    "is_opt_in_enabled",
     "lab_runtime_dir",
     "lab_runtime_path",
+    "load_json_opt",
+    "load_jsonl",
+    "measure_pipeline_rss_mb",
+    "measure_self_rss_mb",
     "prune_sqlite_tables",
+    "release_exclusive_lock",
     "sqlite_db_bytes",
+    "utc_iso",
+    "write_json_atomic",
 ]

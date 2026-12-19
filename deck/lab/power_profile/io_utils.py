@@ -6,12 +6,9 @@ Strictly Python 3 standard library only, offline-first, and self-healing.
 from __future__ import annotations
 
 import errno
-import fcntl
-import json
 import os
 import stat
-import tempfile
-import time
+import sys
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from . import (
@@ -22,117 +19,90 @@ from . import (
     VERIFY_WRITABLE,
 )
 
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        LockContentionError,
+        RotatingJsonlWriter,
+        append_jsonl as _runtime_append_jsonl,
+        atomic_write_text as _runtime_atomic_write_text,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        utc_iso,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        LockContentionError,
+        RotatingJsonlWriter,
+        append_jsonl as _runtime_append_jsonl,
+        atomic_write_text as _runtime_atomic_write_text,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        utc_iso,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
+
 
 def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True only when DECK_LAB_POWER_PROFILE=1 is explicitly set."""
-    source = os.environ if env is None else env
-    return str(source.get(ENV_OPT_IN, "")).strip() == "1"
+    return _runtime_is_opt_in_enabled(ENV_OPT_IN, env=env)
 
 
-def utc_iso(ts: Optional[float] = None) -> str:
-    """Return an ISO-8601 UTC timestamp string."""
-    now = time.time() if ts is None else ts
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+class LockBusyError(LockContentionError):
+    """Raised when another writer already holds the non-blocking flock or lockfile is unsafe."""
 
 
-class LockBusyError(RuntimeError):
-    """Raised when another writer already holds the non-blocking flock."""
+class SingleInstanceLock(LabInstanceLock):
+    """Non-blocking flock-based single-writer lockfile delegating to ``LabInstanceLock``."""
 
-
-class SingleInstanceLock:
-    """Non-blocking flock-based single-writer lockfile."""
-
-    def __init__(self, lock_path: str) -> None:
-        self.lock_path = lock_path
-        self._fd: Optional[int] = None
-
-    def acquire(self) -> None:
-        parent = os.path.dirname(os.path.abspath(self.lock_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(fd)
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise LockBusyError(
-                    f"Lock already held: {self.lock_path}"
-                ) from exc
-            raise
-        try:
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            os.fsync(fd)
-        except OSError:
-            pass
-        self._fd = fd
-
-    def release(self) -> None:
-        fd = self._fd
-        if fd is None:
-            return
-        self._fd = None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    @property
-    def locked(self) -> bool:
-        return self._fd is not None
-
-    def __enter__(self) -> "SingleInstanceLock":
-        self.acquire()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
+    def acquire(self) -> None:  # type: ignore[override]
+        res = self.try_acquire()
+        if not res.acquired:
+            raise LockBusyError(
+                res.lock_path,
+                owner_pid=res.owner_pid,
+                reason=res.reason,
+                message=(
+                    f"Unsafe symlink lockfile rejected: {res.lock_path}"
+                    if res.reason == "STANDBY_LOCK_UNSAFE_SYMLINK"
+                    else f"Lock already held: {res.lock_path}"
+                ),
+            )
 
 
 def atomic_write_text(path: str, content: str) -> None:
     """Atomically write UTF-8 text to path via sibling temp file + fsync + replace."""
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        prefix=".tmp_power_profile_", suffix=".tmp", dir=parent
-    )
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    _runtime_atomic_write_text(path, content, prefix=".tmp_power_profile_")
 
 
 def atomic_write_json(path: str, payload: Mapping[str, Any]) -> None:
     """Atomically write formatted JSON to path."""
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    atomic_write_text(path, text)
+    _runtime_write_json_atomic(path, payload, prefix=".tmp_power_profile_")
 
 
-def append_jsonl(path: str, record: Mapping[str, Any]) -> None:
-    """Append a single compact JSON record to a JSONL file."""
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    line = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
-    with open(abs_path, "a", encoding="utf-8") as handle:
-        handle.write(line)
-        handle.flush()
+def append_jsonl(
+    path: str,
+    record: Mapping[str, Any],
+    *,
+    max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+    backup_count: int = DEFAULT_JSONL_BACKUPS,
+    writer: Optional[RotatingJsonlWriter] = None,
+) -> None:
+    """Append a single compact JSON record through the size-capped rotating writer."""
+    _runtime_append_jsonl(
+        path,
+        record,
+        max_total_bytes=max_total_bytes,
+        backup_count=backup_count,
+        writer=writer,
+    )
 
 
 def safe_read_text(path: str) -> Optional[str]:
@@ -313,3 +283,18 @@ def inspect_sysfs_node(
         "verification_status": verification_status,
         "error": read_error,
     }
+
+
+__all__ = [
+    "LockBusyError",
+    "SingleInstanceLock",
+    "append_jsonl",
+    "atomic_write_json",
+    "atomic_write_text",
+    "check_sysfs_available",
+    "inspect_sysfs_node",
+    "is_opt_in_enabled",
+    "safe_read_text",
+    "safe_write_text",
+    "utc_iso",
+]

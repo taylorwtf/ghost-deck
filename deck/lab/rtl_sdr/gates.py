@@ -11,31 +11,28 @@ Evaluates recorded on-device artifacts in deck/lab/rtl_sdr/out/ against:
 
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-try:
-    from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB
-except ImportError:  # pragma: no cover - direct script execution inside chroot
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from __init__ import DEFAULT_OUT_DIR, RSS_BUDGET_MB  # type: ignore
+if __package__ in (None, ""):
+    sys.path.insert(
+        0,
+        str(Path(__file__).resolve().parent.parent.parent.parent),
+    )
+
+from deck.lab.gates import (
+    assemble_gate_report,
+    evaluate_soak_gate,
+    run_gates_cli,
+)
+from deck.lab.rtl_sdr import DEFAULT_OUT_DIR, RSS_BUDGET_MB
+from deck.lab.runtime import load_json_opt as _load_json_opt
 
 
 MIN_PROBE_DURATION_SEC = 60.0
 MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
-
-
-def _load_json_opt(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
@@ -157,97 +154,47 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
 def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
     """Gate 3: 20-minute soak keeps total pipeline RSS < 350 MB with zero OOM events."""
-    soak_path = out_dir / "latest_soak.json"
-    soak = _load_json_opt(soak_path)
-    if not soak:
-        return {
-            "gate": 3,
-            "name": "soak_20m_rss_under_350mb",
-            "status": "PENDING",
-            "reason": f"no soak report found at {soak_path}",
-        }
-
-    peak = float(soak.get("peak_total_rss_mb") or 0.0)
-    oom_events = soak.get("new_oom_events") or []
-    duration = max(
-        float(soak.get("duration_nominal_sec") or 0.0),
-        float(soak.get("elapsed_sec") or 0.0),
+    return evaluate_soak_gate(
+        out_dir,
+        gate_number=3,
+        gate_name="soak_20m_rss_under_350mb",
+        soak_filename="latest_soak.json",
+        min_duration_sec=MIN_SOAK_DURATION_SEC,
+        rss_budget_mb=RSS_BUDGET_MB,
+        use_nominal_duration=True,
     )
-
-    failures: List[str] = []
-    if soak.get("status") != "PASS":
-        failures.append(f"soak status={soak.get('status')}")
-    if duration < MIN_SOAK_DURATION_SEC:
-        failures.append(f"soak duration {duration}s < required {MIN_SOAK_DURATION_SEC}s (20 min)")
-    if peak >= RSS_BUDGET_MB:
-        failures.append(f"peak total RSS {peak} MB >= {RSS_BUDGET_MB} MB budget")
-    if oom_events:
-        failures.append(f"{len(oom_events)} OOM event(s) detected")
-
-    if failures:
-        return {
-            "gate": 3,
-            "name": "soak_20m_rss_under_350mb",
-            "status": "FAIL",
-            "reason": "; ".join(failures),
-            "peak_total_rss_mb": peak,
-            "duration_sec": duration,
-        }
-
-    return {
-        "gate": 3,
-        "name": "soak_20m_rss_under_350mb",
-        "status": "PASS",
-        "reason": f"soak passed ({duration}s, peak RSS {peak} MB < {RSS_BUDGET_MB} MB, 0 OOM)",
-        "peak_total_rss_mb": peak,
-        "duration_sec": duration,
-    }
 
 
 def evaluate_all_gates(out_dir: Path = DEFAULT_OUT_DIR) -> Dict[str, Any]:
     g1 = evaluate_gate_1(out_dir)
     g2 = evaluate_gate_2(out_dir)
     g3 = evaluate_gate_3(out_dir)
-    ready = all(g["status"] == "PASS" for g in (g1, g2, g3))
-    g4 = {
-        "gate": 4,
-        "name": "production_integration",
-        "status": "READY" if ready else "BLOCKED",
-        "reason": (
+    return assemble_gate_report(
+        out_dir,
+        [g1, g2, g3],
+        gate4_name="production_integration",
+        ready_reason=(
             "Gates 1-3 passed; eligible for production promotion into deck/rf_collector.py, "
             "deck/index.html, and optional deck/amap_es56.js"
-            if ready
-            else "blocked until Gates 1, 2, and 3 all PASS"
         ),
-        "targets": [
+        targets=[
             "deck/rf_collector.py:L204",
             "deck/index.html:L906",
             "deck/index.html:L1026",
             "deck/index.html:L1993",
             "deck/amap_es56.js (optional ADS-B tracks)",
         ],
-    }
-    return {
-        "out_dir": str(out_dir),
-        "graduation_ready": ready,
-        "gates": [g1, g2, g3, g4],
-    }
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Evaluate RTL-SDR lab graduation gates (Gates 1-4).")
-    p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Lab output directory to inspect.")
-    p.add_argument("--json", action="store_true", help="Emit JSON report.")
-    args = p.parse_args(argv)
-
-    result = evaluate_all_gates(args.out_dir)
-    if args.json:
-        print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"[RTL-LAB GATES] graduation_ready={result['graduation_ready']}")
-        for g in result["gates"]:
-            print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
-    return 0 if result["graduation_ready"] else 1
+    return run_gates_cli(
+        description="Evaluate RTL-SDR lab graduation gates (Gates 1-4).",
+        banner="RTL-LAB GATES",
+        default_out_dir=DEFAULT_OUT_DIR,
+        evaluate_fn=lambda args: evaluate_all_gates(args.out_dir),
+        argv=argv,
+    )
 
 
 if __name__ == "__main__":

@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from deck.lab import (
     acoustic_probe,
+    gates as lab_gates,
     gnss_probe,
     lte_phy_tap,
     modem_ctrl_probe,
@@ -31,6 +34,7 @@ from deck.lab import (
     wifi_motion_lab,
     wifi_phy_probe,
 )
+from deck.lab.power_profile import io_utils as power_io_utils
 from deck.lab.rtl_sdr.capture import RtlCaptureRunner
 from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon
 
@@ -410,6 +414,9 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "acoustic_probe.py",
             REPO_ROOT / "deck" / "lab" / "sensor_probe" / "fusion_daemon.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "capture.py",
+            REPO_ROOT / "deck" / "lab" / "gnss_probe" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py",
         ]
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
@@ -427,6 +434,260 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
                 0,
                 f"Direct execution failed for {script}: {proc.stderr}",
             )
+
+
+_BOUNDED_GUARD_TOKENS = frozenset(
+    {
+        "copy_truncate_rotate",
+        "enforce_out_cap",
+        "max_bytes",
+        "max_file_bytes",
+        "max_total_bytes",
+        "cap_bytes",
+        "RotatingJsonlWriter",
+    }
+)
+
+
+def _call_open_mode(node: ast.Call) -> str | None:
+    if not (isinstance(node.func, ast.Name) and node.func.id == "open"):
+        return None
+    if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+        if isinstance(node.args[1].value, str):
+            return node.args[1].value
+    for kw in node.keywords:
+        if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+            if isinstance(kw.value.value, str):
+                return kw.value.value
+    return None
+
+
+def _subtree_has_bounded_guard(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id in _BOUNDED_GUARD_TOKENS:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr in _BOUNDED_GUARD_TOKENS:
+            return True
+        if isinstance(sub, ast.arg) and sub.arg in _BOUNDED_GUARD_TOKENS:
+            return True
+    return False
+
+
+def _subtree_mentions_json(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr in ("dumps", "dump"):
+            return True
+        if isinstance(sub, ast.Name) and "json" in sub.id.lower():
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            if ".jsonl" in sub.value.lower():
+                return True
+    return False
+
+
+def find_lab_drift_violations(source: str, rel_path: str) -> list[str]:
+    """Return structural drift violations for a non-runtime module under deck/lab/."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    parent_map: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[child] = parent
+
+    def _enclosing_scope(node: ast.AST) -> ast.AST:
+        cur: ast.AST | None = node
+        enclosing_fn: ast.AST | None = None
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)) and enclosing_fn is None:
+                enclosing_fn = cur
+            if isinstance(cur, ast.ClassDef):
+                return cur
+            cur = parent_map.get(cur)
+        return enclosing_fn if enclosing_fn is not None else tree
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            is_flock = (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "flock"
+            ) or (isinstance(node.func, ast.Name) and node.func.id == "flock")
+            if is_flock:
+                violations.append(
+                    f"{rel_path}:{node.lineno}: raw flock() call outside deck/lab/runtime.py"
+                )
+                continue
+
+            mode = _call_open_mode(node)
+            if mode is not None and "a" in mode:
+                scope = _enclosing_scope(node)
+                scope_name = getattr(scope, "name", "")
+                is_jsonl_context = (
+                    "jsonl" in scope_name.lower() or _subtree_mentions_json(scope)
+                )
+                if is_jsonl_context and not _subtree_has_bounded_guard(scope):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: unbounded open(..., {mode!r}) JSONL appender outside deck/lab/runtime.py"
+                    )
+
+    return violations
+
+
+class TestExpandedRuntimeAndGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="lab_unified_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_power_profile_single_instance_lock_rejects_symlink_and_uses_0600(self) -> None:
+        target = Path(self.tmpdir) / "victim.txt"
+        target.write_text("ORIGINAL_SECRET\n", encoding="utf-8")
+        sym_lock = Path(self.tmpdir) / "power.lock"
+        os.symlink(target, sym_lock)
+
+        lock = power_io_utils.SingleInstanceLock(str(sym_lock))
+        with self.assertRaises(power_io_utils.LockBusyError) as ctx:
+            lock.acquire()
+        self.assertEqual(ctx.exception.reason, "STANDBY_LOCK_UNSAFE_SYMLINK")
+        self.assertEqual(target.read_text(encoding="utf-8"), "ORIGINAL_SECRET\n")
+        self.assertFalse(lock.locked)
+
+        reg_lock_path = Path(self.tmpdir) / "regular.lock"
+        reg_lock = power_io_utils.SingleInstanceLock(str(reg_lock_path))
+        reg_lock.acquire()
+        try:
+            self.assertTrue(reg_lock.locked)
+            mode = stat.S_IMODE(os.stat(reg_lock_path).st_mode)
+            self.assertEqual(mode, 0o600)
+        finally:
+            reg_lock.release()
+        self.assertFalse(reg_lock.locked)
+
+    def test_runtime_shared_io_and_rss_primitives(self) -> None:
+        self.assertRegex(runtime.utc_iso(0.0), r"^1970-01-01T00:00:00Z$")
+        self.assertTrue(runtime.is_opt_in_enabled("DECK_TEST_OPT", env={"DECK_TEST_OPT": "1"}))
+        self.assertFalse(runtime.is_opt_in_enabled("DECK_TEST_OPT", env={"DECK_TEST_OPT": "0"}))
+
+        json_path = Path(self.tmpdir) / "state.json"
+        runtime.write_json_atomic(json_path, {"b": 2, "a": 1}, mode=0o640)
+        self.assertEqual(stat.S_IMODE(os.stat(json_path).st_mode), 0o640)
+        self.assertEqual(runtime.load_json_opt(json_path), {"a": 1, "b": 2})
+        self.assertIsNone(runtime.load_json_opt(Path(self.tmpdir) / "missing.json"))
+
+        # Failed serialization cleans up temporary file
+        before_files = set(os.listdir(self.tmpdir))
+        with self.assertRaises(TypeError):
+            runtime.write_json_atomic(Path(self.tmpdir) / "bad.json", {"bad": object()})
+        self.assertEqual(set(os.listdir(self.tmpdir)), before_files)
+
+        jsonl_path = Path(self.tmpdir) / "events.jsonl"
+        runtime.append_jsonl(jsonl_path, {"seq": 1}, max_total_bytes=4096)
+        runtime.append_jsonl(jsonl_path, {"seq": 2}, max_total_bytes=4096)
+        self.assertEqual(runtime.load_jsonl(jsonl_path), [{"seq": 1}, {"seq": 2}])
+        with open(jsonl_path, "a", encoding="utf-8") as fh:
+            fh.write("{not-json\n")
+        with self.assertRaises(json.JSONDecodeError):
+            runtime.load_jsonl(jsonl_path, skip_invalid=False)
+        self.assertEqual(
+            runtime.load_jsonl(jsonl_path, skip_invalid=True),
+            [{"seq": 1}, {"seq": 2}],
+        )
+
+        # Exclusive lock fd wrapper rejects symlinks and enforces contention
+        lock_path = Path(self.tmpdir) / "excl.lock"
+        fd = runtime.acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            self.assertIsNone(runtime.acquire_exclusive_lock(lock_path))
+            self.assertTrue(runtime.is_lock_held(lock_path))
+        finally:
+            runtime.release_exclusive_lock(fd)
+        self.assertFalse(runtime.is_lock_held(lock_path))
+
+        # Fake /proc RSS measurement
+        fake_proc = Path(self.tmpdir) / "proc"
+        my_pid = str(os.getpid())
+        (fake_proc / my_pid).mkdir(parents=True)
+        (fake_proc / my_pid / "cmdline").write_bytes(b"python3\0test_runner.py\0")
+        (fake_proc / my_pid / "status").write_text("Name:\tpython3\nVmRSS:\t20480 kB\n", encoding="utf-8")
+        (fake_proc / "99999").mkdir(parents=True)
+        (fake_proc / "99999" / "cmdline").write_bytes(b"python3\0deck/rf_collector.py\0")
+        (fake_proc / "99999" / "status").write_text("Name:\tpython3\nVmRSS:\t10240 kB\n", encoding="utf-8")
+        self.assertEqual(runtime.measure_self_rss_mb(fake_proc), 20.0)
+        total_mb, per_proc = runtime.measure_pipeline_rss_mb(fake_proc, patterns=("rf_collector.py",))
+        self.assertEqual(total_mb, 30.0)
+        self.assertEqual(len(per_proc), 2)
+
+    def test_shared_gates_engine(self) -> None:
+        out_dir = Path(self.tmpdir) / "gates_out"
+        out_dir.mkdir()
+        pending = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=2, gate_name="soak_test"
+        )
+        self.assertEqual(pending["status"], "PENDING")
+
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 180.0,
+                "new_oom_events": [],
+            },
+        )
+        passed = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=2, gate_name="soak_test"
+        )
+        self.assertEqual(passed["status"], "PASS")
+        report = lab_gates.assemble_gate_report(
+            out_dir,
+            [{"gate": 1, "name": "g1", "status": "PASS", "reason": "ok"}, passed],
+            ready_reason="ready",
+            targets=["deck/example.py"],
+        )
+        self.assertTrue(report["graduation_ready"])
+        self.assertEqual(report["gates"][-1]["status"], "READY")
+
+
+class TestLabStructuralDriftGuard(unittest.TestCase):
+    def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:
+        lab_root = REPO_ROOT / "deck" / "lab"
+        violations: list[str] = []
+        for py_file in sorted(lab_root.rglob("*.py")):
+            rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+            if rel_path == "deck/lab/runtime.py":
+                continue
+            source = py_file.read_text(encoding="utf-8")
+            violations.extend(find_lab_drift_violations(source, rel_path))
+        self.assertEqual(
+            violations,
+            [],
+            "Found lab runtime drift violations:\n" + "\n".join(violations),
+        )
+
+    def test_ast_guard_catches_synthetic_flock_and_unbounded_jsonl(self) -> None:
+        raw_flock_src = (
+            "import fcntl\n"
+            "def lock_it(fd):\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        )
+        flock_violations = find_lab_drift_violations(
+            raw_flock_src, "deck/lab/synthetic_flock.py"
+        )
+        self.assertEqual(len(flock_violations), 1)
+        self.assertIn("flock()", flock_violations[0])
+
+        unbounded_jsonl_src = (
+            "import json\n"
+            "def append_jsonl(path, rec):\n"
+            "    with open(path, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps(rec) + '\\n')\n"
+        )
+        jsonl_violations = find_lab_drift_violations(
+            unbounded_jsonl_src, "deck/lab/synthetic_jsonl.py"
+        )
+        self.assertEqual(len(jsonl_violations), 1)
+        self.assertIn("unbounded open", jsonl_violations[0])
 
 
 if __name__ == "__main__":
