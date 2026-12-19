@@ -6,7 +6,7 @@ DECK_DIR="${DECK_DIR:-$CH/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"
 HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
 CHROOT_LOG="${CHROOT_LOG:-/root/deck/logs/deck.log}"
-KMSG_PATH="${KMSG_PATH:-/dev/kmsg}"
+KMSG="${KMSG:-/dev/kmsg}"
 PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
 PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 PSTORE_DIR="${PSTORE_DIR:-/sys/fs/pstore}"
@@ -253,17 +253,18 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG_PATH:-}" ] && [ ! -L "$KMSG_PATH" ]; then
-    if [ -c "$KMSG_PATH" ] || [ -f "$KMSG_PATH" ]; then
-      printf '99-deck: %s\n' "$_km_msg" >> "$KMSG_PATH" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
     fi
   fi
+  return 0
 }
 
 
 boot_log() {
   _msg="$1"
-  _expected_uid="${2:-0}"
+  _expected_uid="${2:-${DECK_EXPECTED_UID:-0}}"
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
@@ -378,8 +379,7 @@ check_pil_guard_status() {
     _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=MISSING($_pil_missing)"
   fi
 
-  boot_log "$_pil_line"
-  kmsg_log "$_pil_line"
+  boot_log "$_pil_line" "$_pil_uid"
 }
 
 # Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded UTC-timestamped archive.
