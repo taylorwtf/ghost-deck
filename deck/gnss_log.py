@@ -19,7 +19,8 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
-import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
+import errno, fcntl, json, os, re, subprocess, sys, time
+from db import init_schema, rw_db
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -80,13 +81,10 @@ def parse_fixes(text):
 
 def db_insert_fix(ts, f):
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-                  "sats INTEGER,cn0 REAL)")
-        c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                  (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
-        c.commit()
-        c.close()
+        with rw_db(RFDB) as c:
+            c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+                      (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
+            c.commit()
         return True
     except Exception:
         return False
@@ -131,6 +129,7 @@ def main():
         sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    init_schema(RFDB)
     fh = open(OUT, "a")
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",

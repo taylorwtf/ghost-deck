@@ -177,6 +177,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         lte_decode.MIB_F = self.mib_f
         lte_decode.PAGE_F = self.page_f
         lte_decode.PHY_F = self.phy_f
+        lte_decode.init_schema(self.rfdb)
 
     def tearDown(self):
         for k, v in self._saved.items():
@@ -244,7 +245,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             connect_calls.append(args[0])
             return orig_connect(*args, **kwargs)
 
-        with mock.patch("lte_decode.sqlite3.connect", side_effect=counting_connect):
+        with mock.patch("db.sqlite3.connect", side_effect=counting_connect):
             lte_decode.decode_once()
 
         # All tables (ring_manifest, sib1, cells) are flushed in a single WAL transaction per pass
@@ -281,12 +282,12 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
         # State file must not have been saved so next run replays cleanly
         self.assertFalse(os.path.exists(self.state_f))
-        # No sib1 table should have been committed
+        # No sib1 rows should have been committed
         if os.path.exists(self.rfdb):
             conn = sqlite3.connect(self.rfdb)
-            tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+            rows = conn.execute("SELECT count(*) FROM sib1").fetchone()[0]
             conn.close()
-            self.assertNotIn("sib1", tables)
+            self.assertEqual(rows, 0)
 
     def test_phy_samples_deque_slicing_matches_list_under_and_over_maxlen(self):
         # Under maxlen (500 samples): identical to list slicing

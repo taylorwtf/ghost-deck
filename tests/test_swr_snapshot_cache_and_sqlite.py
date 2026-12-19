@@ -77,11 +77,24 @@ def _init_full_wal_db(db_path):
 
 
 class _TrackedConn:
-    def __init__(self, inner, on_close, fail_execute=False):
-        self._inner = inner
+    def __init__(self, cm, on_close, fail_execute=False):
+        self._cm = cm
+        self._inner = None
         self._on_close = on_close
         self._fail_execute = fail_execute
         self._closed = False
+
+    def __enter__(self):
+        self._inner = self._cm.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return self._cm.__exit__(exc_type, exc, tb)
+        finally:
+            if not self._closed:
+                self._closed = True
+                self._on_close()
 
     def execute(self, *args, **kwargs):
         if self._fail_execute:
@@ -95,7 +108,8 @@ class _TrackedConn:
         if not self._closed:
             self._closed = True
             self._on_close()
-        return self._inner.close()
+        if self._inner is not None:
+            return self._inner.close()
 
 
 class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):

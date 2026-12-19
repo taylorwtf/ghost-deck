@@ -3,7 +3,7 @@
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
 import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
-import sqlite3
+from db import init_schema, rw_db
 
 for p in ("/root/deck/pylibs",):
     if p not in sys.path:
@@ -244,17 +244,6 @@ _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
 )
 
-def _open_rfdb():
-    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
-    try:
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-    except Exception:
-        c.close()
-        raise
-    return c
-
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
     batches = (
@@ -267,8 +256,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     )
     if not any(rows for _, rows in batches):
         return False
-    c = _open_rfdb()
-    try:
+    with rw_db(RFDB, isolation_level=None) as c:
         c.execute("BEGIN IMMEDIATE")
         for ddl in _RFDB_SCHEMA:
             c.execute(ddl)
@@ -276,16 +264,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
             if rows:
                 c.executemany(sql, rows)
         c.execute("COMMIT")
-        return True
-    except Exception:
-        if c.in_transaction:
-            try:
-                c.execute("ROLLBACK")
-            except Exception:
-                pass
-        raise
-    finally:
-        c.close()
+    return True
 
 def db_upsert_obs(ts, sim, data):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
@@ -479,6 +458,7 @@ def decode_once():
                       "mibs": len(mibs), "pages": pages}))
 
 def loop():
+    init_schema(RFDB)
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
         decode_once()
@@ -486,6 +466,7 @@ def loop():
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
+        init_schema(RFDB)
         ensure_pycrate()
         decode_once()
     else:

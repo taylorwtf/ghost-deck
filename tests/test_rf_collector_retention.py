@@ -28,7 +28,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self._orig_db = rf_collector.DB
         rf_collector.DB = self.db_path
-        self.db = rf_collector.db_init()
+        rf_collector.db_init()
+        self.db = sqlite3.connect(self.db_path)
 
     def tearDown(self):
         try:
@@ -132,6 +133,8 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
+        for table in ("phy", "sib1", "mib", "paging"):
+            self.db.execute(f"DROP TABLE IF EXISTS {table}")
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()

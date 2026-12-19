@@ -231,7 +231,7 @@ class TestRfWatchdog(unittest.TestCase):
             c.set_trace_callback(executed_sql.append)
             return c
 
-        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracing_connect):
+        with mock.patch("db.sqlite3.connect", side_effect=tracing_connect):
             base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
 
         # Cycle 1 must fire WATCHLIST_SEEN without UnboundLocalError on ts.

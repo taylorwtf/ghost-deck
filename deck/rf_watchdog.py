@@ -3,7 +3,8 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, time
+from db import init_schema, rw_db
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -107,8 +108,7 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
-    try:
+    with rw_db(DB) as db:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
@@ -220,10 +220,8 @@ def run_cycle(base, alerts, dirty=False):
                               prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     base["mib"] = fp
                     dirty = True
         except Exception:
@@ -245,8 +243,6 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
         db.commit()
-    finally:
-        db.close()
     # push alerts newer than last cursor; HA link heartbeat once a minute
     for a in alerts:
         if "_pushed" not in a:
@@ -275,6 +271,7 @@ def run_cycle(base, alerts, dirty=False):
 
 
 def main():
+    init_schema(DB)
     base, dirty = load_base()
     alerts = []
     while True:

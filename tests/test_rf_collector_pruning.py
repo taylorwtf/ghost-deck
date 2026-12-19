@@ -40,7 +40,8 @@ class TestRfCollectorPruning(unittest.TestCase):
         rf_collector.OUI = self.oui_path
         rf_collector.HIST_T.clear()
 
-        self.db = rf_collector.db_init()
+        rf_collector.db_init()
+        self.db = sqlite3.connect(self.db_path)
 
     def tearDown(self):
         try:

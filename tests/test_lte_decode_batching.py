@@ -13,6 +13,7 @@ DECK_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import db as deck_db
 import lte_decode
 import ld_test
 
@@ -178,7 +179,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         stderr_buf = io.StringIO()
         with mock.patch.multiple(mod, **self.paths), \
              mock.patch.object(mod, "_adec", side_effect=_fake_adec), \
-             mock.patch.object(mod.sqlite3, "connect", side_effect=spy_connect), \
+             mock.patch.object(deck_db.sqlite3, "connect", side_effect=spy_connect), \
              redirect_stdout(stdout_buf), \
              redirect_stderr(stderr_buf):
             mod.decode_once()
@@ -302,7 +303,7 @@ class TestLteDecodeBatching(unittest.TestCase):
             return spy
 
         with mock.patch.object(lte_decode, "RFDB", self.db_path), \
-             mock.patch.object(lte_decode.sqlite3, "connect", side_effect=spy_connect):
+             mock.patch.object(deck_db.sqlite3, "connect", side_effect=spy_connect):
             lte_decode.db_upsert_obs(1234.5, "ABSENT", [{"pci": 7, "earfcn": 2100}])
 
         self.assertEqual(len(connect_calls), 1)

@@ -95,7 +95,8 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         self._orig_db = rf_collector.DB
         rf_collector.DB = self.db_path
         rf_collector.HIST_T.clear()
-        self.db = rf_collector.db_init()
+        rf_collector.db_init()
+        self.db = sqlite3.connect(self.db_path)
         self.oui = {"AABBCC": "LabVendor"}
 
     def tearDown(self):
@@ -269,7 +270,8 @@ class TestRfCollectorWpaChunking(unittest.TestCase):
         self._orig_db = rf_collector.DB
         rf_collector.DB = self.db_path
         rf_collector.HIST_T.clear()
-        self.db = rf_collector.db_init()
+        rf_collector.db_init()
+        self.db = sqlite3.connect(self.db_path)
 
     def tearDown(self):
         self.db.close()
@@ -353,7 +355,8 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         rf_collector.DB = self.db_path
         rf_collector.OUT = self.out_path
         rf_collector.HIST_T.clear()
-        self.db = rf_collector.db_init()
+        rf_collector.db_init()
+        self.db = sqlite3.connect(self.db_path)
 
     def tearDown(self):
         self.db.close()
@@ -362,22 +365,6 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_main_survives_transient_sqlite_error_rolls_back_and_sleeps(self):
-        class _SpyDB:
-            def __init__(self, inner):
-                self._inner = inner
-                self.rollbacks = 0
-
-            def execute(self, *args, **kwargs):
-                return self._inner.execute(*args, **kwargs)
-
-            def commit(self):
-                return self._inner.commit()
-
-            def rollback(self):
-                self.rollbacks += 1
-                return self._inner.rollback()
-
-        spy_db = _SpyDB(self.db)
         poll_calls = 0
         sleep_calls = []
 
@@ -385,6 +372,10 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
             nonlocal poll_calls
             poll_calls += 1
             if poll_calls == 1:
+                db.execute(
+                    "INSERT INTO events VALUES(?,?,?,?)",
+                    (1.0, "test", "SHOULD_ROLLBACK", "transient"),
+                )
                 raise sqlite3.OperationalError("database is locked")
             st["wifi"] = "LIVE"
             st["wifi_networks"] = 1
@@ -395,7 +386,6 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
                 raise _StopMainLoop()
 
         with (
-            mock.patch.object(rf_collector, "db_init", return_value=spy_db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
             mock.patch.object(rf_collector, "ensure_socks_mount"),
             mock.patch.object(rf_collector, "wpa", return_value="OK"),
@@ -411,7 +401,10 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
                 rf_collector.main()
 
         self.assertEqual(poll_calls, 2)
-        self.assertEqual(spy_db.rollbacks, 1)
+        rolled_back_count = self.db.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='SHOULD_ROLLBACK'"
+        ).fetchone()[0]
+        self.assertEqual(rolled_back_count, 0)
         self.assertEqual(len(sleep_calls), 2)
         mock_log.assert_called_once()
         self.assertIn("database is locked", str(mock_log.call_args))
@@ -437,7 +430,6 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
                 raise _StopMainLoop()
 
         with (
-            mock.patch.object(rf_collector, "db_init", return_value=self.db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
             mock.patch.object(rf_collector, "ensure_socks_mount"),
             mock.patch.object(rf_collector, "wpa", return_value="OK"),

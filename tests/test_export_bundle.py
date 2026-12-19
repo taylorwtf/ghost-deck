@@ -138,20 +138,22 @@ class TestExportBundle(unittest.TestCase):
         closed_flags = []
         orig_s2_db = deck_server.s2_db
 
-        class TrackingConn:
-            def __init__(self, inner):
-                self._inner = inner
+        class TrackingCtx:
+            def __init__(self, cm):
+                self._cm = cm
 
-            def execute(self, *args, **kwargs):
-                return self._inner.execute(*args, **kwargs)
+            def __enter__(self):
+                return self._cm.__enter__()
 
-            def close(self):
-                closed_flags.append(True)
-                return self._inner.close()
+            def __exit__(self, exc_type, exc, tb):
+                try:
+                    return self._cm.__exit__(exc_type, exc, tb)
+                finally:
+                    closed_flags.append(True)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
-            with mock.patch.object(deck_server, "s2_db", side_effect=lambda: TrackingConn(orig_s2_db())):
+            with mock.patch.object(deck_server, "s2_db", side_effect=lambda: TrackingCtx(orig_s2_db())):
                 res = deck_server.do_action({"action": "export"}, auth_token=self.token)
 
         self.assertTrue(res["ok"])

@@ -154,25 +154,27 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
         closes = 0
         orig_s2_db = deck_server.s2_db
 
-        class TrackedConn:
-            def __init__(self, inner):
-                self._inner = inner
+        class TrackedCtx:
+            def __init__(self, cm):
+                self._cm = cm
                 self._closed = False
 
-            def execute(self, *args, **kwargs):
-                return self._inner.execute(*args, **kwargs)
+            def __enter__(self):
+                return self._cm.__enter__()
 
-            def close(self):
+            def __exit__(self, exc_type, exc, tb):
                 nonlocal closes
-                if not self._closed:
-                    self._closed = True
-                    closes += 1
-                return self._inner.close()
+                try:
+                    return self._cm.__exit__(exc_type, exc, tb)
+                finally:
+                    if not self._closed:
+                        self._closed = True
+                        closes += 1
 
         def tracked_s2_db():
             nonlocal opens
             opens += 1
-            return TrackedConn(orig_s2_db())
+            return TrackedCtx(orig_s2_db())
 
         deck_server.s2_db = tracked_s2_db
 

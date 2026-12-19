@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
+import base64, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, stat, subprocess, threading, time
+from db import ro_db, rw_db
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -611,7 +612,7 @@ def _get_daemons():
 def vault(n=40):
     out = []
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             for path, size, sha, ts in c.execute(
                     "select path,size,sha,ts from ring_manifest order by ts desc limit ?", (n,)):
                 out.append({"name": path, "size": size, "sha": sha, "ts": ts})
@@ -721,7 +722,7 @@ def field_prov():
             d["ring_n"] = sum(1 for _ in f)
     except Exception:
         try:
-            with contextlib.closing(s2_db()) as c:
+            with s2_db() as c:
                 d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
@@ -764,7 +765,7 @@ def heat(hours=6, bucket=300):
     t0 = now - hours * 3600
     rows = []
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
                              "join wifi w on w.bssid = substr(r.key,3) "
                              "where r.ts > ?", (t0,)).fetchall()
@@ -783,7 +784,7 @@ def heat(hours=6, bucket=300):
 def atlas(n=24):
     out = []
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
             labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
@@ -811,7 +812,7 @@ def atlas(n=24):
 def lte_truth(hours=24):
     out = {"hours": hours}
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             now = time.time(); t0 = now - hours * 3600
             rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
             per = {}
@@ -1059,17 +1060,17 @@ def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        with contextlib.closing(wr_db()) as c:
+        with wr_db() as c:
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
             c.commit()
         evt("CTRL", "watch " + p["key"]); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
-        with contextlib.closing(wr_db()) as c:
+        with wr_db() as c:
             c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
             c.commit()
         evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
-        with contextlib.closing(wr_db()) as c:
+        with wr_db() as c:
             if p.get("txt"):
                 c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
             else:
@@ -1145,7 +1146,7 @@ def do_action(p, auth_token=None):
                 return {"ok": False, "err": "could not allocate unique export directory"}
             man = {}
             errors = {}
-            with contextlib.closing(s2_db()) as c:
+            with s2_db() as c:
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
@@ -1229,28 +1230,23 @@ USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
 
 def s2_db():
-    return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
+    return ro_db(RFDB)
 
 def wr_db():
-    return sqlite3.connect(RFDB)
+    return rw_db(RFDB)
 
 def wifi_rows(n=24, conn=None):
-    own = conn is None
-    c = conn
     try:
-        if own:
-            c = s2_db()
-        return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
-                for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
-                                   "from wifi order by last desc limit ?", (n,))]
+        if conn is not None:
+            return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
+                    for r in conn.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                                          "from wifi order by last desc limit ?", (n,))]
+        with s2_db() as c:
+            return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
+                    for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                                       "from wifi order by last desc limit ?", (n,))]
     except Exception:
         return []
-    finally:
-        if own and c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
 
 def ring_files():
     out = []
@@ -1267,7 +1263,7 @@ def hist_bundle():
     nowS = _t.time()
     out = {"phy": [], "cellcounts": [], "events": []}
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             rows = c.execute("select ts,rssi from phy where ts>? order by ts",
                              (nowS - 86400,)).fetchall()
             step = max(1, len(rows) // 400)
@@ -1352,13 +1348,11 @@ def s2_bundle():
         b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
     except Exception:
         b["ha_ts"] = None
-    c = None
+    b["wifi"] = []
+    b["cells_n"] = 0
+    b["gnss_n"] = 0
     try:
-        try:
-            c = s2_db()
-        except Exception:
-            c = None
-        if c is not None:
+        with s2_db() as c:
             try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
                 sibs = {}
                 for pci, data in c.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
@@ -1372,23 +1366,14 @@ def s2_bundle():
             except Exception:
                 pass
             b["wifi"] = wifi_rows(conn=c)
-        else:
-            b["wifi"] = []
-        b["ring"] = ring_files()
-        if c is not None:
             try:
                 b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
                 b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
             except Exception:
                 b["cells_n"] = 0; b["gnss_n"] = 0
-        else:
-            b["cells_n"] = 0; b["gnss_n"] = 0
-    finally:
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
+    except Exception:
+        pass
+    b["ring"] = ring_files()
     return b
 
 
@@ -1554,7 +1539,7 @@ def get_s2_snapshot():
 
 def csv_export(table):
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
             lines = [",".join(cols)]
@@ -1566,7 +1551,7 @@ def csv_export(table):
 
 def geojson_export():
     try:
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             feats = []
             for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
                 feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
@@ -1613,7 +1598,7 @@ def mib_fp(mib):
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
-    with contextlib.closing(s2_db()) as c:
+    with s2_db() as c:
         per = {}
         for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
             d = per.setdefault(key, [])
@@ -1661,31 +1646,28 @@ def insights_bundle():
         for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
             if mn and now - mn < 900 and key in out["contacts"]:
                 arr.append(key)
-        out["arrivals"] = arr[:50]
-        out["approaching"] = sorted(
-            [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
-            key=lambda k: -out["contacts"][k]["slope"])[:50]
-        out["receding"] = sorted(
-            [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
-            key=lambda k: out["contacts"][k]["slope"])[:50]
-        return out
+    out["arrivals"] = arr[:50]
+    out["approaching"] = sorted(
+        [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
+        key=lambda k: -out["contacts"][k]["slope"])[:50]
+    out["receding"] = sorted(
+        [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
+        key=lambda k: out["contacts"][k]["slope"])[:50]
+    return out
 
 def field_bundle():
     import time as _t
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
-    mhz_map = {}
-    labels = {}
-    rows = {}
-    evts = []
-    prev_fp = {}
-    import re as _re
-    with contextlib.closing(s2_db()) as c:
+    with s2_db() as c:
+        mhz_map = {}
+        labels = {}
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if mhz:
                 mhz_map["w:" + b] = float(mhz)
                 labels["w:" + b] = ssid or b
+        rows = {}
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
@@ -1693,6 +1675,8 @@ def field_bundle():
                 cur = d.get(mi)
                 if cur is None or v > cur:
                     d[mi] = v
+        evts = []
+        prev_fp = {}
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
             try:
                 arr = json.loads(data)
@@ -1717,6 +1701,7 @@ def field_bundle():
                     if k in prev_fp and prev_fp[k] != fp:
                         evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
                     prev_fp[k] = fp
+        import re as _re
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
@@ -2396,7 +2381,7 @@ class H(BaseHTTPRequestHandler):
         if not key:
             self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             if key.startswith("w:"):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
@@ -2421,7 +2406,7 @@ class H(BaseHTTPRequestHandler):
             mins = 40
         t0 = time.time() - mins * 60
         out = {}
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             keys = [r[0] for r in c.execute(
                 "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
             for k in keys:
@@ -2430,7 +2415,7 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps(out))
 
     def meta_api(self):
-        with contextlib.closing(s2_db()) as c:
+        with s2_db() as c:
             watch = [r[0] for r in c.execute("SELECT key FROM watch")]
             occ = {}
             for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
