@@ -18,6 +18,8 @@ EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
 SNTP_DEFAULT_HOST = "129.6.1.1"
 SNTP_DEFAULT_PORT = 123
 SNTP_DEFAULT_TIMEOUT = 2.0
+SNTP_MIN_UNIX_TS = 1735689600  # 2025-01-01T00:00:00Z
+SNTP_DEFAULT_MAX_STEP_S = 3600.0
 _NTP_EPOCH_OFFSET = 2208988800
 
 
@@ -45,10 +47,25 @@ def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
     return default
 
 
+def _parse_sntp_max_step(raw, default=SNTP_DEFAULT_MAX_STEP_S):
+    if raw is None:
+        return default
+    try:
+        max_step = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if math.isfinite(max_step) and max_step > 0:
+        return max_step
+    return default
+
+
 SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
 SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFAULT_PORT)
 SNTP_TIMEOUT = _parse_sntp_timeout(
     os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
+)
+SNTP_MAX_STEP_S = _parse_sntp_max_step(
+    os.environ.get("DECK_SNTP_MAX_STEP_S"), default=SNTP_DEFAULT_MAX_STEP_S
 )
 
 PYTHON_BIN = "/usr/bin/python3"
@@ -328,7 +345,17 @@ def _log(msg):
 
 
 def sntp():
-    """Best-effort clock discipline: correct system time if >2s off."""
+    """Best-effort clock discipline: correct system time if >2s off.
+
+    Validates peer address/port (via connected UDP socket), random 64-bit
+    originate timestamp nonce, RFC 5905 header flags (LI, Mode, Stratum),
+    plausible epoch floor (SNTP_MIN_UNIX_TS), and maximum step delta
+    (DECK_SNTP_MAX_STEP_S, enforced when local clock >= SNTP_MIN_UNIX_TS).
+
+    Note: Cleartext SNTP remains vulnerable to on-path MITM within the step
+    bound. Set DECK_SNTP_HOST="" on untrusted networks or pair with
+    authenticated/local GNSS time discipline.
+    """
     host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
     if not host:
         return False
@@ -336,19 +363,46 @@ def sntp():
     timeout = _parse_sntp_timeout(
         os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_TIMEOUT
     )
+    max_step_s = _parse_sntp_max_step(
+        os.environ.get("DECK_SNTP_MAX_STEP_S"), default=SNTP_MAX_STEP_S
+    )
+    nonce = os.urandom(8)
+    req = b"\x1b" + 39 * b"\0" + nonce
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.settimeout(timeout)
-            s.sendto(b"\x1b" + 47 * b"\0", (host, port))
+            s.connect((host, port))
+            s.send(req)
             d = s.recv(1024)
         if len(d) < 48:
             _log("NTP sync error: truncated packet (%d bytes)" % len(d))
             return False
+        if d[24:32] != nonce:
+            _log("NTP sync error: originate timestamp mismatch")
+            return False
+        b0, b1 = struct.unpack("!BB", d[:2])
+        li = (b0 >> 6) & 0x3
+        mode = b0 & 0x7
+        stratum = b1
+        if li == 3 or mode != 4 or stratum == 0 or stratum >= 16:
+            _log(
+                "NTP sync error: invalid header (li=%d mode=%d stratum=%d)"
+                % (li, mode, stratum)
+            )
+            return False
         t = struct.unpack("!I", d[40:44])[0] - _NTP_EPOCH_OFFSET
-        if t <= 0:
+        if t < SNTP_MIN_UNIX_TS:
             _log("NTP sync error: invalid transmit timestamp (%d)" % t)
             return False
-        if abs(t - time.time()) > 2:
+        now = time.time()
+        delta = abs(t - now)
+        if now >= SNTP_MIN_UNIX_TS and delta > max_step_s:
+            _log(
+                "NTP step refused: delta %.1fs exceeds max step %.1fs (target=%d)"
+                % (delta, max_step_s, int(t))
+            )
+            return False
+        if delta > 2:
             rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
             if rc == 0:
                 _log("NTP step to %d" % int(t))
@@ -397,7 +451,7 @@ def daily_export():
         return False
 
 
-last_sntp = 0.0
+last_sntp = None
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
@@ -633,10 +687,11 @@ def run_cycle(
 
     # 5. Periodic clock discipline and daily export
     if run_periodic:
-        ts = time.time() if now is None else now
-        if ts - last_sntp > 1800:
-            last_sntp = ts
+        mono_ts = time.monotonic()
+        if last_sntp is None or (mono_ts - last_sntp) > 1800:
+            last_sntp = mono_ts
             sntp()
+        ts = time.time() if now is None else now
         maybe_daily_export(ts)
 
 
