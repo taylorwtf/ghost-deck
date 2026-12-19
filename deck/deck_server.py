@@ -135,6 +135,55 @@ DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 
+ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
+ALLOWED_OP_SOURCES = ("local", "grok")
+
+
+def _validate_op_asset(path, kind, assets_dir=None):
+    if not isinstance(path, str):
+        raise ValueError(f"invalid {kind} path")
+    if kind == "video" and path == "":
+        return ""
+    if not path or "\x00" in path or "?" in path or "#" in path or ":" in path or "\\" in path:
+        raise ValueError(f"invalid {kind} path")
+    if not path.startswith("/assets/"):
+        raise ValueError(f"{kind} path must start with /assets/")
+    rel = path[len("/assets/"):]
+    parts = rel.split("/")
+    if not rel or any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"invalid {kind} path segments")
+    exts = ALLOWED_OP_IMAGE_EXTS if kind == "image" else ALLOWED_OP_VIDEO_EXTS
+    _, ext = os.path.splitext(parts[-1])
+    if ext.lower() not in exts:
+        raise ValueError(f"unsupported {kind} extension")
+    adir = os.path.realpath(assets_dir or os.path.join(DECK_DIR, "assets"))
+    candidate = os.path.realpath(os.path.join(adir, *parts))
+    if os.path.commonpath([adir, candidate]) != adir or candidate == adir:
+        raise ValueError(f"{kind} path escapes assets directory")
+    if not os.path.isfile(candidate):
+        raise ValueError(f"{kind} asset does not exist")
+    return "/assets/" + "/".join(parts)
+
+
+def _write_op_active(adir, data):
+    os.makedirs(adir, exist_ok=True)
+    ap = os.path.join(adir, "active.json")
+    tmp = os.path.join(adir, f".active.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as af:
+            af.write(json.dumps(data))
+            af.flush()
+            os.fsync(af.fileno())
+        os.replace(tmp, ap)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 def is_loopback_host(host):
     if not host:
@@ -1881,33 +1930,47 @@ class H(BaseHTTPRequestHandler):
         ap = os.path.join(adir, 'active.json')
         default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.webp','source':'local'}
         try:
-            with open(ap) as af:
+            with open(ap, 'r', encoding='utf-8') as af:
                 d = json.loads(af.read())
-            default.update(d)
+            if not isinstance(d, dict):
+                return default
+            merged = dict(default)
+            merged.update(d)
+            portrait = merged.get('portrait')
+            if isinstance(portrait, str):
+                p_path, _, p_qs = portrait.partition('?')
+                if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
+                    old_fn = os.path.basename(p_path)
+                    new_fn = os.path.splitext(old_fn)[0] + '.webp'
+                    if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
+                        merged['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
+            merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
+            merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
+            if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
+                return default
+            if not isinstance(merged.get('name'), str) or not merged['name'].strip():
+                merged['name'] = default['name']
+            return merged
         except Exception:
-            pass
-        portrait = default.get('portrait')
-        if isinstance(portrait, str):
-            p_path, _, p_qs = portrait.partition('?')
-            if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
-                old_fn = os.path.basename(p_path)
-                new_fn = os.path.splitext(old_fn)[0] + '.webp'
-                if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
-                    default['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
-        return default
+            return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         items = []
         for fn in sorted(os.listdir(adir)):
-            if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''})
+            if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
+                items.append({
+                    'name': os.path.splitext(fn)[0].upper(),
+                    'portrait': '/assets/' + fn,
+                    'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else '',
+                    'source': 'grok' if fn.lower().startswith('grok_') else 'local',
+                })
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        key_val = ''
+        key_text = ''
         if os.path.isfile(key_file):
-            with open(key_file) as kf:
-                key_val = kf.read().strip()
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_val)
+            with open(key_file, 'r', encoding='utf-8') as kf:
+                key_text = kf.read().strip()
+        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
@@ -1969,8 +2032,7 @@ class H(BaseHTTPRequestHandler):
         with open(fp, 'wb') as out:
             out.write(raw)
         active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        with open(os.path.join(adir, 'active.json'), 'w') as af:
-            af.write(json.dumps(active))
+        _write_op_active(adir, active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
@@ -2244,15 +2306,28 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    raise ValueError('invalid payload')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
-                if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
-                if 'name' in p: cur['name'] = p['name']
-                cur['source'] = p.get('source', 'local')
-                with open(os.path.join(adir, 'active.json'), 'w') as af:
-                    af.write(json.dumps(cur))
+                if 'portrait' in p:
+                    cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
+                else:
+                    cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
+                if 'video' in p:
+                    cur['video'] = _validate_op_asset(p['video'], 'video', adir)
+                else:
+                    cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
+                if 'name' in p:
+                    if not isinstance(p['name'], str) or not p['name'].strip():
+                        raise ValueError('invalid name')
+                    cur['name'] = p['name']
+                src = p.get('source', 'local')
+                if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
+                    raise ValueError('invalid source')
+                cur['source'] = src
+                _write_op_active(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
