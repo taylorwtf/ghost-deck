@@ -164,9 +164,9 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 
 /* Tactical Contacts Table (Borderless Recessed Console) */
 #conWrap{flex:1 1 0;min-height:0;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
-.tbl-scroll{flex:1 1 0;min-height:0;overflow-x:auto;overflow-y:hidden;display:flex;flex-direction:column;width:100%}
+.tbl-scroll{flex:1 1 0;min-height:0;overflow-x:auto;overflow-y:hidden;display:flex;flex-direction:column;width:100%;max-width:100%}
 .tbl-inner{min-width:720px;flex:1 1 0;min-height:0;display:flex;flex-direction:column}
-#v-wifi .tbl-scroll{display:block;flex:0 0 auto;overflow-x:auto;overflow-y:visible}
+#v-wifi .tbl-scroll{display:block;flex:0 0 auto;width:100%;max-width:100%;overflow-x:auto;overflow-y:visible}
 #v-wifi .tbl-inner{display:block;min-width:720px}
 #conHead,.conhead{display:flex!important;align-items:center;padding:8px 12px;background:#05080f;border-bottom:1px solid #1a2234}
 #conHead>div,.conhead>div{font-size:10px!important;font-weight:700;letter-spacing:1.3px;color:#b2bdd2!important;text-transform:uppercase}
@@ -486,8 +486,8 @@ body.sleep .pulse{animation:none}
  #clockbox{min-width:0;margin-left:auto}
  #tmrail{flex-wrap:wrap;padding:7px 12px}
  #tmrail #tmsl{width:100%;max-width:540px;margin:4px 0}
- #workspace{flex:1 0 auto;overflow:visible}
- #main{flex:1 0 auto;overflow:visible}
+ #workspace{flex:1 0 auto;width:100%;max-width:100%;overflow:visible}
+ #main{flex:1 1 0px;min-width:0;overflow-x:hidden;overflow-y:visible}
  .view{position:static;overflow:visible;padding:10px 12px}
  #v-hud,#v-field{overflow:visible;padding:10px 12px}
  #v-field.on{display:block}
@@ -504,8 +504,8 @@ body.sleep .pulse{animation:none}
  .hudL{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
  #opDock{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
  .hudR{flex:0 0 auto;width:100%}
- #conWrap{flex:0 0 auto;height:auto;max-height:420px}
- #conWrap .tbl-scroll{flex:0 0 auto;overflow-x:auto;overflow-y:auto;max-height:360px}
+ #conWrap{flex:0 0 auto;height:auto;max-height:420px;width:100%;max-width:100%}
+ #conWrap .tbl-scroll{flex:0 0 auto;width:100%;max-width:100%;overflow-x:auto;overflow-y:auto;max-height:360px}
  #conWrap .tbl-inner{flex:0 0 auto}
  #cb{flex:0 0 auto;overflow-y:visible}
  #opBio{flex:0 0 auto}
@@ -519,6 +519,9 @@ body.sleep .pulse{animation:none}
  #fbar{height:auto;flex-wrap:wrap}
  #fbar .tb{margin:0 6px 6px 0}
  #fbar .legend{margin-left:0!important;margin-top:4px;width:100%}
+ #actGrid{display:flex;flex-wrap:wrap;width:100%;max-width:100%}
+ .actcell{display:block;flex:1 1 320px;width:auto;min-width:0;max-width:100%;margin:0 14px 14px 0}
+ #sigSel{max-width:100%}
  #foot{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:8px 12px}
  #foot>*{margin:2px 12px 2px 0}
  #bootz{display:flex;flex-direction:column}
@@ -544,6 +547,7 @@ body.sleep .pulse{animation:none}
  #clockbox{width:100%;text-align:left;margin:6px 0 0 0}
  #workspace{flex-direction:column}
  #tabs{flex:0 0 auto;width:100%;flex-direction:row;flex-wrap:wrap;border-right:none;border-bottom:1px solid #1a202e;padding:4px}
+ #main{flex:1 0 auto;width:100%;min-width:0}
  .tab{flex:1 1 auto;min-width:60px;height:auto;padding:8px 6px;border-left:none;border-bottom:2px solid transparent}
  .tab.on{border-left-color:transparent;border-bottom-color:#2dccd3}
  .view,#v-hud,#v-field{padding:8px}
@@ -559,7 +563,7 @@ body.sleep .pulse{animation:none}
  .alr .at,.alr .ar{width:auto!important;flex:0 1 auto}
  .alr>div:last-child{flex:1 1 100%;margin-top:4px}
  .fp-card{width:100%;max-width:100%;margin:0 0 8px 0}
- .actcell{display:block;width:100%;max-width:100%;margin:0 0 12px 0}
+ .actcell{display:block;flex:0 0 100%;width:100%;max-width:100%;margin:0 0 12px 0}
  .dwrow{flex-wrap:wrap}
  .dwrow>*{margin:0 6px 6px 0}
  #sigSel{max-width:100%}
