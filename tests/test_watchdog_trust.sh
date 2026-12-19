@@ -316,5 +316,50 @@ ln -s "$GOOD_DIR" "$SYM_DECK_CH/root/deck"
 assert_fail "boot/99-deck.sh verify_chroot_paths rejects symlinked chroot/root/deck" \
   verify_chroot_paths "$SYM_DECK_CH" "$CURRENT_UID"
 
+# 12. Relative daemon path resolution (lte/lte_watch -> /root/deck/lte/lte_watch.py) and FILES manifest
+RESOLVED_LTE=$(resolve_daemon_script "lte/lte_watch" "/root/deck")
+if [ "$RESOLVED_LTE" = "/root/deck/lte/lte_watch.py" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: resolve_daemon_script resolves lte/lte_watch to /root/deck/lte/lte_watch.py\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: resolve_daemon_script returned "%s" (expected /root/deck/lte/lte_watch.py)\n' "$RESOLVED_LTE" >&2
+fi
+
+for _req in lte/lte_watch rf_watchdog usb_pull modem_log gnss_log; do
+  case " $FILES " in
+    *" $_req "*)
+      PASS=$((PASS + 1))
+      printf 'PASS: FILES includes %s\n' "$_req"
+      ;;
+    *)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: FILES missing %s (FILES="%s")\n' "$_req" "$FILES" >&2
+      ;;
+  esac
+done
+
+# 13. Trust checks on /root/deck/lte subdirectory for lte/lte_watch.py
+LTE_SUBDIR="$GOOD_DIR/lte"
+mkdir -p "$LTE_SUBDIR"
+chmod 700 "$LTE_SUBDIR"
+LTE_SCRIPT=$(resolve_daemon_script "lte/lte_watch" "$GOOD_DIR")
+printf '#!/usr/bin/python3\nprint("ok")\n' > "$LTE_SCRIPT"
+chmod 700 "$LTE_SCRIPT"
+
+assert_pass "0700 lte/lte_watch.py in 0700 lte subdir passes verify_trusted_script" \
+  verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
+
+if [ "$CURRENT_UID" != "0" ]; then
+  assert_fail "non-root-owned lte/ subdir is rejected by default uid 0 check" \
+    verify_trusted_script "$LTE_SCRIPT"
+  assert_err_contains "non-root lte/ rejection mentions uid mismatch" "expected 0"
+fi
+
+chmod 770 "$LTE_SUBDIR"
+assert_fail "group-writable lte/ subdir is rejected" \
+  verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LTE_SUBDIR"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
