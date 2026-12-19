@@ -621,6 +621,11 @@ def vault(n=40):
 
 VAULT_VERIFY_CHUNK_SIZE = 65536
 VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
+CONFINED_READ_CHUNK_SIZE = 65536
+RING_FILE_MAX_BYTES = VAULT_VERIFY_MAX_BYTES
+EXPORT_FILE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB upper cap for exported CSV table downloads
+RING_ALLOWED_EXTS = (".pcap", ".dlf")
+EXPORT_ALLOWED_TABLES = ("cells", "phy", "mib", "paging", "events", "wifi", "gnss")
 
 
 def _is_valid_vault_name(name):
@@ -629,6 +634,77 @@ def _is_valid_vault_name(name):
     if "\x00" in name or "/" in name or "\\" in name:
         return False
     return os.path.basename(name) == name
+
+
+def _read_confined_file(base_dir, rel_parts, max_bytes, chunk_size=CONFINED_READ_CHUNK_SIZE):
+    """Safely read a regular, non-symlink file confined under base_dir up to max_bytes.
+
+    Returns (status, data) where status is one of:
+    - "ok": data is bytes
+    - "too_large": file size or read bytes exceeded max_bytes
+    - "invalid": invalid path segment, symlink, escape outside base_dir, or non-regular file
+    - "not_found": base_dir, intermediate directory, or file does not exist
+    - "io_error": other OSError while opening or reading
+    """
+    if not isinstance(base_dir, str) or not base_dir or not os.path.isdir(base_dir):
+        return "not_found", None
+    if not rel_parts or not isinstance(max_bytes, int) or max_bytes < 0:
+        return "invalid", None
+    for seg in rel_parts:
+        if not _is_valid_vault_name(seg):
+            return "invalid", None
+
+    base_real = os.path.realpath(base_dir)
+    cur = base_real
+    last_idx = len(rel_parts) - 1
+    for idx, seg in enumerate(rel_parts):
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            return "invalid", None
+        cur_real = os.path.realpath(cur)
+        try:
+            if os.path.commonpath([base_real, cur_real]) != base_real or cur_real == base_real:
+                return "invalid", None
+        except ValueError:
+            return "invalid", None
+        if idx < last_idx and not os.path.isdir(cur_real):
+            return "not_found", None
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(cur, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "invalid", None
+        if st.st_size > max_bytes:
+            return "too_large", None
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            buf = bytearray()
+            total = 0
+            while True:
+                to_read = min(chunk_size, max_bytes - total + 1)
+                chunk = fh.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    return "too_large", None
+                buf.extend(chunk)
+        return "ok", bytes(buf)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return "invalid", None
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR):
+            return "not_found", None
+        return "io_error", None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def vault_verify(name, expect):
@@ -1146,7 +1222,7 @@ def do_action(p, auth_token=None):
             man = {}
             errors = {}
             with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                for t in EXPORT_ALLOWED_TABLES:
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
                         rows = c.execute("select * from %s" % t).fetchall()
@@ -1256,7 +1332,7 @@ def ring_files():
     out = []
     for d, pre in ((RING_DIR, ""), (USB_RING, "usb__")):
         for p in sorted(glob.glob(d + "/*")):
-            if os.path.basename(p).endswith((".pcap", ".dlf")):
+            if os.path.basename(p).endswith(RING_ALLOWED_EXTS):
                 try: out.append({"name": pre + os.path.basename(p), "size": os.path.getsize(p)})
                 except OSError: pass
     out.sort(key=lambda r: r["name"])
@@ -2268,14 +2344,22 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
+            raw_name = path_only[len("/ring/"):]
+            if raw_name.startswith("usb__"):
+                base_dir = USB_RING
+                fname = raw_name[5:]
             else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+                base_dir = RING_DIR
+                fname = raw_name
+            if not _is_valid_vault_name(fname) or not fname.endswith(RING_ALLOWED_EXTS):
+                self._send(404, b"{}")
+                return
+            status, payload = _read_confined_file(base_dir, (fname,), RING_FILE_MAX_BYTES)
+            if status == "ok":
+                self._send(200, payload, "application/octet-stream")
+            elif status == "too_large":
+                self._send(413, b"{}")
+            else:
                 self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
@@ -2326,14 +2410,22 @@ class H(BaseHTTPRequestHandler):
                 q = parse_qs(urlparse(self.path).query)
                 d = q.get("dir", [""])[0]
                 t = q.get("table", [""])[0]
-                okd = d and all(c.isalnum() or c in "_-" for c in d)
-                okt = t and all(c.isalnum() or c in "_-" for c in t)
+                okd = bool(d) and _is_valid_vault_name(d) and all(c.isalnum() or c in "_-" for c in d)
+                okt = t in EXPORT_ALLOWED_TABLES
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
-                with open(fp, "rb") as fh:
-                    self._send(200, fh.read(), "text/csv; charset=utf-8")
+                status, payload = _read_confined_file(
+                    EXPORT_DIR,
+                    (d, "%s.csv" % t),
+                    EXPORT_FILE_MAX_BYTES,
+                )
+                if status == "ok":
+                    self._send(200, payload, "text/csv; charset=utf-8")
+                elif status == "too_large":
+                    self._send(413, b"")
+                else:
+                    self._send(404, b"")
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
