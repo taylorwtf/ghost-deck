@@ -19,6 +19,13 @@ MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
 BOOT_MAX_LOOPS="${BOOT_MAX_LOOPS:-0}"
+BOOT_BACKOFF_BASE="${BOOT_BACKOFF_BASE:-}"
+BOOT_BACKOFF_MAX="${BOOT_BACKOFF_MAX:-300}"
+BOOT_DEGRADED_THRESHOLD="${BOOT_DEGRADED_THRESHOLD:-3}"
+BOOT_HUNG_THRESHOLD="${BOOT_HUNG_THRESHOLD:-6}"
+BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
+BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 TRUST_ERR=""
@@ -265,6 +272,72 @@ boot_log() {
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
     printf '%s\n' "$_msg" >&2
   fi
+}
+
+# Atomically persist a structured boot-health state file after verifying parent
+# directory and target/temp file trust (ownership, permissions, no symlinks).
+# Usage: write_boot_health <phase> <status> <consecutive_failures> <last_error> [expected_uid]
+write_boot_health() {
+  _bh_phase="${1:-unknown}"
+  _bh_status="${2:-UNKNOWN}"
+  _bh_failures="${3:-0}"
+  _bh_reason="${4:-none}"
+  _bh_uid="${5:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _bh_file="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+
+  case "$_bh_failures" in
+    ''|*[!0-9]*) _bh_failures=0 ;;
+  esac
+
+  if [ -z "$_bh_file" ]; then
+    TRUST_ERR="empty boot health path"
+    kmsg_log "[BOOT] REFUSED boot_health: $TRUST_ERR"
+    return 1
+  fi
+
+  _bh_dir=$(dirname "$_bh_file")
+  if [ ! -e "$_bh_dir" ] && [ ! -L "$_bh_dir" ]; then
+    mkdir -p "$_bh_dir" 2>/dev/null && chmod 700 "$_bh_dir" 2>/dev/null || true
+  fi
+
+  if ! verify_trusted_dir "$_bh_dir" "$_bh_uid"; then
+    kmsg_log "[BOOT] REFUSED boot_health ($_bh_file): $TRUST_ERR"
+    return 1
+  fi
+  if ! verify_trusted_log "$_bh_file" "$_bh_uid"; then
+    kmsg_log "[BOOT] REFUSED boot_health ($_bh_file): $TRUST_ERR"
+    return 1
+  fi
+
+  _bh_tmp="${_bh_file}.tmp.$$"
+  if ! verify_trusted_log "$_bh_tmp" "$_bh_uid"; then
+    kmsg_log "[BOOT] REFUSED boot_health temp ($_bh_tmp): $TRUST_ERR"
+    return 1
+  fi
+
+  _bh_reason=$(printf '%s' "$_bh_reason" | tr '\r\n' '  ')
+  [ -n "$_bh_reason" ] || _bh_reason="none"
+  _bh_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
+
+  if ! (
+    umask 077
+    printf 'phase=%s\nstatus=%s\nconsecutive_failures=%s\nlast_error=%s\nupdated_utc=%s\n' \
+      "$_bh_phase" "$_bh_status" "$_bh_failures" "$_bh_reason" "$_bh_ts" > "$_bh_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_bh_tmp" 2>/dev/null || true
+    kmsg_log "[BOOT] ERROR failed to write boot_health temp $_bh_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_bh_tmp" 2>/dev/null || true
+  if ! mv -f "$_bh_tmp" "$_bh_file" 2>/dev/null; then
+    rm -f "$_bh_tmp" 2>/dev/null || true
+    kmsg_log "[BOOT] ERROR failed to rename boot_health temp $_bh_tmp -> $_bh_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  return 0
 }
 
 # Secondary post-boot diagnostic check for the early-boot a506_zap PIL guard.
@@ -576,6 +649,48 @@ main_loop() {
   sync 2>/dev/null || true
 
   # --- supervise the deck supervisor ---
+  _ml_loop_int="${LOOP_INTERVAL:-20}"
+  case "$_ml_loop_int" in
+    ''|*[!0-9]*|0) _ml_loop_int=20 ;;
+  esac
+
+  _ml_base="${BOOT_BACKOFF_BASE:-$_ml_loop_int}"
+  case "$_ml_base" in
+    ''|*[!0-9]*|0) _ml_base="$_ml_loop_int" ;;
+  esac
+
+  _ml_max="${BOOT_BACKOFF_MAX:-300}"
+  case "$_ml_max" in
+    ''|*[!0-9]*|0) _ml_max=300 ;;
+  esac
+  if [ "$_ml_base" -gt "$_ml_max" ]; then
+    _ml_base="$_ml_max"
+  fi
+
+  _ml_degraded="${BOOT_DEGRADED_THRESHOLD:-3}"
+  case "$_ml_degraded" in
+    ''|*[!0-9]*|0) _ml_degraded=3 ;;
+  esac
+
+  _ml_hung="${BOOT_HUNG_THRESHOLD:-6}"
+  case "$_ml_hung" in
+    ''|*[!0-9]*|0) _ml_hung=6 ;;
+  esac
+
+  _ml_verify_delay="${BOOT_DAEMON_VERIFY_DELAY:-1}"
+  case "$_ml_verify_delay" in
+    ''|*[!0-9]*) _ml_verify_delay=1 ;;
+  esac
+
+  _ml_fail_chroot=0
+  _ml_fail_prep=0
+  _ml_fail_watchdog=0
+  _ml_fail_sshd=0
+  _ml_fail_total=0
+  _ml_delay="$_ml_base"
+  _ml_status="STARTING"
+  _ml_last_phase=""
+
   _ml_loops=0
   while true; do
     if [ "${BOOT_MAX_LOOPS:-0}" -gt 0 ] && [ "$_ml_loops" -ge "$BOOT_MAX_LOOPS" ]; then
@@ -583,54 +698,164 @@ main_loop() {
     fi
     _ml_loops=$((_ml_loops + 1))
 
+    _ml_cycle_failed=0
+    _ml_cycle_phase=""
+    _ml_cycle_err=""
+
     if ! verify_chroot_paths "$CH" 0; then
-      boot_log "[BOOT] REFUSED chroot: $TRUST_ERR"
-      sync 2>/dev/null || true
-      sleep "${LOOP_INTERVAL:-20}"
-      continue
-    fi
-
-    if prepare_host_log; then
-      rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
-    fi
-
-    if ! prep; then
-      _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
-      boot_log "[BOOT] REFUSED chroot launch (prep failed): $_ml_prep_err"
-      sync 2>/dev/null || true
-      sleep "${LOOP_INTERVAL:-20}"
-      continue
-    fi
-
-    if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
-      if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
-        if prepare_host_log; then
-          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
-        else
-          boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
-        fi
-        boot_log "[BOOT] deck supervisor (re)launched"
-        sync 2>/dev/null || true
-      else
-        boot_log "[BOOT] REFUSED deck_supervisor.py: $TRUST_ERR"
-        sync 2>/dev/null || true
+      _ml_fail_chroot=$((_ml_fail_chroot + 1))
+      _ml_cycle_failed=1
+      _ml_cycle_phase="stage1_chroot"
+      _ml_cycle_err="${TRUST_ERR:-untrusted chroot paths}"
+      if [ "$_ml_fail_chroot" -eq 1 ]; then
+        boot_log "[BOOT] REFUSED chroot: $_ml_cycle_err"
       fi
-    fi
+    else
+      _ml_fail_chroot=0
 
-    # chroot sshd keepalive
-    if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
       if prepare_host_log; then
-        chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
-      else
-        boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
-        chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
+        rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
       fi
-      boot_log "[BOOT] sshd (re)launched"
-      sync 2>/dev/null || true
+
+      if ! prep; then
+        _ml_fail_prep=$((_ml_fail_prep + 1))
+        _ml_cycle_failed=1
+        _ml_cycle_phase="stage1_prep"
+        _ml_cycle_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
+        if [ "$_ml_fail_prep" -eq 1 ]; then
+          boot_log "[BOOT] REFUSED chroot launch (prep failed): $_ml_cycle_err"
+        fi
+      else
+        _ml_fail_prep=0
+
+        _ml_wd_err=""
+        if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+          if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            if prepare_host_log; then
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+            else
+              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
+            fi
+            _ml_wd_rc=$?
+            if [ "$_ml_wd_rc" -ne 0 ]; then
+              _ml_wd_err="deck_supervisor.py launch failed (rc=$_ml_wd_rc)"
+            else
+              if [ "$_ml_verify_delay" -gt 0 ]; then
+                sleep "$_ml_verify_delay"
+              fi
+              if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+                _ml_wd_err="deck_supervisor.py exited immediately after launch"
+              else
+                boot_log "[BOOT] deck supervisor (re)launched"
+                sync 2>/dev/null || true
+              fi
+            fi
+          else
+            _ml_wd_err="REFUSED deck_supervisor.py: ${TRUST_ERR:-untrusted script}"
+            if [ "$_ml_fail_watchdog" -eq 0 ]; then
+              boot_log "[BOOT] $_ml_wd_err"
+            fi
+          fi
+        fi
+
+        if [ -n "$_ml_wd_err" ]; then
+          _ml_fail_watchdog=$((_ml_fail_watchdog + 1))
+          _ml_cycle_failed=1
+          _ml_cycle_phase="stage1_watchdog"
+          _ml_cycle_err="$_ml_wd_err"
+          if [ "$_ml_fail_watchdog" -eq 1 ]; then
+            boot_log "[BOOT] ERROR $_ml_wd_err"
+          fi
+        else
+          _ml_fail_watchdog=0
+        fi
+
+        # chroot sshd keepalive
+        _ml_sshd_err=""
+        if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
+          if prepare_host_log; then
+            chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
+          else
+            boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
+            chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
+          fi
+          _ml_sshd_rc=$?
+          if [ "$_ml_sshd_rc" -ne 0 ]; then
+            _ml_sshd_err="sshd launch failed (rc=$_ml_sshd_rc)"
+          else
+            if [ "$_ml_verify_delay" -gt 0 ]; then
+              sleep "$_ml_verify_delay"
+            fi
+            if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
+              _ml_sshd_err="sshd exited immediately after launch"
+            else
+              boot_log "[BOOT] sshd (re)launched"
+              sync 2>/dev/null || true
+            fi
+          fi
+        fi
+
+        if [ -n "$_ml_sshd_err" ]; then
+          _ml_fail_sshd=$((_ml_fail_sshd + 1))
+          _ml_cycle_failed=1
+          if [ -n "$_ml_cycle_phase" ]; then
+            _ml_cycle_phase="stage1_daemons"
+            _ml_cycle_err="$_ml_cycle_err; $_ml_sshd_err"
+          else
+            _ml_cycle_phase="stage1_sshd"
+            _ml_cycle_err="$_ml_sshd_err"
+          fi
+          if [ "$_ml_fail_sshd" -eq 1 ]; then
+            boot_log "[BOOT] ERROR $_ml_sshd_err"
+          fi
+        else
+          _ml_fail_sshd=0
+        fi
+      fi
     fi
 
-    sleep "${LOOP_INTERVAL:-20}"
+    if [ "$_ml_cycle_failed" -ne 0 ]; then
+      _ml_fail_total=$((_ml_fail_total + 1))
+      if [ "$_ml_fail_total" -ge "$_ml_hung" ]; then
+        _ml_next_status="HUNG"
+      elif [ "$_ml_fail_total" -ge "$_ml_degraded" ]; then
+        _ml_next_status="DEGRADED"
+      else
+        _ml_next_status="RETRYING"
+      fi
+
+      if [ "$_ml_next_status" != "$_ml_status" ] || [ "$_ml_cycle_phase" != "$_ml_last_phase" ]; then
+        boot_log "[BOOT] health ${_ml_status}->${_ml_next_status} phase=${_ml_cycle_phase} failures=${_ml_fail_total} backoff=${_ml_delay}s reason=${_ml_cycle_err}"
+        _ml_status="$_ml_next_status"
+        _ml_last_phase="$_ml_cycle_phase"
+      fi
+
+      write_boot_health "$_ml_cycle_phase" "$_ml_next_status" "$_ml_fail_total" "$_ml_cycle_err" || true
+      sync 2>/dev/null || true
+      sleep "$_ml_delay"
+      _ml_delay=$((_ml_delay * 2))
+      if [ "$_ml_delay" -gt "$_ml_max" ]; then
+        _ml_delay="$_ml_max"
+      fi
+      continue
+    fi
+
+    _ml_fail_chroot=0
+    _ml_fail_prep=0
+    _ml_fail_watchdog=0
+    _ml_fail_sshd=0
+    _ml_fail_total=0
+    _ml_delay="$_ml_base"
+
+    if [ "$_ml_status" != "HEALTHY" ]; then
+      boot_log "[BOOT] health ${_ml_status}->HEALTHY phase=stage1_supervise failures=0"
+      write_boot_health "stage1_supervise" "HEALTHY" 0 "none" || true
+      _ml_status="HEALTHY"
+      _ml_last_phase="stage1_supervise"
+    fi
+
+    sleep "$_ml_loop_int"
   done
 }
 
