@@ -1374,6 +1374,17 @@ def s2_bundle():
             b["wifi"] = wifi_rows(conn=c)
         else:
             b["wifi"] = []
+        for cc in ((b.get("state") or {}).get("lte_cells") or []):
+            if isinstance(cc, dict):
+                info = earfcn_info(cc.get("earfcn"))
+                if info is not None:
+                    cc["band"] = info["band"]
+                    cc["dl_mhz"] = info["dl_mhz"]
+                    cc["ul_mhz"] = info["ul_mhz"]
+                else:
+                    cc["band"] = None
+                    cc["dl_mhz"] = None
+                    cc["ul_mhz"] = None
         b["ring"] = ring_files()
         if c is not None:
             try:
@@ -1578,32 +1589,42 @@ def geojson_export():
 
 
 
-# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands: (N_Offs_DL, N_DL_high, F_DL_low_MHz)
+# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands:
+# (N_Offs_DL, N_DL_high, F_DL_low_MHz, band_label, ul_offset_MHz)
+# ul_offset_MHz = F_UL_low - F_DL_low (negative for standard FDD, positive for
+# reverse-duplex B13/B71, 0.0 for TDD B41).
 _LTE_EARFCN_BANDS = (
-    (600, 1199, 1930.0),      # Band 2  (PCS 1900)
-    (1200, 1949, 1805.0),     # Band 3  (DCS 1800)
-    (1950, 2399, 2110.0),     # Band 4  (AWS-1)
-    (2400, 2649, 869.0),      # Band 5  (CLR 850)
-    (2750, 3449, 2620.0),     # Band 7  (IMT-E 2600)
-    (5010, 5179, 729.0),      # Band 12 (Lower SMH 700)
-    (5180, 5279, 746.0),      # Band 13 (Upper SMH 700)
-    (5730, 5849, 734.0),      # Band 17 (Lower SMH 700 B/C)
-    (8040, 8689, 1930.0),     # Band 25 (Extended PCS 1900)
-    (8690, 9039, 859.0),      # Band 26 (Extended CLR 850)
-    (9770, 9869, 2350.0),     # Band 30 (WCS 2300)
-    (39650, 41589, 2496.0),   # Band 41 (TDD BRS/EBS 2500)
-    (66436, 67335, 2110.0),   # Band 66 (Extended AWS)
-    (68586, 68935, 617.0),    # Band 71 (Digital Dividend 600)
+    (600, 1199, 1930.0, "B2", -80.0),        # Band 2  (PCS 1900)
+    (1200, 1949, 1805.0, "B3", -95.0),       # Band 3  (DCS 1800)
+    (1950, 2399, 2110.0, "B4", -400.0),      # Band 4  (AWS-1)
+    (2400, 2649, 869.0, "B5", -45.0),        # Band 5  (CLR 850)
+    (2750, 3449, 2620.0, "B7", -120.0),      # Band 7  (IMT-E 2600)
+    (5010, 5179, 729.0, "B12", -30.0),       # Band 12 (Lower SMH 700)
+    (5180, 5279, 746.0, "B13", 31.0),        # Band 13 (Upper SMH 700, reverse duplex)
+    (5730, 5849, 734.0, "B17", -30.0),       # Band 17 (Lower SMH 700 B/C)
+    (8040, 8689, 1930.0, "B25", -80.0),      # Band 25 (Extended PCS 1900)
+    (8690, 9039, 859.0, "B26", -45.0),       # Band 26 (Extended CLR 850)
+    (9770, 9869, 2350.0, "B30", -45.0),      # Band 30 (WCS 2300)
+    (39650, 41589, 2496.0, "B41", 0.0),      # Band 41 (TDD BRS/EBS 2500)
+    (66436, 67335, 2110.0, "B66", -400.0),   # Band 66 (Extended AWS)
+    (68586, 68935, 617.0, "B71", 46.0),      # Band 71 (Digital Dividend 600, reverse duplex)
 )
 
 
-def earfcn_mhz(e):
+def earfcn_info(e):
     if isinstance(e, bool) or not isinstance(e, int):
         return None
-    for lo, hi, f_low in _LTE_EARFCN_BANDS:
+    for lo, hi, f_low, band, ul_offset in _LTE_EARFCN_BANDS:
         if lo <= e <= hi:
-            return round(f_low + 0.1 * (e - lo), 1)
+            dl = round(f_low + 0.1 * (e - lo), 1)
+            ul = round(dl + ul_offset, 1)
+            return {"band": band, "dl_mhz": dl, "ul_mhz": ul}
     return None
+
+
+def earfcn_mhz(e):
+    info = earfcn_info(e)
+    return info["dl_mhz"] if info is not None else None
 
 def mib_fp(mib):
     if not mib:
