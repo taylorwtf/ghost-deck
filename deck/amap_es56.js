@@ -219,9 +219,9 @@ const STYLE = `
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
  display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
-.amap button:hover{border-color:${P.line2};background:${P.panel2}}
+.amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;padding:0;justify-content:center}
 .amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
@@ -271,8 +271,9 @@ const STYLE = `
 .amap.idle #gFurn{opacity:.25}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
-.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #2A3A4E;
+.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
   border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+.amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
 .amap .hermes .hico{width:20px;height:20px;display:inline-grid;place-items:center;font-size:15px}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
@@ -314,6 +315,8 @@ const STYLE = `
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
+.amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
@@ -323,8 +326,9 @@ const STYLE = `
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid ${P.line};border-radius:4px;
+.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
+.amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
@@ -337,33 +341,40 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid ${P.line};cursor:pointer;
+.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
+.amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
+.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
+.amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
- border:1px solid ${P.line2};color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
-.amap dialog{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
+.amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
  min-width:min(520px,92vw);font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
- border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+.amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus{outline-offset:-2px}
+.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+.amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
 const SKELETON = `
@@ -2219,7 +2230,6 @@ class MapCore {
       sw.className = "sw";
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
-      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
       inp.value = r.name == null ? "" : String(r.name);
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;

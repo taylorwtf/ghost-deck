@@ -11,13 +11,14 @@ _DECK_MOD_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_MOD_DIR not in sys.path:
     sys.path.insert(0, _DECK_MOD_DIR)
 import deck_config
+import trusted_io
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
 BASE = deck_config.LTE_DIR
 RING = deck_config.RING_DIR
 STATE = os.path.join(deck_config.DECK_STATE_DIR, "lte_state.json")
-SIDE = deck_config.SIDE_STATE    # telephony sidecar (rfprobe phase; absent => unknown)
+SIDE = deck_config.SIDE_STATE    # root-only telephony sidecar (absent => ABSENT)
 QCS = deck_config.QCS_DIR
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
@@ -68,11 +69,7 @@ def parse_ctrl_queue_max(val=None):
     return max(1, n)
 
 def sim_state():
-    try:
-        d = json.load(open(SIDE))
-        return d.get("sim", "UNKNOWN")
-    except Exception:
-        return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
+    return trusted_io.read_sim_state(SIDE, default="ABSENT")
 
 def write_state(st):
     snap = dict(st)

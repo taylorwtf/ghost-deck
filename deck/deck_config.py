@@ -139,7 +139,7 @@ def reload(config_path=None, environ=None):
     PYLIBS_DIR = os.path.join(DECK_DIR, "pylibs")
     HA_TOKEN_FILE = os.path.join(DECK_DIR, "ha_token")
     OUI_FILE = os.path.join(DECK_DIR, "oui.txt")
-    SIDE_STATE = os.path.join(DECK_DATA_DIR, "tmp", "rf_state.json")
+    SIDE_STATE = os.path.join(DECK_STATE_DIR, "rf_state.json")
     WIFI_SOCKETS_DIR = "/data/misc/wifi/sockets"
     CHROOT_WIFI_SOCKETS_DIR = os.path.join(DECK_CHROOT_DIR, "data", "misc", "wifi", "sockets")
     return cfg
