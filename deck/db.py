@@ -4,9 +4,13 @@
 import contextlib
 import sqlite3
 
+Error = sqlite3.Error
+OperationalError = sqlite3.OperationalError
+
 RFDB = "/root/deck/rf.db"
 TIMEOUT = 15
 BUSY_TIMEOUT_MS = 15000
+_UNSET = object()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS wifi(
@@ -32,6 +36,9 @@ CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sh
 CREATE TABLE IF NOT EXISTS phy(ts REAL, rssi INTEGER);
 CREATE TABLE IF NOT EXISTS mib(ts REAL, json TEXT);
 CREATE TABLE IF NOT EXISTS paging(ts REAL, n INTEGER, recs INTEGER);
+CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
 """
 
 
@@ -47,18 +54,27 @@ def ro_db(path=RFDB):
 
 
 @contextlib.contextmanager
-def rw_db(path=RFDB):
+def rw_db(path=RFDB, isolation_level=_UNSET):
     """Open a WAL-mode read-write SQLite connection with rollback on error and deterministic close."""
-    conn = sqlite3.connect(path, timeout=TIMEOUT)
+    if isolation_level is _UNSET:
+        conn = sqlite3.connect(path, timeout=TIMEOUT)
+    else:
+        conn = sqlite3.connect(path, timeout=TIMEOUT, isolation_level=isolation_level)
     try:
         conn.execute("PRAGMA busy_timeout=%d" % BUSY_TIMEOUT_MS)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         yield conn
-        conn.commit()
+        if isolation_level is _UNSET:
+            conn.commit()
+        elif conn.in_transaction:
+            conn.execute("COMMIT")
     except BaseException:
         try:
-            conn.rollback()
+            if isolation_level is _UNSET:
+                conn.rollback()
+            elif conn.in_transaction:
+                conn.execute("ROLLBACK")
         except Exception:
             pass
         raise

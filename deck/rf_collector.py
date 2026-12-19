@@ -3,7 +3,7 @@
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, subprocess, sys, threading, time
-from db import init_schema, rw_db
+from db import Error, OperationalError, init_schema, rw_db
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -27,6 +27,16 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+TABLE_RETENTION_S = {
+    "rssi_hist": RETENTION_S,
+    "events": 30 * 86400,
+    "cells": RETENTION_S,
+    "phy": RETENTION_S,
+    "sib1": RETENTION_S,
+    "mib": RETENTION_S,
+    "paging": RETENTION_S,
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -257,6 +267,33 @@ def lte_poll(db, st):
     except Exception:
         pass
 
+def prune_db(db, now=None):
+    if now is None:
+        now = time.time()
+    try:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for table in LAZY_LTE_TABLES:
+            if table in existing:
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+        for table, window_s in TABLE_RETENTION_S.items():
+            if table in existing and now >= window_s:
+                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return True
+    except OperationalError as e:
+        try:
+            db.rollback()
+        except Error:
+            pass
+        log("prune_db error:", e)
+        return False
+
 def main():
     db_init()
     oui = load_oui()
@@ -271,11 +308,11 @@ def main():
         st = {"ts": time.strftime("%FT%T%z")}
         with rw_db(DB) as db:
             wifi_poll(db, oui, st)
-            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-                prune_rssi_hist(db, time.time())
-                last_prune = time.monotonic()
             usb_poll(db, st)
             lte_poll(db, st)
+            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+                prune_db(db, time.time())
+                last_prune = time.monotonic()
         st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"

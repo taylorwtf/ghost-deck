@@ -1,0 +1,338 @@
+import io
+import json
+import os
+import sqlite3
+import struct
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from unittest import mock
+
+DECK_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "deck"))
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+
+import db as deck_db
+import lte_decode
+import ld_test
+
+
+def _dlf_packet(log_type, body, q_ts=0x0010000000000000):
+    ln = 12 + len(body)
+    return struct.pack("<HHQ", ln, log_type, q_ts) + body
+
+
+def _rrc_ota_body(pci, earfcn, sfn, chtype, msg):
+    # ev=2 (<8) -> 6B prefix + "<HHBH" (7B) header + msg
+    return struct.pack("<BBBBH", 2, 10, 0, 0, pci) + struct.pack(
+        "<HHBH", earfcn, sfn, chtype, len(msg)
+    ) + msg
+
+
+def _phy_body(rssi_dbm):
+    buf = bytearray(24)
+    buf[lte_decode.PHY_RSSI_OFF] = rssi_dbm & 0xFF
+    return bytes(buf)
+
+
+def _fake_adec(cls_name, data, maxoff=3):
+    if cls_name == "BCCH_BCH_Message" and data.startswith(b"MIB"):
+        return {
+            "message": {
+                "dl-Bandwidth": "n50",
+                "phich-Config": {"phich-Resource": "one"},
+                "schedulingInfoSIB1-BR-r13": 0,
+                "systemInfoUnchanged-BR-r15": False,
+                "partEARFCN-r17": ("n0", 0),
+            }
+        }
+    if cls_name == "PCCH_Message" and data.startswith(b"PCCH"):
+        return {
+            "message": {
+                "c1": ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]})
+            }
+        }
+    if cls_name == "BCCH_DL_SCH_Message" and data.startswith(b"SIB1"):
+        idx = int(data.decode("ascii").split("_")[-1])
+        return {
+            "message": {
+                "c1": {
+                    "systemInformationBlockType1": {
+                        "criticalExtensions": {
+                            "systemInformationBlockType1": {
+                                "cellIdentity": 1000 + idx,
+                                "trackingAreaCode": 200 + idx,
+                                "cellAccessRelatedInfo": {
+                                    "plmn-Identity": {
+                                        "plmn-IdentityList": [
+                                            {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
+                                        ]
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    return None
+
+
+class _SpyConnection:
+    def __init__(self, real_conn, fail_on_commit=False):
+        self._conn = real_conn
+        self._fail_on_commit = fail_on_commit
+        self.executed = []
+        self.executemany_calls = []
+        self.closed = False
+
+    @property
+    def in_transaction(self):
+        return self._conn.in_transaction
+
+    def execute(self, sql, *args):
+        self.executed.append(sql)
+        if self._fail_on_commit and sql.strip().upper() == "COMMIT":
+            raise sqlite3.OperationalError("simulated commit failure")
+        return self._conn.execute(sql, *args)
+
+    def executemany(self, sql, seq):
+        rows = list(seq)
+        self.executemany_calls.append((sql, rows))
+        return self._conn.executemany(sql, rows)
+
+    def close(self):
+        self.closed = True
+        return self._conn.close()
+
+
+class TestLteDecodeBatching(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ring_dir = os.path.join(self.tmp.name, "ring")
+        os.makedirs(self.ring_dir, exist_ok=True)
+        self.db_path = os.path.join(self.tmp.name, "rf.db")
+        self.paths = {
+            "RING": self.ring_dir,
+            "RFDB": self.db_path,
+            "PHY_F": os.path.join(self.tmp.name, "phy_rssi.json"),
+            "LTE_STATE": os.path.join(self.tmp.name, "lte_state.json"),
+            "STATE_F": os.path.join(self.tmp.name, "decode_state.json"),
+            "CELLS_F": os.path.join(self.tmp.name, "decoded_cells.json"),
+            "MIB_F": os.path.join(self.tmp.name, "mib_obs.json"),
+            "PAGE_F": os.path.join(self.tmp.name, "paging_obs.json"),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_multi_file_dlfs(self):
+        file1 = os.path.join(self.ring_dir, "0001.dlf")
+        file2 = os.path.join(self.ring_dir, "0002.dlf")
+        p1 = b"".join([
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85)),
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-90)),
+            _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_V9"),
+            _dlf_packet(
+                lte_decode.LOG_RRC_OTA,
+                _rrc_ota_body(101, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+            ),
+            _dlf_packet(
+                lte_decode.LOG_RRC_OTA,
+                _rrc_ota_body(101, 2100, 11, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+            ),
+        ])
+        p2 = b"".join([
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82)),
+            _dlf_packet(
+                lte_decode.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 12, lte_decode.CH_BCCH_BCH, b"MIB_2"),
+            ),
+            _dlf_packet(
+                lte_decode.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 13, lte_decode.CH_PCCH, b"PCCH_2"),
+            ),
+            _dlf_packet(
+                lte_decode.LOG_RRC_OTA,
+                _rrc_ota_body(102, 2200, 14, lte_decode.CH_BCCH_DLSCH, b"SIB1_2"),
+            ),
+        ])
+        with open(file1, "wb") as f:
+            f.write(p1)
+        with open(file2, "wb") as f:
+            f.write(p2)
+        return {"0001.dlf": len(p1), "0002.dlf": len(p2)}
+
+    def _run_decode_with_spy(self, mod, fail_on_commit=False):
+        connect_calls = []
+        spies = []
+        real_connect = sqlite3.connect
+
+        def spy_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            spy = _SpyConnection(real_connect(*args, **kwargs), fail_on_commit=fail_on_commit)
+            spies.append(spy)
+            return spy
+
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with mock.patch.multiple(mod, **self.paths), \
+             mock.patch.object(mod, "_adec", side_effect=_fake_adec), \
+             mock.patch.object(deck_db.sqlite3, "connect", side_effect=spy_connect), \
+             redirect_stdout(stdout_buf), \
+             redirect_stderr(stderr_buf):
+            mod.decode_once()
+        return connect_calls, spies, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+    def test_multi_packet_multi_file_single_connection_all_six_tables(self):
+        sizes = self._write_multi_file_dlfs()
+        connect_calls, spies, out, err = self._run_decode_with_spy(lte_decode)
+
+        self.assertEqual(err, "")
+        self.assertEqual(len(connect_calls), 1)
+        self.assertEqual(connect_calls[0][0], (self.db_path,))
+        self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+
+        spy = spies[0]
+        self.assertTrue(spy.closed)
+        self.assertIn("PRAGMA journal_mode=WAL", spy.executed)
+        self.assertIn("PRAGMA synchronous=NORMAL", spy.executed)
+        self.assertIn("PRAGMA busy_timeout=15000", spy.executed)
+        self.assertIn("BEGIN IMMEDIATE", spy.executed)
+        self.assertIn("COMMIT", spy.executed)
+
+        tables_via_executemany = {sql.split()[2].split("(")[0] if "OR REPLACE" not in sql else sql.split()[4].split("(")[0] for sql, _ in spy.executemany_calls}
+        self.assertEqual(
+            tables_via_executemany,
+            {"sib1", "ring_manifest", "phy", "mib", "paging", "cells"},
+        )
+
+        # Verify actual committed rows in SQLite
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
+            paging_row = conn.execute("SELECT n, recs FROM paging").fetchone()
+            self.assertEqual(paging_row, (2, 4))
+            cells_rows = conn.execute("SELECT sim, data FROM cells").fetchall()
+            self.assertEqual(len(cells_rows), 1)
+            self.assertEqual(cells_rows[0][0], "ABSENT")
+            stored_cells = json.loads(cells_rows[0][1])
+            self.assertEqual(len(stored_cells), 2)
+            for cell in stored_cells:
+                self.assertIn("mib", cell)
+                self.assertEqual(cell["paging_win"], 2)
+                self.assertEqual(cell["paging_recs"], 4)
+        finally:
+            conn.close()
+
+        # Verify st["sha"] updated for both files
+        with open(self.paths["STATE_F"]) as sf:
+            state = json.load(sf)
+        self.assertEqual(state["sha"], sizes)
+
+        # Verify JSON sidecars and stdout summary
+        for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
+            self.assertTrue(os.path.exists(self.paths[key]), f"missing sidecar {key}")
+        summary = json.loads(out.strip())
+        self.assertEqual(summary, {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2})
+
+    def test_empty_pass_skips_opening_sqlite(self):
+        connect_calls, spies, out, err = self._run_decode_with_spy(lte_decode)
+        self.assertEqual(err, "")
+        self.assertEqual(len(connect_calls), 0)
+        self.assertEqual(len(spies), 0)
+        self.assertFalse(os.path.exists(self.db_path))
+        summary = json.loads(out.strip())
+        self.assertEqual(summary, {"rrc_parsed": 0, "cells": 0, "mibs": 0, "pages": 0})
+
+    def test_commit_failure_rolls_back_preserves_sha_and_updates_sidecars(self):
+        self._write_multi_file_dlfs()
+        connect_calls, spies, out, err = self._run_decode_with_spy(
+            lte_decode, fail_on_commit=True
+        )
+
+        self.assertEqual(len(connect_calls), 1)
+        self.assertIn("db_err", err)
+        spy = spies[0]
+        self.assertIn("ROLLBACK", spy.executed)
+        self.assertTrue(spy.closed)
+
+        # Verify rollback left no committed rows in SQLite
+        conn = sqlite3.connect(self.db_path)
+        try:
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in ("sib1", "ring_manifest", "phy", "mib", "paging", "cells"):
+                if tbl in tables:
+                    self.assertEqual(
+                        conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 0
+                    )
+        finally:
+            conn.close()
+
+        # Verify st["sha"] was NOT updated
+        with open(self.paths["STATE_F"]) as sf:
+            state = json.load(sf)
+        self.assertEqual(state.get("sha", {}), {})
+
+        # Verify JSON sidecars were still written so downstream readers do not stall
+        for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
+            self.assertTrue(os.path.exists(self.paths[key]), f"missing sidecar {key}")
+        with open(self.paths["LTE_STATE"]) as lf:
+            lte_state = json.load(lf)
+        self.assertEqual(lte_state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(len(lte_state["cells"]), 2)
+
+    def test_db_upsert_obs_wrapper_uses_hardened_connection(self):
+        connect_calls = []
+        spies = []
+        real_connect = sqlite3.connect
+
+        def spy_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            spy = _SpyConnection(real_connect(*args, **kwargs))
+            spies.append(spy)
+            return spy
+
+        with mock.patch.object(lte_decode, "RFDB", self.db_path), \
+             mock.patch.object(deck_db.sqlite3, "connect", side_effect=spy_connect):
+            lte_decode.db_upsert_obs(1234.5, "ABSENT", [{"pci": 7, "earfcn": 2100}])
+
+        self.assertEqual(len(connect_calls), 1)
+        self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+        self.assertTrue(spies[0].closed)
+        self.assertIn("PRAGMA journal_mode=WAL", spies[0].executed)
+        self.assertIn("BEGIN IMMEDIATE", spies[0].executed)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute("SELECT ts, sim, data FROM cells").fetchone()
+            self.assertEqual(row[0], 1234.5)
+            self.assertEqual(row[1], "ABSENT")
+            self.assertEqual(json.loads(row[2]), [{"pci": 7, "earfcn": 2100}])
+        finally:
+            conn.close()
+
+    def test_ld_test_mirrors_batching_and_preserves_ring_path(self):
+        self.assertEqual(ld_test.RING, "/root/deck/ld_test_ring")
+        self._write_multi_file_dlfs()
+        connect_calls, spies, out, err = self._run_decode_with_spy(ld_test)
+
+        self.assertEqual(err, "")
+        self.assertEqual(len(connect_calls), 1)
+        self.assertTrue(spies[0].closed)
+        self.assertEqual(len(spies[0].executemany_calls), 6)
+        summary = json.loads(out.strip())
+        self.assertEqual(summary["rrc_parsed"], 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
