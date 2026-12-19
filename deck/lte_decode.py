@@ -380,6 +380,7 @@ def decode_once():
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
+        pending_offsets = {}
         phy_rows = []
         mib_rows = []
         paging_rows = []
@@ -501,7 +502,7 @@ def decode_once():
                 _sha_cache[key] = (ino, hashed_off, hasher)
             else:
                 _sha_cache.pop(key, None)
-            st["offsets"][key] = off
+            pending_offsets[key] = off
             if off >= sz and st.setdefault("sha", {}).get(key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
@@ -566,11 +567,12 @@ def decode_once():
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
             cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
         try:
-            if _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
-                           phy_rows=phy_rows, mib_rows=mib_rows,
-                           paging_rows=paging_rows, cells_rows=cells_rows):
-                if manifest_shas:
-                    st.setdefault("sha", {}).update(manifest_shas)
+            flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                                  phy_rows=phy_rows, mib_rows=mib_rows,
+                                  paging_rows=paging_rows, cells_rows=cells_rows)
+            st["offsets"].update(pending_offsets)
+            if flushed and manifest_shas:
+                st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
         save_state(st)
