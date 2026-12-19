@@ -218,8 +218,8 @@ setup_case() {
   mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR"
   chmod 755 "$CH" "$CH/root"
   chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR" "$LOG_DIR"
-  printf '#!/bin/sh\necho watchdog\n' > "$DECK_DIR/deck_watchdog.sh"
-  chmod 700 "$DECK_DIR/deck_watchdog.sh"
+  printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
+  chmod 700 "$DECK_DIR/deck_supervisor.py"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
@@ -350,7 +350,7 @@ assert_contains "prep() failure records mount error reason" "failed to mount" "$
 teardown_case
 
 # ==============================================================================
-# 4. 99-deck.sh: immediate deck_watchdog.sh exit detected -> DEGRADED / HUNG
+# 4. 99-deck.sh: immediate deck_supervisor.py exit detected -> DEGRADED / HUNG
 # ==============================================================================
 setup_case "watchdog_immediate_exit"
 cat > "$PROC_MOUNTS" <<EOF
@@ -359,12 +359,12 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# sshd is running, deck_watchdog.sh is NEVER running (exits immediately after launch)
+# sshd is running, deck_supervisor.py is NEVER running (exits immediately after launch)
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
   *"sshd -p 2222"*) exit 0 ;;
-  *deck_watchdog.sh*) exit 1 ;;
+  *deck_supervisor.py*) exit 1 ;;
 esac
 exit 1
 EOF
@@ -379,11 +379,11 @@ BOOT_MAX_LOOPS=3
 main_loop 2>/dev/null
 
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
-assert_eq "immediate deck_watchdog.sh exit backs off (2 4 8)" "2 4 8" "$SLEEP_SEQ"
-assert_eq "deck_watchdog.sh immediate exit phase is stage1_watchdog" "stage1_watchdog" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
-assert_eq "deck_watchdog.sh immediate exit reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
-assert_eq "deck_watchdog.sh immediate exit records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
-assert_contains "deck_watchdog.sh immediate exit records reason" "deck_watchdog.sh exited immediately" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+assert_eq "immediate deck_supervisor.py exit backs off (2 4 8)" "2 4 8" "$SLEEP_SEQ"
+assert_eq "deck_supervisor.py immediate exit phase is stage1_watchdog" "stage1_watchdog" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "deck_supervisor.py immediate exit reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "deck_supervisor.py immediate exit records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_contains "deck_supervisor.py immediate exit records reason" "deck_supervisor.py exited immediately" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
 teardown_case
 
 # ==============================================================================
@@ -396,11 +396,11 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# deck_watchdog.sh is running, sshd exits immediately after launch
+# deck_supervisor.py is running, sshd exits immediately after launch
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
-  *deck_watchdog.sh*) exit 0 ;;
+  *deck_supervisor.py*) exit 0 ;;
   *"sshd -p 2222"*) exit 1 ;;
 esac
 exit 1
@@ -452,7 +452,7 @@ cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
-  *deck_watchdog.sh*) : > "$STATE_DIR/wd_up" ;;
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
   *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
 esac
 exit 0
@@ -462,7 +462,7 @@ chmod 755 "$MOCK_BIN/chroot"
 cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
-  *deck_watchdog.sh*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
   *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1
@@ -638,7 +638,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 
 assert_eq "stage2 recovers on outer cycle 2 and exits 0" "0" "$S2_RC"
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
@@ -649,9 +649,9 @@ assert_eq "stage2 recovery resets consecutive_failures=0" "0" "$(get_health_fiel
 teardown_case
 
 # ==============================================================================
-# 9. stage2-service.sh: pgrep -f deck_supervisor.py skips already-running instance
+# 9. stage2-service.sh: never launches duplicate deck_supervisor.py
 # ==============================================================================
-setup_stage2_case "stage2_supervisor_pgrep_guard"
+setup_stage2_case "stage2_supervisor_single_launcher"
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
@@ -686,7 +686,6 @@ wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 
 assert_eq "stage2 with running deck_supervisor.py exits 0" "0" "$S2_RC"
-assert_contains "stage2 logs deck_supervisor already up" "deck_supervisor already up" "$S2_OUT"
 assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"

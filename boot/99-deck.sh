@@ -707,12 +707,12 @@ main_loop() {
   check_pil_guard_status 0
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
-  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   sync 2>/dev/null || true
 
-  # --- supervise the deck watchdog ---
+  # --- supervise the deck supervisor ---
   _ml_loop_int="${LOOP_INTERVAL:-20}"
   case "$_ml_loop_int" in
     ''|*[!0-9]*|0) _ml_loop_int=20 ;;
@@ -793,30 +793,30 @@ main_loop() {
         _ml_fail_prep=0
 
         _ml_wd_err=""
-        if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-          if verify_trusted_script "$HOST_DECK_DIR/deck_watchdog.sh" 0; then
+        if ! pgrep -f "/usr/bin/python3 -u $CHROOT_DECK_DIR/deck_supervisor.py" >/dev/null 2>&1; then
+          if verify_trusted_script "$HOST_DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u $CHROOT_DECK_DIR/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
-              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_watchdog.sh without log file"
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh $CHROOT_DECK_DIR/deck_watchdog.sh >/dev/null 2>&1 </dev/null &"
+              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u $CHROOT_DECK_DIR/deck_supervisor.py >/dev/null 2>&1 </dev/null &"
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then
-              _ml_wd_err="deck_watchdog.sh launch failed (rc=$_ml_wd_rc)"
+              _ml_wd_err="deck_supervisor.py launch failed (rc=$_ml_wd_rc)"
             else
               if [ "$_ml_verify_delay" -gt 0 ]; then
                 sleep "$_ml_verify_delay"
               fi
-              if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-                _ml_wd_err="deck_watchdog.sh exited immediately after launch"
+              if ! pgrep -f "/usr/bin/python3 -u $CHROOT_DECK_DIR/deck_supervisor.py" >/dev/null 2>&1; then
+                _ml_wd_err="deck_supervisor.py exited immediately after launch"
               else
-                boot_log "[BOOT] deck watchdog (re)launched"
+                boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
               fi
             fi
           else
-            _ml_wd_err="REFUSED deck_watchdog.sh: ${TRUST_ERR:-untrusted script}"
+            _ml_wd_err="REFUSED deck_supervisor.py: ${TRUST_ERR:-untrusted script}"
             if [ "$_ml_fail_watchdog" -eq 0 ]; then
               boot_log "[BOOT] $_ml_wd_err"
             fi

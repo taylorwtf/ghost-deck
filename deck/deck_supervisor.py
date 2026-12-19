@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-# deck_supervisor.py — relaunch any dead deck daemon within ~20s.
+# deck_supervisor.py — sole chroot daemon supervisor; relaunch any dead deck
+# daemon within ~20s using a single /proc snapshot and in-process os.lstat
+# trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, os, shutil, subprocess, sys, time
+import json, os, shutil, stat, subprocess, sys, time
 import urllib.request
 
 import deck_config
@@ -14,23 +16,171 @@ NTP_HOST = deck_config.NTP_HOST
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
+EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
+
+PYTHON_BIN = "/usr/bin/python3"
+SH_BIN = "/system/bin/sh"
+AM_BIN = "/system/bin/am"
+KIOSK_PKG = "com.local.deckkiosk"
+KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
+LEGACY_BLE_POLL = os.path.join(deck_config.DECK_DATA_DIR, "ble_poll.sh")
+
+CORE_DAEMON_REL = (
+    "deck_server.py",
+    "rf_collector.py",
+    "lte/lte_watch.py",
+    "lte_decode.py",
+    "rf_watchdog.py",
+    "usb_pull.py",
+    "talk_ptt.py",
+)
 
 
-def ensure_log_dir(log_path=None):
-    """Ensure the parent log directory exists with mode 0700 and refuse symlinks."""
+def verify_trusted_dir(path, expected_uid=0):
+    """Verify a directory is not a symlink, exists as a dir, is owned by expected_uid,
+    and is neither group-writable nor world-writable (in-process os.lstat, fail-closed)."""
+    if not path:
+        return False, "empty directory path"
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, "directory %s does not exist" % path
+    except OSError as exc:
+        return False, "failed to stat directory %s: %s" % (path, exc)
+    if stat.S_ISLNK(st.st_mode):
+        return False, "directory %s is a symlink" % path
+    if not stat.S_ISDIR(st.st_mode):
+        return False, "directory %s is not a directory" % path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "directory %s owned by uid %d (expected %d)" % (
+            path, st.st_uid, expected_uid)
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0:
+        return False, "directory %s has unsafe mode %04o (group/world-writable)" % (
+            path, mode)
+    return True, ""
+
+
+def verify_trusted_script(script_path, expected_uid=0):
+    """Verify a script and its parent directory are not symlinks, script is a regular file,
+    both are owned by expected_uid, and neither is group-writable or world-writable."""
+    if not script_path:
+        return False, "empty script path"
+    parent = os.path.dirname(script_path)
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "parent %s" % err
+    try:
+        st = os.lstat(script_path)
+    except FileNotFoundError:
+        return False, "script %s does not exist" % script_path
+    except OSError as exc:
+        return False, "failed to stat script %s: %s" % (script_path, exc)
+    if stat.S_ISLNK(st.st_mode):
+        return False, "script %s is a symlink" % script_path
+    if not stat.S_ISREG(st.st_mode):
+        return False, "script %s is not a regular file" % script_path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "script %s owned by uid %d (expected %d)" % (
+            script_path, st.st_uid, expected_uid)
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0:
+        return False, "script %s has unsafe mode %04o (group/world-writable)" % (
+            script_path, mode)
+    return True, ""
+
+
+def verify_trusted_log(log_path, expected_uid=0):
+    """Verify log file path (and parent directory) is safe to append to."""
+    if not log_path:
+        return False, "empty log path"
+    parent = os.path.dirname(log_path)
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "log parent %s" % err
+    try:
+        st = os.lstat(log_path)
+    except FileNotFoundError:
+        return True, ""
+    except OSError as exc:
+        return False, "failed to stat log %s: %s" % (log_path, exc)
+    if stat.S_ISLNK(st.st_mode):
+        return False, "log %s is a symlink" % log_path
+    if not stat.S_ISREG(st.st_mode):
+        return False, "log %s is not a regular file" % log_path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "log %s owned by uid %d (expected %d)" % (
+            log_path, st.st_uid, expected_uid)
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0:
+        return False, "log %s has unsafe mode %04o (group/world-writable)" % (
+            log_path, mode)
+    return True, ""
+
+
+def check_ble_poll_target(ble_script, legacy_ble=LEGACY_BLE_POLL, expected_uid=0):
+    """Validate ble_poll.sh target; refuse legacy ble_poll.sh in data dir with a migration warning."""
+    if not ble_script:
+        return False, "empty ble script path"
+    if not os.path.lexists(ble_script):
+        if legacy_ble and os.path.lexists(legacy_ble):
+            return False, (
+                "legacy %s detected; migrate to %s (root:root 0700)"
+                " — refusing to execute from /data/local"
+            ) % (legacy_ble, ble_script)
+        return False, "script %s does not exist" % ble_script
+    return verify_trusted_script(ble_script, expected_uid=expected_uid)
+
+
+def check_wifi_motion_lab_target(lab_script, expected_uid=0):
+    """Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks."""
+    if not lab_script:
+        return False, "empty lab script path"
+    lab_dir = os.path.dirname(lab_script)
+    deck_dir = os.path.dirname(lab_dir)
+    ok, err = verify_trusted_dir(deck_dir, expected_uid=expected_uid)
+    if not ok:
+        return False, "deck %s" % err
+    return verify_trusted_script(lab_script, expected_uid=expected_uid)
+
+
+def ensure_log_dir(log_path=None, expected_uid=None):
+    """Ensure the parent log directory exists with mode 0700 and refuse symlinks.
+    When expected_uid is set, also enforce full owner/mode trust checks."""
     path = log_path or LOG
     log_dir = os.path.dirname(path)
     if log_dir:
         if os.path.islink(log_dir):
             raise OSError("log directory is a symlink: %s" % log_dir)
         if not os.path.exists(log_dir):
+            if expected_uid is not None:
+                parent_of_log_dir = os.path.dirname(log_dir)
+                if parent_of_log_dir:
+                    ok, err = verify_trusted_dir(parent_of_log_dir, expected_uid=expected_uid)
+                    if not ok:
+                        raise OSError(err)
             os.makedirs(log_dir, mode=0o700, exist_ok=True)
             os.chmod(log_dir, 0o700)
         elif not os.path.isdir(log_dir):
             raise OSError("log directory is not a directory: %s" % log_dir)
     if os.path.islink(path):
         raise OSError("log file is a symlink: %s" % path)
+    if expected_uid is not None:
+        ok, err = verify_trusted_log(path, expected_uid=expected_uid)
+        if not ok:
+            raise OSError(err)
     return path
+
+
+def _open_log_append(path):
+    """Open a log file for append with O_NOFOLLOW and 0600 creation mode."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        return os.fdopen(fd, "a", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
 
 
 def rotate_log(log_path=None, max_bytes=None, max_backups=None):
@@ -94,13 +244,20 @@ def kmsg_fallback(msg, kmsg_path=None):
     return False
 
 
-def write_log(msg, log_path=None, max_bytes=None, max_backups=None, kmsg_path=None):
+def write_log(
+    msg,
+    log_path=None,
+    max_bytes=None,
+    max_backups=None,
+    kmsg_path=None,
+    expected_uid=None,
+):
     """Append and flush a supervisor log line with copy-truncate rotation and kmsg/stderr fallback."""
     line = msg if msg.endswith("\n") else msg + "\n"
     try:
-        path = ensure_log_dir(log_path)
+        path = ensure_log_dir(log_path, expected_uid=expected_uid)
         rotate_log(path, max_bytes=max_bytes, max_backups=max_backups)
-        with open(path, "a", encoding="utf-8") as lf:
+        with _open_log_append(path) as lf:
             lf.write(line)
             lf.flush()
             try:
@@ -113,14 +270,23 @@ def write_log(msg, log_path=None, max_bytes=None, max_backups=None, kmsg_path=No
         return False
 
 
-def open_daemon_log(log_path=None, max_bytes=None, max_backups=None, kmsg_path=None):
+def open_daemon_log(
+    log_path=None,
+    max_bytes=None,
+    max_backups=None,
+    kmsg_path=None,
+    expected_uid=None,
+):
     """Open the unified log file for a spawned daemon, or fall back gracefully."""
     try:
-        path = ensure_log_dir(log_path)
+        path = ensure_log_dir(log_path, expected_uid=expected_uid)
         rotate_log(path, max_bytes=max_bytes, max_backups=max_backups)
-        return open(path, "a", encoding="utf-8")
+        return _open_log_append(path)
     except OSError as exc:
-        kmsg_fallback("[SUP] failed to open log %s: %s" % (log_path or LOG, exc), kmsg_path=kmsg_path)
+        kmsg_fallback(
+            "[SUP] failed to open log %s: %s" % (log_path or LOG, exc),
+            kmsg_path=kmsg_path,
+        )
         return None
 
 
@@ -184,27 +350,97 @@ last_sntp = 0.0
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
-DAEMONS = [
-    os.path.join(DECK, "deck_server.py"),
-    os.path.join(DECK, "rf_collector.py"),
-    os.path.join(DECK, "lte", "lte_watch.py"),
-    os.path.join(DECK, "lte_decode.py"),
-    os.path.join(DECK, "rf_watchdog.py"),
-]
+DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
+_REFUSAL_STATE = {}
 
 
-def alive(path):
-    for pid in os.listdir("/proc"):
+def snapshot_proc(proc_root="/proc"):
+    """Read /proc once and return a list of (pid_str, argv_list) tuples."""
+    entries = []
+    try:
+        pids = os.listdir(proc_root)
+    except OSError:
+        return entries
+    for pid in pids:
         if not pid.isdigit():
             continue
         try:
-            with open("/proc/%s/cmdline" % pid, "rb") as f:
-                c = f.read().replace(b"\0", b" ").decode("utf8", "replace")
-        except Exception:
+            with open(os.path.join(proc_root, pid, "cmdline"), "rb") as f:
+                raw = f.read()
+        except OSError:
             continue
-        if c.startswith("/usr/bin/python3 -u %s" % path):
+        if not raw:
+            continue
+        parts = raw.rstrip(b"\0").split(b"\0")
+        argv = [p.decode("utf-8", "replace") for p in parts]
+        entries.append((pid, argv))
+    return entries
+
+
+def is_python_daemon_alive(path, snapshot):
+    """Return True only if a real /usr/bin/python3 -u <path> process is in snapshot."""
+    for _pid, argv in snapshot:
+        if len(argv) >= 3 and argv[0] == PYTHON_BIN and argv[1] == "-u" and argv[2] == path:
             return True
     return False
+
+
+def alive(path, snapshot=None, proc_root="/proc"):
+    """Check whether a real Python interpreter process is running path."""
+    if snapshot is None:
+        snapshot = snapshot_proc(proc_root)
+    return is_python_daemon_alive(path, snapshot)
+
+
+def is_shell_daemon_alive(script_path, snapshot):
+    """Return True only if a shell interpreter is directly executing script_path (not sh -c)."""
+    for _pid, argv in snapshot:
+        if len(argv) >= 2 and os.path.basename(argv[0]) in ("sh", "bash", "dash", "ash"):
+            if argv[1] == script_path:
+                return True
+    return False
+
+
+def find_kiosk_pid(package, snapshot):
+    """Return the first PID whose argv[0] matches the Android kiosk package name."""
+    prefix = package + ":"
+    for pid, argv in snapshot:
+        if argv and (argv[0] == package or argv[0].startswith(prefix)):
+            return pid
+    return None
+
+
+def is_kiosk_alive(package, snapshot):
+    return find_kiosk_pid(package, snapshot) is not None
+
+
+def _record_refusal(key, target, reason, refusal_state, log_fn):
+    """Log a refusal once per state change to avoid repeating every 20 seconds."""
+    if refusal_state.get(key) != reason:
+        refusal_state[key] = reason
+        log_fn("[SUP] REFUSED %s: %s" % (target, reason))
+        return True
+    return False
+
+
+def _clear_refusal(key, refusal_state):
+    refusal_state.pop(key, None)
+
+
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+    lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
+    try:
+        out = lf if lf is not None else subprocess.DEVNULL
+        return subprocess.Popen(
+            cmd,
+            stdout=out,
+            stderr=out,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    finally:
+        if lf is not None:
+            lf.close()
 
 
 def maybe_daily_export(now=None):
@@ -221,31 +457,141 @@ def maybe_daily_export(now=None):
     return False
 
 
-def main():
+def run_cycle(
+    deck_dir=None,
+    daemons=None,
+    log_path=None,
+    kmsg_path=None,
+    proc_root="/proc",
+    expected_uid=None,
+    legacy_ble=LEGACY_BLE_POLL,
+    refusal_state=None,
+    now=None,
+    run_periodic=True,
+    kiosk_wait=2.0,
+    enable_wifi_motion_lab=None,
+):
+    """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
-    while True:
+
+    base_deck = DECK if deck_dir is None else deck_dir
+    target_log = LOG if log_path is None else log_path
+    uid = EXPECTED_UID if expected_uid is None else expected_uid
+    state = _REFUSAL_STATE if refusal_state is None else refusal_state
+
+    if daemons is None:
+        daemon_list = (
+            DAEMONS
+            if deck_dir is None
+            else [os.path.join(base_deck, rel) for rel in CORE_DAEMON_REL]
+        )
+    else:
+        daemon_list = daemons
+
+    def log_line(msg):
+        write_log(msg, log_path=target_log, kmsg_path=kmsg_path, expected_uid=uid)
+
+    ok_log, _log_err = verify_trusted_log(target_log, expected_uid=uid)
+    if ok_log:
         try:
-            rotate_log()
+            rotate_log(target_log)
         except OSError:
             pass
-        for path in DAEMONS:
-            if not alive(path):
-                lf = open_daemon_log()
+
+    snapshot = snapshot_proc(proc_root)
+
+    # 1. Core Python daemons
+    for path in daemon_list:
+        if is_python_daemon_alive(path, snapshot):
+            _clear_refusal(path, state)
+            continue
+        ok, err = verify_trusted_script(path, expected_uid=uid)
+        if not ok:
+            _record_refusal(path, path, err, state, log_line)
+            continue
+        try:
+            p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
+        except OSError as exc:
+            _record_refusal(path, path, "spawn failed: %s" % exc, state, log_line)
+            continue
+        _clear_refusal(path, state)
+        log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
+
+    # 2. Optional lab daemon: enabled only when explicitly opted in via env or trusted flag file
+    if enable_wifi_motion_lab is None:
+        env_opt_in = os.environ.get("DECK_ENABLE_WIFI_MOTION_LAB", "0") == "1"
+    else:
+        env_opt_in = bool(enable_wifi_motion_lab)
+    lab_flag = os.path.join(base_deck, "lab", ".enable_wifi_motion_lab")
+    lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
+    if lab_opted_in:
+        lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
+        if is_python_daemon_alive(lab_script, snapshot):
+            _clear_refusal("wifi_motion_lab", state)
+        else:
+            ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
+            if ok:
                 try:
-                    out = lf if lf is not None else subprocess.DEVNULL
-                    p = subprocess.Popen(
-                        ["/usr/bin/python3", "-u", path],
-                        stdout=out, stderr=out, stdin=subprocess.DEVNULL,
-                        start_new_session=True)
-                finally:
-                    if lf is not None:
-                        lf.close()
-                write_log("[SUP] relaunched %s pid=%d" % (path, p.pid))
-        now = time.time()
-        if now - last_sntp > 1800:
-            last_sntp = now
+                    p = _spawn_daemon([PYTHON_BIN, "-u", lab_script], target_log, kmsg_path, uid)
+                except OSError as exc:
+                    _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("wifi_motion_lab", state)
+                    log_line("[SUP] relaunched %s pid=%d" % (lab_script, p.pid))
+            else:
+                _record_refusal("wifi_motion_lab", lab_script, err, state, log_line)
+    else:
+        _clear_refusal("wifi_motion_lab", state)
+
+    # 3. Optional BLE presence daemon (ble_poll.sh)
+    ble_script = os.path.join(base_deck, "ble_poll.sh")
+    if is_shell_daemon_alive(ble_script, snapshot):
+        _clear_refusal("ble_poll", state)
+    else:
+        ok, err = check_ble_poll_target(ble_script, legacy_ble=legacy_ble, expected_uid=uid)
+        if ok:
+            try:
+                p = _spawn_daemon([SH_BIN, ble_script], target_log, kmsg_path, uid)
+            except OSError as exc:
+                _record_refusal("ble_poll", ble_script, "spawn failed: %s" % exc, state, log_line)
+            else:
+                _clear_refusal("ble_poll", state)
+                log_line("[SUP] relaunched ble_poll pid=%d" % p.pid)
+        else:
+            _record_refusal("ble_poll", ble_script, err, state, log_line)
+
+    # 4. Android kiosk app (com.local.deckkiosk)
+    if is_kiosk_alive(KIOSK_PKG, snapshot):
+        _clear_refusal("kiosk", state)
+    else:
+        try:
+            subprocess.call(
+                [AM_BIN, "start", "-n", KIOSK_ACTIVITY],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
+        else:
+            _clear_refusal("kiosk", state)
+            if kiosk_wait and kiosk_wait > 0:
+                time.sleep(kiosk_wait)
+            kiosk_pid = find_kiosk_pid(KIOSK_PKG, snapshot_proc(proc_root)) or ""
+            log_line("[SUP] kiosk check relaunch pid=%s" % kiosk_pid)
+
+    # 5. Periodic clock discipline and daily export
+    if run_periodic:
+        ts = time.time() if now is None else now
+        if ts - last_sntp > 1800:
+            last_sntp = ts
             sntp()
-        maybe_daily_export(now)
+        maybe_daily_export(ts)
+
+
+def main():
+    while True:
+        run_cycle()
         time.sleep(20)
 
 
