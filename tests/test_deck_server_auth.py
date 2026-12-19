@@ -630,6 +630,70 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
+    def test_non_loopback_kiosk_user_agent_requires_auth_for_last_kiosk_ts(self):
+        class NonLoopbackPeerHTTPServer(ThreadingHTTPServer):
+            def get_request(self):
+                conn, addr = super().get_request()
+                return conn, ("203.0.113.10", addr[1])
+
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        remote_httpd = NonLoopbackPeerHTTPServer(("127.0.0.1", 0), deck_server.H)
+        remote_port = remote_httpd.server_address[1]
+        remote_base = f"http://127.0.0.1:{remote_port}"
+        remote_thread = threading.Thread(target=remote_httpd.serve_forever, daemon=True)
+        remote_thread.start()
+
+        def remote_get(path, headers=None):
+            req = urllib.request.Request(remote_base + path, headers=dict(headers or {}), method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read(), dict(resp.headers)
+            except urllib.error.HTTPError as e:
+                return e.code, e.read(), dict(e.headers)
+
+        try:
+            # Unauthenticated non-loopback GET / with User-Agent: wv must not mutate LAST_KIOSK_TS or set cookie
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            code, _, hdrs = remote_get("/", headers={"User-Agent": "wv"})
+            self.assertEqual(code, 200)
+            self.assertNotIn("Set-Cookie", hdrs)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Unauthenticated non-loopback GET /nonexistent with User-Agent: deckkiosk/1.0 must not mutate LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            code, _, hdrs = remote_get("/nonexistent", headers={"User-Agent": "deckkiosk/1.0"})
+            self.assertEqual(code, 404)
+            self.assertNotIn("Set-Cookie", hdrs)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Invalid auth credentials from non-loopback must not mutate LAST_KIOSK_TS
+            for bad_hdrs in (
+                {"User-Agent": "wv", "Authorization": "Bearer wrong-token"},
+                {"User-Agent": "deckkiosk/1.0", "X-Deck-Token": "wrong-token"},
+                {"User-Agent": "wv", "Cookie": "deck_token=wrong-token"},
+            ):
+                deck_server.LAST_KIOSK_TS[0] = 0.0
+                code, _, _ = remote_get("/nonexistent", headers=bad_hdrs)
+                self.assertEqual(code, 404)
+                self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Authenticated non-loopback requests with kiosk User-Agent should still update LAST_KIOSK_TS
+            for path, expected_code, auth_hdrs in (
+                ("/", 200, {"User-Agent": "wv", "Authorization": f"Bearer {self.token}"}),
+                ("/nonexistent", 404, {"User-Agent": "deckkiosk/1.0", "X-Deck-Token": self.token}),
+                ("/", 200, {"User-Agent": "Mozilla/5.0 (Linux; Android 10; wv)", "Cookie": f"deck_token={self.token}"}),
+                ("/api/telemetry", 200, {"User-Agent": "deckkiosk/1.0", "Authorization": f"Bearer {self.token}"}),
+            ):
+                deck_server.LAST_KIOSK_TS[0] = 0.0
+                before = time.time()
+                code, _, _ = remote_get(path, headers=auth_hdrs)
+                self.assertEqual(code, expected_code)
+                self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before)
+        finally:
+            remote_httpd.shutdown()
+            remote_httpd.server_close()
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+
 
 if __name__ == "__main__":
     unittest.main()

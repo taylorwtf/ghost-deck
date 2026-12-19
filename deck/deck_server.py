@@ -2213,7 +2213,12 @@ class H(BaseHTTPRequestHandler):
         try:
             ua = self.headers.get("User-Agent", "") or ""
             if "wv" in ua or "deckkiosk" in ua:
-                LAST_KIOSK_TS[0] = time.time()
+                if (
+                    authed_tok is not None
+                    or self._client_is_loopback()
+                    or self._extract_auth_token(allow_query_token=False)
+                ):
+                    LAST_KIOSK_TS[0] = time.time()
         except Exception:
             pass
         if path_only in ("/", "/index.html"):
