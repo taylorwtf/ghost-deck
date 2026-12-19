@@ -646,7 +646,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div id="scopeBay">
      <div id="scopeHead">
       <span class="sc-title">LIVE RF SPECTRUM &amp; EMITTER SCOPE</span>
-      <span class="sc-meta" id="scopeMeta">700 MHz &ndash; 5.88 GHz &middot; REAL-TIME CARRIER LOCK</span>
+      <span class="sc-meta" id="scopeMeta">600 MHz &ndash; 5.88 GHz &middot; REAL-TIME CARRIER LOCK</span>
       <span class="sc-key"><i class="sk-c" aria-hidden="true"></i><em class="sk-ln sk-ln-c" aria-hidden="true"></em>LIVE<i class="sk-h" aria-hidden="true"></i><em class="sk-ln sk-ln-h" aria-hidden="true"></em>[LOCK] WATCH / LOCK</span>
       <div id="occ"></div>
      </div>
@@ -1151,17 +1151,46 @@ function fmtDur(sec){if(sec==null||sec===""||typeof sec==="boolean")return "-";v
  if(d<172800)return (d/3600).toFixed(1)+"h";return Math.round(d/86400)+"d";}
 function ago(ts){if(!ts)return "-";return fmtDur(NOW/1000-ts);}
 function fit(){}
-function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1399,"B3"],[1400,1649,"B5"],[1650,1714,"B8"],[1750,1784,"B20"],[1850,1919,"B28"],[1950,1999,"B25"],[2000,2149,"B7"],[2150,2179,"B13"],[2180,2249,"B14"],[2250,2299,"B12"],[2300,2399,"B17"],[2600,2649,"B38"],[2650,2729,"B41"],[2730,2849,"B42"],[2850,2919,"B43"],[2920,3019,"B48"]];
- for(var i=0;i<r.length;i++)if(e>=r[i][0]&&e<=r[i][1])return r[i][2];return "?";}
-function bandFreq(band,e){var t={B1:[0,2110,55],B2:[600,1930,45],B3:[1200,1805,35],B4:[1300,1710,20],B5:[1400,869,25],B7:[2000,2620,65],B8:[2500,925,35],B12:[2300,729,30],B13:[2150,777,28],B14:[2180,788,28],B17:[2560,704,30],B20:[2400,791,30],B25:[2250,1900,45],B28:[2700,758,30],B66:[1250,2110,35],B71:[3150,703,40]};
- var v=t[band];if(!v||e==null)return null;
- var fd=v[1]+0.1*(e-v[0]);return {dl:fd.toFixed(1),ul:(fd-v[2]).toFixed(1)};}
+var LTE_EARFCN_BANDS=[
+ [600,1199,1930.0,"B2",-80.0],
+ [1200,1949,1805.0,"B3",-95.0],
+ [1950,2399,2110.0,"B4",-400.0],
+ [2400,2649,869.0,"B5",-45.0],
+ [2750,3449,2620.0,"B7",-120.0],
+ [5010,5179,729.0,"B12",-30.0],
+ [5180,5279,746.0,"B13",31.0],
+ [5730,5849,734.0,"B17",-30.0],
+ [8040,8689,1930.0,"B25",-80.0],
+ [8690,9039,859.0,"B26",-45.0],
+ [9770,9869,2350.0,"B30",-45.0],
+ [39650,41589,2496.0,"B41",0.0],
+ [66436,67335,2110.0,"B66",-400.0],
+ [68586,68935,617.0,"B71",46.0]
+];
+function bandOf(e){if(e==null||typeof e!=="number"||!isFinite(e)||Math.floor(e)!==e)return "?";
+ for(var i=0;i<LTE_EARFCN_BANDS.length;i++){var r=LTE_EARFCN_BANDS[i];if(e>=r[0]&&e<=r[1])return r[3];}return "?";}
+function bandFreq(band,e){if(!band||band==="?"||e==null||typeof e!=="number"||!isFinite(e)||Math.floor(e)!==e)return null;
+ for(var i=0;i<LTE_EARFCN_BANDS.length;i++){var r=LTE_EARFCN_BANDS[i];
+  if(r[3]===band&&e>=r[0]&&e<=r[1]){var fd=Math.round((r[2]+0.1*(e-r[0]))*10)/10,fu=Math.round((fd+r[4])*10)/10;
+   return {dl:fd.toFixed(1),ul:fu.toFixed(1)};}}return null;}
+function lteCellRf(c){var e=c?c.earfcn:null;
+ var bd=(c&&typeof c.band==="string"&&c.band)?c.band:bandOf(e);
+ var dlOk=(c&&typeof c.dl_mhz==="number"&&isFinite(c.dl_mhz));
+ var ulOk=(c&&typeof c.ul_mhz==="number"&&isFinite(c.ul_mhz));
+ var fr=null,mhz=null;
+ if(dlOk){mhz=c.dl_mhz;var fb=ulOk?null:bandFreq(bd,e);
+  var ulStr=ulOk?c.ul_mhz.toFixed(1):(fb?fb.ul:c.dl_mhz.toFixed(1));
+  fr={dl:c.dl_mhz.toFixed(1),ul:ulStr};
+ }else{fr=bandFreq(bd,e);if(fr)mhz=parseFloat(fr.dl);}
+ return {band:bd,fr:fr,mhz:mhz};}
+function isLteEmitter(kind){if(kind===true)return true;
+ if(typeof kind==="string"){var k=kind.toUpperCase();return k==="LTE"||k.indexOf("LTE")>=0;}return false;}
 function normContacts(){var out=[],i,s=M.state||{};
  var cells=s.lte_cells||[];
  for(i=0;i<cells.length;i++){var c=cells[i];
   var key="L:"+(c.pci!=null?c.pci:"?")+":"+(c.earfcn!=null?c.earfcn:"?");
-  var bd0=bandOf(c.earfcn),fr0=bandFreq(bd0,c.earfcn);
-  var lmhz=fr0?parseFloat(fr0.dl):1950;
+  var rf0=lteCellRf(c),bd0=rf0.band,fr0=rf0.fr;
+  var lmhz=rf0.mhz!=null?rf0.mhz:1950;
   out.push({key:key,type:"LTE CELL",skey:"c:"+(c.pci!=null?c.pci:"?"),id:"PCI "+(c.pci!=null?c.pci:"?"),
    id2:(c.mib?("MIB "+c.mib.dl_bw+" "+(c.mib.phich||"")):""),
    freq:(c.earfcn!=null?(bd0+(fr0?" "+fr0.dl+"/"+fr0.ul+" MHz":" / "+c.earfcn)):"-"),
@@ -1697,7 +1726,7 @@ function renderLte(){var s=M.state||{},i;
  var cells=s.lte_cells||[];
  var html="";
  for(i=0;i<cells.length;i++){var c=cells[i];
-  var bd=bandOf(c.earfcn),fr=bandFreq(bd,c.earfcn);
+  var rf=lteCellRf(c),bd=rf.band,fr=rf.fr;
   var mib=c.mib||{};
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">PCI '+(c.pci!=null?c.pci:"?")+
    ' - EARFCN '+(c.earfcn!=null?c.earfcn:"?")+' ('+bd+(fr?" "+fr.dl+"/"+fr.ul+" MHz":"")+')</div>'+
@@ -2152,7 +2181,7 @@ function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").the
 setInterval(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},3000);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},60000);
 var HUD_CONS=[],HUD_HOVER=null,HUD_PEAKS=[],HUD_WF=null,HUD_WF_TS=Date.now(),HUD_RAF=0;
-function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950));return 52+t*(W*0.24-60);}
+function scopeX(mhz,W,isLte){if(isLteEmitter(isLte)||mhz<2380){var t=Math.max(0,Math.min(1,(mhz-600)/2100));return 52+t*(W*0.24-60);}
  if(mhz<=2500){var t2=Math.max(0,Math.min(1,(mhz-2400)/85));return W*0.26+t2*(W*0.30);}
  var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
 var _hudScopeMeta=null;
@@ -2164,7 +2193,7 @@ function updateHudScope(cons){HUD_CONS=cons||[];
    while(sm.firstChild)sm.removeChild(sm.firstChild);
    var cntEl=document.createElement("b");var cntTxt=document.createTextNode("");cntEl.appendChild(cntTxt);
    var pkEl=document.createElement("b");var pkNode=document.createTextNode("");pkEl.appendChild(pkNode);
-   sm.appendChild(document.createTextNode("700 MHz \u2013 5.88 GHz \u00B7 "));
+   sm.appendChild(document.createTextNode("600 MHz \u2013 5.88 GHz \u00B7 "));
    sm.appendChild(cntEl);
    sm.appendChild(document.createTextNode(" ACTIVE CARRIERS \u00B7 PEAK "));
    sm.appendChild(pkEl);
@@ -2179,7 +2208,7 @@ function updateHudScope(cons){HUD_CONS=cons||[];
 var HUD_BINS=120,HUD_R=[],HUD_PK=[],HUD_FRM=0;
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<12;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
-function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
+function hudMapBin(mhz,isLte){if(isLteEmitter(isLte)||mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-600)/2100*26)+2));
  if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
  return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
@@ -2198,7 +2227,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;cur.push(1.4+(h0-Math.floor(h0))*1.9);}
  var peaks=[],baseNear=SH-28,baseFar=74,peakH=236;
  for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
-  var bn=hudMapBin(c0.mhz||2437),amp=Math.max(4,Math.min(100,c0.sig+110));
+  var bn=hudMapBin(c0.mhz||2437,c0.type==="LTE CELL"),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){cur[idx]=Math.max(cur[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
   var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey);
@@ -2246,7 +2275,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(66,p2.y),ty=30;
   var rawTag=String(p2.c.id).slice(0,12);
-  var bandTag=p2.c.mhz>=5000?" 5G":(p2.c.mhz>=2400?" 2G":"");
+  var bandTag=p2.c.type==="LTE CELL"?" LTE":(p2.c.mhz>=5000?" 5G":(p2.c.mhz>=2400?" 2G":""));
   var baseTag=usedTag[rawTag]?(rawTag+bandTag):rawTag;
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
   var tw=p2.hot?160:136;
@@ -2286,13 +2315,13 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
   x.fillStyle=p2.hot?"#ffffff":"#2dccd3";x.fillText(p2.sig+" dBm",tx+7,ty+24);}
  // Sweeping frequency cursor anchored directly to its frequency chip
  var su=(now*0.07)%1,sx=pL+su*pW,sBin=Math.round(su*(HUD_BINS-1));
- var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+ var sMhz=sBin<30?(600+sBin/30*2100):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
  var mTxt=(sMhz>=3000?(sMhz/1000).toFixed(2)+" GHz":Math.round(sMhz)+" MHz"),mxB=Math.max(pL+4,Math.min(pR-90,sx-42));
  x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,25);x.lineTo(sx+0.5,SH-20);x.stroke();
  x.fillStyle="#0b1120";x.fillRect(mxB,10,84,15);x.strokeStyle="#2dccd3";x.strokeRect(mxB+0.5,10.5,83,14);
  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,20);
  x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle="#b4bfd4";
- x.fillText("BAND A · LTE 700-2600 MHz",pL+10,SH-7);
+ x.fillText("BAND A · LTE 600-2700 MHz",pL+10,SH-7);
  x.fillText("BAND B · ISM 2.40-2.48 GHz",bd1+10,SH-7);
  x.fillText("BAND C · U-NII 5.15-5.88 GHz",bd2+10,SH-7);
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
@@ -2760,9 +2789,10 @@ var BOOT_RAF=0;
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
  function arm(){armed=true;eb.className="go";}
- function mapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
+ function mapBin(mhz,isLte){if(isLteEmitter(isLte)||mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-600)/2100*26)+2));
   if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
   return Math.max(72,Math.min(BINS-4,Math.round((mhz-5150)/750*(BINS-76))+72));}
+ window.__bootMapBin=mapBin;
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
@@ -2906,12 +2936,12 @@ var BOOT_RAF=0;
    if(frameP>0.2&&!morphing){
     x.font="700 11px 'JetBrains Mono',monospace";x.fillStyle="rgba(180,191,212,"+frameP.toFixed(2)+")";
     var compactBand=(pW<760);
-    x.fillText(compactBand?"LTE 700-2600":"BAND A · LTE 700-2600 MHz",pL+12,pBot-10);
+    x.fillText(compactBand?"LTE 600-2700":"BAND A · LTE 600-2700 MHz",pL+12,pBot-10);
     x.fillText(compactBand?"ISM 2.4G":"BAND B · ISM 2.40-2.48 GHz",bd1+12,pBot-10);
     x.fillText(compactBand?"U-NII 5G":"BAND C · U-NII 5.15-5.88 GHz",bd2+12,pBot-10);
     if(t>=0.42){
      var sx=pL+su*pW;
-     var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+     var sMhz=sBin<30?(600+sBin/30*2100):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
      var fastMode=(t<1.48);
      x.strokeStyle=fastMode?"rgba(255,255,255,0.68)":"rgba(45,204,211,0.34)";x.lineWidth=fastMode?1.5:1;
      x.beginPath();x.moveTo(sx+0.5,pTop+44);x.lineTo(sx+0.5,pBot-24);x.stroke();
@@ -2938,11 +2968,12 @@ var BOOT_RAF=0;
   var raw=[],wf=d.wifi||[];
   for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
-   raw.push({bin:mapBin(wf[i].mhz||2437),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
+   raw.push({bin:mapBin(wf[i].mhz||2437,false),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
-  for(i=0;i<lc.length;i++){raw.push({bin:mapBin(1950),amp:68,sig:lc[i].rsrp||-82,lbl:"LTE PCI "+(lc[i].pci!=null?lc[i].pci:"?")});}
+  for(i=0;i<lc.length;i++){var lrf=lteCellRf(lc[i]),lmhz=(lrf.mhz!=null)?lrf.mhz:1950;
+   raw.push({bin:mapBin(lmhz,true),amp:68,sig:lc[i].rsrp!=null?lc[i].rsrp:-82,lbl:"LTE PCI "+(lc[i].pci!=null?lc[i].pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
-  EMIT=raw;
+  EMIT=raw;window.__bootEmit=raw;
   if(bootLoaded)return;
   bootLoaded=true;
   var bmEl=$("bootMods"),bays=bmEl?bmEl.querySelectorAll(".bb-bay"):[];
