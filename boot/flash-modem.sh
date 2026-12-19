@@ -68,11 +68,12 @@ flash_manifest_hash_for() {
     case "$_fm_line" in
       ''|'#'*) continue ;;
     esac
-    # shellcheck disable=SC2086
-    set -- $_fm_line
-    _fm_h="${1:-}"
-    _fm_f="${2:-}"
-    _fm_extra="${3:-}"
+    _fm_h=""
+    _fm_f=""
+    _fm_extra=""
+    IFS=$(printf ' \t') read -r _fm_h _fm_f _fm_extra <<EOF
+$_fm_line
+EOF
     if [ -z "$_fm_h" ] || [ -z "$_fm_f" ] || [ -n "$_fm_extra" ]; then
       return 1
     fi

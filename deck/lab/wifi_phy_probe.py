@@ -17,17 +17,52 @@ Guardrails:
 import argparse
 import json
 import os
+import signal
 import socket
 import sqlite3
 import sys
 import threading
 import time
 
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        DEFAULT_SQLITE_MAX_BYTES,
+        DEFAULT_SQLITE_RETENTION_S,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+        prune_sqlite_tables,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        DEFAULT_SQLITE_MAX_BYTES,
+        DEFAULT_SQLITE_RETENTION_S,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+        prune_sqlite_tables,
+    )
+
 DEFAULT_SOCK = "/data/misc/wifi/sockets/wlan0"
-DEFAULT_DB = "/root/deck/lab/wifi_phy.db"
+DEFAULT_DB = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
+DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock"))
 DEFAULT_TIMEOUT = 1.5
 DEFAULT_INTERVAL = 15.0
 DEFAULT_MAX_BSS = 64
+DEFAULT_RETENTION_S = DEFAULT_SQLITE_RETENTION_S
+DEFAULT_MAX_DB_BYTES = DEFAULT_SQLITE_MAX_BYTES
+DEFAULT_PRUNE_INTERVAL_S = 3600.0
+DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
+LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy")
 
 # Fields whose availability on the stock Lenovo Tab 4 10 Plus (TB-X704V)
 # prima 3.18.140 wpa_supplicant driver requires on-device hardware verification.
@@ -323,6 +358,28 @@ def init_lab_db(db_path=DEFAULT_DB):
     return conn
 
 
+def prune_lab_db(
+    conn,
+    now=None,
+    retention_s=DEFAULT_RETENTION_S,
+    max_db_bytes=DEFAULT_MAX_DB_BYTES,
+    db_path=None,
+    batch_size=1000,
+    max_batches=20,
+):
+    """Prune expired rows across probe_cycles, signal_poll, and bss_phy."""
+    return prune_sqlite_tables(
+        conn,
+        LAB_DB_TABLES,
+        now=now,
+        retention_s=retention_s,
+        max_db_bytes=max_db_bytes,
+        db_path=db_path,
+        batch_size=batch_size,
+        max_batches=max_batches,
+    )
+
+
 def summarize_unverified_fields(signal_data, bss_records):
     """Report which unverified prima fields were observed vs missing in this cycle."""
     status = {}
@@ -345,6 +402,9 @@ def probe_once(
     jsonl_path=None,
     timeout=DEFAULT_TIMEOUT,
     max_bss=DEFAULT_MAX_BSS,
+    jsonl_writer=None,
+    jsonl_max_bytes=DEFAULT_JSONL_MAX_BYTES,
+    jsonl_backups=DEFAULT_JSONL_BACKUPS,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
     t0 = time.monotonic()
@@ -441,12 +501,14 @@ def probe_once(
             )
         db_conn.commit()
 
-    if jsonl_path:
-        parent = os.path.dirname(os.path.abspath(jsonl_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(jsonl_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(cycle) + "\n")
+    if jsonl_writer is not None:
+        jsonl_writer.append(cycle)
+    elif jsonl_path:
+        RotatingJsonlWriter(
+            jsonl_path,
+            max_total_bytes=jsonl_max_bytes,
+            backup_count=jsonl_backups,
+        ).append(cycle)
 
     return cycle
 
@@ -457,7 +519,38 @@ def main(argv=None):
     )
     parser.add_argument("--sock", default=DEFAULT_SOCK, help="wpa_supplicant ctrl socket path")
     parser.add_argument("--db", default=DEFAULT_DB, help="isolated lab SQLite DB path")
-    parser.add_argument("--jsonl", default=None, help="optional JSONL output path")
+    parser.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="non-blocking flock single-instance lockfile")
+    parser.add_argument("--jsonl", default=None, help="optional rotating JSONL output path")
+    parser.add_argument(
+        "--jsonl-max-bytes",
+        type=int,
+        default=DEFAULT_JSONL_MAX_BYTES,
+        help="total byte cap for optional --jsonl output",
+    )
+    parser.add_argument(
+        "--jsonl-backups",
+        type=int,
+        default=DEFAULT_JSONL_BACKUPS,
+        help="rotated backup count for optional --jsonl output",
+    )
+    parser.add_argument(
+        "--retention-s",
+        type=float,
+        default=DEFAULT_RETENTION_S,
+        help="SQLite row retention window in seconds",
+    )
+    parser.add_argument(
+        "--max-db-bytes",
+        type=int,
+        default=DEFAULT_MAX_DB_BYTES,
+        help="maximum SQLite DB size in bytes (including WAL/SHM)",
+    )
+    parser.add_argument(
+        "--prune-interval",
+        type=float,
+        default=DEFAULT_PRUNE_INTERVAL_S,
+        help="seconds between scheduled SQLite retention prunes",
+    )
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-command socket timeout (s)")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="seconds between cycles")
     parser.add_argument("--duration", type=float, default=0.0, help="total run duration in seconds (0=forever)")
@@ -465,30 +558,78 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
     args = parser.parse_args(argv)
 
+    lock = LabInstanceLock(args.lockfile)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        print(
+            f"[wifi_phy_probe] status={lock_res.status} reason={lock_res.reason} "
+            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+            flush=True,
+        )
+        return 0
+
+    stop_flag = False
+
+    def _handle_sig(_signum, _frame):
+        nonlocal stop_flag
+        stop_flag = True
+
+    old_sigint = signal.getsignal(signal.SIGINT)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    jsonl_writer = (
+        RotatingJsonlWriter(
+            args.jsonl,
+            max_total_bytes=args.jsonl_max_bytes,
+            backup_count=args.jsonl_backups,
+        )
+        if args.jsonl
+        else None
+    )
+
     conn = init_lab_db(args.db)
     start = time.monotonic()
+    last_prune = 0.0
     try:
-        while True:
+        while not stop_flag:
             cycle = probe_once(
                 sock_path=args.sock,
                 db_conn=conn,
                 jsonl_path=args.jsonl,
+                jsonl_writer=jsonl_writer,
                 timeout=args.timeout,
                 max_bss=args.max_bss,
             )
+            now_mono = time.monotonic()
+            if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
+                prune_lab_db(
+                    conn,
+                    now=cycle["ts"],
+                    retention_s=args.retention_s,
+                    max_db_bytes=args.max_db_bytes,
+                    db_path=args.db,
+                )
+                last_prune = now_mono
             print(
                 f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
                 f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
                 f"latency_ms={cycle['latency_ms']:.2f}",
                 flush=True,
             )
-            if args.once:
+            if args.once or stop_flag:
                 break
             if args.duration > 0 and (time.monotonic() - start) >= args.duration:
                 break
-            time.sleep(max(0.5, args.interval))
+            sleep_end = time.monotonic() + max(0.5, args.interval)
+            while not stop_flag and time.monotonic() < sleep_end:
+                time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
     finally:
         conn.close()
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        lock.release()
     return 0
 
 

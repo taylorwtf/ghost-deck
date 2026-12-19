@@ -6,7 +6,7 @@ DECK_DIR="${DECK_DIR:-$CH/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"
 HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
 CHROOT_LOG="${CHROOT_LOG:-/root/deck/logs/deck.log}"
-KMSG_PATH="${KMSG_PATH:-/dev/kmsg}"
+KMSG="${KMSG:-/dev/kmsg}"
 PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
 PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 PSTORE_DIR="${PSTORE_DIR:-/sys/fs/pstore}"
@@ -253,17 +253,18 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG_PATH:-}" ] && [ ! -L "$KMSG_PATH" ]; then
-    if [ -c "$KMSG_PATH" ] || [ -f "$KMSG_PATH" ]; then
-      printf '99-deck: %s\n' "$_km_msg" >> "$KMSG_PATH" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
     fi
   fi
+  return 0
 }
 
 
 boot_log() {
   _msg="$1"
-  _expected_uid="${2:-0}"
+  _expected_uid="${2:-${DECK_EXPECTED_UID:-0}}"
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
@@ -378,8 +379,7 @@ check_pil_guard_status() {
     _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=MISSING($_pil_missing)"
   fi
 
-  boot_log "$_pil_line"
-  kmsg_log "$_pil_line"
+  boot_log "$_pil_line" "$_pil_uid"
 }
 
 # Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded UTC-timestamped archive.
@@ -643,12 +643,12 @@ main_loop() {
   check_pil_guard_status 0
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
-  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   sync 2>/dev/null || true
 
-  # --- supervise the deck watchdog ---
+  # --- supervise the deck supervisor ---
   _ml_loop_int="${LOOP_INTERVAL:-20}"
   case "$_ml_loop_int" in
     ''|*[!0-9]*|0) _ml_loop_int=20 ;;
@@ -729,30 +729,30 @@ main_loop() {
         _ml_fail_prep=0
 
         _ml_wd_err=""
-        if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-          if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then
+        if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+          if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
-              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_watchdog.sh without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then
-              _ml_wd_err="deck_watchdog.sh launch failed (rc=$_ml_wd_rc)"
+              _ml_wd_err="deck_supervisor.py launch failed (rc=$_ml_wd_rc)"
             else
               if [ "$_ml_verify_delay" -gt 0 ]; then
                 sleep "$_ml_verify_delay"
               fi
-              if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-                _ml_wd_err="deck_watchdog.sh exited immediately after launch"
+              if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+                _ml_wd_err="deck_supervisor.py exited immediately after launch"
               else
-                boot_log "[BOOT] deck watchdog (re)launched"
+                boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
               fi
             fi
           else
-            _ml_wd_err="REFUSED deck_watchdog.sh: ${TRUST_ERR:-untrusted script}"
+            _ml_wd_err="REFUSED deck_supervisor.py: ${TRUST_ERR:-untrusted script}"
             if [ "$_ml_fail_watchdog" -eq 0 ]; then
               boot_log "[BOOT] $_ml_wd_err"
             fi
