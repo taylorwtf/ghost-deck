@@ -96,6 +96,8 @@ mkdir -p "$MOCK_BIN"
 MOUNT_LOG="$TMPDIR_ROOT/mount.log"
 RESTORECON_LOG="$TMPDIR_ROOT/restorecon.log"
 CHOWN_LOG="$TMPDIR_ROOT/chown.log"
+SYNC_LOG="$TMPDIR_ROOT/sync.log"
+OP_LOG="$TMPDIR_ROOT/ops.log"
 MOCK_MOUNT_FAIL_MODE=""
 
 write_mock_mount() {
@@ -103,6 +105,7 @@ write_mock_mount() {
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$MOUNT_LOG"
+printf 'mount %s\n' "\$*" >> "$OP_LOG"
 case "\$*" in
   *"remount,$_mm_fail"*)
     if [ -n "$_mm_fail" ]; then
@@ -113,6 +116,20 @@ esac
 exit 0
 EOF
   chmod 755 "$MOCK_BIN/mount"
+}
+
+write_mock_sync() {
+  _ms_fail="${1:-}"
+  cat > "$MOCK_BIN/sync" <<EOF
+#!/bin/sh
+printf 'sync\n' >> "$SYNC_LOG"
+printf 'sync\n' >> "$OP_LOG"
+if [ -n "$_ms_fail" ]; then
+  exit 1
+fi
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/sync"
 }
 
 cat > "$MOCK_BIN/restorecon" <<EOF
@@ -145,18 +162,24 @@ setup_case_env() {
   PIL_VENDOR_FIRMWARE_DIR="$_sc_root/vendor/firmware"
   PIL_STATUS_FILE="$PIL_STAGE_DIR/pil_status"
   PIL_BOOT_LOG="$PIL_STAGE_DIR/pil_guard.log"
+  PIL_BOOT_LOG_MAX_BYTES=524288
+  PIL_BOOT_LOG_MAX_BACKUPS=3
   PIL_KMSG_PATH="$_sc_root/kmsg"
   PIL_EXPECTED_UID="$CURRENT_UID"
   PIL_TARGET_OWNER="0:0"
   PIL_MOUNT_BIN="$MOCK_BIN/mount"
   PIL_CHOWN_BIN="$MOCK_BIN/chown"
   PIL_RESTORECON_BIN="$MOCK_BIN/restorecon"
+  PIL_SYNC_BIN="$MOCK_BIN/sync"
 
   : > "$PIL_KMSG_PATH"
   : > "$MOUNT_LOG"
   : > "$RESTORECON_LOG"
   : > "$CHOWN_LOG"
+  : > "$SYNC_LOG"
+  : > "$OP_LOG"
   write_mock_mount ""
+  write_mock_sync ""
 
   # Create verified msm-variant staged files + manifest
   printf 'MSM-MDT-HEADER-V1\n' > "$PIL_STAGE_DIR/a506_zap.mdt"
@@ -189,6 +212,7 @@ copy_valid_to_firmware_image
 assert_pass "healthy /firmware/image passes pil_guard_run" pil_guard_run
 assert_eq "healthy status is OK_HEALTHY" "OK_HEALTHY" "$PIL_LAST_STATUS"
 assert_eq "healthy path performs zero mount calls" "0" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_eq "healthy path performs zero sync calls" "0" "$(wc -l < "$SYNC_LOG" | tr -d ' ')"
 assert_file_contains "healthy path logs to kmsg" "$PIL_KMSG_PATH" "OK_HEALTHY"
 assert_file_contains "healthy path logs to boot log" "$PIL_BOOT_LOG" "OK_HEALTHY"
 
@@ -201,6 +225,10 @@ cp "$PIL_STAGE_DIR/a506_zap.mdt" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
 assert_pass "missing segments trigger successful restore" pil_guard_run
 assert_eq "missing restore status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
 assert_eq "missing restore performs exactly 2 mount calls (rw then ro)" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_eq "missing restore performs exactly 1 sync call" "1" "$(wc -l < "$SYNC_LOG" | tr -d ' ')"
+assert_eq "op 1 is remount,rw" "mount -o remount,rw $PIL_FIRMWARE_MOUNT" "$(sed -n '1p' "$OP_LOG")"
+assert_eq "op 2 is sync between remount,rw and remount,ro" "sync" "$(sed -n '2p' "$OP_LOG")"
+assert_eq "op 3 is remount,ro" "mount -o remount,ro $PIL_FIRMWARE_MOUNT" "$(sed -n '3p' "$OP_LOG")"
 assert_file_contains "mount called with remount,rw" "$MOUNT_LOG" "-o remount,rw $PIL_FIRMWARE_MOUNT"
 assert_file_contains "mount called with remount,ro" "$MOUNT_LOG" "-o remount,ro $PIL_FIRMWARE_MOUNT"
 assert_eq "chown called for all 4 segments" "4" "$(wc -l < "$CHOWN_LOG" | tr -d ' ')"
@@ -307,6 +335,65 @@ setup_case_env "remount_ro_fail"
 write_mock_mount "ro"
 assert_fail "remount ro failure reports error" pil_guard_run
 assert_str_contains "remount ro error mentions ro" "$PIL_ERR" "as ro"
+
+# ============================================================================
+# 7b. Sync failure/unavailable still remounts /firmware read-only
+# ============================================================================
+setup_case_env "sync_fail"
+write_mock_sync "fail"
+assert_pass "restore succeeds and remounts ro even if sync fails" pil_guard_run
+assert_eq "sync failure still performs 2 mount calls (rw then ro)" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_eq "sync failure op 2 is sync" "sync" "$(sed -n '2p' "$OP_LOG")"
+assert_eq "sync failure op 3 is remount,ro" "mount -o remount,ro $PIL_FIRMWARE_MOUNT" "$(sed -n '3p' "$OP_LOG")"
+
+setup_case_env "sync_missing"
+PIL_SYNC_BIN="$MOCK_BIN/nonexistent_sync_bin"
+assert_pass "restore succeeds and remounts ro when sync binary is missing" pil_guard_run
+assert_eq "missing sync binary still performs remount,ro" "mount -o remount,ro $PIL_FIRMWARE_MOUNT" "$(sed -n '2p' "$OP_LOG")"
+
+# ============================================================================
+# 7c. Boot log rotation, symlink rejection, and read-only kmsg guard
+# ============================================================================
+setup_case_env "log_rotation"
+PIL_BOOT_LOG_MAX_BYTES=64
+PIL_BOOT_LOG_MAX_BACKUPS=2
+pil_log "ROTATE-ENTRY-ONE-PADDING-0123456789abcdef0123456789abcdef"
+pil_log "ROTATE-ENTRY-TWO-PADDING-0123456789abcdef0123456789abcdef"
+pil_log "ROTATE-ENTRY-THREE-NEWEST"
+assert_file_contains "active pil_guard.log contains newest entry after rotation" "$PIL_BOOT_LOG" "ROTATE-ENTRY-THREE-NEWEST"
+assert_file_contains "backup .1 contains previous entry after rotation" "${PIL_BOOT_LOG}.1" "ROTATE-ENTRY-TWO-PADDING"
+assert_file_contains "backup .2 contains oldest retained entry after rotation" "${PIL_BOOT_LOG}.2" "ROTATE-ENTRY-ONE-PADDING"
+assert_eq "backup .1 has mode 600" "600" "$(pil_get_mode "${PIL_BOOT_LOG}.1")"
+assert_eq "backup .3 is not created beyond max backups" "0" "$([ -e "${PIL_BOOT_LOG}.3" ] && echo 1 || echo 0)"
+
+setup_case_env "log_symlink"
+PIL_BOOT_LOG_MAX_BYTES=16
+DECOY_LOG="$TMPDIR_ROOT/decoy_pil.log"
+printf 'DECOY-LOG-ORIGINAL-CONTENT-0123456789\n' > "$DECOY_LOG"
+ln -s "$DECOY_LOG" "$PIL_BOOT_LOG"
+pil_log "SHOULD-NOT-FOLLOW-LOG-SYMLINK"
+pil_rotate_log "$PIL_BOOT_LOG" 16 2
+assert_eq "symlinked pil_guard.log decoy is untouched" "DECOY-LOG-ORIGINAL-CONTENT-0123456789" "$(cat "$DECOY_LOG")"
+assert_eq "symlinked pil_guard.log creates no .1 backup" "0" "$([ -e "${PIL_BOOT_LOG}.1" ] && echo 1 || echo 0)"
+
+setup_case_env "log_backup_symlink"
+PIL_BOOT_LOG_MAX_BYTES=32
+PIL_BOOT_LOG_MAX_BACKUPS=2
+DECOY_BAK="$TMPDIR_ROOT/decoy_pil_bak.log"
+printf 'DECOY-BACKUP-ORIGINAL\n' > "$DECOY_BAK"
+printf 'OVERSIZED-LOG-CONTENT-EXCEEDING-32-BYTES-THRESHOLD\n' > "$PIL_BOOT_LOG"
+ln -s "$DECOY_BAK" "${PIL_BOOT_LOG}.1"
+pil_log "POST-SYMLINK-BACKUP-ENTRY"
+assert_eq "symlinked backup .1 decoy target is untouched" "DECOY-BACKUP-ORIGINAL" "$(cat "$DECOY_BAK")"
+assert_eq "symlinked backup .1 remains a symlink" "1" "$([ -L "${PIL_BOOT_LOG}.1" ] && echo 1 || echo 0)"
+assert_file_contains "active pil_guard.log still receives new entry" "$PIL_BOOT_LOG" "POST-SYMLINK-BACKUP-ENTRY"
+
+setup_case_env "readonly_kmsg"
+printf 'READONLY-KMSG-SENTINEL\n' > "$PIL_KMSG_PATH"
+chmod 444 "$PIL_KMSG_PATH"
+assert_pass "pil_kmsg skips read-only kmsg cleanly" pil_kmsg "SHOULD-NOT-WRITE-KMSG"
+assert_eq "read-only kmsg file remains unmodified" "READONLY-KMSG-SENTINEL" "$(cat "$PIL_KMSG_PATH")"
+chmod 644 "$PIL_KMSG_PATH"
 
 # ============================================================================
 # 8. Secondary check in boot/99-deck.sh logs PIL status to host log and kmsg

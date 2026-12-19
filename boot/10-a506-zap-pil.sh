@@ -11,12 +11,15 @@ PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 PIL_VENDOR_FIRMWARE_DIR="${PIL_VENDOR_FIRMWARE_DIR:-/vendor/firmware}"
 PIL_STATUS_FILE="${PIL_STATUS_FILE:-$PIL_STAGE_DIR/pil_status}"
 PIL_BOOT_LOG="${PIL_BOOT_LOG:-$PIL_STAGE_DIR/pil_guard.log}"
+PIL_BOOT_LOG_MAX_BYTES="${PIL_BOOT_LOG_MAX_BYTES:-524288}"
+PIL_BOOT_LOG_MAX_BACKUPS="${PIL_BOOT_LOG_MAX_BACKUPS:-3}"
 PIL_KMSG_PATH="${PIL_KMSG_PATH:-/dev/kmsg}"
 PIL_EXPECTED_UID="${PIL_EXPECTED_UID:-0}"
 PIL_TARGET_OWNER="${PIL_TARGET_OWNER:-0:0}"
 PIL_MOUNT_BIN="${PIL_MOUNT_BIN:-mount}"
 PIL_CHOWN_BIN="${PIL_CHOWN_BIN:-chown}"
 PIL_RESTORECON_BIN="${PIL_RESTORECON_BIN:-restorecon}"
+PIL_SYNC_BIN="${PIL_SYNC_BIN:-sync}"
 
 PIL_SEGMENTS="a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02"
 PIL_ERR=""
@@ -226,10 +229,65 @@ pil_validate_manifest() {
   return 0
 }
 
+# Portable file size helper (lstat semantics; never follows symlinks).
+pil_get_size() {
+  _sz_path="$1"
+  if [ ! -f "$_sz_path" ] || [ -L "$_sz_path" ]; then
+    return 1
+  fi
+  _sz_out=$(stat -c '%s' "$_sz_path" 2>/dev/null) || _sz_out=$(stat -f '%z' "$_sz_path" 2>/dev/null) || _sz_out=$(wc -c < "$_sz_path" 2>/dev/null | tr -d '[:space:]') || return 1
+  case "$_sz_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_sz_out"
+}
+
+# Size-bounded POSIX log rotation (never follows symlinks for log or backups).
+pil_rotate_log() {
+  _rl_log="$1"
+  _rl_max_bytes="${2:-$PIL_BOOT_LOG_MAX_BYTES}"
+  _rl_max_backups="${3:-$PIL_BOOT_LOG_MAX_BACKUPS}"
+
+  [ -n "$_rl_log" ] || return 0
+  [ ! -L "$_rl_log" ] && [ -f "$_rl_log" ] || return 0
+  case "$_rl_max_bytes" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_rl_max_bytes" -gt 0 ] || return 0
+  case "$_rl_max_backups" in
+    ''|*[!0-9]*) _rl_max_backups=3 ;;
+  esac
+
+  _rl_size=$(pil_get_size "$_rl_log") || return 0
+  if [ "$_rl_size" -lt "$_rl_max_bytes" ]; then
+    return 0
+  fi
+
+  if [ "$_rl_max_backups" -gt 0 ]; then
+    if [ ! -L "${_rl_log}.${_rl_max_backups}" ]; then
+      rm -f "${_rl_log}.${_rl_max_backups}" 2>/dev/null || true
+    fi
+    _rl_i=$((_rl_max_backups - 1))
+    while [ "$_rl_i" -ge 1 ]; do
+      _rl_next=$((_rl_i + 1))
+      if [ -f "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_next}" ]; then
+        mv -f "${_rl_log}.${_rl_i}" "${_rl_log}.${_rl_next}" 2>/dev/null || true
+      fi
+      _rl_i=$((_rl_i - 1))
+    done
+    if [ ! -L "${_rl_log}.1" ]; then
+      rm -f "${_rl_log}.1" 2>/dev/null || true
+      cp "${_rl_log}" "${_rl_log}.1" 2>/dev/null && chmod 600 "${_rl_log}.1" 2>/dev/null || true
+    fi
+  fi
+  : > "${_rl_log}" 2>/dev/null || true
+  return 0
+}
+
 # Logging helpers (kmsg + persistent boot log + status file, never following symlinks).
 pil_kmsg() {
   _km_msg="$1"
-  if [ -n "${PIL_KMSG_PATH:-}" ] && [ ! -L "$PIL_KMSG_PATH" ]; then
+  if [ -n "${PIL_KMSG_PATH:-}" ] && [ ! -L "$PIL_KMSG_PATH" ] && [ -w "$PIL_KMSG_PATH" ]; then
     if [ -c "$PIL_KMSG_PATH" ] || [ -f "$PIL_KMSG_PATH" ]; then
       printf 'a506_zap_pil: %s\n' "$_km_msg" >> "$PIL_KMSG_PATH" 2>/dev/null || true
     fi
@@ -246,6 +304,7 @@ pil_log() {
     _lg_parent=$(dirname "$PIL_BOOT_LOG")
     if pil_verify_trusted_dir "$_lg_parent" "$PIL_EXPECTED_UID" 2>/dev/null; then
       if [ ! -e "$PIL_BOOT_LOG" ] || [ -f "$PIL_BOOT_LOG" ]; then
+        pil_rotate_log "$PIL_BOOT_LOG" "$PIL_BOOT_LOG_MAX_BYTES" "$PIL_BOOT_LOG_MAX_BACKUPS"
         printf '%s\n' "$_lg_line" >> "$PIL_BOOT_LOG" 2>/dev/null || true
       fi
     fi
@@ -481,6 +540,10 @@ pil_restore_segments() {
       "$PIL_RESTORECON_BIN" "$_rs_dst" 2>/dev/null || true
     fi
   done
+
+  if [ -n "${PIL_SYNC_BIN:-}" ]; then
+    "$PIL_SYNC_BIN" 2>/dev/null || true
+  fi
 
   if ! pil_remount_firmware ro; then
     _rs_ro_err="$PIL_ERR"
