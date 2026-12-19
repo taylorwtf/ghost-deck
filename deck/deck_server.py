@@ -591,7 +591,7 @@ _ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
 def alerts_count():
     return _ALERTS_TAILER.sync(
         ALERTS_JSONL,
-        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else -1,
+        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else 0,
     )
 
 
@@ -776,7 +776,7 @@ def estate():
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
     d["daemons_total"] = len(DAEMON_NAMES)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
-    except Exception: d["rfdb_bytes"] = -1
+    except Exception: d["rfdb_bytes"] = 0
     try:
         st = os.statvfs("/data")
         d["data_free_mb"] = (st.f_bavail * st.f_frsize) // 1048576
@@ -841,6 +841,28 @@ def atlas(n=24):
         pass
     return out
 
+def _is_cell_dict(item):
+    return isinstance(item, dict) and (
+        item.get("pci") is not None or item.get("earfcn") is not None
+    )
+
+def _parse_cells_payload(data):
+    if not isinstance(data, (str, bytes, bytearray)):
+        return []
+    try:
+        parsed = json.loads(data)
+    except Exception:
+        return []
+    if isinstance(parsed, list):
+        return [item for item in parsed if _is_cell_dict(item)]
+    if isinstance(parsed, dict):
+        cells = parsed.get("cells")
+        if isinstance(cells, list):
+            return [item for item in cells if _is_cell_dict(item)]
+        if _is_cell_dict(parsed):
+            return [parsed]
+    return []
+
 def lte_truth(hours=24):
     out = {"hours": hours}
     try:
@@ -851,13 +873,11 @@ def lte_truth(hours=24):
             sim = None; sim_ts = None
             for ts, s_, data in rows:
                 if s_: sim = s_; sim_ts = ts
-                try: recs = json.loads(data)
-                except Exception: recs = []
-                for r in recs:
+                for r in _parse_cells_payload(data):
                     k = str(r.get("pci"))
                     e = per.setdefault(k, {"pci": r.get("pci"), "earfcn": r.get("earfcn"), "hits": []})
                     e["hits"].append(ts)
-                    if r.get("earfcn"): e["earfcn"] = r.get("earfcn")
+                    if r.get("earfcn") is not None: e["earfcn"] = r.get("earfcn")
             cells = []
             for k, e in sorted(per.items(), key=lambda kv: -len(kv[1]["hits"]))[:10]:
                 cells.append({"pci": e["pci"], "earfcn": e["earfcn"], "n": len(e["hits"]),
@@ -1285,13 +1305,35 @@ def wifi_rows(n=24, conn=None):
             except Exception:
                 pass
 
-def ring_files():
+USB_FRESH_WINDOW = 900.0
+
+
+def _scan_dir_entries(d):
+    entries = []
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((entry.name, st))
+    except OSError:
+        return []
+    return entries
+
+
+def ring_files(usb_entries=None):
     out = []
-    for d, pre in ((RING_DIR, ""), (USB_RING, "usb__")):
-        for p in sorted(glob.glob(d + "/*")):
-            if os.path.basename(p).endswith((".pcap", ".dlf")):
-                try: out.append({"name": pre + os.path.basename(p), "size": os.path.getsize(p)})
-                except OSError: pass
+    ring_entries = _scan_dir_entries(RING_DIR)
+    if usb_entries is None:
+        usb_entries = _scan_dir_entries(USB_RING)
+    for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
+        for name, st in entries:
+            if name.endswith((".pcap", ".dlf")):
+                out.append({"name": pre + name, "size": st.st_size})
     out.sort(key=lambda r: r["name"])
     return out[-40:]
 
@@ -1308,9 +1350,8 @@ def hist_bundle():
             seen_hours = collections.defaultdict(set)
             for (ts, sim, data) in c.execute(
                     "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
-                try:
-                    lst = json.loads(data)
-                except Exception:
+                lst = _parse_cells_payload(data)
+                if not lst:
                     continue
                 hb = int(ts // 3600) * 3600
                 for r in lst:
@@ -1334,11 +1375,18 @@ def s2_bundle():
         except Exception:
             b[k] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
+    usb_entries = _scan_dir_entries(USB_RING)
     try:
-        fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
-        if fresh and isinstance(b.get("state"), dict):
+        now_usb = time.time()
+        fresh_bytes = 0
+        has_fresh = False
+        for _, st in usb_entries:
+            if now_usb - st.st_mtime < USB_FRESH_WINDOW:
+                has_fresh = True
+                fresh_bytes += st.st_size
+        if has_fresh and isinstance(b.get("state"), dict):
             b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
-            b["state"]["lte_diag_bytes"] = sum(os.path.getsize(p) for p in fresh)
+            b["state"]["lte_diag_bytes"] = fresh_bytes
     except Exception:
         pass
     # HUD: merge decoded-cell cache so contacts persist across state churn
@@ -1366,23 +1414,23 @@ def s2_bundle():
     except Exception:
         pass
     try:
-        with open("/data/adb/edge-core/phy_rssi.json") as fh:
+        with open(f"{SENT}/phy_rssi.json") as fh:
             b["phy"] = json.load(fh)
     except Exception as e:
         b["phy"] = None
         b["phy_err"] = repr(e)
     try:
-        with open("/data/adb/edge-core/mib_obs.json") as fh:
+        with open(f"{SENT}/mib_obs.json") as fh:
             b["mib"] = json.load(fh)
     except Exception:
         b["mib"] = None
     try:
-        with open("/data/adb/edge-core/paging_obs.json") as fh:
+        with open(f"{SENT}/paging_obs.json") as fh:
             b["paging"] = json.load(fh)
     except Exception:
         b["paging"] = None
     try:
-        b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
+        b["ha_ts"] = os.path.getmtime(f"{SENT}/ha_ok")
     except Exception:
         b["ha_ts"] = None
     c = None
@@ -1407,7 +1455,7 @@ def s2_bundle():
             b["wifi"] = wifi_rows(conn=c)
         else:
             b["wifi"] = []
-        b["ring"] = ring_files()
+        b["ring"] = ring_files(usb_entries=usb_entries)
         if c is not None:
             try:
                 b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
@@ -1434,10 +1482,69 @@ _S2_CACHE = {
     "key": None,
     "payload_bytes": None,
     "content_hash": None,
+    "fingerprint": None,
+    "usb_fresh_until": None,
     "generation": 0,
     "inflight": {},
     "refreshing": {},
 }
+
+
+def _stat_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _dir_sig(path, fresh_window=None, now_wall=None):
+    entries = []
+    next_expiry = None
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                name = entry.name
+                if name[0] == ".":
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                entries.append((name, st.st_mtime_ns, st.st_size, st.st_ino))
+                if fresh_window is not None and now_wall - st.st_mtime < fresh_window:
+                    exp = st.st_mtime + fresh_window
+                    if next_expiry is None or exp < next_expiry:
+                        next_expiry = exp
+    except OSError:
+        return None, next_expiry
+    if len(entries) > 1:
+        entries.sort()
+    return tuple(entries), next_expiry
+
+
+def _s2_source_fingerprint(cache_key, compute_usb_expiry=True):
+    rfdb, sent, ring_dir, usb_dir = cache_key
+    file_sigs = (
+        _stat_sig(f"{sent}/deck_state.json"),
+        _stat_sig(f"{sent}/watchdog_state.json"),
+        _stat_sig(f"{sent}/decoded_cells.json"),
+        _stat_sig(f"{sent}/phy_rssi.json"),
+        _stat_sig(f"{sent}/mib_obs.json"),
+        _stat_sig(f"{sent}/paging_obs.json"),
+        _stat_sig(f"{sent}/ha_ok"),
+        _stat_sig(rfdb),
+        _stat_sig(f"{rfdb}-wal"),
+        _stat_sig(f"{rfdb}-shm"),
+    )
+    ring_sig, _ = _dir_sig(ring_dir)
+    if compute_usb_expiry:
+        usb_sig, usb_fresh_until = _dir_sig(
+            usb_dir, fresh_window=USB_FRESH_WINDOW, now_wall=time.time()
+        )
+    else:
+        usb_sig, usb_fresh_until = _dir_sig(usb_dir)
+    return (file_sigs, ring_sig, usb_sig), usb_fresh_until
 
 
 def invalidate_s2_cache():
@@ -1446,6 +1553,8 @@ def invalidate_s2_cache():
         _S2_CACHE["key"] = None
         _S2_CACHE["payload_bytes"] = None
         _S2_CACHE["content_hash"] = None
+        _S2_CACHE["fingerprint"] = None
+        _S2_CACHE["usb_fresh_until"] = None
         _S2_CACHE["generation"] += 1
         _S2_CACHE["inflight"].clear()
         _S2_CACHE["refreshing"].clear()
@@ -1491,9 +1600,33 @@ def _build_s2_snapshot():
     return _serialize_s2_bundle(s2_bundle())
 
 
+def _s2_only_self_wal_touch(fp_before, fp_after):
+    if fp_before[1] != fp_after[1] or fp_before[2] != fp_after[2]:
+        return False
+    files_before, files_after = fp_before[0], fp_after[0]
+    if files_before[:8] != files_after[:8]:
+        return False
+    wal_before, wal_after = files_before[8], files_after[8]
+    if wal_before != wal_after:
+        if not (wal_before is None and wal_after is not None and wal_after[1] == 0):
+            return False
+    return True
+
+
+def _build_s2_snapshot_with_fp(cache_key):
+    fp_before, usb_before = _s2_source_fingerprint(cache_key)
+    payload_bytes, content_hash = _build_s2_snapshot()
+    fp_after, usb_after = _s2_source_fingerprint(cache_key)
+    if _s2_only_self_wal_touch(fp_before, fp_after):
+        return payload_bytes, content_hash, fp_after, usb_after
+    return payload_bytes, content_hash, fp_before, usb_before
+
+
 def _refresh_s2_snapshot_bg(cache_key, gen, token):
     try:
-        payload_bytes, content_hash = _build_s2_snapshot()
+        payload_bytes, content_hash, fingerprint, usb_fresh_until = (
+            _build_s2_snapshot_with_fp(cache_key)
+        )
     except Exception:
         LOGGER.exception("Background s2_bundle refresh failed")
         with _S2_CACHE_LOCK:
@@ -1508,6 +1641,8 @@ def _refresh_s2_snapshot_bg(cache_key, gen, token):
             _S2_CACHE["key"] = cache_key
             _S2_CACHE["payload_bytes"] = payload_bytes
             _S2_CACHE["content_hash"] = content_hash
+            _S2_CACHE["fingerprint"] = fingerprint
+            _S2_CACHE["usb_fresh_until"] = usb_fresh_until
 
 
 def get_s2_snapshot():
@@ -1515,6 +1650,10 @@ def get_s2_snapshot():
     flight = None
     is_leader = False
     stale_snapshot = None
+    need_stat_check = False
+    cached_fp = None
+    cached_usb_until = None
+    cached_gen = None
     refresh_args = None
 
     with _S2_CACHE_LOCK:
@@ -1526,7 +1665,11 @@ def get_s2_snapshot():
             if cache_key not in _S2_CACHE["refreshing"]:
                 token = object()
                 _S2_CACHE["refreshing"][cache_key] = token
-                refresh_args = (cache_key, _S2_CACHE["generation"], token)
+                need_stat_check = True
+                cached_fp = _S2_CACHE["fingerprint"]
+                cached_usb_until = _S2_CACHE["usb_fresh_until"]
+                cached_gen = _S2_CACHE["generation"]
+                refresh_args = (cache_key, cached_gen, token)
         else:
             flight = _S2_CACHE["inflight"].get(cache_key)
             if flight is None:
@@ -1540,19 +1683,45 @@ def get_s2_snapshot():
                 is_leader = True
 
     if stale_snapshot is not None:
-        if refresh_args is not None:
+        if need_stat_check:
+            spawn_refresh = False
             try:
-                t = threading.Thread(
-                    target=_refresh_s2_snapshot_bg,
-                    args=refresh_args,
-                    daemon=True,
-                    name="s2-snapshot-refresh",
+                current_fp, _ = _s2_source_fingerprint(
+                    cache_key, compute_usb_expiry=False
                 )
-                t.start()
+                usb_expired = (
+                    cached_usb_until is not None and time.time() >= cached_usb_until
+                )
+                if not usb_expired and cached_fp is not None and current_fp == cached_fp:
+                    with _S2_CACHE_LOCK:
+                        if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                            del _S2_CACHE["refreshing"][cache_key]
+                        if (
+                            _S2_CACHE["generation"] == cached_gen
+                            and _S2_CACHE["key"] == cache_key
+                            and _S2_CACHE["fingerprint"] == current_fp
+                        ):
+                            _S2_CACHE["built_at"] = time.monotonic()
+                    return stale_snapshot
+                spawn_refresh = True
             except Exception:
                 with _S2_CACHE_LOCK:
                     if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
                         del _S2_CACHE["refreshing"][cache_key]
+                raise
+            if spawn_refresh:
+                try:
+                    t = threading.Thread(
+                        target=_refresh_s2_snapshot_bg,
+                        args=refresh_args,
+                        daemon=True,
+                        name="s2-snapshot-refresh",
+                    )
+                    t.start()
+                except Exception:
+                    with _S2_CACHE_LOCK:
+                        if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                            del _S2_CACHE["refreshing"][cache_key]
         return stale_snapshot
 
     if not is_leader:
@@ -1562,7 +1731,10 @@ def get_s2_snapshot():
         return flight["result"]
 
     try:
-        result = _build_s2_snapshot()
+        payload_bytes, content_hash, fingerprint, usb_fresh_until = (
+            _build_s2_snapshot_with_fp(cache_key)
+        )
+        result = (payload_bytes, content_hash)
         flight["result"] = result
         with _S2_CACHE_LOCK:
             if (
@@ -1571,8 +1743,10 @@ def get_s2_snapshot():
             ):
                 _S2_CACHE["built_at"] = time.monotonic()
                 _S2_CACHE["key"] = cache_key
-                _S2_CACHE["payload_bytes"] = result[0]
-                _S2_CACHE["content_hash"] = result[1]
+                _S2_CACHE["payload_bytes"] = payload_bytes
+                _S2_CACHE["content_hash"] = content_hash
+                _S2_CACHE["fingerprint"] = fingerprint
+                _S2_CACHE["usb_fresh_until"] = usb_fresh_until
             if _S2_CACHE["inflight"].get(cache_key) is flight:
                 del _S2_CACHE["inflight"][cache_key]
         return result
@@ -1727,11 +1901,7 @@ def field_bundle():
                 if cur is None or v > cur:
                     d[mi] = v
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-            try:
-                arr = json.loads(data)
-            except Exception:
-                continue
-            for cell in arr:
+            for cell in _parse_cells_payload(data):
                 pci = cell.get("pci")
                 e = cell.get("earfcn")
                 if pci is None or e is None:
@@ -2436,6 +2606,7 @@ class H(BaseHTTPRequestHandler):
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
+            out["hist"].reverse()
             n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
