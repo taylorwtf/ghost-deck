@@ -549,6 +549,7 @@ class TestSwrCacheAndPoll(unittest.TestCase):
             page.evaluate(
                 """
                 () => {
+                    if (typeof stopPoll === "function") stopPoll();
                     window._renderCount = 0;
                     window._saveCacheCount = 0;
                     poll();
