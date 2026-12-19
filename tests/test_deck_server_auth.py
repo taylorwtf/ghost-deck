@@ -72,12 +72,18 @@ class TestDeckServerAuth(unittest.TestCase):
         self._orig_acks = deck_server.ACKS_FILE
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_token_file = deck_server.DECK_TOKEN_FILE
+        self._orig_readf_base = deck_server.READF_BASE_DIR
+
+        self.readf_base = os.path.join(self.tmpdir, "adb")
+        self.edge_core_dir = os.path.join(self.readf_base, "edge-core")
+        os.makedirs(self.edge_core_dir, exist_ok=True)
 
         deck_server.RFDB = self.db_path
         deck_server.RING_DIR = self.ring_dir
         deck_server.ACKS_FILE = self.acks_file
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server.AUTH_TOKEN = self.token
+        deck_server.READF_BASE_DIR = self.readf_base
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.port = self.httpd.server_address[1]
@@ -93,6 +99,7 @@ class TestDeckServerAuth(unittest.TestCase):
         deck_server.ACKS_FILE = self._orig_acks
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.DECK_TOKEN_FILE = self._orig_token_file
+        deck_server.READF_BASE_DIR = self._orig_readf_base
 
     def _request(self, method, path, body=None, headers=None):
         hdrs = dict(headers or {})
@@ -534,6 +541,145 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
+
+    def test_readf_exact_allowlisted_files_succeed(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        payloads = {
+            "lte_state.json": '{"cells": [1, 2]}',
+            "decoded_cells.json": '{"decoded": true}',
+            "decode_state.json": '{"status": "idle"}',
+            "watchdog_state.json": '{"ok": 1}',
+        }
+        for fname, content in payloads.items():
+            with open(os.path.join(self.edge_core_dir, fname), "w", encoding="utf-8") as fh:
+                fh.write(content)
+
+        for fname, content in payloads.items():
+            for key in (f"edge-core/{fname}", f"/data/adb/edge-core/{fname}"):
+                code, body, _ = self._request(
+                    "POST",
+                    "/api/action",
+                    body={"action": "readf", "file": key},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                data = json.loads(body)
+                self.assertTrue(data["ok"], f"Expected ok=True for {key}, got {data}")
+                self.assertEqual(data["head"], content)
+                self.assertEqual(data["len"], len(content))
+
+    def test_readf_bounds_large_file_read(self):
+        large_content = "A" * 10000
+        with open(os.path.join(self.edge_core_dir, "lte_state.json"), "w", encoding="utf-8") as fh:
+            fh.write(large_content)
+        res = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/lte_state.json"},
+            auth_token=self.token,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["head"]), 900)
+        self.assertEqual(res["head"], "A" * 900)
+        self.assertEqual(res["len"], len(large_content))
+
+    def test_readf_rejects_non_string_file_values(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for bad_val in (None, 123, True, ["edge-core/lte_state.json"], {"file": "edge-core/lte_state.json"}):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": bad_val},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+
+    def test_readf_rejects_substring_bypass_and_canary_symlink(self):
+        """Regression test for CWE-22 substring allowlist bypass and symlink escape."""
+        canary_marker = "INERT_CANARY_READF_BYPASS_7f3a9c\n"
+        canary_path = os.path.join(self.tmpdir, "canary_target.txt")
+        with open(canary_path, "w", encoding="utf-8") as fh:
+            fh.write(canary_marker)
+
+        # Attack 1: external path containing allowlisted substring (exact verification check from spec)
+        ext_edge = os.path.join(self.tmpdir, "edge-core")
+        os.makedirs(ext_edge, exist_ok=True)
+        ext_link = os.path.join(ext_edge, "lte_state.json")
+        os.symlink(canary_path, ext_link)
+
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for bad_path in (
+            ext_link,
+            "/tmp/edge-core/lte_state.json",
+            "/data/adb/edge-core/lte_state.json.bak",
+            "prefix/edge-core/lte_state.json",
+            "edge-core/lte_state.json/extra",
+            "/data/adb/edge-core/../canary_target.txt",
+        ):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": bad_path},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            data = json.loads(body)
+            self.assertEqual(data, {"ok": False, "err": "not whitelisted"}, f"Bypass for {bad_path}: {data}")
+            self.assertNotIn("INERT_CANARY_READF_BYPASS_7f3a9c", body.decode("utf-8"))
+
+        # Attack 2: symlink placed inside allowlisted base dir pointing outside
+        inside_escape_link = os.path.join(self.edge_core_dir, "lte_state.json")
+        os.symlink(canary_path, inside_escape_link)
+        for key in ("edge-core/lte_state.json", "/data/adb/edge-core/lte_state.json"):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": key},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+            self.assertNotIn("INERT_CANARY_READF_BYPASS_7f3a9c", body.decode("utf-8"))
+
+        # Attack 3: symlink inside allowlisted base dir pointing to another file inside base dir (O_NOFOLLOW)
+        real_watchdog = os.path.join(self.edge_core_dir, "watchdog_state.json")
+        with open(real_watchdog, "w", encoding="utf-8") as fh:
+            fh.write('{"wd": true}')
+        inside_same_dir_link = os.path.join(self.edge_core_dir, "decode_state.json")
+        os.symlink(real_watchdog, inside_same_dir_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "readf", "file": "edge-core/decode_state.json"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+
+    def test_readf_rejects_directory_and_handles_missing_file_gracefully(self):
+        # Directory at allowlisted filename must be rejected
+        os.makedirs(os.path.join(self.edge_core_dir, "decoded_cells.json"), exist_ok=True)
+        res_dir = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/decoded_cells.json"},
+            auth_token=self.token,
+        )
+        self.assertEqual(res_dir, {"ok": False, "err": "not whitelisted"})
+
+        # Missing allowlisted file must return clean error
+        res_missing = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/watchdog_state.json"},
+            auth_token=self.token,
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertIn("err", res_missing)
 
     def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
         deck_server.STATE.pop("_uas", None)
