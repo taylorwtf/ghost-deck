@@ -264,6 +264,177 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.assertEqual(state["wifi_src"], "dumpsys")
         self.assertNotIn("cycles", state)
 
+    def test_db_init_creates_composite_and_ts_indexes_on_new_and_existing_db(self):
+        indexes = {
+            r[0]
+            for r in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='rssi_hist'"
+            ).fetchall()
+        }
+        self.assertIn("idx_rssi_hist_ts", indexes)
+        self.assertIn("idx_rssi_hist_key_ts", indexes)
+
+        # Simulate an existing database that only had idx_rssi_hist_ts
+        legacy_path = os.path.join(self.tmpdir, "legacy_rf.db")
+        legacy = sqlite3.connect(legacy_path)
+        legacy.executescript(
+            """
+            CREATE TABLE rssi_hist(key TEXT, ts REAL, v REAL);
+            CREATE INDEX idx_rssi_hist_ts ON rssi_hist(ts);
+            INSERT INTO rssi_hist VALUES('w:aa:bb', 1750000000.0, -60.0);
+            """
+        )
+        legacy.commit()
+        legacy.close()
+
+        prev_db = rf_collector.DB
+        rf_collector.DB = legacy_path
+        try:
+            migrated = rf_collector.db_init()
+            try:
+                migrated_indexes = {
+                    r[0]
+                    for r in migrated.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='rssi_hist'"
+                    ).fetchall()
+                }
+                self.assertIn("idx_rssi_hist_ts", migrated_indexes)
+                self.assertIn("idx_rssi_hist_key_ts", migrated_indexes)
+                self.assertEqual(
+                    migrated.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1
+                )
+            finally:
+                migrated.close()
+        finally:
+            rf_collector.DB = prev_db
+
+    def test_explain_query_plan_uses_composite_and_ts_indexes(self):
+        now = 1_750_000_000.0
+        rows = [
+            (f"w:aa:bb:cc:00:{i % 10:02x}", now - i * 60, -50.0 - (i % 30))
+            for i in range(200)
+        ]
+        self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", rows)
+        self.db.commit()
+
+        def plan_text(sql, params=()):
+            return "\n".join(
+                str(r[3])
+                for r in self.db.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()
+            )
+
+        # Per-contact queries (deck/deck_server.py:L2620, L2627, L2646)
+        self.assertIn(
+            "SEARCH rssi_hist USING INDEX idx_rssi_hist_key_ts",
+            plan_text(
+                "SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720",
+                ("w:aa:bb:cc:00:01",),
+            ),
+        )
+        self.assertIn(
+            "SEARCH rssi_hist USING INDEX idx_rssi_hist_key_ts",
+            plan_text(
+                "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?",
+                ("w:aa:bb:cc:00:01", now - 7 * 86400),
+            ),
+        )
+        self.assertIn(
+            "SEARCH rssi_hist USING INDEX idx_rssi_hist_key_ts",
+            plan_text(
+                "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts",
+                ("w:aa:bb:cc:00:01", now - 2400),
+            ),
+        )
+
+        # GROUP BY key queries (deck/deck_server.py:L836, L1881, L2643)
+        self.assertIn(
+            "SCAN rssi_hist USING COVERING INDEX idx_rssi_hist_key_ts",
+            plan_text("SELECT key,COUNT(*) FROM rssi_hist GROUP BY key"),
+        )
+        self.assertIn(
+            "SCAN rssi_hist USING COVERING INDEX idx_rssi_hist_key_ts",
+            plan_text("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"),
+        )
+        self.assertIn(
+            "SCAN rssi_hist USING COVERING INDEX idx_rssi_hist_key_ts",
+            plan_text(
+                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)"
+            ),
+        )
+
+        # Timestamp-range queries keep using idx_rssi_hist_ts (deck/deck_server.py:L1838, L2655)
+        self.assertIn(
+            "idx_rssi_hist_ts",
+            plan_text("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (now - 86400,)),
+        )
+        self.assertIn(
+            "idx_rssi_hist_ts",
+            plan_text(
+                "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (now - 3600,)
+            ),
+        )
+
+    def test_prune_db_delegates_rssi_hist_to_batched_prune_rssi_hist(self):
+        now = 1_750_000_000.0
+        old_ts = now - rf_collector.RETENTION_S - 3600
+        fresh_ts = now - 60
+
+        expired = [(f"w:old:{i}", old_ts - i, -80.0) for i in range(25)]
+        fresh = [(f"w:new:{i}", fresh_ts + i, -55.0) for i in range(3)]
+        self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", expired + fresh)
+        self.db.commit()
+
+        with mock.patch.object(rf_collector, "PRUNE_BATCH", 5), \
+             mock.patch.object(rf_collector, "PRUNE_MAX_BATCHES", 3), \
+             mock.patch.object(
+                 rf_collector, "prune_rssi_hist", wraps=rf_collector.prune_rssi_hist
+             ) as spy_prune:
+            # First prune_db deletes 3 * 5 = 15 expired rows, leaving 10 expired + 3 fresh = 13
+            self.assertTrue(rf_collector.prune_db(self.db, now))
+            spy_prune.assert_called_once_with(self.db, now)
+            self.assertEqual(
+                self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 13
+            )
+
+            # Second prune_db clears remaining 10 expired rows, leaving 3 fresh
+            self.assertTrue(rf_collector.prune_db(self.db, now))
+            self.assertEqual(spy_prune.call_count, 2)
+            self.assertEqual(
+                self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 3
+            )
+
+    def test_prune_db_evicts_expired_hist_t_keys_and_preserves_active(self):
+        now = 1_750_000_000.0
+        cutoff = now - rf_collector.RETENTION_S
+
+        for i in range(5000):
+            rf_collector.HIST_T[f"w:expired:{i}"] = cutoff - 1 - i
+        rf_collector.HIST_T["w:exact"] = cutoff
+        rf_collector.HIST_T["w:active"] = now - 3600
+        rf_collector.HIST_T["w:recent"] = now - 10
+
+        self.assertTrue(rf_collector.prune_db(self.db, now))
+
+        self.assertEqual(
+            set(rf_collector.HIST_T.keys()),
+            {"w:exact", "w:active", "w:recent"},
+        )
+        # Recent key (<60s) remains throttled by hist_add()
+        rf_collector.hist_add(self.db, "w:recent", -50.0, now)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM rssi_hist WHERE key='w:recent'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_prune_db_does_not_evict_hist_t_before_clock_sync(self):
+        rf_collector.HIST_T["w:early1"] = 10.0
+        rf_collector.HIST_T["w:early2"] = 100.0
+
+        self.assertTrue(rf_collector.prune_db(self.db, rf_collector.RETENTION_S - 1))
+        self.assertEqual(set(rf_collector.HIST_T.keys()), {"w:early1", "w:early2"})
+
 
 if __name__ == "__main__":
     unittest.main()

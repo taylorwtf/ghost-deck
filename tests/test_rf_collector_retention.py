@@ -27,7 +27,9 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_collector_retention_")
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self._orig_db = rf_collector.DB
+        self._orig_hist_t = dict(rf_collector.HIST_T)
         rf_collector.DB = self.db_path
+        rf_collector.HIST_T.clear()
         self.db = rf_collector.db_init()
 
     def tearDown(self):
@@ -36,6 +38,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         except Exception:
             pass
         rf_collector.DB = self._orig_db
+        rf_collector.HIST_T.clear()
+        rf_collector.HIST_T.update(self._orig_hist_t)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _index_names(self):
@@ -63,6 +67,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertEqual(mode.lower(), "wal")
         indexes = self._index_names()
         self.assertIn("idx_rssi_hist_ts", indexes)
+        self.assertIn("idx_rssi_hist_key_ts", indexes)
         self.assertIn("idx_events_ts", indexes)
         self.assertIn("idx_cells_ts", indexes)
 
@@ -263,6 +268,54 @@ class TestRfCollectorRetention(unittest.TestCase):
                 rf_collector.main()
 
         self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
+
+    def test_prune_db_uses_batched_rssi_hist_delete_and_evicts_hist_t(self):
+        now = 1_700_000_000.0
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [
+                ("w:old", now - 8 * DAY - i, -75.0) for i in range(12)
+            ]
+            + [("w:fresh", now - 60, -55.0)],
+        )
+        self.db.commit()
+
+        rf_collector.HIST_T["w:old"] = now - 8 * DAY
+        rf_collector.HIST_T["w:fresh"] = now - 60
+
+        executed_sql = []
+
+        class _RecordingDB:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, sql, *args):
+                executed_sql.append(sql)
+                return self._conn.execute(sql, *args)
+
+            def commit(self):
+                return self._conn.commit()
+
+            def rollback(self):
+                return self._conn.rollback()
+
+        with mock.patch.object(rf_collector, "PRUNE_BATCH", 5), \
+             mock.patch.object(rf_collector, "PRUNE_MAX_BATCHES", 10):
+            ok = rf_collector.prune_db(_RecordingDB(self.db), now)
+
+        self.assertTrue(ok)
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1
+        )
+        # Must use batched rowid subselect rather than unbatched DELETE FROM rssi_hist WHERE ts < ?
+        self.assertNotIn("DELETE FROM rssi_hist WHERE ts < ?", executed_sql)
+        batched_deletes = [
+            s for s in executed_sql if "DELETE FROM rssi_hist WHERE rowid IN" in s
+        ]
+        self.assertEqual(len(batched_deletes), 3)
+        self.assertIn("PRAGMA wal_checkpoint(PASSIVE)", executed_sql)
+        self.assertNotIn("w:old", rf_collector.HIST_T)
+        self.assertIn("w:fresh", rf_collector.HIST_T)
 
 
 if __name__ == "__main__":

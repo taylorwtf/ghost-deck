@@ -57,6 +57,7 @@ def db_init():
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
@@ -142,9 +143,13 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+def prune_rssi_hist(db, now, batch_size=None, max_batches=None):
     if now < RETENTION_S:
         return 0
+    if batch_size is None:
+        batch_size = PRUNE_BATCH
+    if max_batches is None:
+        max_batches = PRUNE_MAX_BATCHES
     cutoff = now - RETENTION_S
     total_deleted = 0
     for _ in range(max_batches):
@@ -325,9 +330,17 @@ def prune_db(db, now=None):
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
         for table, window_s in TABLE_RETENTION_S.items():
             if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
+                if table == "rssi_hist":
+                    prune_rssi_hist(db, now)
+                else:
+                    db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
         db.commit()
         db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if now >= RETENTION_S:
+            hist_cutoff = now - RETENTION_S
+            stale_keys = [k for k, ts in HIST_T.items() if ts < hist_cutoff]
+            for k in stale_keys:
+                HIST_T.pop(k, None)
         return True
     except sqlite3.OperationalError as e:
         try:
