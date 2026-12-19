@@ -148,10 +148,13 @@ setup_case_env() {
   PIL_KMSG_PATH="$_sc_root/kmsg"
   PIL_EXPECTED_UID="$CURRENT_UID"
   PIL_TARGET_OWNER="0:0"
+  PIL_PROC_MOUNTS="$_sc_root/proc_mounts"
   PIL_MOUNT_BIN="$MOCK_BIN/mount"
+  PIL_CHMOD_BIN="chmod"
   PIL_CHOWN_BIN="$MOCK_BIN/chown"
   PIL_RESTORECON_BIN="$MOCK_BIN/restorecon"
 
+  : > "$PIL_PROC_MOUNTS"
   : > "$PIL_KMSG_PATH"
   : > "$MOUNT_LOG"
   : > "$RESTORECON_LOG"
@@ -398,6 +401,96 @@ DRY_RC=$?
 assert_eq "flash-modem --dry-run succeeds" "0" "$DRY_RC"
 assert_str_contains "flash-modem --dry-run prints a506_zap warning" "$DRY_OUT" "a506_zap"
 assert_str_contains "flash-modem --dry-run prints fastboot flash modem" "$DRY_OUT" "flash modem $FAKE_MODEM_IMG"
+
+# ============================================================================
+# 10. vfat / msdos best-effort chmod/chown vs strict POSIX filesystem behavior
+# ============================================================================
+cat > "$MOCK_BIN/chown_fail" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/chown_fail"
+
+cat > "$MOCK_BIN/chmod_fail" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/chmod_fail"
+
+# pil_mount_fstype returns last matching entry for overmounts and fails on missing file
+setup_case_env "fstype_lookup"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT ext4 ro 0 0
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000 0 0
+EOF
+assert_eq "pil_mount_fstype uses last matching overmount entry" "vfat" "$(pil_mount_fstype "$PIL_FIRMWARE_MOUNT")"
+PIL_PROC_MOUNTS="$TMPDIR_ROOT/nonexistent_proc_mounts"
+assert_fail "pil_mount_fstype fails when PIL_PROC_MOUNTS is missing" pil_mount_fstype "$PIL_FIRMWARE_MOUNT"
+
+# vfat restore succeeds with OK_RESTORED even when chmod and chown exit 1
+setup_case_env "vfat_restore"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000,fmask=0337 0 0
+EOF
+PIL_CHOWN_BIN="$MOCK_BIN/chown_fail"
+PIL_CHMOD_BIN="$MOCK_BIN/chmod_fail"
+assert_pass "vfat restore succeeds when chmod and chown exit 1" pil_guard_run
+assert_eq "vfat restore status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
+assert_pass "vfat restored /firmware/image passes pil_check_dir" pil_check_dir "$PIL_FIRMWARE_IMAGE_DIR" "$PIL_MANIFEST_FILE"
+assert_file_contains "vfat restore logs warning for chmod failure" "$PIL_BOOT_LOG" "WARN_PERM_IGNORED: chmod 0644 failed on vfat"
+assert_file_contains "vfat restore logs warning for chown failure" "$PIL_BOOT_LOG" "WARN_PERM_IGNORED: chown 0:0 failed on vfat"
+
+# POSIX filesystem (ext4) still aborts with FAIL_RESTORE on chown failure
+setup_case_env "posix_chown_fail"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT ext4 ro,seclabel 0 0
+EOF
+PIL_CHOWN_BIN="$MOCK_BIN/chown_fail"
+assert_fail "ext4 restore aborts when chown fails" pil_guard_run
+assert_eq "ext4 chown failure status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_str_contains "ext4 chown failure error mentions chown" "$PIL_ERR" "failed to chown"
+
+# POSIX filesystem (ext4) still aborts with FAIL_RESTORE on chmod failure
+setup_case_env "posix_chmod_fail"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT ext4 ro,seclabel 0 0
+EOF
+PIL_CHMOD_BIN="$MOCK_BIN/chmod_fail"
+assert_fail "ext4 restore aborts when chmod fails" pil_guard_run
+assert_eq "ext4 chmod failure status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_str_contains "ext4 chmod failure error mentions chmod" "$PIL_ERR" "failed to chmod"
+
+# ============================================================================
+# 11. sha256sum -b binary-mode manifest entries do not trigger pathname globbing
+# ============================================================================
+setup_case_env "glob_manifest"
+GLOB_WORKDIR="$TMPDIR_ROOT/glob_workdir"
+mkdir -p "$GLOB_WORKDIR"
+printf 'current\n' > "$GLOB_WORKDIR/a506_zap.mdt"
+printf 'backup\n' > "$GLOB_WORKDIR/old_a506_zap.mdt"
+
+BIN_MANIFEST="$TMPDIR_ROOT/a506_zap_binary.sha256"
+EXPECTED_MDT_HASH=$(pil_sha256_file "$PIL_STAGE_DIR/a506_zap.mdt")
+: > "$BIN_MANIFEST"
+for _gm_seg in $PIL_SEGMENTS; do
+  _gm_h=$(pil_sha256_file "$PIL_STAGE_DIR/$_gm_seg")
+  printf '%s *%s\n' "$_gm_h" "$_gm_seg" >> "$BIN_MANIFEST"
+done
+
+PIL_GLOB_HASH=$(cd "$GLOB_WORKDIR" && pil_manifest_hash_for "$BIN_MANIFEST" "a506_zap.mdt")
+PIL_GLOB_RC=$?
+assert_eq "pil_manifest_hash_for parses *a506_zap.mdt without globbing (rc)" "0" "$PIL_GLOB_RC"
+assert_eq "pil_manifest_hash_for returns expected hash for *a506_zap.mdt" "$EXPECTED_MDT_HASH" "$PIL_GLOB_HASH"
+
+FLASH_GLOB_HASH=$(cd "$GLOB_WORKDIR" && flash_manifest_hash_for "$BIN_MANIFEST" "a506_zap.mdt")
+FLASH_GLOB_RC=$?
+assert_eq "flash_manifest_hash_for parses *a506_zap.mdt without globbing (rc)" "0" "$FLASH_GLOB_RC"
+assert_eq "flash_manifest_hash_for returns expected hash for *a506_zap.mdt" "$EXPECTED_MDT_HASH" "$FLASH_GLOB_HASH"
+
+BAD_EXTRA_MANIFEST="$TMPDIR_ROOT/a506_zap_bad_extra.sha256"
+printf '%s *a506_zap.mdt extra_field\n' "$EXPECTED_MDT_HASH" > "$BAD_EXTRA_MANIFEST"
+assert_fail "pil_manifest_hash_for still rejects extra third field" pil_manifest_hash_for "$BAD_EXTRA_MANIFEST" "a506_zap.mdt"
+assert_fail "flash_manifest_hash_for still rejects extra third field" flash_manifest_hash_for "$BAD_EXTRA_MANIFEST" "a506_zap.mdt"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

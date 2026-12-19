@@ -14,7 +14,9 @@ PIL_BOOT_LOG="${PIL_BOOT_LOG:-$PIL_STAGE_DIR/pil_guard.log}"
 PIL_KMSG_PATH="${PIL_KMSG_PATH:-/dev/kmsg}"
 PIL_EXPECTED_UID="${PIL_EXPECTED_UID:-0}"
 PIL_TARGET_OWNER="${PIL_TARGET_OWNER:-0:0}"
+PIL_PROC_MOUNTS="${PIL_PROC_MOUNTS:-/proc/mounts}"
 PIL_MOUNT_BIN="${PIL_MOUNT_BIN:-mount}"
+PIL_CHMOD_BIN="${PIL_CHMOD_BIN:-chmod}"
 PIL_CHOWN_BIN="${PIL_CHOWN_BIN:-chown}"
 PIL_RESTORECON_BIN="${PIL_RESTORECON_BIN:-restorecon}"
 
@@ -175,11 +177,12 @@ pil_manifest_hash_for() {
       ''|'#'*) continue ;;
     esac
 
-    # shellcheck disable=SC2086
-    set -- $_mh_line
-    _mh_h="${1:-}"
-    _mh_f="${2:-}"
-    _mh_extra="${3:-}"
+    _mh_h=""
+    _mh_f=""
+    _mh_extra=""
+    IFS=$(printf ' \t') read -r _mh_h _mh_f _mh_extra <<EOF
+$_mh_line
+EOF
     if [ -z "$_mh_h" ] || [ -z "$_mh_f" ] || [ -n "$_mh_extra" ]; then
       return 1
     fi
@@ -371,6 +374,24 @@ pil_verify_staged_bundle() {
   return 0
 }
 
+pil_mount_fstype() {
+  _mf_mount="${1:-$PIL_FIRMWARE_MOUNT}"
+  _mf_found=""
+  if [ -z "$_mf_mount" ] || [ -z "${PIL_PROC_MOUNTS:-}" ] || [ ! -f "$PIL_PROC_MOUNTS" ] || [ ! -r "$PIL_PROC_MOUNTS" ]; then
+    return 1
+  fi
+  while IFS=' ' read -r _mf_dev _mf_mp _mf_type _mf_rest || [ -n "$_mf_dev" ]; do
+    if [ "$_mf_mp" = "$_mf_mount" ] && [ -n "$_mf_type" ]; then
+      _mf_found="$_mf_type"
+    fi
+  done < "$PIL_PROC_MOUNTS"
+  if [ -z "$_mf_found" ]; then
+    return 1
+  fi
+  printf '%s\n' "$_mf_found"
+  return 0
+}
+
 pil_remount_firmware() {
   _rm_mode="$1"
   PIL_ERR=""
@@ -415,6 +436,11 @@ pil_restore_segments() {
 
   _rs_failed=0
   _rs_fail_reason=""
+  _rs_fstype=$(pil_mount_fstype "$PIL_FIRMWARE_MOUNT" 2>/dev/null || true)
+  _rs_non_posix_fs=0
+  case "$_rs_fstype" in
+    vfat|msdos) _rs_non_posix_fs=1 ;;
+  esac
 
   for _rs_seg in $PIL_SEGMENTS; do
     _rs_src="$_rs_stage_dir/$_rs_seg"
@@ -435,19 +461,27 @@ pil_restore_segments() {
       break
     fi
 
-    if ! chmod 0644 "$_rs_tmp" 2>/dev/null; then
-      _rs_failed=1
-      _rs_fail_reason="failed to chmod 0644 $_rs_tmp"
-      rm -f "$_rs_tmp" 2>/dev/null || true
-      break
+    if ! "$PIL_CHMOD_BIN" 0644 "$_rs_tmp" 2>/dev/null; then
+      if [ "$_rs_non_posix_fs" -eq 1 ]; then
+        pil_log "WARN_PERM_IGNORED: chmod 0644 failed on $_rs_fstype mount for $_rs_tmp (continuing)"
+      else
+        _rs_failed=1
+        _rs_fail_reason="failed to chmod 0644 $_rs_tmp"
+        rm -f "$_rs_tmp" 2>/dev/null || true
+        break
+      fi
     fi
 
     if [ -n "${PIL_TARGET_OWNER:-}" ]; then
       if ! "$PIL_CHOWN_BIN" "$PIL_TARGET_OWNER" "$_rs_tmp" 2>/dev/null; then
-        _rs_failed=1
-        _rs_fail_reason="failed to chown $PIL_TARGET_OWNER $_rs_tmp"
-        rm -f "$_rs_tmp" 2>/dev/null || true
-        break
+        if [ "$_rs_non_posix_fs" -eq 1 ]; then
+          pil_log "WARN_PERM_IGNORED: chown $PIL_TARGET_OWNER failed on $_rs_fstype mount for $_rs_tmp (continuing)"
+        else
+          _rs_failed=1
+          _rs_fail_reason="failed to chown $PIL_TARGET_OWNER $_rs_tmp"
+          rm -f "$_rs_tmp" 2>/dev/null || true
+          break
+        fi
       fi
     fi
 
