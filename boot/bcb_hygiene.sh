@@ -37,26 +37,17 @@ BCB_RESOLVED_DEV=""
 BCB_READ_SHA=""
 BCB_PARSED_CMD=""
 
-# Reuse verify_trusted_dir / verify_trusted_log / get_uid / boot_log from boot/99-deck.sh
-# when not already sourced by the caller.
-if ! command -v verify_trusted_dir >/dev/null 2>&1; then
-  _bcb_boot_lib="${BCB_BOOT_LIB:-}"
-  if [ -z "$_bcb_boot_lib" ]; then
-    _bcb_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
-    if [ -n "$_bcb_script_dir" ] && [ -f "$_bcb_script_dir/99-deck.sh" ]; then
-      _bcb_boot_lib="$_bcb_script_dir/99-deck.sh"
-    elif [ -f "/data/adb/service.d/99-deck.sh" ]; then
-      _bcb_boot_lib="/data/adb/service.d/99-deck.sh"
-    fi
-  fi
-  if [ -n "$_bcb_boot_lib" ] && [ -f "$_bcb_boot_lib" ]; then
-    DECK_BOOT_LIB_ONLY=1
-    # shellcheck source=./99-deck.sh
-    . "$_bcb_boot_lib"
-  fi
+# Track whether the caller already sourced boot/99-deck.sh before defining
+# inline fail-closed fallbacks.
+_bcb_boot_lib_loaded=0
+if command -v verify_trusted_dir >/dev/null 2>&1; then
+  _bcb_boot_lib_loaded=1
 fi
 
-# Minimal fail-closed fallbacks if 99-deck.sh was not found at runtime.
+TRUST_ERR="${TRUST_ERR:-}"
+
+# Minimal fail-closed trust and file helpers (defined before sourcing
+# BCB_BOOT_LIB so the library path itself can be verified first).
 if ! command -v get_uid >/dev/null 2>&1; then
   get_uid() {
     _path="$1"
@@ -130,28 +121,57 @@ if ! command -v verify_trusted_log >/dev/null 2>&1; then
   }
 fi
 
-# Log to the boot log and /dev/kmsg (when writable and safe).
-bcb_log() {
-  _msg="[BCB] $1"
-  if [ -n "${BCB_LOG_FILE:-}" ]; then
-    if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
-      printf '%s\n' "$_msg" >> "$BCB_LOG_FILE" 2>/dev/null
-    else
-      printf '%s\n' "$_msg" >&2
-    fi
-  elif command -v boot_log >/dev/null 2>&1; then
-    boot_log "$_msg"
-  else
-    printf '%s\n' "$_msg" >&2
+# Verify a regular file (and its parent directory) is non-symlink, owned by
+# expected_uid, has no group/world write bits (0022), and is readable.
+_bcb_verify_trusted_file() {
+  _vtf_file="$1"
+  _vtf_expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_vtf_file" ]; then
+    TRUST_ERR="empty file path"
+    return 1
   fi
 
-  if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
-    if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
-    elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
-    fi
+  _vtf_parent=$(dirname "$_vtf_file")
+  if ! verify_trusted_dir "$_vtf_parent" "$_vtf_expected_uid"; then
+    TRUST_ERR="parent $TRUST_ERR"
+    return 1
   fi
+
+  if [ -L "$_vtf_file" ]; then
+    TRUST_ERR="file $_vtf_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_vtf_file" ]; then
+    TRUST_ERR="file $_vtf_file is not a regular file"
+    return 1
+  fi
+
+  _vtf_uid=$(get_uid "$_vtf_file") || {
+    TRUST_ERR="failed to stat uid for file $_vtf_file"
+    return 1
+  }
+  if [ "$_vtf_uid" != "$_vtf_expected_uid" ]; then
+    TRUST_ERR="file $_vtf_file owned by uid $_vtf_uid (expected $_vtf_expected_uid)"
+    return 1
+  fi
+
+  _vtf_mode=$(get_mode "$_vtf_file") || {
+    TRUST_ERR="failed to stat mode for file $_vtf_file"
+    return 1
+  }
+  if [ $(( (0$_vtf_mode) & 0022 )) -ne 0 ]; then
+    TRUST_ERR="file $_vtf_file has unsafe mode $_vtf_mode (group/world-writable)"
+    return 1
+  fi
+
+  if [ ! -r "$_vtf_file" ]; then
+    TRUST_ERR="file $_vtf_file is not readable"
+    return 1
+  fi
+
+  return 0
 }
 
 # Portable regular-file size in bytes.
@@ -166,6 +186,103 @@ get_file_size() {
   esac
   printf '%s\n' "$_out"
 }
+
+if ! command -v rotate_log >/dev/null 2>&1; then
+  rotate_log() {
+    _rl_log="$1"
+    _rl_max_bytes="${2:-${LOG_MAX_BYTES:-2097152}}"
+    _rl_max_backups="${3:-${LOG_MAX_BACKUPS:-3}}"
+
+    [ -n "$_rl_log" ] || return 0
+    [ ! -L "$_rl_log" ] && [ -f "$_rl_log" ] || return 0
+    case "$_rl_max_bytes" in
+      ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$_rl_max_bytes" -gt 0 ] || return 0
+    case "$_rl_max_backups" in
+      ''|*[!0-9]*) _rl_max_backups=3 ;;
+    esac
+
+    _rl_size=$(get_file_size "$_rl_log") || return 0
+    if [ "$_rl_size" -lt "$_rl_max_bytes" ]; then
+      return 0
+    fi
+
+    if [ "$_rl_max_backups" -gt 0 ]; then
+      rm -f "${_rl_log}.${_rl_max_backups}" 2>/dev/null
+      _rl_i=$((_rl_max_backups - 1))
+      while [ "$_rl_i" -ge 1 ]; do
+        _rl_next=$((_rl_i + 1))
+        if [ -f "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_i}" ]; then
+          mv -f "${_rl_log}.${_rl_i}" "${_rl_log}.${_rl_next}" 2>/dev/null || true
+        fi
+        _rl_i=$((_rl_i - 1))
+      done
+      rm -f "${_rl_log}.1" 2>/dev/null
+      cp "${_rl_log}" "${_rl_log}.1" 2>/dev/null && chmod 600 "${_rl_log}.1" 2>/dev/null || true
+    fi
+    : > "${_rl_log}" 2>/dev/null || true
+    return 0
+  }
+fi
+
+# Log to the boot log and /dev/kmsg (when writable and safe).
+bcb_log() {
+  _bcb_log_msg="[BCB] $1"
+  _bcb_kmsg_written=0
+  if [ -n "${BCB_LOG_FILE:-}" ]; then
+    if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
+      rotate_log "$BCB_LOG_FILE" "${LOG_MAX_BYTES:-2097152}" "${LOG_MAX_BACKUPS:-3}"
+      printf '%s\n' "$_bcb_log_msg" >> "$BCB_LOG_FILE" 2>/dev/null
+    else
+      printf '%s\n' "$_bcb_log_msg" >&2
+    fi
+  elif command -v boot_log >/dev/null 2>&1; then
+    boot_log "$_bcb_log_msg"
+    if [ -z "${BCB_KMSG_PATH:-}" ] || [ "${KMSG:-}" = "$BCB_KMSG_PATH" ]; then
+      _bcb_kmsg_written=1
+    elif [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ] && { [ -c "$KMSG" ] || [ -f "$KMSG" ]; }; then
+      _bcb_kmsg_written=1
+    fi
+  else
+    printf '%s\n' "$_bcb_log_msg" >&2
+  fi
+
+  if [ "$_bcb_kmsg_written" -eq 0 ] && [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+    if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+      printf '<6>%s\n' "$_bcb_log_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+    elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
+      printf '<6>%s\n' "$_bcb_log_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+    fi
+  fi
+}
+
+# Reuse verify_trusted_dir / verify_trusted_log / get_uid / rotate_log / boot_log
+# from boot/99-deck.sh when not already sourced by the caller, after verifying
+# library trust (non-symlink, expected UID, no 0022 write bits, readable file).
+if [ "$_bcb_boot_lib_loaded" -eq 0 ]; then
+  _bcb_boot_lib="${BCB_BOOT_LIB:-}"
+  if [ -z "$_bcb_boot_lib" ]; then
+    _bcb_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+    if [ -n "$_bcb_script_dir" ] && { [ -e "$_bcb_script_dir/99-deck.sh" ] || [ -L "$_bcb_script_dir/99-deck.sh" ]; }; then
+      _bcb_boot_lib="$_bcb_script_dir/99-deck.sh"
+    elif [ -e "/data/adb/service.d/99-deck.sh" ] || [ -L "/data/adb/service.d/99-deck.sh" ]; then
+      _bcb_boot_lib="/data/adb/service.d/99-deck.sh"
+    fi
+  fi
+  if [ -n "$_bcb_boot_lib" ] && { [ -e "$_bcb_boot_lib" ] || [ -L "$_bcb_boot_lib" ]; }; then
+    if _bcb_verify_trusted_file "$_bcb_boot_lib" "$BCB_EXPECTED_UID" && [ -r "$_bcb_boot_lib" ]; then
+      DECK_BOOT_LIB_ONLY=1
+      # shellcheck source=./99-deck.sh
+      . "$_bcb_boot_lib"
+    else
+      if [ -z "$TRUST_ERR" ]; then
+        TRUST_ERR="file $_bcb_boot_lib is not readable"
+      fi
+      bcb_log "REFUSED: untrusted BCB_BOOT_LIB ($_bcb_boot_lib): $TRUST_ERR"
+    fi
+  fi
+fi
 
 # Portable SHA-256 of a file; validates 64-char hex output.
 sha256_file() {
@@ -288,6 +405,106 @@ resolve_and_verify_misc_device() {
   return 0
 }
 
+# Overflow-safe unsigned decimal integer comparison for 32-bit mksh shells.
+# Returns: 0 if a == b, 1 if a < b, 2 if a > b, 3 if either input is invalid.
+_bcb_uint_cmp() {
+  _uc_a="$1"
+  _uc_b="$2"
+  case "$_uc_a" in
+    ''|*[!0-9]*) return 3 ;;
+  esac
+  case "$_uc_b" in
+    ''|*[!0-9]*) return 3 ;;
+  esac
+  while [ "${#_uc_a}" -gt 1 ]; do
+    case "$_uc_a" in
+      0*) _uc_a="${_uc_a#0}" ;;
+      *) break ;;
+    esac
+  done
+  while [ "${#_uc_b}" -gt 1 ]; do
+    case "$_uc_b" in
+      0*) _uc_b="${_uc_b#0}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "${#_uc_a}" -lt "${#_uc_b}" ]; then
+    return 1
+  fi
+  if [ "${#_uc_a}" -gt "${#_uc_b}" ]; then
+    return 2
+  fi
+  if [ "$_uc_a" = "$_uc_b" ]; then
+    return 0
+  fi
+  while [ -n "$_uc_a" ]; do
+    _uc_da="${_uc_a%"${_uc_a#?}"}"
+    _uc_db="${_uc_b%"${_uc_b#?}"}"
+    if [ "$_uc_da" -lt "$_uc_db" ]; then
+      return 1
+    fi
+    if [ "$_uc_da" -gt "$_uc_db" ]; then
+      return 2
+    fi
+    _uc_a="${_uc_a#?}"
+    _uc_b="${_uc_b#?}"
+  done
+  return 0
+}
+
+# Convert a 512-byte sector count to decimal bytes without 32-bit signed overflow.
+_bcb_sectors_to_bytes() {
+  _stb_s="$1"
+  case "$_stb_s" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [ "${#_stb_s}" -gt 1 ]; do
+    case "$_stb_s" in
+      0*) _stb_s="${_stb_s#0}" ;;
+      *) break ;;
+    esac
+  done
+  # 4194303 * 512 = 2147483136 <= 2147483647 (INT32_MAX).
+  _stb_cmp=0
+  _bcb_uint_cmp "$_stb_s" "4194303" || _stb_cmp=$?
+  if [ "$_stb_cmp" -eq 3 ]; then
+    return 1
+  fi
+  if [ "$_stb_cmp" -ne 2 ]; then
+    printf '%s\n' "$((_stb_s * 512))"
+    return 0
+  fi
+  # Chunked decimal multiplication by 512 (6-digit chunks: max 999999*512+511 < INT32_MAX).
+  _stb_carry=0
+  _stb_out=""
+  while [ -n "$_stb_s" ]; do
+    if [ "${#_stb_s}" -gt 6 ]; then
+      _stb_prefix="${_stb_s%??????}"
+      _stb_chunk="${_stb_s#"$_stb_prefix"}"
+      _stb_s="$_stb_prefix"
+    else
+      _stb_chunk="$_stb_s"
+      _stb_s=""
+    fi
+    while [ "${#_stb_chunk}" -gt 1 ]; do
+      case "$_stb_chunk" in
+        0*) _stb_chunk="${_stb_chunk#0}" ;;
+        *) break ;;
+      esac
+    done
+    _stb_prod=$((_stb_chunk * 512 + _stb_carry))
+    if [ -n "$_stb_s" ]; then
+      _stb_carry=$((_stb_prod / 1000000))
+      _stb_rem=$((_stb_prod % 1000000))
+      _stb_out="$(printf '%06d' "$_stb_rem")$_stb_out"
+    else
+      _stb_out="${_stb_prod}${_stb_out}"
+    fi
+  done
+  printf '%s\n' "$_stb_out"
+  return 0
+}
+
 # Requirement 4: Query and validate resolved partition size.
 get_device_size_bytes() {
   _dev="$1"
@@ -301,10 +518,7 @@ get_device_size_bytes() {
       _base=$(basename "$_dev")
       if [ -r "/sys/class/block/$_base/size" ]; then
         _sectors=$(cat "/sys/class/block/$_base/size" 2>/dev/null | tr -d ' \t\r\n')
-        case "$_sectors" in
-          ''|*[!0-9]*) _size="" ;;
-          *) _size=$((_sectors * 512)) ;;
-        esac
+        _size=$(_bcb_sectors_to_bytes "$_sectors") || _size=""
       fi
     fi
   elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$_dev" ]; then
@@ -327,11 +541,23 @@ verify_misc_partition_size() {
     BCB_ERR="failed to determine partition size for $_dev"
     return 1
   }
-  if [ "$_size" -lt "$_min" ]; then
+  _min_cmp=0
+  _bcb_uint_cmp "$_size" "$_min" || _min_cmp=$?
+  if [ "$_min_cmp" -eq 3 ]; then
+    BCB_ERR="invalid partition size or min bound (${_size} vs ${_min})"
+    return 1
+  fi
+  if [ "$_min_cmp" -eq 1 ]; then
     BCB_ERR="partition $_dev too small (${_size} bytes < ${_min} bytes)"
     return 1
   fi
-  if [ "$_size" -gt "$_max" ]; then
+  _max_cmp=0
+  _bcb_uint_cmp "$_size" "$_max" || _max_cmp=$?
+  if [ "$_max_cmp" -eq 3 ]; then
+    BCB_ERR="invalid partition size or max bound (${_size} vs ${_max})"
+    return 1
+  fi
+  if [ "$_max_cmp" -eq 2 ]; then
     BCB_ERR="partition $_dev too large (${_size} bytes > ${_max} bytes; refusing non-misc partition)"
     return 1
   fi
