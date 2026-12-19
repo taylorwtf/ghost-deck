@@ -341,6 +341,7 @@ body.night{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
 #fbar .tb{margin-right:8px}
 #fieldWrap{flex:1 1 0;min-height:0;min-width:0;position:relative;overflow:hidden;border:1px solid #1a202e;border-radius:2px;background:#020409}
 #field{display:block;background:#020409;cursor:crosshair}
+#fieldOvl{position:absolute;top:0;left:0;display:block;background:transparent;pointer-events:none}
 #presNow .chip{display:inline-block;padding:5px 11px;margin:0 8px 8px 0;background:#0a0f1c;border:1px solid var(--ui-border-default);border-radius:2px;color:#e8ecf4;font-size:11px;cursor:pointer}
 #presNow .chip:hover{border-color:var(--ui-border-hover)}
 #presNow .chip.hot{border-color:var(--ui-border-active);color:#2dccd3}
@@ -516,6 +517,7 @@ body.sleep .pulse{animation:none}
  #v-field.on{display:block}
  #fieldWrap{flex:0 0 auto;min-height:0;display:block;overflow:visible}
  #field{width:100%;max-height:none;height:auto}
+ #fieldOvl{width:100%;max-height:none;height:auto}
  #scopeHead{height:auto;flex-wrap:wrap;padding:6px 10px}
  .sc-title,.sc-meta{margin:2px 10px 2px 0}
  .sc-key{border-left:none;padding-left:0;margin:2px 10px 2px 0}
@@ -797,7 +799,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
-    <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
+    <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas><canvas id="fieldOvl" width="1864" height="1010"></canvas></div>
    </div>
    <div class="view" id="v-pres">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
@@ -1193,11 +1195,12 @@ function tmSet(minAgo){TM.on=minAgo>0;TM.t=Date.now()/1000-minAgo*60;
  $("tmv").textContent=tmLbl;
  $("tmsl").value=minAgo;
  $("tmsl").setAttribute("aria-valuetext",tmLbl);
+ if(typeof FOVL_FULL_CLR!=="undefined"){FOVL_FULL_CLR=true;FOVL_FORCE=true;}
  if(typeof syncFieldSize==="function")syncFieldSize();
- if(M)render();if(VIEW==="field"&&typeof FIMG!=="undefined"&&FIMG)startFieldLoop();}
+ if(M)render();if(VIEW==="field"&&typeof F!=="undefined"&&F&&typeof startFieldLoop==="function")startFieldLoop();}
 function tmLive(){TM.on=false;TM.t=0;TM.play=false;TM.deep=false;TM.loading=false;TM.req++;TM_HISTS=null;clearInterval(TM.iv);
  $("tmrail").style.display="flex";$("tmv").textContent="LIVE";
- $("tmsl").value=0;$("tmsl").setAttribute("aria-valuetext","LIVE");if(typeof syncFieldSize==="function")syncFieldSize();if(M)render();}
+ $("tmsl").value=0;$("tmsl").setAttribute("aria-valuetext","LIVE");if(typeof FOVL_FULL_CLR!=="undefined"){FOVL_FULL_CLR=true;FOVL_FORCE=true;}if(typeof syncFieldSize==="function")syncFieldSize();if(M)render();if(VIEW==="field"&&typeof F!=="undefined"&&F&&typeof startFieldLoop==="function")startFieldLoop();}
 $("tmsl").oninput=function(){tmSet(parseInt(this.value,10)||0);};
 $("tmlv").onclick=tmLive;
 $("tmpb").onclick=function(){if(TM.play){TM.play=false;clearInterval(TM.iv);this.textContent="PLAY";return;}
@@ -2559,7 +2562,9 @@ if(document.fonts&&document.fonts.ready){
 }
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
-var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
+var F=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
+var F_WATCH_PTS=[],F_RECENT_EVTS=[],F_MIN_DT=66,FLAST_DRAW=0;
+var FOVL_DIRTY=[],FOVL_FULL_CLR=true,FOVL_FORCE=false,FOVL_PREV_TM=false;
 var F0=600,F1=6000,FW=1864,FH=1010;
 var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,5900,0.66,1.0]];
 function fX(m){for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
@@ -2575,17 +2580,20 @@ function fColor(v,a){var t=(v+100)/70;if(t<0)t=0;if(t>1)t=1;
  return "rgba("+r.toFixed(0)+","+g.toFixed(0)+","+b.toFixed(0)+","+a.toFixed(2)+")";}
 function lastMi(row){for(var mi=row.length-1;mi>=0;mi--)if(row.charCodeAt(mi)!==32)return mi;return 0;}
 function syncFieldSize(){
- var c=$("field"),wrap=$("fieldWrap");
+ var c=$("field"),ovl=$("fieldOvl"),wrap=$("fieldWrap");
  if(!c||!wrap)return false;
  var w=Math.floor(wrap.clientWidth),h=Math.floor(wrap.clientHeight);
  if(w<1||h<1)return false;
- var changed=(w!==FW||h!==FH||c.width!==w||c.height!==h);
+ var changed=(w!==FW||h!==FH||c.width!==w||c.height!==h||(ovl&&(ovl.width!==w||ovl.height!==h)));
  if(changed){FW=w;FH=h;c.width=w;c.height=h;
-  if(F){buildField();if(FIMG){var ctx=c.getContext("2d");if(ctx){ctx.clearRect(0,0,FW,FH);ctx.drawImage(FIMG,0,0);}}}}
+  if(ovl){ovl.width=w;ovl.height=h;}
+  FOVL_DIRTY=[];FOVL_FULL_CLR=true;FOVL_FORCE=true;
+  if(F){buildField();if(VIEW==="field"&&!document.hidden){var nowMs=Date.now();drawFieldOverlay(nowMs);FLAST_DRAW=nowMs;FOVL_FORCE=false;}}}
  return changed;}
 addEventListener("resize",syncFieldSize);
-function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.width=FW;oc.height=FH;
- var x=oc.getContext("2d");x.fillStyle="#05070f";x.fillRect(0,0,FW,FH);
+function buildField(){if(!F)return;var c=$("field");if(!c)return;
+ var x=c.getContext("2d");if(!x)return;
+ x.fillStyle="#05070f";x.fillRect(0,0,FW,FH);
  var i,gx;
  var FT=[700,880,1900,2150,2412,2437,2462,2620,5180,5500,5785,5885];
  for(i=0;i<FT.length;i++){gx=fX(FT[i]);x.strokeStyle="#232838";x.globalAlpha=.6;
@@ -2598,17 +2606,26 @@ function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.wi
   if(mm>0&&mm<F.mins){x.strokeStyle="#1a1f2c";x.beginPath();x.moveTo(0,gy);x.lineTo(FW,gy);x.stroke();}
   ly=mm===0?30:(mm>=F.mins?FH-6:Math.min(FH-6,Math.max(30,gy+16)));
   x.fillStyle="#b6bcc9";x.font="bold 13px monospace";x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",FW-58,ly);}
- if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],ami=(F.t1-e.t)/60;
-  if(ami>F.mins)continue;var ex=fX(e.mhz),eyy=fY(F.mins-1-ami);
-  x.fillStyle="rgba(226,27,121,0.9)";x.fillRect(ex-3,eyy-3,6,6);
-  x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
-  x.beginPath();x.arc(ex,eyy,9,0,6.29);x.stroke();}
- var kk,idx=[];
- for(kk=0;kk<F.keys.length;kk++){var ke0=F.keys[kk];var cnt=0,r0=ke0.row;
-  for(var z=0;z<r0.length;z++)if(r0.charCodeAt(z)!==32)cnt++;
-  idx.push([cnt,kk]);}
+ F_RECENT_EVTS=[];
+ if(F.evts)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t,ami=age/60;
+  var ex=fX(e.mhz),eyy=fY(F.mins-1-ami);
+  if(age>=0&&age<=1200)F_RECENT_EVTS.push({x:ex,y:eyy,t:e.t});
+  if(FL.evt&&ami<=F.mins){
+   x.fillStyle="rgba(226,27,121,0.9)";x.fillRect(ex-3,eyy-3,6,6);
+   x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
+   x.beginPath();x.arc(ex,eyy,9,0,6.29);x.stroke();}}
+ var kk,idx=[],keyMap=Object.create(null),lmArr=[];
+ for(kk=0;kk<F.keys.length;kk++){var ke0=F.keys[kk];var cnt=0,r0=ke0.row,lm0=0;
+  for(var z=0;z<r0.length;z++)if(r0.charCodeAt(z)!==32){cnt++;lm0=z;}
+  idx.push([cnt,kk]);
+  if(!keyMap[ke0.k])keyMap[ke0.k]={ke:ke0,lm:lm0};
+  lmArr.push(lm0);}
  idx.sort(function(a,b){return b[0]-a[0];});
- var LABMAX={};for(var q2=0;q2<12&&q2<idx.length;q2++)LABMAX[F.keys[idx[q2][1]].k]=1;
+ var LABMAX=Object.create(null);for(var q2=0;q2<12&&q2<idx.length;q2++)LABMAX[F.keys[idx[q2][1]].k]=1;
+ var watchMap=Object.create(null);
+ F_WATCH_PTS=[];
+ if(F.watch)for(i=0;i<F.watch.length;i++){var wk=F.watch[i];watchMap[wk]=1;
+  var went=keyMap[wk];if(went)F_WATCH_PTS.push({x:fX(went.ke.mhz),y:Math.min(FH-10,fY(went.lm))});}
  for(var k=0;k<F.keys.length;k++){var ke=F.keys[k];
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
   var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),row=ke.row,mi,cc,v,a,yy,pxm=fX(ke.mhz)-w/2;
@@ -2619,35 +2636,58 @@ function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.wi
    x.fillRect(pxm,yy-(ke.kind==="lte"?1.6:0.55),w,ke.kind==="lte"?2.2:1.35);
    if(mi+1<row.length&&row.charCodeAt(mi+1)===32){
     x.fillStyle=fColor(v,a*0.35);x.fillRect(pxm,yy+0.7,w,1.1);}}
-  var lm=lastMi(row);
-  if(LABMAX[ke.k]||F.watch.indexOf(ke.k)>=0){
+  var lm=lmArr[k];
+  if(LABMAX[ke.k]||watchMap[ke.k]){
    x.fillStyle=fColor(-40,0.95);x.font="bold 13px monospace";
    x.fillText(String(ke.label).slice(0,18),fX(ke.mhz)+w/2+4,Math.max(12,fY(lm)-3));}}
- FIMG=oc;}
-function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}
- var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
- x.clearRect(0,0,FW,FH);x.drawImage(FIMG,0,0);
- if(TM.on){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
+ FOVL_FULL_CLR=true;FOVL_FORCE=true;}
+function drawFieldOverlay(nowMs){
+ var ovl=$("fieldOvl");if(!ovl)return;
+ var x=ovl.getContext("2d");if(!x)return;
+ var tmOn=!!TM.on,di,i;
+ if(FOVL_FULL_CLR||tmOn||FOVL_PREV_TM){
+  x.clearRect(0,0,FW,FH);
+  FOVL_FULL_CLR=false;
+ }else{
+  for(di=0;di<FOVL_DIRTY.length;di++){
+   var b=FOVL_DIRTY[di];
+   x.clearRect(b.x,b.y,b.w,b.h);
+  }
+ }
+ FOVL_PREV_TM=tmOn;
+ FOVL_DIRTY=[];
+ if(tmOn){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
   if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
    x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,ty+2,FW,FH-ty);}}
- var nowT=Date.now()/1000,i;
- if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t;
-  if(age>1200||age<0)continue;
-  var ph=((nowT-e.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
-  var ey=fY(F.mins-1-age/60);
+ var nowT=nowMs/1000;
+ if(FL.evt)for(i=0;i<F_RECENT_EVTS.length;i++){var re=F_RECENT_EVTS[i];
+  var ph=((nowT-re.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8,rad=r*1.6;
   x.strokeStyle="rgba(226,27,121,"+al.toFixed(2)+")";x.lineWidth=2;
-  x.beginPath();x.arc(fX(e.mhz),ey,r*1.6,0,6.29);x.stroke();}
- if(FL.watch&&F.watch)for(i=0;i<F.watch.length;i++){var wk=F.watch[i],found=null;
-  for(var q=0;q<F.keys.length;q++)if(F.keys[q].k===wk){found=F.keys[q];break;}
-  if(!found)continue;
+  x.beginPath();x.arc(re.x,re.y,rad,0,6.29);x.stroke();
+  if(!tmOn){var epad=Math.ceil(rad)+4;
+   var ex1=Math.max(0,Math.floor(re.x-epad)),ey1=Math.max(0,Math.floor(re.y-epad));
+   var ex2=Math.min(FW,Math.ceil(re.x+epad)),ey2=Math.min(FH,Math.ceil(re.y+epad));
+   if(ex2>ex1&&ey2>ey1)FOVL_DIRTY.push({x:ex1,y:ey1,w:ex2-ex1,h:ey2-ey1});}}
+ if(FL.watch)for(i=0;i<F_WATCH_PTS.length;i++){var wp=F_WATCH_PTS[i];
   var pr=7+3*Math.sin(nowT*2.2);
   x.strokeStyle="rgba(45,204,211,"+(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2)+")";x.lineWidth=2;
-  x.beginPath();x.arc(fX(found.mhz),Math.min(FH-10,fY(lastMi(found.row))),pr,0,6.29);x.stroke();}
+  x.beginPath();x.arc(wp.x,wp.y,pr,0,6.29);x.stroke();
+  if(!tmOn){var wpad=Math.ceil(pr)+4;
+   var wx1=Math.max(0,Math.floor(wp.x-wpad)),wy1=Math.max(0,Math.floor(wp.y-wpad));
+   var wx2=Math.min(FW,Math.ceil(wp.x+wpad)),wy2=Math.min(FH,Math.ceil(wp.y+wpad));
+   if(wx2>wx1&&wy2>wy1)FOVL_DIRTY.push({x:wx1,y:wy1,w:wx2-wx1,h:wy2-wy1});}}
  var sa=0.40+0.20*Math.sin(nowT*2);
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
+ if(!tmOn)FOVL_DIRTY.push({x:0,y:0,w:FW,h:2});}
+function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!F||document.hidden){FRAF=0;return;}
+ var nowMs=Date.now();
+ if(FOVL_FORCE||nowMs-FLAST_DRAW>=F_MIN_DT){
+  FLAST_DRAW=nowMs;FOVL_FORCE=false;
+  drawFieldOverlay(nowMs);
+ }
  FRAF=requestAnimationFrame(fieldLoop);}
 function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}
-function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
+function startFieldLoop(){if(VIEW==="field"&&F&&!document.hidden&&!FRAF){FOVL_FORCE=true;FRAF=requestAnimationFrame(fieldLoop);}}
 function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
  FNEXT=Date.now();
  fetch("/api/field").then(function(r){return r.json()}).then(function(d){
@@ -2659,7 +2699,9 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte"||k==="evt")buildField();};})(bs[i]);})();
+  if(k==="wifi"||k==="lte"||k==="evt")buildField();
+  FOVL_FULL_CLR=true;FOVL_FORCE=true;
+  if(VIEW==="field"&&F&&!document.hidden){var nowMs=Date.now();drawFieldOverlay(nowMs);FLAST_DRAW=nowMs;FOVL_FORCE=false;}};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
