@@ -854,6 +854,28 @@ def atlas(n=24):
         pass
     return out
 
+def _is_cell_dict(item):
+    return isinstance(item, dict) and (
+        item.get("pci") is not None or item.get("earfcn") is not None
+    )
+
+def _parse_cells_payload(data):
+    if not isinstance(data, (str, bytes, bytearray)):
+        return []
+    try:
+        parsed = json.loads(data)
+    except Exception:
+        return []
+    if isinstance(parsed, list):
+        return [item for item in parsed if _is_cell_dict(item)]
+    if isinstance(parsed, dict):
+        cells = parsed.get("cells")
+        if isinstance(cells, list):
+            return [item for item in cells if _is_cell_dict(item)]
+        if _is_cell_dict(parsed):
+            return [parsed]
+    return []
+
 def lte_truth(hours=24):
     out = {"hours": hours}
     try:
@@ -864,13 +886,11 @@ def lte_truth(hours=24):
             sim = None; sim_ts = None
             for ts, s_, data in rows:
                 if s_: sim = s_; sim_ts = ts
-                try: recs = json.loads(data)
-                except Exception: recs = []
-                for r in recs:
+                for r in _parse_cells_payload(data):
                     k = str(r.get("pci"))
                     e = per.setdefault(k, {"pci": r.get("pci"), "earfcn": r.get("earfcn"), "hits": []})
                     e["hits"].append(ts)
-                    if r.get("earfcn"): e["earfcn"] = r.get("earfcn")
+                    if r.get("earfcn") is not None: e["earfcn"] = r.get("earfcn")
             cells = []
             for k, e in sorted(per.items(), key=lambda kv: -len(kv[1]["hits"]))[:10]:
                 cells.append({"pci": e["pci"], "earfcn": e["earfcn"], "n": len(e["hits"]),
@@ -1321,9 +1341,8 @@ def hist_bundle():
             seen_hours = collections.defaultdict(set)
             for (ts, sim, data) in c.execute(
                     "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
-                try:
-                    lst = json.loads(data)
-                except Exception:
+                lst = _parse_cells_payload(data)
+                if not lst:
                     continue
                 hb = int(ts // 3600) * 3600
                 for r in lst:
@@ -1740,11 +1759,7 @@ def field_bundle():
                 if cur is None or v > cur:
                     d[mi] = v
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-            try:
-                arr = json.loads(data)
-            except Exception:
-                continue
-            for cell in arr:
+            for cell in _parse_cells_payload(data):
                 pci = cell.get("pci")
                 e = cell.get("earfcn")
                 if pci is None or e is None:
