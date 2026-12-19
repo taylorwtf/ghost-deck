@@ -396,6 +396,9 @@ PREV = {"cores": cpu_snapshot()}
 _TELEMETRY_COLLECT_LOCK = threading.Lock()
 _TELEMETRY_SNAPSHOT = None
 TELEMETRY_INTERVAL = 2.0
+TELEMETRY_ACTIVE_WINDOW = 30.0
+_TELEMETRY_LAST_REQUEST_TS = None
+_TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 GNSS_JSONL = "/data/local/gnss.jsonl"
@@ -570,7 +573,7 @@ DAEMON_NAMES = {
     "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
     "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
     "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
-    "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
+    "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
     "ble_poll": "ble_poll.sh",
 }
 DAEMON_SCAN_TTL = 5.0
@@ -910,8 +913,31 @@ def collect_telemetry_once():
     return snap
 
 
-def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None):
+def _telemetry_is_active(active_window):
+    with LOCK:
+        last_req = _TELEMETRY_LAST_REQUEST_TS
+    if last_req is None:
+        return False
+    return (time.monotonic() - last_req) < active_window
+
+
+def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=None):
+    win = TELEMETRY_ACTIVE_WINDOW if active_window is None else active_window
+    wait_slice = min(interval, 0.05) if interval > 0 else 0.05
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        _TELEMETRY_WAKE.clear()
+        if not _telemetry_is_active(win):
+            if stop_event is not None:
+                while not stop_event.is_set():
+                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                        break
+                if stop_event.is_set():
+                    return
+            else:
+                _TELEMETRY_WAKE.wait()
+            continue
         try:
             collect_telemetry_once()
         except Exception:
@@ -924,11 +950,15 @@ def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None):
 
 
 def telemetry():
+    global _TELEMETRY_LAST_REQUEST_TS
+    now = time.monotonic()
     with LOCK:
+        _TELEMETRY_LAST_REQUEST_TS = now
         snap = _TELEMETRY_SNAPSHOT
         hb_ok = STATE["hb_ok"]
         hb_ms = STATE["hb_ms"]
         events = list(STATE["last_evt"])
+    _TELEMETRY_WAKE.set()
     if snap is None:
         out = _empty_telemetry_snapshot()
     else:
