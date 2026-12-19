@@ -26,6 +26,7 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+PRUNE_YIELD_S = 0.005
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -137,23 +138,54 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
-    if now < RETENTION_S:
-        return 0
-    cutoff = now - RETENTION_S
+def _prune_table_batched(
+    db,
+    table,
+    cutoff,
+    batch_size=PRUNE_BATCH,
+    max_batches=None,
+    yield_s=0.0,
+    checkpoint=None,
+):
+    if table not in TABLE_RETENTION_S:
+        raise ValueError(f"unsupported retention table: {table}")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     total_deleted = 0
-    for _ in range(max_batches):
+    batches = 0
+    while max_batches is None or batches < max_batches:
         cur = db.execute(
-            "DELETE FROM rssi_hist WHERE rowid IN ("
-            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
-            ")",
+            f"DELETE FROM {table} WHERE rowid IN ("
+            f"SELECT rowid FROM {table} WHERE ts < ? LIMIT ?"
+            f")",
             (cutoff, batch_size),
         )
         deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        if deleted == 0:
+            break
         db.commit()
         total_deleted += deleted
+        batches += 1
+        if checkpoint:
+            db.execute(f"PRAGMA wal_checkpoint({checkpoint})").fetchone()
         if deleted < batch_size:
             break
+        if max_batches is not None and batches >= max_batches:
+            break
+        if yield_s > 0:
+            time.sleep(yield_s)
+    return total_deleted
+
+def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if now < RETENTION_S:
+        return 0
+    total_deleted = _prune_table_batched(
+        db,
+        "rssi_hist",
+        now - RETENTION_S,
+        batch_size=batch_size,
+        max_batches=max_batches,
+    )
     if total_deleted > 0:
         try:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -284,7 +316,7 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def prune_db(db, now=None):
+def prune_db(db, now=None, batch_size=PRUNE_BATCH, yield_s=PRUNE_YIELD_S):
     if now is None:
         now = time.time()
     try:
@@ -294,14 +326,26 @@ def prune_db(db, now=None):
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
+        lazy_created = False
         for table in LAZY_LTE_TABLES:
             if table in existing:
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+                lazy_created = True
+        if lazy_created:
+            db.commit()
+        total_deleted = 0
         for table, window_s in TABLE_RETENTION_S.items():
             if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
-        db.commit()
-        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                total_deleted += _prune_table_batched(
+                    db,
+                    table,
+                    now - window_s,
+                    batch_size=batch_size,
+                    yield_s=yield_s,
+                    checkpoint="PASSIVE",
+                )
+        if total_deleted == 0:
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         return True
     except sqlite3.OperationalError as e:
         try:
