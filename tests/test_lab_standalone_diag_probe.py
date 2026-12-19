@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LAB_DIR = os.path.join(REPO_ROOT, "deck", "lab")
@@ -285,7 +286,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
 
         def _tracking_install():
             call_order.append("iptables_install")
-            return False
+            return True
 
         def _tracking_remove():
             call_order.append("iptables_remove")
@@ -650,6 +651,160 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["synthetic_frames"], 0)
         self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 0)
         self.assertEqual(report["frames"]["phy_rssi_0xb112"], 0)
+
+    def test_iptables_guard_failure_fails_closed_without_launching_bridge(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        with open(fake_iptables, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'iptables: permission denied' >&2\nexit 1\n")
+        os.chmod(fake_iptables, 0o700)
+
+        canary_file = os.path.join(self.tmpdir, "bridge_canary")
+        inert_bridge = os.path.join(self.tmpdir, "inert_bridge.sh")
+        with open(inert_bridge, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\ntouch {canary_file!r}\nexit 0\n")
+        os.chmod(inert_bridge, 0o700)
+
+        cfg = self._base_config(
+            bridge_src=inert_bridge,
+            enable_iptables_guard=True,
+        )
+        patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        with mock.patch.dict(os.environ, {"PATH": patched_path}):
+            runner = probe_mod.StandaloneDiagProbe(
+                cfg, env={probe_mod.ENV_OPT_IN: "1"}
+            )
+            code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "IPTABLES_GUARD_FAILED")
+        self.assertIs(report["exposure_guard"]["iptables_guard_active"], False)
+        self.assertIn("exited with code 1", report["exposure_guard"]["iptables_guard_error"])
+        self.assertIn("permission denied", report["exposure_guard"]["iptables_guard_error"])
+        self.assertFalse(
+            os.path.exists(canary_file),
+            "adb_bridge must not be launched when iptables guard fails",
+        )
+
+        # Report must be persisted and exclusive lockfile must be released.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["reason"], "IPTABLES_GUARD_FAILED")
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd, "Lockfile was not released after guard failure")
+        probe_mod.release_exclusive_lock(lock_fd)
+
+    def test_iptables_guard_missing_binary_fails_closed_without_launching_bridge(self):
+        canary_file = os.path.join(self.tmpdir, "bridge_canary_missing")
+        inert_bridge = os.path.join(self.tmpdir, "inert_bridge_missing.sh")
+        with open(inert_bridge, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\ntouch {canary_file!r}\nexit 0\n")
+        os.chmod(inert_bridge, 0o700)
+
+        cfg = self._base_config(
+            bridge_src=inert_bridge,
+            enable_iptables_guard=True,
+        )
+        with mock.patch.object(probe_mod.shutil, "which", return_value=None):
+            runner = probe_mod.StandaloneDiagProbe(
+                cfg, env={probe_mod.ENV_OPT_IN: "1"}
+            )
+            code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "IPTABLES_GUARD_FAILED")
+        self.assertIs(report["exposure_guard"]["iptables_guard_active"], False)
+        self.assertIn("not found", report["exposure_guard"]["iptables_guard_error"])
+        self.assertFalse(
+            os.path.exists(canary_file),
+            "adb_bridge must not be launched when iptables binary is missing",
+        )
+
+    def test_iptables_guard_handles_timeout_and_oserror(self):
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with (
+            mock.patch.object(probe_mod.shutil, "which", return_value="/sbin/iptables"),
+            mock.patch.object(
+                probe_mod.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["iptables"], timeout=5),
+            ),
+        ):
+            self.assertFalse(guard.install())
+            self.assertFalse(guard.active)
+            self.assertIn("timed out", guard.last_error or "")
+
+        with (
+            mock.patch.object(probe_mod.shutil, "which", return_value="/sbin/iptables"),
+            mock.patch.object(
+                probe_mod.subprocess,
+                "run",
+                side_effect=OSError("exec format error"),
+            ),
+        ):
+            self.assertFalse(guard.install())
+            self.assertFalse(guard.active)
+            self.assertIn("exec format error", guard.last_error or "")
+
+    def test_iptables_guard_succeeds_and_cleans_up_rule(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_ok")
+        os.makedirs(fake_bin, exist_ok=True)
+        iptables_log = os.path.join(self.tmpdir, "iptables.log")
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        with open(fake_iptables, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$*\" >> {iptables_log!r}\nexit 0\n")
+        os.chmod(fake_iptables, 0o700)
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_guard_ok.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_guard_ok.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    dlf = args[args.index('--dlf-dump') + 1]\n"
+                "    pcap = args[args.index('--pcap-dump') + 1]\n"
+                "    open(pcap, 'wb').write(b'PCAP')\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-90) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=1.0,
+            enable_iptables_guard=True,
+        )
+        patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        with mock.patch.dict(os.environ, {"PATH": patched_path}):
+            runner = probe_mod.StandaloneDiagProbe(
+                cfg, env={probe_mod.ENV_OPT_IN: "1"}
+            )
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertIs(report["exposure_guard"]["iptables_guard_active"], True)
+        self.assertNotIn("iptables_guard_error", report["exposure_guard"])
+        with open(iptables_log, "r", encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith("-I INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
+        self.assertTrue(lines[1].startswith("-D INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
 
 
 if __name__ == "__main__":
