@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, glob, hashlib, hmac, html, ipaddress, json, os, re, secrets, select, sqlite3, subprocess, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+LOGGER = logging.getLogger("deck_server")
+
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+READF_BASE_DIR = "/data/adb"
+READF_MAX_CHARS = 900
+READF_MAX_BYTES = 4096
+READF_ALLOWED_FILENAMES = (
+    "lte_state.json",
+    "decoded_cells.json",
+    "decode_state.json",
+    "watchdog_state.json",
+)
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
@@ -38,11 +49,140 @@ def _read_ha_token():
         return ""
 
 
+MAP_STATE_PREFIXES = ("light.", "switch.", "person.")
+MAP_STATE_EXACT = frozenset((
+    "sun.sun",
+    "weather.home",
+    "sensor.sun_next_dusk",
+    "todo.shopping_list",
+))
+MAP_STATE_ATTRS = frozenset((
+    "friendly_name",
+    "brightness",
+    "color_temp_kelvin",
+    "color_temp",
+    "supported_color_modes",
+    "hs_color",
+    "rgb_color",
+    "hs",
+    "reachable",
+    "available",
+    "suggested_area",
+    "area_id",
+    "temperature",
+    "temperature_unit",
+    "humidity",
+    "wind_speed",
+    "wind_speed_unit",
+))
+
+
+def project_map_states(raw_states):
+    """Filter upstream HA states to map-relevant entities and read attributes."""
+    projected = []
+    for item in raw_states:
+        if not isinstance(item, dict):
+            continue
+        eid = item.get("entity_id")
+        if not isinstance(eid, str):
+            continue
+        if eid not in MAP_STATE_EXACT and not eid.startswith(MAP_STATE_PREFIXES):
+            continue
+        raw_attrs = item.get("attributes")
+        attrs = {}
+        if isinstance(raw_attrs, dict):
+            for k in MAP_STATE_ATTRS:
+                if k in raw_attrs:
+                    attrs[k] = raw_attrs[k]
+        projected.append({
+            "entity_id": eid,
+            "state": item.get("state"),
+            "attributes": attrs,
+        })
+    projected.sort(key=lambda x: x["entity_id"])
+    return projected
+
+
+def serialize_map_states(projected):
+    """Return deterministic compact JSON bytes and strong ETag for projected states."""
+    payload = json.dumps(projected, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(payload).hexdigest()}"'
+    return payload, etag
+
+
+def _etag_matches(if_none_match, etag):
+    if not if_none_match or not etag:
+        return False
+    norm_target = etag.strip()
+    if norm_target.startswith("W/"):
+        norm_target = norm_target[2:].strip()
+    for part in if_none_match.split(","):
+        tag = part.strip()
+        if not tag:
+            continue
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == norm_target:
+            return True
+    return False
+
+
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+
+ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
+ALLOWED_OP_SOURCES = ("local", "grok")
+
+
+def _validate_op_asset(path, kind, assets_dir=None):
+    if not isinstance(path, str):
+        raise ValueError(f"invalid {kind} path")
+    if kind == "video" and path == "":
+        return ""
+    if not path or "\x00" in path or "?" in path or "#" in path or ":" in path or "\\" in path:
+        raise ValueError(f"invalid {kind} path")
+    if not path.startswith("/assets/"):
+        raise ValueError(f"{kind} path must start with /assets/")
+    rel = path[len("/assets/"):]
+    parts = rel.split("/")
+    if not rel or any(seg in ("", ".", "..") for seg in parts):
+        raise ValueError(f"invalid {kind} path segments")
+    exts = ALLOWED_OP_IMAGE_EXTS if kind == "image" else ALLOWED_OP_VIDEO_EXTS
+    _, ext = os.path.splitext(parts[-1])
+    if ext.lower() not in exts:
+        raise ValueError(f"unsupported {kind} extension")
+    adir = os.path.realpath(assets_dir or os.path.join(DECK_DIR, "assets"))
+    candidate = os.path.realpath(os.path.join(adir, *parts))
+    if os.path.commonpath([adir, candidate]) != adir or candidate == adir:
+        raise ValueError(f"{kind} path escapes assets directory")
+    if not os.path.isfile(candidate):
+        raise ValueError(f"{kind} asset does not exist")
+    return "/assets/" + "/".join(parts)
+
+
+def _write_op_active(adir, data):
+    os.makedirs(adir, exist_ok=True)
+    ap = os.path.join(adir, "active.json")
+    tmp = os.path.join(adir, f".active.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as af:
+            af.write(json.dumps(data))
+            af.flush()
+            os.fsync(af.fileno())
+        os.replace(tmp, ap)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def is_loopback_host(host):
@@ -162,10 +302,12 @@ def rd(p, default=None):
 
 def cpu_snapshot():
     cores = []
-    for line in open("/proc/stat"):
-        if line.startswith("cpu"):
-            f = list(map(int, line.split()[1:]))
-            cores.append((line.split()[0], f[3] + f[4], sum(f)))   # idle+iowait, total
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("cpu"):
+                parts = line.split()
+                vals = list(map(int, parts[1:]))
+                cores.append((parts[0], vals[3] + vals[4], sum(vals)))   # idle+iowait, total
     return cores
 
 def thermal_zones():
@@ -206,14 +348,28 @@ def battery():
     except Exception: d["guard"] = STATE["guard"]
     return d
 
-def wifi():
+def wifi(proc_path="/proc/net/wireless"):
     try:
-        for line in open("/proc/net/wireless"):
-            if not line.startswith("wlan"): continue
-            nums = line.split(":")[-1].split()
-            if len(nums) >= 3:
-                return {"link": float(nums[0]), "rssi": float(nums[1])}
-    except Exception: pass
+        with open(proc_path) as f:
+            for line in f:
+                stripped = line.lstrip()
+                if not stripped.startswith("wlan") or ":" not in stripped:
+                    continue
+                nums = stripped.split(":", 1)[1].split()
+                if len(nums) < 3:
+                    continue
+                try:
+                    res = {"link": float(nums[1]), "rssi": float(nums[2])}
+                except ValueError:
+                    continue
+                if len(nums) >= 4:
+                    try:
+                        res["noise"] = float(nums[3])
+                    except ValueError:
+                        pass
+                return res
+    except Exception:
+        pass
     # ns fallback: binder path works everywhere
     try:
         out = subprocess.run(["/system/bin/dumpsys", "wifi"], capture_output=True, text=True, timeout=4).stdout
@@ -224,7 +380,7 @@ def wifi():
 
 def ips():
     try:
-        out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True).stdout
+        out = subprocess.run(["ip", "-4", "addr", "show", "wlan0"], capture_output=True, text=True, timeout=4).stdout
         return re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out)
     except Exception: return []
 
@@ -233,81 +389,397 @@ def sshd_up():
         for p in os.listdir("/proc"):
             if p.isdigit():
                 try:
-                    if "sshd" in open(f"/proc/{p}/cmdline", "rb").read().decode("utf8", "ignore"):
-                        return True
+                    with open(f"/proc/{p}/cmdline", "rb") as f:
+                        if "sshd" in f.read().decode("utf8", "ignore"):
+                            return True
                 except Exception: pass
     except Exception: pass
     return False
 
 PREV = {"cores": cpu_snapshot()}
+_TELEMETRY_COLLECT_LOCK = threading.Lock()
+_TELEMETRY_SNAPSHOT = None
+TELEMETRY_INTERVAL = 2.0
+TELEMETRY_ACTIVE_WINDOW = 30.0
+_TELEMETRY_LAST_REQUEST_TS = None
+_TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
+_ACKS_LOCK = threading.Lock()
+ACKS_MAX_BODY_BYTES = 4096
+ACKS_MAX_ID_LEN = 128
+ACKS_MAX_ENTRIES = 1000
+ACKS_ALLOWED_STATES = frozenset(("ACK", "DIS"))
+GNSS_JSONL = "/data/local/gnss.jsonl"
+ALERTS_JSONL = "/data/local/alerts.jsonl"
+ACTLOG_JSONL = "/data/local/actlog.jsonl"
+RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
+TALK_DIR = "/data/local/talk"
+ESTATE_MAC_FILE = "/data/local/estate_mac.json"
+
+def _acks_read_unlocked():
+    try:
+        with open(ACKS_FILE, "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _acks_write_unlocked(data):
+    parent = os.path.dirname(os.path.abspath(ACKS_FILE))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=".acks.",
+            suffix=".tmp",
+            delete=False,
+        ) as af:
+            tmp_path = af.name
+            af.write(json.dumps(data))
+            af.flush()
+            os.fsync(af.fileno())
+        os.replace(tmp_path, ACKS_FILE)
+        tmp_path = None
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 def acks_get():
-    try: return json.loads(open(ACKS_FILE).read())
-    except Exception: return {}
+    with _ACKS_LOCK:
+        return _acks_read_unlocked()
+
+def acks_set(aid, st):
+    with _ACKS_LOCK:
+        d = _acks_read_unlocked()
+        if aid not in d and len(d) >= ACKS_MAX_ENTRIES:
+            raise ValueError("ack_limit_exceeded")
+        d[aid] = st
+        _acks_write_unlocked(d)
+        return d
+
+
+class _JsonlTailer:
+    """Thread-safe incremental JSONL byte-offset tailer with inode/truncation detection."""
+
+    def __init__(self, on_reset, on_line):
+        self._lock = threading.Lock()
+        self._on_reset = on_reset
+        self._on_line = on_line
+        self._path = None
+        self._dev = None
+        self._ino = None
+        self._offset = 0
+        self._exists = False
+        self._version = 0
+
+    def reset(self):
+        with self._lock:
+            self._path = None
+            self._dev = None
+            self._ino = None
+            self._offset = 0
+            self._exists = False
+            self._version += 1
+            self._on_reset()
+
+    def sync(self, path, reader):
+        """Sync up to the latest complete newline-terminated line and invoke reader(exists, version) under lock."""
+        with self._lock:
+            if path != self._path:
+                self._path = path
+                self._dev = None
+                self._ino = None
+                self._offset = 0
+                self._exists = False
+                self._version += 1
+                self._on_reset()
+            try:
+                st = os.stat(path)
+            except OSError:
+                if self._exists or self._offset != 0 or self._ino is not None:
+                    self._dev = None
+                    self._ino = None
+                    self._offset = 0
+                    self._exists = False
+                    self._version += 1
+                    self._on_reset()
+                return reader(False, self._version)
+
+            if (not self._exists) or (st.st_dev != self._dev) or (st.st_ino != self._ino) or (st.st_size < self._offset):
+                self._dev = st.st_dev
+                self._ino = st.st_ino
+                self._offset = 0
+                self._exists = True
+                self._version += 1
+                self._on_reset()
+
+            if st.st_size > self._offset:
+                try:
+                    with open(path, "rb") as f:
+                        f.seek(self._offset)
+                        chunk = f.read()
+                except OSError:
+                    return reader(self._exists, self._version)
+                if chunk:
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl != -1:
+                        complete = chunk[:last_nl + 1]
+                        self._offset += last_nl + 1
+                        self._version += 1
+                        for raw_line in complete.splitlines():
+                            self._on_line(raw_line.decode("utf-8", "replace"))
+
+            return reader(self._exists, self._version)
+
+
+_GNSS_STATE = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
+
+def _gnss_reset():
+    _GNSS_STATE["fix_n"] = 0
+    _GNSS_STATE["nofix_n"] = 0
+    _GNSS_STATE["streak"] = 0
+    _GNSS_STATE["last_fix_ts"] = None
+
+def _gnss_line(line):
+    s = line.strip()
+    if not s:
+        return
+    try:
+        j = json.loads(s)
+    except Exception:
+        return
+    if j.get("fix"):
+        _GNSS_STATE["fix_n"] += 1
+        _GNSS_STATE["streak"] = 0
+        _GNSS_STATE["last_fix_ts"] = j.get("ts")
+    else:
+        _GNSS_STATE["nofix_n"] += 1
+        _GNSS_STATE["streak"] += 1
+
+_GNSS_TAILER = _JsonlTailer(_gnss_reset, _gnss_line)
+
+
+_ALERTS_STATE = {"line_count": 0, "alerts": []}
+_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None}
+_ALERTS_EXPORT_LOCK = threading.Lock()
+
+def _alerts_reset():
+    _ALERTS_STATE["line_count"] = 0
+    _ALERTS_STATE["alerts"].clear()
+
+def _alerts_line(line):
+    _ALERTS_STATE["line_count"] += 1
+    s = line.strip()
+    if not s:
+        return
+    try:
+        _ALERTS_STATE["alerts"].append(json.loads(s))
+    except Exception:
+        pass
+
+_ALERTS_TAILER = _JsonlTailer(_alerts_reset, _alerts_line)
+
+
+_ACTLOG_STATE = deque(maxlen=30)
+
+def _actlog_reset():
+    _ACTLOG_STATE.clear()
+
+def _actlog_line(line):
+    s = line.strip()
+    if not s:
+        return
+    try:
+        _ACTLOG_STATE.append(json.loads(s))
+    except Exception:
+        pass
+
+_ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
+
+
+def alerts_count():
+    return _ALERTS_TAILER.sync(
+        ALERTS_JSONL,
+        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else -1,
+    )
+
+
+def actlog_recent():
+    return _ACTLOG_TAILER.sync(
+        ACTLOG_JSONL,
+        lambda _exists, _ver: list(_ACTLOG_STATE),
+    )
+
+
+DAEMON_NAMES = {
+    "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
+    "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
+    "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
+    "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
+    "ble_poll": "ble_poll.sh",
+}
+DAEMON_SCAN_TTL = 5.0
+_DAEMON_CACHE_LOCK = threading.Lock()
+_DAEMON_CACHE = {"ts": 0.0, "alive": None}
+
+def _scan_daemons():
+    alive = dict((k, 0) for k in DAEMON_NAMES)
+    try:
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                with open("/proc/" + p + "/cmdline", "rb") as f:
+                    c = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+            except Exception:
+                continue
+            for k, v in DAEMON_NAMES.items():
+                if v in c:
+                    alive[k] += 1
+    except Exception:
+        pass
+    return alive
+
+def _get_daemons():
+    now = time.monotonic()
+    with _DAEMON_CACHE_LOCK:
+        if _DAEMON_CACHE["alive"] is not None and (now - _DAEMON_CACHE["ts"]) < DAEMON_SCAN_TTL:
+            return dict(_DAEMON_CACHE["alive"])
+        alive = _scan_daemons()
+        _DAEMON_CACHE["alive"] = alive
+        _DAEMON_CACHE["ts"] = time.monotonic()
+        return dict(alive)
 
 def vault(n=40):
     out = []
     try:
-        c = s2_db()
-        for path, size, sha, ts in c.execute(
-                "select path,size,sha,ts from ring_manifest order by ts desc limit ?", (n,)):
-            out.append({"name": path, "size": size, "sha": sha, "ts": ts})
-        c.close()
+        with contextlib.closing(s2_db()) as c:
+            for path, size, sha, ts in c.execute(
+                    "select path,size,sha,ts from ring_manifest order by ts desc limit ?", (n,)):
+                out.append({"name": path, "size": size, "sha": sha, "ts": ts})
     except Exception:
         pass
     return out
 
+VAULT_VERIFY_CHUNK_SIZE = 65536
+VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
+
+
+def _is_valid_vault_name(name):
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if "\x00" in name or "/" in name or "\\" in name:
+        return False
+    return os.path.basename(name) == name
+
+
 def vault_verify(name, expect):
+    if not _is_valid_vault_name(name):
+        return {"ok": False, "err": "invalid_name", "name": name}
     fp = None
     for d in (RING_DIR, USB_RING):
-        p = os.path.join(d, name)
-        if os.path.exists(p):
-            fp = p; break
-    if not fp: return {"ok": False, "err": "missing", "name": name}
-    blob = open(fp, "rb").read()
-    h = hashlib.sha256(blob).hexdigest()
-    m = hashlib.md5(blob).hexdigest()
+        if not d or not os.path.isdir(d):
+            continue
+        base_real = os.path.realpath(d)
+        cand = os.path.join(base_real, name)
+        if os.path.islink(cand):
+            return {"ok": False, "err": "invalid_path", "name": name}
+        cand_real = os.path.realpath(cand)
+        try:
+            if os.path.commonpath([base_real, cand_real]) != base_real:
+                return {"ok": False, "err": "invalid_path", "name": name}
+        except ValueError:
+            continue
+        if os.path.isfile(cand_real):
+            fp = cand_real
+            break
+    if not fp:
+        return {"ok": False, "err": "missing", "name": name}
+    try:
+        fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return {"ok": False, "err": "invalid_path", "name": name}
+        if e.errno == errno.ENOENT:
+            return {"ok": False, "err": "missing", "name": name}
+        return {"ok": False, "err": "io_error", "name": name}
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            if st.st_size > VAULT_VERIFY_MAX_BYTES:
+                return {"ok": False, "err": "too_large", "name": name}
+            sha256 = hashlib.sha256()
+            md5 = hashlib.md5()
+            total = 0
+            while True:
+                chunk = f.read(VAULT_VERIFY_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > VAULT_VERIFY_MAX_BYTES:
+                    return {"ok": False, "err": "too_large", "name": name}
+                sha256.update(chunk)
+                md5.update(chunk)
+    except OSError:
+        return {"ok": False, "err": "io_error", "name": name}
+    h = sha256.hexdigest()
+    m = md5.hexdigest()
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
 def alerts_export():
-    out = {"alerts": [], "acks": acks_get()}
-    try:
-        for line in open("/data/local/alerts.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: out["alerts"].append(json.loads(line))
-            except Exception: pass
-    except Exception:
-        pass
-    out["sha256"] = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+    alerts, ver = _ALERTS_TAILER.sync(
+        ALERTS_JSONL,
+        lambda _exists, version: (list(_ALERTS_STATE["alerts"]), version),
+    )
+    acks = acks_get()
+    acks_json = json.dumps(acks, sort_keys=True)
+    out = {"alerts": alerts, "acks": acks}
+    with _ALERTS_EXPORT_LOCK:
+        if _ALERTS_EXPORT_CACHE["version"] == ver and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json:
+            sha = _ALERTS_EXPORT_CACHE["sha256"]
+        else:
+            sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+            _ALERTS_EXPORT_CACHE["version"] = ver
+            _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
+            _ALERTS_EXPORT_CACHE["sha256"] = sha
+    out["sha256"] = sha
     return out
 
 def field_prov():
-    d = {"fix_n": 0, "nofix_n": 0, "streak": 0, "last_fix_ts": None}
+    d = _GNSS_TAILER.sync(
+        GNSS_JSONL,
+        lambda _exists, _ver: {
+            "fix_n": _GNSS_STATE["fix_n"],
+            "nofix_n": _GNSS_STATE["nofix_n"],
+            "streak": _GNSS_STATE["streak"],
+            "last_fix_ts": _GNSS_STATE["last_fix_ts"],
+        },
+    )
     try:
-        for line in open("/data/local/gnss.jsonl"):
-            line = line.strip()
-            if not line: continue
-            try: j = json.loads(line)
-            except Exception: continue
-            if j.get("fix"):
-                d["fix_n"] += 1; d["streak"] = 0; d["last_fix_ts"] = j.get("ts")
-            else:
-                d["nofix_n"] += 1; d["streak"] += 1
-    except Exception:
-        pass
-    try: d["ring_n"] = sum(1 for _ in open("/data/local/linux/root/deck/lte/ring_manifest.txt"))
+        with open(RING_MANIFEST) as f:
+            d["ring_n"] = sum(1 for _ in f)
     except Exception:
         try:
-            c = s2_db(); d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
-        except Exception: d["ring_n"] = -1
-    try: d["talk_n"] = len([f for f in os.listdir("/data/local/talk") if f.endswith(".wav")])
-    except Exception: d["talk_n"] = -1
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
-    except Exception: d["alerts_n"] = -1
+            with contextlib.closing(s2_db()) as c:
+                d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
+        except Exception:
+            d["ring_n"] = -1
+    try:
+        d["talk_n"] = len([f for f in os.listdir(TALK_DIR) if f.endswith(".wav")])
+    except Exception:
+        d["talk_n"] = -1
+    d["alerts_n"] = alerts_count()
     return d
 
 def estate():
@@ -316,33 +788,24 @@ def estate():
     except Exception: d["battery_pct"] = -1
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
-    names = {"deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
-             "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
-             "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
-             "talk_ptt": "talk_ptt.py", "watchdog": "deck_watchdog.sh",
-             "ble_poll": "ble_poll.sh"}
-    alive = dict((k, 0) for k in names)
-    for p in os.listdir("/proc"):
-        if not p.isdigit(): continue
-        try:
-            c = open("/proc/" + p + "/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "ignore")
-        except Exception: continue
-        for k, v in names.items():
-            if v in c: alive[k] += 1
+    alive = _get_daemons()
     d["daemons"] = alive
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
-    d["daemons_total"] = len(names)
+    d["daemons_total"] = len(DAEMON_NAMES)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
     except Exception: d["rfdb_bytes"] = -1
     try:
         st = os.statvfs("/data")
         d["data_free_mb"] = (st.f_bavail * st.f_frsize) // 1048576
     except Exception: pass
-    try: d["uptime_s"] = float(open("/proc/uptime").read().split()[0])
+    try:
+        with open("/proc/uptime") as f:
+            d["uptime_s"] = float(f.read().split()[0])
     except Exception: pass
-    try: d["alerts_n"] = sum(1 for _ in open("/data/local/alerts.jsonl"))
-    except Exception: d["alerts_n"] = -1
-    try: d["mac"] = json.loads(open("/data/local/estate_mac.json").read())
+    d["alerts_n"] = alerts_count()
+    try:
+        with open(ESTATE_MAC_FILE) as f:
+            d["mac"] = json.loads(f.read())
     except Exception: d["mac"] = None
     return d
 
@@ -351,10 +814,10 @@ def heat(hours=6, bucket=300):
     t0 = now - hours * 3600
     rows = []
     try:
-        c = s2_db()
-        rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                         "join wifi w on w.bssid = substr(r.key,3) "
-                         "where r.ts > ?", (t0,)).fetchall()
+        with contextlib.closing(s2_db()) as c:
+            rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
+                             "join wifi w on w.bssid = substr(r.key,3) "
+                             "where r.ts > ?", (t0,)).fetchall()
     except Exception:
         rows = []
     chans = sorted(set(r[1] for r in rows if r[1] is not None))
@@ -370,28 +833,27 @@ def heat(hours=6, bucket=300):
 def atlas(n=24):
     out = []
     try:
-        c = s2_db()
-        rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
-                         "order by last desc limit ?", (n,)).fetchall()
-        labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-        hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
-        sight = {}
-        for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
-            sight[mac] = sight.get(mac, 0) + 1
-        for r in rows:
-            b = r[0]
-            out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
-                        "mhz": r[3], "rssi": r[4], "first": r[5], "last": r[6],
-                        "dwell_s": int(r[6] - r[5]), "hist_n": hist.get("w:" + b, 0),
-                        "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, "")})
-        wset = set(r[0] for r in rows)
-        for mac, cnt in sorted(sight.items(), key=lambda kv: -kv[1])[:12]:
-            if mac in wset: continue
-            out.append({"bssid": mac, "oui": mac[:8].upper(), "ssid": "", "chan": None,
-                        "mhz": None, "rssi": None, "first": None, "last": None,
-                        "dwell_s": 0, "hist_n": 0, "sight_n": cnt, "label": "",
-                        "probe_only": 1})
-        c.close()
+        with contextlib.closing(s2_db()) as c:
+            rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
+                             "order by last desc limit ?", (n,)).fetchall()
+            labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
+            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
+            sight = {}
+            for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
+                sight[mac] = sight.get(mac, 0) + 1
+            for r in rows:
+                b = r[0]
+                out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
+                            "mhz": r[3], "rssi": r[4], "first": r[5], "last": r[6],
+                            "dwell_s": int(r[6] - r[5]), "hist_n": hist.get("w:" + b, 0),
+                            "sight_n": sight.get(b, 0), "label": labels.get("w:" + b, "")})
+            wset = set(r[0] for r in rows)
+            for mac, cnt in sorted(sight.items(), key=lambda kv: -kv[1])[:12]:
+                if mac in wset: continue
+                out.append({"bssid": mac, "oui": mac[:8].upper(), "ssid": "", "chan": None,
+                            "mhz": None, "rssi": None, "first": None, "last": None,
+                            "dwell_s": 0, "hist_n": 0, "sight_n": cnt, "label": "",
+                            "probe_only": 1})
     except Exception:
         pass
     return out
@@ -399,60 +861,162 @@ def atlas(n=24):
 def lte_truth(hours=24):
     out = {"hours": hours}
     try:
-        c = s2_db()
-        now = time.time(); t0 = now - hours * 3600
-        rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
-        per = {}
-        sim = None; sim_ts = None
-        for ts, s_, data in rows:
-            if s_: sim = s_; sim_ts = ts
-            try: recs = json.loads(data)
-            except Exception: recs = []
-            for r in recs:
-                k = str(r.get("pci"))
-                e = per.setdefault(k, {"pci": r.get("pci"), "earfcn": r.get("earfcn"), "hits": []})
-                e["hits"].append(ts)
-                if r.get("earfcn"): e["earfcn"] = r.get("earfcn")
-        cells = []
-        for k, e in sorted(per.items(), key=lambda kv: -len(kv[1]["hits"]))[:10]:
-            cells.append({"pci": e["pci"], "earfcn": e["earfcn"], "n": len(e["hits"]),
-                          "first": e["hits"][0], "last": e["hits"][-1]})
-        out["cells"] = cells
-        out["sim"] = sim; out["sim_ts"] = sim_ts
-        mib = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
-        out["mib"] = json.loads(mib[1]) if mib else None
-        out["mib_ts"] = mib[0] if mib else None
-        c.close()
+        with contextlib.closing(s2_db()) as c:
+            now = time.time(); t0 = now - hours * 3600
+            rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
+            per = {}
+            sim = None; sim_ts = None
+            for ts, s_, data in rows:
+                if s_: sim = s_; sim_ts = ts
+                try: recs = json.loads(data)
+                except Exception: recs = []
+                for r in recs:
+                    k = str(r.get("pci"))
+                    e = per.setdefault(k, {"pci": r.get("pci"), "earfcn": r.get("earfcn"), "hits": []})
+                    e["hits"].append(ts)
+                    if r.get("earfcn"): e["earfcn"] = r.get("earfcn")
+            cells = []
+            for k, e in sorted(per.items(), key=lambda kv: -len(kv[1]["hits"]))[:10]:
+                cells.append({"pci": e["pci"], "earfcn": e["earfcn"], "n": len(e["hits"]),
+                              "first": e["hits"][0], "last": e["hits"][-1]})
+            out["cells"] = cells
+            out["sim"] = sim; out["sim_ts"] = sim_ts
+            mib = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
+            out["mib"] = json.loads(mib[1]) if mib else None
+            out["mib_ts"] = mib[0] if mib else None
     except Exception:
         pass
     return out
 
-def telemetry():
-    cur = cpu_snapshot()
-    per = []
-    for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
-        dt = tot - p_tot; di = idle - p_idle
-        n = int(name[3:])
-        per.append({"core": n,
-                    "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
-                    "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
-    PREV["cores"] = cur
-    mem = {}
-    for line in open("/proc/meminfo"):
-        k, v = line.split(":")[0], int(line.split()[1])
-        if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"): mem[k] = v >> 10
+def _empty_telemetry_snapshot():
+    return {
+        "ts": time.time(),
+        "utc": time.strftime("%H:%M:%S", time.gmtime()),
+        "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
+        "cpu": [],
+        "gov": None,
+        "load": None,
+        "mem": {},
+        "zram": None,
+        "thermal": [],
+        "battery": {},
+        "wifi": {},
+        "ips": [],
+        "minfree": None,
+        "nproc": 0,
+        "uptime": None,
+        "sshd": False,
+    }
+
+
+def collect_telemetry_once():
+    global _TELEMETRY_SNAPSHOT
+    with _TELEMETRY_COLLECT_LOCK:
+        cur = cpu_snapshot()
+        per = []
+        for (name, idle, tot), (p_name, p_idle, p_tot) in zip(cur[1:], PREV["cores"][1:]):
+            dt = tot - p_tot; di = idle - p_idle
+            n = int(name[3:])
+            per.append({"core": n,
+                        "load": round(100 * (1 - di / dt), 1) if dt > 0 else 0.0,
+                        "mhz": int(rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_cur_freq", 0)) // 1000})
+        PREV["cores"] = cur
+        mem = {}
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    k, v = line.split(":")[0], int(line.split()[1])
+                    if k in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        mem[k] = v >> 10
+        except Exception:
+            pass
+        try:
+            with open("/proc/uptime") as f:
+                u = float(f.read().split()[0])
+            uptime_str = f"{int(u)//3600}h{int(u)%3600//60}m"
+        except Exception:
+            uptime_str = None
+        try:
+            nproc = len([x for x in os.listdir("/proc") if x.isdigit()])
+        except Exception:
+            nproc = 0
+        snap = {
+            "ts": time.time(),
+            "utc": time.strftime("%H:%M:%S", time.gmtime()),
+            "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
+            "cpu": per,
+            "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
+            "load": rd("/proc/loadavg"),
+            "mem": mem,
+            "zram": zram_stats(),
+            "thermal": thermal_zones(),
+            "battery": battery(),
+            "wifi": wifi(),
+            "ips": ips(),
+            "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
+            "nproc": nproc,
+            "uptime": uptime_str,
+            "sshd": sshd_up(),
+        }
     with LOCK:
-        return {"ts": time.time(), "utc": time.strftime("%H:%M:%S", time.gmtime()),
-                "tz": time.strftime("%H:%M:%S %Z", time.localtime()),
-                "cpu": per, "gov": rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-                "load": rd("/proc/loadavg"),
-                "mem": mem, "zram": zram_stats(), "thermal": thermal_zones(),
-                "battery": battery(), "wifi": wifi(), "ips": ips(),
-                "minfree": rd("/sys/module/lowmemorykiller/parameters/minfree"),
-                "nproc": len([x for x in __import__("os").listdir("/proc") if x.isdigit()]),
-                "uptime": (lambda u: f"{int(u)//3600}h{int(u)%3600//60}m")(float(open("/proc/uptime").read().split()[0])),
-                "sshd": sshd_up(), "hb_ok": STATE["hb_ok"], "hb_ms": STATE["hb_ms"],
-                "events": list(STATE["last_evt"])}
+        _TELEMETRY_SNAPSHOT = snap
+    return snap
+
+
+def _telemetry_is_active(active_window):
+    with LOCK:
+        last_req = _TELEMETRY_LAST_REQUEST_TS
+    if last_req is None:
+        return False
+    return (time.monotonic() - last_req) < active_window
+
+
+def telemetry_loop(interval=TELEMETRY_INTERVAL, stop_event=None, active_window=None):
+    win = TELEMETRY_ACTIVE_WINDOW if active_window is None else active_window
+    wait_slice = min(interval, 0.05) if interval > 0 else 0.05
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        _TELEMETRY_WAKE.clear()
+        if not _telemetry_is_active(win):
+            if stop_event is not None:
+                while not stop_event.is_set():
+                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                        break
+                if stop_event.is_set():
+                    return
+            else:
+                _TELEMETRY_WAKE.wait()
+            continue
+        try:
+            collect_telemetry_once()
+        except Exception:
+            pass
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                return
+        else:
+            time.sleep(interval)
+
+
+def telemetry():
+    global _TELEMETRY_LAST_REQUEST_TS
+    now = time.monotonic()
+    with LOCK:
+        _TELEMETRY_LAST_REQUEST_TS = now
+        snap = _TELEMETRY_SNAPSHOT
+        hb_ok = STATE["hb_ok"]
+        hb_ms = STATE["hb_ms"]
+        events = list(STATE["last_evt"])
+    _TELEMETRY_WAKE.set()
+    if snap is None:
+        out = _empty_telemetry_snapshot()
+    else:
+        out = dict(snap)
+    out["hb_ok"] = hb_ok
+    out["hb_ms"] = hb_ms
+    out["events"] = events
+    return out
 
 def evt(src, msg):
     with LOCK:
@@ -464,9 +1028,14 @@ def heartbeat_loop():
         try:
             s = socket.socket(); s.settimeout(2); t0 = time.time()
             s.connect(HEARTBEAT_TARGET); s.close()
-            STATE["hb_ms"] = round((time.time() - t0) * 1000, 1); STATE["hb_ok"] = True
+            hb_ms = round((time.time() - t0) * 1000, 1)
+            with LOCK:
+                STATE["hb_ms"] = hb_ms
+                STATE["hb_ok"] = True
         except Exception:
-            STATE["hb_ok"] = False; STATE["hb_ms"] = None
+            with LOCK:
+                STATE["hb_ok"] = False
+                STATE["hb_ms"] = None
         time.sleep(10)
 
 def tail_logs():
@@ -478,22 +1047,85 @@ def tail_logs():
         except Exception: pass
     return lines[-60:]
 
+def _readf_allowlist_map(base_dir=None):
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    mapping = {}
+    for name in READF_ALLOWED_FILENAMES:
+        target = os.path.join(root, "edge-core", name)
+        mapping[f"edge-core/{name}"] = target
+        mapping[f"/data/adb/edge-core/{name}"] = target
+    return mapping
+
+
+def _read_allowed_state_file(requested_file, base_dir=None):
+    if not isinstance(requested_file, str):
+        return {"ok": False, "err": "not whitelisted"}
+    root = READF_BASE_DIR if base_dir is None else base_dir
+    target = _readf_allowlist_map(root).get(requested_file)
+    if target is None:
+        return {"ok": False, "err": "not whitelisted"}
+    real_root = os.path.realpath(root)
+    real_base = os.path.realpath(os.path.join(root, "edge-core"))
+    real_target = os.path.realpath(target)
+    try:
+        if (
+            os.path.commonpath([real_root, real_base]) != real_root
+            or os.path.commonpath([real_base, real_target]) != real_base
+            or real_target == real_base
+        ):
+            return {"ok": False, "err": "not whitelisted"}
+    except ValueError:
+        return {"ok": False, "err": "not whitelisted"}
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(target, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "err": "not whitelisted"}
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            raw = fh.read(READF_MAX_BYTES)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return {"ok": False, "err": "not whitelisted"}
+        return {"ok": False, "err": str(e)}
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    text = raw.decode("utf-8", errors="replace")
+    total_len = len(text) if st.st_size <= READF_MAX_BYTES else st.st_size
+    return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        c = wr_db(); c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time())); c.commit()
+        with contextlib.closing(wr_db()) as c:
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            c.commit()
         evt("CTRL", "watch " + p["key"]); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
-        c = wr_db(); c.execute("DELETE FROM watch WHERE key=?", (p["key"],)); c.commit()
+        with contextlib.closing(wr_db()) as c:
+            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            c.commit()
         evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
-        c = wr_db()
-        if p.get("txt"):
-            c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
-        else:
-            c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
-        c.commit(); return {"ok": True}
+        with contextlib.closing(wr_db()) as c:
+            if p.get("txt"):
+                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+            else:
+                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+            c.commit()
+        return {"ok": True}
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
@@ -546,26 +1178,59 @@ def do_action(p, auth_token=None):
     if a == "export":
         try:
             import hashlib, csv as _csv
-            d = "/data/adb/edge-core/export/" + time.strftime("%Y%m%d_%H%M")
-            os.makedirs(d)
-            c = s2_db()
-            man = {}
-            for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+            os.makedirs(EXPORT_DIR, exist_ok=True)
+            base_name = time.strftime("%Y%m%d_%H%M%S")
+            d = None
+            for seq in range(1, 1000):
+                name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
+                cand = os.path.join(EXPORT_DIR, name)
                 try:
-                    cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                    rows = c.execute("select * from %s" % t).fetchall()
-                    fp = os.path.join(d, t + ".csv")
-                    with open(fp, "w") as fh:
-                        w = _csv.writer(fh)
-                        w.writerow(cols)
-                        w.writerows(rows)
-                    man[t] = [len(rows),
-                              hashlib.sha256(open(fp, "rb").read()).hexdigest()[:32]]
-                except Exception:
+                    os.makedirs(cand, exist_ok=False)
+                    d = cand
+                    break
+                except FileExistsError:
+                    continue
+            if d is None:
+                evt("EXPORT", "export failed: could not allocate unique export directory")
+                return {"ok": False, "err": "could not allocate unique export directory"}
+            man = {}
+            errors = {}
+            with contextlib.closing(s2_db()) as c:
+                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                    try:
+                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                        rows = c.execute("select * from %s" % t).fetchall()
+                        fp = os.path.join(d, t + ".csv")
+                        with open(fp, "w", newline="") as fh:
+                            w = _csv.writer(fh)
+                            w.writerow(cols)
+                            w.writerows(rows)
+                        with open(fp, "rb") as fh:
+                            digest = hashlib.sha256(fh.read()).hexdigest()[:32]
+                        man[t] = [len(rows), digest]
+                    except Exception as te:
+                        errors[t] = str(te)
+            man_path = os.path.join(d, "manifest.json")
+            tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+            try:
+                with open(tmp_path, "w") as mf:
+                    json.dump(man, mf)
+                os.replace(tmp_path, man_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
                     pass
-            json.dump(man, open(os.path.join(d, "manifest.json"), "w"))
-            return {"ok": True, "dir": d, "tables": len(man)}
+                raise
+            if errors:
+                err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
+                evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
+            if not man:
+                return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
+            return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
         except Exception as e:
+            evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
@@ -574,7 +1239,7 @@ def do_action(p, auth_token=None):
             src = open(sp).read()
             if "lte_decode" not in src:
                 src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
                         '  echo "lte_decode launched pid=$!"\n}\n')
                 open(sp, "w").write(src)
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
@@ -599,16 +1264,7 @@ def do_action(p, auth_token=None):
         return {"ok": True, "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
-        f = p.get("file", "")
-        ok = ("edge-core/lte_state.json", "edge-core/decoded_cells.json",
-              "edge-core/decode_state.json", "edge-core/watchdog_state.json")
-        if not any(k in f and ".." not in f for k in ok):
-            return {"ok": False, "err": "not whitelisted"}
-        try:
-            d = open("/data/adb/" + f if not f.startswith("/") else f).read()
-            return {"ok": True, "len": len(d), "head": d[:900]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
@@ -620,6 +1276,7 @@ def do_action(p, auth_token=None):
 RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
+EXPORT_DIR = "/data/adb/edge-core/export"
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -627,14 +1284,23 @@ def s2_db():
 def wr_db():
     return sqlite3.connect(RFDB)
 
-def wifi_rows(n=24):
+def wifi_rows(n=24, conn=None):
+    own = conn is None
+    c = conn
     try:
-        c = s2_db()
+        if own:
+            c = s2_db()
         return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
                 for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
                                    "from wifi order by last desc limit ?", (n,))]
     except Exception:
         return []
+    finally:
+        if own and c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 def ring_files():
     out = []
@@ -651,26 +1317,26 @@ def hist_bundle():
     nowS = _t.time()
     out = {"phy": [], "cellcounts": [], "events": []}
     try:
-        c = s2_db()
-        rows = c.execute("select ts,rssi from phy where ts>? order by ts",
-                         (nowS - 86400,)).fetchall()
-        step = max(1, len(rows) // 400)
-        out["phy"] = [[int(a), b] for a, b in rows[::step][-400:]]
-        seen_hours = collections.defaultdict(set)
-        for (ts, sim, data) in c.execute(
-                "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
-            try:
-                lst = json.loads(data)
-            except Exception:
-                continue
-            hb = int(ts // 3600) * 3600
-            for r in lst:
-                seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
-        out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
-        out["events"] = [[str(r[0]), r[2], str(r[3])[:90]]
-                         for r in c.execute(
-                             "select ts,src,kind,data from events where ts>? order by ts",
-                             (nowS - 86400,))][-80:]
+        with contextlib.closing(s2_db()) as c:
+            rows = c.execute("select ts,rssi from phy where ts>? order by ts",
+                             (nowS - 86400,)).fetchall()
+            step = max(1, len(rows) // 400)
+            out["phy"] = [[int(a), b] for a, b in rows[::step][-400:]]
+            seen_hours = collections.defaultdict(set)
+            for (ts, sim, data) in c.execute(
+                    "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
+                try:
+                    lst = json.loads(data)
+                except Exception:
+                    continue
+                hb = int(ts // 3600) * 3600
+                for r in lst:
+                    seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
+            out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
+            out["events"] = [[str(r[0]), r[2], str(r[3])[:90]]
+                             for r in c.execute(
+                                 "select ts,src,kind,data from events where ts>? order by ts",
+                                 (nowS - 86400,))][-80:]
     except Exception:
         pass
     return out
@@ -679,8 +1345,11 @@ def hist_bundle():
 def s2_bundle():
     b = {"ts": time.time()}
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
-        try: b[k] = json.load(open(f))
-        except Exception: b[k] = None
+        try:
+            with open(f) as fh:
+                b[k] = json.load(fh)
+        except Exception:
+            b[k] = None
     # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
     try:
         fresh = [p for p in glob.glob(USB_RING + "/*") if time.time() - os.path.getmtime(p) < 900]
@@ -691,7 +1360,8 @@ def s2_bundle():
         pass
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
-        dec = json.load(open(SENT + "/decoded_cells.json"))
+        with open(SENT + "/decoded_cells.json") as fh:
+            dec = json.load(fh)
         if isinstance(dec, list):
             cur = b.get("state") or {}
             have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
@@ -713,78 +1383,276 @@ def s2_bundle():
     except Exception:
         pass
     try:
-        b["phy"] = json.load(open("/data/adb/edge-core/phy_rssi.json"))
+        with open("/data/adb/edge-core/phy_rssi.json") as fh:
+            b["phy"] = json.load(fh)
     except Exception as e:
         b["phy"] = None
         b["phy_err"] = repr(e)
     try:
-        b["mib"] = json.load(open("/data/adb/edge-core/mib_obs.json"))
+        with open("/data/adb/edge-core/mib_obs.json") as fh:
+            b["mib"] = json.load(fh)
     except Exception:
         b["mib"] = None
     try:
-        b["paging"] = json.load(open("/data/adb/edge-core/paging_obs.json"))
+        with open("/data/adb/edge-core/paging_obs.json") as fh:
+            b["paging"] = json.load(fh)
     except Exception:
         b["paging"] = None
     try:
         b["ha_ts"] = os.path.getmtime("/data/adb/edge-core/ha_ok")
     except Exception:
         b["ha_ts"] = None
-    try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
-        c1 = s2_db()
-        sibs = {}
-        for pci, data in c1.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
-            j = json.loads(data)
-            if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
-                sibs[pci] = j
-        for cc in ((b.get("state") or {}).get("lte_cells") or []):
-            j = sibs.get(cc.get("pci"))
-            if j:
-                cc.update({k: v for k, v in j.items() if v is not None})
-    except Exception:
-        pass
-    b["wifi"] = wifi_rows()
-    b["ring"] = ring_files()
+    c = None
     try:
-        c = s2_db()
-        b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
-        b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
-    except Exception:
-        b["cells_n"] = 0; b["gnss_n"] = 0
+        try:
+            c = s2_db()
+        except Exception:
+            c = None
+        if c is not None:
+            try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
+                sibs = {}
+                for pci, data in c.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
+                    j = json.loads(data)
+                    if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
+                        sibs[pci] = j
+                for cc in ((b.get("state") or {}).get("lte_cells") or []):
+                    j = sibs.get(cc.get("pci"))
+                    if j:
+                        cc.update({k: v for k, v in j.items() if v is not None})
+            except Exception:
+                pass
+            b["wifi"] = wifi_rows(conn=c)
+        else:
+            b["wifi"] = []
+        b["ring"] = ring_files()
+        if c is not None:
+            try:
+                b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
+                b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
+            except Exception:
+                b["cells_n"] = 0; b["gnss_n"] = 0
+        else:
+            b["cells_n"] = 0; b["gnss_n"] = 0
+    finally:
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
     return b
+
+
+S2_CACHE_TTL = 2.0
+WS_POLL_INTERVAL = 2.0
+WS_HEARTBEAT_INTERVAL = 10.0
+_S2_CACHE_LOCK = threading.Lock()
+_S2_CACHE = {
+    "built_at": 0.0,
+    "key": None,
+    "payload_bytes": None,
+    "content_hash": None,
+    "generation": 0,
+    "inflight": {},
+    "refreshing": {},
+}
+
+
+def invalidate_s2_cache():
+    with _S2_CACHE_LOCK:
+        _S2_CACHE["built_at"] = 0.0
+        _S2_CACHE["key"] = None
+        _S2_CACHE["payload_bytes"] = None
+        _S2_CACHE["content_hash"] = None
+        _S2_CACHE["generation"] += 1
+        _S2_CACHE["inflight"].clear()
+        _S2_CACHE["refreshing"].clear()
+
+
+def _format_json_ts(ts_val):
+    if ts_val is None:
+        return b"null"
+    if isinstance(ts_val, bool):
+        return b"true" if ts_val else b"false"
+    if isinstance(ts_val, int):
+        return str(ts_val).encode("ascii")
+    if isinstance(ts_val, float):
+        if math.isfinite(ts_val):
+            return repr(ts_val).encode("ascii")
+        if math.isnan(ts_val):
+            return b"NaN"
+        return b"Infinity" if ts_val > 0 else b"-Infinity"
+    return json.encoder.encode_basestring(str(ts_val)).encode("utf-8")
+
+
+def _serialize_s2_bundle(bundle):
+    has_ts = "ts" in bundle
+    stable = {k: v for k, v in bundle.items() if k != "ts"} if has_ts else bundle
+    stable_bytes = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    content_hash = hashlib.sha256(stable_bytes).hexdigest()
+    if not has_ts:
+        return stable_bytes, content_hash
+    ts_bytes = _format_json_ts(bundle["ts"])
+    if stable_bytes == b"{}":
+        payload_bytes = b'{"ts":' + ts_bytes + b"}"
+    else:
+        payload_bytes = b'{"ts":' + ts_bytes + b"," + stable_bytes[1:]
+    return payload_bytes, content_hash
+
+
+def _s2_content_hash(bundle):
+    _, content_hash = _serialize_s2_bundle(bundle)
+    return content_hash
+
+
+def _build_s2_snapshot():
+    return _serialize_s2_bundle(s2_bundle())
+
+
+def _refresh_s2_snapshot_bg(cache_key, gen, token):
+    try:
+        payload_bytes, content_hash = _build_s2_snapshot()
+    except Exception:
+        LOGGER.exception("Background s2_bundle refresh failed")
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["refreshing"].get(cache_key) is token:
+                del _S2_CACHE["refreshing"][cache_key]
+        return
+    with _S2_CACHE_LOCK:
+        if _S2_CACHE["refreshing"].get(cache_key) is token:
+            del _S2_CACHE["refreshing"][cache_key]
+        if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING) == cache_key:
+            _S2_CACHE["built_at"] = time.monotonic()
+            _S2_CACHE["key"] = cache_key
+            _S2_CACHE["payload_bytes"] = payload_bytes
+            _S2_CACHE["content_hash"] = content_hash
+
+
+def get_s2_snapshot():
+    cache_key = (RFDB, SENT, RING_DIR, USB_RING)
+    flight = None
+    is_leader = False
+    stale_snapshot = None
+    refresh_args = None
+
+    with _S2_CACHE_LOCK:
+        now_mono = time.monotonic()
+        if _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key:
+            stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
+            if (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL:
+                return stale_snapshot
+            if cache_key not in _S2_CACHE["refreshing"]:
+                token = object()
+                _S2_CACHE["refreshing"][cache_key] = token
+                refresh_args = (cache_key, _S2_CACHE["generation"], token)
+        else:
+            flight = _S2_CACHE["inflight"].get(cache_key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": _S2_CACHE["generation"],
+                    "result": None,
+                    "error": None,
+                }
+                _S2_CACHE["inflight"][cache_key] = flight
+                is_leader = True
+
+    if stale_snapshot is not None:
+        if refresh_args is not None:
+            try:
+                t = threading.Thread(
+                    target=_refresh_s2_snapshot_bg,
+                    args=refresh_args,
+                    daemon=True,
+                    name="s2-snapshot-refresh",
+                )
+                t.start()
+            except Exception:
+                with _S2_CACHE_LOCK:
+                    if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                        del _S2_CACHE["refreshing"][cache_key]
+        return stale_snapshot
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        result = _build_s2_snapshot()
+        flight["result"] = result
+        with _S2_CACHE_LOCK:
+            if (
+                _S2_CACHE["generation"] == flight["generation"]
+                and (RFDB, SENT, RING_DIR, USB_RING) == cache_key
+            ):
+                _S2_CACHE["built_at"] = time.monotonic()
+                _S2_CACHE["key"] = cache_key
+                _S2_CACHE["payload_bytes"] = result[0]
+                _S2_CACHE["content_hash"] = result[1]
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        return result
+    except BaseException as exc:
+        flight["error"] = exc
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
 
 def csv_export(table):
     try:
-        c = s2_db()
-        cur = c.execute("select * from %s" % table)
-        cols = [d[0] for d in cur.description]
-        lines = [",".join(cols)]
-        for r in cur:
-            lines.append(",".join(str(x).replace(",", ";") for x in r))
-        return "\n".join(lines)
+        with contextlib.closing(s2_db()) as c:
+            cur = c.execute("select * from %s" % table)
+            cols = [d[0] for d in cur.description]
+            lines = [",".join(cols)]
+            for r in cur:
+                lines.append(",".join(str(x).replace(",", ";") for x in r))
+            return "\n".join(lines)
     except Exception as e:
         return "# export unavailable: %s" % e
 
 def geojson_export():
     try:
-        c = s2_db()
-        feats = []
-        for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
-            feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                          "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
-        return json.dumps({"type": "FeatureCollection", "features": feats,
-                           "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
+        with contextlib.closing(s2_db()) as c:
+            feats = []
+            for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
+                feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                              "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
+            return json.dumps({"type": "FeatureCollection", "features": feats,
+                               "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
     except Exception as e:
         return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
 
 
 
+# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands: (N_Offs_DL, N_DL_high, F_DL_low_MHz)
+_LTE_EARFCN_BANDS = (
+    (600, 1199, 1930.0),      # Band 2  (PCS 1900)
+    (1200, 1949, 1805.0),     # Band 3  (DCS 1800)
+    (1950, 2399, 2110.0),     # Band 4  (AWS-1)
+    (2400, 2649, 869.0),      # Band 5  (CLR 850)
+    (2750, 3449, 2620.0),     # Band 7  (IMT-E 2600)
+    (5010, 5179, 729.0),      # Band 12 (Lower SMH 700)
+    (5180, 5279, 746.0),      # Band 13 (Upper SMH 700)
+    (5730, 5849, 734.0),      # Band 17 (Lower SMH 700 B/C)
+    (8040, 8689, 1930.0),     # Band 25 (Extended PCS 1900)
+    (8690, 9039, 859.0),      # Band 26 (Extended CLR 850)
+    (9770, 9869, 2350.0),     # Band 30 (WCS 2300)
+    (39650, 41589, 2496.0),   # Band 41 (TDD BRS/EBS 2500)
+    (66436, 67335, 2110.0),   # Band 66 (Extended AWS)
+    (68586, 68935, 617.0),    # Band 71 (Digital Dividend 600)
+)
+
+
 def earfcn_mhz(e):
-    if 2000 <= e <= 3419:
-        return 2620.0 + 0.1 * (e - 2000)
-    if 1650 <= e <= 1734:
-        return 1805.0 + 0.1 * (e - 1650)
-    if 9660 <= e <= 9939:
-        return 1930.0 + 0.1 * (e - 9660)
+    if isinstance(e, bool) or not isinstance(e, int):
+        return None
+    for lo, hi, f_low in _LTE_EARFCN_BANDS:
+        if lo <= e <= hi:
+            return round(f_low + 0.1 * (e - lo), 1)
     return None
 
 def mib_fp(mib):
@@ -795,122 +1663,131 @@ def mib_fp(mib):
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
-    c = s2_db()
-    per = {}
-    for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
-        d = per.setdefault(key, [])
-        d.append((ts, v))
-    names = {}
-    try:
-        for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-            names["w:" + b] = nm or "<hidden>"
-    except Exception:
-        pass
-    out = {"now": now, "contacts": {}}
-    for key, pts in per.items():
-        n = len(pts)
-        if n < 5:
-            continue
-        pts.sort()
-        last = pts[-1][0]
-        sx = sy = sxx = sxy = 0.0
-        m60 = 0
-        for ts, v in pts:
-            if ts >= now - 3600:
-                x = (ts - now) / 3600.0
-                sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
-        slope = 0.0
-        if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
-            slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
-        ci = max(range(n), key=lambda i: pts[i][1])
-        out["contacts"][key] = {
-            "n": n, "last_ago": int(now - last),
-            "slope": round(slope, 2),
-            "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
-            "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
-            "label": names.get(key, key[:16]),
-        }
-    arr = []
-    for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
-        if mn and now - mn < 900 and key in out["contacts"]:
-            arr.append(key)
-    out["arrivals"] = arr[:50]
-    out["approaching"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
-        key=lambda k: -out["contacts"][k]["slope"])[:50]
-    out["receding"] = sorted(
-        [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
-        key=lambda k: out["contacts"][k]["slope"])[:50]
-    return out
+    with contextlib.closing(s2_db()) as c:
+        per = {}
+        for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+            d = per.setdefault(key, [])
+            d.append((ts, v))
+        names = {}
+        try:
+            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
+                names["w:" + b] = nm or "<hidden>"
+        except Exception:
+            pass
+        notes = {}
+        try:
+            for k, t in c.execute("SELECT key, txt FROM notes"):
+                notes[k] = (t or "").strip()
+        except Exception:
+            pass
+        out = {"now": now, "contacts": {}}
+        for key, pts in per.items():
+            n = len(pts)
+            if n < 5:
+                continue
+            pts.sort()
+            last = pts[-1][0]
+            sx = sy = sxx = sxy = 0.0
+            m60 = 0
+            for ts, v in pts:
+                if ts >= now - 3600:
+                    x = (ts - now) / 3600.0
+                    sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
+            slope = 0.0
+            if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
+                slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
+            ci = max(range(n), key=lambda i: pts[i][1])
+            note = notes.get(key, "")
+            out["contacts"][key] = {
+                "n": n, "last_ago": int(now - last),
+                "slope": round(slope, 2),
+                "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
+                "note": note,
+                "labeled": bool(note),
+                "label": note or names.get(key, key[:16]),
+            }
+        arr = []
+        for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
+            if mn and now - mn < 900 and key in out["contacts"]:
+                arr.append(key)
+        out["arrivals"] = arr[:50]
+        out["approaching"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
+            key=lambda k: -out["contacts"][k]["slope"])[:50]
+        out["receding"] = sorted(
+            [k for k, d in out["contacts"].items() if d["slope"] <= -0.4],
+            key=lambda k: out["contacts"][k]["slope"])[:50]
+        return out
 
 def field_bundle():
     import time as _t
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
-    c = s2_db()
     mhz_map = {}
     labels = {}
-    for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-        if mhz:
-            mhz_map["w:" + b] = float(mhz)
-            labels["w:" + b] = ssid or b
     rows = {}
-    for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-        mi = int((ts - t0) // 60)
-        if 0 <= mi < mins:
-            d = rows.setdefault(k, {})
-            cur = d.get(mi)
-            if cur is None or v > cur:
-                d[mi] = v
     evts = []
     prev_fp = {}
-    for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-        try:
-            arr = json.loads(data)
-        except Exception:
-            continue
-        for cell in arr:
-            pci = cell.get("pci")
-            e = cell.get("earfcn")
-            if pci is None or e is None:
-                continue
-            mhz = earfcn_mhz(e)
-            if mhz is None:
-                continue
-            k = "L:%s:%s" % (pci, e)
-            mhz_map[k] = mhz
-            labels.setdefault(k, "PCI " + str(pci))
+    import re as _re
+    with contextlib.closing(s2_db()) as c:
+        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+            if mhz:
+                mhz_map["w:" + b] = float(mhz)
+                labels["w:" + b] = ssid or b
+        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
-                rows.setdefault(k, {})[mi] = -45
-            fp = mib_fp(cell.get("mib"))
-            if fp:
-                if k in prev_fp and prev_fp[k] != fp:
-                    evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
-                prev_fp[k] = fp
-    import re as _re
-    for ts, kind, data in c.execute(
-            "select ts,kind,data from events where ts>=? and kind in "
-            "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-        mhz = None
-        if data:
-            m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
-            if m:
-                mhz = mhz_map.get("w:" + m.group(0).lower())
+                d = rows.setdefault(k, {})
+                cur = d.get(mi)
+                if cur is None or v > cur:
+                    d[mi] = v
+        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+            try:
+                arr = json.loads(data)
+            except Exception:
+                continue
+            for cell in arr:
+                pci = cell.get("pci")
+                e = cell.get("earfcn")
+                if pci is None or e is None:
+                    continue
+                mhz = earfcn_mhz(e)
+                if mhz is None:
+                    continue
+                k = "L:%s:%s" % (pci, e)
+                mhz_map[k] = mhz
+                labels.setdefault(k, "PCI " + str(pci))
+                mi = int((ts - t0) // 60)
+                if 0 <= mi < mins:
+                    rows.setdefault(k, {})[mi] = -45
+                fp = mib_fp(cell.get("mib"))
+                if fp:
+                    if k in prev_fp and prev_fp[k] != fp:
+                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
+                    prev_fp[k] = fp
+        for ts, kind, data in c.execute(
+                "select ts,kind,data from events where ts>=? and kind in "
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+            mhz = None
+            if data:
+                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                if m:
+                    mhz = mhz_map.get("w:" + m.group(0).lower())
+                if mhz is None:
+                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    if m2:
+                        mhz = earfcn_mhz(int(m2.group(1)))
             if mhz is None:
-                m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
-                if m2:
-                    mhz = earfcn_mhz(int(m2.group(1)))
-        if mhz is None:
-            continue
-        evts.append({"t": ts, "mhz": mhz, "rule": kind})
-    watch = [r[0] for r in c.execute("select key from watch")]
+                continue
+            evts.append({"t": ts, "mhz": mhz, "rule": kind})
+        watch = [r[0] for r in c.execute("select key from watch")]
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(122, int(d[m]) + 140))) if m in d else "." for m in range(mins))
+        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
         keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
                          "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
     evts.sort(key=lambda x: x["t"])
@@ -928,16 +1805,16 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
-    def _is_ha_authorized(self):
-        peer = self.client_address[0] if self.client_address else ""
-        if _is_loopback(peer):
+    def _is_ha_authorized(self, authed_tok=None):
+        if self._client_is_loopback():
             return True
         expected = os.environ.get("DECK_KIOSK_TOKEN", "").strip()
         if expected:
             presented = (self.headers.get("X-Deck-Kiosk-Token") or "").strip()
-            if presented and hmac.compare_digest(presented, expected):
-                return True
-        return False
+            return bool(presented and hmac.compare_digest(presented, expected))
+        if authed_tok is not None:
+            return bool(verify_auth_token(authed_tok))
+        return bool(self._extract_auth_token(allow_query_token=False))
 
     def _client_is_loopback(self):
         try:
@@ -1078,24 +1955,48 @@ class H(BaseHTTPRequestHandler):
             or path_only.startswith("/map/")
             or path_only.startswith("/ham/")
         )
-    def ha_proxy(self, body=None):
+    def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
-        if not self._is_ha_authorized():
+        if not self._is_ha_authorized(authed_tok=authed_tok):
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
             return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        url = HA_URL + self.path[4:]
+        parsed = urlparse(self.path)
+        ha_path = parsed.path[4:]
+        qs = parse_qs(parsed.query)
+        is_map_scope = (
+            self.command == "GET"
+            and ha_path == "/api/states"
+            and "map" in qs.get("scope", [])
+        )
+        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
-                self._send(r.status, r.read(), r.headers.get("Content-Type", "application/json"))
+                raw = r.read()
+                ctype = r.headers.get("Content-Type", "application/json")
+                if is_map_scope and r.status == 200:
+                    try:
+                        data = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        data = None
+                    if isinstance(data, list):
+                        projected = project_map_states(data)
+                        payload, etag = serialize_map_states(projected)
+                        inm = self.headers.get("If-None-Match")
+                        if _etag_matches(inm, etag):
+                            self._send(304, b"", ctype, extra_headers={"ETag": etag})
+                            return
+                        self._send(200, payload, "application/json", extra_headers={"ETag": etag})
+                        return
+                self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
         except Exception as e:
@@ -1116,46 +2017,77 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
         self.wfile.flush()
         sock = self.connection
+        last_hash = None
+        last_sent_at = 0.0
         while True:
+            now_mono = time.monotonic()
+            msg = None
             try:
-                msg = json.dumps(s2_bundle()).encode()
+                payload_bytes, content_hash = get_s2_snapshot()
+                if content_hash != last_hash:
+                    msg = payload_bytes
+                    last_hash = content_hash
+                    last_sent_at = now_mono
+                elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
+                    msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
+                    last_sent_at = now_mono
             except Exception:
                 msg = b"{}"
-            n = len(msg)
-            if n < 126: hdr = b"\x81" + bytes([n])
-            elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-            else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
-            try:
-                sock.sendall(hdr + msg)
-            except Exception:
-                return
-            r, _, _ = select.select([sock], [], [], 2.0)
+                last_sent_at = now_mono
+            if msg is not None:
+                n = len(msg)
+                if n < 126: hdr = b"\x81" + bytes([n])
+                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                try:
+                    sock.sendall(hdr + msg)
+                except Exception:
+                    return
+            r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
             if r:
                 try:
                     data = sock.recv(1024)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and (data[1] & 0x0f) == 8):
+                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
                     return
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
-        self.send_response(code); self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
+        self.send_response(code)
+        if code != 304:
+            self.send_header("Content-Type", ctype)
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
+        if code == 304:
+            self.end_headers()
+            return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_json_error(self, code, message, key="error"):
+        self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
         import mimetypes
         if not os.path.isfile(fp):
             self._send(404, b'not found', 'text/plain'); return
-        sz = os.path.getsize(fp)
+        st = os.stat(fp)
+        sz = st.st_size
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
+        if not rng and self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', 'public, max-age=86400')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            return
         start, end = 0, sz - 1
         status = 200
         if rng and rng.startswith('bytes='):
@@ -1173,8 +2105,10 @@ class H(BaseHTTPRequestHandler):
         length = max(0, end - start + 1)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('ETag', etag)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=3600')
+        self.send_header('Cache-Control', 'public, max-age=86400')
         if status == 206:
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
@@ -1194,22 +2128,49 @@ class H(BaseHTTPRequestHandler):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         ap = os.path.join(adir, 'active.json')
-        default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.png','source':'local'}
+        default = {'id':'default','name':'RECON01','video':'/assets/operator_splash.mp4','portrait':'/assets/operator_hud.webp','source':'local'}
         try:
-            d = json.loads(open(ap).read())
-            default.update(d)
+            with open(ap, 'r', encoding='utf-8') as af:
+                d = json.loads(af.read())
+            if not isinstance(d, dict):
+                return default
+            merged = dict(default)
+            merged.update(d)
+            portrait = merged.get('portrait')
+            if isinstance(portrait, str):
+                p_path, _, p_qs = portrait.partition('?')
+                if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
+                    old_fn = os.path.basename(p_path)
+                    new_fn = os.path.splitext(old_fn)[0] + '.webp'
+                    if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
+                        merged['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
+            merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
+            merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
+            if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
+                return default
+            if not isinstance(merged.get('name'), str) or not merged['name'].strip():
+                merged['name'] = default['name']
+            return merged
         except Exception:
-            pass
-        return default
+            return default
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         items = []
         for fn in sorted(os.listdir(adir)):
-            if fn.lower().endswith(('.png','.jpg','.jpeg','.webp')):
-                items.append({'name': os.path.splitext(fn)[0].upper(), 'portrait': '/assets/' + fn, 'video': '/assets/operator_splash.mp4' if fn == 'operator_hud.png' else ''})
+            if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
+                items.append({
+                    'name': os.path.splitext(fn)[0].upper(),
+                    'portrait': '/assets/' + fn,
+                    'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else '',
+                    'source': 'grok' if fn.lower().startswith('grok_') else 'local',
+                })
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        grok_ready = bool(os.environ.get('XAI_API_KEY') or (os.path.isfile(key_file) and open(key_file).read().strip()))
+        key_text = ''
+        if os.path.isfile(key_file):
+            with open(key_file, 'r', encoding='utf-8') as kf:
+                key_text = kf.read().strip()
+        grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
@@ -1271,33 +2232,40 @@ class H(BaseHTTPRequestHandler):
         with open(fp, 'wb') as out:
             out.write(raw)
         active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        with open(os.path.join(adir, 'active.json'), 'w') as af:
-            af.write(json.dumps(active))
+        _write_op_active(adir, active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
-        if not self._check_host():
+        if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
+            if not self._check_origin_and_host():
+                return
+        elif not self._check_host():
             return
         if path_only == "/ws":
             self._ws()
             return
+        is_loopback_map_doc = path_only in ("/map", "/map/") and self._client_is_loopback()
         authed_tok = None
         if self._is_protected_path(path_only):
-            authed_tok = self._require_auth(allow_query_token=False)
-            if not authed_tok:
-                return
+            if is_loopback_map_doc:
+                authed_tok = self._extract_auth_token(allow_query_token=False) or get_active_auth_token()
+                if not authed_tok:
+                    self._send(
+                        401,
+                        json.dumps({"ok": False, "err": "unauthorized"}),
+                        extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                    )
+                    return
+            else:
+                authed_tok = self._require_auth(allow_query_token=False)
+                if not authed_tok:
+                    return
         try:
-            _ua = self.headers.get("User-Agent", "") or ""
-            if "wv" in _ua or "deckkiosk" in _ua:
+            ua = self.headers.get("User-Agent", "") or ""
+            if "wv" in ua or "deckkiosk" in ua:
                 LAST_KIOSK_TS[0] = time.time()
         except Exception:
             pass
-        ua = self.headers.get("User-Agent", "")
-        if ua and ua not in dict(STATE.get("_uas", {})):
-            STATE.setdefault("_uas", {})[ua] = 1
-            print("WEBVIEW-UA:", ua, flush=True)
-        if "wv" in (ua or "") or "deckkiosk" in (ua or ""):
-            LAST_KIOSK_TS[0] = time.time()
         if path_only in ("/", "/index.html"):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
@@ -1318,7 +2286,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             self.send_response(302)
@@ -1346,16 +2314,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/alerts_export":
             self._send(200, json.dumps(alerts_export()))
         elif path_only == "/api/actlog":
-            out = []
-            try:
-                for line in open("/data/local/actlog.jsonl"):
-                    line = line.strip()
-                    if line:
-                        try: out.append(json.loads(line))
-                        except Exception: pass
-            except Exception:
-                pass
-            self._send(200, json.dumps(out[-30:]))
+            self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
             self._send(200, json.dumps(field_prov()))
         elif path_only.startswith("/ring/"):
@@ -1379,30 +2338,39 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/fonts/"):
             name = os.path.basename(path_only)
             try:
-                self._send(200, open(f"{DECK_DIR}/fonts/{name}", "rb").read(), "font/woff2")
+                self._send(
+                    200,
+                    open(f"{DECK_DIR}/fonts/{name}", "rb").read(),
+                    "font/woff2",
+                    extra_headers={"Cache-Control": "public, max-age=86400, immutable"},
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
             try:
-                self._send(200, json.dumps(s2_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+                payload_bytes, _ = get_s2_snapshot()
+                self._send(200, payload_bytes)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/exports":
             try:
-                base = "/data/adb/edge-core/export"
+                base = EXPORT_DIR
                 out = []
                 for d in sorted(os.listdir(base), reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
                     try:
-                        m = json.load(open(os.path.join(base, d, "manifest.json")))
+                        with open(os.path.join(base, d, "manifest.json")) as mf:
+                            m = json.load(mf)
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
                 self._send(200, json.dumps({"exports": out[:20]}))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/exportfile"):
             try:
                 q = parse_qs(urlparse(self.path).query)
@@ -1413,8 +2381,9 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = "/data/adb/edge-core/export/%s/%s.csv" % (d, t)
-                self._send(200, open(fp, "rb").read(), "text/csv; charset=utf-8")
+                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+                with open(fp, "rb") as fh:
+                    self._send(200, fh.read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
@@ -1424,24 +2393,27 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
             try:
                 self._send(200, json.dumps(insights_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
-            except Exception as e:
-                self._send(200, '{"error": "%s"}' % e)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/logs":
             self._send(200, json.dumps({"lines": tail_logs()}))
         elif path_only.startswith("/map/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
@@ -1462,32 +2434,32 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy()
+            self.ha_proxy(authed_tok=authed_tok)
         else: self._send(404, b"{}")
     def contact_api(self):
         import urllib.parse
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         key = (q.get("key") or [""])[0]
         if not key:
-            self._send(400, '{"err":"key"}'); return
-        c = s2_db()
+            self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        if key.startswith("w:"):
-            r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
-            if r:
-                out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-            out["hist"].append([round(ts), v])
-        n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-        if n: out["note"] = n[0]
-        if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-        days = set()
-        for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-            days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-        out["active_days_7d"] = len(days)
+        with contextlib.closing(s2_db()) as c:
+            if key.startswith("w:"):
+                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                if r:
+                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                out["hist"].append([round(ts), v])
+            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+            if n: out["note"] = n[0]
+            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+            days = set()
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+            out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -1497,24 +2469,24 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        c = s2_db()
         t0 = time.time() - mins * 60
-        keys = [r[0] for r in c.execute(
-            "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
         out = {}
-        for k in keys:
-            out[k] = [[round(ts), v] for ts, v in c.execute(
-                "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
+        with contextlib.closing(s2_db()) as c:
+            keys = [r[0] for r in c.execute(
+                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
+            for k in keys:
+                out[k] = [[round(ts), v] for ts, v in c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
         self._send(200, json.dumps(out))
 
     def meta_api(self):
-        c = s2_db()
-        watch = [r[0] for r in c.execute("SELECT key FROM watch")]
-        occ = {}
-        for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
-            occ[b] = nn
-        pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-        hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+        with contextlib.closing(s2_db()) as c:
+            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+            occ = {}
+            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+                occ[b] = nn
+            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
+            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
     def _handle_auth_login(self):
@@ -1561,23 +2533,36 @@ class H(BaseHTTPRequestHandler):
             return
         n = int(self.headers.get("Content-Length", 0))
         if path_only.startswith("/ham/"):
-            if not self._is_ha_authorized():
+            if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy(body=self.rfile.read(n) if n else None)
+            self.ha_proxy(body=self.rfile.read(n) if n else None, authed_tok=authed_tok)
             return
         if path_only == '/api/operator/select':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    raise ValueError('invalid payload')
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
-                if 'portrait' in p: cur['portrait'] = p['portrait']
-                if 'video' in p: cur['video'] = p['video']
-                if 'name' in p: cur['name'] = p['name']
-                cur['source'] = p.get('source', 'local')
-                with open(os.path.join(adir, 'active.json'), 'w') as af:
-                    af.write(json.dumps(cur))
+                if 'portrait' in p:
+                    cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
+                else:
+                    cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
+                if 'video' in p:
+                    cur['video'] = _validate_op_asset(p['video'], 'video', adir)
+                else:
+                    cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
+                if 'name' in p:
+                    if not isinstance(p['name'], str) or not p['name'].strip():
+                        raise ValueError('invalid name')
+                    cur['name'] = p['name']
+                src = p.get('source', 'local')
+                if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
+                    raise ValueError('invalid source')
+                cur['source'] = src
+                _write_op_active(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
@@ -1590,22 +2575,56 @@ class H(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
         if path_only == '/api/ack':
+            if n < 0:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                return
+            if n > ACKS_MAX_BODY_BYTES:
+                self._send(413, json.dumps({'ok': False, 'err': 'payload_too_large'}))
+                return
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
-                aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
-                d = acks_get()
-                d[aid] = st
-                tmp = ACKS_FILE + '.tmp'
-                with open(tmp, 'w') as af: af.write(json.dumps(d))
-                os.replace(tmp, ACKS_FILE)
+                raw = self.rfile.read(n) if n else b'{}'
+                p = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_json'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                return
+            aid = p.get('id')
+            if not isinstance(aid, str) or not aid.strip() or len(aid) > ACKS_MAX_ID_LEN:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_id'}))
+                return
+            st = p.get('state', 'ACK')
+            if not isinstance(st, str) or st not in ACKS_ALLOWED_STATES:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_state'}))
+                return
+            try:
+                d = acks_set(aid, st)
                 self._send(200, json.dumps({'ok': True, 'acks': d}))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except ValueError as e:
+                if str(e) == 'ack_limit_exceeded':
+                    self._send(400, json.dumps({'ok': False, 'err': 'ack_limit_exceeded'}))
+                else:
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+            except Exception:
+                LOGGER.exception("POST /api/ack failed")
+                self._send(500, json.dumps({'ok': False, 'err': 'ack_write_failed'}))
             return
         if path_only == '/api/verify':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
-                self._send(200, json.dumps(vault_verify(str(p.get('name', '')), str(p.get('sha', '')))))
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                    return
+                res = vault_verify(p.get('name', ''), '' if p.get('sha') is None else str(p.get('sha')))
+                err = res.get('err')
+                if err in ('invalid_name', 'invalid_path'):
+                    status = 400
+                elif err == 'too_large':
+                    status = 413
+                else:
+                    status = 200
+                self._send(status, json.dumps(res))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
@@ -1613,7 +2632,7 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open("/data/local/actlog.jsonl", "a") as af:
+                with open(ACTLOG_JSONL, "a") as af:
                     af.write(json.dumps({"ts": time.time(),
                                          "action": p.get("action"),
                                          "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
@@ -1668,6 +2687,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    threading.Thread(target=telemetry_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
