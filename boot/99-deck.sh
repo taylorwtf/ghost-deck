@@ -663,6 +663,15 @@ prep() {
     mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
   fi
 
+  # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
+  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
+    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
+    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
+    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
+    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
+    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  fi
+
   MOUNT_ERR=""
   return 0
 }
