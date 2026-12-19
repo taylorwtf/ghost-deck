@@ -37,10 +37,10 @@ def _func_accepts_sub_id(func):
         params = signature(func).parameters
     except (TypeError, ValueError):
         return False
-    if 'sub_id' in params:
-        return True
-    return any(
-        param.kind == Parameter.VAR_KEYWORD for param in params.values()
+    sub_id_param = params.get('sub_id')
+    return (
+        sub_id_param is not None
+        and sub_id_param.kind != Parameter.POSITIONAL_ONLY
     )
 
 
