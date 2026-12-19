@@ -181,6 +181,22 @@ else
 fi
 chmod 700 "$GW_PARENT"
 
+# Verify optional 6th [target_file] argument writes to custom path without touching BOOT_HEALTH_FILE
+BOOT_HEALTH_FILE="$BH_DIR/boot-health.state"
+ALT_HEALTH_FILE="$BH_DIR/stage2-health.state"
+if write_boot_health "stage2_complete" "HEALTHY" 0 "none" "$CURRENT_UID" "$ALT_HEALTH_FILE"; then
+  pass "write_boot_health accepts optional target_file argument"
+else
+  fail "write_boot_health accepts optional target_file argument" "returned non-zero: $TRUST_ERR"
+fi
+assert_eq "target_file records stage2_complete phase" "stage2_complete" "$(get_health_field "$ALT_HEALTH_FILE" phase)"
+assert_eq "BOOT_HEALTH_FILE remains untouched when target_file is supplied" "stage1_prep" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+if write_boot_health "stage2_complete" "HEALTHY" 0 "none" "$CURRENT_UID" ""; then
+  fail "write_boot_health fails closed when explicit target_file is empty" "returned 0"
+else
+  pass "write_boot_health fails closed when explicit target_file is empty"
+fi
+
 # ==============================================================================
 # Helper to set up isolated mock environment for main_loop() and stage2 tests
 # ==============================================================================
@@ -198,6 +214,7 @@ setup_case() {
   KMSG="$CASE_DIR/kmsg"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
   BOOT_HEALTH_FILE="$EDGE_CORE_DIR/boot-health.state"
+  STAGE2_HEALTH_FILE="$EDGE_CORE_DIR/stage2-health.state"
   BOOT_HEALTH_EXPECTED_UID=0
   BCB_HELPER="$CASE_DIR/missing_bcb.sh"
   PIL_STATUS_FILE="$CASE_DIR/missing_pil"
@@ -218,8 +235,8 @@ setup_case() {
   mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR"
   chmod 755 "$CH" "$CH/root"
   chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR" "$LOG_DIR"
-  printf '#!/bin/sh\necho watchdog\n' > "$DECK_DIR/deck_watchdog.sh"
-  chmod 700 "$DECK_DIR/deck_watchdog.sh"
+  printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
+  chmod 700 "$DECK_DIR/deck_supervisor.py"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
@@ -350,7 +367,7 @@ assert_contains "prep() failure records mount error reason" "failed to mount" "$
 teardown_case
 
 # ==============================================================================
-# 4. 99-deck.sh: immediate deck_watchdog.sh exit detected -> DEGRADED / HUNG
+# 4. 99-deck.sh: immediate deck_supervisor.py exit detected -> DEGRADED / HUNG
 # ==============================================================================
 setup_case "watchdog_immediate_exit"
 cat > "$PROC_MOUNTS" <<EOF
@@ -359,12 +376,12 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# sshd is running, deck_watchdog.sh is NEVER running (exits immediately after launch)
+# sshd is running, deck_supervisor.py is NEVER running (exits immediately after launch)
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
   *"sshd -p 2222"*) exit 0 ;;
-  *deck_watchdog.sh*) exit 1 ;;
+  *deck_supervisor.py*) exit 1 ;;
 esac
 exit 1
 EOF
@@ -379,11 +396,11 @@ BOOT_MAX_LOOPS=3
 main_loop 2>/dev/null
 
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
-assert_eq "immediate deck_watchdog.sh exit backs off (2 4 8)" "2 4 8" "$SLEEP_SEQ"
-assert_eq "deck_watchdog.sh immediate exit phase is stage1_watchdog" "stage1_watchdog" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
-assert_eq "deck_watchdog.sh immediate exit reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
-assert_eq "deck_watchdog.sh immediate exit records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
-assert_contains "deck_watchdog.sh immediate exit records reason" "deck_watchdog.sh exited immediately" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+assert_eq "immediate deck_supervisor.py exit backs off (2 4 8)" "2 4 8" "$SLEEP_SEQ"
+assert_eq "deck_supervisor.py immediate exit phase is stage1_watchdog" "stage1_watchdog" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "deck_supervisor.py immediate exit reaches HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "deck_supervisor.py immediate exit records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_contains "deck_supervisor.py immediate exit records reason" "deck_supervisor.py exited immediately" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
 teardown_case
 
 # ==============================================================================
@@ -396,11 +413,11 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# deck_watchdog.sh is running, sshd exits immediately after launch
+# deck_supervisor.py is running, sshd exits immediately after launch
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
-  *deck_watchdog.sh*) exit 0 ;;
+  *deck_supervisor.py*) exit 0 ;;
   *"sshd -p 2222"*) exit 1 ;;
 esac
 exit 1
@@ -452,7 +469,7 @@ cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
-  *deck_watchdog.sh*) : > "$STATE_DIR/wd_up" ;;
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
   *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
 esac
 exit 0
@@ -462,7 +479,7 @@ chmod 755 "$MOCK_BIN/chroot"
 cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
-  *deck_watchdog.sh*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
   *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1
@@ -587,10 +604,10 @@ S2_RC=$?
 assert_eq "stage2 :8400 exhaustion exits 1" "1" "$S2_RC"
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
 assert_eq "stage2 :8400 exhaustion runs bounded outer retry cycles with capped backoff" "1 1 5 1 1 8 1 1" "$SLEEP_SEQ"
-assert_eq "stage2 exhaustion health phase is stage2_wait_8400" "stage2_wait_8400" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
-assert_eq "stage2 exhaustion health status is DEGRADED" "DEGRADED" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
-assert_eq "stage2 exhaustion records consecutive_failures=3" "3" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
-assert_contains "stage2 exhaustion records :8400 timeout reason" "timed out waiting for :8400" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
+assert_eq "stage2 exhaustion health phase is stage2_wait_8400" "stage2_wait_8400" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "stage2 exhaustion health status is DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "stage2 exhaustion records consecutive_failures=3" "3" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "stage2 exhaustion records :8400 timeout reason" "timed out waiting for :8400" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
 assert_eq "stage2 exhaustion invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
 assert_eq "stage2 exhaustion invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 teardown_case
@@ -638,20 +655,20 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 
 assert_eq "stage2 recovers on outer cycle 2 and exits 0" "0" "$S2_RC"
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
 assert_eq "stage2 recovery slept cycle 1 attempts + backoff (1 1 5)" "1 1 5" "$SLEEP_SEQ"
-assert_eq "stage2 recovery writes phase=stage2_complete" "stage2_complete" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
-assert_eq "stage2 recovery writes status=HEALTHY" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
-assert_eq "stage2 recovery resets consecutive_failures=0" "0" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+assert_eq "stage2 recovery writes phase=stage2_complete" "stage2_complete" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "stage2 recovery writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "stage2 recovery resets consecutive_failures=0" "0" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
 teardown_case
 
 # ==============================================================================
-# 9. stage2-service.sh: pgrep -f deck_supervisor.py skips already-running instance
+# 9. stage2-service.sh: never launches duplicate deck_supervisor.py
 # ==============================================================================
-setup_stage2_case "stage2_supervisor_pgrep_guard"
+setup_stage2_case "stage2_supervisor_single_launcher"
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
@@ -686,13 +703,300 @@ wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 
 assert_eq "stage2 with running deck_supervisor.py exits 0" "0" "$S2_RC"
-assert_contains "stage2 logs deck_supervisor already up" "deck_supervisor already up" "$S2_OUT"
 assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches missing rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches missing launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 teardown_case
+
+# ==============================================================================
+# 10. Cross-stage write isolation (Stage 1 <-> Stage 2)
+# ==============================================================================
+# 10a. Stage 1 recovery after Stage 2 DEGRADED leaves stage2-health.state intact
+setup_stage2_case "cross_stage1_recovery_preserves_stage2"
+write_boot_health "stage2_daemons" "DEGRADED" 2 "REFUSED stage2 daemons: rf_watchdog,launch_keep.sh" 0 "$STAGE2_HEALTH_FILE"
+
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+case "\$*" in
+  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+cat > "$MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+
+assert_eq "Stage 1 recovery writes HEALTHY to boot-health.state" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "Stage 1 recovery leaves stage2-health.state status DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "Stage 1 recovery leaves stage2-health.state phase stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "Stage 1 recovery leaves stage2-health.state consecutive_failures=2" "2" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+teardown_case
+
+# 10b. Stage 2 completion after Stage 1 HUNG leaves boot-health.state intact
+setup_stage2_case "cross_stage2_complete_preserves_stage1"
+write_boot_health "stage1_chroot" "HUNG" 6 "directory chroot is a symlink" 0 "$BOOT_HEALTH_FILE"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  BOOT_HEALTH_FILE="$BOOT_HEALTH_FILE" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+
+assert_eq "Stage 2 completion exits 0" "0" "$S2_RC"
+assert_eq "Stage 2 completion writes HEALTHY to stage2-health.state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "Stage 2 completion leaves boot-health.state status HUNG" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+assert_eq "Stage 2 completion leaves boot-health.state phase stage1_chroot" "stage1_chroot" "$(get_health_field "$BOOT_HEALTH_FILE" phase)"
+assert_eq "Stage 2 completion leaves boot-health.state consecutive_failures=6" "6" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
+teardown_case
+
+# ==============================================================================
+# 11. stage2-service.sh: refused daemon launches report DEGRADED
+# ==============================================================================
+# 11a. Single refused daemon (rf_watchdog)
+setup_stage2_case "stage2_refuse_single_daemon"
+rm -f "$DECK_DIR/rf_watchdog.py"
+printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
+ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+
+assert_eq "single refused daemon writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "single refused daemon writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "single refused daemon records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "single refused daemon records rf_watchdog in last_error" "rf_watchdog" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
+teardown_case
+
+# 11b. All 6 Stage 2 launches refused
+setup_stage2_case "stage2_refuse_all_daemons"
+chmod 777 \
+  "$DECK_DIR/lte/lte_watch.py" \
+  "$DECK_DIR/rf_collector.py" \
+  "$DECK_DIR/rf_watchdog.py" \
+  "$DECK_DIR/usb_pull.py" \
+  "$DECK_DIR/lte_decode.py" \
+  "$DECK_DIR/launch_keep.sh"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+
+S2_ALL_ERR=$(get_health_field "$STAGE2_HEALTH_FILE" last_error)
+assert_eq "all refused daemons writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "all refused daemons writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "all refused daemons records consecutive_failures=6" "6" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode launch_keep.sh; do
+  assert_contains "all refused daemons last_error includes $_t" "$_t" "$S2_ALL_ERR"
+done
+teardown_case
+
+# ==============================================================================
+# 12. stage2-service.sh: missing/unreadable DECK_BOOT_LIB overwrites stale HEALTHY
+# ==============================================================================
+setup_stage2_case "stage2_missing_lib_fallback"
+write_boot_health "stage2_complete" "HEALTHY" 0 "none" 0 "$STAGE2_HEALTH_FILE"
+write_boot_health "stage1_prep" "HUNG" 5 "stage1 error" 0 "$BOOT_HEALTH_FILE"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$CASE_DIR/nonexistent-99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+
+assert_eq "missing DECK_BOOT_LIB exits 1" "1" "$S2_RC"
+assert_eq "missing DECK_BOOT_LIB overwrites stage2 phase to stage2_lib" "stage2_lib" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "missing DECK_BOOT_LIB overwrites stale HEALTHY with DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "missing DECK_BOOT_LIB records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "missing DECK_BOOT_LIB records unavailable reason" "boot library unavailable" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
+assert_eq "missing DECK_BOOT_LIB preserves mode 600" "600" "$(get_mode "$STAGE2_HEALTH_FILE")"
+assert_eq "missing DECK_BOOT_LIB leaves boot-health.state untouched" "HUNG" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
+_s2_leftover_tmp=0
+for _f in "$EDGE_CORE_DIR"/*.tmp.*; do
+  [ -e "$_f" ] && _s2_leftover_tmp=1
+done
+assert_eq "missing DECK_BOOT_LIB fallback leaves zero temp files" "0" "$_s2_leftover_tmp"
+
+# Unreadable DECK_BOOT_LIB (when running as non-root)
+if [ "$CURRENT_UID" != "0" ]; then
+  write_boot_health "stage2_complete" "HEALTHY" 0 "none" 0 "$STAGE2_HEALTH_FILE"
+  UNREADABLE_LIB="$CASE_DIR/unreadable-99-deck.sh"
+  printf '#!/bin/sh\n' > "$UNREADABLE_LIB"
+  chmod 000 "$UNREADABLE_LIB"
+  S2_OUT=$(
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_WAIT_MAX_CYCLES=1 \
+    STAGE2_WAIT_MAX_ATTEMPTS=1 \
+    STAGE2_WAIT_INTERVAL=1 \
+    EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+    STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+    STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+    DECK_BOOT_LIB="$UNREADABLE_LIB" \
+    CH="$CH" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    KMSG="$KMSG" \
+    KMSG_PATH="$KMSG_PATH" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="$WIFI_DST" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  chmod 600 "$UNREADABLE_LIB"
+  assert_eq "unreadable DECK_BOOT_LIB exits 1" "1" "$S2_RC"
+  assert_eq "unreadable DECK_BOOT_LIB overwrites stale HEALTHY with DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+fi
+teardown_case
+
+# ==============================================================================
+# 13. Inline Stage 2 fallback writer trust checks (symlinks, perms, uid, zero tmp)
+# ==============================================================================
+FB_DIR="$TMPDIR_ROOT/s2_fb_trust/edge-core"
+FB_KMSG="$TMPDIR_ROOT/s2_fb_trust/kmsg"
+mkdir -p "$FB_DIR"
+chmod 700 "$FB_DIR"
+: > "$FB_KMSG"
+
+# Run fallback writer checks in a subshell with real stat (no mock)
+(
+  DECK_STAGE2_LIB_ONLY=1
+  KMSG="$FB_KMSG"
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  _s2_lib_loaded=0
+
+  # Valid fallback write
+  STAGE2_HEALTH_FILE="$FB_DIR/stage2-health.state"
+  _s2_write_health "stage2_lib" "DEGRADED" 1 "missing lib" "$CURRENT_UID" || exit 10
+
+  # Reject symlinked target file
+  ln -s "$FB_DIR/stage2-health.state" "$FB_DIR/sym-stage2.state"
+  STAGE2_HEALTH_FILE="$FB_DIR/sym-stage2.state"
+  if _s2_write_health "stage2_lib" "DEGRADED" 1 "sym target" "$CURRENT_UID"; then
+    exit 11
+  fi
+
+  # Reject symlinked parent directory
+  ln -s "$FB_DIR" "$TMPDIR_ROOT/s2_fb_trust/sym_parent"
+  STAGE2_HEALTH_FILE="$TMPDIR_ROOT/s2_fb_trust/sym_parent/stage2-health.state"
+  if _s2_write_health "stage2_lib" "DEGRADED" 1 "sym parent" "$CURRENT_UID"; then
+    exit 12
+  fi
+
+  # Reject world-writable parent directory
+  mkdir -p "$TMPDIR_ROOT/s2_fb_trust/gw_parent"
+  chmod 777 "$TMPDIR_ROOT/s2_fb_trust/gw_parent"
+  STAGE2_HEALTH_FILE="$TMPDIR_ROOT/s2_fb_trust/gw_parent/stage2-health.state"
+  if _s2_write_health "stage2_lib" "DEGRADED" 1 "gw parent" "$CURRENT_UID"; then
+    chmod 700 "$TMPDIR_ROOT/s2_fb_trust/gw_parent"
+    exit 13
+  fi
+  chmod 700 "$TMPDIR_ROOT/s2_fb_trust/gw_parent"
+
+  # Reject wrong UID when running non-root
+  if [ "$CURRENT_UID" != "0" ]; then
+    STAGE2_HEALTH_FILE="$FB_DIR/stage2-health.state"
+    if _s2_write_health "stage2_lib" "DEGRADED" 1 "wrong uid" 0; then
+      exit 14
+    fi
+  fi
+  exit 0
+)
+FB_RC=$?
+assert_eq "inline fallback writer enforces symlink, permission, and UID trust checks" "0" "$FB_RC"
+assert_eq "inline fallback writer wrote phase=stage2_lib" "stage2_lib" "$(get_health_field "$FB_DIR/stage2-health.state" phase)"
+assert_eq "inline fallback writer wrote status=DEGRADED" "DEGRADED" "$(get_health_field "$FB_DIR/stage2-health.state" status)"
+_fb_leftover_tmp=0
+for _f in "$FB_DIR"/*.tmp.* "$TMPDIR_ROOT/s2_fb_trust/gw_parent"/*.tmp.*; do
+  [ -e "$_f" ] && _fb_leftover_tmp=1
+done
+assert_eq "inline fallback writer leaves zero temp files after refusals" "0" "$_fb_leftover_tmp"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

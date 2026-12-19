@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import (
+        DEFAULT_LOCK_FILE,
         DEFAULT_OUT_DIR,
         DEFAULT_RSS_CEILING_MB,
         RSS_BUDGET_MB,
@@ -38,9 +39,16 @@ try:
         STATE_STANDBY,
     )
     from .usb_env import discover_rtl_devices, sample_pipeline_rss
+    from ..runtime import LabInstanceLock, STANDBY_LOCK_CONTENDED
 except ImportError:  # pragma: no cover - direct script execution inside chroot
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    _pkg_dir = Path(__file__).resolve().parent
+    _lab_dir = _pkg_dir.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    if str(_pkg_dir) not in sys.path:
+        sys.path.insert(0, str(_pkg_dir))
     from __init__ import (  # type: ignore
+        DEFAULT_LOCK_FILE,
         DEFAULT_OUT_DIR,
         DEFAULT_RSS_CEILING_MB,
         RSS_BUDGET_MB,
@@ -49,6 +57,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         STATE_STANDBY,
     )
     from usb_env import discover_rtl_devices, sample_pipeline_rss  # type: ignore
+    from runtime import LabInstanceLock, STANDBY_LOCK_CONTENDED  # type: ignore
 
 
 DEFAULT_FREQS = {
@@ -253,11 +262,13 @@ class RtlCaptureRunner:
         discover_fn: Optional[Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = None,
         rss_fn: Optional[Callable[[Sequence[int]], Dict[str, Any]]] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        lock_file: Optional[Path] = None,
     ) -> None:
         if mode not in DEFAULT_FREQS:
             raise ValueError(f"mode must be one of {tuple(DEFAULT_FREQS)}")
         self.mode = mode
         self.out_dir = Path(out_dir)
+        self.lock_file = Path(lock_file) if lock_file is not None else (self.out_dir / "rtl_sdr_capture.lock")
         self.device_index = device_index
         self.freq_hz = freq_hz or DEFAULT_FREQS[mode]
         self.gain = gain
@@ -495,67 +506,88 @@ class RtlCaptureRunner:
         max_cycles: Optional[int] = None,
         max_session_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Main self-healing supervision loop."""
+        """Main self-healing supervision loop guarded by non-blocking flock."""
+        lock = LabInstanceLock(self.lock_file)
+        lock_res = lock.try_acquire()
+        if not lock_res.acquired:
+            self.state = STATE_STANDBY
+            self.reason = lock_res.reason
+            return {
+                "state": self.state,
+                "reason": self.reason,
+                "mode": self.mode,
+                "frames_captured": 0,
+                "disconnect_count": 0,
+                "backoff_history": [],
+                "output_file": None,
+                "status_file": str(self.status_file),
+                "lock_file": str(self.lock_file),
+                "owner_pid": lock_res.owner_pid,
+            }
+
         cycles = 0
-        while not self.stop_requested:
-            cycles += 1
-            ok, reason, devices, binary = self._preflight()
-            if not ok:
+        try:
+            while not self.stop_requested:
+                cycles += 1
+                ok, reason, devices, binary = self._preflight()
+                if not ok:
+                    self.state = STATE_STANDBY
+                    self.reason = reason
+                    self._write_status(devices=devices)
+                    if once or (max_cycles is not None and cycles >= max_cycles):
+                        break
+                    self._sleep(self.poll_interval_sec)
+                    continue
+
+                assert binary is not None
+                session_start = time.monotonic()
+                exit_reason, exit_detail = self._run_capture_session(
+                    binary=binary,
+                    devices=devices,
+                    max_runtime_sec=max_session_sec,
+                )
+                session_elapsed = time.monotonic() - session_start
+
+                if self.stop_requested or exit_reason == "STOPPED":
+                    self.state = STATE_STANDBY
+                    self.reason = "STOPPED"
+                    self._write_status(devices=devices)
+                    break
+
+                if session_elapsed >= self.stability_reset_sec:
+                    self.consecutive_failures = 0
+
+                self.consecutive_failures += 1
+                if exit_reason == "USB_DISCONNECT":
+                    self.disconnect_count += 1
+
+                delay = compute_backoff_delay(
+                    self.consecutive_failures,
+                    base_sec=self.backoff_base_sec,
+                    cap_sec=self.backoff_cap_sec,
+                )
+                self.backoff_history.append(delay)
                 self.state = STATE_STANDBY
-                self.reason = reason
-                self._write_status(devices=devices)
+                self.reason = f"{exit_reason}:{STATE_RECOVERING}"
+                self._log_event(
+                    event_type=exit_reason.lower(),
+                    detail=exit_detail,
+                    extra={
+                        "consecutive_failures": self.consecutive_failures,
+                        "backoff_sec": delay,
+                    },
+                )
+                self._write_status(
+                    devices=[],
+                    extra={"last_disconnect": exit_detail, "next_retry_sec": delay},
+                )
+
                 if once or (max_cycles is not None and cycles >= max_cycles):
                     break
-                self._sleep(self.poll_interval_sec)
-                continue
 
-            assert binary is not None
-            session_start = time.monotonic()
-            exit_reason, exit_detail = self._run_capture_session(
-                binary=binary,
-                devices=devices,
-                max_runtime_sec=max_session_sec,
-            )
-            session_elapsed = time.monotonic() - session_start
-
-            if self.stop_requested or exit_reason == "STOPPED":
-                self.state = STATE_STANDBY
-                self.reason = "STOPPED"
-                self._write_status(devices=devices)
-                break
-
-            if session_elapsed >= self.stability_reset_sec:
-                self.consecutive_failures = 0
-
-            self.consecutive_failures += 1
-            if exit_reason == "USB_DISCONNECT":
-                self.disconnect_count += 1
-
-            delay = compute_backoff_delay(
-                self.consecutive_failures,
-                base_sec=self.backoff_base_sec,
-                cap_sec=self.backoff_cap_sec,
-            )
-            self.backoff_history.append(delay)
-            self.state = STATE_STANDBY
-            self.reason = f"{exit_reason}:{STATE_RECOVERING}"
-            self._log_event(
-                event_type=exit_reason.lower(),
-                detail=exit_detail,
-                extra={
-                    "consecutive_failures": self.consecutive_failures,
-                    "backoff_sec": delay,
-                },
-            )
-            self._write_status(
-                devices=[],
-                extra={"last_disconnect": exit_detail, "next_retry_sec": delay},
-            )
-
-            if once or (max_cycles is not None and cycles >= max_cycles):
-                break
-
-            self._sleep(delay)
+                self._sleep(delay)
+        finally:
+            lock.release()
 
         return {
             "state": self.state,
@@ -608,6 +640,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output directory for timestamped JSONL and status.json.",
     )
     p.add_argument(
+        "--lock-file",
+        type=Path,
+        default=None,
+        help="Optional non-blocking flock single-instance lockfile (default: <out-dir>/rtl_sdr_capture.lock).",
+    )
+    p.add_argument(
         "--once",
         action="store_true",
         help="Run a single check/session and exit cleanly (useful for smoke checks).",
@@ -658,6 +696,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         backoff_base_sec=args.backoff_base,
         backoff_cap_sec=args.backoff_cap,
         rss_ceiling_mb=args.rss_limit_mb,
+        lock_file=args.lock_file,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
