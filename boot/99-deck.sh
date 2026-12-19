@@ -17,6 +17,15 @@ LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
+OPT_MOUNT_MAX_ATTEMPTS="${OPT_MOUNT_MAX_ATTEMPTS:-1}"
+OPT_MOUNT_COOLDOWN="${OPT_MOUNT_COOLDOWN:-300}"
+OPT_MOUNT_SYSTEM_SRC="${OPT_MOUNT_SYSTEM_SRC:-/system}"
+OPT_MOUNT_APEX_RUNTIME_SRC="${OPT_MOUNT_APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
+WIFISCAN_PKG="${WIFISCAN_PKG:-com.local.wifiscan}"
+WIFISCAN_APP_DIR="${WIFISCAN_APP_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-}"
+ANDROID_PACKAGES_LIST="${ANDROID_PACKAGES_LIST:-/data/system/packages.list}"
+OPT_MOUNT_COOLDOWN_KEYS=""
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
 BOOT_MAX_LOOPS="${BOOT_MAX_LOOPS:-0}"
 BOOT_BACKOFF_BASE="${BOOT_BACKOFF_BASE:-}"
@@ -555,6 +564,378 @@ mount_with_retry() {
   return 1
 }
 
+# Validate that no path component (from base_dir if provided, or from /) is a symlink
+# or traversal component (. / ..). Fails closed and populates TRUST_ERR on refusal.
+verify_no_symlink_components() {
+  _vnsc_path="${1:-}"
+  _vnsc_base="${2:-}"
+  TRUST_ERR=""
+
+  if [ -z "$_vnsc_path" ]; then
+    TRUST_ERR="empty path"
+    return 1
+  fi
+
+  case "$_vnsc_path" in
+    /*) ;;
+    *)
+      TRUST_ERR="path $_vnsc_path is not absolute"
+      return 1
+      ;;
+  esac
+
+  while [ "$_vnsc_path" != "/" ]; do
+    case "$_vnsc_path" in
+      */) _vnsc_path="${_vnsc_path%/}" ;;
+      *) break ;;
+    esac
+  done
+
+  if [ -n "$_vnsc_base" ]; then
+    while [ "$_vnsc_base" != "/" ]; do
+      case "$_vnsc_base" in
+        */) _vnsc_base="${_vnsc_base%/}" ;;
+        *) break ;;
+      esac
+    done
+    if [ -L "$_vnsc_base" ]; then
+      TRUST_ERR="path component $_vnsc_base is a symlink"
+      return 1
+    fi
+    if [ "$_vnsc_base" != "/" ]; then
+      if [ "$_vnsc_path" = "$_vnsc_base" ]; then
+        return 0
+      fi
+      case "$_vnsc_path" in
+        "$_vnsc_base"/*)
+          _vnsc_cur="$_vnsc_base"
+          _vnsc_rem="${_vnsc_path#"$_vnsc_base/"}"
+          ;;
+        *)
+          TRUST_ERR="path $_vnsc_path escapes base $_vnsc_base"
+          return 1
+          ;;
+      esac
+    else
+      _vnsc_cur=""
+      _vnsc_rem="${_vnsc_path#/}"
+    fi
+  else
+    _vnsc_cur=""
+    _vnsc_rem="${_vnsc_path#/}"
+  fi
+
+  while [ -n "$_vnsc_rem" ]; do
+    case "$_vnsc_rem" in
+      */*)
+        _vnsc_part="${_vnsc_rem%%/*}"
+        _vnsc_rem="${_vnsc_rem#*/}"
+        ;;
+      *)
+        _vnsc_part="$_vnsc_rem"
+        _vnsc_rem=""
+        ;;
+    esac
+    [ -n "$_vnsc_part" ] || continue
+    if [ "$_vnsc_part" = "." ] || [ "$_vnsc_part" = ".." ]; then
+      TRUST_ERR="path $_vnsc_path contains traversal component $_vnsc_part"
+      return 1
+    fi
+    _vnsc_cur="${_vnsc_cur}/${_vnsc_part}"
+    if [ -L "$_vnsc_cur" ]; then
+      TRUST_ERR="path component $_vnsc_cur is a symlink"
+      return 1
+    fi
+  done
+
+  return 0
+}
+
+opt_mount_now() {
+  if [ -n "${OPT_MOUNT_NOW_OVERRIDE:-}" ]; then
+    printf '%s\n' "$OPT_MOUNT_NOW_OVERRIDE"
+    return 0
+  fi
+  date +%s 2>/dev/null || printf '0\n'
+}
+
+_opt_mount_key() {
+  printf '%s' "${1:-}" | sed 's/[^A-Za-z0-9]/_/g'
+}
+
+opt_mount_in_cooldown() {
+  _omc_target="${1:-}"
+  _omc_cd="${OPT_MOUNT_COOLDOWN:-300}"
+  case "$_omc_cd" in
+    ''|*[!0-9]*) _omc_cd=300 ;;
+  esac
+  if [ "$_omc_cd" -le 0 ] || [ -z "$_omc_target" ]; then
+    return 1
+  fi
+  _omc_key=$(_opt_mount_key "$_omc_target")
+  eval "_omc_last=\${_OPT_MOUNT_COOLDOWN_${_omc_key}:-0}"
+  case "$_omc_last" in
+    ''|*[!0-9]*|0) return 1 ;;
+  esac
+  _omc_now=$(opt_mount_now)
+  case "$_omc_now" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  if [ "$_omc_now" -ge "$_omc_last" ] && [ $((_omc_now - _omc_last)) -lt "$_omc_cd" ]; then
+    return 0
+  fi
+  return 1
+}
+
+opt_mount_mark_cooldown() {
+  _omm_target="${1:-}"
+  [ -n "$_omm_target" ] || return 0
+  _omm_key=$(_opt_mount_key "$_omm_target")
+  _omm_now=$(opt_mount_now)
+  case "$_omm_now" in
+    ''|*[!0-9]*) _omm_now=0 ;;
+  esac
+  eval "_OPT_MOUNT_COOLDOWN_${_omm_key}=\$_omm_now"
+  case " ${OPT_MOUNT_COOLDOWN_KEYS:-} " in
+    *" $_omm_key "*) ;;
+    *) OPT_MOUNT_COOLDOWN_KEYS="${OPT_MOUNT_COOLDOWN_KEYS:+$OPT_MOUNT_COOLDOWN_KEYS }$_omm_key" ;;
+  esac
+}
+
+opt_mount_clear_cooldown() {
+  _omr_target="${1:-}"
+  [ -n "$_omr_target" ] || return 0
+  _omr_key=$(_opt_mount_key "$_omr_target")
+  eval "_OPT_MOUNT_COOLDOWN_${_omr_key}=0"
+}
+
+reset_optional_mount_cooldowns() {
+  for _omx_key in ${OPT_MOUNT_COOLDOWN_KEYS:-}; do
+    eval "_OPT_MOUNT_COOLDOWN_${_omx_key}=0"
+  done
+  OPT_MOUNT_COOLDOWN_KEYS=""
+}
+
+# Resolve Android package UID dynamically via existing app dir (get_uid) or
+# /data/system/packages.list. Rejects symlinks and non-positive UIDs.
+# Usage: resolve_pkg_uid <package_name> [app_dir] [packages_list]
+resolve_pkg_uid() {
+  _rpu_pkg="${1:-}"
+  _rpu_app_dir="${2:-}"
+  _rpu_pkg_list="${3:-${ANDROID_PACKAGES_LIST:-/data/system/packages.list}}"
+
+  [ -n "$_rpu_pkg" ] || return 1
+
+  if [ -n "$_rpu_app_dir" ] && [ -d "$_rpu_app_dir" ] && [ ! -L "$_rpu_app_dir" ]; then
+    if verify_no_symlink_components "$_rpu_app_dir"; then
+      _rpu_uid=$(get_uid "$_rpu_app_dir" 2>/dev/null) || _rpu_uid=""
+      case "$_rpu_uid" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$_rpu_uid" -gt 0 ]; then
+            printf '%s\n' "$_rpu_uid"
+            return 0
+          fi
+          ;;
+      esac
+    fi
+  fi
+
+  if [ -n "$_rpu_pkg_list" ] && [ ! -L "$_rpu_pkg_list" ] && [ -f "$_rpu_pkg_list" ] && [ -r "$_rpu_pkg_list" ]; then
+    _rpu_name=""
+    _rpu_uid=""
+    while IFS=' 	' read -r _rpu_name _rpu_uid _rpu_rest || [ -n "${_rpu_name:-}" ]; do
+      if [ "${_rpu_name:-}" = "$_rpu_pkg" ]; then
+        case "${_rpu_uid:-}" in
+          ''|*[!0-9]*) ;;
+          *)
+            if [ "$_rpu_uid" -gt 0 ]; then
+              printf '%s\n' "$_rpu_uid"
+              return 0
+            fi
+            ;;
+        esac
+      fi
+      _rpu_name=""
+      _rpu_uid=""
+    done < "$_rpu_pkg_list"
+  fi
+
+  return 1
+}
+
+# Shared optional bind mount helper:
+# 1. Skips immediately if already mounted.
+# 2. Respects per-target cooldown after a missing/refused/failed attempt.
+# 3. Verifies host source is a real non-symlink directory (with no symlink parents).
+# 4. Verifies every path component of target under $CH is non-symlink.
+# 5. Logs mkdir stderr instead of silencing it.
+# 6. Calls mount_with_retry with bounded OPT_MOUNT_MAX_ATTEMPTS.
+# Usage: optional_bind_mount <host_source> <chroot_target> [label]
+optional_bind_mount() {
+  _obm_src="${1:-}"
+  _obm_dst="${2:-}"
+  _obm_label="${3:-$_obm_dst}"
+
+  if [ -z "$_obm_src" ] || [ -z "$_obm_dst" ]; then
+    return 1
+  fi
+
+  if is_mounted "$_obm_dst"; then
+    opt_mount_clear_cooldown "$_obm_dst"
+    return 0
+  fi
+
+  if opt_mount_in_cooldown "$_obm_dst"; then
+    return 1
+  fi
+
+  if ! verify_no_symlink_components "$_obm_src"; then
+    boot_log "[BOOT] WARN optional mount refused ($_obm_label): source $_obm_src untrusted ($TRUST_ERR)"
+    opt_mount_mark_cooldown "$_obm_dst"
+    return 1
+  fi
+
+  if [ -L "$_obm_src" ] || [ ! -d "$_obm_src" ]; then
+    boot_log "[BOOT] WARN optional mount skipped ($_obm_label): source $_obm_src missing or not a directory"
+    opt_mount_mark_cooldown "$_obm_dst"
+    return 1
+  fi
+
+  if ! verify_no_symlink_components "$_obm_dst" "$CH"; then
+    boot_log "[BOOT] WARN optional mount refused ($_obm_label): target $_obm_dst untrusted ($TRUST_ERR)"
+    opt_mount_mark_cooldown "$_obm_dst"
+    return 1
+  fi
+
+  if [ ! -d "$_obm_dst" ]; then
+    _obm_mkdir_err=$(mkdir -p "$_obm_dst" 2>&1)
+    _obm_mkdir_rc=$?
+    if [ "$_obm_mkdir_rc" -ne 0 ]; then
+      _obm_mkdir_err=$(printf '%s' "$_obm_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded ($_obm_label): failed to create $_obm_dst (rc=$_obm_mkdir_rc: ${_obm_mkdir_err:-no stderr})"
+      opt_mount_mark_cooldown "$_obm_dst"
+      return 1
+    fi
+  fi
+
+  if [ -L "$_obm_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused ($_obm_label): target $_obm_dst is a symlink"
+    opt_mount_mark_cooldown "$_obm_dst"
+    return 1
+  fi
+
+  _obm_max="${OPT_MOUNT_MAX_ATTEMPTS:-1}"
+  case "$_obm_max" in
+    ''|*[!0-9]*|0) _obm_max=1 ;;
+  esac
+
+  _obm_saved_max="${MOUNT_MAX_ATTEMPTS:-4}"
+  MOUNT_MAX_ATTEMPTS="$_obm_max"
+  mount_with_retry "$_obm_dst" optional -o bind "$_obm_src" "$_obm_dst"
+  _obm_rc=$?
+  MOUNT_MAX_ATTEMPTS="$_obm_saved_max"
+
+  if [ "$_obm_rc" -eq 0 ]; then
+    opt_mount_clear_cooldown "$_obm_dst"
+    return 0
+  fi
+
+  opt_mount_mark_cooldown "$_obm_dst"
+  return 1
+}
+
+# Prepare the com.local.wifiscan files directory safely before optional bind mounting.
+# Refuses mkdir, chown, and chmod if any source/target path component is a symlink
+# or if the package UID cannot be dynamically resolved.
+# Usage: prepare_wifiscan_mount <pkg> <app_dir> <src_dir> <dst_dir>
+prepare_wifiscan_mount() {
+  _pwm_pkg="${1:-com.local.wifiscan}"
+  _pwm_app_dir="${2:-}"
+  _pwm_src="${3:-}"
+  _pwm_dst="${4:-}"
+
+  if [ -z "$_pwm_src" ] || [ -z "$_pwm_dst" ]; then
+    return 1
+  fi
+
+  if is_mounted "$_pwm_dst"; then
+    opt_mount_clear_cooldown "$_pwm_dst"
+    return 0
+  fi
+
+  if opt_mount_in_cooldown "$_pwm_dst"; then
+    return 1
+  fi
+
+  if ! verify_no_symlink_components "$_pwm_dst" "$CH"; then
+    boot_log "[BOOT] WARN optional mount refused (wifiscan): target $_pwm_dst untrusted ($TRUST_ERR)"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  if [ -n "$_pwm_app_dir" ] && ! verify_no_symlink_components "$_pwm_app_dir"; then
+    boot_log "[BOOT] WARN optional mount refused (wifiscan): app dir $_pwm_app_dir untrusted ($TRUST_ERR)"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  if ! verify_no_symlink_components "$_pwm_src"; then
+    boot_log "[BOOT] WARN optional mount refused (wifiscan): source $_pwm_src untrusted ($TRUST_ERR)"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  _pwm_uid=$(resolve_pkg_uid "$_pwm_pkg" "$_pwm_app_dir" "${ANDROID_PACKAGES_LIST:-/data/system/packages.list}") || _pwm_uid=""
+  if [ -z "$_pwm_uid" ]; then
+    boot_log "[BOOT] WARN optional mount skipped (wifiscan): unable to resolve uid for $_pwm_pkg"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  if [ ! -d "$_pwm_src" ]; then
+    if [ -n "$_pwm_app_dir" ] && [ ! -d "$_pwm_app_dir" ]; then
+      boot_log "[BOOT] WARN optional mount skipped (wifiscan): app dir $_pwm_app_dir missing"
+      opt_mount_mark_cooldown "$_pwm_dst"
+      return 1
+    fi
+    _pwm_mkdir_err=$(mkdir -p "$_pwm_src" 2>&1)
+    _pwm_mkdir_rc=$?
+    if [ "$_pwm_mkdir_rc" -ne 0 ]; then
+      _pwm_mkdir_err=$(printf '%s' "$_pwm_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded (wifiscan): failed to create $_pwm_src (rc=$_pwm_mkdir_rc: ${_pwm_mkdir_err:-no stderr})"
+      opt_mount_mark_cooldown "$_pwm_dst"
+      return 1
+    fi
+  fi
+
+  if [ -L "$_pwm_src" ] || [ ! -d "$_pwm_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused (wifiscan): source $_pwm_src is not a real directory"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  _pwm_chown_err=$(chown "${_pwm_uid}:${_pwm_uid}" "$_pwm_src" 2>&1)
+  _pwm_chown_rc=$?
+  if [ "$_pwm_chown_rc" -ne 0 ]; then
+    _pwm_chown_err=$(printf '%s' "$_pwm_chown_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN optional mount degraded (wifiscan): chown ${_pwm_uid}:${_pwm_uid} $_pwm_src failed (rc=$_pwm_chown_rc: ${_pwm_chown_err:-no stderr})"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  _pwm_chmod_err=$(chmod 755 "$_pwm_src" 2>&1)
+  _pwm_chmod_rc=$?
+  if [ "$_pwm_chmod_rc" -ne 0 ]; then
+    _pwm_chmod_err=$(printf '%s' "$_pwm_chmod_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN optional mount degraded (wifiscan): chmod 755 $_pwm_src failed (rc=$_pwm_chmod_rc: ${_pwm_chmod_err:-no stderr})"
+    opt_mount_mark_cooldown "$_pwm_dst"
+    return 1
+  fi
+
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -613,24 +994,18 @@ prep() {
   fi
 
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
-  if ! is_mounted "$CH/system"; then
-    mkdir -p "$CH/system" 2>/dev/null
-    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
-  fi
+  optional_bind_mount "${OPT_MOUNT_SYSTEM_SRC:-/system}" "$CH/system" "system" || true
 
   # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
-  if ! is_mounted "$CH/apex/com.android.runtime"; then
-    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
-    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
-  fi
+  optional_bind_mount "${OPT_MOUNT_APEX_RUNTIME_SRC:-/apex/com.android.runtime}" "$CH/apex/com.android.runtime" "apex_runtime" || true
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _ws_pkg="${WIFISCAN_PKG:-com.local.wifiscan}"
+  _ws_app_dir="${WIFISCAN_APP_DIR:-/data/data/$_ws_pkg}"
+  _ws_src="${WIFISCAN_SRC:-$_ws_app_dir/files}"
+  _ws_dst="$CH/data/adb/edge-core/wifiscan"
+  if prepare_wifiscan_mount "$_ws_pkg" "$_ws_app_dir" "$_ws_src" "$_ws_dst"; then
+    optional_bind_mount "$_ws_src" "$_ws_dst" "wifiscan" || true
   fi
 
   MOUNT_ERR=""

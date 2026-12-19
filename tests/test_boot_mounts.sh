@@ -119,6 +119,16 @@ setup_case() {
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
+  OPT_MOUNT_MAX_ATTEMPTS=1
+  OPT_MOUNT_COOLDOWN=300
+  OPT_MOUNT_NOW_OVERRIDE=""
+  OPT_MOUNT_SYSTEM_SRC="$CASE_DIR/missing_system"
+  OPT_MOUNT_APEX_RUNTIME_SRC="$CASE_DIR/missing_apex_runtime"
+  WIFISCAN_PKG="com.local.wifiscan"
+  WIFISCAN_APP_DIR="$CASE_DIR/missing_wifiscan_app"
+  WIFISCAN_SRC=""
+  ANDROID_PACKAGES_LIST="$CASE_DIR/missing_packages.list"
+  reset_optional_mount_cooldowns
   LOOP_INTERVAL=1
   BOOT_MAX_LOOPS=1
   TRUST_ERR=""
@@ -1210,6 +1220,397 @@ fi
 assert_not_contains "stage2 world-writable DECK_LOG_DIR receives no daemon output" "DAEMON_WRITE_MARKER" "$DIR_AFTER"
 assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "deck log untrusted" "$S2_OUT"
 chmod 700 "$WW_LOG_DIR"
+teardown_case
+
+# ==============================================================================
+# 12. Shared optional mount helper: missing sources, cooldown, symlinks, dynamic UID
+# ==============================================================================
+
+# 12a. Missing optional sources skip mount_with_retry, log once per cooldown, no stalls
+setup_case "opt_missing_sources_cooldown"
+OPT_MOUNT_COOLDOWN=300
+OPT_MOUNT_NOW_OVERRIDE=1000
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when optional sources are missing"
+else
+  fail "prep() succeeds when optional sources are missing" "returned non-zero"
+fi
+
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
+assert_eq "missing optional sources invoke mount 0 times" "0" "$MOUNT_CALLS"
+assert_eq "missing optional sources invoke sleep 0 times" "0" "$SLEEP_CALLS"
+
+LOG_AFTER_FIRST=$(cat "$HOST_LOG")
+assert_contains "missing /system logs warning" "optional mount skipped (system)" "$LOG_AFTER_FIRST"
+assert_contains "missing /apex runtime logs warning" "optional mount skipped (apex_runtime)" "$LOG_AFTER_FIRST"
+assert_contains "missing wifiscan logs warning" "optional mount skipped (wifiscan)" "$LOG_AFTER_FIRST"
+FIRST_WARN_COUNT=$(grep -c "WARN optional mount skipped" "$HOST_LOG" || true)
+assert_eq "first prep() logs 3 missing-source warnings" "3" "$FIRST_WARN_COUNT"
+
+# Subsequent prep() within cooldown window must not re-log or stall
+OPT_MOUNT_NOW_OVERRIDE=1100
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
+SECOND_WARN_COUNT=$(grep -c "WARN optional mount skipped" "$HOST_LOG" || true)
+assert_eq "prep() during cooldown invokes mount 0 times" "0" "$MOUNT_CALLS"
+assert_eq "prep() during cooldown invokes sleep 0 times" "0" "$SLEEP_CALLS"
+assert_eq "prep() during cooldown does not duplicate warnings" "3" "$SECOND_WARN_COUNT"
+teardown_case
+
+# 12b. Optional source appearing after cooldown expiry mounts on subsequent prep()
+setup_case "opt_late_source_after_cooldown"
+OPT_MOUNT_COOLDOWN=60
+OPT_MOUNT_NOW_OVERRIDE=2000
+LATE_SYS_SRC="$CASE_DIR/late_system"
+OPT_MOUNT_SYSTEM_SRC="$LATE_SYS_SRC"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'bind %s none rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+# Initial prep: source absent -> enters cooldown
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "initial prep() with absent late source invokes mount 0 times" "0" "$MOUNT_CALLS"
+
+# Source appears, but still inside cooldown -> skipped
+mkdir -p "$LATE_SYS_SRC"
+OPT_MOUNT_NOW_OVERRIDE=2030
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "prep() before cooldown expiry skips late-appearing source" "0" "$MOUNT_CALLS"
+
+# After cooldown expires -> mounts successfully
+OPT_MOUNT_NOW_OVERRIDE=2060
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "prep() after cooldown expiry mounts late-appearing source" "1" "$MOUNT_CALLS"
+if is_mounted "$CH/system"; then
+  pass "late-appearing optional source is mounted after cooldown expiry"
+else
+  fail "late-appearing optional source is mounted after cooldown expiry" "not in PROC_MOUNTS"
+fi
+teardown_case
+
+# 12c. Symlinked source or target paths are rejected before mkdir, chown, chmod, or mount
+REAL_CHMOD=$(command -v chmod)
+setup_case "opt_symlink_rejection"
+OPT_MOUNT_COOLDOWN=300
+OPT_MOUNT_NOW_OVERRIDE=3000
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/mount"
+
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/chmod"
+hash -r
+
+# Real decoy dirs outside chroot
+mkdir -p "$CASE_DIR/real_sys" "$CASE_DIR/real_apex" "$CASE_DIR/outside_target" "$CASE_DIR/real_ws_app/files"
+
+# Case 1: symlinked host source for /system
+ln -s "$CASE_DIR/real_sys" "$CASE_DIR/sym_system"
+OPT_MOUNT_SYSTEM_SRC="$CASE_DIR/sym_system"
+
+# Case 2: symlinked intermediate target component under $CH for /apex/com.android.runtime
+ln -s "$CASE_DIR/outside_target" "$CH/apex"
+OPT_MOUNT_APEX_RUNTIME_SRC="$CASE_DIR/real_apex"
+
+# Case 3: symlinked parent in wifiscan app path
+ln -s "$CASE_DIR/real_ws_app" "$CASE_DIR/sym_ws_app"
+WIFISCAN_APP_DIR="$CASE_DIR/sym_ws_app"
+WIFISCAN_SRC=""
+printf 'com.local.wifiscan 10234 0 /data/user/0/com.local.wifiscan default\n' > "$CASE_DIR/packages.list"
+ANDROID_PACKAGES_LIST="$CASE_DIR/packages.list"
+
+prep
+
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+CHOWN_CALLS=$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')
+CHMOD_CALLS=$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')
+assert_eq "symlinked optional paths invoke mount 0 times" "0" "$MOUNT_CALLS"
+assert_eq "symlinked wifiscan path invokes chown 0 times" "0" "$CHOWN_CALLS"
+assert_eq "symlinked wifiscan path invokes chmod 0 times" "0" "$CHMOD_CALLS"
+if [ ! -e "$CH/system" ]; then
+  pass "symlinked /system source does not create target directory"
+else
+  fail "symlinked /system source does not create target directory" "$CH/system was created"
+fi
+if [ ! -e "$CASE_DIR/outside_target/com.android.runtime" ]; then
+  pass "symlinked \$CH/apex parent blocks mkdir outside chroot"
+else
+  fail "symlinked \$CH/apex parent blocks mkdir outside chroot" "created directory through symlink"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "symlinked /system source logs refusal" "optional mount refused (system)" "$LOG_CONTENT"
+assert_contains "symlinked \$CH/apex target logs refusal" "optional mount refused (apex_runtime)" "$LOG_CONTENT"
+assert_contains "symlinked wifiscan app path logs refusal" "optional mount refused (wifiscan)" "$LOG_CONTENT"
+
+# Also verify symlinked wifiscan target under $CH rejects before chown/chmod
+reset_optional_mount_cooldowns
+: > "$HOST_LOG"
+mkdir -p "$CASE_DIR/legit_ws_app/files"
+WIFISCAN_APP_DIR="$CASE_DIR/legit_ws_app"
+WIFISCAN_SRC=""
+mkdir -p "$CH/data/adb"
+ln -s "$CASE_DIR/outside_target" "$CH/data/adb/edge-core"
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+CHOWN_CALLS=$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')
+CHMOD_CALLS=$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')
+assert_eq "symlinked wifiscan target invokes mount 0 times" "0" "$MOUNT_CALLS"
+assert_eq "symlinked wifiscan target invokes chown 0 times" "0" "$CHOWN_CALLS"
+assert_eq "symlinked wifiscan target invokes chmod 0 times" "0" "$CHMOD_CALLS"
+if [ ! -e "$CASE_DIR/outside_target/wifiscan" ]; then
+  pass "symlinked wifiscan target blocks mkdir outside chroot"
+else
+  fail "symlinked wifiscan target blocks mkdir outside chroot" "created directory through symlink"
+fi
+teardown_case
+hash -r
+
+# 12d. mkdir errors on optional mount targets are logged (not silenced)
+setup_case "opt_mkdir_error_logged"
+OPT_MOUNT_COOLDOWN=300
+OPT_MOUNT_NOW_OVERRIDE=4000
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+mkdir -p "$CASE_DIR/real_sys"
+OPT_MOUNT_SYSTEM_SRC="$CASE_DIR/real_sys"
+# Place a regular file at $CH/system so mkdir -p fails with File exists
+printf 'blocker\n' > "$CH/system"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/mount"
+
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "mkdir failure on optional target invokes mount 0 times" "0" "$MOUNT_CALLS"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "mkdir failure logs degraded warning with target" "failed to create $CH/system" "$LOG_CONTENT"
+assert_not_contains "mkdir failure does not report no stderr" "no stderr" "$LOG_CONTENT"
+teardown_case
+
+# 12e. Dynamic UID resolution for com.local.wifiscan (get_uid, packages.list, uninstalled)
+setup_case "opt_wifiscan_dynamic_uid"
+OPT_MOUNT_COOLDOWN=300
+OPT_MOUNT_NOW_OVERRIDE=5000
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'bind %s none rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/mount"
+
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/chmod"
+hash -r
+
+# Subcase 1: UID resolved from existing app dir via get_uid (10234)
+mkdir -p "$CASE_DIR/app_uid_dir"
+WIFISCAN_APP_DIR="$CASE_DIR/app_uid_dir"
+WIFISCAN_SRC=""
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$CASE_DIR/app_uid_dir" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+"$REAL_CHMOD" 755 "$MOCK_BIN/stat"
+
+prep
+CHOWN_LOG=$(cat "$STATE_DIR/chown.log")
+CHMOD_LOG=$(cat "$STATE_DIR/chmod.log")
+assert_contains "wifiscan get_uid applies resolved uid 10234:10234" "10234:10234 $CASE_DIR/app_uid_dir/files" "$CHOWN_LOG"
+assert_contains "wifiscan get_uid applies mode 755" "755 $CASE_DIR/app_uid_dir/files" "$CHMOD_LOG"
+if is_mounted "$CH/data/adb/edge-core/wifiscan"; then
+  pass "wifiscan mounts after dynamic get_uid resolution"
+else
+  fail "wifiscan mounts after dynamic get_uid resolution" "not mounted"
+fi
+
+# Subcase 2: UID resolved via packages.list fallback (10456) when stat returns 0
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+: > "$STATE_DIR/mount.log"
+reset_optional_mount_cooldowns
+mkdir -p "$CASE_DIR/app_pkglist_dir"
+WIFISCAN_APP_DIR="$CASE_DIR/app_pkglist_dir"
+WIFISCAN_SRC=""
+cat > "$CASE_DIR/packages.list" <<'EOF'
+com.other.app 10111 0 /data/user/0/com.other.app default
+com.local.wifiscan 10456 0 /data/user/0/com.local.wifiscan default
+EOF
+ANDROID_PACKAGES_LIST="$CASE_DIR/packages.list"
+
+prep
+CHOWN_LOG=$(cat "$STATE_DIR/chown.log")
+CHMOD_LOG=$(cat "$STATE_DIR/chmod.log")
+assert_contains "wifiscan packages.list fallback applies uid 10456:10456" "10456:10456 $CASE_DIR/app_pkglist_dir/files" "$CHOWN_LOG"
+assert_contains "wifiscan packages.list fallback applies mode 755" "755 $CASE_DIR/app_pkglist_dir/files" "$CHMOD_LOG"
+if is_mounted "$CH/data/adb/edge-core/wifiscan"; then
+  pass "wifiscan mounts after packages.list UID fallback"
+else
+  fail "wifiscan mounts after packages.list UID fallback" "not mounted"
+fi
+
+# Subcase 3: Uninstalled package (no app dir uid, not in packages.list) -> skips chown/chmod/mount
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+: > "$STATE_DIR/mount.log"
+reset_optional_mount_cooldowns
+WIFISCAN_APP_DIR="$CASE_DIR/uninstalled_app"
+WIFISCAN_SRC=""
+printf 'com.other.app 10111 0 /data/user/0/com.other.app default\n' > "$CASE_DIR/packages_uninstalled.list"
+ANDROID_PACKAGES_LIST="$CASE_DIR/packages_uninstalled.list"
+
+prep
+CHOWN_CALLS=$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')
+CHMOD_CALLS=$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "uninstalled wifiscan skips chown" "0" "$CHOWN_CALLS"
+assert_eq "uninstalled wifiscan skips chmod" "0" "$CHMOD_CALLS"
+assert_eq "uninstalled wifiscan skips mount" "0" "$MOUNT_CALLS"
+if [ ! -e "$CASE_DIR/uninstalled_app/files" ]; then
+  pass "uninstalled wifiscan does not create files dir"
+else
+  fail "uninstalled wifiscan does not create files dir" "directory was created"
+fi
+teardown_case
+hash -r
+
+# 12f. Bounded optional retry limit does not stall or mutate MOUNT_MAX_ATTEMPTS
+setup_case "opt_bounded_retry_limit"
+OPT_MOUNT_MAX_ATTEMPTS=1
+OPT_MOUNT_COOLDOWN=300
+OPT_MOUNT_NOW_OVERRIDE=6000
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+mkdir -p "$CASE_DIR/real_sys"
+OPT_MOUNT_SYSTEM_SRC="$CASE_DIR/real_sys"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'EPERM bind failed\n' >&2
+exit 32
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
+assert_eq "failing present optional source respects OPT_MOUNT_MAX_ATTEMPTS=1" "1" "$MOUNT_CALLS"
+assert_eq "failing present optional source invokes sleep 0 times" "0" "$SLEEP_CALLS"
+assert_eq "optional_bind_mount preserves global MOUNT_MAX_ATTEMPTS=4" "4" "$MOUNT_MAX_ATTEMPTS"
+
+# Second call inside cooldown does not retry mount
+OPT_MOUNT_NOW_OVERRIDE=6020
+prep
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+assert_eq "failed optional mount does not retry during cooldown" "1" "$MOUNT_CALLS"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
