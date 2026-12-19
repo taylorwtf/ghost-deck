@@ -64,6 +64,7 @@ class TestExportBundle(unittest.TestCase):
 
         self._orig_rfdb = deck_server.RFDB
         self._orig_export_dir = deck_server.EXPORT_DIR
+        self._orig_export_max_bytes = deck_server.EXPORT_FILE_MAX_BYTES
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_events = list(deck_server.STATE["last_evt"])
 
@@ -75,6 +76,7 @@ class TestExportBundle(unittest.TestCase):
     def tearDown(self):
         deck_server.RFDB = self._orig_rfdb
         deck_server.EXPORT_DIR = self._orig_export_dir
+        deck_server.EXPORT_FILE_MAX_BYTES = self._orig_export_max_bytes
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.STATE["last_evt"].clear()
         deck_server.STATE["last_evt"].extend(self._orig_events)
@@ -221,6 +223,101 @@ class TestExportBundle(unittest.TestCase):
         # No leftover temp files in export dir
         leftovers = [f for f in os.listdir(res["dir"]) if ".tmp." in f]
         self.assertEqual(leftovers, [])
+
+    def test_exportfile_confinement_allowlist_symlinks_nonregular_and_size_cap(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        exp1_dir = os.path.join(self.export_dir, "exp1")
+        os.makedirs(exp1_dir, exist_ok=True)
+
+        # Create valid CSVs for all 7 allowlisted tables
+        for tbl in EXPORT_TABLES:
+            with open(os.path.join(exp1_dir, f"{tbl}.csv"), "w", encoding="utf-8") as fh:
+                fh.write(f"col\nval-{tbl}\n")
+
+        # Outside canary file and directory
+        outside_dir = os.path.join(self.tmpdir, "outside_dir")
+        os.makedirs(outside_dir, exist_ok=True)
+        canary_marker = b"OUTSIDE-EXPORT-CANARY-SECRET-4242"
+        outside_canary = os.path.join(outside_dir, "canary.txt")
+        with open(outside_canary, "wb") as fh:
+            fh.write(canary_marker)
+        with open(os.path.join(outside_dir, "wifi.csv"), "wb") as fh:
+            fh.write(canary_marker)
+
+        # Attack 1: non-allowlisted table file (regular & symlink)
+        with open(os.path.join(exp1_dir, "secret.csv"), "wb") as fh:
+            fh.write(canary_marker)
+        os.symlink(outside_canary, os.path.join(exp1_dir, "canary.csv"))
+
+        # Attack 2: symlinked export bundle directory
+        os.symlink(outside_dir, os.path.join(self.export_dir, "exp_link"))
+
+        # Attack 3: symlinked allowlisted CSV inside real bundle dir (both outside and inside targets)
+        exp2_dir = os.path.join(self.export_dir, "exp2")
+        os.makedirs(exp2_dir, exist_ok=True)
+        os.symlink(outside_canary, os.path.join(exp2_dir, "wifi.csv"))
+        os.symlink(os.path.join(exp1_dir, "phy.csv"), os.path.join(exp2_dir, "cells.csv"))
+
+        # Attack 4: non-regular files at allowlisted CSV path (directory and FIFO)
+        os.makedirs(os.path.join(exp2_dir, "gnss.csv"), exist_ok=True)
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(os.path.join(exp2_dir, "mib.csv"))
+
+        # Attack 5: oversized CSV
+        with open(os.path.join(exp2_dir, "events.csv"), "wb") as fh:
+            fh.write(b"A" * 2048)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def fetch(path):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"Authorization": "Bearer " + self.token},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read(), dict(resp.headers)
+            except urllib.error.HTTPError as e:
+                return e.code, e.read(), dict(e.headers)
+
+        try:
+            # All 7 allowlisted tables succeed with text/csv; charset=utf-8
+            for tbl in EXPORT_TABLES:
+                status, body, hdrs = fetch(f"/api/exportfile?dir=exp1&table={tbl}")
+                self.assertEqual(status, 200, f"Expected 200 for table {tbl}, got {status}")
+                self.assertEqual(hdrs.get("Content-Type"), "text/csv; charset=utf-8")
+                self.assertIn(f"val-{tbl}".encode("utf-8"), body)
+
+            # Disallowed tables, symlinks, and non-regular files must return 404 without canary leak
+            rejected = [
+                "/api/exportfile?dir=exp1&table=canary",
+                "/api/exportfile?dir=exp1&table=secret",
+                "/api/exportfile?dir=exp1&table=manifest",
+                "/api/exportfile?dir=exp_link&table=wifi",
+                "/api/exportfile?dir=exp2&table=wifi",
+                "/api/exportfile?dir=exp2&table=cells",
+                "/api/exportfile?dir=exp2&table=gnss",
+                "/api/exportfile?dir=../outside_dir&table=wifi",
+            ]
+            if hasattr(os, "mkfifo"):
+                rejected.append("/api/exportfile?dir=exp2&table=mib")
+
+            for path in rejected:
+                status, body, _ = fetch(path)
+                self.assertEqual(status, 404, f"Expected 404 for {path}, got {status}")
+                self.assertNotIn(canary_marker, body)
+
+            # Oversized CSV must return HTTP 413
+            deck_server.EXPORT_FILE_MAX_BYTES = 1024
+            status, body, _ = fetch("/api/exportfile?dir=exp2&table=events")
+            self.assertEqual(status, 413)
+            self.assertEqual(body, b"")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class TestSupervisorDailyExport(unittest.TestCase):

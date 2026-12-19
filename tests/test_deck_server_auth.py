@@ -57,6 +57,8 @@ class TestDeckServerAuth(unittest.TestCase):
         os.makedirs(self.ring_dir, exist_ok=True)
         with open(os.path.join(self.ring_dir, "sample.pcap"), "wb") as fh:
             fh.write(b"PCAPDATA")
+        self.usb_ring_dir = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(self.usb_ring_dir, exist_ok=True)
 
         self.acks_file = os.path.join(self.tmpdir, "acks.json")
         self.token_file = os.path.join(self.tmpdir, "deck_token")
@@ -67,6 +69,8 @@ class TestDeckServerAuth(unittest.TestCase):
 
         self._orig_rfdb = deck_server.RFDB
         self._orig_ring = deck_server.RING_DIR
+        self._orig_usb_ring = deck_server.USB_RING
+        self._orig_ring_max_bytes = deck_server.RING_FILE_MAX_BYTES
         self._orig_acks = deck_server.ACKS_FILE
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_token_file = deck_server.DECK_TOKEN_FILE
@@ -78,6 +82,7 @@ class TestDeckServerAuth(unittest.TestCase):
 
         deck_server.RFDB = self.db_path
         deck_server.RING_DIR = self.ring_dir
+        deck_server.USB_RING = self.usb_ring_dir
         deck_server.ACKS_FILE = self.acks_file
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server.AUTH_TOKEN = self.token
@@ -94,6 +99,8 @@ class TestDeckServerAuth(unittest.TestCase):
         self.httpd.server_close()
         deck_server.RFDB = self._orig_rfdb
         deck_server.RING_DIR = self._orig_ring
+        deck_server.USB_RING = self._orig_usb_ring
+        deck_server.RING_FILE_MAX_BYTES = self._orig_ring_max_bytes
         deck_server.ACKS_FILE = self._orig_acks
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.DECK_TOKEN_FILE = self._orig_token_file
@@ -629,6 +636,82 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_ring_valid_pcap_and_dlf_from_ring_and_usb_ring(self):
+        hdrs = {"Authorization": f"Bearer {self.token}"}
+        with open(os.path.join(self.ring_dir, "seg_01.dlf"), "wb") as fh:
+            fh.write(b"DLF-RING-BYTES")
+        with open(os.path.join(self.usb_ring_dir, "usb_01.pcap"), "wb") as fh:
+            fh.write(b"USB-PCAP-BYTES")
+        with open(os.path.join(self.usb_ring_dir, "usb_02.dlf"), "wb") as fh:
+            fh.write(b"USB-DLF-BYTES")
+
+        for path, expected in (
+            ("/ring/sample.pcap", b"PCAPDATA"),
+            ("/ring/seg_01.dlf", b"DLF-RING-BYTES"),
+            ("/ring/usb__usb_01.pcap", b"USB-PCAP-BYTES"),
+            ("/ring/usb__usb_02.dlf", b"USB-DLF-BYTES"),
+        ):
+            code, body, resp_hdrs = self._request("GET", path, headers=hdrs)
+            self.assertEqual(code, 200, f"Expected 200 for {path}, got {code}")
+            self.assertEqual(body, expected)
+            self.assertEqual(resp_hdrs.get("Content-Type"), "application/octet-stream")
+
+    def test_ring_rejects_symlinks_disallowed_extensions_nonregular_and_oversized(self):
+        hdrs = {"Authorization": f"Bearer {self.token}"}
+        canary_marker = b"OUTSIDE-RING-CANARY-SECRET-9911"
+        outside_canary = os.path.join(self.tmpdir, "outside_canary.txt")
+        with open(outside_canary, "wb") as fh:
+            fh.write(canary_marker)
+
+        # Disallowed extension (both regular file and symlink)
+        with open(os.path.join(self.ring_dir, "notes.txt"), "wb") as fh:
+            fh.write(b"not-a-capture")
+        os.symlink(outside_canary, os.path.join(self.ring_dir, "canary.txt"))
+
+        # Symlinks with allowlisted extensions pointing outside and inside
+        os.symlink(outside_canary, os.path.join(self.ring_dir, "escape.pcap"))
+        os.symlink(outside_canary, os.path.join(self.usb_ring_dir, "usb_canary.pcap"))
+        os.symlink(
+            os.path.join(self.ring_dir, "sample.pcap"),
+            os.path.join(self.ring_dir, "internal_link.pcap"),
+        )
+
+        # Directory with allowlisted extension
+        os.makedirs(os.path.join(self.ring_dir, "dir_fake.pcap"), exist_ok=True)
+
+        # FIFO with allowlisted extension (must not block due to O_NONBLOCK + S_ISREG)
+        fifo_path = os.path.join(self.ring_dir, "pipe_fake.pcap")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(fifo_path)
+
+        rejected_paths = [
+            "/ring/",
+            "/ring/usb__",
+            "/ring/notes.txt",
+            "/ring/canary.txt",
+            "/ring/escape.pcap",
+            "/ring/usb__usb_canary.pcap",
+            "/ring/internal_link.pcap",
+            "/ring/dir_fake.pcap",
+            "/ring/sub/sample.pcap",
+            "/ring/usb__sub/sample.pcap",
+        ]
+        if hasattr(os, "mkfifo"):
+            rejected_paths.append("/ring/pipe_fake.pcap")
+
+        for path in rejected_paths:
+            code, body, _ = self._request("GET", path, headers=hdrs)
+            self.assertEqual(code, 404, f"Expected 404 for {path}, got {code}")
+            self.assertNotIn(canary_marker, body)
+
+        # Oversized ring file must return HTTP 413
+        deck_server.RING_FILE_MAX_BYTES = 1024
+        with open(os.path.join(self.ring_dir, "huge.pcap"), "wb") as fh:
+            fh.write(b"X" * 2048)
+        code, body, _ = self._request("GET", "/ring/huge.pcap", headers=hdrs)
+        self.assertEqual(code, 413)
+        self.assertEqual(body, b"{}")
 
 
 if __name__ == "__main__":
