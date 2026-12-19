@@ -50,7 +50,7 @@ PHY_F = "/data/adb/edge-core/phy_rssi.json"
 QC_EPOCH = 315964800             # 1980-01-06
 
 def qc_ts(q):
-    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / 0x100000
+    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / (0x100000 * 50.0)
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
@@ -93,7 +93,7 @@ def _adec(cls_name, b, maxoff=3):
             continue
         try:
             v.reset_val()
-            v.from_aper(bytes(bb))
+            v.from_uper(bytes(bb))
             val = v.get_val()
             if isinstance(val, dict) and val:
                 return val
@@ -158,64 +158,119 @@ def parse_ext(payload):
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body
 
-def decode_sib(body):
-    # try BCCH_DL_SCH_Message wrapper, then bare MessageType
-    from pycrate_lte import RRC_DECODE
-    for spec in (None, "BCCH_DL_SCH_MessageType"):
-        try:
-            dec = RRC_DECODE(spec) if spec else RRC_DECODE()
-            top, _ = dec.from_per(body)
-            return top
-        except Exception:
-            continue
+def _choice_get(obj, key):
+    if isinstance(obj, tuple) and len(obj) == 2:
+        return obj[1] if obj[0] == key else None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return None
+
+def _bitstr_val(v):
+    if isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], int) and isinstance(v[1], int):
+        return v[0]
+    return v
+
+def _extract_sib1_fields(s1):
+    if not isinstance(s1, dict):
+        return None
+    if "criticalExtensions" in s1:
+        ce = s1["criticalExtensions"]
+        s1 = _choice_get(ce, "systemInformationBlockType1") or (ce if isinstance(ce, dict) else s1)
+    if not isinstance(s1, dict):
+        return None
+    cari = s1.get("cellAccessRelatedInfo")
+    if not isinstance(cari, dict):
+        cari = {}
+    cell_id = _bitstr_val(cari["cellIdentity"] if "cellIdentity" in cari else s1.get("cellIdentity"))
+    tac = _bitstr_val(cari["trackingAreaCode"] if "trackingAreaCode" in cari else s1.get("trackingAreaCode"))
+    plmn_list = cari.get("plmn-IdentityList")
+    if not isinstance(plmn_list, list):
+        pl_wrap = cari.get("plmn-Identity") or s1.get("plmn-Identity")
+        plmn_list = pl_wrap.get("plmn-IdentityList") if isinstance(pl_wrap, dict) else None
+    pl = {}
+    if isinstance(plmn_list, list) and plmn_list:
+        first = plmn_list[0]
+        if isinstance(first, dict):
+            inner = first.get("plmn-Identity")
+            pl = inner if isinstance(inner, dict) else first
+    out = {
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": pl.get("mcc"),
+        "mnc": pl.get("mnc"),
+    }
+    if any(v is not None for v in out.values()):
+        return out
+    return None
+
+def _si_items_from_c1(c1):
+    si = _choice_get(c1, "systemInformation")
+    if not isinstance(si, dict):
+        return []
+    ce = si.get("criticalExtensions")
+    r8 = _choice_get(ce, "systemInformation-r8")
+    if r8 is None:
+        r8 = _choice_get(_choice_get(ce, "c1"), "systemInformation-r8")
+    if not isinstance(r8, dict):
+        return []
+    items = r8.get("sib-TypeAndInfo")
+    if not isinstance(items, list):
+        items = r8.get("si-MessageList")
+    return items if isinstance(items, list) else []
+
+def _dl_sch_facts_from_val(v):
+    if not isinstance(v, dict):
+        return None
+    f = sib1_facts(v)
+    if f is not None:
+        return f
+    try:
+        c1 = _choice_get(v.get("message"), "c1")
+        items = _si_items_from_c1(c1)
+        si_types = []
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                if item[0].lower().startswith("sib"):
+                    si_types.append(item[0])
+            elif isinstance(item, dict):
+                si_types.extend(k for k in item if isinstance(k, str) and k.lower().startswith("sib"))
+        if si_types:
+            return {"si_types": sorted(set(si_types))}
+    except Exception:
+        pass
     return None
 
 def dl_sch_facts(msg):
-    # strict APER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
+    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
         v = _adec("BCCH_DL_SCH_Message", msg, 2)
         if not v:
             return None
-        m = v.get("message", {})
-        f = sib1_facts({"message": m})
-        if f is None:
-            try:
-                ce = m["c1"]["systemInformation"]["criticalExtensions"]["c1"]
-                if isinstance(ce, dict):
-                    lst = (ce.get("systemInformation-r8", {}) or {}).get("si-MessageList", [])
-                    if lst:
-                        f = {"si_types": sorted(k for k in lst[0] if k.startswith("sIB"))}
-            except Exception:
-                pass
-        return f
+        return _dl_sch_facts_from_val(v)
     except Exception:
         return None
 
 def sib1_facts(top):
-    out = {}
+    if not isinstance(top, dict):
+        return None
     try:
-        ce = top["message"]["c1"]["systemInformationBlockType1"]["criticalExtensions"]
-        s1 = ce.get("systemInformationBlockType1", ce)
-        out["cell_id"] = s1.get("cellIdentity")
-        out["tac"] = s1.get("trackingAreaCode")
-        pl = s1.get("cellAccessRelatedInfo", {}).get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-        out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
+        c1 = _choice_get(top.get("message"), "c1")
+        s1 = _choice_get(c1, "systemInformationBlockType1")
+        out = _extract_sib1_fields(s1)
+        if out:
+            return out
     except Exception:
         pass
-    if not out:
-        try:
-            si = top["message"]["c1"]["systemInformation"]["criticalExtensions"]\
-                   ["c1"]["systemInformation-r8"]["si-MessageList"]
-            for item in si:
-                if "sIB1" in item:
-                    s1 = item["sIB1"]
-                    out["cell_id"] = s1.get("cellIdentity")
-                    out["tac"] = s1.get("trackingAreaCode")
-                    pl = s1.get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-                    out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-        except Exception:
-            return None
-    return out or None
+    try:
+        c1 = _choice_get(top.get("message"), "c1")
+        for item in _si_items_from_c1(c1):
+            s1 = _choice_get(item, "sib1") or _choice_get(item, "sIB1")
+            out = _extract_sib1_fields(s1)
+            if out:
+                return out
+    except Exception:
+        return None
+    return None
 
 def load_state():
     try:
@@ -226,6 +281,8 @@ def load_state():
 
 def save_state(st):
     atomic_write_json(STATE_F, st)
+
+_sha_cache = {}
 
 def _sha256_file(path, chunk_size=65536):
     h = hashlib.sha256()
@@ -313,68 +370,118 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        for path in sorted(os.listdir(RING)):
+        ring_files = sorted(os.listdir(RING))
+        ring_set = set(ring_files)
+        for k in list(_sha_cache):
+            if k not in ring_set:
+                del _sha_cache[k]
+        for path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(RING, path)
-            sz = os.path.getsize(p)
+            st_stat = os.stat(p)
+            sz = st_stat.st_size
+            ino = st_stat.st_ino
             off = st["offsets"].get(path, 0)
             if off >= sz:
                 continue
-            f = open(p, "rb")
-            f.seek(off)
-            while True:
-                h = f.read(12)
-                if len(h) < 12:
-                    break
-                ln, lt = struct.unpack("<HH", h[:4])
-                if ln < 12 or ln > 65535:
-                    off += 12
-                    continue
-                body = f.read(ln - 12)
-                off += ln
-                if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                    q = struct.unpack("<Q", h[4:12])[0]
-                    rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                    if -140 <= rssi <= -20:
-                        phy_samples.append((qc_ts(q), rssi))
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
-                if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                    pr = parse_ext(body)
-                    if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
-                            if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
-                                if v:
-                                    pages += 1
-                                    page_recs += page_count(v)
+            if off == 0:
+                hasher = hashlib.sha256()
+                hashed_off = 0
+            else:
+                cached = _sha_cache.get(path)
+                if cached is not None and cached[0] == ino and cached[1] == off:
+                    hasher = cached[2].copy()
+                    hashed_off = off
+                else:
+                    hasher = None
+                    hashed_off = -1
+            with open(p, "rb") as f:
+                f.seek(off)
+                while True:
+                    h = f.read(12)
+                    if len(h) < 12:
+                        break
+                    if hasher is not None:
+                        hasher.update(h)
+                        hashed_off += len(h)
+                    ln, lt = struct.unpack("<HH", h[:4])
+                    if ln < 12 or ln > 65535:
+                        off += 12
+                        continue
+                    body = f.read(ln - 12)
+                    if hasher is not None:
+                        hasher.update(body)
+                        hashed_off += len(body)
+                    off += ln
+                    if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                        q = struct.unpack("<Q", h[4:12])[0]
+                        rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                        if -140 <= rssi <= -20:
+                            phy_samples.append((qc_ts(q), rssi))
+                    if lt == LOG_PCCH_V9:
+                        v = _adec("PCCH_Message", body, 2)
+                        if v:
+                            pages += 1
+                            page_recs += page_count(v)
+                    if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                        pr = parse_ext(body)
+                        if pr:
+                            phy, freq, sfn, chtype, msg = pr
+                            ev = body[0]
+                            rec = {"pci": phy, "earfcn": freq, "src": "diag",
+                                   "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                   "t": time.time()}
+                            if msg:
+                                if ev > 0 and chtype in CH_NAMES:
+                                    if chtype == CH_BCCH_BCH:
+                                        v = _adec("BCCH_BCH_Message", msg, 2)
+                                        if v:
+                                            mfp = mib_facts(v)
+                                            if mfp:
+                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    elif chtype == CH_PCCH:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                    elif chtype == CH_BCCH_DLSCH:
+                                        f2 = dl_sch_facts(msg)
+                                        if f2:
+                                            rec.update(f2)
+                                            if f2.get("cell_id") is not None:
+                                                sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                                 else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                        cells[(phy, freq)] = rec
-                        n_parsed += 1
+                                    # chtype unreliable in v0 logs or unknown; strict UPER class-tries
+                                    v = _adec("BCCH_BCH_Message", msg, 2)
+                                    if v:
+                                        mfp = mib_facts(v)
+                                        if mfp:
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    else:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                        else:
+                                            f2 = dl_sch_facts(msg)
+                                            if f2:
+                                                rec.update(f2)
+                                                if f2.get("cell_id") is not None:
+                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
+                            cells[(phy, freq)] = rec
+                            n_parsed += 1
+            if hasher is not None:
+                _sha_cache[path] = (ino, hashed_off, hasher)
+            else:
+                _sha_cache.pop(path, None)
             st["offsets"][path] = off
-            f.close()
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
-                    hsh = _sha256_file(p)
+                    if hasher is not None and hashed_off == sz and off == sz:
+                        hsh = hasher.copy().hexdigest()[:32]
+                    else:
+                        hsh = _sha256_file(p)
                     manifest_rows.append((path, sz, hsh, time.time()))
                     manifest_shas[path] = sz
                 except Exception:

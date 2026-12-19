@@ -6,7 +6,7 @@ DECK_DIR="${DECK_DIR:-$CH/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"
 HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
 CHROOT_LOG="${CHROOT_LOG:-/root/deck/logs/deck.log}"
-KMSG_PATH="${KMSG_PATH:-/dev/kmsg}"
+KMSG="${KMSG:-/dev/kmsg}"
 PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
 PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
 PSTORE_DIR="${PSTORE_DIR:-/sys/fs/pstore}"
@@ -253,17 +253,18 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG_PATH:-}" ] && [ ! -L "$KMSG_PATH" ]; then
-    if [ -c "$KMSG_PATH" ] || [ -f "$KMSG_PATH" ]; then
-      printf '99-deck: %s\n' "$_km_msg" >> "$KMSG_PATH" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
     fi
   fi
+  return 0
 }
 
 
 boot_log() {
   _msg="$1"
-  _expected_uid="${2:-0}"
+  _expected_uid="${2:-${DECK_EXPECTED_UID:-0}}"
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
     rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
@@ -276,14 +277,18 @@ boot_log() {
 
 # Atomically persist a structured boot-health state file after verifying parent
 # directory and target/temp file trust (ownership, permissions, no symlinks).
-# Usage: write_boot_health <phase> <status> <consecutive_failures> <last_error> [expected_uid]
+# Usage: write_boot_health <phase> <status> <consecutive_failures> <last_error> [expected_uid] [target_file]
 write_boot_health() {
   _bh_phase="${1:-unknown}"
   _bh_status="${2:-UNKNOWN}"
   _bh_failures="${3:-0}"
   _bh_reason="${4:-none}"
   _bh_uid="${5:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
-  _bh_file="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+  if [ "$#" -ge 6 ]; then
+    _bh_file="$6"
+  else
+    _bh_file="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+  fi
 
   case "$_bh_failures" in
     ''|*[!0-9]*) _bh_failures=0 ;;
@@ -378,8 +383,7 @@ check_pil_guard_status() {
     _pil_line="[BOOT][PIL] a506_zap guard: $_pil_state | firmware_image=MISSING($_pil_missing)"
   fi
 
-  boot_log "$_pil_line"
-  kmsg_log "$_pil_line"
+  boot_log "$_pil_line" "$_pil_uid"
 }
 
 # Copy panic/ramoops artifacts from /sys/fs/pstore into a bounded UTC-timestamped archive.
