@@ -21,10 +21,12 @@
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
 import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
 
+import deck_config
+
 CADENCE_S = 10
-OUT = "/data/local/gnss.jsonl"
-LOCK = "/root/deck/gnss_log.lock"
-RFDB = "/root/deck/rf.db"
+OUT = os.path.join(deck_config.DECK_DATA_DIR, "gnss.jsonl")
+LOCK = os.path.join(deck_config.DECK_DIR, "gnss_log.lock")
+RFDB = deck_config.RFDB
 HEARTBEAT_S = 600
 
 def dumpsys_location():

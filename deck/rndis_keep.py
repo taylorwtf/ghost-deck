@@ -6,7 +6,11 @@ import subprocess
 import sys
 import time
 
-LOCK_PATH = "/root/deck/run/rndis_keep.lock"
+import deck_config
+
+RNDIS_CIDR = deck_config.RNDIS_CIDR
+RNDIS_IP = deck_config.RNDIS_IP
+LOCK_PATH = os.path.join(deck_config.DECK_DIR, "run", "rndis_keep.lock")
 IP_TIMEOUT = 5
 POLL_INTERVAL = 20
 
@@ -46,7 +50,7 @@ def acquire_lock(lock_path=None):
 
 
 def ensure_rndis_interface(timeout=IP_TIMEOUT):
-    """Bring up rndis0 and ensure 10.77.77.2/24 is assigned if the interface exists."""
+    """Bring up rndis0 and ensure RNDIS_CIDR is assigned if the interface exists."""
     try:
         link = subprocess.run(
             ["ip", "link", "show", "rndis0"],
@@ -73,9 +77,9 @@ def ensure_rndis_interface(timeout=IP_TIMEOUT):
             )
             return False
 
-        if b"10.77.77.2" not in addr.stdout:
+        if RNDIS_IP.encode() not in addr.stdout:
             subprocess.run(
-                ["ip", "addr", "add", "10.77.77.2/24", "dev", "rndis0"],
+                ["ip", "addr", "add", RNDIS_CIDR, "dev", "rndis0"],
                 capture_output=True,
                 timeout=timeout,
             )

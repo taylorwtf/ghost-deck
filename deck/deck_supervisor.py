@@ -5,9 +5,12 @@
 import json, os, shutil, subprocess, sys, time
 import urllib.request
 
-DECK = os.environ.get("DECK_DIR", "/root/deck")
-LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
+import deck_config
+
+DECK = deck_config.DECK_DIR
+LOG_DIR = os.environ.get("DECK_LOG_DIR", deck_config.LOG_DIR)
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
+NTP_HOST = deck_config.NTP_HOST
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
@@ -131,7 +134,7 @@ def sntp():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(5)
-        s.sendto(b"\x1b" + 47 * b"\0", ("129.6.1.1", 123))
+        s.sendto(b"\x1b" + 47 * b"\0", (NTP_HOST, 123))
         d = s.recv(1024)
         t = struct.unpack("!11I", d[40:84])[10] - 2208988800
         if abs(t - time.time()) > 2:
@@ -181,9 +184,13 @@ last_sntp = 0.0
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
-DAEMONS = ["/root/deck/deck_server.py", "/root/deck/rf_collector.py",
-           "/root/deck/lte/lte_watch.py", "/root/deck/lte_decode.py",
-           "/root/deck/rf_watchdog.py"]
+DAEMONS = [
+    os.path.join(DECK, "deck_server.py"),
+    os.path.join(DECK, "rf_collector.py"),
+    os.path.join(DECK, "lte", "lte_watch.py"),
+    os.path.join(DECK, "lte_decode.py"),
+    os.path.join(DECK, "rf_watchdog.py"),
+]
 
 
 def alive(path):

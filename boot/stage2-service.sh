@@ -1,12 +1,40 @@
 #!/system/bin/sh
 # Stage2 boot hook: wait for chroot deck, evict factory diag holder, start lte_watch
+_stage2_ch="${CH:-${DECK_CHROOT_DIR:-/data/local/linux}}"
+_stage2_deck="${DECK_DIR:-/root/deck}"
+case "$_stage2_deck" in
+  "$_stage2_ch"/*) _stage2_host_deck="$_stage2_deck" ;;
+  *) _stage2_host_deck="$_stage2_ch$_stage2_deck" ;;
+esac
+_stage2_env="${DECK_ENV_SH:-$_stage2_host_deck/deck_env.sh}"
+if [ ! -f "$_stage2_env" ] && [ -f "$(dirname "$0")/../deck/deck_env.sh" ]; then
+  _stage2_env="$(dirname "$0")/../deck/deck_env.sh"
+fi
+if [ -f "$_stage2_env" ]; then
+  # shellcheck source=../deck/deck_env.sh
+  . "$_stage2_env"
+fi
+: "${DECK_DIR:=/root/deck}"
+: "${DECK_DATA_DIR:=/data/local}"
+: "${DECK_STATE_DIR:=/data/adb/edge-core}"
+: "${DECK_CHROOT_DIR:=/data/local/linux}"
 
-EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
+EDGE_CORE_DIR="${EDGE_CORE_DIR:-$DECK_STATE_DIR}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
-CH="${CH:-/data/local/linux}"
-DECK_LOG_DIR="${DECK_LOG_DIR:-$CH/root/deck/logs}"
+CH="${CH:-$DECK_CHROOT_DIR}"
+case "$DECK_DIR" in
+  "$CH"/*)
+    HOST_DECK_DIR="$DECK_DIR"
+    CHROOT_DECK_DIR="${DECK_DIR#"$CH"}"
+    ;;
+  *)
+    CHROOT_DECK_DIR="$DECK_DIR"
+    HOST_DECK_DIR="$CH$CHROOT_DECK_DIR"
+    ;;
+esac
+DECK_LOG_DIR="${DECK_LOG_DIR:-$HOST_DECK_DIR/logs}"
 HOST_DECK_LOG="${HOST_DECK_LOG:-$DECK_LOG_DIR/deck.log}"
 STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-$HOST_DECK_LOG}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
@@ -232,19 +260,19 @@ stage2_main() {
 
   pkill -f hq_ftm 2>/dev/null
   if ! pgrep -f lte_watch.py >/dev/null; then
-    _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1
+    _s2_launch_py "lte_watch" "$CHROOT_DECK_DIR/lte/lte_watch.py" 1
   else
     stage2_log "lte_watch already up"
   fi
-  pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1
-  pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1
-  pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
-  pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
+  pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "$CHROOT_DECK_DIR/rf_collector.py" 1
+  pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "$CHROOT_DECK_DIR/rf_watchdog.py" 1
+  pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "$CHROOT_DECK_DIR/usb_pull.py" 1
+  pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "$CHROOT_DECK_DIR/lte_decode.py" 1
 
-  _s2_launch_py "deck_supervisor" "/root/deck/deck_supervisor.py" 1
+  _s2_launch_py "deck_supervisor" "$CHROOT_DECK_DIR/deck_supervisor.py" 1
 
-  if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
-    chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
+  if verify_trusted_script "$CH$CHROOT_DECK_DIR/launch_keep.sh" 0; then
+    chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh $CHROOT_DECK_DIR/launch_keep.sh"
   else
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
   fi

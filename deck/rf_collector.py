@@ -4,23 +4,27 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
-SOCK = "/data/misc/wifi/sockets/wlan0"
-DB = "/root/deck/rf.db"
-LTE_STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"
+import deck_config
+
+SOCK = os.path.join(deck_config.WIFI_SOCKETS_DIR, "wlan0")
+DB = deck_config.RFDB
+STATE_DIR = deck_config.DECK_STATE_DIR
+LTE_STATE = os.path.join(STATE_DIR, "lte_state.json")
+SIDE = deck_config.SIDE_STATE
+CHROOT_SOCKETS_DIR = deck_config.CHROOT_WIFI_SOCKETS_DIR
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = b"/data/misc/wifi/sockets"
-        dst = b"/data/local/linux/data/misc/wifi/sockets"
-        os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
+        src = deck_config.WIFI_SOCKETS_DIR.encode()
+        dst = CHROOT_SOCKETS_DIR.encode()
+        os.makedirs(CHROOT_SOCKETS_DIR, exist_ok=True)
         libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
     except Exception:
         pass
-OUT = "/data/adb/edge-core/deck_state.json"
-OUI = "/root/deck/oui.txt"
+OUT = os.path.join(STATE_DIR, "deck_state.json")
+OUI = deck_config.OUI_FILE
 SCAN_S, POLL_S = 15, 5
 PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400

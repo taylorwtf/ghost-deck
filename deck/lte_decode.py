@@ -5,11 +5,14 @@
 import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
+import deck_config
+
+PYLIBS = deck_config.PYLIBS_DIR
+for p in (PYLIBS,):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-RING = "/root/deck/lte/ring"
+RING = deck_config.RING_DIR
 
 def ensure_pycrate():
     try:
@@ -25,13 +28,13 @@ def ensure_pycrate():
                     "http://127.0.0.1:8099/" + name, timeout=20).read()
             except Exception:
                 continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
+            os.makedirs(PYLIBS, exist_ok=True)
             if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
+                open(os.path.join(PYLIBS, "sys.py"), "wb").write(data)
                 continue
-            wp = "/root/deck/pylibs/pycrate.whl"
+            wp = os.path.join(PYLIBS, "pycrate.whl")
             open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
+            zipfile.ZipFile(wp).extractall(PYLIBS)
             try:
                 import pycrate_lte  # noqa
                 return True
@@ -44,7 +47,8 @@ def ensure_pycrate():
 LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
-PHY_F = "/data/adb/edge-core/phy_rssi.json"
+STATE_DIR = deck_config.DECK_STATE_DIR
+PHY_F = os.path.join(STATE_DIR, "phy_rssi.json")
 QC_EPOCH = 315964800             # 1980-01-06
 
 def qc_ts(q):
@@ -53,12 +57,12 @@ def qc_ts(q):
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
             CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
-RFDB = "/root/deck/rf.db"
-LTE_STATE = "/data/adb/edge-core/lte_state.json"
-STATE_F = "/data/adb/edge-core/decode_state.json"
-CELLS_F = "/data/adb/edge-core/decoded_cells.json"
-MIB_F = "/data/adb/edge-core/mib_obs.json"
-PAGE_F = "/data/adb/edge-core/paging_obs.json"
+RFDB = deck_config.RFDB
+LTE_STATE = os.path.join(STATE_DIR, "lte_state.json")
+STATE_F = os.path.join(STATE_DIR, "decode_state.json")
+CELLS_F = os.path.join(STATE_DIR, "decoded_cells.json")
+MIB_F = os.path.join(STATE_DIR, "mib_obs.json")
+PAGE_F = os.path.join(STATE_DIR, "paging_obs.json")
 LOG_PCCH_V9 = 0xB0CB
 
 import copy

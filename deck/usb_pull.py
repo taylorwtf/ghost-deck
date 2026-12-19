@@ -1,9 +1,11 @@
 import json, os, re, subprocess, time, urllib.request
 
+import deck_config
+
 BASE = "http://127.0.0.1:8099/"          # adb-reversed i9 http.server
-OUT = "/root/deck/lte/usb_ring"
+OUT = deck_config.USB_RING_DIR
+STATE_F = os.path.join(deck_config.DECK_STATE_DIR, "usb_pull_state.json")
 CAP = 250 * 1024 * 1024
-os.makedirs(OUT, exist_ok=True)
 
 def listing():
     try:
@@ -13,6 +15,7 @@ def listing():
         return None
 
 def sync():
+    os.makedirs(OUT, exist_ok=True)
     files = listing()
     if files is None:
         subprocess.run(["adb", "devices"], check=False) if False else None
@@ -37,11 +40,18 @@ def sync():
         if tot > CAP:
             try: os.unlink(p)
             except OSError: pass
-    with open("/data/adb/edge-core/usb_pull_state.json", "w") as f:
+    with open(STATE_F, "w") as f:
         json.dump({"ts": time.strftime("%FT%T%z"), "pulled": got,
                    "files": len(os.listdir(OUT))}, f)
     return got
 
-while True:
-    sync()
-    time.sleep(45)
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    while True:
+        sync()
+        time.sleep(45)
+
+
+if __name__ == "__main__":
+    main()

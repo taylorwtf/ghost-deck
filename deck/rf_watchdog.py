@@ -3,16 +3,21 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, sqlite3, sys, time
 
-DB = "/root/deck/rf.db"
-STATE = "/data/adb/edge-core/deck_state.json"
-BASE = "/root/deck/watchdog.json"
-OUT = "/data/adb/edge-core/watchdog_state.json"
-WD_RESET = "/data/adb/edge-core/wd_reset"
-LTE_STATE = "/data/adb/edge-core/lte_state.json"
-MIB_OBS = "/data/adb/edge-core/mib_obs.json"
-PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
+import deck_config
+
+DB = deck_config.RFDB
+STATE_DIR = deck_config.DECK_STATE_DIR
+STATE = os.path.join(STATE_DIR, "deck_state.json")
+LTE_STATE = os.path.join(STATE_DIR, "lte_state.json")
+WD_RESET = os.path.join(STATE_DIR, "wd_reset")
+MIB_OBS = os.path.join(STATE_DIR, "mib_obs.json")
+PAGING_OBS = os.path.join(STATE_DIR, "paging_obs.json")
+BASE = os.path.join(deck_config.DECK_DIR, "watchdog.json")
+OUT = os.path.join(STATE_DIR, "watchdog_state.json")
+HA_TOKEN_FILE = deck_config.HA_TOKEN_FILE
+HA_URL = deck_config.HA_URL
 CYCLE = 10
 _hb = 0
 
@@ -32,16 +37,16 @@ def ha_push(entity, state, attrs):
     # Home Assistant REST push; best-effort sink for phone-side alerting
     try:
         import urllib.request
-        with open("/root/deck/ha_token") as f:
-            tok = f.read().strip()
+        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
         req = urllib.request.Request(
-            "http://172.20.10.8:8123/api/states/" + entity,
+            HA_URL.rstrip("/") + "/api/states/" + entity,
             data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
             headers={"Authorization": "Bearer " + tok,
                      "Content-Type": "application/json"}, method="POST")
         urllib.request.urlopen(req, timeout=5).read()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[rf_watchdog] ha_push failed for {entity}: {e}", file=sys.stderr, flush=True)
 
 
 def normalize_base(base):

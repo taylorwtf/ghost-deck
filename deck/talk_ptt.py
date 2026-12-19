@@ -17,11 +17,13 @@ import fcntl
 import subprocess
 import signal
 
-LOCK = "/root/deck/talk_ptt.lock"
-ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
-TALK_DIR = "/data/local/talk"
-TALK_JSONL = "/data/local/talk.jsonl"
-ALERTS = "/data/local/alerts.jsonl"
+import deck_config
+
+LOCK = os.path.join(deck_config.DECK_DIR, "talk_ptt.lock")
+ALSA_LOCK = os.path.join(deck_config.DECK_DIR, "alsa_pcm0c8.lock")
+TALK_DIR = os.path.join(deck_config.DECK_DATA_DIR, "talk")
+TALK_JSONL = os.path.join(deck_config.DECK_DATA_DIR, "talk.jsonl")
+ALERTS = os.path.join(deck_config.DECK_DATA_DIR, "alerts.jsonl")
 GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
@@ -157,6 +159,7 @@ def check_timeouts(now=None):
         stop_rec(now, "max-dur")
     elif not slots and (now - touch_last) >= GAP:
         stop_rec(now, "fp-gap")
+
 
 
 def main():

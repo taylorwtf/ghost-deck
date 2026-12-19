@@ -25,18 +25,23 @@
 # Cadence: 30 s snapshots + event-driven change lines. Single instance: /root/deck lockfile.
 import errno, fcntl, json, os, sqlite3, struct, sys, time
 
+import deck_config
+
 CADENCE_S = 30
-RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
-OUT = "/data/local/modem.jsonl"
-LOCK = "/root/deck/modem_log.lock"
-STATE_F = "/root/deck/modem_log_state.json"
-RFDB = "/root/deck/rf.db"
-EDGE = "/data/adb/edge-core"
+RING_DIRS = (deck_config.USB_RING_DIR, deck_config.RING_DIR)
+OUT = os.path.join(deck_config.DECK_DATA_DIR, "modem.jsonl")
+LOCK = os.path.join(deck_config.DECK_DIR, "modem_log.lock")
+STATE_F = os.path.join(deck_config.DECK_DIR, "modem_log_state.json")
+RFDB = deck_config.RFDB
+EDGE = deck_config.DECK_STATE_DIR
 LOG_RRC_OTA, LOG_PHY_SERING = 0xB0C0, 0xB112
 PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
-sys.path.insert(0, "/root/deck")
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (_SCRIPT_DIR, deck_config.DECK_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)

@@ -7,13 +7,18 @@
 # No simulated data: state reflects reality.
 import collections, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
+_DECK_MOD_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DECK_MOD_DIR not in sys.path:
+    sys.path.insert(0, _DECK_MOD_DIR)
+import deck_config
+
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
-BASE = "/root/deck/lte"
-RING = BASE + "/ring"
-STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"   # telephony sidecar (rfprobe phase; absent => unknown)
-QCS = "/root/deck/lte/qcsuper"
+BASE = deck_config.LTE_DIR
+RING = deck_config.RING_DIR
+STATE = os.path.join(deck_config.DECK_STATE_DIR, "lte_state.json")
+SIDE = deck_config.SIDE_STATE    # telephony sidecar (rfprobe phase; absent => unknown)
+QCS = deck_config.QCS_DIR
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
 SOCK_DIR = "/run/lte_watch"

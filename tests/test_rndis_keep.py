@@ -36,10 +36,11 @@ class TestLaunchKeepScript(unittest.TestCase):
 
         self.assertNotIn("/tmp/rndis_keep.lock", content)
         self.assertNotIn("rndis_keep.lock", content)
-        self.assertIn('LOG_DIR="/root/deck/logs"', content)
-        self.assertIn('LOG="$LOG_DIR/deck.log"', content)
+        self.assertIn(': "${DECK_DIR:=/root/deck}"', content)
+        self.assertIn('LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"', content)
+        self.assertIn('LOG="${LOG:-$LOG_DIR/deck.log}"', content)
         self.assertIn(
-            'setsid /usr/bin/python3 -u /root/deck/rndis_keep.py >> "$LOG" 2>&1 < /dev/null &',
+            'setsid /usr/bin/python3 -u "$DECK_DIR/rndis_keep.py" >> "$LOG" 2>&1 < /dev/null &',
             content,
         )
         self.assertIn("echo LAUNCH-KEEP-DONE", content)
