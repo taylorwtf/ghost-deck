@@ -13,16 +13,23 @@ import time
 import json
 import fcntl
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 LOCK = "/root/deck/sensor_daemon.lock"
 OUT = "/data/local/sensors.jsonl"
 
-lock = open(LOCK, "w")
-try:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    sys.exit(0)
-lock.write(str(os.getpid()))
-lock.flush()
+
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    return safe_io.open_nofollow_lock(path, mode=0o600, create_parent=True)
+
+
+def append_record(path, rec):
+    with safe_io.open_nofollow_append(path) as f:
+        f.write(json.dumps(rec) + "\n")
 
 
 def input_map():
@@ -57,56 +64,80 @@ def open_node(path):
     return os.fdopen(fd, "rb", buffering=0)
 
 
-m = input_map()
-want = {"accel": ("accel",), "gyro": ("gyro",), "light": ("light", "als"),
-        "mag": ("magn", "compass"), "prox": ("prox", "prs")}
-nodes = {}
-for name, path in m.items():
-    n = name.lower()
-    for label, keys in want.items():
-        if label in nodes:
-            continue
-        if any(k in n for k in keys):
+def main():
+    try:
+        lock = acquire_lock(LOCK)
+    except OSError as e:
+        print("[sensor_daemon] failed to open lockfile %s: %s" % (LOCK, e),
+              file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock is None:
+        sys.exit(0)
+
+    m = input_map()
+    want = {"accel": ("accel",), "gyro": ("gyro",), "light": ("light", "als"),
+            "mag": ("magn", "compass"), "prox": ("prox", "prs")}
+    nodes = {}
+    for name, path in m.items():
+        n = name.lower()
+        for label, keys in want.items():
+            if label in nodes:
+                continue
+            if any(k in n for k in keys):
+                try:
+                    nodes[label] = open_node(path)
+                except OSError:
+                    pass
+
+    if not nodes:
+        try:
+            append_record(OUT, {"ts": time.time(), "type": "init",
+                                "error": "no input nodes", "seen": list(m)})
+        except OSError as e:
+            print("[sensor_daemon] failed to write %s: %s" % (OUT, e),
+                  file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    try:
+        append_record(OUT, {"ts": time.time(), "type": "init",
+                            "nodes": {k: v.name for k, v in nodes.items()}})
+    except OSError as e:
+        print("[sensor_daemon] failed to write %s: %s" % (OUT, e),
+              file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
+    last_write = 0.0
+    while True:
+        for label, f in nodes.items():
+            for _ in range(64):
+                ev = read_ev(f)
+                if ev is None:
+                    break
+                typ, code, val = ev
+                if typ in (1, 3):  # EV_KEY / EV_ABS
+                    a = agg[label]
+                    a["n"] += 1
+                    av = abs(val)
+                    if av > a["max_abs"]:
+                        a["max_abs"] = av
+                    a["last"] = val
+        now = time.time()
+        if now - last_write >= 1.0:
+            rec = {"ts": now, "type": "sensor_tick"}
+            for label, a in agg.items():
+                rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
+                              "last": a["last"]}
+                a["n"] = 0
+                a["max_abs"] = 0.0
             try:
-                nodes[label] = open_node(path)
-            except OSError:
-                pass
+                append_record(OUT, rec)
+            except OSError as e:
+                print("[sensor_daemon] failed to write %s: %s" % (OUT, e),
+                      file=sys.stderr, flush=True)
+            last_write = now
+        time.sleep(0.25)
 
-if not nodes:
-    with open(OUT, "a") as f:
-        f.write(json.dumps({"ts": time.time(), "type": "init",
-                            "error": "no input nodes", "seen": list(m)}) + "\n")
-    sys.exit(1)
 
-with open(OUT, "a") as f:
-    f.write(json.dumps({"ts": time.time(), "type": "init",
-                        "nodes": {k: v.name for k, v in nodes.items()}}) + "\n")
-
-agg = {k: {"n": 0, "max_abs": 0.0, "last": None} for k in nodes}
-last_write = 0.0
-while True:
-    for label, f in nodes.items():
-        for _ in range(64):
-            ev = read_ev(f)
-            if ev is None:
-                break
-            typ, code, val = ev
-            if typ in (1, 3):  # EV_KEY / EV_ABS
-                a = agg[label]
-                a["n"] += 1
-                av = abs(val)
-                if av > a["max_abs"]:
-                    a["max_abs"] = av
-                a["last"] = val
-    now = time.time()
-    if now - last_write >= 1.0:
-        rec = {"ts": now, "type": "sensor_tick"}
-        for label, a in agg.items():
-            rec[label] = {"n": a["n"], "max_abs": round(a["max_abs"], 1),
-                          "last": a["last"]}
-            a["n"] = 0
-            a["max_abs"] = 0.0
-        with open(OUT, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-        last_write = now
-    time.sleep(0.25)
+if __name__ == "__main__":
+    main()

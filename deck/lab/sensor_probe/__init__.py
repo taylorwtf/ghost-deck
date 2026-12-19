@@ -8,7 +8,7 @@ from __future__ import annotations
 DEFAULT_LAB_DIR = "/data/local/lab"
 DEFAULT_STATE_FILE = f"{DEFAULT_LAB_DIR}/sensor_state.json"
 DEFAULT_JSONL_FILE = f"{DEFAULT_LAB_DIR}/sensor_fusion.jsonl"
-DEFAULT_LOCK_FILE = f"{DEFAULT_LAB_DIR}/sensor_probe.lock"
+DEFAULT_LOCK_FILE = "/root/deck/sensor_probe.lock"
 
 SENSOR_TYPES = ("accel", "gyro", "mag", "baro")
 

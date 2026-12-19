@@ -27,6 +27,14 @@ import tempfile
 import time
 import wave
 
+try:
+    from deck import safe_io
+except ImportError:
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    import safe_io
+
 TINYCAP = "/system/bin/tinycap"
 TINYPLAY = "/system/bin/tinyplay"
 ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
@@ -87,26 +95,13 @@ def acquire_alsa_lock_nb(lock_path=ALSA_LOCK):
     Returns an open file handle on success, or None if another process (e.g. talk_ptt.py)
     holds the lock.
     """
-    lock_dir = os.path.dirname(lock_path)
-    if lock_dir:
-        os.makedirs(lock_dir, exist_ok=True)
-    fh = open(lock_path, "a+")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        try:
-            fh.close()
-        except OSError:
-            pass
-        return None
-    try:
-        fh.seek(0)
-        fh.truncate()
-        fh.write("acoustic_probe:%d\n" % os.getpid())
-        fh.flush()
-    except OSError:
-        pass
-    return fh
+    return safe_io.open_nofollow_lock(
+        lock_path,
+        mode=0o600,
+        create_parent=True,
+        blocking=False,
+        pid_text="acoustic_probe:%d\n" % os.getpid(),
+    )
 
 
 def release_alsa_lock(fh):
@@ -700,14 +695,16 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
 
 
 def atomic_write_json(path, payload):
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp, path)
+    safe_io.atomic_write_json_safe(
+        path,
+        payload,
+        indent=2,
+        sort_keys=True,
+        trailing_newline=True,
+        prefix=".tmp_acoustic_",
+        suffix=".json",
+        create_parent=True,
+    )
 
 
 def run_probe_suite(
