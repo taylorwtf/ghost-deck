@@ -137,10 +137,12 @@ class TestHudTerrainAndDomReconcile(unittest.TestCase):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             src = fh.read()
 
-        self.assertIn("for(var _hr=0;_hr<8;_hr++)", src)
-        self.assertIn("while(HUD_R.length>8)HUD_R.pop()", src)
-        self.assertIn("for(var hi=0;hi<8;hi++)", src)
-        self.assertIn("while(HIST_R.length>8)HIST_R.pop()", src)
+        self.assertIn("HUD_SLICES=8", src)
+        self.assertIn("for(var _hr=0;_hr<HUD_SLICES;_hr++)", src)
+        self.assertIn("while(HUD_R.length>HUD_SLICES)HUD_R.pop()", src)
+        self.assertIn("HIST_SLICES=8", src)
+        self.assertIn("for(var hi=0;hi<HIST_SLICES;hi++)", src)
+        self.assertIn("while(HIST_R.length>HIST_SLICES)HIST_R.pop()", src)
         self.assertNotIn("for(var _hr=0;_hr<12;_hr++)", src)
         self.assertNotIn("for(var hi=0;hi<16;hi++)", src)
 
