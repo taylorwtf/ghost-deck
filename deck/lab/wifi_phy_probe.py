@@ -36,6 +36,11 @@ try:
         lab_runtime_path,
         prune_sqlite_tables,
     )
+    from deck.lab.wifi_sockets import (
+        DEFAULT_VENDOR_WPA_SOCK,
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
@@ -51,8 +56,14 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         lab_runtime_path,
         prune_sqlite_tables,
     )
+    from wifi_sockets import (  # type: ignore
+        DEFAULT_VENDOR_WPA_SOCK,
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
 
-DEFAULT_SOCK = "/data/misc/wifi/sockets/wlan0"
+DEFAULT_SOCK = DEFAULT_VENDOR_WPA_SOCK
+DEFAULT_SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DEFAULT_DB = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock"))
 DEFAULT_TIMEOUT = 1.5
@@ -90,15 +101,23 @@ def _safe_int(val):
         return None
 
 
-def wpa_cmd(cmd, sock_path=DEFAULT_SOCK, timeout=DEFAULT_TIMEOUT):
+def wpa_cmd(
+    cmd,
+    sock_path=None,
+    timeout=DEFAULT_TIMEOUT,
+    candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+):
     """Send a single wpa_supplicant control command with a bounded timeout.
 
-    Returns (status, payload) where status is 'OK' or 'STANDBY'.
+    Resolves vendor-first Unix sockets via stat.S_ISSOCK when sock_path is omitted.
+    Returns (status, payload) where status is 'OK' or 'STANDBY', distinguishing
+    'ERR socket_absent' from 'ERR wpa_ctrl_timeout'.
     """
-    if not sock_path or not os.path.exists(sock_path):
+    resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
+    if not resolved_sock:
         return "STANDBY", "ERR socket_absent"
 
-    sock_dir = os.path.dirname(sock_path) or "/tmp"
+    sock_dir = os.path.dirname(resolved_sock) or "/tmp"
     client_path = os.path.join(
         sock_dir,
         f"wpc_lab_{os.getpid()}_{threading.get_ident()}",
@@ -115,18 +134,21 @@ def wpa_cmd(cmd, sock_path=DEFAULT_SOCK, timeout=DEFAULT_TIMEOUT):
             os.chmod(client_path, 0o666)
         except OSError:
             pass
-        s.connect(sock_path)
+        s.connect(resolved_sock)
         s.sendall(cmd.encode("utf-8"))
         chunks = []
+        timed_out = False
         deadline = time.monotonic() + timeout
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                timed_out = True
                 break
             s.settimeout(rem)
             try:
                 data = s.recv(4096)
             except socket.timeout:
+                timed_out = True
                 break
             if not data:
                 break
@@ -135,6 +157,8 @@ def wpa_cmd(cmd, sock_path=DEFAULT_SOCK, timeout=DEFAULT_TIMEOUT):
                 break
         text = "".join(chunks)
         if not text.strip():
+            if timed_out:
+                return "STANDBY", "ERR wpa_ctrl_timeout"
             return "STANDBY", "ERR empty_reply"
         return "OK", text
     except OSError as exc:
@@ -397,7 +421,7 @@ def summarize_unverified_fields(signal_data, bss_records):
 
 
 def probe_once(
-    sock_path=DEFAULT_SOCK,
+    sock_path=None,
     db_conn=None,
     jsonl_path=None,
     timeout=DEFAULT_TIMEOUT,
@@ -405,26 +429,30 @@ def probe_once(
     jsonl_writer=None,
     jsonl_max_bytes=DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups=DEFAULT_JSONL_BACKUPS,
+    candidates=DEFAULT_WPA_SOCK_CANDIDATES,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
     t0 = time.monotonic()
     ts = time.time()
 
-    if not sock_path or not os.path.exists(sock_path):
+    resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
+    reason = "OK"
+    if not resolved_sock:
         signal_data = parse_signal_poll("")
         bss_records = []
         status = "STANDBY"
+        reason = "WPA_SOCKET_MOUNT_MISSING"
     else:
-        sig_status, sig_raw = wpa_cmd("SIGNAL_POLL", sock_path=sock_path, timeout=timeout)
+        sig_status, sig_raw = wpa_cmd("SIGNAL_POLL", sock_path=resolved_sock, timeout=timeout)
         signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
 
-        scan_status, scan_raw = wpa_cmd("SCAN_RESULTS", sock_path=sock_path, timeout=timeout)
+        scan_status, scan_raw = wpa_cmd("SCAN_RESULTS", sock_path=resolved_sock, timeout=timeout)
         scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
 
         bss_records = []
         for row in scan_rows[:max_bss]:
             bssid = row["bssid"]
-            b_status, b_raw = wpa_cmd("BSS " + bssid, sock_path=sock_path, timeout=timeout)
+            b_status, b_raw = wpa_cmd("BSS " + bssid, sock_path=resolved_sock, timeout=timeout)
             if b_status != "OK":
                 continue
             parsed = parse_bss(b_raw, fallback_bssid=bssid)
@@ -433,10 +461,18 @@ def probe_once(
 
         if sig_status == "STANDBY" and scan_status == "STANDBY":
             status = "STANDBY"
+            if sig_raw == "ERR wpa_ctrl_timeout" or scan_raw == "ERR wpa_ctrl_timeout":
+                reason = "WPA_CTRL_UNRESPONSIVE"
+            elif sig_raw == "ERR socket_absent":
+                reason = "WPA_SOCKET_MOUNT_MISSING"
+            else:
+                reason = sig_raw
         elif signal_data["status"] == "LIVE" or bss_records:
             status = "LIVE"
+            reason = "OK"
         else:
             status = "STANDBY"
+            reason = "NO_LIVE_WIFI"
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     field_status = summarize_unverified_fields(signal_data, bss_records)
@@ -444,6 +480,8 @@ def probe_once(
     cycle = {
         "ts": ts,
         "status": status,
+        "reason": reason,
+        "sock_path": resolved_sock,
         "latency_ms": latency_ms,
         "bss_count": len(bss_records),
         "signal_poll": signal_data,
@@ -517,7 +555,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Isolated opt-in Wi-Fi PHY probe for wpa_supplicant SIGNAL_POLL and BSS <bssid>."
     )
-    parser.add_argument("--sock", default=DEFAULT_SOCK, help="wpa_supplicant ctrl socket path")
+    parser.add_argument(
+        "--sock",
+        default=None,
+        help="explicit wpa_supplicant ctrl socket path (default: auto-probe vendor then legacy)",
+    )
     parser.add_argument("--db", default=DEFAULT_DB, help="isolated lab SQLite DB path")
     parser.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="non-blocking flock single-instance lockfile")
     parser.add_argument("--jsonl", default=None, help="optional rotating JSONL output path")

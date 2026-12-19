@@ -28,6 +28,11 @@ BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
+WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
+WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
+WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
+WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -601,14 +606,48 @@ prep() {
   fi
 
   # 4. Android Wi-Fi control sockets bind mount (optional)
-  if ! is_mounted "$CH/data/misc/wifi/sockets"; then
-    _prep_mkdir_err=$(mkdir -p "$CH/data/misc/wifi/sockets" 2>&1)
+  _wifi_dst="${WIFI_SOCKETS_DST:-$CH/data/misc/wifi/sockets}"
+  _wifi_vendor_dst="${WIFI_SOCKETS_VENDOR_DST:-$CH/data/vendor/wifi/wpa/sockets}"
+  _wifi_src=""
+  if [ -n "${WIFI_SOCKETS_SRC:-}" ]; then
+    _wifi_src="$WIFI_SOCKETS_SRC"
+  elif [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
+    boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+    _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
+  elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ]; then
+    _wifi_src="$WIFI_SOCKETS_VENDOR_SRC"
+  else
+    _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
+  fi
+
+  if [ -L "$_wifi_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
+  elif [ -L "$_wifi_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst is a symlink"
+  elif ! is_mounted "$_wifi_dst"; then
+    _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
     _prep_mkdir_rc=$?
     if [ "$_prep_mkdir_rc" -ne 0 ]; then
       _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/data/misc/wifi/sockets (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
     else
-      mount_with_retry "$CH/data/misc/wifi/sockets" optional -o bind /data/vendor/wifi/wpa/sockets "$CH/data/misc/wifi/sockets" || true
+      mount_with_retry "$_wifi_dst" optional -o bind "$_wifi_src" "$_wifi_dst" || true
+    fi
+  fi
+
+  # 4b. Mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists (optional)
+  if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
+    if [ -L "$_wifi_vendor_dst" ]; then
+      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst is a symlink"
+    elif ! is_mounted "$_wifi_vendor_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_wifi_vendor_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_vendor_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_wifi_vendor_dst" optional -o bind "$WIFI_SOCKETS_VENDOR_SRC" "$_wifi_vendor_dst" || true
+      fi
     fi
   fi
 

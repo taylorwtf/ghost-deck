@@ -811,6 +811,125 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertNotIn("libc.mount", source)
         self.assertNotIn("/data/local/linux/data/misc/wifi/sockets", source)
 
+    def test_vendor_first_socket_resolution_and_legacy_fallback(self):
+        td = tempfile.mkdtemp(prefix="mlab_vendor_")
+        self.addCleanup(shutil.rmtree, td, True)
+        vendor_sock = os.path.join(td, "vendor_wlan0")
+        legacy_sock = os.path.join(td, "legacy_wlan0")
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+
+        def vendor_handler(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-48\nLINKSPEED=144\nFREQUENCY=5180\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:10\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        def legacy_handler(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-66\nLINKSPEED=72\nFREQUENCY=2437\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:20\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        vendor_srv = FakeWpaServer(vendor_sock, vendor_handler)
+        legacy_srv = FakeWpaServer(legacy_sock, legacy_handler)
+        vendor_srv.start()
+        legacy_srv.start()
+        self.addCleanup(vendor_srv.close)
+        self.addCleanup(legacy_srv.close)
+
+        client = wml.WpaSignalClient(
+            sock_path=None,
+            timeout_s=0.2,
+            client_dir=td,
+            sock_candidates=(vendor_sock, legacy_sock),
+        )
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+        self.addCleanup(sampler.close)
+
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertEqual(client.resolved_sock_path, vendor_sock)
+        self.assertEqual(reading["bssid"], "aa:bb:cc:dd:ee:10")
+        self.assertTrue(reading["roam_guard_active"])
+        self.assertIsNone(reading["degraded_reason"])
+
+        # Remove vendor socket -> falls back to legacy socket
+        vendor_srv.close()
+        reading2, err2 = sampler.sample()
+        self.assertIsNone(err2)
+        self.assertEqual(client.resolved_sock_path, legacy_sock)
+        self.assertEqual(reading2["bssid"], "aa:bb:cc:dd:ee:20")
+        self.assertTrue(reading2["roam_guard_active"])
+
+    def test_unresponsive_socket_vs_missing_mount_and_roam_guard_degraded_flag(self):
+        td = tempfile.mkdtemp(prefix="mlab_unresp_")
+        self.addCleanup(shutil.rmtree, td, True)
+        silent_sock = os.path.join(td, "silent_wlan0")
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        # Server binds socket but never replies (None -> silent, emulates stock Android wpa_ctrl policy)
+        silent_srv = FakeWpaServer(silent_sock, lambda _cmd: None)
+        silent_srv.start()
+        self.addCleanup(silent_srv.close)
+
+        client = wml.WpaSignalClient(
+            sock_path=None,
+            timeout_s=0.1,
+            client_dir=td,
+            sock_candidates=(silent_sock, os.path.join(td, "missing_legacy")),
+        )
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=proc_file,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+        )
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=1))
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=4096, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+        )
+        self.addCleanup(sampler.close)
+
+        # 1. Socket exists & silent + /proc/net/wireless live -> fallback with roam_guard_active=False
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   55.  -56.  -94.  0 0 0 0 0 0\n")
+        doc = daemon.step()
+        self.assertEqual(doc["source"], "proc_wireless")
+        self.assertEqual(doc["link_status"], "LIVE")
+        self.assertIs(doc["roam_guard_active"], False)
+        self.assertEqual(doc["degraded_reason"], "WPA_CTRL_UNRESPONSIVE")
+
+        persisted = wml.read_motion_state(state_file)
+        self.assertIs(persisted["roam_guard_active"], False)
+        self.assertEqual(persisted["degraded_reason"], "WPA_CTRL_UNRESPONSIVE")
+
+        # 2. Socket exists & silent + disconnected -> STANDBY with WPA_CTRL_UNRESPONSIVE (not mount missing)
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+        doc_unresp = daemon.step()
+        self.assertEqual(doc_unresp["state"], "STANDBY")
+        self.assertEqual(doc_unresp["reason"], "WPA_CTRL_UNRESPONSIVE")
+        self.assertIsNone(doc_unresp["rssi_dbm"])
+        self.assertIs(doc_unresp["roam_guard_active"], False)
+
+        # 3. Socket removed -> STANDBY with WPA_SOCKET_MOUNT_MISSING
+        silent_srv.close()
+        doc_missing = daemon.step()
+        self.assertEqual(doc_missing["state"], "STANDBY")
+        self.assertEqual(doc_missing["reason"], "WPA_SOCKET_MOUNT_MISSING")
+        self.assertIsNone(doc_missing["rssi_dbm"])
+
 
 if __name__ == "__main__":
     unittest.main()
