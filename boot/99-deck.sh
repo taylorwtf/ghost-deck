@@ -662,6 +662,11 @@ main_loop() {
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
+  # --- battery governor (graceful load shedding instead of brownout) ---
+  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
+    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null &
+  fi
+
   sync 2>/dev/null || true
 
   # --- supervise the deck supervisor ---
