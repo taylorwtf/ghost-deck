@@ -554,7 +554,7 @@ def terminate_process_group(proc: Optional[subprocess.Popen], grace_seconds: flo
 
 
 class _IptablesLoopbackGuard:
-    """Best-effort temporary iptables rule restricting port 43555 to loopback only.
+    """Temporary iptables rule restricting port 43555 to loopback only.
 
     Because vendored ``adb_bridge.c:L763`` binds ``INADDR_ANY`` on port 43555,
     this guard drops non-loopback ingress to that port for the lifetime of the probe.
@@ -564,6 +564,7 @@ class _IptablesLoopbackGuard:
         self.port = port
         self.enabled = enabled
         self.active = False
+        self.last_error: Optional[str] = None
 
     def _rule_args(self, action: str) -> List[str]:
         return [
@@ -582,19 +583,38 @@ class _IptablesLoopbackGuard:
         ]
 
     def install(self) -> bool:
-        if not self.enabled or shutil.which("iptables") is None:
+        self.active = False
+        self.last_error = None
+        if not self.enabled:
+            return False
+        if shutil.which("iptables") is None:
+            self.last_error = "iptables binary not found in PATH"
             return False
         try:
             res = subprocess.run(
                 self._rule_args("-I"),
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 timeout=5,
                 check=False,
             )
-            self.active = res.returncode == 0
-        except OSError:
+            if res.returncode == 0:
+                self.active = True
+            else:
+                stderr_text = (res.stderr or b"").decode("utf-8", "replace").strip()
+                if stderr_text:
+                    self.last_error = (
+                        f"iptables exited with code {res.returncode}: {stderr_text[:256]}"
+                    )
+                else:
+                    self.last_error = f"iptables exited with code {res.returncode}"
+                self.active = False
+        except subprocess.TimeoutExpired as exc:
             self.active = False
+            self.last_error = f"iptables timed out after {exc.timeout}s"
+        except OSError as exc:
+            self.active = False
+            self.last_error = f"iptables execution failed: {exc}"
         return self.active
 
     def remove(self) -> None:
@@ -608,7 +628,7 @@ class _IptablesLoopbackGuard:
                 timeout=5,
                 check=False,
             )
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
             self.active = False
@@ -837,8 +857,17 @@ class StandaloneDiagProbe:
             # 4. Stage vendored ARM64 adb_bridge binary with mode 0700.
             staged_bin = stage_adb_bridge(self.config.bridge_src, self.config.bridge_dst)
 
-            # 5. Best-effort loopback exposure restriction for port 43555 (INADDR_ANY caveat).
+            # 5. Enforce loopback exposure restriction for port 43555 (INADDR_ANY caveat).
             guard_active = self._iptables_guard.install()
+            if self.config.enable_iptables_guard and not guard_active:
+                report = _base_report("FAIL", "IPTABLES_GUARD_FAILED", self.config)
+                report["exposure_guard"]["iptables_guard_active"] = False
+                if self._iptables_guard.last_error:
+                    report["exposure_guard"]["iptables_guard_error"] = (
+                        self._iptables_guard.last_error
+                    )
+                write_report(report, self.config.report_path)
+                return 1, report
 
             # 6. Launch adb_bridge on Android host side.
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
