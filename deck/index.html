@@ -604,7 +604,8 @@ body.sleep .pulse{animation:none}
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
-button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus{outline-offset:-2px}
 button:focus{outline-offset:2px}
 input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus{border-color:var(--ui-border-active)}
 
@@ -642,7 +643,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    <div class="tab" data-v="act"><span class="nav-num">09</span><span class="nav-lbl">ACT</span></div>
   </div>
   <div id="main">
-   <div class="view on" id="v-hud">
+   <div class="view on scroll-region" id="v-hud" tabindex="0" role="region" aria-label="HUD view">
     <div id="scopeBay">
      <div id="scopeHead">
       <span class="sc-title">LIVE RF SPECTRUM &amp; EMITTER SCOPE</span>
@@ -667,7 +668,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div class="hudL">
       <div id="narr"><span class="ni-tag">INTEL</span>CALIBRATING AIRSPACE TELEMETRY</div>
       <div id="conWrap">
-       <div class="tbl-scroll"><div class="tbl-inner">
+       <div class="tbl-scroll scroll-region" tabindex="0" role="region" aria-label="Contacts table"><div class="tbl-inner">
         <div id="conHead" class="row">
          <div class="rt">TYPE</div><div class="ri">IDENTITY <span class="r" id="conCount" style="margin-left:8px;color:#94a0b8;font-weight:400;text-transform:none"></span></div>
          <div class="rf">BAND / FREQ</div>
@@ -676,7 +677,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
          <div class="ro">LAST</div>
          <div class="rc">SRC</div>
         </div>
-        <div id="cb"></div>
+        <div id="cb" class="scroll-region" tabindex="0" role="group" aria-label="Contacts list"></div>
        </div></div>
        <div id="conFoot"><span>CLICK ROW OR SPECTRUM PEAK TO INSPECT DOSSIER</span><span id="conScrollHint">SCROLL TABLE</span></div>
       </div>
@@ -700,13 +701,13 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       </div>
       <div id="alrMod">
        <div class="pan-hd"><span>ANOMALY STREAM</span><span class="r">watchdog rules &middot; newest first</span></div>
-       <div id="alrBox"></div>
+       <div id="alrBox" class="scroll-region" tabindex="0" role="group" aria-label="Anomaly stream"></div>
        <div id="alrFoot"><span>WATCHDOG TELEMETRY</span><span id="alrCount">0 EVENTS</span><span class="alr-act" id="alrExport">EXPORT LEDGER</span></div>
       </div>
      </div>
     </div>
    </div>
-   <div class="view" id="v-wifi">
+   <div class="view scroll-region" id="v-wifi" tabindex="0" role="region" aria-label="Wi-Fi view">
     <div id="heatBay">
      <div class="h2">AIRSPACE OCCUPANCY HEATMAP <span class="r" id="heatMeta">6H · 5-MIN BUCKETS</span></div>
      <canvas id="heatC" width="1818" height="240"></canvas>
@@ -717,7 +718,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="fpGrid"></div>
     </div>
     <div class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></div>
-    <div class="tbl-scroll"><div class="tbl-inner">
+    <div class="tbl-scroll scroll-region" tabindex="0" role="region" aria-label="Wi-Fi BSS observations table"><div class="tbl-inner">
      <div class="row conhead">
       <div class="rt">BSSID</div><div class="ri">SSID</div>
       <div class="rf">CH / MHz</div>
@@ -729,13 +730,13 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="wifiRows"></div>
     </div></div>
    </div>
-   <div class="view" id="v-lte">
+   <div class="view scroll-region" id="v-lte" tabindex="0" role="region" aria-label="LTE view">
     <div class="grid2">
      <div class="card">
       <div class="h2">DECODED CELLS <span class="r">diag-sourced, persists across churn</span></div>
       <div id="lteCells"></div>
       <div class="h2" style="margin-top:16px">RING FILES <span class="r" id="ringCount"></span></div>
-      <div id="ringList" class="kv" style="max-height:170px;overflow-y:auto"></div>
+      <div id="ringList" class="kv scroll-region" tabindex="0" role="group" aria-label="Ring files" style="max-height:170px;overflow-y:auto"></div>
      </div>
      <div class="card">
       <div class="h2">PHY RSSI &middot; 24H <span class="r">0xB112 antenna RX level, dBm</span></div>
@@ -750,7 +751,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <div id="lteTruthKv" class="kv" style="margin-top:10px"></div>
       </div>
    </div>
-   <div class="view" id="v-alr">
+   <div class="view scroll-region" id="v-alr" tabindex="0" role="region" aria-label="Alerts view">
     <div class="grid2">
      <div class="card">
       <div class="h2">RULES ARMED <span class="r">watchdog engine</span></div>
@@ -758,13 +759,13 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <div class="h2" style="margin-top:18px">HOME ASSISTANT</div>
       <div id="haBox" class="kv"></div>
      </div>
-     <div class="card" style="max-height:920px;overflow-y:auto">
+     <div class="card scroll-region" tabindex="0" role="group" aria-label="Alerts list" style="max-height:920px;overflow-y:auto">
       <div class="h2">ALERTS <span class="r">every alert carries sev, rule, time</span></div>
       <div id="alertRows"></div>
      </div>
     </div>
    </div>
-   <div class="view" id="v-fx">
+   <div class="view scroll-region" id="v-fx" tabindex="0" role="region" aria-label="Forensics view">
     <div class="card" style="margin-bottom:14px">
      <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></div>
      <div class="fx-key" id="wfLegend"></div>
@@ -786,7 +787,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <div class="card">
      <div class="h2">PROVENANCE VAULT <span class="r" id="vaultMeta">ring manifest · sha256 re-verify</span></div>
-     <div id="vaultRows" class="kv" style="max-height:260px;overflow-y:auto"></div>
+     <div id="vaultRows" class="kv scroll-region" tabindex="0" role="group" aria-label="Provenance vault" style="max-height:260px;overflow-y:auto"></div>
     </div>
    </div>
    <div class="view" id="v-field">
@@ -799,15 +800,15 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
    </div>
-   <div class="view" id="v-pres">
+   <div class="view scroll-region" id="v-pres" tabindex="0" role="region" aria-label="Presence view">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
     <div id="presNow"></div>
     <div class="fx-key" id="presLegend"></div>
-    <div id="presGrid"></div>
+    <div id="presGrid" class="scroll-region" tabindex="0" role="group" aria-label="Presence grid"></div>
     <div class="h2" style="margin-top:14px">PRESENCE LEDGER <span class="r" id="presLedgerMeta">who · when · how long · labeled</span></div>
-    <div id="presLedger" class="kv" style="max-height:260px;overflow-y:auto"></div>
+    <div id="presLedger" class="kv scroll-region" tabindex="0" role="group" aria-label="Presence ledger" style="max-height:260px;overflow-y:auto"></div>
    </div>
-   <div class="view" id="v-graph">
+   <div class="view scroll-region" id="v-graph" tabindex="0" role="region" aria-label="Graph view">
     <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
     <canvas id="graphC" width="1816" height="940"></canvas>
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
@@ -815,34 +816,34 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <select id="sigSel" class="ui-ctrl ui-select"></select>
     <canvas id="sigC" width="1816" height="260"></canvas>
    </div>
-   <div class="view" id="v-act">
+   <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
     <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:11px;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
     <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
-    <div id="actLog" class="kv" style="max-height:240px;overflow-y:auto"></div>
+    <div id="actLog" class="kv scroll-region" tabindex="0" role="group" aria-label="Command receipts" style="max-height:240px;overflow-y:auto"></div>
    </div>
   </div>
  </div>
- <div id="rep" class="ovl narrow">
+ <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Shift report">
   <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
-  <pre id="repB" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
+  <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
   <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
  </div>
  <div id="toast"></div>
- <div id="drawer" class="ovl">
+ <div id="drawer" class="ovl scroll-region" tabindex="0" role="region" aria-label="Contact details">
   <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160"></canvas>
   <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
  </div>
- <div id="pal" class="ovl narrow">
+ <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Contact search">
   <div class="ovh"><span>CONTACT SEARCH</span><span class="x" id="palX">CLOSE</span></div>
   <label class="sr-only" for="palI">Filter contacts</label>
   <input id="palI" placeholder="TYPE TO FILTER CONTACTS"/>
   <div id="palL"></div>
  </div>
- <div id="opDrawer" class="ovl narrow">
+ <div id="opDrawer" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Operator studio">
   <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><span class="x" id="opDrwX">CLOSE</span></div>
   <div class="op-sec-lbl">SAVED OPERATORS (HOT-SWAP)</div>
   <div id="opRoster"></div>
@@ -1820,7 +1821,7 @@ function refreshStaleEndpoints(v){
 function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  for(i=0;i<tabs.length;i++)tabs[i].className="tab"+(tabs[i].getAttribute("data-v")===v?" on":"");
  var vs=document.querySelectorAll(".view");
- for(i=0;i<vs.length;i++)vs[i].className="view"+(vs[i].id==="v-"+v?" on":"");
+ for(i=0;i<vs.length;i++){if(vs[i].id==="v-"+v)vs[i].classList.add("on");else vs[i].classList.remove("on");}
  renderActiveView();
  if(v==="hud"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
  if(v==="fx"){if(_isStale("exports",60000))loadExports();drawFx2();drawVault();}
@@ -1989,7 +1990,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
  var cells=d.cells||[];var nb=144;
  g.font="9px Menlo,monospace";
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
-  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b></div>";return;}
+  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b></div>";return;}
  var labW=110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4),colW=Math.max(2,Math.floor((W-labW-10)/nb));
  var winS=(d.hours?d.hours*3600:86400)||1;
  var absNow=Math.max(Date.now()/1000,d.mib_ts||0);
@@ -2024,7 +2025,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
  var m1=$("lteTruthMeta");if(m1)m1.textContent="24H · "+cells.length+" PCI TRACED · SIM "+(d.sim||"ABSENT");
  var kv=$("lteTruthKv");
  if(kv){var h="";var m=d.mib||{};
-  h+="<div>SIM: <b>"+(d.sim||"ABSENT")+"</b> · MIB: <b>"+(m.dl_bw||"?")+" / phich "+(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
+  h+="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b> · MIB: <b>"+esc(m.dl_bw||"?")+" / phich "+esc(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
   for(var i=0;i<cells.length;i++)h+="<div>PCI <b>"+cells[i].pci+"</b> EARFCN <b>"+cells[i].earfcn+"</b> HITS <b>"+cells[i].n+"</b> FIRST "+new Date(cells[i].first*1000).toISOString().slice(5,16).replace("T"," ")+" LAST "+new Date(cells[i].last*1000).toISOString().slice(5,16).replace("T"," ")+"</div>";
   kv.innerHTML=h;}
 }).catch(function(){})}
@@ -2175,9 +2176,13 @@ function updateHudScope(cons){HUD_CONS=cons||[];
   if(pkTxt!==_hudScopeMeta.pkTxt){_hudScopeMeta.pkTxt=pkTxt;_hudScopeMeta.pkNode.nodeValue=pkTxt;}
  }
  if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);}
-var HUD_BINS=120,HUD_R=[],HUD_PK=[],HUD_FRM=0;
+var HUD_BINS=120,HUD_SLICES=8,HUD_R=[],HUD_PK=[],HUD_FRM=0;
+var HUD_TIER_STROKE=["rgba(45,204,211,0.98)","rgba(45,204,211,0.44)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.15)","rgba(45,204,211,0.11)","rgba(45,204,211,0.08)"];
+var HUD_HAS_PATH2D=(typeof Path2D==="function");
+var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
+var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
-for(var _hr=0;_hr<12;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
+for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
 function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
  if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
  return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
@@ -2205,7 +2210,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
  for(i=0;i<HUD_BINS;i++){if(cur[i]>HUD_PK[i])HUD_PK[i]=cur[i];else HUD_PK[i]=Math.max(cur[i],HUD_PK[i]-0.08);}
- if(HUD_FRM%4===0){HUD_R.unshift(cur);if(HUD_R.length>8)HUD_R.pop();}
+ if(HUD_FRM%4===0){HUD_R.unshift(cur);while(HUD_R.length>HUD_SLICES)HUD_R.pop();}
  // Exact linear 25 dB/div calibrated axis (-10 to -110 dBm = 100 dB span) + crisp dBm reference gridlines
  x.font="700 10px 'JetBrains Mono',monospace";
  var dbM=[["-10",baseNear-peakH],["-35",baseNear-peakH*0.75],["-60",baseNear-peakH*0.50],["-85",baseNear-peakH*0.25],["-110",baseNear]];
@@ -2215,26 +2220,37 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
   x.fillStyle="#b2bdd2";x.fillText(dbM[di][0],14,dy+3);}
  // 2.5D Perspective RF Terrain Horizon (8 discrete stepped slices, clean floor separation)
  x.save();x.beginPath();x.rect(pL,28,pW,SH-48);x.clip();
- var pIn=84,tierAl=[0.98,0.44,0.34,0.26,0.20,0.15,0.11,0.08];
+ var pIn=84,invHudBins=1/(HUD_BINS-1);
  x.strokeStyle="rgba(45,204,211,0.14)";x.lineWidth=1;x.beginPath();
  x.moveTo(pL,baseNear);x.lineTo(pL+pIn,baseFar);
  x.moveTo(pR,baseNear);x.lineTo(pR-pIn,baseFar);
- x.moveTo(bd1,baseNear);x.lineTo(pL+pIn+(30/(HUD_BINS-1))*(pW-pIn*2),baseFar);
- x.moveTo(bd2,baseNear);x.lineTo(pL+pIn+(70/(HUD_BINS-1))*(pW-pIn*2),baseFar);
+ x.moveTo(bd1,baseNear);x.lineTo(pL+pIn+(30*invHudBins)*(pW-pIn*2),baseFar);
+ x.moveTo(bd2,baseNear);x.lineTo(pL+pIn+(70*invHudBins)*(pW-pIn*2),baseFar);
  x.stroke();
  var hDen=Math.max(1,HUD_R.length-1);
  for(var ri=HUD_R.length-1;ri>=0;ri--){
   var depth=ri/hDen,yBase=baseNear-depth*(baseNear-baseFar);
-  var inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=(1-depth*0.50)*peakH;
-  x.beginPath();
-  for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+(bi3/(HUD_BINS-1))*span,ry=yBase-row[bi3]*scaleH/100;
-   if(bi3===0)x.moveTo(rx,ry);else x.lineTo(rx,ry);}
-  x.lineTo(mL+span,SH);x.lineTo(mL,SH);x.closePath();x.fillStyle="#000000";x.fill();
-  x.beginPath();
-  for(var bi4=0;bi4<HUD_BINS;bi4++){var rx2=mL+(bi4/(HUD_BINS-1))*span,ry2=yBase-row[bi4]*scaleH/100;
-   if(bi4===0)x.moveTo(rx2,ry2);else x.lineTo(rx2,ry2);}
-  var al=tierAl[Math.min(ri,tierAl.length-1)];
-  x.strokeStyle="rgba(45,204,211,"+al.toFixed(2)+")";x.lineWidth=(ri===0)?2:1;x.stroke();}
+  var inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=(1-depth*0.50)*peakH,yScale=scaleH/100;
+  var strokeCol=HUD_TIER_STROKE[Math.min(ri,HUD_TIER_STROKE.length-1)];
+  if(HUD_HAS_PATH2D){
+   var ridge=new Path2D();
+   for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+bi3*invHudBins*span,ry=yBase-row[bi3]*yScale;
+    if(bi3===0)ridge.moveTo(rx,ry);else ridge.lineTo(rx,ry);}
+   var fillP=new Path2D(ridge);
+   fillP.lineTo(mL+span,SH);fillP.lineTo(mL,SH);fillP.closePath();
+   x.fillStyle="#000000";x.fill(fillP);
+   x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke(ridge);
+  }else{
+   x.beginPath();
+   for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+bi3*invHudBins*span,ry=yBase-row[bi3]*yScale;
+    HUD_RX[bi3]=rx;HUD_RY[bi3]=ry;
+    if(bi3===0)x.moveTo(rx,ry);else x.lineTo(rx,ry);}
+   x.lineTo(mL+span,SH);x.lineTo(mL,SH);x.closePath();x.fillStyle="#000000";x.fill();
+   x.beginPath();
+   for(var bi4=0;bi4<HUD_BINS;bi4++){
+    if(bi4===0)x.moveTo(HUD_RX[bi4],HUD_RY[bi4]);else x.lineTo(HUD_RX[bi4],HUD_RY[bi4]);}
+   x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke();
+  }}
  // Crisp white 1px peak-hold caps on front trace
  x.fillStyle="rgba(255,255,255,0.88)";
  for(i=0;i<HUD_BINS;i++)if(HUD_PK[i]>14){x.fillRect(pL+(i/(HUD_BINS-1))*pW-2,baseNear-(HUD_PK[i]*peakH/100)-2,4,2);}
@@ -2558,9 +2574,19 @@ if(document.fonts&&document.fonts.ready){
 }
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
-var F=null,FIMG=null,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0;
+var F=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0;
+var FCOL_R=null,FCOL_G=null,FCOL_B=null,FCOL_IA=null,FX_CUT=null,FX_S=null,FSTR_X=null,FSTR_C=null,FSTR_BG=null,FH_GRID=null,FG_COLS=null,FG_S0=null,FG_S1=null;
 var F0=600,F1=6000,FW=1864,FH=1010;
 var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,5900,0.66,1.0]];
+var FL_LE=(function(){var b=new ArrayBuffer(4);new Uint32Array(b)[0]=0x0a0b0c0d;return new Uint8Array(b)[0]===0x0d;})();
+function fPack(r,g,b,a){return FL_LE?(((a&255)<<24)|((b&255)<<16)|((g&255)<<8)|(r&255))>>>0:(((r&255)<<24)|((g&255)<<16)|((b&255)<<8)|(a&255))>>>0;}
+var FBG32=fPack(5,7,15,255),FVGRID32=fPack(14,17,27,255),FHGRID32=fPack(26,31,44,255);
+var FLUT_RA=new Int32Array(71),FLUT_GA=new Int32Array(71),FLUT_BA=new Int32Array(71),FLUT_IA=new Int32Array(71);
+var FLUT_GRA=new Int32Array(71),FLUT_GGA=new Int32Array(71),FLUT_GBA=new Int32Array(71),FLUT_GIA=new Int32Array(71);
+(function(){for(var i=0;i<=70;i++){var t=i/70,r=Math.round(45+181*t),g=Math.round(204-177*t),b=Math.round(211-90*t);
+ var af=0.20+0.8*t,a256=Math.round(af*256),ga256=Math.round(af*0.35*256);
+ FLUT_RA[i]=r*a256;FLUT_GA[i]=g*a256;FLUT_BA[i]=b*a256;FLUT_IA[i]=256-a256;
+ FLUT_GRA[i]=r*ga256;FLUT_GGA[i]=g*ga256;FLUT_GBA[i]=b*ga256;FLUT_GIA[i]=256-ga256;}})();
 function fX(m){for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
  if(m>=g[0]&&m<=g[1])return (g[2]+(m-g[0])/(g[1]-g[0])*(g[3]-g[2]))*FW;}
  return m<FSEG[0][0]?0:FW;}
@@ -2582,55 +2608,155 @@ function syncFieldSize(){
  if(changed){FW=w;FH=h;c.width=w;c.height=h;
   if(F){buildField();if(FIMG){var ctx=c.getContext("2d");if(ctx){ctx.clearRect(0,0,FW,FH);ctx.drawImage(FIMG,0,0);}}}}
  return changed;}
-addEventListener("resize",syncFieldSize);
-function buildField(){if(!F)return;var oc=document.createElement("canvas");oc.width=FW;oc.height=FH;
- var x=oc.getContext("2d");x.fillStyle="#05070f";x.fillRect(0,0,FW,FH);
- var i,gx;
+function onFieldResize(){if(FRESIZE_T)clearTimeout(FRESIZE_T);FRESIZE_T=setTimeout(function(){FRESIZE_T=0;syncFieldSize();},150);}
+addEventListener("resize",onFieldResize);
+function buildField(){if(!F||FW<1||FH<1)return;
+ if(!FIMG){FIMG=document.createElement("canvas");FIMG_CTX=FIMG.getContext("2d");}
+ if(FIMG_W!==FW||FIMG_H!==FH||!FIMG_DATA||FIMG.width!==FW||FIMG.height!==FH){
+  FIMG.width=FW;FIMG.height=FH;FIMG_W=FW;FIMG_H=FH;
+  FIMG_DATA=FIMG_CTX.createImageData(FW,FH);
+  FIMG_U32=new Uint32Array(FIMG_DATA.data.buffer);
+  FCOL_R=new Int32Array(FH);FCOL_G=new Int32Array(FH);FCOL_B=new Int32Array(FH);FCOL_IA=new Int32Array(FH);
+  FX_CUT=new Uint8Array(FW+1);FX_S=new Int32Array(FW+1);
+  FSTR_X=new Int32Array(FW+2);FSTR_C=new Uint32Array(FW+2);FSTR_BG=new Uint32Array(FW+2);
+  FH_GRID=new Uint8Array(FH);}
+ var x=FIMG_CTX,u32=FIMG_U32,wF=FW,hF=FH;
+ var colR=FCOL_R,colG=FCOL_G,colB=FCOL_B,colIA=FCOL_IA;
+ var xCut=FX_CUT,xToS=FX_S,stripX=FSTR_X,stripC=FSTR_C,stripBG=FSTR_BG,hGrid=FH_GRID;
+ var i,gx,xi,yi,mm,gy,ly,si,gi,ry;
+ if(xCut.fill)xCut.fill(0);else{for(i=0;i<=wF;i++)xCut[i]=0;}
+ xCut[0]=1;xCut[wF]=1;
  var FT=[700,880,1900,2150,2412,2437,2462,2620,5180,5500,5785,5885];
- for(i=0;i<FT.length;i++){gx=fX(FT[i]);x.strokeStyle="#232838";x.globalAlpha=.6;
-  x.beginPath();x.moveTo(gx,20);x.lineTo(gx,FH);x.stroke();x.globalAlpha=1;
-  x.fillStyle="#b6bcc9";x.font="bold 12px monospace";
-  var lb=FT[i]<3000?(FT[i]+""):((FT[i]/1000).toFixed(2)+"G");
-  x.fillText(lb,gx+3,15);}
- var mm,gy,ly;
- for(mm=0;mm<=F.mins;mm+=120){gy=(mm/F.mins)*FH;
-  if(mm>0&&mm<F.mins){x.strokeStyle="#1a1f2c";x.beginPath();x.moveTo(0,gy);x.lineTo(FW,gy);x.stroke();}
-  ly=mm===0?30:(mm>=F.mins?FH-6:Math.min(FH-6,Math.max(30,gy+16)));
-  x.fillStyle="#b6bcc9";x.font="bold 13px monospace";x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",FW-58,ly);}
- if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],ami=(F.t1-e.t)/60;
-  if(ami>F.mins)continue;var ex=fX(e.mhz),eyy=fY(F.mins-1-ami);
-  x.fillStyle="rgba(226,27,121,0.9)";x.fillRect(ex-3,eyy-3,6,6);
-  x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
-  x.beginPath();x.arc(ex,eyy,9,0,6.29);x.stroke();}
- var kk,idx=[];
- for(kk=0;kk<F.keys.length;kk++){var ke0=F.keys[kk];var cnt=0,r0=ke0.row;
-  for(var z=0;z<r0.length;z++)if(r0.charCodeAt(z)!==32)cnt++;
-  idx.push([cnt,kk]);}
- idx.sort(function(a,b){return b[0]-a[0];});
- var LABMAX={};for(var q2=0;q2<12&&q2<idx.length;q2++)LABMAX[F.keys[idx[q2][1]].k]=1;
+ var vGridX=[];
+ for(i=0;i<FT.length;i++){xi=Math.round(fX(FT[i]));
+  if(xi>=0&&xi<wF){xCut[xi]=1;xCut[xi+1]=1;vGridX.push(xi);}}
+ var groups={},groupList=[],visMeta=[];
  for(var k=0;k<F.keys.length;k++){var ke=F.keys[k];
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
-  var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),row=ke.row,mi,cc,v,a,yy,pxm=fX(ke.mhz)-w/2;
-  for(mi=0;mi<row.length;mi++){cc=row.charCodeAt(mi);if(cc===32)continue;
-   v=cc-143;a=0.20+0.8*Math.max(0,Math.min(1,(v+100)/70));
-   x.fillStyle=fColor(v,a);
-   yy=fY(mi);
-   x.fillRect(pxm,yy-(ke.kind==="lte"?1.6:0.55),w,ke.kind==="lte"?2.2:1.35);
-   if(mi+1<row.length&&row.charCodeAt(mi+1)===32){
-    x.fillStyle=fColor(v,a*0.35);x.fillRect(pxm,yy+0.7,w,1.1);}}
-  var lm=lastMi(row);
-  if(LABMAX[ke.k]||F.watch.indexOf(ke.k)>=0){
-   x.fillStyle=fColor(-40,0.95);x.font="bold 13px monospace";
-   x.fillText(String(ke.label).slice(0,18),fX(ke.mhz)+w/2+4,Math.max(12,fY(lm)-3));}}
- FIMG=oc;}
+  var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),pxm=fX(ke.mhz)-w/2;
+  var x0=Math.round(pxm),x1=Math.round(pxm+w);
+  if(x0<0)x0=0;if(x1>wF)x1=wF;
+  if(x0<x1){xCut[x0]=1;xCut[x1]=1;
+   var gk=(x0<<16)|x1,grp=groups[gk];
+   if(!grp){grp={x0:x0,x1:x1,list:[]};groups[gk]=grp;groupList.push(grp);}
+   grp.list.push(ke);}
+  visMeta.push([ke,w]);}
+ var nS=0;
+ for(xi=0;xi<=wF;xi++){if(xCut[xi]){xToS[xi]=nS;stripX[nS++]=xi;}}
+ var nStrips=nS-1;
+ for(si=0;si<nStrips;si++)stripBG[si]=FBG32;
+ for(i=0;i<vGridX.length;i++)stripBG[xToS[vGridX[i]]]=FVGRID32;
+ var nG=groupList.length;
+ if(nG>0){
+  if(!FG_COLS||FG_COLS.length<nG*hF)FG_COLS=new Uint32Array(nG*hF);
+  if(FG_COLS.fill)FG_COLS.fill(0,0,nG*hF);else{for(i=0,yi=nG*hF;i<yi;i++)FG_COLS[i]=0;}
+  if(!FG_S0||FG_S0.length<nG){FG_S0=new Int32Array(nG);FG_S1=new Int32Array(nG);}}
+ var gCols=FG_COLS,gS0=FG_S0,gS1=FG_S1;
+ var yScale=hF/F.mins,yBase=(F.mins-0.5)*yScale;
+ var actCnt={};
+ for(gi=0;gi<nG;gi++){
+  var gItem=groupList[gi],gList=gItem.list;
+  gS0[gi]=xToS[gItem.x0];gS1[gi]=xToS[gItem.x1];
+  if(colR.fill){colR.fill(0);colG.fill(0);colB.fill(0);colIA.fill(256);}
+  else{for(ry=0;ry<hF;ry++){colR[ry]=0;colG[ry]=0;colB[ry]=0;colIA[ry]=256;}}
+  for(var li=0;li<gList.length;li++){
+   var ke2=gList[li],row=ke2.row,rLen=row.length,cnt=0,mi,cc,v,ci;
+   var isLte=ke2.kind==="lte",yTop=(isLte?1.6:0.55)-0.5,yBot=(isLte?0.6:0.80)+0.5;
+   var yy=yBase;
+   for(mi=0;mi<rLen;mi++,yy-=yScale){
+    cc=row.charCodeAt(mi);if(cc===32)continue;
+    cnt++;v=cc-143;ci=v+100;if(ci<0)ci=0;else if(ci>70)ci=70;
+    var y0=(yy-yTop)|0,y1=(yy+yBot)|0;
+    if(y0<0)y0=0;if(y1>hF)y1=hF;
+    var ra=FLUT_RA[ci],ga=FLUT_GA[ci],ba=FLUT_BA[ci],ia=FLUT_IA[ci];
+    for(ry=y0;ry<y1;ry++){
+     colR[ry]=ra+((colR[ry]*ia+128)>>8);
+     colG[ry]=ga+((colG[ry]*ia+128)>>8);
+     colB[ry]=ba+((colB[ry]*ia+128)>>8);
+     colIA[ry]=(colIA[ry]*ia+128)>>8;}
+    if(mi+1<rLen&&row.charCodeAt(mi+1)===32){
+     var gy0=(yy+1.2)|0,gy1=(yy+2.3)|0;
+     if(gy0<0)gy0=0;if(gy1>hF)gy1=hF;
+     var gra=FLUT_GRA[ci],gga=FLUT_GGA[ci],gba=FLUT_GBA[ci],gia=FLUT_GIA[ci];
+     for(ry=gy0;ry<gy1;ry++){
+      colR[ry]=gra+((colR[ry]*gia+128)>>8);
+      colG[ry]=gga+((colG[ry]*gia+128)>>8);
+      colB[ry]=gba+((colB[ry]*gia+128)>>8);
+      colIA[ry]=(colIA[ry]*gia+128)>>8;}}}
+   actCnt[ke2.k]=cnt;}
+  for(ry=0,i=gi;ry<hF;ry++,i+=nG){
+   var fia=colIA[ry];if(fia===256)continue;
+   var aByte=256-fia;if(aByte>255)aByte=255;else if(aByte<1)aByte=1;
+   gCols[i]=((aByte<<24)|(((colB[ry]+128)>>8)<<16)|(((colG[ry]+128)>>8)<<8)|((colR[ry]+128)>>8))>>>0;}}
+ if(hGrid.fill)hGrid.fill(0);else{for(ry=0;ry<hF;ry++)hGrid[ry]=0;}
+ for(mm=120;mm<F.mins;mm+=120){yi=Math.round((mm/F.mins)*hF);if(yi>=0&&yi<hF)hGrid[yi]=1;}
+ for(ry=0;ry<hF;ry++){
+  if(hGrid[ry]){for(si=0;si<nStrips;si++)stripC[si]=FHGRID32;}
+  else if(ry<20){for(si=0;si<nStrips;si++)stripC[si]=FBG32;}
+  else{for(si=0;si<nStrips;si++)stripC[si]=stripBG[si];}
+  var gOff=ry*nG;
+  for(gi=0;gi<nG;gi++){
+   var cv=gCols[gOff+gi];if(cv===0)continue;
+   var aB=cv>>>24,fr=cv&255,fg=(cv>>>8)&255,fb=(cv>>>16)&255;
+   var s0=gS0[gi],s1=gS1[gi];
+   if(aB===255){
+    var opq=FL_LE?((0xff000000|(fb<<16)|(fg<<8)|fr)>>>0):fPack(fr,fg,fb,255);
+    for(si=s0;si<s1;si++)stripC[si]=opq;}
+   else{
+    var fia2=256-aB;
+    if(FL_LE){
+     for(si=s0;si<s1;si++){var p=stripC[si];
+      var nr=fr+(((p&255)*fia2+128)>>8);
+      var ng=fg+((((p>>>8)&255)*fia2+128)>>8);
+      var nb=fb+((((p>>>16)&255)*fia2+128)>>8);
+      stripC[si]=(0xff000000|(nb<<16)|(ng<<8)|nr)>>>0;}}
+    else{
+     for(si=s0;si<s1;si++){var p2=stripC[si];
+      var nr2=fr+((((p2>>>24)&255)*fia2+128)>>8);
+      var ng2=fg+((((p2>>>16)&255)*fia2+128)>>8);
+      var nb2=fb+((((p2>>>8)&255)*fia2+128)>>8);
+      stripC[si]=fPack(nr2,ng2,nb2,255);}}}}
+  var rowStart=ry*wF;
+  for(si=0;si<nStrips;si++){
+   var col32=stripC[si],pos=rowStart+stripX[si];
+   while(si+1<nStrips&&stripC[si+1]===col32)si++;
+   var end=rowStart+stripX[si+1];
+   if(end-pos>=64&&u32.fill)u32.fill(col32,pos,end);
+   else{while(pos<end)u32[pos++]=col32;}}}
+ x.putImageData(FIMG_DATA,0,0);
+ x.fillStyle="#b6bcc9";x.font="bold 12px monospace";
+ for(i=0;i<FT.length;i++){gx=fX(FT[i]);
+  var lb=FT[i]<3000?(FT[i]+""):((FT[i]/1000).toFixed(2)+"G");
+  x.fillText(lb,gx+3,15);}
+ x.fillStyle="#b6bcc9";x.font="bold 13px monospace";
+ for(mm=0;mm<=F.mins;mm+=120){gy=(mm/F.mins)*hF;
+  ly=mm===0?30:(mm>=F.mins?hF-6:Math.min(hF-6,Math.max(30,gy+16)));
+  x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",wF-58,ly);}
+ var idx=[];
+ for(i=0;i<visMeta.length;i++)idx.push([actCnt[visMeta[i][0].k]||0,i]);
+ idx.sort(function(a,b){return b[0]-a[0];});
+ var LABMAX={};for(var q2=0;q2<12&&q2<idx.length;q2++)LABMAX[visMeta[idx[q2][1]][0].k]=1;
+ x.fillStyle="rgba(200,52,134,0.95)";x.font="bold 13px monospace";
+ for(i=0;i<visMeta.length;i++){
+  var vke=visMeta[i][0],vw=visMeta[i][1];
+  if(LABMAX[vke.k]||(F.watch&&F.watch.indexOf(vke.k)>=0)){
+   var lm=0,vr=vke.row;
+   for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
+   x.fillText(String(vke.label).slice(0,18),fX(vke.mhz)+vw/2+4,Math.max(12,fY(lm)-3));}}}
 function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}
  var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
  x.clearRect(0,0,FW,FH);x.drawImage(FIMG,0,0);
+ var nowT=Date.now()/1000,i;
+ if(FL.evt&&F&&F.evts&&F.evts.length){
+  x.fillStyle="rgba(226,27,121,0.9)";x.strokeStyle="rgba(226,27,121,0.4)";x.lineWidth=1;
+  for(i=0;i<F.evts.length;i++){var e0=F.evts[i],ami=(F.t1-e0.t)/60;
+   if(ami>F.mins)continue;var ex=fX(e0.mhz),eyy=fY(F.mins-1-ami);
+   x.fillRect(ex-3,eyy-3,6,6);
+   x.beginPath();x.arc(ex,eyy,9,0,6.29);x.stroke();}}
  if(TM.on){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
   if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
    x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,ty+2,FW,FH-ty);}}
- var nowT=Date.now()/1000,i;
- if(FL.evt)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t;
+ if(FL.evt&&F&&F.evts)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t;
   if(age>1200||age<0)continue;
   var ph=((nowT-e.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
   var ey=fY(F.mins-1-age/60);
@@ -2658,7 +2784,7 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte"||k==="evt")buildField();};})(bs[i]);})();
+  if(k==="wifi"||k==="lte")buildField();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
@@ -2680,11 +2806,16 @@ $("field").onclick=function(ev){if(!F)return;
 var BOOT_RAF=0;
 (function(){
  var bz=$("bootz"),bi=$("booti"),bm=$("bootMsg"),eb=$("enterB"),cv=$("bootCanvas"),clk=$("bootClk"),armed=false,exiting=false,bootLoaded=false;
- var EMIT=[],BINS=120,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var EMIT=[],BINS=120,HIST_SLICES=8,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var bTier=[0.90,0.34,0.26,0.20,0.16,0.12,0.09,0.07];
+ var bTierStroke=["rgba(45,204,211,0.90)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.16)","rgba(45,204,211,0.12)","rgba(45,204,211,0.09)","rgba(45,204,211,0.07)"];
+ var hasPath2D=(typeof Path2D==="function");
+ var bootRX=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
+ var bootRY=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
  var hudL=84,hudR=1902,hudTop=129,hudBot=533,resizeTimer=0;
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
- for(var hi=0;hi<16;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
+ for(var hi=0;hi<HIST_SLICES;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
  function syncBootLayout(){
   if(!cv)return;
   var cw=(bz&&bz.clientWidth)?bz.clientWidth:(window.innerWidth||1920);
@@ -2727,17 +2858,26 @@ var BOOT_RAF=0;
  function onBootResize(){
   if(exiting)return;
   if(resizeTimer)clearTimeout(resizeTimer);
-  resizeTimer=setTimeout(function(){resizeTimer=0;syncBootLayout();},60);
+  resizeTimer=setTimeout(function(){resizeTimer=0;if(!exiting)syncBootLayout();},60);
+ }
+ function onBootLoad(){
+  if(exiting)return;
+  syncBootLayout();
  }
  window.addEventListener("resize",onBootResize);
  window.addEventListener("orientationchange",onBootResize);
+ window.addEventListener("load",onBootLoad);
+ if(document.fonts&&document.fonts.ready&&typeof document.fonts.ready.then==="function"){
+  document.fonts.ready.then(function(){if(!exiting&&bz&&bz.parentNode)syncBootLayout();});
+ }
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
   if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
   window.removeEventListener("resize",onBootResize);
-  window.removeEventListener("orientationchange",onBootResize);}
+  window.removeEventListener("orientationchange",onBootResize);
+  window.removeEventListener("load",onBootLoad);}
  function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
@@ -2769,7 +2909,6 @@ var BOOT_RAF=0;
   syncBootLayout();
   function tick(){
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
-   if(!morphing&&(frame<=3||frame%30===0||(bz&&(bz.clientWidth!==W||bz.clientHeight!==H)))){syncBootLayout();}
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
    if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
@@ -2789,7 +2928,7 @@ var BOOT_RAF=0;
     if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
     else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
    }
-   if(frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
+   if(frame%4===0){HIST_R.unshift(binVal.slice());while(HIST_R.length>HIST_SLICES)HIST_R.pop();}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
    x.setTransform(1,0,0,1,0,0);
    x.clearRect(0,0,cv.width,cv.height);
@@ -2842,29 +2981,44 @@ var BOOT_RAF=0;
      x.moveTo(bd1,baseNear);x.lineTo(pL+pInB+(30/(BINS-1))*(pW-pInB*2),baseFar);
      x.moveTo(bd2,baseNear);x.lineTo(pL+pInB+(70/(BINS-1))*(pW-pInB*2),baseFar);
      x.stroke();}
+    var invBootBins=1/(BINS-1),bDen=Math.max(1,HIST_R.length-1);
     for(var ri=HIST_R.length-1;ri>=0;ri--){
      if(morphing&&ri>0&&mU>0.55)continue;
-     var depth=(ri/(HIST_R.length-1))*depthMult,yBase=baseNear-depth*(baseNear-baseFar);
+     var depth=(ri/bDen)*depthMult,yBase=baseNear-depth*(baseNear-baseFar);
      var mL=pL+(hudL-pL)*mE+depth*pInB,mR=pR+(hudR-pR)*mE-depth*pInB,span=mR-mL;
-     var row=HIST_R[ri],scaleH=(1-depth*0.52)*peakH;
-     if(!morphing){
+     var row=HIST_R[ri],scaleH=(1-depth*0.52)*peakH,yScale=scaleH/100;
+     var strokeCol=!morphing?bTierStroke[Math.min(ri,bTierStroke.length-1)]:("rgba(45,204,211,"+((ri===0)?(0.90*(1-mU*0.45)):(bTier[Math.min(ri,bTier.length-1)]*(1-mE))).toFixed(2)+")");
+     if(hasPath2D){
+      var ridge=new Path2D();
+      for(var bi3=0;bi3<BINS;bi3++){
+       var px=mL+bi3*invBootBins*span,py=yBase-row[bi3]*yScale;
+       if(bi3===0)ridge.moveTo(px,py);else ridge.lineTo(px,py);
+      }
+      if(!morphing){
+       var fillP=new Path2D(ridge);
+       fillP.lineTo(mL+span,pBot);fillP.lineTo(mL,pBot);fillP.closePath();
+       x.fillStyle="#000000";x.fill(fillP);
+      }
+      x.strokeStyle=strokeCol;
+      x.lineWidth=(ri===0)?2:1;x.stroke(ridge);
+     }else{
       x.beginPath();
       for(var bi3=0;bi3<BINS;bi3++){
-       var px=mL+(bi3/(BINS-1))*span,py=yBase-row[bi3]*scaleH/100;
+       var px=mL+bi3*invBootBins*span,py=yBase-row[bi3]*yScale;
+       bootRX[bi3]=px;bootRY[bi3]=py;
        if(bi3===0)x.moveTo(px,py);else x.lineTo(px,py);
       }
-      x.lineTo(mL+span,pBot);x.lineTo(mL,pBot);x.closePath();
-      x.fillStyle="#000000";x.fill();
+      if(!morphing){
+       x.lineTo(mL+span,pBot);x.lineTo(mL,pBot);x.closePath();
+       x.fillStyle="#000000";x.fill();
+       x.beginPath();
+       for(var bi4=0;bi4<BINS;bi4++){
+        if(bi4===0)x.moveTo(bootRX[bi4],bootRY[bi4]);else x.lineTo(bootRX[bi4],bootRY[bi4]);
+       }
+      }
+      x.strokeStyle=strokeCol;
+      x.lineWidth=(ri===0)?2:1;x.stroke();
      }
-     x.beginPath();
-     for(var bi4=0;bi4<BINS;bi4++){
-      var px2=mL+(bi4/(BINS-1))*span,py2=yBase-row[bi4]*scaleH/100;
-      if(bi4===0)x.moveTo(px2,py2);else x.lineTo(px2,py2);
-     }
-     var bTier=[0.90,0.34,0.26,0.20,0.16,0.12,0.09,0.07];
-     var al=(ri===0)?(0.90*(1-mU*0.45)):(bTier[Math.min(ri,bTier.length-1)]*(1-mE));
-     x.strokeStyle="rgba(45,204,211,"+al.toFixed(2)+")";
-     x.lineWidth=(ri===0)?2:1;x.stroke();
     }
     // Crisp white 1px peak-hold caps on front trace
     if(!morphing){
