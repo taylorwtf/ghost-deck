@@ -459,7 +459,6 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertNotIn("v=cc-140", self.field_js)
 
         self.assertIn("charCodeAt(mi)!==32", self.field_js)
-        self.assertIn("charCodeAt(z)!==32", self.field_js)
         self.assertIn("cc===32", self.field_js)
         self.assertIn("charCodeAt(mi+1)===32", self.field_js)
         self.assertIn("charCodeAt(qq)!==32", self.field_js)
@@ -493,11 +492,17 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
             any(1700 <= t < 2380 for t in ticks), "Expected mid-band LTE ticks in FT"
         )
 
-    def test_evt_toggle_rebuilds_field(self):
+    def test_evt_toggle_decoupled_from_build_field(self):
         self.assertRegex(
+            self.field_js,
+            r'if\(k==="wifi"\|\|k==="lte"\)buildField\(\);',
+        )
+        self.assertNotRegex(
             self.field_js,
             r'if\(k==="wifi"\|\|k==="lte"\|\|k==="evt"\)buildField\(\);',
         )
+        self.assertIn("addEventListener(\"resize\",onFieldResize);", self.field_js)
+        self.assertIn("putImageData(FIMG_DATA,0,0)", self.field_js)
 
     def test_tmset_calls_start_field_loop(self):
         self.assertIn("startFieldLoop()", self.tm_js)
@@ -1152,6 +1157,122 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.mouse.click(pt["x"], pt["y"])
             opened = page.evaluate("window._opened[window._opened.length - 1]")
             self.assertEqual(opened, "w:aa:bb:cc:dd:ee:99")
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_imagedata_reuse_zero_fillrect_evt_decouple_and_debounced_resize(self):
+        field_data = _make_mock_field()
+        page, errors = self._open_field_page(field_data)
+        try:
+            # 1. Zero fillRect() calls, zero fColor() calls, and zero canvas/ImageData
+            #    reallocations when rebuilding with unchanged FW and FH.
+            rebuild_audit = page.evaluate(
+                """() => {
+                    var fillRectCalls = 0;
+                    var fColorCalls = 0;
+                    var createCanvasCalls = 0;
+                    var createImageDataCalls = 0;
+                    var putImageDataCalls = 0;
+                    var prevCanvas = FIMG;
+                    var prevData = FIMG_DATA;
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var origCreateImageData = CanvasRenderingContext2D.prototype.createImageData;
+                    var origPutImageData = CanvasRenderingContext2D.prototype.putImageData;
+                    var origCreateEl = document.createElement;
+                    var origFColor = window.fColor;
+                    CanvasRenderingContext2D.prototype.fillRect = function() {
+                        fillRectCalls++;
+                        return origFillRect.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.createImageData = function() {
+                        createImageDataCalls++;
+                        return origCreateImageData.apply(this, arguments);
+                    };
+                    CanvasRenderingContext2D.prototype.putImageData = function() {
+                        putImageDataCalls++;
+                        return origPutImageData.apply(this, arguments);
+                    };
+                    document.createElement = function(tag) {
+                        if (String(tag).toLowerCase() === 'canvas') createCanvasCalls++;
+                        return origCreateEl.apply(this, arguments);
+                    };
+                    window.fColor = function() {
+                        fColorCalls++;
+                        return origFColor.apply(this, arguments);
+                    };
+                    try {
+                        buildField();
+                        buildField();
+                    } finally {
+                        CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        CanvasRenderingContext2D.prototype.createImageData = origCreateImageData;
+                        CanvasRenderingContext2D.prototype.putImageData = origPutImageData;
+                        document.createElement = origCreateEl;
+                        window.fColor = origFColor;
+                    }
+                    // Also verify fPack() matches Uint8ClampedArray RGBA bytes
+                    var testBuf = new ArrayBuffer(4);
+                    new Uint32Array(testBuf)[0] = fPack(12, 34, 56, 255);
+                    var bytes = Array.from(new Uint8ClampedArray(testBuf));
+                    return {
+                        fillRectCalls: fillRectCalls,
+                        fColorCalls: fColorCalls,
+                        createCanvasCalls: createCanvasCalls,
+                        createImageDataCalls: createImageDataCalls,
+                        putImageDataCalls: putImageDataCalls,
+                        sameCanvas: FIMG === prevCanvas,
+                        sameData: FIMG_DATA === prevData,
+                        packBytes: bytes
+                    };
+                }"""
+            )
+            self.assertEqual(rebuild_audit["fillRectCalls"], 0)
+            self.assertEqual(rebuild_audit["fColorCalls"], 0)
+            self.assertEqual(rebuild_audit["createCanvasCalls"], 0)
+            self.assertEqual(rebuild_audit["createImageDataCalls"], 0)
+            self.assertEqual(rebuild_audit["putImageDataCalls"], 2)
+            self.assertTrue(rebuild_audit["sameCanvas"])
+            self.assertTrue(rebuild_audit["sameData"])
+            self.assertEqual(rebuild_audit["packBytes"], [12, 34, 56, 255])
+
+            # 2. Clicking EVENTS toggles FL.evt and updates canvas without calling buildField(),
+            #    while clicking WIFI still invokes buildField().
+            page.evaluate(
+                """() => {
+                    window._bfCalls = 0;
+                    var orig = window.buildField;
+                    window.buildField = function() {
+                        window._bfCalls++;
+                        return orig.apply(this, arguments);
+                    };
+                }"""
+            )
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("window._bfCalls"), 0)
+            self.assertEqual(page.evaluate("FL.evt"), 0)
+
+            page.click('#fbar .tb[data-l="evt"]')
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("window._bfCalls"), 0)
+            self.assertEqual(page.evaluate("FL.evt"), 1)
+
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(50)
+            self.assertEqual(page.evaluate("window._bfCalls"), 1)
+            page.click('#fbar .tb[data-l="wifi"]')
+            page.wait_for_timeout(50)
+            self.assertEqual(page.evaluate("window._bfCalls"), 2)
+
+            # 3. Firing 5 rapid viewport resizes invokes buildField() once after 150ms debounce.
+            page.evaluate("window._bfCalls = 0;")
+            for w, h in [(1800, 1100), (1700, 1050), (1600, 1000), (1500, 950), (1440, 900)]:
+                page.set_viewport_size({"width": w, "height": h})
+                page.wait_for_timeout(20)
+            page.wait_for_timeout(300)
+            self.assertEqual(page.evaluate("window._bfCalls"), 1)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
