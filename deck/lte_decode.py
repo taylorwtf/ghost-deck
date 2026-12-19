@@ -10,6 +10,18 @@ for p in ("/root/deck/pylibs",):
         sys.path.insert(0, p)
 
 RING = "/root/deck/lte/ring"
+USB_RING = "/root/deck/lte/usb_ring"
+RING_DIRS = (USB_RING, RING)
+_DEFAULT_RING_DIRS = RING_DIRS
+
+def _active_ring_dirs():
+    if RING_DIRS != _DEFAULT_RING_DIRS:
+        return RING_DIRS
+    if RING != "/root/deck/lte/ring" or USB_RING != "/root/deck/lte/usb_ring":
+        if USB_RING != "/root/deck/lte/usb_ring":
+            return (USB_RING, RING)
+        return (RING,)
+    return RING_DIRS
 
 def ensure_pycrate():
     try:
@@ -307,6 +319,7 @@ def decode_once():
         mibs = []
         pages = 0
         page_recs = 0
+        last_phy_file = None
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
@@ -314,81 +327,89 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        for path in sorted(os.listdir(RING)):
-            if not path.endswith(".dlf"):
+        for ring_dir in _active_ring_dirs():
+            try:
+                entries = sorted(os.listdir(ring_dir))
+            except OSError:
                 continue
-            p = os.path.join(RING, path)
-            sz = os.path.getsize(p)
-            off = st["offsets"].get(path, 0)
-            if off >= sz:
-                continue
-            f = open(p, "rb")
-            f.seek(off)
-            while True:
-                h = f.read(12)
-                if len(h) < 12:
-                    break
-                ln, lt = struct.unpack("<HH", h[:4])
-                if ln < 12 or ln > 65535:
-                    off += 12
+            for path in entries:
+                if not path.endswith(".dlf"):
                     continue
-                body = f.read(ln - 12)
-                off += ln
-                if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                    q = struct.unpack("<Q", h[4:12])[0]
-                    rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                    if -140 <= rssi <= -20:
-                        phy_samples.append((qc_ts(q), rssi))
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
-                if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                    pr = parse_ext(body)
-                    if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
-                            if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
-                                if v:
-                                    pages += 1
-                                    page_recs += page_count(v)
-                                else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                        cells[(phy, freq)] = rec
-                        n_parsed += 1
-            st["offsets"][path] = off
-            f.close()
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+                p = os.path.join(ring_dir, path)
+                key = path if ring_dir == RING else p
                 try:
-                    hsh = _sha256_file(p)
-                    manifest_rows.append((path, sz, hsh, time.time()))
-                    manifest_shas[path] = sz
-                except Exception:
-                    pass
+                    sz = os.path.getsize(p)
+                except OSError:
+                    continue
+                off = st["offsets"].get(key, 0)
+                if off >= sz:
+                    continue
+                with open(p, "rb") as f:
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or ln > 65535:
+                            off += 12
+                            continue
+                        body = f.read(ln - 12)
+                        off += ln
+                        if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                            q = struct.unpack("<Q", h[4:12])[0]
+                            rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                            if -140 <= rssi <= -20:
+                                phy_samples.append((qc_ts(q), rssi))
+                                last_phy_file = p
+                        if lt == LOG_PCCH_V9:
+                            v = _adec("PCCH_Message", body, 2)
+                            if v:
+                                pages += 1
+                                page_recs += page_count(v)
+                        if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                            pr = parse_ext(body)
+                            if pr:
+                                phy, freq, sfn, chtype, msg = pr
+                                rec = {"pci": phy, "earfcn": freq, "src": "diag",
+                                       "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                       "t": time.time()}
+                                if msg:
+                                    # chtype unreliable in v0 logs; strict APER class-tries
+                                    v = _adec("BCCH_BCH_Message", msg, 2)
+                                    if v:
+                                        mfp = mib_facts(v)
+                                        if mfp:
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    else:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                        else:
+                                            f2 = dl_sch_facts(msg)
+                                            if f2:
+                                                rec.update(f2)
+                                                if f2.get("cell_id") is not None:
+                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
+                                cells[(phy, freq)] = rec
+                                n_parsed += 1
+                st["offsets"][key] = off
+                if off >= sz and st.setdefault("sha", {}).get(key) != sz:
+                    try:
+                        hsh = _sha256_file(p)
+                        manifest_rows.append((key, sz, hsh, time.time()))
+                        manifest_shas[key] = sz
+                    except Exception:
+                        pass
         if n_parsed > 0:
             known.update(cells)
         cells = known
         if phy_samples:
             samples = list(phy_samples)
             try:
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                ref_file = last_phy_file or os.path.join(RING, sorted(os.listdir(RING))[-1])
+                st["qc_offset"] = round(samples[-1][0] - os.path.getmtime(ref_file), 1)
             except Exception:
                 pass
             step = max(1, len(samples) // 240)

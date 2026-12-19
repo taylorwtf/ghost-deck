@@ -5,7 +5,7 @@
 # Guardrails:
 #   - ZERO-MOCK: never generates synthetic RSSI/RSRP/RSRQ; emits STANDBY when
 #     the tap socket is unavailable, disconnected, or silent past timeout.
-#   - OFFLINE-FIRST: strictly loopback 127.0.0.1, local size-capped JSONL store.
+#   - OFFLINE-FIRST: strictly local AF_UNIX socket, local size-capped JSONL store.
 #   - SELF-HEALING: reconnects cleanly across lte_watch restarts and QCSuper
 #     600s rotations without leaking sockets or crashing.
 #   - PRODUCTION ISOLATION: opt-in lab worker; never writes to /dev/diag,
@@ -49,8 +49,7 @@ LOG_PHY_SERING = lte_decode.LOG_PHY_SERING    # 0xB112
 PHY_RSSI_OFF = lte_decode.PHY_RSSI_OFF        # 17 (field-verified)
 PHY_RSSI2_OFF = 22                            # uncertified plausible 2nd antenna
 
-DEFAULT_TAP_HOST = "127.0.0.1"
-DEFAULT_TAP_PORT = 10000
+DEFAULT_TAP_SOCK = "/run/lte_watch/diag_tap.sock"
 DEFAULT_OUT_DIR = str(lab_runtime_path("lte_phy_tap", "phy_tap"))
 DEFAULT_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap.lock"))
@@ -60,12 +59,14 @@ DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024      # 5 MB per JSONL rotation file
 DEFAULT_SILENCE_TIMEOUT_S = 15.0
 DEFAULT_BACKOFF_MIN_S = 1.0
 DEFAULT_BACKOFF_MAX_S = 30.0
-LOOPBACK_HOSTS = frozenset(("127.0.0.1", "localhost", "::1"))
+USER_SPACE_DATA_TYPE = 0x00000020
+_USER_SPACE_DATA_HDR = struct.pack("<I", USER_SPACE_DATA_TYPE)
 
 _ESCAPE_BYTE = 0x7D
 _TRAILER_BYTE = 0x7E
 _TRAILER_BYTES = b"\x7e"
 _MAX_HDLC_BUF = 256 * 1024
+_MAX_CONTAINER_BUF = 256 * 1024
 
 # Precomputed reflected CCITT CRC-16/X-25 table (poly 0x8408, init 0xFFFF, xorOut 0xFFFF).
 # Matches QCSuper's crcmod.mkCrcFun(0x11021, initCrc=0, xorOut=0xFFFF).
@@ -122,6 +123,124 @@ def hdlc_encapsulate(payload):
             out.append(b)
     out.append(_TRAILER_BYTE)
     return bytes(out)
+
+
+def unwrap_user_space_containers(chunk):
+    """Unwrap one or more [0x20][nb_msgs]{[msg_len][hdlc_frame]...} containers.
+    Returns (unwrapped_bytes, container_count) if chunk consists strictly of
+    valid USER_SPACE_DATA_TYPE containers, or (None, 0) otherwise.
+    """
+    n = len(chunk)
+    if n < 12:
+        return None, 0
+    off = 0
+    out = []
+    containers = 0
+    while off < n:
+        if off + 8 > n:
+            return None, 0
+        dtype, nb_msgs = struct.unpack_from("<II", chunk, off)
+        if dtype != USER_SPACE_DATA_TYPE or nb_msgs == 0 or nb_msgs > 4096:
+            return None, 0
+        off += 8
+        for _ in range(nb_msgs):
+            if off + 4 > n:
+                return None, 0
+            msg_len = struct.unpack_from("<I", chunk, off)[0]
+            off += 4
+            if msg_len == 0 or off + msg_len > n:
+                return None, 0
+            out.append(chunk[off : off + msg_len])
+            off += msg_len
+        containers += 1
+    return b"".join(out), containers
+
+
+class UserSpaceContainerUnwrapper:
+    """Defensive streaming unwrapper for Qualcomm USER_SPACE_DATA_TYPE (0x20) containers.
+
+    Passes pure HDLC streams through immediately with zero buffering delay, while
+    unwrapping single-message, multi-message, coalesced, or split 0x20 containers
+    before HdlcDeframer.
+    """
+
+    def __init__(self, max_buf=_MAX_CONTAINER_BUF):
+        self._buf = bytearray()
+        self._max_buf = max_buf
+        self.containers_unwrapped = 0
+
+    def reset(self):
+        self._buf.clear()
+
+    def feed(self, chunk):
+        if not chunk:
+            return b""
+        if not self._buf:
+            # Fast path: complete container(s) in a single read
+            unwrapped, count = unwrap_user_space_containers(chunk)
+            if unwrapped is not None:
+                self.containers_unwrapped += count
+                return unwrapped
+            # Fast path: pure HDLC stream (does not begin with 0x20 LE header prefix)
+            prefix_len = min(len(chunk), 4)
+            if chunk[:prefix_len] != _USER_SPACE_DATA_HDR[:prefix_len]:
+                return chunk
+
+        self._buf.extend(chunk)
+        if len(self._buf) > self._max_buf:
+            raw = bytes(self._buf)
+            self._buf.clear()
+            return raw
+
+        out = bytearray()
+        while self._buf:
+            n = len(self._buf)
+            if n < 4:
+                if bytes(self._buf) == _USER_SPACE_DATA_HDR[:n]:
+                    break
+                out.extend(self._buf)
+                self._buf.clear()
+                break
+            if bytes(self._buf[:4]) != _USER_SPACE_DATA_HDR:
+                out.extend(self._buf)
+                self._buf.clear()
+                break
+            if n < 8:
+                break
+            nb_msgs = struct.unpack_from("<I", self._buf, 4)[0]
+            if nb_msgs == 0 or nb_msgs > 4096:
+                out.extend(self._buf)
+                self._buf.clear()
+                break
+            off = 8
+            msgs = []
+            need_more = False
+            invalid = False
+            for _ in range(nb_msgs):
+                if off + 4 > n:
+                    need_more = True
+                    break
+                msg_len = struct.unpack_from("<I", self._buf, off)[0]
+                off += 4
+                if msg_len == 0 or msg_len > self._max_buf:
+                    invalid = True
+                    break
+                if off + msg_len > n:
+                    need_more = True
+                    break
+                msgs.append(bytes(self._buf[off : off + msg_len]))
+                off += msg_len
+            if invalid:
+                out.extend(self._buf)
+                self._buf.clear()
+                break
+            if need_more:
+                break
+            for m in msgs:
+                out.extend(m)
+            del self._buf[:off]
+            self.containers_unwrapped += 1
+        return bytes(out)
 
 
 class HdlcDeframer:
@@ -349,8 +468,7 @@ class LtePhyTapWorker:
 
     def __init__(
         self,
-        tap_host=DEFAULT_TAP_HOST,
-        tap_port=DEFAULT_TAP_PORT,
+        tap_sock=DEFAULT_TAP_SOCK,
         out_dir=DEFAULT_OUT_DIR,
         state_file=DEFAULT_STATE_FILE,
         sidecar_file=DEFAULT_SIDECAR_FILE,
@@ -360,10 +478,17 @@ class LtePhyTapWorker:
         backoff_min_s=DEFAULT_BACKOFF_MIN_S,
         backoff_max_s=DEFAULT_BACKOFF_MAX_S,
     ):
-        if tap_host not in LOOPBACK_HOSTS:
-            raise ValueError("OFFLINE-FIRST violation: tap_host must be loopback, got %r" % (tap_host,))
-        self.tap_host = tap_host
-        self.tap_port = int(tap_port)
+        if (
+            not isinstance(tap_sock, str)
+            or not tap_sock.startswith("/")
+            or ":" in tap_sock
+            or "\x00" in tap_sock
+        ):
+            raise ValueError(
+                "OFFLINE-FIRST violation: tap_sock must be a local AF_UNIX path, got %r"
+                % (tap_sock,)
+            )
+        self.tap_sock = tap_sock
         self.out_dir = out_dir
         self.state_file = state_file
         self.sidecar_file = sidecar_file
@@ -372,6 +497,7 @@ class LtePhyTapWorker:
         self.backoff_max_s = max(self.backoff_min_s, float(backoff_max_s))
 
         self.writer = CappedJsonlWriter(out_dir, cap_bytes=cap_bytes, max_file_bytes=max_file_bytes)
+        self.unwrapper = UserSpaceContainerUnwrapper()
         self.deframer = HdlcDeframer()
         self._stop_flag = False
         self._sock = None
@@ -379,13 +505,13 @@ class LtePhyTapWorker:
             "status": "STANDBY",
             "reason": "initializing",
             "ts": time.time(),
-            "tap_host": self.tap_host,
-            "tap_port": self.tap_port,
+            "tap_sock": self.tap_sock,
             "connected": False,
             "frames_total": 0,
             "frames_0xb112": 0,
             "frames_0xb0c0": 0,
             "invalid_frames": 0,
+            "containers_unwrapped": 0,
             "bytes_rx": 0,
             "last_frame_ts": None,
             "last_qc_ts": None,
@@ -414,6 +540,7 @@ class LtePhyTapWorker:
             self.state["reason"] = reason
         self.state["ts"] = time.time()
         self.state["invalid_frames"] = self.deframer.invalid_frames
+        self.state["containers_unwrapped"] = self.unwrapper.containers_unwrapped
         self.state["files_trimmed"] = self.writer.files_trimmed
         self.state["sim"] = read_sim_state(self.sidecar_file)
         parent = os.path.dirname(self.state_file)
@@ -433,6 +560,7 @@ class LtePhyTapWorker:
             time.sleep(min(0.1, rem))
 
     def _consume_socket(self, sock):
+        self.unwrapper.reset()
         self.deframer.reset()
         self.state["connected"] = True
         last_activity = time.monotonic()
@@ -463,7 +591,8 @@ class LtePhyTapWorker:
 
             rx_ts = time.time()
             self.state["bytes_rx"] += len(chunk)
-            frames = self.deframer.feed(chunk)
+            hdlc_bytes = self.unwrapper.feed(chunk)
+            frames = self.deframer.feed(hdlc_bytes)
             sim = read_sim_state(self.sidecar_file)
             got_target_frame = False
             for unframed in frames:
@@ -502,9 +631,9 @@ class LtePhyTapWorker:
             while not self._stop_flag:
                 sock = None
                 try:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                     sock.settimeout(min(2.0, self.backoff_max_s))
-                    sock.connect((self.tap_host, self.tap_port))
+                    sock.connect(self.tap_sock)
                     self._sock = sock
                     backoff = self.backoff_min_s
                     self._consume_socket(sock)
@@ -555,9 +684,8 @@ def _env_float(name, default):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Opt-in read-only LTE PHY/RRC-OTA DIAG tap worker")
-    ap.add_argument("--host", default=DEFAULT_TAP_HOST, help="Loopback tap host (default: 127.0.0.1)")
-    ap.add_argument("--port", type=int, default=_env_int("LTE_DIAG_TAP_PORT", DEFAULT_TAP_PORT),
-                    help="Read-only DIAG tap port (default: LTE_DIAG_TAP_PORT or 10000)")
+    ap.add_argument("--sock", default=os.environ.get("LTE_DIAG_TAP_SOCK", DEFAULT_TAP_SOCK),
+                    help="Root-only AF_UNIX DIAG tap socket path (default: /run/lte_watch/diag_tap.sock)")
     ap.add_argument("--out-dir", default=os.environ.get("LTE_LAB_DIR", DEFAULT_OUT_DIR),
                     help="Local size-capped JSONL output directory")
     ap.add_argument("--state-file", default=os.environ.get("LTE_LAB_STATE_FILE", DEFAULT_STATE_FILE),
@@ -585,8 +713,7 @@ def main(argv=None):
         return 0
 
     worker = LtePhyTapWorker(
-        tap_host=args.host,
-        tap_port=args.port,
+        tap_sock=args.sock,
         out_dir=args.out_dir,
         state_file=args.state_file,
         cap_bytes=args.cap_bytes,

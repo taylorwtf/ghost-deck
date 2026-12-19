@@ -371,6 +371,81 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         conn.close()
         self.assertEqual(row, (dlf_name, len(blob), expected_sha))
 
+    def test_dual_ring_usb_ring_and_ring_offsets_and_state_merge(self):
+        usb_ring_dir = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring_dir, exist_ok=True)
+        saved_ring_dirs = lte_decode.RING_DIRS
+        try:
+            self.assertEqual(
+                saved_ring_dirs,
+                ("/root/deck/lte/usb_ring", "/root/deck/lte/ring"),
+            )
+            lte_decode.RING_DIRS = (usb_ring_dir, self.ring_dir)
+
+            # Seed lte_state.json with lte_watch.py fields that must not be clobbered
+            with open(self.lte_state, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "status": "CAPTURE_STANDBY_NO_SIM",
+                        "bytes": 4096,
+                        "tap_sock": "/run/lte_watch/diag_tap.sock",
+                    },
+                    fh,
+                )
+
+            # Same filename in both rings must track independent offsets without colliding
+            usb_dlf = os.path.join(usb_ring_dir, "cap_001.dlf")
+            ring_dlf = os.path.join(self.ring_dir, "cap_001.dlf")
+            with open(usb_dlf, "wb") as fh:
+                fh.write(
+                    _pack_dlf_record(
+                        lte_decode.LOG_RRC_OTA,
+                        _pack_rrc_ota_ext(101, 2000, 10, lte_decode.CH_BCCH_BCH, b"\x01\x02"),
+                    )
+                )
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84)))
+            with open(ring_dlf, "wb") as fh:
+                fh.write(
+                    _pack_dlf_record(
+                        lte_decode.LOG_RRC_OTA,
+                        _pack_rrc_ota_ext(202, 2100, 20, lte_decode.CH_BCCH_BCH, b"\x03\x04"),
+                    )
+                )
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-91)))
+
+            lte_decode._rspec = False
+            lte_decode.decode_once()
+
+            with open(self.lte_state, "r", encoding="utf-8") as fh:
+                ls = json.load(fh)
+            self.assertEqual(ls["status"], "CAPTURE_STANDBY_NO_SIM")
+            self.assertEqual(ls["bytes"], 4096)
+            self.assertEqual(ls["tap_sock"], "/run/lte_watch/diag_tap.sock")
+            self.assertEqual(ls["state"], "DIAG_SIB_LIVE")
+            pcis = {(c["pci"], c["earfcn"]) for c in ls["cells"]}
+            self.assertEqual(pcis, {(101, 2000), (202, 2100)})
+
+            # Append a new record only to usb_ring/cap_001.dlf and re-run:
+            # offsets for both rings must be preserved and only the new record parsed.
+            with open(usb_dlf, "ab") as fh:
+                fh.write(
+                    _pack_dlf_record(
+                        lte_decode.LOG_RRC_OTA,
+                        _pack_rrc_ota_ext(303, 2200, 30, lte_decode.CH_BCCH_BCH, b"\x05\x06"),
+                    )
+                )
+
+            lte_decode.decode_once()
+
+            with open(self.lte_state, "r", encoding="utf-8") as fh:
+                ls2 = json.load(fh)
+            self.assertEqual(ls2["rrc_logs_total"], 1)
+            self.assertEqual(ls2["tap_sock"], "/run/lte_watch/diag_tap.sock")
+            pcis2 = {(c["pci"], c["earfcn"]) for c in ls2["cells"]}
+            self.assertEqual(pcis2, {(101, 2000), (202, 2100), (303, 2200)})
+        finally:
+            lte_decode.RING_DIRS = saved_ring_dirs
+
 
 if __name__ == "__main__":
     unittest.main()
