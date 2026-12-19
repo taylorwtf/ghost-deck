@@ -1485,7 +1485,7 @@ function updateAlrRow(row,a,aid){
   row.stEl.style.display=acked?"":"none";
   row.stNode.nodeValue=acked;
  }
- var dataVal=String(a.data||a.key||"");
+ var dataVal=String(a.data||a.msg||a.key||"");
  if(dataVal!==row.dataVal){row.dataVal=dataVal;row.dimNode.nodeValue=dataVal;}
  if(aid!==row.aid){
   row.aid=aid;
@@ -1741,7 +1741,7 @@ function renderAlerts(){var w=M.watchdog||{},i;
   var sc=(a.sev==="HIGH")?"HIGH":((a.sev==="INFO")?"INFO":"OTHER");
   ah+='<div class="alr sev-'+a.sev+'"><div class="at">'+esc(a.ts||"")+'</div>'+
    '<div class="ar"><span class="sevchip sev-'+sc+'chip">'+sc+'</span>'+esc(a.rule)+'</div>'+
-   '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
+   '<div class="dim">'+esc(a.data||a.msg||a.key||"")+'</div></div>';}
  if(!ah)ah='<div class="quiet">NO ALERTS</div>';
  $("alertRows").innerHTML=ah;}
 function renderFx(){var s=M.state||{},i;

@@ -312,6 +312,152 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_same_cycle_new_bssid_and_cell_reconfig_wal_single_connection(self):
+        now_ts = time.time()
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.commit()
+        conn.close()
+
+        self._insert_wifi([
+            ("aa:11:22:33:44:55", "WalTestNet", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 2100}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": old_fp}
+        connect_calls = []
+        executed_sql = []
+        orig_connect = sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            c = orig_connect(*args, **kwargs)
+            c.set_trace_callback(executed_sql.append)
+            return c
+
+        t0 = time.monotonic()
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracing_connect):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(len(connect_calls), 1)
+        self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+        self.assertTrue(any("busy_timeout=15000" in q for q in executed_sql))
+        self.assertTrue(any("journal_mode=WAL" in q for q in executed_sql))
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib"], new_fp)
+        self.assertTrue(any(a.get("rule") == "NEW_BSSID" for a in alerts))
+        self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+
+        conn = sqlite3.connect(self.db_path)
+        event_rows = conn.execute("SELECT src, kind, data FROM events").fetchall()
+        conn.close()
+        kinds = [row[1] for row in event_rows]
+        self.assertIn("NEW_BSSID", kinds)
+        self.assertIn("CELL_RECONFIG", kinds)
+
+    def test_watchlist_seen_data_key_and_ha_push_payload_with_legacy_msg_fallback(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("de:ad:be:ef:00:09", "WatchNet", 1, 2412, -55, "WPA2", "V", now_ts - 4000, now_ts - 15),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:09", now_ts - 5000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:09": {"ssid": "WatchNet", "first": now_ts - 4000}},
+            "ssid_bss": {"WatchNet": {"de:ad:be:ef:00:09": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:09": {"last": now_ts - 3600}},
+        }
+        legacy_alert = {
+            "ts": "2026-01-01T00:00:00+0000",
+            "sev": "HIGH",
+            "rule": "WATCHLIST_SEEN",
+            "msg": "w:legacy:aa:bb back after 45m offline",
+        }
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [legacy_alert], dirty=False)
+        self.assertTrue(wrote)
+
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 2)
+        new_alert = wl_alerts[1]
+        self.assertEqual(new_alert.get("key"), "WATCH:w:de:ad:be:ef:00:09")
+        self.assertTrue(new_alert.get("data"))
+        self.assertIn("w:de:ad:be:ef:00:09", new_alert["data"])
+        self.assertIn("offline", new_alert["data"])
+
+        alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(len(alert_pushes), 2)
+        # Legacy alert falls back to msg for data
+        self.assertEqual(alert_pushes[0][1], "WATCHLIST_SEEN")
+        self.assertEqual(alert_pushes[0][2]["data"], "w:legacy:aa:bb back after 45m offline")
+        # New alert sends non-null data and non-empty key
+        self.assertEqual(alert_pushes[1][1], "WATCHLIST_SEEN")
+        self.assertEqual(alert_pushes[1][2]["data"], new_alert["data"])
+        self.assertEqual(alert_pushes[1][2]["key"], "WATCH:w:de:ad:be:ef:00:09")
+
+        conn = sqlite3.connect(self.db_path)
+        event_rows = conn.execute("SELECT src, kind, data FROM events WHERE kind='WATCHLIST_SEEN'").fetchall()
+        conn.close()
+        self.assertEqual(len(event_rows), 1)
+        self.assertEqual(event_rows[0], ("watch", "WATCHLIST_SEEN", "w:de:ad:be:ef:00:09"))
+
+    def test_sqlite_operational_error_rolls_back_logs_and_preserves_mib_update(self):
+        import io
+
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 75, "phich": 1, "part_earfcn": 2000}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": old_fp}
+        orig_connect = sqlite3.connect
+        state = {"rolled_back": False, "closed": False}
+
+        class FailingCommitConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, *args, **kwargs):
+                return self._inner.execute(*args, **kwargs)
+
+            def commit(self):
+                raise sqlite3.OperationalError("database is locked")
+
+            def rollback(self):
+                state["rolled_back"] = True
+                return self._inner.rollback()
+
+            def close(self):
+                state["closed"] = True
+                return self._inner.close()
+
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch(
+                "rf_watchdog.sqlite3.connect",
+                side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw)),
+            ),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(state["rolled_back"])
+        self.assertTrue(state["closed"])
+        self.assertIn("database is locked", stderr_buf.getvalue())
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib"], new_fp)
+        self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+
 
 if __name__ == "__main__":
     unittest.main()

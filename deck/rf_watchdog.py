@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, sqlite3, sys, time
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -107,14 +107,23 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    ts = time.time()
+    cells = st.get("cells") or []
+    db = None
     try:
+        db = sqlite3.connect(DB, timeout=15)
+        db.execute("PRAGMA busy_timeout=15000")
+        db.execute("PRAGMA journal_mode=WAL")
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
-        ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
+        wk = None
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        if wk is not None:
             wl = base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
@@ -124,13 +133,13 @@ def run_cycle(base, alerts, dirty=False):
                     continue
                 prev = wl.get(k, {}).get("last", 0)
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
+                    msg = k + " back after %dm offline" % int((last_seen - prev) / 60)
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "msg": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
+                          "key": "WATCH:" + k, "data": msg, "msg": msg}
+                    if fresh("WATCHLIST_SEEN", _d.get("data", "")):
                         alerts.append(_d)
                     db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                (ts, "watch", "WATCHLIST_SEEN", k))
-                    db.commit()
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
@@ -140,8 +149,6 @@ def run_cycle(base, alerts, dirty=False):
                 if k not in wk:
                     del wl[k]
                     dirty = True
-        except Exception:
-            pass
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
@@ -179,7 +186,6 @@ def run_cycle(base, alerts, dirty=False):
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -197,11 +203,15 @@ def run_cycle(base, alerts, dirty=False):
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
+        mob = None
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
+        except Exception:
+            mob = None
+        if isinstance(mob, dict):
             fp = mob.get("last")
-            if fp:
+            if isinstance(fp, dict) and fp:
                 prev = base.get("mib")
                 if prev is None:
                     base["mib"] = fp
@@ -220,39 +230,43 @@ def run_cycle(base, alerts, dirty=False):
                               prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
                     base["mib"] = fp
                     dirty = True
-        except Exception:
-            pass
-        # --- paging volume: attach/paging traffic evidence per window
-        try:
-            with open(PAGING_OBS) as f:
-                pob = json.load(f)
-            if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
-                    pob["recs"] > 5 * base.get("paging_recs", 0):
-                alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                               "key": "PAGING",
-                               "data": "paging records %s vs baseline %s" % (
-                                   pob["recs"], base.get("paging_recs"))})
-            new_paging_recs = pob.get("recs", base.get("paging_recs", 0))
-            if "paging_recs" not in base or base.get("paging_recs") != new_paging_recs:
-                base["paging_recs"] = new_paging_recs
-                dirty = True
-        except Exception:
-            pass
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
         db.commit()
+    except sqlite3.OperationalError as exc:
+        if db is not None:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+        print(f"[watchdog] sqlite error: {exc}", file=sys.stderr, flush=True)
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+    # --- paging volume: attach/paging traffic evidence per window
+    try:
+        with open(PAGING_OBS) as f:
+            pob = json.load(f)
+        if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
+                pob["recs"] > 5 * base.get("paging_recs", 0):
+            alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
+                           "key": "PAGING",
+                           "data": "paging records %s vs baseline %s" % (
+                               pob["recs"], base.get("paging_recs"))})
+        new_paging_recs = pob.get("recs", base.get("paging_recs", 0))
+        if "paging_recs" not in base or base.get("paging_recs") != new_paging_recs:
+            base["paging_recs"] = new_paging_recs
+            dirty = True
+    except Exception:
+        pass
     # push alerts newer than last cursor; HA link heartbeat once a minute
     for a in alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
             ha_push("sensor.rfdeck_alert", a.get("rule"),
-                    {"sev": a.get("sev"), "data": a.get("data"),
+                    {"sev": a.get("sev"), "data": a.get("data") or a.get("msg"),
                      "key": a.get("key", ""), "ts": a.get("ts")})
     global _hb
     _hb += 1
