@@ -149,7 +149,9 @@ setup_case_env() {
   PIL_EXPECTED_UID="$CURRENT_UID"
   PIL_TARGET_OWNER="0:0"
   PIL_MOUNT_BIN="$MOCK_BIN/mount"
+  PIL_CHMOD_BIN="chmod"
   PIL_CHOWN_BIN="$MOCK_BIN/chown"
+  PIL_MV_BIN="mv"
   PIL_RESTORECON_BIN="$MOCK_BIN/restorecon"
 
   : > "$PIL_KMSG_PATH"
@@ -396,6 +398,121 @@ DRY_RC=$?
 assert_eq "flash-modem --dry-run succeeds" "0" "$DRY_RC"
 assert_str_contains "flash-modem --dry-run prints a506_zap warning" "$DRY_OUT" "a506_zap"
 assert_str_contains "flash-modem --dry-run prints fastboot flash modem" "$DRY_OUT" "flash modem $FAKE_MODEM_IMG"
+
+# ============================================================================
+# 10. VFAT chmod/chown failures are non-fatal and still restore all segments
+# ============================================================================
+setup_case_env "vfat_chmod_chown_fail"
+copy_valid_to_firmware_image
+printf 'WRONG-MODEM-VARIANT-B00\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+
+cat > "$MOCK_BIN/chmod_eperm" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/chmod_eperm"
+
+cat > "$MOCK_BIN/chown_eperm" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/chown_eperm"
+
+PIL_CHMOD_BIN="$MOCK_BIN/chmod_eperm"
+PIL_CHOWN_BIN="$MOCK_BIN/chown_eperm"
+
+assert_pass "VFAT failing chmod and chown still restore segments" pil_guard_run
+assert_eq "VFAT restore status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
+assert_eq "VFAT restore performs exactly 2 mount calls (rw then ro)" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_pass "VFAT post-restore /firmware/image passes pil_check_dir" pil_check_dir "$PIL_FIRMWARE_IMAGE_DIR" "$PIL_MANIFEST_FILE"
+assert_file_contains "VFAT restore logs chmod warning to boot log" "$PIL_BOOT_LOG" "WARN_CHMOD"
+assert_file_contains "VFAT restore logs chown warning to boot log" "$PIL_BOOT_LOG" "WARN_CHOWN"
+assert_file_contains "VFAT restore logs chmod warning to kmsg" "$PIL_KMSG_PATH" "WARN_CHMOD"
+assert_file_contains "VFAT restore logs chown warning to kmsg" "$PIL_KMSG_PATH" "WARN_CHOWN"
+assert_eq "VFAT restore leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+
+# ============================================================================
+# 11. Mid-restore rollback prevents torn firmware (existing and missing segments)
+# ============================================================================
+# Mock mv that fails when committing staged .tmp -> a506_zap.b01, but allows rollback moves.
+REAL_MV=$(command -v mv)
+cat > "$MOCK_BIN/mv_fail_b01" <<EOF
+#!/bin/sh
+case "\$*" in
+  *".a506_zap.b01.tmp."* )
+    exit 1
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/mv_fail_b01"
+
+# 11a. All 4 segments exist with old mismatched content -> rollback restores all 4 originals
+setup_case_env "rollback_existing"
+printf 'OLD-MDT-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+printf 'OLD-B00-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+printf 'OLD-B01-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01"
+printf 'OLD-B02-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
+PIL_MV_BIN="$MOCK_BIN/mv_fail_b01"
+
+assert_fail "mid-commit mv failure on b01 aborts restore" pil_guard_run
+assert_eq "mid-commit failure status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_file_contains "rollback restores original a506_zap.mdt" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt" "OLD-MDT-CONTENT"
+assert_file_contains "rollback restores original a506_zap.b00" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00" "OLD-B00-CONTENT"
+assert_file_contains "rollback preserves original a506_zap.b01" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01" "OLD-B01-CONTENT"
+assert_file_contains "rollback preserves original a506_zap.b02" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02" "OLD-B02-CONTENT"
+assert_eq "rollback remounts rw then ro" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_file_contains "rollback remounts ro after failure" "$MOUNT_LOG" "-o remount,ro $PIL_FIRMWARE_MOUNT"
+assert_eq "rollback leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+
+# 11b. Original b00 was missing before restore -> rollback restores mdt and removes newly moved b00
+setup_case_env "rollback_missing_orig"
+printf 'OLD-MDT-ONLY\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+PIL_MV_BIN="$MOCK_BIN/mv_fail_b01"
+
+assert_fail "mid-commit failure with missing original b00 aborts restore" pil_guard_run
+assert_file_contains "rollback restores original a506_zap.mdt when b00 was missing" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt" "OLD-MDT-ONLY"
+assert_fail "rollback removes newly moved a506_zap.b00 that had no backup" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+assert_fail "a506_zap.b01 remains absent after rollback" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01"
+assert_fail "a506_zap.b02 remains absent after rollback" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
+assert_eq "rollback with missing originals leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+
+# ============================================================================
+# 12. Live fastboot flash in boot/flash-modem.sh succeeds without adb
+# ============================================================================
+FASTBOOT_LOG="$TMPDIR_ROOT/fastboot.log"
+ADB_CALL_LOG="$TMPDIR_ROOT/adb_calls.log"
+: > "$FASTBOOT_LOG"
+: > "$ADB_CALL_LOG"
+
+cat > "$MOCK_BIN/fastboot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$FASTBOOT_LOG"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/fastboot"
+
+cat > "$MOCK_BIN/adb_unavailable" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$ADB_CALL_LOG"
+echo "error: no devices/emulators found" >&2
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/adb_unavailable"
+
+FASTBOOT_BIN="$MOCK_BIN/fastboot"
+ADB_BIN="$MOCK_BIN/adb_unavailable"
+
+LIVE_OUT=$(flash_modem_main --manifest "$PIL_MANIFEST_FILE" --serial "TBX704V" "$FAKE_MODEM_IMG" 2>&1)
+LIVE_RC=$?
+assert_eq "live fastboot flash succeeds without adb" "0" "$LIVE_RC"
+assert_file_contains "live flash invokes fastboot flash modem with serial" "$FASTBOOT_LOG" "-s TBX704V flash modem $FAKE_MODEM_IMG"
+assert_eq "live flash does not invoke adb while in fastboot mode" "0" "$(wc -l < "$ADB_CALL_LOG" | tr -d ' ')"
+assert_str_contains "live flash instructs operator to run --verify-only" "$LIVE_OUT" "--verify-only"
+assert_str_contains "live flash prints serial in --verify-only hint" "$LIVE_OUT" "--serial TBX704V"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

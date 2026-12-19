@@ -268,19 +268,24 @@ flash_modem_main() {
       else
         printf '[DRY-RUN] %s flash modem %s\n' "$FASTBOOT_BIN" "$_fm_image"
       fi
+      printf '[DRY-RUN] Skipping live adb stage check (use --verify-only to run adb verification).\n'
+      return 0
     else
       if [ -n "$_fm_serial" ]; then
         "$FASTBOOT_BIN" -s "$_fm_serial" flash modem "$_fm_image" || return 1
       else
         "$FASTBOOT_BIN" flash modem "$_fm_image" || return 1
       fi
-      printf '[OK] Modem partition flashed. Boot Android/recovery with adb enabled to verify staged a506_zap bundle.\n'
+      printf '[OK] Modem partition flashed.\n'
+      if [ -n "$_fm_serial" ]; then
+        printf '[NEXT] Reboot Android/recovery with adb enabled, then run:\n'
+        printf '       flash-modem.sh --verify-only --serial %s\n' "$_fm_serial"
+      else
+        printf '[NEXT] Reboot Android/recovery with adb enabled, then run:\n'
+        printf '       flash-modem.sh --verify-only\n'
+      fi
+      return 0
     fi
-  fi
-
-  if [ "$_fm_dry_run" -eq 1 ] && [ "$_fm_verify_only" -eq 0 ]; then
-    printf '[DRY-RUN] Skipping live adb stage check (use --verify-only to run adb verification).\n'
-    return 0
   fi
 
   if ! flash_verify_device_stage "$_fm_serial"; then
