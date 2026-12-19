@@ -5,9 +5,11 @@
 import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
+for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
     if p not in sys.path:
         sys.path.insert(0, p)
+
+import lte_decode as _lte_decode
 
 RING = "/root/deck/ld_test_ring"
 
@@ -47,8 +49,7 @@ PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verifie
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
 QC_EPOCH = 315964800             # 1980-01-06
 
-def qc_ts(q):
-    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / 0x100000
+qc_ts = _lte_decode.qc_ts
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
@@ -91,7 +92,7 @@ def _adec(cls_name, b, maxoff=3):
             continue
         try:
             v.reset_val()
-            v.from_aper(bytes(bb))
+            v.from_uper(bytes(bb))
             val = v.get_val()
             if isinstance(val, dict) and val:
                 return val
@@ -101,119 +102,21 @@ def _adec(cls_name, b, maxoff=3):
             v.reset_val()
     return None
 
-def mib_facts(val):
-    try:
-        m = val["message"]
-    except Exception:
-        return None
-    try:
-        pe = m.get("partEARFCN-r17")
-        pe_s = pe[1] if isinstance(pe, tuple) else pe
-    except Exception:
-        pe_s = None
-    return {"dl_bw": m.get("dl-Bandwidth"),
-            "phich": (m.get("phich-Config") or {}).get("phich-Resource"),
-            "sched_br": m.get("schedulingInfoSIB1-BR-r13"),
-            "siunchanged": m.get("systemInfoUnchanged-BR-r15"),
-            "part_earfcn": str(pe_s)}
-
-def page_count(val):
-    try:
-        p = val["message"][1][1]
-    except Exception:
-        try:
-            p = val["message"]["c1"][1]
-        except Exception:
-            return 0
-    try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
-    except Exception:
-        return 0
-
-def parse_ext(payload):
-    if len(payload) < 6:
-        return None
-    ev, rrc_rel, rrc_ver, bearer, phy = struct.unpack_from("<BBBBH", payload, 0)
-    off = 6
-    if ev >= 25:
-        if len(payload) < 8:
-            return None
-        ev, rrc_rel, rrc_ver, nc_rel, bearer, phy = struct.unpack_from("<BBBHBH", payload, 0)
-        off = 8
-    fmt = "H" if ev < 8 else "I"
-    hs = "<" + fmt + "HBH"
-    hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
-        return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
-        hs = "<" + fmt + "HB4xH"
-        hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz:
-        return None
-    freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
-    body = payload[off + hsz: off + hsz + ln]
-    return phy, freq, sfn, chtype, body
-
-def decode_sib(body):
-    # try BCCH_DL_SCH_Message wrapper, then bare MessageType
-    from pycrate_lte import RRC_DECODE
-    for spec in (None, "BCCH_DL_SCH_MessageType"):
-        try:
-            dec = RRC_DECODE(spec) if spec else RRC_DECODE()
-            top, _ = dec.from_per(body)
-            return top
-        except Exception:
-            continue
-    return None
+mib_facts = _lte_decode.mib_facts
+page_count = _lte_decode.page_count
+parse_ext = _lte_decode.parse_ext
+sib1_facts = _lte_decode.sib1_facts
+_dl_sch_facts_from_val = _lte_decode._dl_sch_facts_from_val
 
 def dl_sch_facts(msg):
-    # strict APER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
+    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
         v = _adec("BCCH_DL_SCH_Message", msg, 2)
         if not v:
             return None
-        m = v.get("message", {})
-        f = sib1_facts({"message": m})
-        if f is None:
-            try:
-                ce = m["c1"]["systemInformation"]["criticalExtensions"]["c1"]
-                if isinstance(ce, dict):
-                    lst = (ce.get("systemInformation-r8", {}) or {}).get("si-MessageList", [])
-                    if lst:
-                        f = {"si_types": sorted(k for k in lst[0] if k.startswith("sIB"))}
-            except Exception:
-                pass
-        return f
+        return _dl_sch_facts_from_val(v)
     except Exception:
         return None
-
-def sib1_facts(top):
-    out = {}
-    try:
-        ce = top["message"]["c1"]["systemInformationBlockType1"]["criticalExtensions"]
-        s1 = ce.get("systemInformationBlockType1", ce)
-        out["cell_id"] = s1.get("cellIdentity")
-        out["tac"] = s1.get("trackingAreaCode")
-        pl = s1.get("cellAccessRelatedInfo", {}).get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-        out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-    except Exception:
-        pass
-    if not out:
-        try:
-            si = top["message"]["c1"]["systemInformation"]["criticalExtensions"]\
-                   ["c1"]["systemInformation-r8"]["si-MessageList"]
-            for item in si:
-                if "sIB1" in item:
-                    s1 = item["sIB1"]
-                    out["cell_id"] = s1.get("cellIdentity")
-                    out["tac"] = s1.get("trackingAreaCode")
-                    pl = s1.get("plmn-Identity", {}).get("plmn-IdentityList", [{}])[0]
-                    out["mcc"] = pl.get("mcc"); out["mnc"] = pl.get("mnc")
-        except Exception:
-            return None
-    return out or None
 
 def load_state():
     try:
@@ -229,13 +132,7 @@ def save_state(st):
     os.replace(tmp, STATE_F)
 
 _sha_cache = {}
-
-def _sha256_file(path, chunk_size=65536):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(chunk_size), b""):
-            h.update(chunk)
-    return h.hexdigest()[:32]
+_sha256_file = _lte_decode._sha256_file
 
 _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
@@ -312,6 +209,7 @@ def decode_once():
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
+        pending_offsets = {}
         phy_rows = []
         mib_rows = []
         paging_rows = []
@@ -373,8 +271,7 @@ def decode_once():
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
                         pr = parse_ext(body)
                         if pr:
-                            phy, freq, sfn, chtype, msg = pr
-                            ev = body[0]
+                            ev, phy, freq, sfn, chtype, msg = pr
                             rec = {"pci": phy, "earfcn": freq, "src": "diag",
                                    "ch": CH_NAMES.get(chtype, hex(chtype)),
                                    "t": time.time()}
@@ -398,7 +295,7 @@ def decode_once():
                                             if f2.get("cell_id") is not None:
                                                 sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                                 else:
-                                    # chtype unreliable in v0 logs or unknown; strict APER class-tries
+                                    # chtype unreliable in v0 logs or unknown; strict UPER class-tries
                                     v = _adec("BCCH_BCH_Message", msg, 2)
                                     if v:
                                         mfp = mib_facts(v)
@@ -421,7 +318,7 @@ def decode_once():
                 _sha_cache[path] = (ino, hashed_off, hasher)
             else:
                 _sha_cache.pop(path, None)
-            st["offsets"][path] = off
+            pending_offsets[path] = off
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
@@ -487,11 +384,12 @@ def decode_once():
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
             cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
         try:
-            if _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
-                           phy_rows=phy_rows, mib_rows=mib_rows,
-                           paging_rows=paging_rows, cells_rows=cells_rows):
-                if manifest_shas:
-                    st.setdefault("sha", {}).update(manifest_shas)
+            flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                                  phy_rows=phy_rows, mib_rows=mib_rows,
+                                  paging_rows=paging_rows, cells_rows=cells_rows)
+            st["offsets"].update(pending_offsets)
+            if flushed and manifest_shas:
+                st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
         save_state(st)

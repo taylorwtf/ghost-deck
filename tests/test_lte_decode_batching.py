@@ -48,32 +48,35 @@ def _fake_adec(cls_name, data, maxoff=3):
         }
     if cls_name == "PCCH_Message" and data.startswith(b"PCCH"):
         return {
-            "message": {
-                "c1": ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]})
-            }
+            "message": (
+                "c1",
+                ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]}),
+            )
         }
     if cls_name == "BCCH_DL_SCH_Message" and data.startswith(b"SIB1"):
         idx = int(data.decode("ascii").split("_")[-1])
         return {
-            "message": {
-                "c1": {
-                    "systemInformationBlockType1": {
-                        "criticalExtensions": {
-                            "systemInformationBlockType1": {
-                                "cellIdentity": 1000 + idx,
-                                "trackingAreaCode": 200 + idx,
-                                "cellAccessRelatedInfo": {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1",
+                    {
+                        "cellAccessRelatedInfo": {
+                            "cellIdentity": (1000 + idx, 28),
+                            "trackingAreaCode": (200 + idx, 16),
+                            "plmn-IdentityList": [
+                                {
                                     "plmn-Identity": {
-                                        "plmn-IdentityList": [
-                                            {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
-                                        ]
-                                    }
-                                },
-                            }
+                                        "mcc": [3, 1, 0],
+                                        "mnc": [4, 1, 0],
+                                    },
+                                    "cellReservedForOperatorUse": "notReserved",
+                                }
+                            ],
                         }
-                    }
-                }
-            }
+                    },
+                ),
+            )
         }
     return None
 
@@ -129,6 +132,12 @@ class TestLteDecodeBatching(unittest.TestCase):
     def _write_multi_file_dlfs(self, mod=lte_decode):
         file1 = os.path.join(self.ring_dir, "0001.dlf")
         file2 = os.path.join(self.ring_dir, "0002.dlf")
+        base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+        self._phy_qs = [
+            base_q + (14 << 16),
+            base_q + (15 << 16),
+            base_q + (16 << 16),
+        ]
         if hasattr(mod, "CH_BCCH_BCH"):
             ch_bch = mod.CH_BCCH_BCH
             ch_dlsch = mod.CH_BCCH_DLSCH
@@ -144,31 +153,36 @@ class TestLteDecodeBatching(unittest.TestCase):
                 + pcch_v9_pdu
             )
         p1 = b"".join([
-            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-85)),
-            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-90)),
-            _dlf_packet(mod.LOG_PCCH_V9, pcch_v9_body),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-85), q_ts=self._phy_qs[0]),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-90), q_ts=self._phy_qs[1]),
+            _dlf_packet(mod.LOG_PCCH_V9, pcch_v9_body, q_ts=self._phy_qs[1]),
             _dlf_packet(
                 mod.LOG_RRC_OTA,
                 _rrc_ota_body(101, 2100, 10, ch_bch, b"MIB_1"),
+                q_ts=self._phy_qs[1],
             ),
             _dlf_packet(
                 mod.LOG_RRC_OTA,
                 _rrc_ota_body(101, 2100, 11, ch_dlsch, b"SIB1_1"),
+                q_ts=self._phy_qs[1],
             ),
         ])
         p2 = b"".join([
-            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-82)),
+            _dlf_packet(mod.LOG_PHY_SERING, _phy_body(-82), q_ts=self._phy_qs[2]),
             _dlf_packet(
                 mod.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 12, ch_bch, b"MIB_2"),
+                q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 mod.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 13, ch_pcch, b"PCCH_2"),
+                q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 mod.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 14, ch_dlsch, b"SIB1_2"),
+                q_ts=self._phy_qs[2],
             ),
         ])
         with open(file1, "wb") as f:
@@ -226,7 +240,12 @@ class TestLteDecodeBatching(unittest.TestCase):
         try:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+            phy_ts_rows = [r[0] for r in conn.execute("SELECT ts FROM phy ORDER BY rowid").fetchall()]
+            self.assertEqual(len(phy_ts_rows), 3)
+            for ts, q in zip(phy_ts_rows, self._phy_qs):
+                self.assertAlmostEqual(ts, lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3, delta=1e-6)
+            self.assertLess(phy_ts_rows[0], phy_ts_rows[1])
+            self.assertLess(phy_ts_rows[1], phy_ts_rows[2])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
             paging_row = conn.execute("SELECT n, recs FROM paging").fetchone()
             self.assertEqual(paging_row, (2, 4))
@@ -291,10 +310,11 @@ class TestLteDecodeBatching(unittest.TestCase):
         finally:
             conn.close()
 
-        # Verify st["sha"] was NOT updated
+        # Verify st["sha"] and st["offsets"] were NOT updated
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
         self.assertEqual(state.get("sha", {}), {})
+        self.assertEqual(state.get("offsets", {}), {})
 
         # Verify JSON sidecars were still written so downstream readers do not stall
         for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
@@ -336,6 +356,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
     def test_ld_test_mirrors_batching_and_preserves_ring_path(self):
         self.assertEqual(ld_test.RING, "/root/deck/ld_test_ring")
+        self.assertFalse(hasattr(ld_test, "decode_sib"))
         self._write_multi_file_dlfs(ld_test)
         connect_calls, spies, out, err = self._run_decode_with_spy(ld_test)
 
@@ -345,6 +366,140 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(len(spies[0].executemany_calls), 6)
         summary = json.loads(out.strip())
         self.assertEqual(summary["rrc_parsed"], 5)
+
+    def test_commit_failure_preserves_offsets_and_healthy_retry_populates_all_six_tables(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                with tempfile.TemporaryDirectory() as td:
+                    ring_dir = os.path.join(td, "ring")
+                    os.makedirs(ring_dir, exist_ok=True)
+                    orig_ring, orig_db, orig_paths = self.ring_dir, self.db_path, self.paths
+                    self.ring_dir = ring_dir
+                    self.db_path = os.path.join(td, "rf.db")
+                    self.paths = {
+                        "RING": ring_dir,
+                        "RFDB": self.db_path,
+                        "PHY_F": os.path.join(td, "phy_rssi.json"),
+                        "LTE_STATE": os.path.join(td, "lte_state.json"),
+                        "STATE_F": os.path.join(td, "decode_state.json"),
+                        "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                        "MIB_F": os.path.join(td, "mib_obs.json"),
+                        "PAGE_F": os.path.join(td, "paging_obs.json"),
+                    }
+                    try:
+                        sizes = self._write_multi_file_dlfs(mod)
+
+                        # Pass 1: commit fails -> offsets and sha must remain empty
+                        connect_calls, spies, _, err = self._run_decode_with_spy(
+                            mod, fail_on_commit=True
+                        )
+                        self.assertEqual(len(connect_calls), 1)
+                        self.assertIn("db_err", err)
+                        self.assertIn("ROLLBACK", spies[0].executed)
+                        with open(self.paths["STATE_F"]) as sf:
+                            state_after_fail = json.load(sf)
+                        self.assertEqual(state_after_fail.get("offsets", {}), {})
+                        self.assertEqual(state_after_fail.get("sha", {}), {})
+
+                        # Pass 2: healthy retry -> all six tables, offsets, and sha populate
+                        connect_calls, spies, out, err = self._run_decode_with_spy(
+                            mod, fail_on_commit=False
+                        )
+                        self.assertEqual(err, "")
+                        self.assertEqual(len(connect_calls), 1)
+                        self.assertIn("COMMIT", spies[0].executed)
+
+                        conn = sqlite3.connect(self.db_path)
+                        try:
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT n, recs FROM paging").fetchone(), (2, 4)
+                            )
+                            self.assertEqual(
+                                conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1
+                            )
+                        finally:
+                            conn.close()
+
+                        with open(self.paths["STATE_F"]) as sf:
+                            state_after_retry = json.load(sf)
+                        self.assertEqual(state_after_retry["offsets"], sizes)
+                        self.assertEqual(state_after_retry["sha"], sizes)
+                        summary = json.loads(out.strip())
+                        self.assertEqual(
+                            summary, {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2}
+                        )
+                    finally:
+                        self.ring_dir, self.db_path, self.paths = orig_ring, orig_db, orig_paths
+
+    def test_commit_failure_preserves_nonzero_prior_offset_and_retries_only_new_bytes(self):
+        dlf_path = os.path.join(self.ring_dir, "0001.dlf")
+        chunk1 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85))
+        with open(dlf_path, "wb") as f:
+            f.write(chunk1)
+
+        # Pass 1 succeeds and commits chunk1
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
+        self.assertEqual(err, "")
+        with open(self.paths["STATE_F"]) as sf:
+            st1 = json.load(sf)
+        self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
+
+        # Append chunk2 and fail commit on Pass 2
+        chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77))
+        with open(dlf_path, "ab") as f:
+            f.write(chunk2)
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=True)
+        self.assertIn("db_err", err)
+        with open(self.paths["STATE_F"]) as sf:
+            st2 = json.load(sf)
+        self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+
+        # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
+        self.assertEqual(err, "")
+        with open(self.paths["STATE_F"]) as sf:
+            st3 = json.load(sf)
+        self.assertEqual(st3["offsets"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rssi_vals = [r[0] for r in conn.execute("SELECT rssi FROM phy").fetchall()]
+            self.assertEqual(rssi_vals, [-85, -77])
+        finally:
+            conn.close()
+
+    def test_zero_row_pass_advances_offsets_without_opening_sqlite(self):
+        # Unrecognized packet type + incomplete trailing header (< 12 bytes)
+        # keeps off < sz so manifest_rows is empty and _flush_rfdb() returns False.
+        ignored_pkt = _dlf_packet(0x9999, b"\x00" * 8)
+        trailing_incomplete = b"\x01\x02\x03\x04"
+        dlf_path = os.path.join(self.ring_dir, "ignored.dlf")
+        with open(dlf_path, "wb") as f:
+            f.write(ignored_pkt + trailing_incomplete)
+
+        connect_calls, spies, _, err = self._run_decode_with_spy(lte_decode)
+        self.assertEqual(err, "")
+        self.assertEqual(len(connect_calls), 0)
+        self.assertEqual(len(spies), 0)
+        self.assertFalse(os.path.exists(self.db_path))
+
+        with open(self.paths["STATE_F"]) as sf:
+            state = json.load(sf)
+        self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
+        self.assertEqual(state.get("sha", {}), {})
 
 
 if __name__ == "__main__":

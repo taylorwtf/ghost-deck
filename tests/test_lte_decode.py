@@ -23,7 +23,8 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from deck import lte_decode
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+from deck import ld_test, lte_decode, modem_log
 
 # Real 3GPP TS 36.331 UPER test vectors (verified against pycrate_asn1dir.RRCLTE):
 # MIB1: dl-Bandwidth=n25, phich-Duration=normal, phich-Resource=oneSixth, sfn=0x55
@@ -48,7 +49,9 @@ def _has_pycrate():
         return False
 
 
-def _pack_dlf_record(log_type, body, qc_ts_raw=0x0010000000000000):
+def _pack_dlf_record(log_type, body, qc_ts_raw=0x0010000000000000, qc_time=None):
+    if qc_time is not None:
+        qc_ts_raw = qc_time
     ln = 12 + len(body)
     return struct.pack("<HHQ", ln, log_type, qc_ts_raw) + body
 
@@ -473,6 +476,7 @@ class TestAdecCachingAndReset(unittest.TestCase):
         # Cached object must have been reset after the last call (no lingering _val)
         cached = lte_decode._rrc_cache["BCCH_DL_SCH_Message"]
         self.assertIsNone(cached._val)
+        self.assertGreater(cached.from_uper_calls, 0)
         # Original schema template was never mutated
         self.assertIsNone(spec.BCCH_DL_SCH_Message._val)
 
@@ -575,23 +579,27 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             if raw.startswith(b"SIB1:"):
                 idx = int(raw.split(b":")[1])
                 obj._val = {
-                    "message": {
-                        "c1": {
-                            "systemInformationBlockType1": {
-                                "criticalExtensions": {
-                                    "cellIdentity": 1000 + idx,
-                                    "trackingAreaCode": 200 + idx,
-                                    "cellAccessRelatedInfo": {
-                                        "plmn-Identity": {
-                                            "plmn-IdentityList": [
-                                                {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
-                                            ]
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (1000 + idx, 28),
+                                    "trackingAreaCode": (200 + idx, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            },
+                                            "cellReservedForOperatorUse": "notReserved",
                                         }
-                                    },
+                                    ],
                                 }
-                            }
-                        }
-                    }
+                            },
+                        ),
+                    )
                 }
             else:
                 raise ValueError("not sib1")
@@ -657,15 +665,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             self.assertNotIn("sib1", tables)
 
     def test_phy_samples_deque_slicing_matches_list_under_and_over_maxlen(self):
-        # Under maxlen (500 samples): identical to list slicing
+        # Under maxlen (500 samples) with non-zero 20-bit mantissa stepping by 1.25 ms (1 << 16)
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
         expected_pairs = []
+        base_q = 1000 << 20
         with open(dlf_path, "wb") as fh:
             for i in range(500):
-                q = (1000 + i) << 20
+                q = base_q + (i << 16)
                 rssi = -110 + (i % 40)
-                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_ts_raw=q))
-                expected_pairs.append((lte_decode.qc_ts(q), rssi))
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
+                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                expected_pairs.append((expected_ts, rssi))
 
         lte_decode._rspec = False
         lte_decode.decode_once()
@@ -678,9 +688,13 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         db_rows = conn.execute("SELECT ts, rssi FROM phy").fetchall()
         conn.close()
         self.assertEqual(len(db_rows), len(exp_db))
+        prev_ts = None
         for (ts, rssi), (ets, erssi) in zip(db_rows, exp_db):
             self.assertAlmostEqual(ts, ets, places=6)
             self.assertEqual(rssi, erssi)
+            if prev_ts is not None:
+                self.assertGreater(ts, prev_ts)
+            prev_ts = ts
 
         with open(self.phy_f) as fh:
             phy_json = json.load(fh)
@@ -688,15 +702,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(phy_json["last_rssi"], expected_pairs[-1][1])
         self.assertEqual(phy_json["vals"], exp_tail)
 
-        # Over maxlen (7500 new samples in a second file): bounded to last 6000
+        # Over maxlen (7500 new samples in a second file): bounded to last 6000, non-zero mantissa
         dlf_path2 = os.path.join(self.ring_dir, "0002.dlf")
         over_pairs = []
+        base_q2 = 2000 << 20
         with open(dlf_path2, "wb") as fh:
             for i in range(7500):
-                q = (2000 + i) << 20
+                q = base_q2 + (i << 16)
                 rssi = -120 + (i % 50)
-                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_ts_raw=q))
-                over_pairs.append((lte_decode.qc_ts(q), rssi))
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(rssi), qc_time=q))
+                expected_ts = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+                over_pairs.append((expected_ts, rssi))
 
         lte_decode.decode_once()
 
@@ -929,23 +945,27 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         def dec_dlsch(obj, raw):
             if raw.startswith(b"SIB1"):
                 obj._val = {
-                    "message": {
-                        "c1": {
-                            "systemInformationBlockType1": {
-                                "criticalExtensions": {
-                                    "cellIdentity": 4242,
-                                    "trackingAreaCode": 77,
-                                    "cellAccessRelatedInfo": {
-                                        "plmn-Identity": {
-                                            "plmn-IdentityList": [
-                                                {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
-                                            ]
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (4242, 28),
+                                    "trackingAreaCode": (77, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            },
+                                            "cellReservedForOperatorUse": "notReserved",
                                         }
-                                    },
+                                    ],
                                 }
-                            }
-                        }
-                    }
+                            },
+                        ),
+                    )
                 }
             else:
                 raise ValueError("not sib1")
@@ -1023,6 +1043,168 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
         conn.close()
         self.assertEqual(sib1_pcis, [203])
+
+
+class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
+    def setUp(self):
+        self._orig_rspec = lte_decode._rspec
+        self._orig_cache = dict(lte_decode._rrc_cache)
+        lte_decode._rrc_cache.clear()
+
+    def tearDown(self):
+        lte_decode._rspec = self._orig_rspec
+        lte_decode._rrc_cache.clear()
+        lte_decode._rrc_cache.update(self._orig_cache)
+
+    def test_qc_ts_monotonic_across_20ms_boundary_and_mantissa_rollover(self):
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        prev = None
+        for step in range(64):
+            q = base_q + (step << 16)
+            ts = lte_decode.qc_ts(q)
+            expected = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+            self.assertAlmostEqual(ts, expected, delta=1e-6)
+            if prev is not None:
+                self.assertGreater(ts, prev)
+                self.assertAlmostEqual(ts - prev, 1.25e-3, delta=1e-6)
+            prev = ts
+
+        # Worst-case mantissa rollover: 0xFFFFF -> 0x100000 (19 ns true delta, sub-ULP in float64
+        # at Unix epoch; previously jumped backwards by -0.979999 s)
+        for q_before, q_after in (
+            (0xFFFFF, 0x100000),
+            (base_q | 0xFFFFF, (base_ticks + 1) << 20),
+        ):
+            t0 = lte_decode.qc_ts(q_before)
+            t1 = lte_decode.qc_ts(q_after)
+            self.assertGreaterEqual(t1, t0)
+            self.assertLess(t1 - t0, 1e-6)
+
+        # ld_test shares the exact same monotonic qc_ts implementation
+        self.assertAlmostEqual(
+            ld_test.qc_ts(base_q + (15 << 16)),
+            lte_decode.QC_EPOCH + ((base_q + (15 << 16)) >> 16) * 1.25e-3,
+            delta=1e-6,
+        )
+
+    def test_vendored_dlf_reader_timestamps_monotonic_across_20ms_boundary(self):
+        import io
+        qcsuper_src = os.path.join(DECK_DIR, "lte", "qcsuper", "src")
+        if qcsuper_src not in sys.path:
+            sys.path.insert(0, qcsuper_src)
+        from qcsuper.inputs.dlf_read import DlfReader
+
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        qs = [base_q + (i << 16) for i in range(20)] + [base_q | 0xFFFFF, (base_ticks + 1) << 20]
+        stream = b"".join(_pack_dlf_record(0xB112, b"\x00" * 4, qc_time=q) for q in qs)
+
+        reader = DlfReader(io.BytesIO(stream))
+        dispatched_ts = []
+        reader.dispatch_diag_log = lambda lt, data, hdr, ts: dispatched_ts.append(ts)
+        with self.assertRaises(SystemExit) as cm:
+            reader.read_loop()
+        self.assertEqual(cm.exception.code, 0)
+
+        self.assertEqual(len(dispatched_ts), len(qs))
+        for i in range(1, 20):
+            self.assertAlmostEqual(dispatched_ts[i] - dispatched_ts[i - 1], 1.25e-3, delta=1e-6)
+        self.assertGreaterEqual(dispatched_ts[-1], dispatched_ts[-2])
+        self.assertLess(dispatched_ts[-1] - dispatched_ts[-2], 1e-6)
+
+    def test_sib1_facts_and_dl_sch_facts_unwrap_pycrate_choice_tuples(self):
+        sib1_msg = {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1",
+                    {
+                        "cellAccessRelatedInfo": {
+                            "plmn-IdentityList": [
+                                {
+                                    "plmn-Identity": {"mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+                                    "cellReservedForOperatorUse": "notReserved",
+                                }
+                            ],
+                            "trackingAreaCode": (0x1A2B, 16),
+                            "cellIdentity": (0x0123456, 28),
+                        }
+                    },
+                ),
+            )
+        }
+        facts = lte_decode.sib1_facts(sib1_msg)
+        self.assertEqual(
+            facts,
+            {"cell_id": 0x0123456, "tac": 0x1A2B, "mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+        )
+
+        si_msg = {
+            "message": (
+                "c1",
+                (
+                    "systemInformation",
+                    {
+                        "criticalExtensions": (
+                            "systemInformation-r8",
+                            {
+                                "sib-TypeAndInfo": [
+                                    ("sib3", {"cellReselectionInfoCommon": {}}),
+                                    ("sib2", {"radioResourceConfigCommon": {}}),
+                                ]
+                            },
+                        )
+                    },
+                ),
+            )
+        }
+
+        def decode_dlsch(obj, raw):
+            if raw == b"SIB1_RAW":
+                obj._val = sib1_msg
+            elif raw == b"SI_RAW":
+                obj._val = si_msg
+            else:
+                raise ValueError("malformed UPER")
+
+        lte_decode._rspec = _FakeRRCSpec(
+            {"BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", decode_dlsch)}
+        )
+
+        self.assertEqual(
+            lte_decode.dl_sch_facts(b"SIB1_RAW"),
+            {"cell_id": 0x0123456, "tac": 0x1A2B, "mcc": [3, 1, 0], "mnc": [2, 6, 0]},
+        )
+        self.assertEqual(lte_decode.dl_sch_facts(b"SI_RAW"), {"si_types": ["sib2", "sib3"]})
+        self.assertIsNone(lte_decode.dl_sch_facts(b"GARBAGE"))
+        self.assertIsNone(lte_decode.sib1_facts({"message": ("messageClassExtension", {})}))
+
+    def test_decode_sib_removed_from_lte_decode_and_ld_test(self):
+        self.assertFalse(hasattr(lte_decode, "decode_sib"))
+        self.assertFalse(hasattr(ld_test, "decode_sib"))
+
+    def test_modem_log_scan_ring_dirs_inherits_monotonic_qc_ts(self):
+        with tempfile.TemporaryDirectory() as td:
+            dlf_path = os.path.join(td, "0001.dlf")
+            base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+            base_q = base_ticks << 20
+            qs = [base_q + (step << 16) for step in range(14, 19)]
+            with open(dlf_path, "wb") as fh:
+                for idx, q in enumerate(qs):
+                    body = bytearray(24)
+                    body[modem_log.PHY_RSSI_OFF] = (-88 + idx) & 0xFF
+                    body[modem_log.PHY_RSSI2_OFF] = (-79 + idx) & 0xFF
+                    fh.write(_pack_dlf_record(modem_log.LOG_PHY_SERING, bytes(body), qc_time=q))
+
+            state = {}
+            with mock.patch.object(modem_log, "RING_DIRS", (td,)):
+                _, stats = modem_log.scan_ring_dirs(state)
+
+            self.assertIsNotNone(stats)
+            self.assertEqual(stats["n"], len(qs))
+            expected_last = lte_decode.QC_EPOCH + (qs[-1] >> 16) * 1.25e-3
+            self.assertAlmostEqual(stats["t_last"], expected_last, delta=1e-6)
 
 
 if __name__ == "__main__":
