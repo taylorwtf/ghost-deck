@@ -339,14 +339,18 @@ boot_log() {
 
 # Atomically persist a structured boot-health state file after verifying parent
 # directory and target/temp file trust (ownership, permissions, no symlinks).
-# Usage: write_boot_health <phase> <status> <consecutive_failures> <last_error> [expected_uid]
+# Usage: write_boot_health <phase> <status> <consecutive_failures> <last_error> [expected_uid] [target_file]
 write_boot_health() {
   _bh_phase="${1:-unknown}"
   _bh_status="${2:-UNKNOWN}"
   _bh_failures="${3:-0}"
   _bh_reason="${4:-none}"
   _bh_uid="${5:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
-  _bh_file="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+  if [ "$#" -ge 6 ]; then
+    _bh_file="$6"
+  else
+    _bh_file="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
+  fi
 
   case "$_bh_failures" in
     ''|*[!0-9]*) _bh_failures=0 ;;
