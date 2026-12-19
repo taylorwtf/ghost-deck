@@ -31,6 +31,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -52,7 +53,7 @@ ENV_OPT_IN = "DECK_LAB_STANDALONE_DIAG"
 DEFAULT_DIAG_PATH = "/dev/diag"
 DEFAULT_LOCKFILE = str(lab_runtime_path("standalone_diag_probe", "diag_lab.lock"))
 DEFAULT_REPORT_PATH = str(lab_runtime_path("standalone_diag_probe", "diag_lab_report.json"))
-DEFAULT_BRIDGE_DST = "/data/local/tmp/adb_bridge_lab"
+DEFAULT_BRIDGE_DST = "/data/adb/edge-core/run/adb_bridge_lab"
 DEFAULT_RING_DIR = str(lab_runtime_path("standalone_diag_probe", "ring"))
 DEFAULT_RING_CAP_BYTES = 50 * 1024 * 1024  # 50 MB hard cap
 DEFAULT_TCP_HOST = "127.0.0.1"
@@ -310,10 +311,92 @@ def find_diag_conflicts(
     return sorted(set(lte_watch_pids)), sorted(set(diag_holder_pids))
 
 
+def _ensure_trusted_staging_dir(dst_dir: str) -> None:
+    """Create ``dst_dir`` with mode ``0700`` and verify trust of every path component.
+
+    Rejects symlinks, non-directories, owners other than root (0) or ``os.geteuid()``,
+    and group- or world-writable directories. A strict ancestor (never ``dst_dir`` itself)
+    owned by root with the sticky bit set (such as ``/tmp`` on Linux) is permitted.
+    """
+    abs_dir = os.path.abspath(dst_dir)
+    euid = os.geteuid()
+    allowed_uids = {0, euid}
+
+    components: List[str] = []
+    cur = abs_dir
+    while True:
+        components.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    components.reverse()
+
+    last_idx = len(components) - 1
+    for idx, component in enumerate(components):
+        try:
+            st = os.lstat(component)
+        except FileNotFoundError:
+            try:
+                os.mkdir(component, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(component)
+
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(
+                f"Refusing to stage through symlink directory component: {component}"
+            )
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(
+                f"Staging path component is not a directory: {component}"
+            )
+        if st.st_uid not in allowed_uids:
+            raise PermissionError(
+                f"Untrusted staging directory owner (uid={st.st_uid}): {component}"
+            )
+
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o022:
+            is_root_sticky_ancestor = (
+                idx < last_idx
+                and st.st_uid == 0
+                and bool(st.st_mode & stat.S_ISVTX)
+            )
+            if not is_root_sticky_ancestor:
+                raise PermissionError(
+                    f"Refusing group/world-writable staging directory "
+                    f"(mode={oct(mode)}): {component}"
+                )
+
+
+def _verify_staged_binary(staged_path: str) -> None:
+    """Verify via ``os.lstat`` that ``staged_path`` is an owner-only ``0700`` regular file."""
+    st = os.lstat(staged_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(
+            f"Staged adb_bridge is not a regular file: {staged_path}"
+        )
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise PermissionError(
+            f"Staged adb_bridge owner mismatch (uid={st.st_uid}, expected={euid}): "
+            f"{staged_path}"
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o700:
+        raise PermissionError(
+            f"Staged adb_bridge mode mismatch (mode={oct(mode)}, expected=0o700): "
+            f"{staged_path}"
+        )
+
+
 def stage_adb_bridge(src_path: str, dst_path: str) -> str:
     """Copy the vendored ARM64 ``adb_bridge`` binary to ``dst_path`` with mode ``0700``.
 
-    Refuses symlink destinations and uses an atomic rename in the destination directory.
+    Verifies directory trust across every parent component, refuses symlink destinations,
+    sets ``0700`` on the open temp file descriptor via ``os.fchmod``, and atomically
+    replaces ``dst_path``.
     """
     if not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
         raise FileNotFoundError(f"Vendored adb_bridge binary missing or empty: {src_path}")
@@ -321,17 +404,15 @@ def stage_adb_bridge(src_path: str, dst_path: str) -> str:
         raise PermissionError(f"Refusing to overwrite symlink destination: {dst_path}")
 
     dst_dir = os.path.dirname(os.path.abspath(dst_path))
-    os.makedirs(dst_dir, exist_ok=True)
-    if os.path.islink(dst_dir):
-        raise PermissionError(f"Refusing to stage into symlink directory: {dst_dir}")
+    _ensure_trusted_staging_dir(dst_dir)
 
     fd, tmp_path = tempfile.mkstemp(prefix=".adb_bridge_lab_", dir=dst_dir)
     try:
         with os.fdopen(fd, "wb") as out_fh, open(src_path, "rb") as in_fh:
             shutil.copyfileobj(in_fh, out_fh)
-        os.chmod(tmp_path, 0o700)
+            out_fh.flush()
+            os.fchmod(out_fh.fileno(), 0o700)
         os.replace(tmp_path, dst_path)
-        os.chmod(dst_path, 0o700)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -485,12 +566,21 @@ def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
 
 
 def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
-    """Ensure every EFS shell command is strictly read-only.
+    """Ensure every EFS shell command is strictly a single printable read-only line.
 
-    Raises ``ValueError`` if any write or unknown command is supplied.
+    Raises ``ValueError`` if any line break, control character, write command,
+    or unknown command is supplied.
     """
     validated: List[str] = []
     for raw_cmd in commands:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_cmd):
+            raise ValueError(
+                f"EFS command contains forbidden control characters: {raw_cmd!r}"
+            )
+        if raw_cmd and raw_cmd.splitlines() != [raw_cmd]:
+            raise ValueError(
+                f"EFS command must be a single line without line breaks: {raw_cmd!r}"
+            )
         stripped = raw_cmd.strip()
         if not stripped:
             continue
@@ -505,7 +595,7 @@ def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
                 f"EFS command {verb!r} is not in read-only allowlist "
                 f"{sorted(READONLY_EFS_COMMANDS)}"
             )
-        validated.append(stripped)
+        validated.append(shlex.join(tokens))
     return validated
 
 
@@ -842,13 +932,15 @@ class StandaloneDiagProbe:
                 write_report(report, self.config.report_path)
                 return 0, report
 
-            # 4. Stage vendored ARM64 adb_bridge binary with mode 0700.
-            staged_bin = stage_adb_bridge(self.config.bridge_src, self.config.bridge_dst)
-
-            # 5. Best-effort loopback exposure restriction for port 43555 (INADDR_ANY caveat).
+            # 4. Best-effort loopback exposure restriction for port 43555 (INADDR_ANY caveat)
+            # installed before staging so no subprocess runs between staging and launch.
             guard_active = self._iptables_guard.install()
 
-            # 6. Launch adb_bridge on Android host side.
+            # 5. Stage vendored ARM64 adb_bridge binary in a verified 0700 directory.
+            staged_bin = stage_adb_bridge(self.config.bridge_src, self.config.bridge_dst)
+
+            # 6. Re-verify staged binary trust immediately before launching adb_bridge.
+            _verify_staged_binary(staged_bin)
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
             bridge_proc = subprocess.Popen(
                 bridge_cmd,

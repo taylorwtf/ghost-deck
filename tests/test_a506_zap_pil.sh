@@ -325,11 +325,11 @@ CH="$DECK_TEST_ROOT/chroot"
 DECK_DIR="$CH/root/deck"
 LOG_DIR="$DECK_DIR/logs"
 HOST_LOG="$LOG_DIR/deck.log"
-KMSG_PATH="$DECK_TEST_ROOT/kmsg"
+KMSG="$DECK_TEST_ROOT/kmsg"
 PIL_STATUS_FILE="$DECK_TEST_ROOT/stage/pil_status"
 PIL_FIRMWARE_IMAGE_DIR="$DECK_TEST_ROOT/fw_img"
 DECK_EXPECTED_UID="$CURRENT_UID"
-: > "$KMSG_PATH"
+: > "$KMSG"
 
 printf 'status=OK_RESTORED detail=/firmware/image\n' > "$PIL_STATUS_FILE"
 chmod 644 "$PIL_STATUS_FILE"
@@ -340,11 +340,13 @@ done
 check_pil_guard_status "$CURRENT_UID"
 assert_file_contains "99-deck.sh records PIL status to host deck.log" "$HOST_LOG" "[BOOT][PIL] a506_zap guard: status=OK_RESTORED"
 assert_file_contains "99-deck.sh records firmware_image=PRESENT to host deck.log" "$HOST_LOG" "firmware_image=PRESENT"
-assert_file_contains "99-deck.sh records PIL status to kmsg" "$KMSG_PATH" "[BOOT][PIL] a506_zap guard: status=OK_RESTORED"
+assert_file_contains "99-deck.sh records PIL status to kmsg" "$KMSG" "[ghost-deck] [BOOT][PIL] a506_zap guard: status=OK_RESTORED"
+assert_eq "99-deck.sh writes exactly one [ghost-deck] kmsg line on first PIL check" "1" "$(grep -cF '[ghost-deck] [BOOT][PIL]' "$KMSG")"
 
 rm -f "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
 check_pil_guard_status "$CURRENT_UID"
 assert_file_contains "99-deck.sh detects missing segment in firmware_image" "$HOST_LOG" "firmware_image=MISSING(a506_zap.b02)"
+assert_eq "99-deck.sh writes exactly one [ghost-deck] kmsg line per PIL check" "2" "$(grep -cF '[ghost-deck] [BOOT][PIL]' "$KMSG")"
 
 # ============================================================================
 # 9. Host flash wrapper (boot/flash-modem.sh) tests
