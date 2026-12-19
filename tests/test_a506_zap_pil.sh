@@ -102,6 +102,7 @@ MOCK_MOUNT_FAIL_MODE=""
 
 write_mock_mount() {
   _mm_fail="${1:-}"
+  _mm_stderr="${2:-}"
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$MOUNT_LOG"
@@ -109,10 +110,36 @@ printf 'mount %s\n' "\$*" >> "$OP_LOG"
 case "\$*" in
   *"remount,$_mm_fail"*)
     if [ -n "$_mm_fail" ]; then
+      if [ -n "$_mm_stderr" ]; then
+        printf '%s\n' "$_mm_stderr" >&2
+      fi
       exit 1
     fi
     ;;
 esac
+_mm_mode=""
+case "\$*" in
+  *"remount,rw"*) _mm_mode="rw" ;;
+  *"remount,ro"*) _mm_mode="ro" ;;
+esac
+if [ -n "\$_mm_mode" ] && [ -n "${PIL_PROC_MOUNTS:-}" ] && [ -f "$PIL_PROC_MOUNTS" ] && [ -s "$PIL_PROC_MOUNTS" ]; then
+  _mm_tmp="${PIL_PROC_MOUNTS}.mock.$$"
+  : > "\$_mm_tmp"
+  while IFS=' ' read -r _mm_d _mm_mp _mm_t _mm_o _mm_rest || [ -n "\$_mm_d" ]; do
+    if [ "\$_mm_mp" = "$PIL_FIRMWARE_MOUNT" ] && [ -n "\$_mm_o" ]; then
+      case ",\$_mm_o," in
+        *,ro,*)
+          _mm_o=\$(printf '%s' "\$_mm_o" | sed "s/^ro,/\$_mm_mode,/; s/,ro,/,\$_mm_mode,/; s/,ro\$/,\$_mm_mode/; s/^ro\$/\$_mm_mode/")
+          ;;
+        *,rw,*)
+          _mm_o=\$(printf '%s' "\$_mm_o" | sed "s/^rw,/\$_mm_mode,/; s/,rw,/,\$_mm_mode,/; s/,rw\$/,\$_mm_mode/; s/^rw\$/\$_mm_mode/")
+          ;;
+      esac
+    fi
+    printf '%s %s %s %s %s\n' "\$_mm_d" "\$_mm_mp" "\$_mm_t" "\$_mm_o" "\$_mm_rest" >> "\$_mm_tmp"
+  done < "$PIL_PROC_MOUNTS"
+  mv -f "\$_mm_tmp" "$PIL_PROC_MOUNTS"
+fi
 exit 0
 EOF
   chmod 755 "$MOCK_BIN/mount"
@@ -174,6 +201,8 @@ setup_case_env() {
   PIL_MV_BIN="mv"
   PIL_RESTORECON_BIN="$MOCK_BIN/restorecon"
   PIL_SYNC_BIN="$MOCK_BIN/sync"
+  PIL_REMOUNT_RO_RETRIES=5
+  PIL_REMOUNT_RO_DELAY=0
 
   : > "$PIL_PROC_MOUNTS"
   : > "$PIL_KMSG_PATH"
@@ -666,6 +695,241 @@ assert_file_contains "live flash invokes fastboot flash modem with serial" "$FAS
 assert_eq "live flash does not invoke adb while in fastboot mode" "0" "$(wc -l < "$ADB_CALL_LOG" | tr -d ' ')"
 assert_str_contains "live flash instructs operator to run --verify-only" "$LIVE_OUT" "--verify-only"
 assert_str_contains "live flash prints serial in --verify-only hint" "$LIVE_OUT" "--serial TBX704V"
+
+# ============================================================================
+# 14. Signal trap (SIGTERM) during read-write window cleans up and remounts ro
+# ============================================================================
+# 14a. SIGTERM during Phase 1 (after .tmp.$$ creation)
+setup_case_env "sigterm_phase1"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000 0 0
+EOF
+write_mock_mount ""
+TMP_SEEN_FLAG="$TMPDIR_ROOT/sigterm_p1_tmp_seen"
+rm -f "$TMP_SEEN_FLAG"
+cat > "$MOCK_BIN/chown_sigterm" <<EOF
+#!/bin/sh
+_target="\$2"
+if [ -f "\$_target" ]; then
+  printf '%s\n' "\$_target" > "$TMP_SEEN_FLAG"
+fi
+kill -TERM "\$PPID"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown_sigterm"
+
+(
+  PIL_CHOWN_BIN="$MOCK_BIN/chown_sigterm"
+  pil_guard_run
+)
+SIGTERM_P1_RC=$?
+assert_eq "SIGTERM during Phase 1 exits non-zero (143)" "143" "$SIGTERM_P1_RC"
+assert_pass "Phase 1 temp file existed before SIGTERM" test -s "$TMP_SEEN_FLAG"
+assert_eq "SIGTERM trap removes active .tmp files on /firmware/image" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 -name '*.tmp.*' | wc -l | tr -d ' ')"
+assert_file_contains "SIGTERM trap invokes mount -o remount,ro" "$MOUNT_LOG" "-o remount,ro $PIL_FIRMWARE_MOUNT"
+assert_eq "SIGTERM trap returns /proc/mounts to ro" "ro,uid=1000,gid=1000" "$(pil_mount_opts "$PIL_FIRMWARE_MOUNT")"
+assert_eq "SIGTERM trap runs sync before remount,ro" "1" "$(wc -l < "$SYNC_LOG" | tr -d ' ')"
+assert_file_contains "SIGTERM trap records FAIL_RESTORE in pil_status" "$PIL_STATUS_FILE" "status=FAIL_RESTORE"
+assert_file_contains "SIGTERM trap records SIGTERM in pil_status" "$PIL_STATUS_FILE" "SIGTERM"
+assert_file_contains "SIGTERM trap logs interruption to kmsg" "$PIL_KMSG_PATH" "SIGTERM"
+assert_file_contains "SIGTERM trap logs interruption to pil_guard.log" "$PIL_BOOT_LOG" "SIGTERM"
+
+# 14b. SIGTERM during Phase 2b (after /data rollback dir is created)
+setup_case_env "sigterm_phase2b"
+printf 'OLD-MDT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000 0 0
+EOF
+write_mock_mount ""
+RB_SEEN_FILE="$TMPDIR_ROOT/sigterm_p2b_rb_seen"
+rm -f "$RB_SEEN_FILE"
+cat > "$MOCK_BIN/mv_sigterm" <<EOF
+#!/bin/sh
+find "$PIL_STAGE_DIR" -maxdepth 1 -type d -name '.rollback.*' > "$RB_SEEN_FILE"
+kill -TERM "\$PPID"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mv_sigterm"
+
+(
+  PIL_MV_BIN="$MOCK_BIN/mv_sigterm"
+  pil_guard_run
+)
+SIGTERM_P2B_RC=$?
+assert_eq "SIGTERM during Phase 2b exits non-zero (143)" "143" "$SIGTERM_P2B_RC"
+assert_pass "Phase 2b rollback dir existed under PIL_STAGE_DIR before SIGTERM" test -s "$RB_SEEN_FILE"
+assert_eq "SIGTERM trap removes active .tmp files in Phase 2b" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 -name '*.tmp.*' | wc -l | tr -d ' ')"
+assert_eq "SIGTERM trap removes off-partition .rollback.* dir under PIL_STAGE_DIR" "0" \
+  "$(find "$PIL_STAGE_DIR" -maxdepth 1 -name '.rollback.*' | wc -l | tr -d ' ')"
+assert_file_contains "SIGTERM trap in Phase 2b invokes mount -o remount,ro" "$MOUNT_LOG" "-o remount,ro $PIL_FIRMWARE_MOUNT"
+assert_eq "SIGTERM trap in Phase 2b returns /proc/mounts to ro" "ro,uid=1000,gid=1000" "$(pil_mount_opts "$PIL_FIRMWARE_MOUNT")"
+
+# ============================================================================
+# 15. remount,ro retries on transient EBUSY and captures mount stderr on failure
+# ============================================================================
+# 15a. Transient EBUSY on first remount,ro succeeds on second attempt -> OK_RESTORED
+setup_case_env "transient_ebusy"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000 0 0
+EOF
+EBUSY_COUNT_FILE="$TMPDIR_ROOT/ebusy_count"
+printf '0\n' > "$EBUSY_COUNT_FILE"
+cat > "$MOCK_BIN/mount_transient_ebusy" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MOUNT_LOG"
+case "\$*" in
+  *"remount,ro"*)
+    _c=\$(cat "$EBUSY_COUNT_FILE")
+    _c=\$((_c + 1))
+    printf '%s\n' "\$_c" > "$EBUSY_COUNT_FILE"
+    if [ "\$_c" -eq 1 ]; then
+      echo "mount: $PIL_FIRMWARE_MOUNT: Device or resource busy" >&2
+      exit 1
+    fi
+    sed 's/rw,/ro,/g' "$PIL_PROC_MOUNTS" > "${PIL_PROC_MOUNTS}.tmp" && mv -f "${PIL_PROC_MOUNTS}.tmp" "$PIL_PROC_MOUNTS"
+    exit 0
+    ;;
+  *"remount,rw"*)
+    sed 's/ro,/rw,/g' "$PIL_PROC_MOUNTS" > "${PIL_PROC_MOUNTS}.tmp" && mv -f "${PIL_PROC_MOUNTS}.tmp" "$PIL_PROC_MOUNTS"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount_transient_ebusy"
+PIL_MOUNT_BIN="$MOCK_BIN/mount_transient_ebusy"
+PIL_REMOUNT_RO_RETRIES=4
+PIL_REMOUNT_RO_DELAY=0
+
+assert_pass "transient EBUSY on first remount,ro recovers on retry" pil_guard_run
+assert_eq "transient EBUSY final status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
+assert_eq "transient EBUSY performed 2 remount,ro attempts" "2" "$(cat "$EBUSY_COUNT_FILE")"
+assert_eq "transient EBUSY performed 2 sync calls (initial + retry)" "2" "$(wc -l < "$SYNC_LOG" | tr -d ' ')"
+assert_file_contains "transient EBUSY logs retry warning with stderr" "$PIL_BOOT_LOG" "Device or resource busy"
+
+# 15b. Persistent EBUSY exhausts retries and records stderr in PIL_ERR, pil_guard.log, pil_status
+setup_case_env "persistent_ebusy"
+PIL_REMOUNT_RO_RETRIES=3
+PIL_REMOUNT_RO_DELAY=0
+write_mock_mount "ro" "mount: $PIL_FIRMWARE_MOUNT: Device or resource busy"
+
+assert_fail "persistent EBUSY exhausts retries and fails restore" pil_guard_run
+assert_eq "persistent EBUSY status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_eq "persistent EBUSY performed 4 mount calls (1 rw + 3 ro)" "4" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_str_contains "persistent EBUSY PIL_ERR includes mount stderr" "$PIL_ERR" "Device or resource busy"
+assert_str_contains "persistent EBUSY PIL_ERR includes attempt count" "$PIL_ERR" "3 attempts"
+assert_file_contains "persistent EBUSY pil_status includes mount stderr" "$PIL_STATUS_FILE" "Device or resource busy"
+assert_file_contains "persistent EBUSY pil_guard.log includes mount stderr" "$PIL_BOOT_LOG" "Device or resource busy"
+
+# ============================================================================
+# 16. /proc/mounts verification detects silent mount exit 0 without ro switch
+# ============================================================================
+setup_case_env "proc_mounts_noop"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000 0 0
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000,gid=1000 0 0
+EOF
+cat > "$MOCK_BIN/mount_noop_ro" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MOUNT_LOG"
+case "\$*" in
+  *"remount,rw"*)
+    # Update only the last matching entry to rw (overmount simulation)
+    cat > "$PIL_PROC_MOUNTS" <<MOUNTS_EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat ro,uid=1000 0 0
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT vfat rw,uid=1000,gid=1000 0 0
+MOUNTS_EOF
+    exit 0
+    ;;
+  *"remount,ro"*)
+    # Exit 0 WITHOUT switching /proc/mounts back to ro
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount_noop_ro"
+PIL_MOUNT_BIN="$MOCK_BIN/mount_noop_ro"
+PIL_REMOUNT_RO_RETRIES=3
+PIL_REMOUNT_RO_DELAY=0
+
+assert_fail "silent mount exit 0 without ro switch in /proc/mounts fails restore" pil_guard_run
+assert_eq "silent mount no-op status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_eq "silent mount no-op retried remount,ro 3 times" "4" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_str_contains "silent mount no-op PIL_ERR mentions expected ro" "$PIL_ERR" "expected ro"
+assert_file_contains "silent mount no-op pil_status mentions expected ro" "$PIL_STATUS_FILE" "expected ro"
+
+# ============================================================================
+# 17. Pre-existing orphan files and stale rollback dirs are swept; symlinks skipped
+# ============================================================================
+setup_case_env "orphan_sweep"
+printf 'STALE-TMP\n' > "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.mdt.tmp.99999"
+printf 'STALE-BAK\n' > "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b00.bak.99999"
+
+ORPHAN_DECOY_TMP="$TMPDIR_ROOT/orphan_decoy_tmp"
+ORPHAN_DECOY_BAK="$TMPDIR_ROOT/orphan_decoy_bak"
+printf 'DECOY-TMP-INTACT\n' > "$ORPHAN_DECOY_TMP"
+printf 'DECOY-BAK-INTACT\n' > "$ORPHAN_DECOY_BAK"
+ln -s "$ORPHAN_DECOY_TMP" "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b01.tmp.88888"
+ln -s "$ORPHAN_DECOY_BAK" "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b02.bak.88888"
+
+mkdir -p "$PIL_STAGE_DIR/.rollback.77777"
+printf 'OLD-RB-DATA\n' > "$PIL_STAGE_DIR/.rollback.77777/a506_zap.mdt"
+RB_DECOY_DIR="$TMPDIR_ROOT/rb_decoy_dir"
+mkdir -p "$RB_DECOY_DIR"
+printf 'RB-DECOY-INTACT\n' > "$RB_DECOY_DIR/keep"
+ln -s "$RB_DECOY_DIR" "$PIL_STAGE_DIR/.rollback.66666"
+
+assert_pass "restore succeeds while sweeping pre-existing orphans and stale rollbacks" pil_guard_run
+assert_eq "orphan sweep status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
+assert_fail "regular .tmp.99999 orphan is removed" test -e "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.mdt.tmp.99999"
+assert_fail "regular .bak.99999 orphan is removed" test -e "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b00.bak.99999"
+assert_pass "symlinked .tmp.88888 orphan is skipped (not removed)" test -L "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b01.tmp.88888"
+assert_pass "symlinked .bak.88888 orphan is skipped (not removed)" test -L "$PIL_FIRMWARE_IMAGE_DIR/.a506_zap.b02.bak.88888"
+assert_eq "symlinked .tmp decoy target is untouched" "DECOY-TMP-INTACT" "$(cat "$ORPHAN_DECOY_TMP")"
+assert_eq "symlinked .bak decoy target is untouched" "DECOY-BAK-INTACT" "$(cat "$ORPHAN_DECOY_BAK")"
+assert_file_contains "orphan removal logged to pil_guard.log" "$PIL_BOOT_LOG" "ORPHAN_REMOVED"
+assert_file_contains "symlinked orphan skip logged to pil_guard.log" "$PIL_BOOT_LOG" "WARN_ORPHAN_SYMLINK"
+assert_fail "stale .rollback.77777 directory is removed" test -e "$PIL_STAGE_DIR/.rollback.77777"
+assert_pass "symlinked .rollback.66666 is skipped" test -L "$PIL_STAGE_DIR/.rollback.66666"
+assert_eq "symlinked rollback decoy dir is untouched" "RB-DECOY-INTACT" "$(cat "$RB_DECOY_DIR/keep")"
+assert_file_contains "stale rollback removal logged to pil_guard.log" "$PIL_BOOT_LOG" "ROLLBACK_CLEANED"
+
+# ============================================================================
+# 18. Phase 2a rollback backups live in private 0700 dir under PIL_STAGE_DIR (/data)
+# ============================================================================
+setup_case_env "off_partition_rollback_dir"
+printf 'LIVE-MDT-V0\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+printf 'LIVE-B00-V0\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+
+RB_CHECK_LOG="$TMPDIR_ROOT/rb_check.log"
+: > "$RB_CHECK_LOG"
+cat > "$MOCK_BIN/mv_inspect_rb" <<EOF
+#!/bin/sh
+if [ ! -s "$RB_CHECK_LOG" ]; then
+  _fw_bak_cnt=\$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 -name '*.bak.*' | wc -l | tr -d ' ')
+  _rb_dir=\$(find "$PIL_STAGE_DIR" -maxdepth 1 -type d -name '.rollback.*' | head -n 1)
+  _rb_mode=""
+  _rb_has_mdt=0
+  if [ -n "\$_rb_dir" ]; then
+    _rb_mode=\$(stat -c '%a' "\$_rb_dir" 2>/dev/null || stat -f '%Lp' "\$_rb_dir" 2>/dev/null || true)
+    [ -f "\$_rb_dir/a506_zap.mdt" ] && _rb_has_mdt=1
+  fi
+  printf 'fw_bak=%s rb_mode=%s rb_has_mdt=%s\n' "\$_fw_bak_cnt" "\$_rb_mode" "\$_rb_has_mdt" > "$RB_CHECK_LOG"
+fi
+exec "$REAL_MV" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/mv_inspect_rb"
+PIL_MV_BIN="$MOCK_BIN/mv_inspect_rb"
+
+assert_pass "restore with off-partition rollback staging succeeds" pil_guard_run
+assert_file_contains "zero .bak.* files exist on /firmware/image during Phase 2b" "$RB_CHECK_LOG" "fw_bak=0"
+assert_file_contains "rollback dir under PIL_STAGE_DIR has private mode 700" "$RB_CHECK_LOG" "rb_mode=700"
+assert_file_contains "rollback dir under PIL_STAGE_DIR contains backed-up live segment" "$RB_CHECK_LOG" "rb_has_mdt=1"
+assert_eq "rollback dir under PIL_STAGE_DIR is cleaned up after restore" "0" \
+  "$(find "$PIL_STAGE_DIR" -maxdepth 1 -name '.rollback.*' | wc -l | tr -d ' ')"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

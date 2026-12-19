@@ -23,10 +23,15 @@ PIL_CHOWN_BIN="${PIL_CHOWN_BIN:-chown}"
 PIL_MV_BIN="${PIL_MV_BIN:-mv}"
 PIL_RESTORECON_BIN="${PIL_RESTORECON_BIN:-restorecon}"
 PIL_SYNC_BIN="${PIL_SYNC_BIN:-sync}"
+PIL_REMOUNT_RO_RETRIES="${PIL_REMOUNT_RO_RETRIES:-5}"
+PIL_REMOUNT_RO_DELAY="${PIL_REMOUNT_RO_DELAY:-0.2}"
 
 PIL_SEGMENTS="a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02"
 PIL_ERR=""
 PIL_LAST_STATUS=""
+_PIL_ACTIVE_TARGET_DIR=""
+_PIL_ACTIVE_ROLLBACK_DIR=""
+_PIL_IN_TRAP=0
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -452,6 +457,24 @@ pil_mount_fstype() {
   return 0
 }
 
+pil_mount_opts() {
+  _mo_mount="${1:-$PIL_FIRMWARE_MOUNT}"
+  _mo_found=""
+  if [ -z "$_mo_mount" ] || [ -z "${PIL_PROC_MOUNTS:-}" ] || [ ! -f "$PIL_PROC_MOUNTS" ] || [ ! -r "$PIL_PROC_MOUNTS" ]; then
+    return 1
+  fi
+  while IFS=' ' read -r _mo_dev _mo_mp _mo_type _mo_opts _mo_rest || [ -n "$_mo_dev" ]; do
+    if [ "$_mo_mp" = "$_mo_mount" ] && [ -n "$_mo_opts" ]; then
+      _mo_found="$_mo_opts"
+    fi
+  done < "$PIL_PROC_MOUNTS"
+  if [ -z "$_mo_found" ]; then
+    return 1
+  fi
+  printf '%s\n' "$_mo_found"
+  return 0
+}
+
 pil_remount_firmware() {
   _rm_mode="$1"
   PIL_ERR=""
@@ -459,11 +482,170 @@ pil_remount_firmware() {
     PIL_ERR="invalid remount mode: $_rm_mode"
     return 1
   fi
-  if ! "$PIL_MOUNT_BIN" -o "remount,$_rm_mode" "$PIL_FIRMWARE_MOUNT" 2>/dev/null; then
-    PIL_ERR="failed to remount $PIL_FIRMWARE_MOUNT as $_rm_mode"
-    return 1
+
+  _rm_max_attempts=1
+  if [ "$_rm_mode" = "ro" ]; then
+    _rm_max_attempts="${PIL_REMOUNT_RO_RETRIES:-5}"
+    case "$_rm_max_attempts" in
+      ''|*[!0-9]*) _rm_max_attempts=5 ;;
+    esac
+    if [ "$_rm_max_attempts" -lt 1 ]; then
+      _rm_max_attempts=1
+    fi
   fi
+
+  _rm_attempt=0
+  _rm_last_err=""
+  while [ "$_rm_attempt" -lt "$_rm_max_attempts" ]; do
+    _rm_attempt=$((_rm_attempt + 1))
+    _rm_err_out=$("$PIL_MOUNT_BIN" -o "remount,$_rm_mode" "$PIL_FIRMWARE_MOUNT" 2>&1 >/dev/null)
+    _rm_rc=$?
+    _rm_err_clean=$(printf '%s' "$_rm_err_out" | tr '\r\n' '  ')
+    while :; do
+      case "$_rm_err_clean" in
+        ' '*) _rm_err_clean="${_rm_err_clean# }" ;;
+        *' ') _rm_err_clean="${_rm_err_clean% }" ;;
+        *) break ;;
+      esac
+    done
+
+    if [ "$_rm_rc" -eq 0 ]; then
+      if _rm_opts=$(pil_mount_opts "$PIL_FIRMWARE_MOUNT"); then
+        case ",$_rm_opts," in
+          *",$_rm_mode,"*)
+            PIL_ERR=""
+            return 0
+            ;;
+          *)
+            _rm_last_err="mount exited 0 but $PIL_PROC_MOUNTS options are '$_rm_opts' (expected $_rm_mode)"
+            ;;
+        esac
+      else
+        PIL_ERR=""
+        return 0
+      fi
+    else
+      if [ -n "$_rm_err_clean" ]; then
+        _rm_last_err="$_rm_err_clean"
+      else
+        _rm_last_err="exit code $_rm_rc"
+      fi
+    fi
+
+    if [ "$_rm_attempt" -lt "$_rm_max_attempts" ]; then
+      pil_log "WARN_REMOUNT_RO_RETRY: attempt $_rm_attempt/$_rm_max_attempts failed for $PIL_FIRMWARE_MOUNT ($_rm_last_err)"
+      if [ -n "${PIL_REMOUNT_RO_DELAY:-}" ] && [ "$PIL_REMOUNT_RO_DELAY" != "0" ]; then
+        sleep "$PIL_REMOUNT_RO_DELAY" 2>/dev/null || sleep 1 2>/dev/null || true
+      fi
+      if [ -n "${PIL_SYNC_BIN:-}" ]; then
+        "$PIL_SYNC_BIN" 2>/dev/null || true
+      fi
+    fi
+  done
+
+  if [ "$_rm_mode" = "ro" ] && [ "$_rm_max_attempts" -gt 1 ]; then
+    PIL_ERR="failed to remount $PIL_FIRMWARE_MOUNT as $_rm_mode after $_rm_attempt attempts${_rm_last_err:+: $_rm_last_err}"
+  else
+    PIL_ERR="failed to remount $PIL_FIRMWARE_MOUNT as $_rm_mode${_rm_last_err:+: $_rm_last_err}"
+  fi
+  return 1
+}
+
+# Sweep pre-existing regular orphan temp/backup/rollback files on rw entry without following symlinks.
+pil_sweep_orphans() {
+  _so_dir="$1"
+  if [ -z "$_so_dir" ] || [ -L "$_so_dir" ] || [ ! -d "$_so_dir" ]; then
+    return 0
+  fi
+  for _so_path in "$_so_dir"/.a506_zap.*.tmp.* "$_so_dir"/.a506_zap.*.bak.* "$_so_dir"/.a506_zap.*.rb.*; do
+    if [ -L "$_so_path" ]; then
+      pil_log "WARN_ORPHAN_SYMLINK: skipping symlinked orphan $_so_path"
+      continue
+    fi
+    if [ ! -f "$_so_path" ]; then
+      continue
+    fi
+    if rm -f "$_so_path" 2>/dev/null; then
+      pil_log "ORPHAN_REMOVED: removed stale file $_so_path"
+    else
+      pil_log "WARN_ORPHAN_REMOVE: failed to remove stale file $_so_path"
+    fi
+  done
   return 0
+}
+
+# Sweep stale off-partition rollback directories under $PIL_STAGE_DIR without following symlinks.
+pil_sweep_stale_rollbacks() {
+  _sr_stage_dir="$1"
+  if [ -z "$_sr_stage_dir" ] || [ -L "$_sr_stage_dir" ] || [ ! -d "$_sr_stage_dir" ]; then
+    return 0
+  fi
+  for _sr_dir in "$_sr_stage_dir"/.rollback.*; do
+    if [ -L "$_sr_dir" ]; then
+      pil_log "WARN_ROLLBACK_SYMLINK: skipping symlinked rollback path $_sr_dir"
+      continue
+    fi
+    if [ ! -d "$_sr_dir" ]; then
+      continue
+    fi
+    if rm -rf "$_sr_dir" 2>/dev/null; then
+      pil_log "ROLLBACK_CLEANED: removed stale rollback dir $_sr_dir"
+    else
+      pil_log "WARN_ROLLBACK_CLEAN: failed to remove stale rollback dir $_sr_dir"
+    fi
+  done
+  return 0
+}
+
+# Signal cleanup handler registered while /firmware is mounted read-write.
+pil_restore_cleanup_trap() {
+  _tr_sig="${1:-TERM}"
+  if [ "${_PIL_IN_TRAP:-0}" -eq 1 ]; then
+    return 0
+  fi
+  _PIL_IN_TRAP=1
+  trap '' INT TERM HUP
+
+  if [ -n "${_PIL_ACTIVE_TARGET_DIR:-}" ] && [ ! -L "$_PIL_ACTIVE_TARGET_DIR" ] && [ -d "$_PIL_ACTIVE_TARGET_DIR" ]; then
+    for _tr_seg in $PIL_SEGMENTS; do
+      _tr_tmp="$_PIL_ACTIVE_TARGET_DIR/.${_tr_seg}.tmp.$$"
+      _tr_rb="$_PIL_ACTIVE_TARGET_DIR/.${_tr_seg}.rb.$$"
+      if [ ! -L "$_tr_tmp" ]; then
+        rm -f "$_tr_tmp" 2>/dev/null || true
+      fi
+      if [ ! -L "$_tr_rb" ]; then
+        rm -f "$_tr_rb" 2>/dev/null || true
+      fi
+    done
+  fi
+
+  if [ -n "${_PIL_ACTIVE_ROLLBACK_DIR:-}" ] && [ ! -L "$_PIL_ACTIVE_ROLLBACK_DIR" ] && [ -d "$_PIL_ACTIVE_ROLLBACK_DIR" ]; then
+    rm -rf "$_PIL_ACTIVE_ROLLBACK_DIR" 2>/dev/null || true
+  fi
+  _PIL_ACTIVE_ROLLBACK_DIR=""
+  _PIL_ACTIVE_TARGET_DIR=""
+
+  if [ -n "${PIL_SYNC_BIN:-}" ]; then
+    "$PIL_SYNC_BIN" 2>/dev/null || true
+  fi
+
+  if pil_remount_firmware ro; then
+    _tr_msg="interrupted by SIG${_tr_sig} during restore; cleaned up and remounted $PIL_FIRMWARE_MOUNT ro"
+  else
+    _tr_ro_err="$PIL_ERR"
+    _tr_msg="interrupted by SIG${_tr_sig} during restore; $_tr_ro_err"
+  fi
+
+  pil_log "FAIL_RESTORE: $_tr_msg"
+  pil_write_status "FAIL_RESTORE" "$_tr_msg"
+  PIL_ERR="$_tr_msg"
+
+  case "$_tr_sig" in
+    HUP)  exit 129 ;;
+    INT)  exit 130 ;;
+    TERM) exit 143 ;;
+    *)    exit 1 ;;
+  esac
 }
 
 pil_restore_segments() {
@@ -494,8 +676,20 @@ pil_restore_segments() {
     return 1
   fi
 
+  _PIL_IN_TRAP=0
+  _PIL_ACTIVE_TARGET_DIR="$_rs_target_dir"
+  _PIL_ACTIVE_ROLLBACK_DIR=""
+  trap 'pil_restore_cleanup_trap INT' INT
+  trap 'pil_restore_cleanup_trap TERM' TERM
+  trap 'pil_restore_cleanup_trap HUP' HUP
+
+  # Sweep pre-existing orphans on /firmware/image and stale rollback dirs on /data.
+  pil_sweep_orphans "$_rs_target_dir"
+  pil_sweep_stale_rollbacks "$_rs_stage_dir"
+
   _rs_failed=0
   _rs_fail_reason=""
+  _rs_rollback_dir=""
   _rs_fstype=$(pil_mount_fstype "$PIL_FIRMWARE_MOUNT" 2>/dev/null || true)
   _rs_non_posix_fs=0
   case "$_rs_fstype" in
@@ -568,29 +762,49 @@ pil_restore_segments() {
     fi
   done
 
-  # Phase 2a: Back up existing live segments before committing staged files.
+  # Phase 2a: Back up existing live segments into a private 0700 directory under $PIL_STAGE_DIR (/data).
   if [ "$_rs_failed" -eq 0 ]; then
-    for _rs_seg in $PIL_SEGMENTS; do
-      _rs_dst="$_rs_target_dir/$_rs_seg"
-      _rs_bak="$_rs_target_dir/.${_rs_seg}.bak.$$"
-
-      rm -f "$_rs_bak" 2>/dev/null || true
-      if [ -L "$_rs_dst" ]; then
-        _rs_failed=1
-        _rs_fail_reason="target $_rs_dst became a symlink"
-        break
+    _rs_rollback_dir="$_rs_stage_dir/.rollback.$$"
+    if [ -L "$_rs_rollback_dir" ]; then
+      _rs_failed=1
+      _rs_fail_reason="rollback path $_rs_rollback_dir is a symlink"
+      _rs_rollback_dir=""
+    else
+      if [ -e "$_rs_rollback_dir" ]; then
+        rm -rf "$_rs_rollback_dir" 2>/dev/null || true
       fi
-      if [ -f "$_rs_dst" ]; then
-        if ! cp "$_rs_dst" "$_rs_bak" 2>/dev/null; then
+      if ! mkdir -m 0700 "$_rs_rollback_dir" 2>/dev/null || ! chmod 0700 "$_rs_rollback_dir" 2>/dev/null; then
+        _rs_failed=1
+        _rs_fail_reason="failed to create private rollback dir $_rs_rollback_dir"
+        rm -rf "$_rs_rollback_dir" 2>/dev/null || true
+        _rs_rollback_dir=""
+      else
+        _PIL_ACTIVE_ROLLBACK_DIR="$_rs_rollback_dir"
+      fi
+    fi
+
+    if [ "$_rs_failed" -eq 0 ]; then
+      for _rs_seg in $PIL_SEGMENTS; do
+        _rs_dst="$_rs_target_dir/$_rs_seg"
+        _rs_bak="$_rs_rollback_dir/$_rs_seg"
+
+        if [ -L "$_rs_dst" ]; then
           _rs_failed=1
-          _rs_fail_reason="failed to back up $_rs_dst to $_rs_bak"
+          _rs_fail_reason="target $_rs_dst became a symlink"
           break
         fi
-      fi
-    done
+        if [ -f "$_rs_dst" ]; then
+          if ! cp "$_rs_dst" "$_rs_bak" 2>/dev/null; then
+            _rs_failed=1
+            _rs_fail_reason="failed to back up $_rs_dst to $_rs_bak"
+            break
+          fi
+        fi
+      done
+    fi
   fi
 
-  # Phase 2b: Commit all staged files into live paths, rolling back on any move failure.
+  # Phase 2b: Commit all staged files into live paths, rolling back from /data on any move failure.
   _rs_committed=""
   if [ "$_rs_failed" -eq 0 ]; then
     for _rs_seg in $PIL_SEGMENTS; do
@@ -613,9 +827,16 @@ pil_restore_segments() {
     if [ "$_rs_failed" -ne 0 ] && [ -n "$_rs_committed" ]; then
       for _rs_seg in $_rs_committed; do
         _rs_dst="$_rs_target_dir/$_rs_seg"
-        _rs_bak="$_rs_target_dir/.${_rs_seg}.bak.$$"
-        if [ -f "$_rs_bak" ]; then
-          if ! "$PIL_MV_BIN" -f "$_rs_bak" "$_rs_dst" 2>/dev/null; then
+        _rs_bak="$_rs_rollback_dir/$_rs_seg"
+        _rs_rb_tmp="$_rs_target_dir/.${_rs_seg}.rb.$$"
+        if [ -n "$_rs_rollback_dir" ] && [ -f "$_rs_bak" ] && [ ! -L "$_rs_bak" ]; then
+          rm -f "$_rs_rb_tmp" 2>/dev/null || true
+          if cp "$_rs_bak" "$_rs_rb_tmp" 2>/dev/null && "$PIL_MV_BIN" -f "$_rs_rb_tmp" "$_rs_dst" 2>/dev/null; then
+            :
+          elif cp "$_rs_bak" "$_rs_dst" 2>/dev/null; then
+            rm -f "$_rs_rb_tmp" 2>/dev/null || true
+          else
+            rm -f "$_rs_rb_tmp" 2>/dev/null || true
             pil_log "WARN_ROLLBACK: failed to restore backup $_rs_bak to $_rs_dst"
           fi
         else
@@ -625,10 +846,14 @@ pil_restore_segments() {
     fi
   fi
 
-  # Phase 2c: Clean up all temporary and backup files before remounting read-only.
+  # Phase 2c: Clean up all temporary files on /firmware and rollback backups on /data before remounting ro.
   for _rs_seg in $PIL_SEGMENTS; do
-    rm -f "$_rs_target_dir/.${_rs_seg}.tmp.$$" "$_rs_target_dir/.${_rs_seg}.bak.$$" 2>/dev/null || true
+    rm -f "$_rs_target_dir/.${_rs_seg}.tmp.$$" "$_rs_target_dir/.${_rs_seg}.rb.$$" 2>/dev/null || true
   done
+  if [ -n "$_rs_rollback_dir" ] && [ ! -L "$_rs_rollback_dir" ] && [ -d "$_rs_rollback_dir" ]; then
+    rm -rf "$_rs_rollback_dir" 2>/dev/null || true
+  fi
+  _PIL_ACTIVE_ROLLBACK_DIR=""
 
   # Phase 2d: Run best-effort restorecon on committed segments.
   if [ "$_rs_failed" -eq 0 ] && command -v "$PIL_RESTORECON_BIN" >/dev/null 2>&1; then
@@ -641,8 +866,18 @@ pil_restore_segments() {
     "$PIL_SYNC_BIN" 2>/dev/null || true
   fi
 
+  _rs_ro_rc=0
+  _rs_ro_err=""
   if ! pil_remount_firmware ro; then
+    _rs_ro_rc=1
     _rs_ro_err="$PIL_ERR"
+  fi
+
+  trap - INT TERM HUP
+  _PIL_ACTIVE_TARGET_DIR=""
+  _PIL_ACTIVE_ROLLBACK_DIR=""
+
+  if [ "$_rs_ro_rc" -ne 0 ]; then
     if [ "$_rs_failed" -eq 0 ]; then
       PIL_ERR="$_rs_ro_err"
       return 1
