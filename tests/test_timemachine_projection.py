@@ -199,7 +199,7 @@ class TestTimeMachineProjection(unittest.TestCase):
     fm();
     while (pendingFetches.length) {
       var p = pendingFetches.shift();
-      if (p.url === "/api/hists") {
+      if (p.url.indexOf("/api/hists") === 0) {
         p.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(40)); } });
       } else {
         p.resolve({ ok: true, json: function() { return Promise.resolve({ watch: [], occ: {}, presence_1h: 3 }); } });
@@ -209,7 +209,7 @@ class TestTimeMachineProjection(unittest.TestCase):
       fm();
       while (pendingFetches.length) {
         var p2 = pendingFetches.shift();
-        if (p2.url === "/api/hists") {
+        if (p2.url.indexOf("/api/hists") === 0) {
           p2.resolve({ ok: true, json: function() { return Promise.resolve(makeHist(40)); } });
         } else {
           p2.resolve({ ok: true, json: function() { return Promise.resolve({ watch: [], occ: {}, presence_1h: 3 }); } });
