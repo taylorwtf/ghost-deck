@@ -266,6 +266,22 @@ def usb_poll(db, st):
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"
 
+def _is_cell_dict(item):
+    return isinstance(item, dict) and (
+        item.get("pci") is not None or item.get("earfcn") is not None
+    )
+
+def _normalize_sidecar_cells(payload):
+    if isinstance(payload, list):
+        return [item for item in payload if _is_cell_dict(item)]
+    if isinstance(payload, dict):
+        cells = payload.get("cells")
+        if isinstance(cells, list):
+            return [item for item in cells if _is_cell_dict(item)]
+        if _is_cell_dict(payload):
+            return [payload]
+    return []
+
 def lte_poll(db, st):
     try:
         d = json.load(open(LTE_STATE))
@@ -283,9 +299,14 @@ def lte_poll(db, st):
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        sim, cells = trusted_io.read_rf_state(SIDE)
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), sim, json.dumps(cells)))
-        db.commit()
+        sim, side_cells = trusted_io.read_rf_state(SIDE)
+        side_cells = _normalize_sidecar_cells(side_cells)
+        if side_cells:
+            db.execute(
+                "INSERT INTO cells VALUES(?,?,?)",
+                (time.time(), sim, json.dumps(side_cells)),
+            )
+            db.commit()
     except Exception:
         pass
 
