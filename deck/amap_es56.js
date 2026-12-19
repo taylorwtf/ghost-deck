@@ -236,9 +236,9 @@ const STYLE = `
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
  display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
-.amap button:hover{border-color:${P.line2};background:${P.panel2}}
+.amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;padding:0;justify-content:center}
 .amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
@@ -288,8 +288,9 @@ const STYLE = `
 .amap.idle #gFurn{opacity:.25}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
-.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #2A3A4E;
+.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
   border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+.amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
 .amap .hermes .hico{width:20px;height:20px;display:inline-grid;place-items:center;font-size:15px}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
@@ -334,6 +335,8 @@ const STYLE = `
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
+.amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
@@ -343,8 +346,9 @@ const STYLE = `
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid ${P.line};border-radius:4px;
+.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
+.amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
@@ -357,42 +361,46 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid ${P.line};cursor:pointer;
+.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap button.swatch{height:46px;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;align-items:flex-end;justify-content:center;color:#05080C}
+.amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w,.amap button.swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip,.amap button.achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
+.amap .achip,.amap button.achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;padding:0 6px;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
+.amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop,.amap button.achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
- border:1px solid ${P.line2};color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap .amap-modal{position:fixed;top:0;right:0;bottom:0;left:0;z-index:30;display:flex;align-items:center;
  justify-content:center;background:rgba(3,5,8,.7);padding:16px}
-.amap .amap-modal-card{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
+.amap .amap-modal-card{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
  width:520px;max-width:92vw;max-height:92vh;overflow-y:auto;font-family:inherit}
 .amap .amap-modal-card .dlg-title{margin:0;letter-spacing:.16em;text-transform:uppercase;font-size:12px;font-weight:700;color:${P.txt}}
 .amap .amap-modal-card label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap .amap-modal-card input,.amap .amap-modal-card select,.amap .amap-modal-card textarea{width:100%;background:${P.bg};color:${P.txt};
- border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .bar:focus,.amap #tray:focus{outline:2px solid ${P.ui};outline-offset:2px}
-.amap button.item:focus{outline:2px solid ${P.ui};outline-offset:-2px}
-.amap svg.map:focus{outline:2px solid ${P.ui};outline-offset:-2px}
-.amap polygon.room:focus{outline:none;stroke:${P.ui};stroke-width:3;stroke-opacity:1;fill-opacity:.22}
-.amap g.lamp:focus{outline:none}
-.amap g.lamp:focus .ring{stroke:${P.ui}!important;stroke-width:3}
-.amap g.lamp:focus .lbl{opacity:1}
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+.amap .amap-modal-card input:hover,.amap .amap-modal-card select:hover,.amap .amap-modal-card textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus,.amap button.item:focus,.amap svg.map:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:-2px}
+.amap polygon.room:focus{outline:none;stroke:#2dccd3;stroke:var(--ui-border-active,#2dccd3);stroke-width:3;stroke-opacity:1;fill-opacity:.22}
+.amap g.lamp:focus{outline:none}
+.amap g.lamp:focus .ring{stroke:#2dccd3!important;stroke:var(--ui-border-active,#2dccd3)!important;stroke-width:3}
+.amap g.lamp:focus .lbl{opacity:1}
+.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap .amap-modal-card input:focus,.amap .amap-modal-card select:focus,.amap .amap-modal-card textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+.amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
 function escAttr(s) {
@@ -684,6 +692,13 @@ class MapCore {
     this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
     this._vReply = "";
     this._vState = "offline";
+    this._vRendered = null;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = false;
+    this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -697,30 +712,92 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
-    });
-    setInterval(() => this.voicePoll(), 1500);
+    b.onclick = () => {
+      this._voiceFails = 0;
+      const done = () => {
+        this._voiceFails = 0;
+        this.voicePoll();
+      };
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).then(done, done);
+    };
+    if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
+      this._voiceVisBound = true;
+      this._onVoiceVis = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this._voiceTimer) {
+            clearTimeout(this._voiceTimer);
+            this._voiceTimer = null;
+          }
+        } else {
+          this.voicePoll();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this.voiceSchedule(1500);
+  }
+  voiceSchedule(delay) {
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._voiceTimer = setTimeout(() => {
+      this._voiceTimer = null;
+      this.voicePoll();
+    }, delay);
   }
   voicePoll() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._voicePolling) return;
     const b = this.el("#bHermes");
     if (!b) return;
-    fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = true;
+    fetch(this.voiceUrl + "/status")
+      .then((r) => {
+        if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
+        return r.json();
+      })
+      .then((st) => {
+        this._voicePolling = false;
+        this._voiceFails = 0;
+        this.voiceState(b, st && st.state, st && st.reply);
+        this.voiceSchedule(1500);
+      })
+      .catch(() => {
+        this._voicePolling = false;
+        this._voiceFails = (this._voiceFails || 0) + 1;
+        this.voiceState(b, "offline", null);
+        const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+        this.voiceSchedule(delay);
+      });
   }
   voiceState(b, st, reply) {
-    this._vState = st || "offline";
-    b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
-    b.classList.add("st-" + this._vState);
-    b.querySelector(".htx").textContent = {
-      idle: "HERMES",
-      listening: "LISTENING",
-      transcribing: "HEARING",
-      thinking: "THINKING",
-      speaking: "SPEAKING",
-      offline: "OFFLINE"
-    }[this._vState] || "HERMES";
+    const next = st || "offline";
+    this._vState = next;
+    if (next !== this._vRendered) {
+      this._vRendered = next;
+      b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
+      b.classList.add("st-" + next);
+      const htx = b.querySelector(".htx");
+      if (htx) {
+        htx.textContent = {
+          idle: "HERMES",
+          listening: "LISTENING",
+          transcribing: "HEARING",
+          thinking: "THINKING",
+          speaking: "SPEAKING",
+          offline: "OFFLINE"
+        }[next] || "HERMES";
+      }
+    }
     if (reply && reply !== this._vReply) {
       this._vReply = reply;
       this.toast("HERMES: " + reply);
@@ -2472,7 +2549,6 @@ class MapCore {
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
       inp.setAttribute("aria-label", "Room name for " + roomNameStr);
-      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
       inp.value = roomNameStr;
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
