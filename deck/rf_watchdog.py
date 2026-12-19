@@ -26,6 +26,9 @@ def fresh(rule, key, cool=900):
     ALERT_T[k] = t
     return True
 
+def log(*a): print("[watchdog]", *a, flush=True)
+
+
 def now(): return time.strftime("%FT%T%z")
 
 def ha_push(entity, state, attrs):
@@ -91,6 +94,30 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
+def load_alerts(path=None):
+    target = OUT if path is None else path
+    try:
+        with open(target) as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_alerts = data.get("alerts")
+    if not isinstance(raw_alerts, list):
+        return []
+    fallback_ts = time.time()
+    hydrated = []
+    for item in raw_alerts:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if entry.get("_pushed") is None:
+            entry["_pushed"] = fallback_ts
+        hydrated.append(entry)
+    return hydrated[-200:]
+
+
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
@@ -107,7 +134,7 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    db = sqlite3.connect(DB, timeout=15)
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
@@ -220,10 +247,8 @@ def run_cycle(base, alerts, dirty=False):
                               prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     base["mib"] = fp
                     dirty = True
         except Exception:
@@ -276,11 +301,15 @@ def run_cycle(base, alerts, dirty=False):
 
 def main():
     base, dirty = load_base()
-    alerts = []
+    alerts = load_alerts()
     while True:
-        base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-        dirty = False
-        time.sleep(CYCLE)
+        try:
+            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+            dirty = False
+        except Exception as e:
+            log("cycle error:", e)
+        finally:
+            time.sleep(CYCLE)
 
 if __name__ == "__main__":
     main()

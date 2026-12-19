@@ -312,6 +312,233 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_load_alerts_hydrates_without_duplicate_ha_push(self):
+        persisted_state = {
+            "ts": "2026-01-01T00:00:00+0000",
+            "watch": "LIVE",
+            "alerts": [
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "sev": "HIGH",
+                    "rule": "EVIL_TWIN",
+                    "key": "EVIL_TWIN:CafeWiFi:aa:00:00:00:00:02",
+                    "data": "CafeWiFi: aa:00:00:00:00:02@2437 vs aa:00:00:00:00:01@2412",
+                    "_pushed": 1700000000.5,
+                },
+                {
+                    "ts": "2026-01-01T00:01:00+0000",
+                    "sev": "INFO",
+                    "rule": "NEW_BSSID",
+                    "data": "HomeNet 11:22:33:44:55:66 ch2412",
+                },
+                {
+                    "ts": "2026-01-01T00:02:00+0000",
+                    "sev": "INFO",
+                    "rule": "PAGING_SPIKE",
+                    "data": "paging records 50 vs baseline 5",
+                    "_pushed": None,
+                },
+            ],
+        }
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump(persisted_state, f)
+
+        hydrated = rf_watchdog.load_alerts()
+        self.assertEqual(len(hydrated), 3)
+        self.assertEqual(hydrated[0]["_pushed"], 1700000000.5)
+        self.assertIsInstance(hydrated[1]["_pushed"], float)
+        self.assertIsInstance(hydrated[2]["_pushed"], float)
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, hydrated, dirty=False)
+
+        alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(alert_pushes, [])
+        self.assertEqual(len(alerts), 3)
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_state = json.load(f)
+        self.assertEqual([a["rule"] for a in out_state["alerts"]], ["EVIL_TWIN", "NEW_BSSID", "PAGING_SPIKE"])
+
+        # A genuinely new alert on the next cycle is still pushed once.
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:99", "FreshNet", 1, 2412, -55, "WPA2", "V", now_ts, now_ts),
+        ])
+        pushed.clear()
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(len(alert_pushes), 1)
+        self.assertEqual(alert_pushes[0][1], "NEW_BSSID")
+
+    def test_load_alerts_corrupt_or_missing_fallback(self):
+        # Missing file -> []
+        self.assertEqual(rf_watchdog.load_alerts(os.path.join(self.tmpdir, "missing.json")), [])
+
+        # Empty file -> []
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            f.write("")
+        self.assertEqual(rf_watchdog.load_alerts(), [])
+
+        # Invalid JSON -> []
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            f.write("{corrupt json")
+        self.assertEqual(rf_watchdog.load_alerts(), [])
+
+        # Top-level non-dict -> []
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "dict"], f)
+        self.assertEqual(rf_watchdog.load_alerts(), [])
+
+        # Non-list alerts field -> []
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump({"alerts": "not-a-list"}, f)
+        self.assertEqual(rf_watchdog.load_alerts(), [])
+
+        # Mixed valid and non-dict entries -> keeps valid dicts only with fallback _pushed
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump({"alerts": ["bad", 123, None, {"rule": "EVIL_TWIN", "data": "x"}]}, f)
+        hydrated = rf_watchdog.load_alerts()
+        self.assertEqual(len(hydrated), 1)
+        self.assertEqual(hydrated[0]["rule"], "EVIL_TWIN")
+        self.assertIn("_pushed", hydrated[0])
+
+    def test_wd_reset_clears_hydrated_alerts(self):
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "alerts": [
+                        {"ts": "t1", "sev": "HIGH", "rule": "EVIL_TWIN", "data": "old", "_pushed": 100.0},
+                    ]
+                },
+                f,
+            )
+        hydrated = rf_watchdog.load_alerts()
+        self.assertEqual(len(hydrated), 1)
+
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write("reset")
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        base = {"bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Old", "first": 1.0}}, "ssid_bss": {}}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, hydrated, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["bssids"], {})
+        self.assertEqual([a["rule"] for a in alerts], ["BASELINE"])
+        self.assertEqual([p[1] for p in pushed if p[0] == "sensor.rfdeck_alert"], ["BASELINE"])
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_state = json.load(f)
+        self.assertEqual([a["rule"] for a in out_state["alerts"]], ["BASELINE"])
+
+    def test_sqlite_timeout_15_and_reuses_db_handle_for_mib_reconfig(self):
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 1, "part_earfcn": 1950}}, f)
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950},
+        }
+        connect_calls = []
+        orig_connect = sqlite3.connect
+
+        def tracking_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            return orig_connect(*args, **kwargs)
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracking_connect):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+        self.assertEqual(len(connect_calls), 1)
+        self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+
+        conn = sqlite3.connect(self.db_path)
+        ev_rows = conn.execute("SELECT src, kind FROM events WHERE kind='CELL_RECONFIG'").fetchall()
+        conn.close()
+        self.assertEqual(ev_rows, [("watchdog", "CELL_RECONFIG")])
+
+    def test_main_survives_operational_error_and_preserves_alerts_and_dirty(self):
+        # Legacy base requires migration (dirty=True).
+        legacy_base = {
+            "bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "HomeNet", "first": 100.0}},
+            "ssid_bss": {"HomeNet": [["aa:bb:cc:dd:ee:01", 2412]]},
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy_base, f)
+
+        # Pre-existing alert in watchdog_state.json that must survive restart + cold-boot DB race.
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "alerts": [
+                        {
+                            "ts": "2026-01-01T00:00:00+0000",
+                            "sev": "HIGH",
+                            "rule": "EVIL_TWIN",
+                            "data": "persisted",
+                            "_pushed": 1700000000.0,
+                        }
+                    ]
+                },
+                f,
+            )
+
+        # Drop wifi table to simulate cold-boot race before rf_collector creates tables.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE wifi")
+        conn.commit()
+        conn.close()
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        sleep_calls = []
+        logged = []
+
+        def fake_sleep(sec):
+            sleep_calls.append(sec)
+            if len(sleep_calls) == 1:
+                # Cycle 1 failed due to missing wifi table; verify OUT was not wiped and BASE not yet migrated.
+                with open(self.out_path, "r", encoding="utf-8") as f:
+                    state_after_err = json.load(f)
+                self.assertEqual(len(state_after_err["alerts"]), 1)
+                self.assertEqual(state_after_err["alerts"][0]["rule"], "EVIL_TWIN")
+                # Now create the wifi table so cycle 2 succeeds.
+                _init_watchdog_db(self.db_path)
+            else:
+                raise KeyboardInterrupt
+
+        with (
+            mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep),
+            mock.patch("rf_watchdog.log", side_effect=lambda *a: logged.append(a)),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                rf_watchdog.main()
+
+        self.assertEqual(sleep_calls, [rf_watchdog.CYCLE, rf_watchdog.CYCLE])
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(logged[0][0], "cycle error:")
+        self.assertIsInstance(logged[0][1], sqlite3.OperationalError)
+
+        # Cycle 2 succeeded with dirty=True preserved, so legacy ssid_bss was compacted to dict on disk.
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted_base = json.load(f)
+        self.assertEqual(persisted_base["ssid_bss"]["HomeNet"], {"aa:bb:cc:dd:ee:01": 2412})
+
+        # Persisted alert survived both the failed cycle and the successful cycle without re-pushing to HA.
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            final_state = json.load(f)
+        self.assertEqual([a["rule"] for a in final_state["alerts"]], ["EVIL_TWIN"])
+        self.assertEqual([p for p in pushed if p[0] == "sensor.rfdeck_alert"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
