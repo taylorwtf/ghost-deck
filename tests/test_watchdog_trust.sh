@@ -169,7 +169,20 @@ assert_err_contains "legacy refusal logs migration warning" "migrate to"
 assert_pass "migrated 0700 ble_poll.sh passes check_ble_poll_target" \
   check_ble_poll_target "$GOOD_SCRIPT" "$LEGACY_BLE" "$CURRENT_UID"
 
-# 10b. Optional deck/lab/wifi_motion_lab.py trust checks
+# 10b. Verify production deck/deck_watchdog.sh has zero deck/lab coupling and
+#      test optional wifi_motion_lab trust checks in isolated deck/lab/wifi_motion_lab_ctl.sh
+if grep -q 'deck/lab\|wifi_motion_lab' "$REPO_ROOT/deck/deck_watchdog.sh"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck/deck_watchdog.sh still references deck/lab or wifi_motion_lab\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: deck/deck_watchdog.sh contains zero deck/lab or wifi_motion_lab references\n'
+fi
+
+DECK_LAB_CTL_LIB_ONLY=1
+# shellcheck source=../deck/lab/wifi_motion_lab_ctl.sh
+. "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh"
+
 LAB_DIR="$GOOD_DIR/lab"
 mkdir -p "$LAB_DIR"
 chmod 700 "$LAB_DIR"
@@ -177,7 +190,7 @@ LAB_SCRIPT="$LAB_DIR/wifi_motion_lab.py"
 printf '#!/usr/bin/env python3\nprint("ok")\n' > "$LAB_SCRIPT"
 chmod 700 "$LAB_SCRIPT"
 
-assert_pass "0700 lab/wifi_motion_lab.py in 0700 lab and 0700 deck passes check_wifi_motion_lab_target" \
+assert_pass "0700 lab/wifi_motion_lab.py in 0700 lab and 0700 deck passes isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
 
 chmod 770 "$LAB_DIR"
@@ -192,8 +205,13 @@ chmod 700 "$LAB_SCRIPT"
 
 SYM_LAB_DIR="$GOOD_DIR/sym_lab"
 ln -s "$LAB_DIR" "$SYM_LAB_DIR"
-assert_fail "symlinked lab directory is rejected by check_wifi_motion_lab_target" \
+assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
+
+# Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
 
 # 11. Cross-platform stat handling (GNU/Toybox/BusyBox -c, BSD -f, uid 0 vs uid 2000, fail-closed)
 MOCK_BIN="$TMPDIR_ROOT/mock_bin"

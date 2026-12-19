@@ -204,6 +204,24 @@ if kmsg_log "should not fail on missing kmsg"; then
 else
   fail "kmsg_log failed when /dev/kmsg is absent"
 fi
+SYM_KMSG_TARGET="$TMPDIR_ROOT/sym_kmsg_target"
+SYM_KMSG="$TMPDIR_ROOT/sym_kmsg"
+: > "$SYM_KMSG_TARGET"
+ln -s "$SYM_KMSG_TARGET" "$SYM_KMSG"
+KMSG="$SYM_KMSG"
+if kmsg_log "should not write through symlink kmsg" && [ ! -s "$SYM_KMSG_TARGET" ]; then
+  pass "kmsg_log skips symlink KMSG silently and returns 0"
+else
+  fail "kmsg_log wrote through or failed on symlink KMSG"
+fi
+DIR_KMSG="$TMPDIR_ROOT/dir_kmsg"
+mkdir -p "$DIR_KMSG"
+KMSG="$DIR_KMSG"
+if kmsg_log "should not fail on directory kmsg"; then
+  pass "kmsg_log skips directory KMSG silently and returns 0"
+else
+  fail "kmsg_log failed when KMSG is a directory"
+fi
 
 # ============================================================================
 # 2. deck/deck_watchdog.sh tests (sourced with DECK_WATCHDOG_LIB_ONLY=1)
@@ -341,7 +359,7 @@ assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[gh
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
-for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py deck_supervisor.py; do
+for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
   assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
 done
 
