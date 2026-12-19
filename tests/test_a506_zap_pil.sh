@@ -455,33 +455,213 @@ assert_fail "flash-modem rejects placeholder template manifest" \
 FAKE_MODEM_IMG="$TMPDIR_ROOT/modem.img"
 printf 'FAKE-MODEM-IMAGE-BYTES\n' > "$FAKE_MODEM_IMG"
 
-# Mock adb returning MISSING_STAGE_DIR -> prints actionable recovery instructions
-cat > "$MOCK_BIN/adb" <<'EOF'
-#!/bin/sh
-echo "MISSING_STAGE_DIR:/data/adb/a506_zap"
-exit 12
+# Helper to set up a realistic simulated on-device stage and mock adb environment
+REAL_SHA256SUM=$(command -v sha256sum)
+REAL_TR=$(command -v tr)
+REAL_SH=$(command -v sh)
+SU_LOG="$TMPDIR_ROOT/su.log"
+HASHER_LOG="$TMPDIR_ROOT/hasher.log"
+
+setup_mock_adb_env() {
+  _sma_name="$1"
+  _sma_uid="$2"
+  _sma_has_su="$3"
+  _sma_hasher="$4"
+
+  _sma_root="$TMPDIR_ROOT/adb_$_sma_name"
+  rm -rf "$_sma_root"
+  mkdir -p "$_sma_root/bin" "$_sma_root/device/stage" "$_sma_root/device/post-fs-data.d"
+
+  : > "$SU_LOG"
+  : > "$HASHER_LOG"
+
+  # Populate simulated device stage matching PIL_STAGE_DIR and PIL_MANIFEST_FILE
+  for _sma_seg in $PIL_SEGMENTS; do
+    cp "$PIL_STAGE_DIR/$_sma_seg" "$_sma_root/device/stage/$_sma_seg"
+    chmod 644 "$_sma_root/device/stage/$_sma_seg"
+  done
+  cp "$PIL_MANIFEST_FILE" "$_sma_root/device/stage/a506_zap.sha256"
+  chmod 644 "$_sma_root/device/stage/a506_zap.sha256"
+  printf '#!/system/bin/sh\nexit 0\n' > "$_sma_root/device/post-fs-data.d/10-a506-zap-pil.sh"
+  chmod 755 "$_sma_root/device/post-fs-data.d/10-a506-zap-pil.sh"
+
+  DEVICE_STAGE_DIR="$_sma_root/device/stage"
+  DEVICE_MANIFEST_FILE="$DEVICE_STAGE_DIR/a506_zap.sha256"
+  DEVICE_HOOK_PATH="$_sma_root/device/post-fs-data.d/10-a506-zap-pil.sh"
+
+  # Isolated PATH tools for simulated device shell
+  ln -s "$REAL_TR" "$_sma_root/bin/tr"
+
+  cat > "$_sma_root/bin/id" <<EOF
+#!$REAL_SH
+if [ "\${1:-}" = "-u" ]; then
+  printf '%s\r\n' "$_sma_uid"
+  exit 0
+fi
+printf 'uid=%s\r\n' "$_sma_uid"
 EOF
-chmod 755 "$MOCK_BIN/adb"
-ADB_BIN="$MOCK_BIN/adb"
+  chmod 755 "$_sma_root/bin/id"
+
+  if [ "$_sma_has_su" = "yes" ]; then
+    cat > "$_sma_root/bin/su" <<EOF
+#!$REAL_SH
+printf 'su %s\n' "\$1" >> "$SU_LOG"
+if [ "\${1:-}" = "-c" ]; then
+  shift
+  exec "$REAL_SH" -c "\$1"
+fi
+exit 1
+EOF
+    chmod 755 "$_sma_root/bin/su"
+  fi
+
+  case "$_sma_hasher" in
+    sha256sum)
+      cat > "$_sma_root/bin/sha256sum" <<EOF
+#!$REAL_SH
+printf 'sha256sum\n' >> "$HASHER_LOG"
+exec "$REAL_SHA256SUM" "\$@"
+EOF
+      chmod 755 "$_sma_root/bin/sha256sum"
+      ;;
+    toybox)
+      cat > "$_sma_root/bin/toybox" <<EOF
+#!$REAL_SH
+if [ "\${1:-}" = "sha256sum" ]; then
+  shift
+  printf 'toybox\n' >> "$HASHER_LOG"
+  exec "$REAL_SHA256SUM" "\$@"
+fi
+exit 1
+EOF
+      chmod 755 "$_sma_root/bin/toybox"
+      ;;
+    busybox)
+      cat > "$_sma_root/bin/busybox" <<EOF
+#!$REAL_SH
+if [ "\${1:-}" = "sha256sum" ]; then
+  shift
+  printf 'busybox\n' >> "$HASHER_LOG"
+  exec "$REAL_SHA256SUM" "\$@"
+fi
+exit 1
+EOF
+      chmod 755 "$_sma_root/bin/busybox"
+      ;;
+    none)
+      ;;
+  esac
+
+  cat > "$_sma_root/adb" <<EOF
+#!$REAL_SH
+if [ "\${1:-}" = "-s" ]; then
+  shift 2
+fi
+if [ "\${1:-}" = "shell" ]; then
+  shift
+  PATH="$_sma_root/bin" exec "$REAL_SH" -c "\$*"
+fi
+exit 1
+EOF
+  chmod 755 "$_sma_root/adb"
+  ADB_BIN="$_sma_root/adb"
+}
+
+# 9a. Missing device stage -> prints actionable recovery instructions for Android and TWRP
+setup_mock_adb_env "missing_stage" "0" "no" "sha256sum"
+rm -rf "$DEVICE_STAGE_DIR"
 
 RECOVERY_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
 RECOVERY_RC=$?
 assert_eq "flash-modem --verify-only fails when device stage is absent" "1" "$RECOVERY_RC"
 assert_str_contains "flash-modem prints recovery instructions on missing stage" "$RECOVERY_OUT" "[RECOVERY]"
 assert_str_contains "flash-modem recovery mentions adb push" "$RECOVERY_OUT" "adb push"
+assert_str_contains "flash-modem recovery includes rooted Android su -c commands" "$RECOVERY_OUT" "su -c"
+assert_str_contains "flash-modem recovery includes TWRP direct root commands" "$RECOVERY_OUT" "TWRP recovery"
 
-# Mock adb returning STAGE_OK -> passes verification
-cat > "$MOCK_BIN/adb" <<'EOF'
-#!/bin/sh
-echo "STAGE_OK"
-exit 0
-EOF
-chmod 755 "$MOCK_BIN/adb"
-
+# 9b. Root adb shell (uid 0, TWRP recovery) without su binary -> succeeds without calling su
+setup_mock_adb_env "root_no_su" "0" "no" "sha256sum"
 OK_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
 OK_RC=$?
-assert_eq "flash-modem --verify-only succeeds when device stage is healthy" "0" "$OK_RC"
+assert_eq "flash-modem --verify-only succeeds on root adb shell without su" "0" "$OK_RC"
 assert_str_contains "flash-modem prints verified message" "$OK_OUT" "Verified on-device staged a506_zap bundle"
+assert_eq "root adb shell never invokes su" "0" "$(wc -l < "$SU_LOG" | tr -d ' ')"
+assert_pass "flash_verify_device_stage succeeds when second manifest arg is omitted" \
+  flash_verify_device_stage ""
+
+# 9c. Non-root adb shell (uid 2000, Android) -> falls back to su -c and succeeds
+setup_mock_adb_env "nonroot_su" "2000" "yes" "sha256sum"
+SU_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+SU_RC=$?
+assert_eq "flash-modem --verify-only succeeds on non-root adb shell via su -c" "0" "$SU_RC"
+assert_file_contains "non-root adb shell invokes su -c" "$SU_LOG" "su -c"
+
+# 9d. Non-root adb shell (uid 2000) without su binary -> fails closed with clear error
+setup_mock_adb_env "nonroot_no_su" "2000" "no" "sha256sum"
+NOSU_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+NOSU_RC=$?
+assert_eq "flash-modem --verify-only fails on non-root adb shell without su" "1" "$NOSU_RC"
+assert_str_contains "missing su error reports MISSING_SU" "$NOSU_OUT" "MISSING_SU"
+
+# 9e. Portable on-device hashing fallbacks: toybox, busybox, and missing hasher
+setup_mock_adb_env "toybox_hash" "0" "no" "toybox"
+TOY_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+TOY_RC=$?
+assert_eq "flash-modem --verify-only succeeds with toybox sha256sum" "0" "$TOY_RC"
+assert_file_contains "toybox fallback invokes toybox sha256sum" "$HASHER_LOG" "toybox"
+
+setup_mock_adb_env "busybox_hash" "0" "no" "busybox"
+BB_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+BB_RC=$?
+assert_eq "flash-modem --verify-only succeeds with busybox sha256sum" "0" "$BB_RC"
+assert_file_contains "busybox fallback invokes busybox sha256sum" "$HASHER_LOG" "busybox"
+
+setup_mock_adb_env "no_hasher" "0" "no" "none"
+NOHASH_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+NOHASH_RC=$?
+assert_eq "flash-modem --verify-only fails when device has no SHA-256 tool" "1" "$NOHASH_RC"
+assert_str_contains "missing hasher reports MISSING_SHA256_TOOL" "$NOHASH_OUT" "MISSING_SHA256_TOOL"
+
+# 9f. Incomplete device manifest (1-segment manifest) -> fails closed
+setup_mock_adb_env "incomplete_manifest" "0" "no" "sha256sum"
+head -n 1 "$PIL_MANIFEST_FILE" > "$DEVICE_MANIFEST_FILE"
+INC_OUT=$(flash_modem_main --verify-only 2>&1)
+INC_RC=$?
+assert_eq "flash-modem --verify-only rejects 1-segment device manifest" "1" "$INC_RC"
+assert_str_contains "incomplete device manifest reports INVALID_MANIFEST_ENTRY" "$INC_OUT" "INVALID_MANIFEST_ENTRY:a506_zap.b00"
+
+# 9g. Device manifest edge cases: CRLF, * binary prefix (no glob), ./ prefix, and duplicate rows
+setup_mock_adb_env "manifest_formats" "0" "no" "sha256sum"
+printf 'DECOY-GLOB-NEIGHBOR\n' > "$DEVICE_STAGE_DIR/old_a506_zap.mdt"
+_mf_mdt=$(pil_sha256_file "$DEVICE_STAGE_DIR/a506_zap.mdt")
+_mf_b00=$(pil_sha256_file "$DEVICE_STAGE_DIR/a506_zap.b00")
+_mf_b01=$(pil_sha256_file "$DEVICE_STAGE_DIR/a506_zap.b01")
+_mf_b02=$(pil_sha256_file "$DEVICE_STAGE_DIR/a506_zap.b02")
+printf '%s *a506_zap.mdt\r\n%s  ./a506_zap.b00\r\n%s *./a506_zap.b01\r\n%s  a506_zap.b02\r\n' \
+  "$_mf_mdt" "$_mf_b00" "$_mf_b01" "$_mf_b02" > "$DEVICE_MANIFEST_FILE"
+FMT_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+FMT_RC=$?
+assert_eq "flash-modem --verify-only handles CRLF, * prefix, and ./ prefix in device manifest" "0" "$FMT_RC"
+
+printf '%s  a506_zap.mdt\n' "$_mf_mdt" >> "$DEVICE_MANIFEST_FILE"
+DUP_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+DUP_RC=$?
+assert_eq "flash-modem --verify-only rejects duplicate segment rows in device manifest" "1" "$DUP_RC"
+assert_str_contains "duplicate segment row reports INVALID_MANIFEST_ENTRY" "$DUP_OUT" "INVALID_MANIFEST_ENTRY:a506_zap.mdt"
+
+# 9h. Local --manifest vs device hash mismatch (self-consistent device stage with wrong variant)
+setup_mock_adb_env "local_mismatch" "0" "no" "sha256sum"
+printf 'DIFFERENT-VARIANT-B01\n' > "$DEVICE_STAGE_DIR/a506_zap.b01"
+: > "$DEVICE_MANIFEST_FILE"
+for _lm_seg in $PIL_SEGMENTS; do
+  _lm_h=$(pil_sha256_file "$DEVICE_STAGE_DIR/$_lm_seg")
+  printf '%s  %s\n' "$_lm_h" "$_lm_seg" >> "$DEVICE_MANIFEST_FILE"
+done
+MISMATCH_OUT=$(flash_modem_main --verify-only --manifest "$PIL_MANIFEST_FILE" 2>&1)
+MISMATCH_RC=$?
+assert_eq "flash-modem --verify-only fails when device hashes differ from local --manifest" "1" "$MISMATCH_RC"
+assert_str_contains "local-to-device mismatch error names mismatched segment" "$MISMATCH_OUT" "device hash mismatch against local manifest"
+assert_str_contains "local-to-device mismatch error names a506_zap.b01" "$MISMATCH_OUT" "a506_zap.b01"
 
 # Dry-run flash prints offline hash, warning, and fastboot command
 DRY_OUT=$(flash_modem_main --dry-run --manifest "$PIL_MANIFEST_FILE" "$FAKE_MODEM_IMG" 2>&1)
@@ -665,6 +845,7 @@ assert_eq "live fastboot flash succeeds without adb" "0" "$LIVE_RC"
 assert_file_contains "live flash invokes fastboot flash modem with serial" "$FASTBOOT_LOG" "-s TBX704V flash modem $FAKE_MODEM_IMG"
 assert_eq "live flash does not invoke adb while in fastboot mode" "0" "$(wc -l < "$ADB_CALL_LOG" | tr -d ' ')"
 assert_str_contains "live flash instructs operator to run --verify-only" "$LIVE_OUT" "--verify-only"
+assert_str_contains "live flash prints manifest in --verify-only hint" "$LIVE_OUT" "--manifest $PIL_MANIFEST_FILE"
 assert_str_contains "live flash prints serial in --verify-only hint" "$LIVE_OUT" "--serial TBX704V"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

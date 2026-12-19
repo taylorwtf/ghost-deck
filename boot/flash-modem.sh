@@ -21,7 +21,7 @@ Usage: flash-modem.sh [options] [modem.img]
 
 Options:
   --image <path>      Local modem partition image to flash via fastboot
-  --manifest <path>   Local a506_zap.sha256 manifest to validate offline
+  --manifest <path>   Local a506_zap.sha256 manifest to validate offline and compare on-device
   --serial <id>       Device serial passed to fastboot (-s) and adb (-s)
   --verify-only       Skip fastboot flash; only validate manifest / on-device stage
   --dry-run           Print fastboot commands without flashing
@@ -144,49 +144,231 @@ Run these steps from your workstation (using regular files, never adb shell dd):
      adb push boot/10-a506-zap-pil.sh /data/local/tmp/10-a506-zap-pil.sh
 
   3. Install as root with safe permissions:
-     adb shell "su -c 'mkdir -p $DEVICE_STAGE_DIR && mv /data/local/tmp/a506_zap.* $DEVICE_STAGE_DIR/ && chown -R 0:0 $DEVICE_STAGE_DIR && chmod 0700 $DEVICE_STAGE_DIR && chmod 0644 $DEVICE_STAGE_DIR/a506_zap.*'"
-     adb shell "su -c 'mkdir -p /data/adb/post-fs-data.d && mv /data/local/tmp/10-a506-zap-pil.sh $DEVICE_HOOK_PATH && chown 0:0 $DEVICE_HOOK_PATH && chmod 0755 $DEVICE_HOOK_PATH'"
+     In rooted Android (non-root adb shell):
+       adb shell "su -c 'mkdir -p $DEVICE_STAGE_DIR && mv /data/local/tmp/a506_zap.* $DEVICE_STAGE_DIR/ && chown -R 0:0 $DEVICE_STAGE_DIR && chmod 0700 $DEVICE_STAGE_DIR && chmod 0644 $DEVICE_STAGE_DIR/a506_zap.*'"
+       adb shell "su -c 'mkdir -p /data/adb/post-fs-data.d && mv /data/local/tmp/10-a506-zap-pil.sh $DEVICE_HOOK_PATH && chown 0:0 $DEVICE_HOOK_PATH && chmod 0755 $DEVICE_HOOK_PATH'"
+     In TWRP recovery (direct root adb shell, uid 0):
+       adb shell "mkdir -p $DEVICE_STAGE_DIR && mv /data/local/tmp/a506_zap.* $DEVICE_STAGE_DIR/ && chown -R 0:0 $DEVICE_STAGE_DIR && chmod 0700 $DEVICE_STAGE_DIR && chmod 0644 $DEVICE_STAGE_DIR/a506_zap.*"
+       adb shell "mkdir -p /data/adb/post-fs-data.d && mv /data/local/tmp/10-a506-zap-pil.sh $DEVICE_HOOK_PATH && chown 0:0 $DEVICE_HOOK_PATH && chmod 0755 $DEVICE_HOOK_PATH"
 
   See docs/reconstruction.md for full modem-reflash recovery details.
 EOF
 }
 
+flash_sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+flash_adb_shell() {
+  _fas_serial="$1"
+  _fas_cmd="$2"
+  if [ -n "$_fas_serial" ]; then
+    "$ADB_BIN" -s "$_fas_serial" shell "$_fas_cmd" 2>&1
+  else
+    "$ADB_BIN" shell "$_fas_cmd" 2>&1
+  fi
+}
+
+flash_extract_verified_hash() {
+  _feh_out="$1"
+  _feh_target="$2"
+  _feh_found=""
+  _feh_count=0
+
+  while IFS= read -r _feh_line || [ -n "$_feh_line" ]; do
+    _feh_line=$(printf '%s' "$_feh_line" | tr -d '\r')
+    case "$_feh_line" in
+      ''|'STAGE_OK') continue ;;
+    esac
+    _feh_h=""
+    _feh_f=""
+    _feh_extra=""
+    IFS=$(printf ' \t') read -r _feh_h _feh_f _feh_extra <<EOF
+$_feh_line
+EOF
+    if [ "$_feh_f" = "$_feh_target" ] && [ -z "$_feh_extra" ]; then
+      case "$_feh_h" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+      esac
+      if [ "${#_feh_h}" -ne 64 ]; then
+        return 1
+      fi
+      _feh_found=$(printf '%s' "$_feh_h" | tr 'A-F' 'a-f')
+      _feh_count=$((_feh_count + 1))
+    fi
+  done <<EOF
+$_feh_out
+EOF
+
+  if [ "$_feh_count" -ne 1 ] || [ -z "$_feh_found" ]; then
+    return 1
+  fi
+  printf '%s\n' "$_feh_found"
+  return 0
+}
+
 flash_verify_device_stage() {
   _fvd_serial="${1:-}"
+  _fvd_manifest="${2:-}"
   FLASH_ERR=""
 
-  _fvd_remote_cmd="su -c '
-    set -e
-    [ -f \"$DEVICE_HOOK_PATH\" ] && [ -x \"$DEVICE_HOOK_PATH\" ] || { echo \"MISSING_HOOK:$DEVICE_HOOK_PATH\"; exit 11; }
-    [ -d \"$DEVICE_STAGE_DIR\" ] && [ ! -L \"$DEVICE_STAGE_DIR\" ] || { echo \"MISSING_STAGE_DIR:$DEVICE_STAGE_DIR\"; exit 12; }
-    [ -f \"$DEVICE_MANIFEST_FILE\" ] && [ ! -L \"$DEVICE_MANIFEST_FILE\" ] || { echo \"MISSING_MANIFEST:$DEVICE_MANIFEST_FILE\"; exit 13; }
-    for s in a506_zap.mdt a506_zap.b00 a506_zap.b01 a506_zap.b02; do
-      [ -f \"$DEVICE_STAGE_DIR/\$s\" ] && [ ! -L \"$DEVICE_STAGE_DIR/\$s\" ] || { echo \"MISSING_SEGMENT:\$s\"; exit 14; }
-    done
-    (cd \"$DEVICE_STAGE_DIR\" && sha256sum -c \"$DEVICE_MANIFEST_FILE\") >/dev/null 2>&1 || { echo \"MANIFEST_VERIFY_FAILED\"; exit 15; }
-    echo \"STAGE_OK\"
-  '"
-
-  if [ -n "$_fvd_serial" ]; then
-    _fvd_out=$("$ADB_BIN" -s "$_fvd_serial" shell "$_fvd_remote_cmd" 2>&1)
-    _fvd_rc=$?
-  else
-    _fvd_out=$("$ADB_BIN" shell "$_fvd_remote_cmd" 2>&1)
-    _fvd_rc=$?
+  _fvd_uid_out=$(flash_adb_shell "$_fvd_serial" "id -u")
+  _fvd_uid_rc=$?
+  if [ "$_fvd_uid_rc" -ne 0 ]; then
+    FLASH_ERR="failed to probe adb shell uid: $_fvd_uid_out"
+    return 1
   fi
+
+  _fvd_uid=$(printf '%s' "$_fvd_uid_out" | tr -d '\r\n \t')
+  case "$_fvd_uid" in
+    ''|*[!0-9]*)
+      FLASH_ERR="unexpected adb shell uid output: $_fvd_uid_out"
+      return 1
+      ;;
+  esac
+
+  _fvd_header=$(printf 'DEVICE_HOOK_PATH=%s\nDEVICE_STAGE_DIR=%s\nDEVICE_MANIFEST_FILE=%s\nFLASH_SEGMENTS=%s\n' \
+    "$(flash_sh_quote "$DEVICE_HOOK_PATH")" \
+    "$(flash_sh_quote "$DEVICE_STAGE_DIR")" \
+    "$(flash_sh_quote "$DEVICE_MANIFEST_FILE")" \
+    "$(flash_sh_quote "$FLASH_SEGMENTS")")
+
+  _fvd_body=$(cat <<'__FLASH_REMOTE_VERIFY_EOF__'
+[ -f "$DEVICE_HOOK_PATH" ] && [ ! -L "$DEVICE_HOOK_PATH" ] && [ -x "$DEVICE_HOOK_PATH" ] || { echo "MISSING_HOOK:$DEVICE_HOOK_PATH"; exit 11; }
+[ -d "$DEVICE_STAGE_DIR" ] && [ ! -L "$DEVICE_STAGE_DIR" ] || { echo "MISSING_STAGE_DIR:$DEVICE_STAGE_DIR"; exit 12; }
+[ -f "$DEVICE_MANIFEST_FILE" ] && [ ! -L "$DEVICE_MANIFEST_FILE" ] || { echo "MISSING_MANIFEST:$DEVICE_MANIFEST_FILE"; exit 13; }
+
+_hash_mode=""
+if command -v sha256sum >/dev/null 2>&1; then
+  _hash_mode="sha256sum"
+elif command -v toybox >/dev/null 2>&1 && toybox sha256sum /dev/null >/dev/null 2>&1; then
+  _hash_mode="toybox"
+elif command -v busybox >/dev/null 2>&1 && busybox sha256sum /dev/null >/dev/null 2>&1; then
+  _hash_mode="busybox"
+else
+  echo "MISSING_SHA256_TOOL:no sha256sum, toybox sha256sum, or busybox sha256sum found"
+  exit 16
+fi
+
+dev_sha256_file() {
+  _ds_file="$1"
+  [ -f "$_ds_file" ] && [ ! -L "$_ds_file" ] || return 1
+  case "$_hash_mode" in
+    sha256sum) _ds_out=$(sha256sum "$_ds_file" 2>/dev/null) || return 1 ;;
+    toybox) _ds_out=$(toybox sha256sum "$_ds_file" 2>/dev/null) || return 1 ;;
+    busybox) _ds_out=$(busybox sha256sum "$_ds_file" 2>/dev/null) || return 1 ;;
+    *) return 1 ;;
+  esac
+  _ds_hash="${_ds_out%% *}"
+  _ds_hash="${_ds_hash%%	*}"
+  case "$_ds_hash" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  [ "${#_ds_hash}" -eq 64 ] || return 1
+  printf '%s\n' "$_ds_hash" | tr 'A-F' 'a-f'
+}
+
+dev_manifest_hash_for() {
+  _dm_manifest="$1"
+  _dm_target="$2"
+  _dm_found=""
+  _dm_count=0
+  while IFS= read -r _dm_line || [ -n "$_dm_line" ]; do
+    _dm_line=$(printf '%s' "$_dm_line" | tr -d '\r')
+    case "$_dm_line" in
+      ''|'#'*) continue ;;
+    esac
+    _dm_h=""
+    _dm_f=""
+    _dm_extra=""
+    IFS=$(printf ' \t') read -r _dm_h _dm_f _dm_extra <<DEV_EOF
+$_dm_line
+DEV_EOF
+    if [ -z "$_dm_h" ] || [ -z "$_dm_f" ] || [ -n "$_dm_extra" ]; then
+      return 1
+    fi
+    _dm_f="${_dm_f#\*}"
+    _dm_f="${_dm_f#./}"
+    if [ "$_dm_f" = "$_dm_target" ]; then
+      case "$_dm_h" in
+        ''|*[!0-9a-fA-F]*) return 1 ;;
+      esac
+      [ "${#_dm_h}" -eq 64 ] || return 1
+      _dm_found=$(printf '%s' "$_dm_h" | tr 'A-F' 'a-f')
+      _dm_count=$((_dm_count + 1))
+    fi
+  done < "$_dm_manifest"
+  [ "$_dm_count" -eq 1 ] && [ -n "$_dm_found" ] || return 1
+  printf '%s\n' "$_dm_found"
+}
+
+for _s in $FLASH_SEGMENTS; do
+  _seg_path="$DEVICE_STAGE_DIR/$_s"
+  [ -f "$_seg_path" ] && [ ! -L "$_seg_path" ] || { echo "MISSING_SEGMENT:$_s"; exit 14; }
+  _exp=$(dev_manifest_hash_for "$DEVICE_MANIFEST_FILE" "$_s") || { echo "INVALID_MANIFEST_ENTRY:$_s"; exit 15; }
+  _act=$(dev_sha256_file "$_seg_path") || { echo "HASH_FAILED:$_s"; exit 16; }
+  if [ "$_act" != "$_exp" ]; then
+    echo "HASH_MISMATCH:$_s:expected=$_exp:actual=$_act"
+    exit 15
+  fi
+  printf '%s %s\n' "$_act" "$_s"
+done
+echo "STAGE_OK"
+__FLASH_REMOTE_VERIFY_EOF__
+)
+
+  _fvd_check_script="${_fvd_header}
+${_fvd_body}"
+
+  if [ "$_fvd_uid" = "0" ]; then
+    _fvd_remote_cmd="$_fvd_check_script"
+  else
+    _fvd_quoted_script=$(flash_sh_quote "$_fvd_check_script")
+    _fvd_remote_cmd="command -v su >/dev/null 2>&1 || { echo \"MISSING_SU:non-root adb shell (uid=$_fvd_uid) has no su binary\"; exit 10; }; su -c $_fvd_quoted_script"
+  fi
+
+  _fvd_out=$(flash_adb_shell "$_fvd_serial" "$_fvd_remote_cmd")
+  _fvd_rc=$?
 
   if [ "$_fvd_rc" -ne 0 ]; then
     FLASH_ERR="on-device staged bundle check failed: $_fvd_out"
     return 1
   fi
 
-  case "$_fvd_out" in
-    *STAGE_OK*) return 0 ;;
-    *)
-      FLASH_ERR="unexpected adb verification output: $_fvd_out"
+  _fvd_has_ok=0
+  while IFS= read -r _fvd_line || [ -n "$_fvd_line" ]; do
+    _fvd_line=$(printf '%s' "$_fvd_line" | tr -d '\r')
+    if [ "$_fvd_line" = "STAGE_OK" ]; then
+      _fvd_has_ok=1
+      break
+    fi
+  done <<EOF
+$_fvd_out
+EOF
+
+  if [ "$_fvd_has_ok" -ne 1 ]; then
+    FLASH_ERR="unexpected adb verification output: $_fvd_out"
+    return 1
+  fi
+
+  for _fvd_seg in $FLASH_SEGMENTS; do
+    _fvd_dev_hash=$(flash_extract_verified_hash "$_fvd_out" "$_fvd_seg") || {
+      FLASH_ERR="missing or invalid verified device hash for $_fvd_seg: $_fvd_out"
       return 1
-      ;;
-  esac
+    }
+    if [ -n "$_fvd_manifest" ]; then
+      _fvd_local_hash=$(flash_manifest_hash_for "$_fvd_manifest" "$_fvd_seg") || {
+        FLASH_ERR="local manifest $_fvd_manifest is missing a valid 64-hex SHA-256 entry for $_fvd_seg"
+        return 1
+      }
+      if [ "$_fvd_dev_hash" != "$_fvd_local_hash" ]; then
+        FLASH_ERR="device hash mismatch against local manifest $_fvd_manifest for $_fvd_seg (expected $_fvd_local_hash, device $_fvd_dev_hash)"
+        return 1
+      fi
+    fi
+  done
+
+  return 0
 }
 
 flash_modem_main() {
@@ -278,18 +460,20 @@ flash_modem_main() {
         "$FASTBOOT_BIN" flash modem "$_fm_image" || return 1
       fi
       printf '[OK] Modem partition flashed.\n'
-      if [ -n "$_fm_serial" ]; then
-        printf '[NEXT] Reboot Android/recovery with adb enabled, then run:\n'
-        printf '       flash-modem.sh --verify-only --serial %s\n' "$_fm_serial"
-      else
-        printf '[NEXT] Reboot Android/recovery with adb enabled, then run:\n'
-        printf '       flash-modem.sh --verify-only\n'
+      _fm_hint="flash-modem.sh --verify-only"
+      if [ -n "$_fm_manifest" ]; then
+        _fm_hint="$_fm_hint --manifest $_fm_manifest"
       fi
+      if [ -n "$_fm_serial" ]; then
+        _fm_hint="$_fm_hint --serial $_fm_serial"
+      fi
+      printf '[NEXT] Reboot Android/recovery with adb enabled, then run:\n'
+      printf '       %s\n' "$_fm_hint"
       return 0
     fi
   fi
 
-  if ! flash_verify_device_stage "$_fm_serial"; then
+  if ! flash_verify_device_stage "$_fm_serial" "$_fm_manifest"; then
     printf '[ERROR] %s\n' "$FLASH_ERR" >&2
     flash_print_recovery_instructions >&2
     return 1
