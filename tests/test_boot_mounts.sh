@@ -408,9 +408,38 @@ chmod 755 "$MOCK_BIN/mount"
 main_loop
 
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
-assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "/usr/bin/python3 -u /root/deck/deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() exports DECK_BIND_HOST on normal log branch" "DECK_BIND_HOST=" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() passes default DECK_BIND_HOST 0.0.0.0 on normal log branch" "0.0.0.0" "$CHROOT_LOG_CONTENT"
 assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
+teardown_case
+
+# 9b. main_loop() propagates custom DECK_BIND_HOST on untrusted-log fallback branch
+setup_case "main_loop_untrusted_log_bind_host"
+BOOT_MAX_LOOPS=1
+_ORIG_DECK_BIND_HOST="${DECK_BIND_HOST:-0.0.0.0}"
+DECK_BIND_HOST="127.0.0.1"
+rm -f "$HOST_LOG"
+printf 'decoy\n' > "$CASE_DIR/decoy.log"
+ln -s "$CASE_DIR/decoy.log" "$HOST_LOG"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+main_loop
+
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "main_loop() launches deck_supervisor.py on untrusted-log branch" "/usr/bin/python3 -u /root/deck/deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() redirects output to /dev/null on untrusted-log branch" ">/dev/null 2>&1" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() exports DECK_BIND_HOST on untrusted-log branch" "DECK_BIND_HOST=" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() passes overridden DECK_BIND_HOST on untrusted-log branch" "127.0.0.1" "$CHROOT_LOG_CONTENT"
+assert_not_contains "main_loop() does not launch deck_watchdog.sh on untrusted-log branch" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+DECK_BIND_HOST="$_ORIG_DECK_BIND_HOST"
 teardown_case
 
 # ==============================================================================

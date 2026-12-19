@@ -6,6 +6,7 @@ DECK_DIR="${DECK_DIR:-$CH/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK_DIR/logs}"
 HOST_LOG="${HOST_LOG:-$LOG_DIR/deck.log}"
 CHROOT_LOG="${CHROOT_LOG:-/root/deck/logs/deck.log}"
+DECK_BIND_HOST="${DECK_BIND_HOST:-0.0.0.0}"
 KMSG="${KMSG:-/dev/kmsg}"
 PIL_STATUS_FILE="${PIL_STATUS_FILE:-/data/adb/a506_zap/pil_status}"
 PIL_FIRMWARE_IMAGE_DIR="${PIL_FIRMWARE_IMAGE_DIR:-/firmware/image}"
@@ -761,11 +762,15 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            _ml_bind_host="${DECK_BIND_HOST:-0.0.0.0}"
+            case "$_ml_bind_host" in
+              ''|*[!A-Za-z0-9.:_-]*) _ml_bind_host="0.0.0.0" ;;
+            esac
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST="$1"; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> "$2" 2>&1 </dev/null &' _ "$_ml_bind_host" "$CHROOT_LOG"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST="$1"; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &' _ "$_ml_bind_host"
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

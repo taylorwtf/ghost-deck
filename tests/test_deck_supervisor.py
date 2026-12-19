@@ -379,6 +379,39 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertIn("REFUSED %s" % talk_path, content)
         self.assertNotIn("wifi_motion_lab.py", content)
 
+    def test_spawn_daemon_inherits_deck_bind_host_env(self):
+        out_file = os.path.join(self.tmpdir.name, "child_env.txt")
+        cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys; "
+                "open(sys.argv[1], 'w', encoding='utf-8').write("
+                "os.environ.get('DECK_BIND_HOST', '') + '|' + "
+                "os.environ.get('DECK_TEST_PRESERVE_VAR', ''))"
+            ),
+            out_file,
+        ]
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DECK_BIND_HOST": "0.0.0.0",
+                "DECK_TEST_PRESERVE_VAR": "keep-me",
+            },
+            clear=False,
+        ):
+            proc = deck_supervisor._spawn_daemon(
+                cmd,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                expected_uid=self.uid,
+            )
+            rc = proc.wait(timeout=5)
+
+        self.assertEqual(rc, 0)
+        with open(out_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "0.0.0.0|keep-me")
+
     def test_boot_hooks_prevent_dual_supervisor_launch(self):
         with open(os.path.join(REPO_ROOT, "boot", "99-deck.sh"), "r", encoding="utf-8") as fh:
             boot_99 = fh.read()
