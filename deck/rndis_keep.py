@@ -22,11 +22,25 @@ def acquire_lock(lock_path=None):
     """
     path = lock_path or os.environ.get("RNDIS_KEEP_LOCK_PATH", LOCK_PATH)
     lock_dir = os.path.dirname(path)
+    if lock_dir and lock_dir != os.sep:
+        lock_dir = lock_dir.rstrip(os.sep)
     if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), lock_dir)
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
-        os.chmod(lock_dir, 0o700)
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        dir_fd = os.open(lock_dir, dir_flags)
+        try:
+            os.fchmod(dir_fd, 0o700)
+        finally:
+            os.close(dir_fd)
 
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, open_flags, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -97,7 +111,11 @@ def main(lock_path=None, poll_interval=POLL_INTERVAL, timeout=IP_TIMEOUT):
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    lock_fd = acquire_lock(lock_path)
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        logger.error("rndis_keep: failed to acquire lock: %s", exc)
+        return 1
     if lock_fd is None:
         return 0
 

@@ -537,7 +537,7 @@ setup_stage2_full_case() {
     "$DECK_DIR/usb_pull.py" \
     "$DECK_DIR/lte_decode.py" \
     "$DECK_DIR/deck_supervisor.py" \
-    "$DECK_DIR/launch_keep.sh"; do
+    "$DECK_DIR/rndis_keep.py"; do
     printf '#!/bin/sh\n' > "$_s2_script"
     chmod 700 "$_s2_script"
   done
@@ -778,13 +778,13 @@ assert_eq "stage2 group-writable \$CH/root/deck invokes pkill 0 times" "0" "$PKI
 assert_eq "stage2 group-writable \$CH/root/deck invokes chroot 0 times" "0" "$CHROOT_CALLS"
 teardown_case
 
-# 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable launch_keep.sh
+# 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable rndis_keep.py
 setup_stage2_full_case "stage2_untrusted_scripts"
 rm -f "$DECK_DIR/rf_watchdog.py"
 printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
 chmod 700 "$CASE_DIR/decoy.py"
 ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
-chmod 770 "$DECK_DIR/launch_keep.sh"
+chmod 770 "$DECK_DIR/rndis_keep.py"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -804,9 +804,9 @@ S2_OUT=$(
 wait_for_lines "$STATE_DIR/chroot.log" 4 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
-assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
+assert_contains "stage2 logs TRUST_ERR for group-writable rndis_keep.py" "REFUSED rndis_keep: TRUST_ERR=" "$S2_OUT"
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
-assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 skips group-writable rndis_keep.py" "rndis_keep.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
@@ -848,7 +848,7 @@ for _s2_expected in \
   "/root/deck/rf_watchdog.py" \
   "/root/deck/usb_pull.py" \
   "/root/deck/lte_decode.py" \
-  "/root/deck/launch_keep.sh"; do
+  "/root/deck/rndis_keep.py"; do
   _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
   assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
   assert_contains "stage2 chroot exports Linux PATH for $_s2_expected" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
@@ -1210,6 +1210,207 @@ fi
 assert_not_contains "stage2 world-writable DECK_LOG_DIR receives no daemon output" "DAEMON_WRITE_MARKER" "$DIR_AFTER"
 assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "deck log untrusted" "$S2_OUT"
 chmod 700 "$WW_LOG_DIR"
+teardown_case
+
+# ==============================================================================
+# 13. boot/stage2-service.sh STAGE2_LOG, EDGE_CORE_DIR, and KMSG trust checks
+# ==============================================================================
+
+# 13a. World-writable STAGE2_LOG is neither rotated nor written (without STAGE2_NO_EXEC_LOG)
+setup_stage2_full_case "stage2_log_world_writable"
+S2_EDGE="$CASE_DIR/edge_core_ww_log"
+S2_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+printf 'ORIGINAL_STAGE2_WW_LOG_CONTENT_OVER_LIMIT\n' > "$S2_LOG"
+chmod 666 "$S2_LOG"
+: > "$S2_KMSG"
+
+S2_OUT=$(
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_LOG_AFTER=$(cat "$S2_LOG")
+S2_KMSG_AFTER=$(cat "$S2_KMSG")
+assert_eq "stage2 world-writable STAGE2_LOG leaves file untouched" "ORIGINAL_STAGE2_WW_LOG_CONTENT_OVER_LIMIT" "$S2_LOG_AFTER"
+if [ ! -e "${S2_LOG}.1" ]; then
+  pass "stage2 world-writable STAGE2_LOG does not rotate"
+else
+  fail "stage2 world-writable STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable STAGE2_LOG warns via kmsg" "unable to prepare $S2_LOG" "$S2_KMSG_AFTER"
+assert_contains "stage2 world-writable STAGE2_LOG mentions group/world-writable" "group/world-writable" "$S2_KMSG_AFTER"
+teardown_case
+
+# 13b. World-writable EDGE_CORE_DIR refuses STAGE2_LOG rotation and redirection
+setup_stage2_full_case "stage2_edge_core_world_writable"
+S2_EDGE="$CASE_DIR/edge_core_ww_dir"
+S2_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+mkdir -p "$S2_EDGE"
+chmod 777 "$S2_EDGE"
+printf 'ORIGINAL_EDGE_WW_DIR_CONTENT_OVER_LIMIT\n' > "$S2_LOG"
+chmod 600 "$S2_LOG"
+: > "$S2_KMSG"
+
+S2_OUT=$(
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_LOG_AFTER=$(cat "$S2_LOG")
+S2_KMSG_AFTER=$(cat "$S2_KMSG")
+assert_eq "stage2 world-writable EDGE_CORE_DIR leaves STAGE2_LOG untouched" "ORIGINAL_EDGE_WW_DIR_CONTENT_OVER_LIMIT" "$S2_LOG_AFTER"
+if [ ! -e "${S2_LOG}.1" ]; then
+  pass "stage2 world-writable EDGE_CORE_DIR does not rotate STAGE2_LOG"
+else
+  fail "stage2 world-writable EDGE_CORE_DIR does not rotate STAGE2_LOG" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable EDGE_CORE_DIR warns via kmsg" "unable to prepare $S2_LOG" "$S2_KMSG_AFTER"
+chmod 700 "$S2_EDGE"
+teardown_case
+
+# 13c. Non-root owned EDGE_CORE_DIR and STAGE2_LOG are refused
+setup_stage2_full_case "stage2_log_non_root_uid"
+S2_EDGE="$CASE_DIR/edge_core_nonroot"
+S2_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+printf 'ORIGINAL_NONROOT_LOG_CONTENT_OVER_LIMIT\n' > "$S2_LOG"
+chmod 600 "$S2_LOG"
+: > "$S2_KMSG"
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$S2_LOG") printf '1000\n'; exit 0 ;;
+    *) printf '0\n'; exit 0 ;;
+  esac
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+S2_OUT=$(
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_LOG_AFTER=$(cat "$S2_LOG")
+S2_KMSG_AFTER=$(cat "$S2_KMSG")
+assert_eq "stage2 non-root STAGE2_LOG leaves file untouched" "ORIGINAL_NONROOT_LOG_CONTENT_OVER_LIMIT" "$S2_LOG_AFTER"
+if [ ! -e "${S2_LOG}.1" ]; then
+  pass "stage2 non-root STAGE2_LOG does not rotate"
+else
+  fail "stage2 non-root STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 non-root STAGE2_LOG logs uid mismatch via kmsg" "owned by uid 1000" "$S2_KMSG_AFTER"
+teardown_case
+
+# 13d. Symlinked STAGE2_LOG and symlinked EDGE_CORE_DIR are refused
+setup_stage2_full_case "stage2_log_symlinks"
+S2_EDGE="$CASE_DIR/edge_core_sym"
+S2_CANARY="$CASE_DIR/stage2_canary.txt"
+S2_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+printf 'STAGE2_CANARY_INTACT\n' > "$S2_CANARY"
+chmod 600 "$S2_CANARY"
+ln -s "$S2_CANARY" "$S2_LOG"
+: > "$S2_KMSG"
+
+S2_OUT=$(
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+assert_eq "stage2 symlinked STAGE2_LOG leaves canary untouched" "STAGE2_CANARY_INTACT" "$(cat "$S2_CANARY")"
+assert_contains "stage2 symlinked STAGE2_LOG warns via kmsg" "is a symlink" "$(cat "$S2_KMSG")"
+
+S2_EDGE_LINK="$CASE_DIR/edge_core_link"
+ln -s "$S2_EDGE" "$S2_EDGE_LINK"
+: > "$S2_KMSG"
+S2_OUT=$(
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE_LINK" \
+  STAGE2_LOG="$S2_EDGE_LINK/stage2-boot.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+assert_eq "stage2 symlinked EDGE_CORE_DIR leaves canary untouched" "STAGE2_CANARY_INTACT" "$(cat "$S2_CANARY")"
+assert_contains "stage2 symlinked EDGE_CORE_DIR warns via kmsg" "is a symlink" "$(cat "$S2_KMSG")"
+teardown_case
+
+# 13e. stage2_kmsg_log rejects symlinked KMSG and non-file/non-chardev KMSG
+setup_stage2_full_case "stage2_kmsg_symlink_and_dir"
+KMSG_CANARY="$CASE_DIR/kmsg_canary.txt"
+KMSG_LINK="$CASE_DIR/kmsg_link"
+KMSG_DIR="$CASE_DIR/kmsg_dir"
+printf 'KMSG_CANARY_INTACT\n' > "$KMSG_CANARY"
+ln -s "$KMSG_CANARY" "$KMSG_LINK"
+mkdir -p "$KMSG_DIR"
+
+(
+  DECK_STAGE2_LIB_ONLY=1
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  KMSG="$KMSG_LINK"
+  stage2_kmsg_log "SHOULD_NOT_WRITE_SYMLINK" || exit 1
+  KMSG="$KMSG_DIR"
+  stage2_kmsg_log "SHOULD_NOT_WRITE_DIR" || exit 2
+)
+KMSG_TEST_RC=$?
+assert_eq "stage2_kmsg_log returns 0 on symlink and directory KMSG" "0" "$KMSG_TEST_RC"
+assert_eq "stage2_kmsg_log does not write through symlinked KMSG" "KMSG_CANARY_INTACT" "$(cat "$KMSG_CANARY")"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

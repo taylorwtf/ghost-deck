@@ -283,7 +283,7 @@ for _s2_script in \
   "$S2_CH/root/deck/usb_pull.py" \
   "$S2_CH/root/deck/lte_decode.py" \
   "$S2_CH/root/deck/deck_supervisor.py" \
-  "$S2_CH/root/deck/launch_keep.sh"; do
+  "$S2_CH/root/deck/rndis_keep.py"; do
   printf '#!/bin/sh\n' > "$_s2_script"
   chmod 700 "$_s2_script"
 done
@@ -359,7 +359,7 @@ assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[gh
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
-for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
+for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py rndis_keep.py; do
   assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
 done
 

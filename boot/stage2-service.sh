@@ -41,8 +41,10 @@ esac
 
 stage2_kmsg_log() {
   _msg="$1"
-  if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
+    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
+      printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+    fi
   fi
   return 0
 }
@@ -375,17 +377,43 @@ _s2_launch_py() {
   return 0
 }
 
+_s2_prepare_stage2_log() {
+  TRUST_ERR=""
+  if [ -z "$EDGE_CORE_DIR" ]; then
+    TRUST_ERR="empty edge-core directory path"
+    return 1
+  fi
+  if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
+    mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
+  fi
+  _s2_verify_trusted_dir "$EDGE_CORE_DIR" 0 || return 1
+
+  if [ -z "$STAGE2_LOG" ]; then
+    TRUST_ERR="empty stage2 log path"
+    return 1
+  fi
+  _s2_log_parent=$(dirname "$STAGE2_LOG")
+  if ! _s2_verify_trusted_dir "$_s2_log_parent" 0; then
+    TRUST_ERR="log parent $TRUST_ERR"
+    return 1
+  fi
+  if [ -L "$STAGE2_LOG" ]; then
+    TRUST_ERR="file $STAGE2_LOG is a symlink"
+    return 1
+  fi
+  if [ -e "$STAGE2_LOG" ]; then
+    _s2_verify_trusted_file "$STAGE2_LOG" 0 || return 1
+  fi
+  return 0
+}
+
 stage2_main() {
   if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
-    if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
-      mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
-    fi
-
-    if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
+    if _s2_prepare_stage2_log; then
       rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS"
       exec >>"$STAGE2_LOG" 2>&1
     else
-      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG (${TRUST_ERR:-untrusted log}); logging to kmsg/stderr only"
     fi
   fi
 
@@ -589,12 +617,11 @@ stage2_main() {
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
-  if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
-    chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
-  else
-    _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
-    _s2_refused_count=$((_s2_refused_count + 1))
-    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
+  if ! pgrep -f rndis_keep >/dev/null; then
+    if ! _s2_launch_py "rndis_keep" "/root/deck/rndis_keep.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rndis_keep"
+    fi
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   if [ "$_s2_refused_count" -gt 0 ]; then
