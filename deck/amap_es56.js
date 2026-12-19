@@ -863,7 +863,10 @@ class MapCore {
   }
   save() {
     if (this.ha && this.ha.saveLayout) {
-      Promise.resolve(this.ha.saveLayout(this.L)).then(() => this.toast("layout saved to Home Assistant")).catch((e) => this.toast("save failed: " + e.message, true));
+      Promise.resolve(this.ha.saveLayout(this.L)).then((res) => {
+        if (res && res.localOnly) this.toast("layout saved locally");
+        else this.toast("layout saved to Home Assistant");
+      }).catch((e) => this.toast("save failed: " + e.message, true));
     } else {
       localStorage.setItem("amap_layout", JSON.stringify(this.L));
     }
@@ -2035,7 +2038,14 @@ class MapCore {
       this.el("#dlgSettings").showModal();
     };
     document.addEventListener("keydown", (ev) => {
-      if (!this.root.isConnected || !this.wrap.contains(document.activeElement) && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+      if (!this.root.isConnected) return;
+      const isEditable = (el) => {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        const tag = el.tagName ? String(el.tagName).toUpperCase() : "";
+        return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      };
+      if (isEditable(document.activeElement) || isEditable(ev.target)) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z") {
         ev.preventDefault();
         this.undo();
@@ -2282,6 +2292,7 @@ class RestBridge {
   }
   init() {
     this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
+    this.defaultBase = this.isProxyBase() ? location.origin + "/ham" : location.origin;
     try {
       localStorage.removeItem("amap_token");
     } catch (e) {
@@ -2506,7 +2517,7 @@ class RestBridge {
     localStorage.setItem("amap_layout_at", String(Date.now()));
   }
   async pullLayout() {
-    if (this.sim || this._pullTried) return;
+    if (this.sim || this._pullTried || this.isProxyBase()) return;
     this._pullTried = true;
     let cfg;
     try {
@@ -2556,9 +2567,17 @@ class RestBridge {
   }
   saveLayout(L) {
     localStorage.setItem("amap_layout", JSON.stringify(L));
-    if (this._saveT) clearTimeout(this._saveT);
+    this.stamp();
+    if (this._saveT) {
+      clearTimeout(this._saveT);
+      this._saveT = null;
+    }
+    if (this.isProxyBase()) {
+      return Promise.resolve({ localOnly: true });
+    }
     return new Promise((resolve, reject) => {
       this._saveT = setTimeout(() => {
+        this._saveT = null;
         const body = JSON.stringify({ __kind: RestBridge.STORE_MARK, at: (/* @__PURE__ */ new Date()).toISOString(), layout: L });
         this.callWS("lovelace/config/save", {
           url_path: RestBridge.LAYOUT_PATH,
@@ -2576,13 +2595,32 @@ class RestBridge {
     };
   }
   applySettings(s) {
-    if (s.token) localStorage.setItem("amap_token", s.token);
-    else localStorage.removeItem("amap_token");
-    if (s.origin) localStorage.setItem("amap_origin", s.origin);
+    const rawOrigin = s && s.origin ? String(s.origin).trim().replace(/\/$/, "") : "";
+    const defaultBase = (this.defaultBase || location.origin).replace(/\/$/, "");
+    this.base = rawOrigin || defaultBase;
+    if (rawOrigin) localStorage.setItem("amap_origin", rawOrigin);
+    else if (this.isProxyBase()) localStorage.setItem("amap_origin", this.base);
     else localStorage.removeItem("amap_origin");
-    localStorage.setItem("amap_bmode", s.bmode || "instant");
-    this.token = s.token || RestBridge.tokenFromSession();
-    this.base = (s.origin || location.origin).replace(/\/$/, "");
+    if (this.isProxyBase()) {
+      try {
+        localStorage.removeItem("amap_token");
+      } catch (e) {
+      }
+      this.token = null;
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch (e) {
+        }
+        this.ws = null;
+      }
+    } else {
+      if (s && s.token) localStorage.setItem("amap_token", s.token);
+      else localStorage.removeItem("amap_token");
+      this.token = s && s.token || RestBridge.tokenFromSession();
+    }
+    localStorage.setItem("amap_bmode", s && s.bmode || "instant");
+    this._pullTried = false;
     this.connect();
   }
 }
