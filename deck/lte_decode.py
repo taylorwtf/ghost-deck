@@ -310,6 +310,7 @@ def decode_once():
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
+        pending_offsets = {}
         phy_rows = []
         mib_rows = []
         paging_rows = []
@@ -371,7 +372,7 @@ def decode_once():
                                             sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                         cells[(phy, freq)] = rec
                         n_parsed += 1
-            st["offsets"][path] = off
+            pending_offsets[path] = off
             f.close()
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
@@ -435,11 +436,12 @@ def decode_once():
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
             cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
         try:
-            if _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
-                           phy_rows=phy_rows, mib_rows=mib_rows,
-                           paging_rows=paging_rows, cells_rows=cells_rows):
-                if manifest_shas:
-                    st.setdefault("sha", {}).update(manifest_shas)
+            flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                                  phy_rows=phy_rows, mib_rows=mib_rows,
+                                  paging_rows=paging_rows, cells_rows=cells_rows)
+            st["offsets"].update(pending_offsets)
+            if flushed and manifest_shas:
+                st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
         save_state(st)
