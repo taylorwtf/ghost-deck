@@ -8,8 +8,22 @@
 <style>
   @font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');font-weight:400;font-style:normal;font-display:swap}
   @font-face{font-family:'JetBrains Mono';src:url('/fonts/JetBrainsMono-Bold.woff2') format('woff2');font-weight:700;font-style:normal;font-display:swap}
+  :root{
+    --ui-border-default:#627394;
+    --ui-border-hover:#8aa0c8;
+    --ui-border-active:#2dccd3;
+  }
+  html{color-scheme:dark}
   html,body{margin:0;height:100%;overflow:hidden;background:#05070B}
   #amap-root{position:fixed;inset:0}
+  #deckAuthOverlay .deck-auth-card{border:1px solid #627394;border-color:var(--ui-border-default,#627394)}
+  #deckAuthInput{border:1px solid #627394;border-color:var(--ui-border-default,#627394)}
+  #deckAuthInput:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
+  #deckAuthBtn{border:1px solid #2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+  .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,#tray:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+  #tray:focus{outline-offset:-2px}
+  .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+  .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
 </style>
 </head>
 <body>
@@ -105,12 +119,12 @@ if (!Array.prototype.flatMap) {
     ov.id = "deckAuthOverlay";
     ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
-      '<div style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;border:1px solid #22293b;padding:24px">' +
+      '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
         '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
         '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
-        '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;border:1px solid #323b52;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:10px">' +
+        '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:10px">' +
         '<div id="deckAuthErr" style="color:#e2554f;font-size:12px;min-height:18px;margin-bottom:10px"></div>' +
-        '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
+        '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
       '</div>';
     document.body.appendChild(ov);
     var inp = document.getElementById("deckAuthInput");
