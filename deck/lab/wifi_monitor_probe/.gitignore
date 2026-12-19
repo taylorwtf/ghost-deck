@@ -1,0 +1,9 @@
+# Runtime lab outputs and Python caches
+out/*.json
+out/*.jsonl
+out/*.pcap
+out/*.log
+out/*.lock
+out/*.tmp*
+__pycache__/
+*.pyc
