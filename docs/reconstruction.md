@@ -39,7 +39,9 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
      --out new-boot.img
    ```
    (If patching an already-Magisk-patched `boot.img`, omit `--magisk-dir` and
-   pass `--magiskboot /path/to/magiskboot`.)
+   pass `--magiskboot /path/to/magiskboot`. Pass `--no-enable-usb-debug` to opt
+   out of automatic post-wipe USB debugging enablement while keeping key
+   restoration active.)
    Internally this runs `KEEPVERITY=false KEEPFORCEENCRYPT=false
    PATCHVBMETAFLAG=false sh boot_patch.sh boot.img` and then injects
    `overlay.d/init.deck_adb.rc`, `overlay.d/sbin/restore-adb-keys.sh`, and
@@ -51,11 +53,27 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
      `overlay.d/sbin/deck_adb_keys` are present (`magiskboot cpio ramdisk.cpio
      "exists <path>"`)
 4. `fastboot flash boot new-boot.img` — 0.5 s, boots clean, `su` works
-   immediately (uid=0, Magisk 27.0), and `post-fs-data` restores
-   `/data/misc/adb/adb_keys` (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`)
-   before `adbd` accepts USB connections. Key rotation requires re-running
-   `boot/patch-boot-adb-keys.sh` with the updated `adbkey.pub` and reflashing
-   `boot.img` via `fastboot`.
+   immediately (uid=0, Magisk 27.0). On the first boot after a `/data` wipe,
+   `overlay.d/init.deck_adb.rc` runs a two-phase recovery hook while keeping
+   `ro.adb.secure=1` intact:
+   - **Phase 1 (`on post-fs-data`)**: `restore-adb-keys.sh` atomically restores
+     `/data/misc/adb/adb_keys` (`0640`, `root:shell`,
+     `u:object_r:adb_keys_file:s0`) before `adbd` starts. Only when `adb_keys`
+     and `/data/misc/adb/.deck_adb_usb_init_done` were both absent (and key
+     restoration passed all trust checks), it merges `adb` into
+     `persist.sys.usb.config` (e.g. `mtp` -> `mtp,adb`) and sets the transient
+     property `deck.adb.wipe_recover=1`.
+   - **Phase 2 (`on property:sys.boot_completed=1`)**: `restore-adb-keys.sh
+     --enable-adb-post-boot` verifies `deck.adb.wipe_recover=1`, verifies the
+     sentinel is absent and not a symlink, waits with a bounded retry loop for
+     Android's `settings` service, sets `global development_settings_enabled=1`
+     and `global adb_enabled=1`, confirms `adb` in `persist.sys.usb.config` and
+     `sys.usb.config`, and writes the root-owned (`0:0`, `0600`) one-shot
+     sentinel `/data/misc/adb/.deck_adb_usb_init_done`.
+   On all subsequent boots, the sentinel suppresses USB property and `settings`
+   writes so manual USB debugging changes stay under operator control. Key
+   rotation requires re-running `boot/patch-boot-adb-keys.sh` with the updated
+   `adbkey.pub` and reflashing `boot.img` via `fastboot`.
 
 ## GPU firmware recovery: a506_zap logo hang
 

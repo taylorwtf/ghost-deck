@@ -394,6 +394,358 @@ assert_fail "patch-boot-adb-keys.sh rejects symlinked keys file" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/should-not-exist2.img"
 
+# --- Test 9: init.deck_adb.rc contains both post-fs-data and sys.boot_completed=1 triggers ---
+RC_CONTENT=$(cat "$REPO_ROOT/boot/overlay.d/init.deck_adb.rc")
+assert_contains "init.deck_adb.rc defines on post-fs-data trigger" "$RC_CONTENT" "on post-fs-data"
+assert_contains "init.deck_adb.rc defines on property:sys.boot_completed=1 trigger" "$RC_CONTENT" "on property:sys.boot_completed=1"
+assert_contains "init.deck_adb.rc invokes --enable-adb-post-boot under u:r:magisk:s0" \
+  "$RC_CONTENT" "exec u:r:magisk:s0 0 0 -- /system/bin/sh \${MAGISKTMP}/restore-adb-keys.sh --enable-adb-post-boot"
+
+# --- Test 10: merge_usb_config_with_adb helper ---
+assert_eq "merge empty usb config yields adb" "adb" "$(merge_usb_config_with_adb "")"
+assert_eq "merge none usb config yields adb" "adb" "$(merge_usb_config_with_adb "none")"
+assert_eq "merge mtp usb config yields mtp,adb" "mtp,adb" "$(merge_usb_config_with_adb "mtp")"
+assert_eq "merge mtp,ptp usb config yields mtp,ptp,adb" "mtp,ptp,adb" "$(merge_usb_config_with_adb "mtp,ptp")"
+assert_eq "merge adb usb config stays adb" "adb" "$(merge_usb_config_with_adb "adb")"
+assert_eq "merge mtp,adb usb config stays mtp,adb" "mtp,adb" "$(merge_usb_config_with_adb "mtp,adb")"
+assert_eq "merge adb,mtp usb config stays adb,mtp" "adb,mtp" "$(merge_usb_config_with_adb "adb,mtp")"
+
+# --- Setup stateful mock getprop, setprop, and settings binaries ---
+MOCK_PROPS_DIR="$TMPDIR_ROOT/mock_props"
+MOCK_SETTINGS_DIR="$TMPDIR_ROOT/mock_settings"
+MOCK_PROP_LOG="$TMPDIR_ROOT/mock_prop.log"
+MOCK_SETTINGS_LOG="$TMPDIR_ROOT/mock_settings.log"
+MOCK_SETTINGS_FAIL_COUNT_FILE="$TMPDIR_ROOT/mock_settings_fail_count"
+MOCK_SETTINGS_ATTEMPTS_FILE="$TMPDIR_ROOT/mock_settings_attempts"
+
+reset_usb_mocks() {
+  rm -rf "$MOCK_PROPS_DIR" "$MOCK_SETTINGS_DIR"
+  mkdir -p "$MOCK_PROPS_DIR" "$MOCK_SETTINGS_DIR"
+  : > "$MOCK_PROP_LOG"
+  : > "$MOCK_SETTINGS_LOG"
+  : > "$MOCK_LOG"
+  printf '0\n' > "$MOCK_SETTINGS_FAIL_COUNT_FILE"
+  printf '0\n' > "$MOCK_SETTINGS_ATTEMPTS_FILE"
+}
+
+cat > "$MOCK_BIN/getprop" <<EOF
+#!/bin/sh
+_key="\$1"
+_file="$MOCK_PROPS_DIR/\$_key"
+if [ -f "\$_file" ]; then
+  cat "\$_file"
+fi
+exit 0
+EOF
+
+cat > "$MOCK_BIN/setprop" <<EOF
+#!/bin/sh
+_key="\$1"
+_val="\$2"
+printf 'setprop %s %s\n' "\$_key" "\$_val" >> "$MOCK_PROP_LOG"
+printf '%s\n' "\$_val" > "$MOCK_PROPS_DIR/\$_key"
+exit 0
+EOF
+
+cat > "$MOCK_BIN/settings" <<EOF
+#!/bin/sh
+printf 'settings %s\n' "\$*" >> "$MOCK_SETTINGS_LOG"
+_attempts=\$(cat "$MOCK_SETTINGS_ATTEMPTS_FILE" 2>/dev/null || printf '0')
+_attempts=\$((_attempts + 1))
+printf '%s\n' "\$_attempts" > "$MOCK_SETTINGS_ATTEMPTS_FILE"
+_fail_left=\$(cat "$MOCK_SETTINGS_FAIL_COUNT_FILE" 2>/dev/null || printf '0')
+if [ "\$_fail_left" -gt 0 ]; then
+  printf '%s\n' "\$((_fail_left - 1))" > "$MOCK_SETTINGS_FAIL_COUNT_FILE"
+  exit 1
+fi
+if [ "\$1" = "put" ] && [ "\$2" = "global" ]; then
+  printf '%s\n' "\$4" > "$MOCK_SETTINGS_DIR/global_\$3"
+fi
+exit 0
+EOF
+
+chmod 755 "$MOCK_BIN/getprop" "$MOCK_BIN/setprop" "$MOCK_BIN/settings"
+PATH="$MOCK_BIN:$ORIG_PATH"
+
+# --- Test 11: Simulated fresh /data wipe (Phase 1 post-fs-data + Phase 2 sys.boot_completed=1) ---
+reset_usb_mocks
+DATA_MISC_11="$TMPDIR_ROOT/case11/misc"
+mkdir -p "$DATA_MISC_11"
+ADB_DIR_11="$DATA_MISC_11/adb"
+ADB_DST_11="$ADB_DIR_11/adb_keys"
+SENTINEL_11="$ADB_DIR_11/.deck_adb_usb_init_done"
+
+# Seed existing non-empty USB function "mtp" to verify mtp -> mtp,adb preservation
+printf 'mtp\n' > "$MOCK_PROPS_DIR/persist.sys.usb.config"
+printf 'mtp\n' > "$MOCK_PROPS_DIR/sys.usb.config"
+
+# Phase 1: post-fs-data
+PHASE1_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_11" \
+  ADB_KEYS_DST="$ADB_DST_11" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" "$SRC_KEYS" 2>&1)
+PHASE1_RC=$?
+assert_eq "fresh wipe phase 1 exits 0" "0" "$PHASE1_RC"
+assert_eq "fresh wipe phase 1 restores adb_keys" "$EXPECTED_1" "$(cat "$ADB_DST_11")"
+assert_eq "fresh wipe phase 1 merges mtp to mtp,adb in persist.sys.usb.config" \
+  "mtp,adb" "$(cat "$MOCK_PROPS_DIR/persist.sys.usb.config")"
+assert_eq "fresh wipe phase 1 sets deck.adb.wipe_recover=1" \
+  "1" "$(cat "$MOCK_PROPS_DIR/deck.adb.wipe_recover")"
+assert_eq "fresh wipe phase 1 does not write sentinel yet" \
+  "0" "$([ -e "$SENTINEL_11" ] && printf 1 || printf 0)"
+assert_eq "fresh wipe phase 1 makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+
+# Phase 2: sys.boot_completed=1
+PHASE2_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_11" \
+  ADB_KEYS_DST="$ADB_DST_11" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=3 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+PHASE2_RC=$?
+assert_eq "fresh wipe phase 2 exits 0" "0" "$PHASE2_RC"
+assert_eq "fresh wipe phase 2 sets development_settings_enabled=1" \
+  "1" "$(cat "$MOCK_SETTINGS_DIR/global_development_settings_enabled")"
+assert_eq "fresh wipe phase 2 sets adb_enabled=1" \
+  "1" "$(cat "$MOCK_SETTINGS_DIR/global_adb_enabled")"
+assert_eq "fresh wipe phase 2 ensures sys.usb.config contains adb (mtp,adb)" \
+  "mtp,adb" "$(cat "$MOCK_PROPS_DIR/sys.usb.config")"
+assert_eq "fresh wipe phase 2 writes sentinel file" \
+  "1" "$([ -f "$SENTINEL_11" ] && printf 1 || printf 0)"
+assert_eq "sentinel file has mode 600" "600" "$(get_mode "$SENTINEL_11")"
+assert_contains "sentinel chown 0:0 invoked before atomic mv" \
+  "$(cat "$MOCK_LOG")" "chown 0:0 $ADB_DIR_11/.deck_adb_usb_init_done.tmp."
+
+# --- Test 12: Simulated second boot with sentinel present (zero setprop/settings calls) ---
+: > "$MOCK_PROP_LOG"
+: > "$MOCK_SETTINGS_LOG"
+# Simulate reboot: transient deck.adb.wipe_recover cleared, operator turned USB back to mtp
+rm -f "$MOCK_PROPS_DIR/deck.adb.wipe_recover"
+printf 'mtp\n' > "$MOCK_PROPS_DIR/persist.sys.usb.config"
+printf 'mtp\n' > "$MOCK_PROPS_DIR/sys.usb.config"
+
+BOOT2_P1_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_11" \
+  ADB_KEYS_DST="$ADB_DST_11" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" "$SRC_KEYS" 2>&1)
+assert_eq "second boot phase 1 exits 0" "0" "$?"
+
+BOOT2_P2_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_11" \
+  ADB_KEYS_DST="$ADB_DST_11" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=3 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+assert_eq "second boot phase 2 exits 0" "0" "$?"
+assert_eq "second boot makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "second boot makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+assert_eq "second boot preserves operator persist.sys.usb.config=mtp" \
+  "mtp" "$(cat "$MOCK_PROPS_DIR/persist.sys.usb.config")"
+
+# Even if --enable-adb-post-boot is re-invoked with deck.adb.wipe_recover=1 while sentinel exists,
+# sentinel idempotency prevents any setprop or settings calls.
+printf '1\n' > "$MOCK_PROPS_DIR/deck.adb.wipe_recover"
+BOOT2_REPEAT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_11" \
+  ADB_KEYS_DST="$ADB_DST_11" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=3 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+assert_eq "sentinel idempotency makes zero setprop calls even if wipe_recover=1" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "sentinel idempotency makes zero settings calls even if wipe_recover=1" "" "$(cat "$MOCK_SETTINGS_LOG")"
+
+# --- Test 13: Retry bounds for Android settings service ---
+# 13a. Settings fails first 2 calls, then succeeds on 3rd attempt
+reset_usb_mocks
+DATA_MISC_13="$TMPDIR_ROOT/case13/misc"
+ADB_DIR_13="$DATA_MISC_13/adb"
+ADB_DST_13="$ADB_DIR_13/adb_keys"
+SENTINEL_13="$ADB_DIR_13/.deck_adb_usb_init_done"
+mkdir -p "$ADB_DIR_13"
+chmod 750 "$ADB_DIR_13"
+printf '%s\n' "$KEY1" > "$ADB_DST_13"
+chmod 640 "$ADB_DST_13"
+printf '1\n' > "$MOCK_PROPS_DIR/deck.adb.wipe_recover"
+printf '2\n' > "$MOCK_SETTINGS_FAIL_COUNT_FILE"
+
+RETRY_OK_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_13" \
+  ADB_KEYS_DST="$ADB_DST_13" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=4 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+assert_eq "settings retry recovery exits 0" "0" "$?"
+assert_eq "settings retry recovery sets adb_enabled=1" "1" "$(cat "$MOCK_SETTINGS_DIR/global_adb_enabled")"
+assert_eq "settings retry recovery writes sentinel" "1" "$([ -f "$SENTINEL_13" ] && printf 1 || printf 0)"
+assert_eq "settings retry recovery sets empty persist.sys.usb.config to adb" \
+  "adb" "$(cat "$MOCK_PROPS_DIR/persist.sys.usb.config")"
+
+# 13b. Settings stays unavailable past ADB_SETTINGS_MAX_RETRIES -> bounded, no sentinel, exits 0
+reset_usb_mocks
+rm -f "$SENTINEL_13"
+printf '1\n' > "$MOCK_PROPS_DIR/deck.adb.wipe_recover"
+printf '99\n' > "$MOCK_SETTINGS_FAIL_COUNT_FILE"
+
+RETRY_EXHAUST_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_13" \
+  ADB_KEYS_DST="$ADB_DST_13" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=3 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+assert_eq "exhausted settings retries still exits 0" "0" "$?"
+assert_eq "exhausted settings retries bounded to 3 attempts" "3" "$(cat "$MOCK_SETTINGS_ATTEMPTS_FILE")"
+assert_eq "exhausted settings retries does not write sentinel" "0" "$([ -e "$SENTINEL_13" ] && printf 1 || printf 0)"
+assert_contains "exhausted settings retries logs refusal" "$RETRY_EXHAUST_OUT" "settings service unavailable after 3 attempts"
+
+# --- Test 14: Fail-closed skip on key trust error or symlinked sentinel ---
+# 14a. Symlinked source -> zero setprop/settings calls, exits 0, logs refusal
+reset_usb_mocks
+DATA_MISC_14A="$TMPDIR_ROOT/case14a/misc"
+mkdir -p "$DATA_MISC_14A"
+FAIL_SRC_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$DATA_MISC_14A/adb" \
+  ADB_KEYS_DST="$DATA_MISC_14A/adb/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" "$SYM_SRC" 2>&1)
+assert_eq "symlink source fail-closed exits 0" "0" "$?"
+assert_contains "symlink source fail-closed logs refusal" "$FAIL_SRC_OUT" "REFUSED ADB key restore"
+assert_eq "symlink source fail-closed makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "symlink source fail-closed makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+
+# 14b. Symlinked target adb_keys -> zero setprop/settings calls, exits 0, logs refusal
+reset_usb_mocks
+DATA_MISC_14B="$TMPDIR_ROOT/case14b/misc"
+ADB_DIR_14B="$DATA_MISC_14B/adb"
+mkdir -p "$ADB_DIR_14B"
+chmod 750 "$ADB_DIR_14B"
+ln -s "$TMPDIR_ROOT/case14b/target_victim" "$ADB_DIR_14B/adb_keys"
+FAIL_TGT_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_14B" \
+  ADB_KEYS_DST="$ADB_DIR_14B/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" "$SRC_KEYS" 2>&1)
+assert_eq "symlink target fail-closed exits 0" "0" "$?"
+assert_contains "symlink target fail-closed logs refusal" "$FAIL_TGT_OUT" "REFUSED ADB key restore"
+assert_eq "symlink target fail-closed makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "symlink target fail-closed makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+
+# 14c. Symlinked sentinel -> refused in both post-fs-data and post-boot, zero setprop/settings
+reset_usb_mocks
+DATA_MISC_14C="$TMPDIR_ROOT/case14c/misc"
+ADB_DIR_14C="$DATA_MISC_14C/adb"
+mkdir -p "$ADB_DIR_14C"
+chmod 750 "$ADB_DIR_14C"
+ln -s "$TMPDIR_ROOT/case14c/sentinel_victim" "$ADB_DIR_14C/.deck_adb_usb_init_done"
+FAIL_SENT_P1=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_14C" \
+  ADB_KEYS_DST="$ADB_DIR_14C/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" "$SRC_KEYS" 2>&1)
+assert_eq "symlink sentinel phase 1 exits 0" "0" "$?"
+assert_contains "symlink sentinel phase 1 logs refusal" "$FAIL_SENT_P1" "sentinel"
+assert_eq "symlink sentinel phase 1 makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+
+printf '1\n' > "$MOCK_PROPS_DIR/deck.adb.wipe_recover"
+FAIL_SENT_P2=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$ADB_DIR_14C" \
+  ADB_KEYS_DST="$ADB_DIR_14C/adb_keys" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_SETTINGS_MAX_RETRIES=3 \
+  ADB_SETTINGS_RETRY_DELAY=0 \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --enable-adb-post-boot 2>&1)
+assert_eq "symlink sentinel phase 2 exits 0" "0" "$?"
+assert_contains "symlink sentinel phase 2 logs refusal" "$FAIL_SENT_P2" "sentinel"
+assert_eq "symlink sentinel phase 2 makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "symlink sentinel phase 2 makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+assert_eq "symlink sentinel victim file not created" "0" "$([ -e "$TMPDIR_ROOT/case14c/sentinel_victim" ] && printf 1 || printf 0)"
+
+# --- Test 15: --no-enable-usb-debug opt-out in restore-adb-keys.sh and patch-boot-adb-keys.sh ---
+reset_usb_mocks
+DATA_MISC_15="$TMPDIR_ROOT/case15/misc"
+mkdir -p "$DATA_MISC_15"
+OPTOUT_OUT=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_DIR="$DATA_MISC_15/adb" \
+  ADB_KEYS_DST="$DATA_MISC_15/adb/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" --no-enable-usb-debug "$SRC_KEYS" 2>&1)
+assert_eq "opt-out --no-enable-usb-debug exits 0" "0" "$?"
+assert_eq "opt-out still restores adb_keys" "$EXPECTED_1" "$(cat "$DATA_MISC_15/adb/adb_keys")"
+assert_eq "opt-out makes zero setprop calls" "" "$(cat "$MOCK_PROP_LOG")"
+assert_eq "opt-out makes zero settings calls" "" "$(cat "$MOCK_SETTINGS_LOG")"
+
+# Verify patch-boot-adb-keys.sh --no-enable-usb-debug injects opt-out init.deck_adb.rc
+CAPTURED_RC="$PKG_DIR/captured_optout_init.rc"
+cat > "$FAKE_MAGISK_DIR/magiskboot_capture" <<EOF
+#!/bin/sh
+set -eu
+cmd="\$1"
+shift
+case "\$cmd" in
+  unpack)
+    cp "\$1" ramdisk.cpio
+    ;;
+  cpio)
+    cpio_file="\$1"
+    shift
+    for op in "\$@"; do
+      set -- \$op
+      case "\$1" in
+        mkdir) printf 'DIR %s %s\n' "\$2" "\$3" >> "\$cpio_file" ;;
+        add)
+          [ -f "\$4" ] || exit 1
+          if [ "\$3" = "overlay.d/init.deck_adb.rc" ]; then
+            cp "\$4" "$CAPTURED_RC"
+          fi
+          printf 'FILE %s %s\n' "\$2" "\$3" >> "\$cpio_file"
+          ;;
+        exists) grep -q " \$2\$" "\$cpio_file" ;;
+        *) exit 1 ;;
+      esac
+    done
+    ;;
+  repack)
+    cp ramdisk.cpio "\$2"
+    ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod 755 "$FAKE_MAGISK_DIR/magiskboot_capture"
+
+OUT_BOOT_OPTOUT="$PKG_DIR/patched-boot-optout.img"
+assert_pass "patch-boot-adb-keys.sh succeeds with --no-enable-usb-debug" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot_capture" \
+    --no-enable-usb-debug \
+    --out "$OUT_BOOT_OPTOUT"
+
+CAPTURED_RC_TEXT=$(cat "$CAPTURED_RC")
+assert_contains "opt-out init.deck_adb.rc passes --no-enable-usb-debug" "$CAPTURED_RC_TEXT" "--no-enable-usb-debug"
+case "$CAPTURED_RC_TEXT" in
+  *sys.boot_completed*)
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: opt-out init.deck_adb.rc should omit sys.boot_completed trigger\n' >&2
+    ;;
+  *)
+    PASS=$((PASS + 1))
+    printf 'PASS: opt-out init.deck_adb.rc omits sys.boot_completed trigger\n'
+    ;;
+esac
+
 PATH="$ORIG_PATH"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

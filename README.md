@@ -179,12 +179,21 @@ Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_z
 > [`docs/reconstruction.md`](docs/reconstruction.md#modem-partition-reflash-trap-a506_zap-gpu-firmware--pil).
 
 > **Surviving `/data` wipes.** Everything above lives on `/data` and vanishes on a wipe, along with
-> `/data/misc/adb/adb_keys`. To keep unattended USB ADB working on the first boot after a wipe,
-> bundle your local `~/.android/adbkey.pub` into the boot image `overlay.d` ramdisk with
+> `/data/misc/adb/adb_keys`, persistent USB properties, and global USB debugging settings. To keep
+> unattended USB ADB working on the first boot after a wipe, bundle your local
+> `~/.android/adbkey.pub` into the boot image `overlay.d` ramdisk with
 > `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
 > During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
-> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts; if both `adb_keys`
+> and the one-shot sentinel `/data/misc/adb/.deck_adb_usb_init_done` were absent, it merges `adb`
+> into `persist.sys.usb.config` (preserving existing functions such as `mtp`) and arms
+> `deck.adb.wipe_recover=1`. Once `sys.boot_completed=1` fires, the hook sets
+> `development_settings_enabled=1` and `adb_enabled=1` via `settings`, confirms `adb` in
+> `sys.usb.config`, and writes the root-owned `0600` sentinel so manual USB settings stay under
+> operator control on every subsequent boot (`ro.adb.secure=1` remains intact). Pass
+> `--no-enable-usb-debug` to `boot/patch-boot-adb-keys.sh` to restore keys only without automatic
+> USB debugging enablement.
 
 ### 4 — Reboot. Walk away.
 

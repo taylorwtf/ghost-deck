@@ -9,7 +9,8 @@
 #     --keys ~/.android/adbkey.pub \
 #     [--out new-boot-adb.img] \
 #     [--magisk-dir /path/to/magisk-v27-tools] \
-#     [--magiskboot /path/to/magiskboot]
+#     [--magiskboot /path/to/magiskboot] \
+#     [--no-enable-usb-debug]
 
 set -eu
 
@@ -22,6 +23,7 @@ KEYS_FILE=""
 OUT_IMG="new-boot-adb.img"
 MAGISK_DIR=""
 MAGISKBOOT=""
+ENABLE_USB_DEBUG=1
 
 usage() {
   cat >&2 <<'EOF'
@@ -36,6 +38,8 @@ Options:
                         present, runs offline Magisk patching before injecting overlay.d keys.
   --magiskboot <path>   Explicit path to magiskboot binary (default: <magisk-dir>/magiskboot
                         or magiskboot on PATH)
+  --no-enable-usb-debug Opt out of automatic post-wipe USB debugging enablement while
+                        keeping post-fs-data ADB key restoration active
   -h, --help            Show this help message
 EOF
 }
@@ -116,6 +120,10 @@ while [ $# -gt 0 ]; do
       MAGISKBOOT="$2"
       shift 2
       ;;
+    --no-enable-usb-debug)
+      ENABLE_USB_DEBUG=0
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -160,6 +168,22 @@ trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 STAGED_KEYS="$WORK_DIR/deck_adb_keys"
 validate_public_keys_file "$KEYS_FILE_ABS" "$STAGED_KEYS"
 
+RC_TO_INJECT="$RC_SRC"
+if [ "$ENABLE_USB_DEBUG" -eq 0 ]; then
+  RC_TO_INJECT="$WORK_DIR/init.deck_adb.rc"
+  cat > "$RC_TO_INJECT" <<'EOF'
+# Magisk overlay.d init trigger: restore baked operator ADB public keys during
+# post-fs-data only (--no-enable-usb-debug opt-out).
+#
+# Injected into boot.img ramdisk at overlay.d/init.deck_adb.rc by
+# boot/patch-boot-adb-keys.sh. Magiskinit substitutes ${MAGISKTMP} at boot.
+
+on post-fs-data
+    exec u:r:magisk:s0 0 0 -- /system/bin/sh ${MAGISKTMP}/restore-adb-keys.sh --no-enable-usb-debug ${MAGISKTMP}/deck_adb_keys
+EOF
+  chmod 0644 "$RC_TO_INJECT"
+fi
+
 BASE_IMG="$BOOT_IMG_ABS"
 MAGISK_PATCHED=0
 
@@ -192,7 +216,7 @@ mkdir -p "$UNPACK_DIR"
   "$MAGISKBOOT_ABS" cpio ramdisk.cpio \
     "mkdir 0750 overlay.d" \
     "mkdir 0750 overlay.d/sbin" \
-    "add 0644 overlay.d/init.deck_adb.rc $RC_SRC" \
+    "add 0644 overlay.d/init.deck_adb.rc $RC_TO_INJECT" \
     "add 0750 overlay.d/sbin/restore-adb-keys.sh $RESTORE_SRC" \
     "add 0600 overlay.d/sbin/deck_adb_keys $STAGED_KEYS"
 
