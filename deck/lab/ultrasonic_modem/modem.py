@@ -1,0 +1,1376 @@
+#!/usr/bin/python3
+"""Stage 2: Half-duplex non-coherent BFSK and 4-FSK ultrasonic packet modem.
+
+Features:
+- Pure Python 3 standard library DSP (zero external dependencies, zero network calls).
+- Non-coherent BFSK (1 bit/symbol) and 4-FSK (2 bits/symbol) targeting configurable
+  carriers in the 18.5-21.5 kHz band (defaulting to Stage 1 sweep recommendations).
+- Packet framing: Barker-13 synchronization preamble, 4-byte protected header
+  (magic, version/flags, length, CRC-8), payload bytes, Hamming(7,4) or repetition-3
+  FEC with block interleaving, and CRC-16-CCITT end-to-end verification.
+- Half-duplex hardware TX (tinyplay) and RX (bounded 1.0-2.0 s tinycap) gated by
+  ``DECK_LAB_ULTRASONIC_MODEM=1``, ``LabInstanceLock``, and non-blocking
+  ``/root/deck/alsa_pcm0c8.lock`` coordination with ``deck/talk_ptt.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from deck.lab import acoustic_probe
+    from deck.lab.runtime import (
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+    from deck.lab.ultrasonic_modem import (
+        ALSA_LOCK,
+        DEFAULT_EVENTS_JSONL_PATH,
+        DEFAULT_LOCK_FILE,
+        DEFAULT_STORAGE_CAP_BYTES,
+        DEFAULT_SWEEP_REPORT_PATH,
+        DEFAULT_WINDOW_S,
+        ENV_OPT_IN,
+        MAX_WINDOW_S,
+        MIN_WINDOW_S,
+        MODULE_NAME,
+        STANDBY,
+        STANDBY_ALSA_BUSY,
+        STANDBY_NO_BINARY,
+        STANDBY_OPT_IN_REQUIRED,
+        STANDBY_UNSUPPORTED_RATE,
+        TINYCAP,
+        TINYPLAY,
+        UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        is_opt_in_enabled,
+        standby_report,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    _lab_dir = os.path.dirname(_pkg_dir)
+    _repo_root = os.path.dirname(os.path.dirname(_lab_dir))
+    for _p in (_repo_root, _lab_dir):
+        if _p not in sys.path:
+            sys.path.append(_p)
+    from deck.lab import acoustic_probe  # type: ignore
+    from deck.lab.runtime import (  # type: ignore
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+    from deck.lab.ultrasonic_modem import (  # type: ignore
+        ALSA_LOCK,
+        DEFAULT_EVENTS_JSONL_PATH,
+        DEFAULT_LOCK_FILE,
+        DEFAULT_STORAGE_CAP_BYTES,
+        DEFAULT_SWEEP_REPORT_PATH,
+        DEFAULT_WINDOW_S,
+        ENV_OPT_IN,
+        MAX_WINDOW_S,
+        MIN_WINDOW_S,
+        MODULE_NAME,
+        STANDBY,
+        STANDBY_ALSA_BUSY,
+        STANDBY_NO_BINARY,
+        STANDBY_OPT_IN_REQUIRED,
+        STANDBY_UNSUPPORTED_RATE,
+        TINYCAP,
+        TINYPLAY,
+        UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        is_opt_in_enabled,
+        standby_report,
+    )
+
+PASSBAND_MIN_HZ = 18500.0
+PASSBAND_MAX_HZ = 21500.0
+DEFAULT_SAMPLE_RATE = 48000
+DEFAULT_BFSK_CARRIERS: Tuple[float, ...] = (19000.0, 20000.0)
+DEFAULT_4FSK_CARRIERS: Tuple[float, ...] = (19000.0, 19500.0, 20000.0, 20500.0)
+DEFAULT_AMPLITUDE = 0.5
+
+BARKER_13: Tuple[int, ...] = (1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1)
+
+FRAME_MAGIC = 0xA5
+FRAME_VERSION = 1
+HEADER_BYTES = 4
+MAX_PAYLOAD_BYTES = 255
+
+MOD_BFSK = "bfsk"
+MOD_4FSK = "4fsk"
+FEC_HAMMING74 = "hamming74"
+FEC_REP3 = "rep3"
+
+_MOD_TO_ID = {MOD_BFSK: 0, MOD_4FSK: 1}
+_ID_TO_MOD = {0: MOD_BFSK, 1: MOD_4FSK}
+_FEC_TO_ID = {FEC_HAMMING74: 0, FEC_REP3: 1}
+_ID_TO_FEC = {0: FEC_HAMMING74, 1: FEC_REP3}
+
+
+# ---------------------------------------------------------------------------
+# Checksums (CRC-16-CCITT and CRC-8)
+# ---------------------------------------------------------------------------
+
+
+def crc16_ccitt(data: bytes) -> int:
+    """Compute standard CRC-16-CCITT (poly=0x1021, init=0xFFFF, no final XOR)."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def crc8(data: bytes) -> int:
+    """Compute 8-bit CRC (poly=0x07, init=0x00) for header validation."""
+    crc = 0x00
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x80:
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            else:
+                crc = (crc << 1) & 0xFF
+    return crc
+
+
+# ---------------------------------------------------------------------------
+# Bit utilities, FEC (Hamming(7,4) and Repetition-3), and Block Interleaving
+# ---------------------------------------------------------------------------
+
+
+def bytes_to_bits(data: bytes) -> List[int]:
+    bits: List[int] = []
+    for byte in data:
+        for shift in range(7, -1, -1):
+            bits.append((byte >> shift) & 1)
+    return bits
+
+
+def bits_to_bytes(bits: Sequence[int]) -> bytes:
+    out = bytearray()
+    n = len(bits) - (len(bits) % 8)
+    for i in range(0, n, 8):
+        val = 0
+        for j in range(8):
+            val = (val << 1) | (bits[i + j] & 1)
+        out.append(val)
+    return bytes(out)
+
+
+def hamming74_encode(data: bytes) -> List[int]:
+    """Encode bytes using systematic Hamming(7,4) (codeword: p1,p2,d1,p3,d2,d3,d4)."""
+    coded: List[int] = []
+    for byte in data:
+        for shift in (4, 0):
+            nib = (byte >> shift) & 0x0F
+            d1 = (nib >> 3) & 1
+            d2 = (nib >> 2) & 1
+            d3 = (nib >> 1) & 1
+            d4 = nib & 1
+            p1 = d1 ^ d2 ^ d4
+            p2 = d1 ^ d3 ^ d4
+            p3 = d2 ^ d3 ^ d4
+            coded.extend((p1, p2, d1, p3, d2, d3, d4))
+    return coded
+
+
+def hamming74_decode(bits: Sequence[int]) -> Tuple[bytes, int]:
+    """Decode Hamming(7,4) bit stream. Returns (decoded_bytes, corrected_bit_count)."""
+    n_cw = len(bits) // 7
+    data_bits: List[int] = []
+    corrected = 0
+    for i in range(n_cw):
+        cw = [bits[i * 7 + j] & 1 for j in range(7)]
+        s1 = cw[0] ^ cw[2] ^ cw[4] ^ cw[6]
+        s2 = cw[1] ^ cw[2] ^ cw[5] ^ cw[6]
+        s3 = cw[3] ^ cw[4] ^ cw[5] ^ cw[6]
+        syndrome = s1 | (s2 << 1) | (s3 << 2)
+        if syndrome != 0:
+            cw[syndrome - 1] ^= 1
+            corrected += 1
+        data_bits.extend((cw[2], cw[4], cw[5], cw[6]))
+    return bits_to_bytes(data_bits), corrected
+
+
+def rep3_encode(data: bytes) -> List[int]:
+    """Encode bytes using repetition-3 FEC (each bit repeated 3x)."""
+    coded: List[int] = []
+    for b in bytes_to_bits(data):
+        coded.extend((b, b, b))
+    return coded
+
+
+def rep3_decode(bits: Sequence[int]) -> Tuple[bytes, int]:
+    """Decode repetition-3 bit stream via majority vote. Returns (bytes, corrected_bits)."""
+    n_triplets = len(bits) // 3
+    data_bits: List[int] = []
+    corrected = 0
+    for i in range(n_triplets):
+        s = (bits[i * 3] & 1) + (bits[i * 3 + 1] & 1) + (bits[i * 3 + 2] & 1)
+        if s in (1, 2):
+            corrected += 1
+        data_bits.append(1 if s >= 2 else 0)
+    return bits_to_bytes(data_bits), corrected
+
+
+def fec_encode(data: bytes, fec: str = FEC_HAMMING74) -> List[int]:
+    if fec == FEC_HAMMING74:
+        return hamming74_encode(data)
+    if fec == FEC_REP3:
+        return rep3_encode(data)
+    raise ValueError(f"Unsupported FEC scheme: {fec!r}")
+
+
+def fec_decode(bits: Sequence[int], fec: str = FEC_HAMMING74) -> Tuple[bytes, int]:
+    if fec == FEC_HAMMING74:
+        return hamming74_decode(bits)
+    if fec == FEC_REP3:
+        return rep3_decode(bits)
+    raise ValueError(f"Unsupported FEC scheme: {fec!r}")
+
+
+def _codeword_len(fec: str) -> int:
+    return 7 if fec == FEC_HAMMING74 else 3
+
+
+def interleave_bits(bits: Sequence[int], cols: int) -> List[int]:
+    """Deterministic block interleaver (rows x cols -> read column-major)."""
+    if cols <= 1 or len(bits) <= cols or len(bits) % cols != 0:
+        return list(bits)
+    rows = len(bits) // cols
+    out: List[int] = []
+    for c in range(cols):
+        for r in range(rows):
+            out.append(bits[r * cols + c])
+    return out
+
+
+def deinterleave_bits(bits: Sequence[int], cols: int) -> List[int]:
+    """Inverse of ``interleave_bits``."""
+    if cols <= 1 or len(bits) <= cols or len(bits) % cols != 0:
+        return list(bits)
+    rows = len(bits) // cols
+    out = [0] * len(bits)
+    idx = 0
+    for c in range(cols):
+        for r in range(rows):
+            out[r * cols + c] = bits[idx]
+            idx += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Framing
+# ---------------------------------------------------------------------------
+
+
+def build_frame_bits(
+    payload: bytes,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+) -> Tuple[List[int], bytes]:
+    """Build FEC-encoded, interleaved header + body bit stream (excluding preamble).
+
+    Returns (coded_bits, raw_header_plus_payload_plus_crc16).
+    """
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(f"Payload too large ({len(payload)} > {MAX_PAYLOAD_BYTES} bytes)")
+    if modulation not in _MOD_TO_ID:
+        raise ValueError(f"Unsupported modulation: {modulation!r}")
+    if fec not in _FEC_TO_ID:
+        raise ValueError(f"Unsupported FEC: {fec!r}")
+
+    flags = (FRAME_VERSION << 4) | (_FEC_TO_ID[fec] << 2) | _MOD_TO_ID[modulation]
+    hdr_prefix = bytes((FRAME_MAGIC, flags, len(payload)))
+    header = hdr_prefix + bytes((crc8(hdr_prefix),))
+    crc_val = crc16_ccitt(header + payload)
+    body = payload + struct.pack(">H", crc_val)
+
+    cw = _codeword_len(fec)
+    header_coded = fec_encode(header, fec=fec)
+    body_coded = interleave_bits(fec_encode(body, fec=fec), cw)
+    return header_coded + body_coded, header + body
+
+
+def measure_ber(expected: bytes, received: bytes) -> Dict[str, Any]:
+    """Compute bit errors and BER between expected and received byte payloads."""
+    exp_bits = bytes_to_bits(expected)
+    rx_bits = bytes_to_bits(received)
+    total = max(len(exp_bits), len(rx_bits))
+    if total == 0:
+        return {"bit_errors": 0, "total_bits": 0, "ber": 0.0}
+    min_len = min(len(exp_bits), len(rx_bits))
+    errors = sum(1 for i in range(min_len) if exp_bits[i] != rx_bits[i])
+    errors += abs(len(exp_bits) - len(rx_bits))
+    return {
+        "bit_errors": errors,
+        "total_bits": total,
+        "ber": errors / float(total),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Carrier validation & Stage 1 report loading
+# ---------------------------------------------------------------------------
+
+
+def validate_carriers(
+    carriers_hz: Sequence[float],
+    *,
+    modulation: str = MOD_BFSK,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> Tuple[float, ...]:
+    """Validate and sort carrier frequencies for BFSK (2) or 4-FSK (4)."""
+    expected_n = 2 if modulation == MOD_BFSK else 4 if modulation == MOD_4FSK else 0
+    if expected_n == 0:
+        raise ValueError(f"Unsupported modulation: {modulation!r}")
+    sorted_c = tuple(sorted(float(f) for f in carriers_hz))
+    if len(sorted_c) != expected_n:
+        raise ValueError(
+            f"{modulation} requires {expected_n} carriers, got {len(sorted_c)}"
+        )
+    nyquist = sample_rate / 2.0
+    for f in sorted_c:
+        if f < PASSBAND_MIN_HZ or f > PASSBAND_MAX_HZ:
+            raise ValueError(
+                f"Carrier {f} Hz outside ultrasonic passband [{PASSBAND_MIN_HZ}, {PASSBAND_MAX_HZ}] Hz"
+            )
+        if f >= nyquist - 500.0:
+            raise ValueError(f"Carrier {f} Hz too close to Nyquist ({nyquist} Hz)")
+    for i in range(len(sorted_c) - 1):
+        if sorted_c[i + 1] - sorted_c[i] < 250.0:
+            raise ValueError(f"Carriers too close: {sorted_c[i]} and {sorted_c[i + 1]} Hz")
+    return sorted_c
+
+
+def load_carriers_from_sweep_report(
+    report_path: Optional[str] = None,
+    *,
+    modulation: str = MOD_BFSK,
+) -> Tuple[float, ...]:
+    """Load highest-SNR passband carriers from a Stage 1 sweep JSON report if usable."""
+    defaults = DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS
+    path = report_path or DEFAULT_SWEEP_REPORT_PATH
+    if not path or not os.path.isfile(path):
+        return defaults
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        passband = data.get("passband") or {}
+        if not passband.get("usable"):
+            return defaults
+        key = "recommended_bfsk_hz" if modulation == MOD_BFSK else "recommended_4fsk_hz"
+        rec = passband.get(key) or []
+        return validate_carriers(rec, modulation=modulation)
+    except Exception:
+        return defaults
+
+
+def default_samples_per_symbol(
+    carriers_hz: Sequence[float],
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+) -> int:
+    """Choose symbol length putting the Hann-window first spectral null on adjacent carriers."""
+    sorted_c = sorted(float(f) for f in carriers_hz)
+    min_spacing = min(sorted_c[i + 1] - sorted_c[i] for i in range(len(sorted_c) - 1))
+    # Hann window first null is at 2 * fs / N -> N = 2 * fs / min_spacing
+    n = int(round(2.0 * float(sample_rate) / float(min_spacing)))
+    # Align to multiple of 4 for clean quarter-symbol coarse search
+    n = max(64, (n // 4) * 4)
+    return n
+
+
+# ---------------------------------------------------------------------------
+# Non-Coherent BFSK / 4-FSK Modulator
+# ---------------------------------------------------------------------------
+
+
+def _bits_to_symbols(bits: Sequence[int], bits_per_symbol: int) -> List[int]:
+    if bits_per_symbol == 1:
+        return [b & 1 for b in bits]
+    symbols: List[int] = []
+    padded = list(bits)
+    rem = len(padded) % bits_per_symbol
+    if rem:
+        padded.extend([0] * (bits_per_symbol - rem))
+    for i in range(0, len(padded), bits_per_symbol):
+        val = 0
+        for j in range(bits_per_symbol):
+            val = (val << 1) | (padded[i + j] & 1)
+        symbols.append(val)
+    return symbols
+
+
+def _symbols_to_bits(symbols: Sequence[int], bits_per_symbol: int) -> List[int]:
+    if bits_per_symbol == 1:
+        return [s & 1 for s in symbols]
+    bits: List[int] = []
+    for s in symbols:
+        for shift in range(bits_per_symbol - 1, -1, -1):
+            bits.append((s >> shift) & 1)
+    return bits
+
+
+def modulate_packet(
+    payload: bytes,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    samples_per_symbol: Optional[int] = None,
+    amplitude: float = DEFAULT_AMPLITUDE,
+    lead_silence_s: float = 0.02,
+    tail_silence_s: float = 0.02,
+) -> Dict[str, Any]:
+    """Modulate payload bytes into normalized float PCM samples [-1.0, 1.0]."""
+    raw_carriers = (
+        carriers_hz
+        if carriers_hz is not None
+        else (DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS)
+    )
+    carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
+    bps = 1 if modulation == MOD_BFSK else 2
+    n_sym = (
+        int(samples_per_symbol)
+        if samples_per_symbol is not None
+        else default_samples_per_symbol(carriers, sample_rate)
+    )
+    amp = max(0.05, min(0.95, float(amplitude)))
+
+    coded_bits, _raw_frame = build_frame_bits(payload, modulation=modulation, fec=fec)
+    data_symbols = _bits_to_symbols(coded_bits, bps)
+
+    # Map Barker-13 preamble chips to lowest (-1) and highest (+1) carriers
+    preamble_freqs = [carriers[-1] if chip > 0 else carriers[0] for chip in BARKER_13]
+    data_freqs = [carriers[sym] for sym in data_symbols]
+    all_freqs = preamble_freqs + data_freqs
+
+    # Raised-cosine edge taper (10% on each side) to prevent click/splatter
+    ramp = max(2, n_sym // 10)
+    env = [1.0] * n_sym
+    for i in range(ramp):
+        w = 0.5 * (1.0 - math.cos(math.pi * (i + 1) / float(ramp + 1)))
+        env[i] = w
+        env[n_sym - 1 - i] = w
+
+    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
+    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+
+    samples: List[float] = [0.0] * lead_n
+    phase = 0.0
+    two_pi_over_fs = 2.0 * math.pi / float(sample_rate)
+    for freq in all_freqs:
+        step = two_pi_over_fs * freq
+        for i in range(n_sym):
+            samples.append(amp * env[i] * math.sin(phase))
+            phase += step
+            if phase >= 2.0 * math.pi:
+                phase -= 2.0 * math.pi
+    samples.extend([0.0] * tail_n)
+
+    return {
+        "samples": samples,
+        "sample_rate": int(sample_rate),
+        "modulation": modulation,
+        "fec": fec,
+        "carriers_hz": list(carriers),
+        "samples_per_symbol": n_sym,
+        "symbol_rate_hz": round(float(sample_rate) / float(n_sym), 2),
+        "total_symbols": len(all_freqs),
+        "duration_s": round(len(samples) / float(sample_rate), 4),
+        "payload_len": len(payload),
+    }
+
+
+def write_pcm16_wav(wav_path: str, samples: Sequence[float], sample_rate: int) -> str:
+    """Write normalized float samples [-1.0, 1.0] to a mono 16-bit PCM WAV file."""
+    ints = [
+        int(round(max(-1.0, min(1.0, s)) * 32767.0))
+        for s in samples
+    ]
+    with wave.open(wav_path, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(struct.pack("<%dh" % len(ints), *ints))
+    return wav_path
+
+
+# ---------------------------------------------------------------------------
+# Non-Coherent BFSK / 4-FSK Demodulator (Barker-13 Sync + CFO Estimation)
+# ---------------------------------------------------------------------------
+
+
+def _hann_window(length: int) -> List[float]:
+    if length <= 1:
+        return [1.0]
+    denom = float(length - 1)
+    return [0.5 * (1.0 - math.cos(2.0 * math.pi * i / denom)) for i in range(length)]
+
+
+def _goertzel_power(
+    samples: Sequence[float],
+    start: int,
+    length: int,
+    freq_hz: float,
+    sample_rate: float,
+    window: Sequence[float],
+) -> float:
+    """Compute windowed Goertzel magnitude-squared power at ``freq_hz``."""
+    omega = 2.0 * math.pi * freq_hz / sample_rate
+    coeff = 2.0 * math.cos(omega)
+    s1 = 0.0
+    s2 = 0.0
+    for i in range(length):
+        s0 = samples[start + i] * window[i] + coeff * s1 - s2
+        s2 = s1
+        s1 = s0
+    power = s1 * s1 + s2 * s2 - coeff * s1 * s2
+    return power if power > 0.0 else 0.0
+
+
+def _barker_score_at(
+    samples: Sequence[float],
+    pos: int,
+    n_sym: int,
+    f_lo: float,
+    f_hi: float,
+    sample_rate: float,
+    window: Sequence[float],
+) -> Tuple[float, float]:
+    """Return (barker_correlation in [-1, 1], total_matched_power) at sample ``pos``."""
+    if pos < 0 or pos + len(BARKER_13) * n_sym > len(samples):
+        return -1.0, 0.0
+    eps = 1e-12
+    corr_sum = 0.0
+    matched_energy = 0.0
+    for idx, chip in enumerate(BARKER_13):
+        st = pos + idx * n_sym
+        p_hi = _goertzel_power(samples, st, n_sym, f_hi, sample_rate, window)
+        p_lo = _goertzel_power(samples, st, n_sym, f_lo, sample_rate, window)
+        corr_sum += chip * ((p_hi - p_lo) / (p_hi + p_lo + eps))
+        matched_energy += p_hi if chip > 0 else p_lo
+    return corr_sum / float(len(BARKER_13)), matched_energy
+
+
+def _estimate_cfo_hz(
+    samples: Sequence[float],
+    pos: int,
+    n_sym: int,
+    f_lo: float,
+    f_hi: float,
+    sample_rate: float,
+    window: Sequence[float],
+    max_cfo_hz: float = 120.0,
+) -> float:
+    """Estimate carrier frequency offset (Hz) by maximizing matched preamble tone energy."""
+    best_df = 0.0
+    best_energy = -1.0
+    # Coarse grid: 15 Hz steps
+    step_coarse = 15.0
+    df = -max_cfo_hz
+    while df <= max_cfo_hz + 1e-6:
+        _corr, energy = _barker_score_at(
+            samples, pos, n_sym, f_lo + df, f_hi + df, sample_rate, window
+        )
+        if energy > best_energy:
+            best_energy = energy
+            best_df = df
+        df += step_coarse
+
+    # Fine grid: 3 Hz steps around coarse optimum
+    fine_best_df = best_df
+    fine_best_energy = best_energy
+    for k in range(-4, 5):
+        cand = best_df + k * 3.0
+        _corr, energy = _barker_score_at(
+            samples, pos, n_sym, f_lo + cand, f_hi + cand, sample_rate, window
+        )
+        if energy > fine_best_energy:
+            fine_best_energy = energy
+            fine_best_df = cand
+    return round(fine_best_df, 2)
+
+
+def _find_preamble_candidates(
+    samples: Sequence[float],
+    n_sym: int,
+    f_lo: float,
+    f_hi: float,
+    sample_rate: float,
+    window: Sequence[float],
+    min_corr: float = 0.45,
+    max_candidates: int = 5,
+) -> List[Tuple[int, float]]:
+    """Fast quarter-symbol sliding Barker-13 correlation returning top (pos, corr) peaks."""
+    n_total = len(samples)
+    pre_len = len(BARKER_13) * n_sym
+    if n_total < pre_len:
+        return []
+
+    stride_div = 4
+    step = max(1, n_sym // stride_div)
+    actual_stride = max(1, int(round(n_sym / float(step))))
+    n_steps = (n_total - n_sym) // step + 1
+    if n_steps < (len(BARKER_13) - 1) * actual_stride + 1:
+        return []
+
+    eps = 1e-12
+    chip_scores = [0.0] * n_steps
+    chip_energies = [0.0] * n_steps
+    for k in range(n_steps):
+        st = k * step
+        p_hi = _goertzel_power(samples, st, n_sym, f_hi, sample_rate, window)
+        p_lo = _goertzel_power(samples, st, n_sym, f_lo, sample_rate, window)
+        tot = p_hi + p_lo
+        chip_energies[k] = tot
+        chip_scores[k] = (p_hi - p_lo) / (tot + eps)
+
+    max_e = max(chip_energies) if chip_energies else 0.0
+    if max_e <= 1e-9:
+        return []
+    energy_gate = max_e * 0.02
+
+    limit = n_steps - (len(BARKER_13) - 1) * actual_stride
+    inv_len = 1.0 / float(len(BARKER_13))
+    raw_peaks: List[Tuple[float, int]] = []
+    for k in range(limit):
+        # Skip silence windows
+        e_sum = 0.0
+        c_sum = 0.0
+        for idx, chip in enumerate(BARKER_13):
+            j = k + idx * actual_stride
+            e_sum += chip_energies[j]
+            c_sum += chip * chip_scores[j]
+        if e_sum < energy_gate:
+            continue
+        corr = c_sum * inv_len
+        if corr >= min_corr:
+            raw_peaks.append((corr, k * step))
+
+    if not raw_peaks:
+        return []
+
+    # Non-maximum suppression within +/- n_sym
+    raw_peaks.sort(key=lambda x: x[0], reverse=True)
+    selected: List[Tuple[int, float]] = []
+    for corr, pos in raw_peaks:
+        if all(abs(pos - p) > n_sym * 2 for p, _ in selected):
+            # Fine-tune timing around coarse peak
+            best_pos = pos
+            best_corr = corr
+            for delta in range(-step, step + 1, max(1, step // 4)):
+                c2, _e2 = _barker_score_at(
+                    samples, pos + delta, n_sym, f_lo, f_hi, sample_rate, window
+                )
+                if c2 > best_corr:
+                    best_corr = c2
+                    best_pos = pos + delta
+            for delta in range(-max(1, step // 4), max(1, step // 4) + 1):
+                c2, _e2 = _barker_score_at(
+                    samples, best_pos + delta, n_sym, f_lo, f_hi, sample_rate, window
+                )
+                if c2 > best_corr:
+                    best_corr = c2
+                    best_pos = best_pos + delta
+            selected.append((best_pos, best_corr))
+            if len(selected) >= max_candidates:
+                break
+    return selected
+
+
+def demodulate_samples(
+    samples: Sequence[float],
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    samples_per_symbol: Optional[int] = None,
+    max_cfo_hz: float = 120.0,
+) -> Dict[str, Any]:
+    """Demodulate a framed ultrasonic FSK packet from normalized PCM float samples.
+
+    Emits ``payload`` (bytes) ONLY when header validation and CRC-16-CCITT pass.
+    """
+    raw_carriers = (
+        carriers_hz
+        if carriers_hz is not None
+        else (DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS)
+    )
+    carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
+    bps = 1 if modulation == MOD_BFSK else 2
+    n_sym = (
+        int(samples_per_symbol)
+        if samples_per_symbol is not None
+        else default_samples_per_symbol(carriers, sample_rate)
+    )
+    window = _hann_window(n_sym)
+    fs = float(sample_rate)
+
+    candidates = _find_preamble_candidates(
+        samples, n_sym, carriers[0], carriers[-1], fs, window
+    )
+    if not candidates:
+        return {
+            "decoded": False,
+            "crc_ok": False,
+            "reason": "NO_PREAMBLE_SYNC",
+            "payload": None,
+            "payload_len": 0,
+            "corrected_bits": 0,
+            "cfo_hz": None,
+            "preamble_corr": 0.0,
+            "modulation": modulation,
+            "fec": fec,
+        }
+
+    _FAIL_RANK = {
+        "TRUNCATED_HEADER": 1,
+        "HEADER_MAGIC_MISMATCH": 2,
+        "HEADER_CRC_FAILED": 3,
+        "HEADER_FLAGS_MISMATCH": 4,
+        "TRUNCATED_BODY": 5,
+        "CRC16_MISMATCH": 6,
+    }
+
+    last_failure: Dict[str, Any] = {
+        "decoded": False,
+        "crc_ok": False,
+        "reason": "HEADER_CRC_FAILED",
+        "payload": None,
+        "payload_len": 0,
+        "corrected_bits": 0,
+        "cfo_hz": None,
+        "preamble_corr": round(candidates[0][1], 4),
+        "modulation": modulation,
+        "fec": fec,
+    }
+    best_fail_rank = 0
+
+    def _record_failure(reason: str, cfo: Optional[float], corr: float, corrected: int = 0) -> None:
+        nonlocal last_failure, best_fail_rank
+        rank = _FAIL_RANK.get(reason, 0)
+        if rank >= best_fail_rank:
+            best_fail_rank = rank
+            last_failure = {
+                "decoded": False,
+                "crc_ok": False,
+                "reason": reason,
+                "payload": None,
+                "payload_len": 0,
+                "corrected_bits": corrected,
+                "cfo_hz": cfo,
+                "preamble_corr": round(corr, 4),
+                "modulation": modulation,
+                "fec": fec,
+            }
+
+    def _demod_symbols(start_idx: int, count: int, carrier_freqs: Sequence[float]) -> List[int]:
+        out_syms: List[int] = []
+        for k in range(count):
+            st = start_idx + k * n_sym
+            best_i = 0
+            best_p = -1.0
+            for c_idx, f_hz in enumerate(carrier_freqs):
+                p = _goertzel_power(samples, st, n_sym, f_hz, fs, window)
+                if p > best_p:
+                    best_p = p
+                    best_i = c_idx
+            out_syms.append(best_i)
+        return out_syms
+
+    cw_len = _codeword_len(fec)
+    hdr_coded_bits = HEADER_BYTES * (14 if fec == FEC_HAMMING74 else 24)
+    hdr_symbols = (hdr_coded_bits + bps - 1) // bps
+
+    for pos, pre_corr in candidates:
+        cfo_hz = _estimate_cfo_hz(
+            samples, pos, n_sym, carriers[0], carriers[-1], fs, window, max_cfo_hz=max_cfo_hz
+        )
+        shifted = [f + cfo_hz for f in carriers]
+        data_start = pos + len(BARKER_13) * n_sym
+
+        if data_start + hdr_symbols * n_sym > len(samples):
+            _record_failure("TRUNCATED_HEADER", cfo_hz, pre_corr)
+            continue
+
+        hdr_syms = _demod_symbols(data_start, hdr_symbols, shifted)
+        hdr_bits = _symbols_to_bits(hdr_syms, bps)[:hdr_coded_bits]
+        hdr_bytes, hdr_corr = fec_decode(hdr_bits, fec=fec)
+
+        if len(hdr_bytes) != HEADER_BYTES or hdr_bytes[0] != FRAME_MAGIC:
+            _record_failure("HEADER_MAGIC_MISMATCH", cfo_hz, pre_corr)
+            continue
+
+        if crc8(hdr_bytes[:3]) != hdr_bytes[3]:
+            _record_failure("HEADER_CRC_FAILED", cfo_hz, pre_corr)
+            continue
+
+        flags = hdr_bytes[1]
+        version = (flags >> 4) & 0x0F
+        hdr_fec = _ID_TO_FEC.get((flags >> 2) & 0x03)
+        hdr_mod = _ID_TO_MOD.get(flags & 0x03)
+        payload_len = hdr_bytes[2]
+        if version != FRAME_VERSION or hdr_fec != fec or hdr_mod != modulation:
+            _record_failure("HEADER_FLAGS_MISMATCH", cfo_hz, pre_corr)
+            continue
+
+        body_bytes_len = payload_len + 2  # payload + CRC-16
+        body_coded_bits = body_bytes_len * (14 if fec == FEC_HAMMING74 else 24)
+        body_symbols = (body_coded_bits + bps - 1) // bps
+        body_start = data_start + hdr_symbols * n_sym
+
+        if body_start + body_symbols * n_sym > len(samples):
+            _record_failure("TRUNCATED_BODY", cfo_hz, pre_corr, hdr_corr)
+            continue
+
+        body_syms = _demod_symbols(body_start, body_symbols, shifted)
+        body_bits_interleaved = _symbols_to_bits(body_syms, bps)[:body_coded_bits]
+        body_bits = deinterleave_bits(body_bits_interleaved, cw_len)
+        body_bytes, body_corr = fec_decode(body_bits, fec=fec)
+
+        rx_payload = body_bytes[:payload_len]
+        rx_crc = struct.unpack(">H", body_bytes[payload_len : payload_len + 2])[0]
+        calc_crc = crc16_ccitt(hdr_bytes + rx_payload)
+
+        if rx_crc != calc_crc:
+            _record_failure("CRC16_MISMATCH", cfo_hz, pre_corr, hdr_corr + body_corr)
+            continue
+
+        return {
+            "decoded": True,
+            "crc_ok": True,
+            "reason": "OK",
+            "payload": rx_payload,
+            "payload_hex": rx_payload.hex(),
+            "payload_len": len(rx_payload),
+            "corrected_bits": hdr_corr + body_corr,
+            "cfo_hz": cfo_hz,
+            "preamble_corr": round(pre_corr, 4),
+            "preamble_sample_offset": pos,
+            "modulation": modulation,
+            "fec": fec,
+            "carriers_hz": list(carriers),
+        }
+
+    return last_failure
+
+
+def demodulate_wav(
+    wav_path: str,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    samples_per_symbol: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
+    pcm = acoustic_probe.read_wav_pcm16(wav_path)
+    if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
+        return {
+            "decoded": False,
+            "crc_ok": False,
+            "reason": "EMPTY_AUDIO",
+            "payload": None,
+            "payload_len": 0,
+            "corrected_bits": 0,
+            "cfo_hz": None,
+            "preamble_corr": 0.0,
+            "modulation": modulation,
+            "fec": fec,
+        }
+    return demodulate_samples(
+        pcm["channel_samples"][0],
+        modulation=modulation,
+        fec=fec,
+        carriers_hz=carriers_hz,
+        sample_rate=pcm["sample_rate"],
+        samples_per_symbol=samples_per_symbol,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Half-duplex Hardware TX (tinyplay) and RX (tinycap)
+# ---------------------------------------------------------------------------
+
+
+def _bound_window(window_s: float) -> float:
+    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, float(window_s)))
+
+
+def transmit_packet(
+    payload: bytes,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sweep_report_path: Optional[str] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    amplitude: float = DEFAULT_AMPLITUDE,
+    tinyplay_bin: str = TINYPLAY,
+    alsa_lock: str = ALSA_LOCK,
+    lock_file: Optional[str] = None,
+    jsonl_path: Optional[str] = None,
+    max_jsonl_bytes: int = DEFAULT_STORAGE_CAP_BYTES,
+    card: int = acoustic_probe.ALSA_CARD,
+    play_dev: Optional[int] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Modulate and transmit a framed ultrasonic packet in half-duplex via tinyplay."""
+    resolved_lock = lock_file or str(lab_runtime_path(MODULE_NAME, "ultrasonic_modem.lock", env=env))
+    resolved_jsonl = jsonl_path or str(
+        lab_runtime_path(MODULE_NAME, "ultrasonic_modem.jsonl", env=env)
+    )
+
+    if not is_opt_in_enabled(env=env):
+        return standby_report(
+            stage="stage2_modem_tx",
+            status=STANDBY,
+            reason=STANDBY_OPT_IN_REQUIRED,
+            detail=f"Set {ENV_OPT_IN}=1 to enable ultrasonic modem transmit.",
+        )
+
+    if not acoustic_probe.is_executable(tinyplay_bin):
+        return standby_report(
+            stage="stage2_modem_tx",
+            status=STANDBY_NO_BINARY,
+            reason=STANDBY_NO_BINARY,
+            detail=f"missing executable: {tinyplay_bin}",
+        )
+
+    instance_lock = LabInstanceLock(resolved_lock)
+    lock_res = instance_lock.try_acquire()
+    if not lock_res.acquired:
+        return standby_report(
+            stage="stage2_modem_tx",
+            status=STANDBY_LOCK_CONTENDED,
+            reason=lock_res.reason,
+            detail=f"instance lock busy: {resolved_lock}",
+            extra={"lock": lock_res.to_dict()},
+        )
+
+    alsa_fh = None
+    play_proc = None
+    tx_wav = None
+    try:
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal",
+            )
+
+        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if alsa_fh is None:
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+            )
+
+        selected_carriers = (
+            carriers_hz
+            if carriers_hz is not None
+            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
+        )
+        mod = modulate_packet(
+            payload,
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=selected_carriers,
+            sample_rate=sample_rate,
+            amplitude=amplitude,
+        )
+
+        fd_tx, tx_wav = tempfile.mkstemp(prefix="lab_modem_tx_", suffix=".wav")
+        os.close(fd_tx)
+        write_pcm16_wav(tx_wav, mod["samples"], mod["sample_rate"])
+
+        play_cmd = [tinyplay_bin, tx_wav, "-D", str(card)]
+        if play_dev is not None:
+            play_cmd.extend(["-d", str(play_dev)])
+        play_proc = subprocess.Popen(
+            play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        deadline = time.monotonic() + max(2.0, mod["duration_s"] + 2.0)
+        while time.monotonic() < deadline:
+            if acoustic_probe.stop_requested():
+                break
+            if play_proc.poll() is not None:
+                break
+            time.sleep(0.02)
+
+        rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        play_proc = None
+
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal during playback",
+            )
+        if rc != 0:
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=f"tinyplay exited with code {rc}",
+            )
+
+        result = {
+            "ts": time.strftime("%FT%T%z"),
+            "module": MODULE_NAME,
+            "stage": "stage2_modem_tx",
+            "mode": "half_duplex_tx",
+            "status": "OK",
+            "standby": False,
+            "payload_len": len(payload),
+            "payload_hex": payload.hex(),
+            "modulation": modulation,
+            "fec": fec,
+            "carriers_hz": mod["carriers_hz"],
+            "sample_rate_hz": mod["sample_rate"],
+            "duration_s": mod["duration_s"],
+            "returncode": rc,
+            "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+        }
+        if resolved_jsonl:
+            RotatingJsonlWriter(
+                resolved_jsonl, max_total_bytes=max_jsonl_bytes
+            ).append(result)
+        return result
+    finally:
+        acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        acoustic_probe.release_alsa_lock(alsa_fh)
+        instance_lock.release()
+        if tx_wav and os.path.exists(tx_wav):
+            try:
+                os.unlink(tx_wav)
+            except OSError:
+                pass
+
+
+def receive_packet(
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sweep_report_path: Optional[str] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    window_s: float = DEFAULT_WINDOW_S,
+    tinycap_bin: str = TINYCAP,
+    alsa_lock: str = ALSA_LOCK,
+    lock_file: Optional[str] = None,
+    jsonl_path: Optional[str] = None,
+    max_jsonl_bytes: int = DEFAULT_STORAGE_CAP_BYTES,
+    card: int = acoustic_probe.ALSA_CARD,
+    capture_dev: int = acoustic_probe.ALSA_CAPTURE_DEV,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Capture a bounded 1.0-2.0 s PCM window via tinycap and demodulate a packet."""
+    resolved_lock = lock_file or str(lab_runtime_path(MODULE_NAME, "ultrasonic_modem.lock", env=env))
+    resolved_jsonl = jsonl_path or str(
+        lab_runtime_path(MODULE_NAME, "ultrasonic_modem.jsonl", env=env)
+    )
+
+    if not is_opt_in_enabled(env=env):
+        return standby_report(
+            stage="stage2_modem_rx",
+            status=STANDBY,
+            reason=STANDBY_OPT_IN_REQUIRED,
+            detail=f"Set {ENV_OPT_IN}=1 to enable ultrasonic modem receive.",
+        )
+
+    if not acoustic_probe.is_executable(tinycap_bin):
+        return standby_report(
+            stage="stage2_modem_rx",
+            status=STANDBY_NO_BINARY,
+            reason=STANDBY_NO_BINARY,
+            detail=f"missing executable: {tinycap_bin}",
+        )
+
+    instance_lock = LabInstanceLock(resolved_lock)
+    lock_res = instance_lock.try_acquire()
+    if not lock_res.acquired:
+        return standby_report(
+            stage="stage2_modem_rx",
+            status=STANDBY_LOCK_CONTENDED,
+            reason=lock_res.reason,
+            detail=f"instance lock busy: {resolved_lock}",
+            extra={"lock": lock_res.to_dict()},
+        )
+
+    alsa_fh = None
+    cap_proc = None
+    cap_wav = None
+    try:
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal",
+            )
+
+        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if alsa_fh is None:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+            )
+
+        win = _bound_window(window_s)
+        selected_carriers = (
+            carriers_hz
+            if carriers_hz is not None
+            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
+        )
+
+        fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
+        os.close(fd_cap)
+
+        cap_cmd = [
+            tinycap_bin,
+            cap_wav,
+            "-D",
+            str(card),
+            "-d",
+            str(capture_dev),
+            "-c",
+            "1",
+            "-b",
+            str(acoustic_probe.DEFAULT_BITS),
+            "-r",
+            str(sample_rate),
+        ]
+        cap_proc = subprocess.Popen(
+            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        deadline = time.monotonic() + win
+        while time.monotonic() < deadline:
+            if acoustic_probe.stop_requested():
+                break
+            if cap_proc.poll() is not None:
+                break
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+        rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
+
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal during capture",
+            )
+        if rc != 0:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=f"tinycap exited with code {rc}",
+            )
+
+        try:
+            demod = demodulate_wav(
+                cap_wav,
+                modulation=modulation,
+                fec=fec,
+                carriers_hz=selected_carriers,
+            )
+        except Exception as exc:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=f"invalid captured wav: {exc}",
+            )
+
+        # JSON-safe payload representation (only emit payload when CRC-16 passes)
+        record: Dict[str, Any] = {
+            "ts": time.strftime("%FT%T%z"),
+            "module": MODULE_NAME,
+            "stage": "stage2_modem_rx",
+            "mode": "half_duplex_rx",
+            "status": "OK" if demod["decoded"] else "NO_VALID_PACKET",
+            "standby": False,
+            "decoded": demod["decoded"],
+            "crc_ok": demod["crc_ok"],
+            "reason": demod["reason"],
+            "payload_hex": demod.get("payload_hex") if demod["decoded"] else None,
+            "payload_len": demod["payload_len"] if demod["decoded"] else 0,
+            "corrected_bits": demod["corrected_bits"],
+            "cfo_hz": demod["cfo_hz"],
+            "preamble_corr": demod["preamble_corr"],
+            "modulation": modulation,
+            "fec": fec,
+            "carriers_hz": list(selected_carriers),
+            "sample_rate_hz": int(sample_rate),
+            "window_s": win,
+            "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+        }
+        if resolved_jsonl:
+            RotatingJsonlWriter(
+                resolved_jsonl, max_total_bytes=max_jsonl_bytes
+            ).append(record)
+        return record
+    finally:
+        acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
+        acoustic_probe.release_alsa_lock(alsa_fh)
+        instance_lock.release()
+        if cap_wav and os.path.exists(cap_wav):
+            try:
+                os.unlink(cap_wav)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _parse_carriers(raw: Optional[str]) -> Optional[Tuple[float, ...]]:
+    if not raw:
+        return None
+    return tuple(float(x.strip()) for x in raw.split(",") if x.strip())
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Stage 2 half-duplex ultrasonic BFSK/4-FSK packet modem. "
+            f"Hardware TX/RX requires {ENV_OPT_IN}=1."
+        )
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--modulation", choices=(MOD_BFSK, MOD_4FSK), default=MOD_BFSK)
+        p.add_argument("--fec", choices=(FEC_HAMMING74, FEC_REP3), default=FEC_HAMMING74)
+        p.add_argument("--carriers", default=None, help="Comma-separated carriers in Hz (18500-21500)")
+        p.add_argument("--rate", type=int, default=DEFAULT_SAMPLE_RATE)
+        p.add_argument("--sweep-report", default=DEFAULT_SWEEP_REPORT_PATH)
+        p.add_argument("--alsa-lock", default=ALSA_LOCK)
+        p.add_argument("--lockfile", default=DEFAULT_LOCK_FILE)
+        p.add_argument("--jsonl", default=DEFAULT_EVENTS_JSONL_PATH)
+        p.add_argument("--max-jsonl-bytes", type=int, default=DEFAULT_STORAGE_CAP_BYTES)
+
+    p_tx = sub.add_parser("tx", help="Transmit a framed ultrasonic packet via tinyplay")
+    _add_common(p_tx)
+    p_tx.add_argument("--text", default=None, help="UTF-8 payload string")
+    p_tx.add_argument("--hex", dest="hex_payload", default=None, help="Hex-encoded payload bytes")
+    p_tx.add_argument("--tinyplay", default=TINYPLAY)
+
+    p_rx = sub.add_parser("rx", help="Capture a bounded window via tinycap and demodulate")
+    _add_common(p_rx)
+    p_rx.add_argument("--window", type=float, default=DEFAULT_WINDOW_S)
+    p_rx.add_argument("--tinycap", default=TINYCAP)
+
+    p_lb = sub.add_parser("loopback", help="Offline in-memory modulate + demodulate self-check")
+    _add_common(p_lb)
+    p_lb.add_argument("--text", default="GHOST-DECK-ULTRASONIC-TEST")
+
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    acoustic_probe.install_signal_handlers()
+    acoustic_probe.reset_stop_flag()
+    args = parse_args(argv)
+    carriers = _parse_carriers(args.carriers)
+
+    if args.command == "tx":
+        if args.hex_payload is not None:
+            payload = bytes.fromhex(args.hex_payload)
+        elif args.text is not None:
+            payload = args.text.encode("utf-8")
+        else:
+            payload = b"GHOST"
+        res = transmit_packet(
+            payload,
+            modulation=args.modulation,
+            fec=args.fec,
+            carriers_hz=carriers,
+            sweep_report_path=args.sweep_report,
+            sample_rate=args.rate,
+            tinyplay_bin=args.tinyplay,
+            alsa_lock=args.alsa_lock,
+            lock_file=args.lockfile,
+            jsonl_path=args.jsonl,
+            max_jsonl_bytes=args.max_jsonl_bytes,
+        )
+    elif args.command == "rx":
+        res = receive_packet(
+            modulation=args.modulation,
+            fec=args.fec,
+            carriers_hz=carriers,
+            sweep_report_path=args.sweep_report,
+            sample_rate=args.rate,
+            window_s=args.window,
+            tinycap_bin=args.tinycap,
+            alsa_lock=args.alsa_lock,
+            lock_file=args.lockfile,
+            jsonl_path=args.jsonl,
+            max_jsonl_bytes=args.max_jsonl_bytes,
+        )
+    else:
+        payload = args.text.encode("utf-8")
+        mod = modulate_packet(
+            payload,
+            modulation=args.modulation,
+            fec=args.fec,
+            carriers_hz=carriers,
+            sample_rate=args.rate,
+        )
+        demod = demodulate_samples(
+            mod["samples"],
+            modulation=args.modulation,
+            fec=args.fec,
+            carriers_hz=mod["carriers_hz"],
+            sample_rate=mod["sample_rate"],
+        )
+        rx_bytes = demod.pop("payload", None) or b""
+        ber = measure_ber(payload, rx_bytes)
+        res = {
+            "stage": "offline_loopback",
+            "status": "OK" if demod["decoded"] and rx_bytes == payload else "FAIL",
+            "duration_s": mod["duration_s"],
+            "ber": ber,
+            "demod": demod,
+        }
+
+    sys.stdout.write(json.dumps(res, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
