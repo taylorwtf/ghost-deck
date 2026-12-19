@@ -521,6 +521,9 @@ class BaseInput:
 
     def dispatch_received_diag_packet(self, unframed_diag_packet):
 
+        if not unframed_diag_packet:
+            return
+
         opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
 
         if opcode == DIAG_LOG_F:  # This is a raw "log" structure

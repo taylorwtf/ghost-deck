@@ -91,6 +91,13 @@ class HdlcMixin:
             self.ESCAPE_CHAR,
         )
 
+        # Require at least 1 DIAG byte plus 2-byte CRC-16 after unescaping
+
+        if len(payload) < 3:
+            error('Too short Diag frame received')
+
+            raise self.InvalidFrameError
+
         # Check the CRC16
 
         if payload[-2:] != pack('<H', self.ccitt_crc16(payload[:-2])):

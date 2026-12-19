@@ -102,6 +102,7 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
                         exit()
                     sleep(2)
                     num_reconnect_retries += 1
+                    continue
 
                 else:
                     num_reconnect_retries = 0
