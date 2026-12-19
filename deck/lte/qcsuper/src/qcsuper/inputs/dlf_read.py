@@ -59,7 +59,7 @@ class DlfReader(BaseInput):
             log_time = (
                 (log_time >> 20) / 50
                 + TIMESTAMP_OFFSET
-                + ((log_time & 0xFFFFF) / 0x100000)
+                + ((log_time & 0xFFFFF) / (0x100000 * 50.0))
             )
 
             if TIMESTAMP_MIN <= log_time <= TIMESTAMP_MAX:

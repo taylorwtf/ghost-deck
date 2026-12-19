@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import errno, fcntl, json, os, shutil, stat, subprocess, sys, time
+import errno, fcntl, json, math, os, shutil, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -14,6 +14,42 @@ KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
 EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
+
+SNTP_DEFAULT_HOST = "129.6.1.1"
+SNTP_DEFAULT_PORT = 123
+SNTP_DEFAULT_TIMEOUT = 2.0
+_NTP_EPOCH_OFFSET = 2208988800
+
+
+def _parse_sntp_port(raw, default=SNTP_DEFAULT_PORT):
+    if raw is None:
+        return default
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if 1 <= port <= 65535:
+        return port
+    return default
+
+
+def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+    if raw is None:
+        return default
+    try:
+        timeout = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if math.isfinite(timeout) and timeout > 0:
+        return timeout
+    return default
+
+
+SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
+SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFAULT_PORT)
+SNTP_TIMEOUT = _parse_sntp_timeout(
+    os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
+)
 
 PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
@@ -381,18 +417,36 @@ def _log(msg):
 
 def sntp():
     """Best-effort clock discipline: correct system time if >2s off."""
-    import struct, socket
+    host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
+    if not host:
+        return False
+    port = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_PORT)
+    timeout = _parse_sntp_timeout(
+        os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_TIMEOUT
+    )
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(5)
-        s.sendto(b"\x1b" + 47 * b"\0", ("129.6.1.1", 123))
-        d = s.recv(1024)
-        t = struct.unpack("!11I", d[40:84])[10] - 2208988800
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.sendto(b"\x1b" + 47 * b"\0", (host, port))
+            d = s.recv(1024)
+        if len(d) < 48:
+            _log("NTP sync error: truncated packet (%d bytes)" % len(d))
+            return False
+        t = struct.unpack("!I", d[40:44])[0] - _NTP_EPOCH_OFFSET
+        if t <= 0:
+            _log("NTP sync error: invalid transmit timestamp (%d)" % t)
+            return False
         if abs(t - time.time()) > 2:
-            subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
-            _log("NTP step to %d" % int(t))
-    except Exception:
-        pass
+            rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
+            if rc == 0:
+                _log("NTP step to %d" % int(t))
+            else:
+                _log("NTP step failed: /bin/date exited %d" % rc)
+                return False
+        return True
+    except Exception as exc:
+        _log("NTP sync error: %s" % exc)
+        return False
 
 
 def _read_deck_token():
