@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -406,6 +406,11 @@ _TELEMETRY_LAST_REQUEST_TS = None
 _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
+_ACKS_LOCK = threading.Lock()
+ACKS_MAX_BODY_BYTES = 4096
+ACKS_MAX_ID_LEN = 128
+ACKS_MAX_ENTRIES = 1000
+ACKS_ALLOWED_STATES = frozenset(("ACK", "DIS"))
 GNSS_JSONL = "/data/local/gnss.jsonl"
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ACTLOG_JSONL = "/data/local/actlog.jsonl"
@@ -413,12 +418,35 @@ RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
 TALK_DIR = "/data/local/talk"
 ESTATE_MAC_FILE = "/data/local/estate_mac.json"
 
-def acks_get():
+def _acks_read_unlocked():
     try:
-        with open(ACKS_FILE) as f:
-            return json.loads(f.read())
+        with open(ACKS_FILE, "r", encoding="utf-8") as f:
+            data = json.loads(f.read())
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+def _acks_write_unlocked(data):
+    safe_io.atomic_write_json_safe(
+        ACKS_FILE,
+        data,
+        prefix=".acks.",
+        suffix=".tmp",
+        create_parent=True,
+    )
+
+def acks_get():
+    with _ACKS_LOCK:
+        return _acks_read_unlocked()
+
+def acks_set(aid, st):
+    with _ACKS_LOCK:
+        d = _acks_read_unlocked()
+        if aid not in d and len(d) >= ACKS_MAX_ENTRIES:
+            raise ValueError("ack_limit_exceeded")
+        d[aid] = st
+        _acks_write_unlocked(d)
+        return d
 
 
 class _JsonlTailer:
@@ -2495,21 +2523,47 @@ class H(BaseHTTPRequestHandler):
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
         if path_only == '/api/ack':
+            if n < 0:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                return
+            if n > ACKS_MAX_BODY_BYTES:
+                self._send(413, json.dumps({'ok': False, 'err': 'payload_too_large'}))
+                return
             try:
-                p = json.loads(self.rfile.read(n) if n else b'{}')
-                aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
-                d = acks_get()
-                d[aid] = st
-                safe_io.atomic_write_json_safe(
-                    ACKS_FILE,
-                    d,
-                    prefix='.tmp_acks_',
-                    suffix='.json',
-                    create_parent=True,
-                )
+                raw = self.rfile.read(n) if n else b'{}'
+                p = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_json'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                return
+            aid = p.get('id')
+            if not isinstance(aid, str) or not aid.strip() or len(aid) > ACKS_MAX_ID_LEN:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_id'}))
+                return
+            st = p.get('state', 'ACK')
+            if not isinstance(st, str) or st not in ACKS_ALLOWED_STATES:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_state'}))
+                return
+            try:
+                d = acks_set(aid, st)
                 self._send(200, json.dumps({'ok': True, 'acks': d}))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except ValueError as e:
+                if str(e) == 'ack_limit_exceeded':
+                    self._send(400, json.dumps({'ok': False, 'err': 'ack_limit_exceeded'}))
+                else:
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.EINVAL):
+                    LOGGER.warning("POST /api/ack refused unsafe target path: %s", e)
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_ack_path'}))
+                else:
+                    LOGGER.exception("POST /api/ack failed")
+                    self._send(500, json.dumps({'ok': False, 'err': 'ack_write_failed'}))
+            except Exception:
+                LOGGER.exception("POST /api/ack failed")
+                self._send(500, json.dumps({'ok': False, 'err': 'ack_write_failed'}))
             return
         if path_only == '/api/verify':
             try:
