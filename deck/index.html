@@ -2177,9 +2177,13 @@ function updateHudScope(cons){HUD_CONS=cons||[];
   if(pkTxt!==_hudScopeMeta.pkTxt){_hudScopeMeta.pkTxt=pkTxt;_hudScopeMeta.pkNode.nodeValue=pkTxt;}
  }
  if(!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);}
-var HUD_BINS=120,HUD_R=[],HUD_PK=[],HUD_FRM=0;
+var HUD_BINS=120,HUD_SLICES=8,HUD_R=[],HUD_PK=[],HUD_FRM=0;
+var HUD_TIER_STROKE=["rgba(45,204,211,0.98)","rgba(45,204,211,0.44)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.15)","rgba(45,204,211,0.11)","rgba(45,204,211,0.08)"];
+var HUD_HAS_PATH2D=(typeof Path2D==="function");
+var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
+var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
-for(var _hr=0;_hr<12;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
+for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=[];for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr.push(0);HUD_R.push(_rr);}
 function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
  if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
  return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
@@ -2207,7 +2211,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
  peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
  for(i=0;i<HUD_BINS;i++){if(cur[i]>HUD_PK[i])HUD_PK[i]=cur[i];else HUD_PK[i]=Math.max(cur[i],HUD_PK[i]-0.08);}
- if(HUD_FRM%4===0){HUD_R.unshift(cur);if(HUD_R.length>8)HUD_R.pop();}
+ if(HUD_FRM%4===0){HUD_R.unshift(cur);while(HUD_R.length>HUD_SLICES)HUD_R.pop();}
  // Exact linear 25 dB/div calibrated axis (-10 to -110 dBm = 100 dB span) + crisp dBm reference gridlines
  x.font="700 10px 'JetBrains Mono',monospace";
  var dbM=[["-10",baseNear-peakH],["-35",baseNear-peakH*0.75],["-60",baseNear-peakH*0.50],["-85",baseNear-peakH*0.25],["-110",baseNear]];
@@ -2217,26 +2221,37 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_RAF=0;return;}
   x.fillStyle="#b2bdd2";x.fillText(dbM[di][0],14,dy+3);}
  // 2.5D Perspective RF Terrain Horizon (8 discrete stepped slices, clean floor separation)
  x.save();x.beginPath();x.rect(pL,28,pW,SH-48);x.clip();
- var pIn=84,tierAl=[0.98,0.44,0.34,0.26,0.20,0.15,0.11,0.08];
+ var pIn=84,invHudBins=1/(HUD_BINS-1);
  x.strokeStyle="rgba(45,204,211,0.14)";x.lineWidth=1;x.beginPath();
  x.moveTo(pL,baseNear);x.lineTo(pL+pIn,baseFar);
  x.moveTo(pR,baseNear);x.lineTo(pR-pIn,baseFar);
- x.moveTo(bd1,baseNear);x.lineTo(pL+pIn+(30/(HUD_BINS-1))*(pW-pIn*2),baseFar);
- x.moveTo(bd2,baseNear);x.lineTo(pL+pIn+(70/(HUD_BINS-1))*(pW-pIn*2),baseFar);
+ x.moveTo(bd1,baseNear);x.lineTo(pL+pIn+(30*invHudBins)*(pW-pIn*2),baseFar);
+ x.moveTo(bd2,baseNear);x.lineTo(pL+pIn+(70*invHudBins)*(pW-pIn*2),baseFar);
  x.stroke();
  var hDen=Math.max(1,HUD_R.length-1);
  for(var ri=HUD_R.length-1;ri>=0;ri--){
   var depth=ri/hDen,yBase=baseNear-depth*(baseNear-baseFar);
-  var inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=(1-depth*0.50)*peakH;
-  x.beginPath();
-  for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+(bi3/(HUD_BINS-1))*span,ry=yBase-row[bi3]*scaleH/100;
-   if(bi3===0)x.moveTo(rx,ry);else x.lineTo(rx,ry);}
-  x.lineTo(mL+span,SH);x.lineTo(mL,SH);x.closePath();x.fillStyle="#000000";x.fill();
-  x.beginPath();
-  for(var bi4=0;bi4<HUD_BINS;bi4++){var rx2=mL+(bi4/(HUD_BINS-1))*span,ry2=yBase-row[bi4]*scaleH/100;
-   if(bi4===0)x.moveTo(rx2,ry2);else x.lineTo(rx2,ry2);}
-  var al=tierAl[Math.min(ri,tierAl.length-1)];
-  x.strokeStyle="rgba(45,204,211,"+al.toFixed(2)+")";x.lineWidth=(ri===0)?2:1;x.stroke();}
+  var inset=depth*pIn,mL=pL+inset,span=pW-inset*2,row=HUD_R[ri],scaleH=(1-depth*0.50)*peakH,yScale=scaleH/100;
+  var strokeCol=HUD_TIER_STROKE[Math.min(ri,HUD_TIER_STROKE.length-1)];
+  if(HUD_HAS_PATH2D){
+   var ridge=new Path2D();
+   for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+bi3*invHudBins*span,ry=yBase-row[bi3]*yScale;
+    if(bi3===0)ridge.moveTo(rx,ry);else ridge.lineTo(rx,ry);}
+   var fillP=new Path2D(ridge);
+   fillP.lineTo(mL+span,SH);fillP.lineTo(mL,SH);fillP.closePath();
+   x.fillStyle="#000000";x.fill(fillP);
+   x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke(ridge);
+  }else{
+   x.beginPath();
+   for(var bi3=0;bi3<HUD_BINS;bi3++){var rx=mL+bi3*invHudBins*span,ry=yBase-row[bi3]*yScale;
+    HUD_RX[bi3]=rx;HUD_RY[bi3]=ry;
+    if(bi3===0)x.moveTo(rx,ry);else x.lineTo(rx,ry);}
+   x.lineTo(mL+span,SH);x.lineTo(mL,SH);x.closePath();x.fillStyle="#000000";x.fill();
+   x.beginPath();
+   for(var bi4=0;bi4<HUD_BINS;bi4++){
+    if(bi4===0)x.moveTo(HUD_RX[bi4],HUD_RY[bi4]);else x.lineTo(HUD_RX[bi4],HUD_RY[bi4]);}
+   x.strokeStyle=strokeCol;x.lineWidth=(ri===0)?2:1;x.stroke();
+  }}
  // Crisp white 1px peak-hold caps on front trace
  x.fillStyle="rgba(255,255,255,0.88)";
  for(i=0;i<HUD_BINS;i++)if(HUD_PK[i]>14){x.fillRect(pL+(i/(HUD_BINS-1))*pW-2,baseNear-(HUD_PK[i]*peakH/100)-2,4,2);}
@@ -2682,11 +2697,16 @@ $("field").onclick=function(ev){if(!F)return;
 var BOOT_RAF=0;
 (function(){
  var bz=$("bootz"),bi=$("booti"),bm=$("bootMsg"),eb=$("enterB"),cv=$("bootCanvas"),clk=$("bootClk"),armed=false,exiting=false,bootLoaded=false;
- var EMIT=[],BINS=120,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var EMIT=[],BINS=120,HIST_SLICES=8,HIST_R=[],binVal=[],binVel=[],binPeak=[],binArmed=[],morphStart=0,morphing=false;
+ var bTier=[0.90,0.34,0.26,0.20,0.16,0.12,0.09,0.07];
+ var bTierStroke=["rgba(45,204,211,0.90)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.16)","rgba(45,204,211,0.12)","rgba(45,204,211,0.09)","rgba(45,204,211,0.07)"];
+ var hasPath2D=(typeof Path2D==="function");
+ var bootRX=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
+ var bootRY=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
  var hudL=84,hudR=1902,hudTop=129,hudBot=533,resizeTimer=0;
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
- for(var hi=0;hi<16;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
+ for(var hi=0;hi<HIST_SLICES;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
  function syncBootLayout(){
   if(!cv)return;
   var cw=(bz&&bz.clientWidth)?bz.clientWidth:(window.innerWidth||1920);
@@ -2729,17 +2749,26 @@ var BOOT_RAF=0;
  function onBootResize(){
   if(exiting)return;
   if(resizeTimer)clearTimeout(resizeTimer);
-  resizeTimer=setTimeout(function(){resizeTimer=0;syncBootLayout();},60);
+  resizeTimer=setTimeout(function(){resizeTimer=0;if(!exiting)syncBootLayout();},60);
+ }
+ function onBootLoad(){
+  if(exiting)return;
+  syncBootLayout();
  }
  window.addEventListener("resize",onBootResize);
  window.addEventListener("orientationchange",onBootResize);
+ window.addEventListener("load",onBootLoad);
+ if(document.fonts&&document.fonts.ready&&typeof document.fonts.ready.then==="function"){
+  document.fonts.ready.then(function(){if(!exiting&&bz&&bz.parentNode)syncBootLayout();});
+ }
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
   if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
   window.removeEventListener("resize",onBootResize);
-  window.removeEventListener("orientationchange",onBootResize);}
+  window.removeEventListener("orientationchange",onBootResize);
+  window.removeEventListener("load",onBootLoad);}
  function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
@@ -2771,7 +2800,6 @@ var BOOT_RAF=0;
   syncBootLayout();
   function tick(){
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
-   if(!morphing&&(frame<=3||frame%30===0||(bz&&(bz.clientWidth!==W||bz.clientHeight!==H)))){syncBootLayout();}
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
    if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
@@ -2791,7 +2819,7 @@ var BOOT_RAF=0;
     if(binVal[sb]>binPeak[sb])binPeak[sb]=binVal[sb];
     else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-0.10);
    }
-   if(frame%4===0){HIST_R.unshift(binVal.slice());if(HIST_R.length>8)HIST_R.pop();}
+   if(frame%4===0){HIST_R.unshift(binVal.slice());while(HIST_R.length>HIST_SLICES)HIST_R.pop();}
    // Background: solid pure black until tail of spatial morph (fades out cleanly over HUD)
    x.setTransform(1,0,0,1,0,0);
    x.clearRect(0,0,cv.width,cv.height);
@@ -2844,29 +2872,44 @@ var BOOT_RAF=0;
      x.moveTo(bd1,baseNear);x.lineTo(pL+pInB+(30/(BINS-1))*(pW-pInB*2),baseFar);
      x.moveTo(bd2,baseNear);x.lineTo(pL+pInB+(70/(BINS-1))*(pW-pInB*2),baseFar);
      x.stroke();}
+    var invBootBins=1/(BINS-1),bDen=Math.max(1,HIST_R.length-1);
     for(var ri=HIST_R.length-1;ri>=0;ri--){
      if(morphing&&ri>0&&mU>0.55)continue;
-     var depth=(ri/(HIST_R.length-1))*depthMult,yBase=baseNear-depth*(baseNear-baseFar);
+     var depth=(ri/bDen)*depthMult,yBase=baseNear-depth*(baseNear-baseFar);
      var mL=pL+(hudL-pL)*mE+depth*pInB,mR=pR+(hudR-pR)*mE-depth*pInB,span=mR-mL;
-     var row=HIST_R[ri],scaleH=(1-depth*0.52)*peakH;
-     if(!morphing){
+     var row=HIST_R[ri],scaleH=(1-depth*0.52)*peakH,yScale=scaleH/100;
+     var strokeCol=!morphing?bTierStroke[Math.min(ri,bTierStroke.length-1)]:("rgba(45,204,211,"+((ri===0)?(0.90*(1-mU*0.45)):(bTier[Math.min(ri,bTier.length-1)]*(1-mE))).toFixed(2)+")");
+     if(hasPath2D){
+      var ridge=new Path2D();
+      for(var bi3=0;bi3<BINS;bi3++){
+       var px=mL+bi3*invBootBins*span,py=yBase-row[bi3]*yScale;
+       if(bi3===0)ridge.moveTo(px,py);else ridge.lineTo(px,py);
+      }
+      if(!morphing){
+       var fillP=new Path2D(ridge);
+       fillP.lineTo(mL+span,pBot);fillP.lineTo(mL,pBot);fillP.closePath();
+       x.fillStyle="#000000";x.fill(fillP);
+      }
+      x.strokeStyle=strokeCol;
+      x.lineWidth=(ri===0)?2:1;x.stroke(ridge);
+     }else{
       x.beginPath();
       for(var bi3=0;bi3<BINS;bi3++){
-       var px=mL+(bi3/(BINS-1))*span,py=yBase-row[bi3]*scaleH/100;
+       var px=mL+bi3*invBootBins*span,py=yBase-row[bi3]*yScale;
+       bootRX[bi3]=px;bootRY[bi3]=py;
        if(bi3===0)x.moveTo(px,py);else x.lineTo(px,py);
       }
-      x.lineTo(mL+span,pBot);x.lineTo(mL,pBot);x.closePath();
-      x.fillStyle="#000000";x.fill();
+      if(!morphing){
+       x.lineTo(mL+span,pBot);x.lineTo(mL,pBot);x.closePath();
+       x.fillStyle="#000000";x.fill();
+       x.beginPath();
+       for(var bi4=0;bi4<BINS;bi4++){
+        if(bi4===0)x.moveTo(bootRX[bi4],bootRY[bi4]);else x.lineTo(bootRX[bi4],bootRY[bi4]);
+       }
+      }
+      x.strokeStyle=strokeCol;
+      x.lineWidth=(ri===0)?2:1;x.stroke();
      }
-     x.beginPath();
-     for(var bi4=0;bi4<BINS;bi4++){
-      var px2=mL+(bi4/(BINS-1))*span,py2=yBase-row[bi4]*scaleH/100;
-      if(bi4===0)x.moveTo(px2,py2);else x.lineTo(px2,py2);
-     }
-     var bTier=[0.90,0.34,0.26,0.20,0.16,0.12,0.09,0.07];
-     var al=(ri===0)?(0.90*(1-mU*0.45)):(bTier[Math.min(ri,bTier.length-1)]*(1-mE));
-     x.strokeStyle="rgba(45,204,211,"+al.toFixed(2)+")";
-     x.lineWidth=(ri===0)?2:1;x.stroke();
     }
     // Crisp white 1px peak-hold caps on front trace
     if(!morphing){
