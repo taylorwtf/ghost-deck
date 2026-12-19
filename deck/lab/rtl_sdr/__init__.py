@@ -7,10 +7,20 @@ Runs manually outside deck/deck_watchdog.sh. Enforces:
 - Self-healing (clean libusb teardown + capped exponential backoff)
 """
 
+import sys
 from pathlib import Path
 
+try:
+    from deck.lab.runtime import lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import lab_runtime_dir  # type: ignore
+
 LAB_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = LAB_DIR / "out"
+DEFAULT_OUT_DIR = lab_runtime_dir("rtl_sdr")
+DEFAULT_LOCK_FILE = DEFAULT_OUT_DIR / "rtl_sdr_capture.lock"
 
 # RTL2832U VID/PID pairs matching deck/rf_collector.py:L199 plus common RTL-SDR dongles.
 PRIMARY_RTL_VID_PIDS = frozenset({
