@@ -181,7 +181,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         with mock.patch.object(rf_collector, "ensure_socks_mount"), \
              mock.patch.object(rf_collector, "wpa", side_effect=_fake_wpa), \
              mock.patch.object(rf_collector, "dumpsys_bss", return_value=dumpsys_return), \
-             mock.patch.object(rf_collector, "usb_poll", side_effect=lambda db, st: st.update({"rtl_sdr": "STANDBY_NOT_PRESENT", "sdcard": "STANDBY"})), \
+             mock.patch.object(rf_collector, "usb_poll", side_effect=lambda db, st, seen_sdrs=None: st.update({"rtl_sdr": "STANDBY_NOT_PRESENT", "sdcard": "STANDBY"})), \
              mock.patch.object(rf_collector, "lte_poll", side_effect=lambda db, st: st.update({"lte": "UNAVAILABLE", "lte_cells": []})), \
              mock.patch.object(rf_collector.os.path, "exists", return_value=True), \
              mock.patch.object(rf_collector.time, "time", return_value=now), \

@@ -245,25 +245,33 @@ def wifi_poll(db, oui, st):
     st["wifi_networks"] = n
     st["wifi_5ghz_seen"] = band5
 
-def usb_poll(db, st):
+def usb_poll(db, st, seen_sdrs=None):
+    if seen_sdrs is None:
+        seen_sdrs = set()
     found = []
     for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         try:
-            v = open(d).read().strip()
-            pid = open(d.replace("idVendor", "idProduct")).read().strip()
+            with open(d) as vf, open(d.replace("idVendor", "idProduct")) as pf:
+                v = vf.read().strip()
+                pid = pf.read().strip()
             if v == "0bda" and pid in ("2832", "2838", "b838", "b832"):
                 found.append(v + ":" + pid)
         except OSError:
             pass
+    found_set = set(found)
     if found:
         st["rtl_sdr"] = "PRESENT_NO_KERNEL_DRIVER"  # no dvb/rtl .ko in stock kernel (audit-verified)
+        inserted = False
         for f in found:
-            if not st.get("_sdr_" + f):
-                st["_sdr_" + f] = True
+            if f not in seen_sdrs:
+                seen_sdrs.add(f)
                 db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), "usb", "rtl_sdr_present", f))
-                db.commit()
+                inserted = True
+        if inserted:
+            db.commit()
     else:
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
+    seen_sdrs.intersection_update(found_set)
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"
 
 def lte_poll(db, st):
@@ -323,6 +331,7 @@ def main():
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
+    seen_sdrs = set()
     while True:
         t0 = time.time()
         try:
@@ -330,7 +339,7 @@ def main():
                 ensure_socks_mount()
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
-            usb_poll(db, st)
+            usb_poll(db, st, seen_sdrs)
             lte_poll(db, st)
             if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
                 prune_db(db, time.time())
