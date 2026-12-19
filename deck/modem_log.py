@@ -37,7 +37,7 @@ PHY_RSSI_OFF, PHY_RSSI2_OFF = 17, 22
 GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 
 sys.path.insert(0, "/root/deck")
-import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
+import lte_decode  # production DLF walk: parse_ext, resolve_channel, qc_ts — reused, not duplicated
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
 BAND_TABLE = [
@@ -123,13 +123,13 @@ def scan_ring_dirs(state):
                         except Exception:
                             pr = None
                         if pr:
-                            phy, freq, sfn, chtype, msg = pr
+                            ev, phy, freq, sfn, chtype, msg = pr
                             if isinstance(phy, int) and isinstance(freq, int):
                                 k = (phy, freq)
                                 e = cells_new.setdefault(k, {"ch": None, "recs": 0})
                                 e["recs"] += 1
                                 if e["ch"] is None:
-                                    e["ch"] = lte_decode.CH_NAMES.get(chtype, hex(chtype))
+                                    e["ch"] = lte_decode.resolve_channel(ev, chtype) or hex(chtype)
                     elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
                         try:
                             q = struct.unpack("<Q", h[4:12])[0]

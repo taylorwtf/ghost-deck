@@ -41,7 +41,7 @@ def _make_0xb112_payload(rssi0=-85, rssi1=-77, length=200):
     return bytes(buf)
 
 
-def _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=0x2D, msg=b"\x01\x02\x03"):
+def _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=1, msg=b"\x01\x02\x03"):
     # ev=19 (<25, >=8 => 4-byte freq), rrc_rel=12, rrc_ver=0, bearer=0, phy=pci
     hdr = struct.pack("<BBBBH", 19, 12, 0, 0, pci)
     ext = struct.pack("<IHBH", earfcn, sfn, chtype, len(msg))
@@ -348,7 +348,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 qc_raw_2 = qc_raw_1 + (1 << 20)
                 f1 = _make_diag_log_hdlc(0xB112, qc_raw_1, _make_0xb112_payload(-85, -77))
                 f2 = _make_diag_log_hdlc(
-                    0xB0C0, qc_raw_2, _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=0x2D)
+                    0xB0C0, qc_raw_2, _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=1)
                 )
                 wire = f1 + f2
                 diag_peer_sock.sendall(wire)

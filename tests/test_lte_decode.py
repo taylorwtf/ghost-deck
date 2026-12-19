@@ -611,9 +611,8 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         with mock.patch.object(lte_decode.sqlite3, "connect", side_effect=counting_connect):
             lte_decode.decode_once()
 
-        # Expect at most 3 connections total: ring_manifest (1), batched sib1 (1), db_upsert_obs (1)
-        # (vs 15 + 2 = 17 before batching)
-        self.assertEqual(len(connect_calls), 3)
+        # All tables (ring_manifest, sib1, cells) are flushed in a single WAL transaction per pass
+        self.assertEqual(len(connect_calls), 1)
 
         conn = sqlite3.connect(self.rfdb)
         rows = conn.execute("SELECT pci, earfcn, data FROM sib1 ORDER BY rowid").fetchall()
