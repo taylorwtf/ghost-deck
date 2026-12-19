@@ -471,11 +471,138 @@ harvest_pstore() {
   return 0
 }
 
+# Normalize a path by collapsing repeated slashes and stripping trailing slashes
+# while preserving exact "/" and rejecting empty paths.
+normalize_path() {
+  _np_path="${1:-}"
+  [ -n "$_np_path" ] || return 1
+  while :; do
+    case "$_np_path" in
+      *//*) _np_path="${_np_path%%//*}/${_np_path#*//}" ;;
+      *) break ;;
+    esac
+  done
+  while [ "$_np_path" != "/" ]; do
+    case "$_np_path" in
+      */) _np_path="${_np_path%/}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s\n' "$_np_path"
+}
+
+# Walk each relative directory component under a verified base directory from
+# parent to leaf, rejecting symlinks and non-directory files before creating
+# missing directories one level at a time with single-level mkdir.
+# Returns: 0 on success, 1 on untrusted/invalid path, 2 on mkdir failure.
+ensure_safe_mountpoint() {
+  _esm_base="${1:-}"
+  _esm_rel="${2:-}"
+  TRUST_ERR=""
+  MOUNT_ERR=""
+
+  _esm_base=$(normalize_path "$_esm_base") || {
+    TRUST_ERR="empty mountpoint base directory"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  }
+
+  if [ -L "$_esm_base" ]; then
+    TRUST_ERR="mountpoint base $_esm_base is a symlink"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+  if [ ! -d "$_esm_base" ]; then
+    TRUST_ERR="mountpoint base $_esm_base is not a directory"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+
+  if [ -z "$_esm_rel" ]; then
+    TRUST_ERR="empty relative mountpoint under $_esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+
+  while :; do
+    case "$_esm_rel" in
+      /*) _esm_rel="${_esm_rel#/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -z "$_esm_rel" ]; then
+    TRUST_ERR="empty relative mountpoint under $_esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+  _esm_rel=$(normalize_path "$_esm_rel") || {
+    TRUST_ERR="invalid relative mountpoint under $_esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  }
+
+  _esm_cur="$_esm_base"
+  _esm_rem="$_esm_rel"
+  while [ -n "$_esm_rem" ]; do
+    case "$_esm_rem" in
+      */*)
+        _esm_part="${_esm_rem%%/*}"
+        _esm_rem="${_esm_rem#*/}"
+        ;;
+      *)
+        _esm_part="$_esm_rem"
+        _esm_rem=""
+        ;;
+    esac
+
+    if [ -z "$_esm_part" ] || [ "$_esm_part" = "." ] || [ "$_esm_part" = ".." ]; then
+      TRUST_ERR="invalid mountpoint component '$_esm_part' under $_esm_base"
+      MOUNT_ERR="$TRUST_ERR"
+      return 1
+    fi
+
+    if [ "$_esm_cur" = "/" ]; then
+      _esm_cur="/$_esm_part"
+    else
+      _esm_cur="$_esm_cur/$_esm_part"
+    fi
+
+    if [ -L "$_esm_cur" ]; then
+      TRUST_ERR="mountpoint path $_esm_cur is a symlink"
+      MOUNT_ERR="$TRUST_ERR"
+      return 1
+    fi
+
+    if [ -e "$_esm_cur" ]; then
+      if [ ! -d "$_esm_cur" ]; then
+        TRUST_ERR="mountpoint path $_esm_cur is not a directory"
+        MOUNT_ERR="$TRUST_ERR"
+        return 1
+      fi
+    else
+      _esm_mkdir_err=$(mkdir "$_esm_cur" 2>&1)
+      _esm_mkdir_rc=$?
+      if [ "$_esm_mkdir_rc" -ne 0 ]; then
+        _esm_mkdir_err=$(printf '%s' "$_esm_mkdir_err" | tr '\r\n' '  ')
+        MOUNT_ERR="failed to create $_esm_cur (rc=$_esm_mkdir_rc: ${_esm_mkdir_err:-no stderr})"
+        return 2
+      fi
+      if [ -L "$_esm_cur" ] || [ ! -d "$_esm_cur" ]; then
+        TRUST_ERR="mountpoint path $_esm_cur is not a real directory after creation"
+        MOUNT_ERR="$TRUST_ERR"
+        return 1
+      fi
+    fi
+  done
+
+  return 0
+}
+
 # Exact field-2 match against /proc/mounts (or configurable test path).
 is_mounted() {
   _im_target="${1:-}"
   _im_mounts="${2:-${PROC_MOUNTS:-/proc/mounts}}"
-  [ -n "$_im_target" ] || return 1
+  _im_target=$(normalize_path "$_im_target") || return 1
   [ -r "$_im_mounts" ] || return 1
 
   _im_mnt=""
@@ -559,56 +686,51 @@ mount_with_retry() {
 prep() {
   TRUST_ERR=""
   MOUNT_ERR=""
+  _prep_ch=$(normalize_path "${CH:-}") || {
+    TRUST_ERR="empty directory path"
+    return 1
+  }
+  CH="$_prep_ch"
   verify_trusted_dir "$CH" 0 || return 1
 
+  _prep_base="$CH"
+  if [ "$_prep_base" = "/" ]; then
+    _prep_base=""
+  fi
+
   # 1. /proc (required)
-  if ! is_mounted "$CH/proc"; then
-    _prep_mkdir_err=$(mkdir -p "$CH/proc" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      MOUNT_ERR="failed to create $CH/proc (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+  if ! is_mounted "$_prep_base/proc"; then
+    if ! ensure_safe_mountpoint "$CH" "proc"; then
       boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
       return 1
     fi
-    mount_with_retry "$CH/proc" required -t proc proc "$CH/proc" || return 1
+    mount_with_retry "$_prep_base/proc" required -t proc proc "$_prep_base/proc" || return 1
   fi
 
   # 2. /dev bind mount (required)
-  if ! is_mounted "$CH/dev"; then
-    _prep_mkdir_err=$(mkdir -p "$CH/dev" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      MOUNT_ERR="failed to create $CH/dev (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+  if ! is_mounted "$_prep_base/dev"; then
+    if ! ensure_safe_mountpoint "$CH" "dev"; then
       boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
       return 1
     fi
-    mount_with_retry "$CH/dev" required -o bind /dev "$CH/dev" || return 1
+    mount_with_retry "$_prep_base/dev" required -o bind /dev "$_prep_base/dev" || return 1
   fi
 
   # 3. /dev/pts (required; create mount point ONLY after /dev bind mount succeeds)
-  if ! is_mounted "$CH/dev/pts"; then
-    _prep_mkdir_err=$(mkdir -p "$CH/dev/pts" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      MOUNT_ERR="failed to create $CH/dev/pts (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+  if ! is_mounted "$_prep_base/dev/pts"; then
+    if ! ensure_safe_mountpoint "$CH" "dev/pts"; then
       boot_log "[BOOT] ERROR required mount prep failed: $MOUNT_ERR"
       return 1
     fi
-    mount_with_retry "$CH/dev/pts" required -t devpts devpts "$CH/dev/pts" || return 1
+    mount_with_retry "$_prep_base/dev/pts" required -t devpts devpts "$_prep_base/dev/pts" || return 1
   fi
 
   # 4. Android Wi-Fi control sockets bind mount (optional)
-  if ! is_mounted "$CH/data/misc/wifi/sockets"; then
-    _prep_mkdir_err=$(mkdir -p "$CH/data/misc/wifi/sockets" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/data/misc/wifi/sockets (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+  if ! is_mounted "$_prep_base/data/misc/wifi/sockets"; then
+    if ! ensure_safe_mountpoint "$CH" "data/misc/wifi/sockets"; then
+      boot_log "[BOOT] WARN optional mount degraded: $MOUNT_ERR"
     else
-      mount_with_retry "$CH/data/misc/wifi/sockets" optional -o bind /data/misc/wifi/sockets "$CH/data/misc/wifi/sockets" || true
+      mount_with_retry "$_prep_base/data/misc/wifi/sockets" optional -o bind /data/misc/wifi/sockets "$_prep_base/data/misc/wifi/sockets" || true
     fi
   fi
 

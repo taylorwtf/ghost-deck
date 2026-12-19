@@ -114,6 +114,128 @@ _s2_log() {
 }
 
 TRUST_ERR="${TRUST_ERR:-}"
+MOUNT_ERR="${MOUNT_ERR:-}"
+
+_s2_normalize_path() {
+  _s2np_path="${1:-}"
+  [ -n "$_s2np_path" ] || return 1
+  while :; do
+    case "$_s2np_path" in
+      *//*) _s2np_path="${_s2np_path%%//*}/${_s2np_path#*//}" ;;
+      *) break ;;
+    esac
+  done
+  while [ "$_s2np_path" != "/" ]; do
+    case "$_s2np_path" in
+      */) _s2np_path="${_s2np_path%/}" ;;
+      *) break ;;
+    esac
+  done
+  printf '%s\n' "$_s2np_path"
+}
+
+_s2_ensure_safe_mountpoint() {
+  _s2esm_base="${1:-}"
+  _s2esm_rel="${2:-}"
+  TRUST_ERR=""
+  MOUNT_ERR=""
+
+  _s2esm_base=$(_s2_normalize_path "$_s2esm_base") || {
+    TRUST_ERR="empty mountpoint base directory"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  }
+
+  if [ -L "$_s2esm_base" ]; then
+    TRUST_ERR="mountpoint base $_s2esm_base is a symlink"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+  if [ ! -d "$_s2esm_base" ]; then
+    TRUST_ERR="mountpoint base $_s2esm_base is not a directory"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+
+  if [ -z "$_s2esm_rel" ]; then
+    TRUST_ERR="empty relative mountpoint under $_s2esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+
+  while :; do
+    case "$_s2esm_rel" in
+      /*) _s2esm_rel="${_s2esm_rel#/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -z "$_s2esm_rel" ]; then
+    TRUST_ERR="empty relative mountpoint under $_s2esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  fi
+  _s2esm_rel=$(_s2_normalize_path "$_s2esm_rel") || {
+    TRUST_ERR="invalid relative mountpoint under $_s2esm_base"
+    MOUNT_ERR="$TRUST_ERR"
+    return 1
+  }
+
+  _s2esm_cur="$_s2esm_base"
+  _s2esm_rem="$_s2esm_rel"
+  while [ -n "$_s2esm_rem" ]; do
+    case "$_s2esm_rem" in
+      */*)
+        _s2esm_part="${_s2esm_rem%%/*}"
+        _s2esm_rem="${_s2esm_rem#*/}"
+        ;;
+      *)
+        _s2esm_part="$_s2esm_rem"
+        _s2esm_rem=""
+        ;;
+    esac
+
+    if [ -z "$_s2esm_part" ] || [ "$_s2esm_part" = "." ] || [ "$_s2esm_part" = ".." ]; then
+      TRUST_ERR="invalid mountpoint component '$_s2esm_part' under $_s2esm_base"
+      MOUNT_ERR="$TRUST_ERR"
+      return 1
+    fi
+
+    if [ "$_s2esm_cur" = "/" ]; then
+      _s2esm_cur="/$_s2esm_part"
+    else
+      _s2esm_cur="$_s2esm_cur/$_s2esm_part"
+    fi
+
+    if [ -L "$_s2esm_cur" ]; then
+      TRUST_ERR="mountpoint path $_s2esm_cur is a symlink"
+      MOUNT_ERR="$TRUST_ERR"
+      return 1
+    fi
+
+    if [ -e "$_s2esm_cur" ]; then
+      if [ ! -d "$_s2esm_cur" ]; then
+        TRUST_ERR="mountpoint path $_s2esm_cur is not a directory"
+        MOUNT_ERR="$TRUST_ERR"
+        return 1
+      fi
+    else
+      _s2esm_mkdir_err=$(mkdir "$_s2esm_cur" 2>&1)
+      _s2esm_mkdir_rc=$?
+      if [ "$_s2esm_mkdir_rc" -ne 0 ]; then
+        _s2esm_mkdir_err=$(printf '%s' "$_s2esm_mkdir_err" | tr '\r\n' '  ')
+        MOUNT_ERR="failed to create $_s2esm_cur (rc=$_s2esm_mkdir_rc: ${_s2esm_mkdir_err:-no stderr})"
+        return 2
+      fi
+      if [ -L "$_s2esm_cur" ] || [ ! -d "$_s2esm_cur" ]; then
+        TRUST_ERR="mountpoint path $_s2esm_cur is not a real directory after creation"
+        MOUNT_ERR="$TRUST_ERR"
+        return 1
+      fi
+    fi
+  done
+
+  return 0
+}
 
 _s2_get_uid() {
   _path="$1"
@@ -407,6 +529,16 @@ stage2_main() {
     fi
   fi
 
+  if [ "$_s2_lib_loaded" -eq 1 ]; then
+    _s2_norm_ch=$(normalize_path "${CH:-}") || _s2_norm_ch=""
+    _s2_norm_wifi=$(normalize_path "${WIFI_SOCKETS_DST:-}") || _s2_norm_wifi=""
+  else
+    _s2_norm_ch=$(_s2_normalize_path "${CH:-}") || _s2_norm_ch=""
+    _s2_norm_wifi=$(_s2_normalize_path "${WIFI_SOCKETS_DST:-}") || _s2_norm_wifi=""
+  fi
+  CH="$_s2_norm_ch"
+  WIFI_SOCKETS_DST="$_s2_norm_wifi"
+
   _s2_ch_trusted=0
   if [ "$_s2_lib_loaded" -eq 1 ]; then
     if verify_chroot_paths "$CH" 0; then
@@ -418,20 +550,59 @@ stage2_main() {
     fi
   fi
 
-  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
-    _s2_ch_trusted=0
-    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  _s2_wifi_rel=""
+  _s2_wifi_mkdir_rc=0
+  if [ "$_s2_ch_trusted" -eq 1 ]; then
+    if [ -z "$WIFI_SOCKETS_DST" ]; then
+      _s2_ch_trusted=0
+      TRUST_ERR="empty wifi sockets target path"
+    elif [ "$CH" = "/" ]; then
+      case "$WIFI_SOCKETS_DST" in
+        /*)
+          _s2_wifi_rel="${WIFI_SOCKETS_DST#/}"
+          if [ -z "$_s2_wifi_rel" ]; then
+            _s2_ch_trusted=0
+            TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is not under $CH"
+          fi
+          ;;
+        *)
+          _s2_ch_trusted=0
+          TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is outside chroot $CH"
+          ;;
+      esac
+    else
+      case "$WIFI_SOCKETS_DST" in
+        "$CH"/*)
+          _s2_wifi_rel="${WIFI_SOCKETS_DST#"$CH"/}"
+          ;;
+        *)
+          _s2_ch_trusted=0
+          TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is outside chroot $CH"
+          ;;
+      esac
+    fi
+  fi
+
+  if [ "$_s2_ch_trusted" -eq 1 ]; then
+    if [ "$_s2_lib_loaded" -eq 1 ]; then
+      ensure_safe_mountpoint "$CH" "$_s2_wifi_rel"
+      _s2_wifi_mkdir_rc=$?
+    else
+      _s2_ensure_safe_mountpoint "$CH" "$_s2_wifi_rel"
+      _s2_wifi_mkdir_rc=$?
+    fi
+    if [ "$_s2_wifi_mkdir_rc" -eq 1 ]; then
+      _s2_ch_trusted=0
+      TRUST_ERR="${TRUST_ERR:-${MOUNT_ERR:-untrusted wifi sockets target $WIFI_SOCKETS_DST}}"
+    fi
   fi
 
   if [ "$_s2_ch_trusted" -ne 1 ]; then
     stage2_log "[STAGE2] ERROR: REFUSED wifi sockets mount: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+  elif [ "$_s2_wifi_mkdir_rc" -ne 0 ]; then
+    stage2_log "[STAGE2] WARN: ${MOUNT_ERR:-failed to create $WIFI_SOCKETS_DST}"
   else
-    _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
-    _s2_mkdir_rc=$?
-    if [ "$_s2_mkdir_rc" -ne 0 ]; then
-      _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
-      stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
-    elif [ "$_s2_lib_loaded" -eq 1 ]; then
+    if [ "$_s2_lib_loaded" -eq 1 ]; then
       if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
         stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
       fi
@@ -536,7 +707,11 @@ stage2_main() {
     return 1
   fi
 
-  for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
+  _s2_ch_base="$CH"
+  if [ "$_s2_ch_base" = "/" ]; then
+    _s2_ch_base=""
+  fi
+  for _s2_req_mnt in "$_s2_ch_base/proc" "$_s2_ch_base/dev" "$_s2_ch_base/dev/pts"; do
     if ! is_mounted "$_s2_req_mnt"; then
       _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
       _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt" || true

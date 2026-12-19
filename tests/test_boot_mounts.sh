@@ -1212,5 +1212,285 @@ assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "dec
 chmod 700 "$WW_LOG_DIR"
 teardown_case
 
+# ==============================================================================
+# 13. Path normalization & non-symlink mountpoint verification
+# ==============================================================================
+
+# 13a. normalize_path() edge cases
+assert_eq "normalize_path preserves exact /" "/" "$(normalize_path "/")"
+assert_eq "normalize_path collapses /// to /" "/" "$(normalize_path "///")"
+assert_eq "normalize_path collapses duplicate slashes" "/data/local/linux/proc" "$(normalize_path "/data/local/linux//proc")"
+assert_eq "normalize_path strips trailing slashes" "/data/local/linux/proc" "$(normalize_path "/data/local/linux/proc///")"
+assert_eq "normalize_path collapses leading, middle, and trailing slashes" "/data/local/linux/dev/pts" "$(normalize_path "///data//local///linux//dev//pts///")"
+if normalize_path "" >/dev/null 2>&1; then
+  fail "normalize_path rejects empty path" "returned 0"
+else
+  pass "normalize_path rejects empty path"
+fi
+
+# 13b. is_mounted() with trailing and duplicate slashes and root /
+MOUNTS_NORM="$TMPDIR_ROOT/mounts_norm"
+cat > "$MOUNTS_NORM" <<'EOF'
+rootfs / rootfs ro 0 0
+proc /data/local/linux/proc proc rw,relatime 0 0
+devpts /data/local/linux/dev/pts devpts rw 0 0
+EOF
+
+if is_mounted "/data/local/linux//proc" "$MOUNTS_NORM"; then
+  pass "is_mounted matches target with duplicate slashes"
+else
+  fail "is_mounted matches target with duplicate slashes" "returned non-zero"
+fi
+
+if is_mounted "/data/local/linux/proc/" "$MOUNTS_NORM"; then
+  pass "is_mounted matches target with trailing slash"
+else
+  fail "is_mounted matches target with trailing slash" "returned non-zero"
+fi
+
+if is_mounted "///data//local/linux//dev//pts///" "$MOUNTS_NORM"; then
+  pass "is_mounted matches target with mixed repeated and trailing slashes"
+else
+  fail "is_mounted matches target with mixed repeated and trailing slashes" "returned non-zero"
+fi
+
+if is_mounted "/" "$MOUNTS_NORM" && is_mounted "///" "$MOUNTS_NORM"; then
+  pass "is_mounted matches root / and ///"
+else
+  fail "is_mounted matches root / and ///" "returned non-zero"
+fi
+
+if is_mounted "" "$MOUNTS_NORM"; then
+  fail "is_mounted rejects empty target" "returned 0"
+else
+  pass "is_mounted rejects empty target"
+fi
+
+# 13c. prep() with trailing slash in CH mounts canonical paths and is idempotent
+setup_case "prep_trailing_slash_ch"
+CANON_CH="$CH"
+CH="${CANON_CH}/"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$_tgt" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when CH has trailing slash"
+else
+  fail "prep() succeeds when CH has trailing slash" "returned non-zero: $MOUNT_ERR $TRUST_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() normalizes CH so mount targets have no //" "//" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts canonical /proc when CH had trailing slash" "$CANON_CH/proc" "$MOUNT_LOG_CONTENT"
+assert_eq "prep() mounts all 4 targets on first run" "4" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+CH="${CANON_CH}//"
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "second prep() with trailing slashes in CH is idempotent"
+else
+  fail "second prep() with trailing slashes in CH is idempotent" "returned non-zero: $MOUNT_ERR $TRUST_ERR"
+fi
+assert_eq "second prep() with trailing slashes invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# 13d. prep() rejects symlinked mount target ($CH/proc) without mounting
+setup_case "prep_symlink_proc_target"
+EXT_TARGET="$CASE_DIR/external_proc_target"
+mkdir -p "$EXT_TARGET"
+ln -s "$EXT_TARGET" "$CH/proc"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  fail "prep() rejects symlinked \$CH/proc target" "returned 0"
+else
+  pass "prep() rejects symlinked \$CH/proc target"
+fi
+assert_contains "prep() sets MOUNT_ERR mentioning symlink for \$CH/proc" "symlink" "$MOUNT_ERR"
+assert_eq "prep() invokes mount 0 times when \$CH/proc is a symlink" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# 13e. prep() rejects non-directory file at mount target ($CH/proc) without mounting
+setup_case "prep_file_proc_target"
+printf 'not a dir\n' > "$CH/proc"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  fail "prep() rejects regular file at \$CH/proc" "returned 0"
+else
+  pass "prep() rejects regular file at \$CH/proc"
+fi
+assert_contains "prep() sets MOUNT_ERR mentioning not a directory for \$CH/proc" "not a directory" "$MOUNT_ERR"
+assert_eq "prep() invokes mount 0 times when \$CH/proc is a regular file" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# 13f. prep() rejects symlinked parent directory for optional wifi sockets, logs warning, returns 0
+setup_case "prep_symlink_wifi_parent"
+EXT_WIFI="$CASE_DIR/external_wifi_parent"
+mkdir -p "$EXT_WIFI" "$CH/data"
+ln -s "$EXT_WIFI" "$CH/data/misc"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$_tgt" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional wifi sockets parent dir is a symlink"
+else
+  fail "prep() returns 0 when optional wifi sockets parent dir is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount optional wifi sockets when parent is symlink" "wifi/sockets" "$MOUNT_LOG_CONTENT"
+if [ ! -e "$EXT_WIFI/wifi" ]; then
+  pass "prep() does not create subdirectories inside symlinked parent target"
+else
+  fail "prep() does not create subdirectories inside symlinked parent target" "wifi dir was created"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs optional mount degraded warning for symlinked wifi parent" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "prep() logs symlink reason for wifi parent" "symlink" "$LOG_CONTENT"
+teardown_case
+
+# 13g. stage2-service.sh rejects symlinked parent dir and symlinked leaf (both lib-loaded and fallback)
+for _s2_mode in lib fallback; do
+  setup_stage2_full_case "stage2_wifi_parent_symlink_${_s2_mode}"
+  rm -rf "$CH/data"
+  EXT_S2_WIFI="$CASE_DIR/ext_s2_wifi"
+  mkdir -p "$EXT_S2_WIFI" "$CH/data"
+  ln -s "$EXT_S2_WIFI" "$CH/data/misc"
+  : > "$PROC_MOUNTS"
+  if [ "$_s2_mode" = "lib" ]; then
+    _s2_boot_lib="$REPO_ROOT/boot/99-deck.sh"
+  else
+    _s2_boot_lib="$CASE_DIR/missing_99_deck.sh"
+  fi
+
+  S2_OUT=$(
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_MOUNT_ONLY=1 \
+    DECK_BOOT_LIB="$_s2_boot_lib" \
+    CH="$CH" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  assert_eq "stage2 ($_s2_mode) rejects symlinked wifi parent dir" "1" "$S2_RC"
+  assert_contains "stage2 ($_s2_mode) logs REFUSED wifi sockets mount for symlinked parent" "REFUSED wifi sockets mount" "$S2_OUT"
+  assert_contains "stage2 ($_s2_mode) logs symlink reason for symlinked parent" "symlink" "$S2_OUT"
+  assert_eq "stage2 ($_s2_mode) invokes mount 0 times for symlinked parent" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+  if [ ! -e "$EXT_S2_WIFI/wifi" ]; then
+    pass "stage2 ($_s2_mode) does not create dirs inside symlinked parent target"
+  else
+    fail "stage2 ($_s2_mode) does not create dirs inside symlinked parent target" "wifi dir was created"
+  fi
+  teardown_case
+
+  setup_stage2_full_case "stage2_wifi_leaf_symlink_${_s2_mode}"
+  rm -rf "$WIFI_DST"
+  EXT_S2_LEAF="$CASE_DIR/ext_s2_leaf"
+  mkdir -p "$EXT_S2_LEAF"
+  ln -s "$EXT_S2_LEAF" "$WIFI_DST"
+  : > "$PROC_MOUNTS"
+  if [ "$_s2_mode" = "lib" ]; then
+    _s2_boot_lib="$REPO_ROOT/boot/99-deck.sh"
+  else
+    _s2_boot_lib="$CASE_DIR/missing_99_deck.sh"
+  fi
+
+  S2_OUT=$(
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_MOUNT_ONLY=1 \
+    DECK_BOOT_LIB="$_s2_boot_lib" \
+    CH="$CH/" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="${WIFI_DST}/" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  assert_eq "stage2 ($_s2_mode) rejects symlinked wifi leaf with trailing slash" "1" "$S2_RC"
+  assert_contains "stage2 ($_s2_mode) logs symlink reason for trailing-slash leaf" "symlink" "$S2_OUT"
+  assert_eq "stage2 ($_s2_mode) invokes mount 0 times for symlinked leaf" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+  teardown_case
+done
+
+# 13h. stage2-service.sh normalizes CH and WIFI_SOCKETS_DST with duplicate/trailing slashes
+for _s2_mode in lib fallback; do
+  setup_stage2_full_case "stage2_norm_slashes_${_s2_mode}"
+  if [ "$_s2_mode" = "lib" ]; then
+    _s2_boot_lib="$REPO_ROOT/boot/99-deck.sh"
+  else
+    _s2_boot_lib="$CASE_DIR/missing_99_deck.sh"
+  fi
+  S2_OUT=$(
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_MOUNT_ONLY=1 \
+    DECK_BOOT_LIB="$_s2_boot_lib" \
+    CH="${CH}/" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="${CH}//data/misc//wifi/sockets/" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  assert_eq "stage2 ($_s2_mode) accepts normalized CH and WIFI_SOCKETS_DST with extra slashes" "0" "$S2_RC"
+  assert_eq "stage2 ($_s2_mode) matches existing mount without remounting when slashes differ" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+  teardown_case
+done
+
+# 13i. stage2-service.sh full launch succeeds when CH has trailing slash
+setup_stage2_full_case "stage2_full_launch_trailing_slash_ch"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="${CH}/" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="${CH}//data/misc/wifi/sockets/" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 full launch succeeds when CH has trailing slash" "0" "$S2_RC"
+assert_eq "stage2 full launch with trailing slash CH invokes mount 0 times (already mounted)" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "stage2 full launch with trailing slash CH launches all 6 chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
