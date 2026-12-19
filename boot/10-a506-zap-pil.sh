@@ -20,6 +20,7 @@ PIL_PROC_MOUNTS="${PIL_PROC_MOUNTS:-/proc/mounts}"
 PIL_MOUNT_BIN="${PIL_MOUNT_BIN:-mount}"
 PIL_CHMOD_BIN="${PIL_CHMOD_BIN:-chmod}"
 PIL_CHOWN_BIN="${PIL_CHOWN_BIN:-chown}"
+PIL_MV_BIN="${PIL_MV_BIN:-mv}"
 PIL_RESTORECON_BIN="${PIL_RESTORECON_BIN:-restorecon}"
 PIL_SYNC_BIN="${PIL_SYNC_BIN:-sync}"
 
@@ -501,6 +502,7 @@ pil_restore_segments() {
     vfat|msdos) _rs_non_posix_fs=1 ;;
   esac
 
+  # Phase 1: Stage and verify all segments to temporary files before touching live targets.
   for _rs_seg in $PIL_SEGMENTS; do
     _rs_src="$_rs_stage_dir/$_rs_seg"
     _rs_dst="$_rs_target_dir/$_rs_seg"
@@ -516,7 +518,6 @@ pil_restore_segments() {
     if ! cp "$_rs_src" "$_rs_tmp" 2>/dev/null; then
       _rs_failed=1
       _rs_fail_reason="failed to copy $_rs_src to $_rs_tmp"
-      rm -f "$_rs_tmp" 2>/dev/null || true
       break
     fi
 
@@ -544,36 +545,97 @@ pil_restore_segments() {
       fi
     fi
 
+    if [ ! -r "$_rs_tmp" ]; then
+      _rs_failed=1
+      _rs_fail_reason="staged temp file $_rs_tmp is not readable"
+      break
+    fi
+
     _rs_expected=$(pil_manifest_hash_for "$_rs_manifest" "$_rs_seg") || {
       _rs_failed=1
       _rs_fail_reason="manifest lookup failed during copy for $_rs_seg"
-      rm -f "$_rs_tmp" 2>/dev/null || true
       break
     }
     _rs_copied_hash=$(pil_sha256_file "$_rs_tmp") || {
       _rs_failed=1
       _rs_fail_reason="failed to hash copied temp file $_rs_tmp"
-      rm -f "$_rs_tmp" 2>/dev/null || true
       break
     }
     if [ "$_rs_copied_hash" != "$_rs_expected" ]; then
       _rs_failed=1
       _rs_fail_reason="post-copy hash mismatch for $_rs_tmp"
-      rm -f "$_rs_tmp" 2>/dev/null || true
       break
-    fi
-
-    if ! mv -f "$_rs_tmp" "$_rs_dst" 2>/dev/null; then
-      _rs_failed=1
-      _rs_fail_reason="failed to atomically move $_rs_tmp to $_rs_dst"
-      rm -f "$_rs_tmp" 2>/dev/null || true
-      break
-    fi
-
-    if command -v "$PIL_RESTORECON_BIN" >/dev/null 2>&1; then
-      "$PIL_RESTORECON_BIN" "$_rs_dst" 2>/dev/null || true
     fi
   done
+
+  # Phase 2a: Back up existing live segments before committing staged files.
+  if [ "$_rs_failed" -eq 0 ]; then
+    for _rs_seg in $PIL_SEGMENTS; do
+      _rs_dst="$_rs_target_dir/$_rs_seg"
+      _rs_bak="$_rs_target_dir/.${_rs_seg}.bak.$$"
+
+      rm -f "$_rs_bak" 2>/dev/null || true
+      if [ -L "$_rs_dst" ]; then
+        _rs_failed=1
+        _rs_fail_reason="target $_rs_dst became a symlink"
+        break
+      fi
+      if [ -f "$_rs_dst" ]; then
+        if ! cp "$_rs_dst" "$_rs_bak" 2>/dev/null; then
+          _rs_failed=1
+          _rs_fail_reason="failed to back up $_rs_dst to $_rs_bak"
+          break
+        fi
+      fi
+    done
+  fi
+
+  # Phase 2b: Commit all staged files into live paths, rolling back on any move failure.
+  _rs_committed=""
+  if [ "$_rs_failed" -eq 0 ]; then
+    for _rs_seg in $PIL_SEGMENTS; do
+      _rs_dst="$_rs_target_dir/$_rs_seg"
+      _rs_tmp="$_rs_target_dir/.${_rs_seg}.tmp.$$"
+
+      if [ -L "$_rs_dst" ]; then
+        _rs_failed=1
+        _rs_fail_reason="target $_rs_dst became a symlink"
+        break
+      fi
+      if ! "$PIL_MV_BIN" -f "$_rs_tmp" "$_rs_dst" 2>/dev/null; then
+        _rs_failed=1
+        _rs_fail_reason="failed to atomically move $_rs_tmp to $_rs_dst"
+        break
+      fi
+      _rs_committed="$_rs_committed $_rs_seg"
+    done
+
+    if [ "$_rs_failed" -ne 0 ] && [ -n "$_rs_committed" ]; then
+      for _rs_seg in $_rs_committed; do
+        _rs_dst="$_rs_target_dir/$_rs_seg"
+        _rs_bak="$_rs_target_dir/.${_rs_seg}.bak.$$"
+        if [ -f "$_rs_bak" ]; then
+          if ! "$PIL_MV_BIN" -f "$_rs_bak" "$_rs_dst" 2>/dev/null; then
+            pil_log "WARN_ROLLBACK: failed to restore backup $_rs_bak to $_rs_dst"
+          fi
+        else
+          rm -f "$_rs_dst" 2>/dev/null || true
+        fi
+      done
+    fi
+  fi
+
+  # Phase 2c: Clean up all temporary and backup files before remounting read-only.
+  for _rs_seg in $PIL_SEGMENTS; do
+    rm -f "$_rs_target_dir/.${_rs_seg}.tmp.$$" "$_rs_target_dir/.${_rs_seg}.bak.$$" 2>/dev/null || true
+  done
+
+  # Phase 2d: Run best-effort restorecon on committed segments.
+  if [ "$_rs_failed" -eq 0 ] && command -v "$PIL_RESTORECON_BIN" >/dev/null 2>&1; then
+    for _rs_seg in $PIL_SEGMENTS; do
+      "$PIL_RESTORECON_BIN" "$_rs_target_dir/$_rs_seg" 2>/dev/null || true
+    done
+  fi
 
   if [ -n "${PIL_SYNC_BIN:-}" ]; then
     "$PIL_SYNC_BIN" 2>/dev/null || true

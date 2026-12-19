@@ -48,32 +48,35 @@ def _fake_adec(cls_name, data, maxoff=3):
         }
     if cls_name == "PCCH_Message" and data.startswith(b"PCCH"):
         return {
-            "message": {
-                "c1": ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]})
-            }
+            "message": (
+                "c1",
+                ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]}),
+            )
         }
     if cls_name == "BCCH_DL_SCH_Message" and data.startswith(b"SIB1"):
         idx = int(data.decode("ascii").split("_")[-1])
         return {
-            "message": {
-                "c1": {
-                    "systemInformationBlockType1": {
-                        "criticalExtensions": {
-                            "systemInformationBlockType1": {
-                                "cellIdentity": 1000 + idx,
-                                "trackingAreaCode": 200 + idx,
-                                "cellAccessRelatedInfo": {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1",
+                    {
+                        "cellAccessRelatedInfo": {
+                            "cellIdentity": (1000 + idx, 28),
+                            "trackingAreaCode": (200 + idx, 16),
+                            "plmn-IdentityList": [
+                                {
                                     "plmn-Identity": {
-                                        "plmn-IdentityList": [
-                                            {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}
-                                        ]
-                                    }
-                                },
-                            }
+                                        "mcc": [3, 1, 0],
+                                        "mnc": [4, 1, 0],
+                                    },
+                                    "cellReservedForOperatorUse": "notReserved",
+                                }
+                            ],
                         }
-                    }
-                }
-            }
+                    },
+                ),
+            )
         }
     return None
 
@@ -129,32 +132,43 @@ class TestLteDecodeBatching(unittest.TestCase):
     def _write_multi_file_dlfs(self):
         file1 = os.path.join(self.ring_dir, "0001.dlf")
         file2 = os.path.join(self.ring_dir, "0002.dlf")
+        base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+        self._phy_qs = [
+            base_q + (14 << 16),
+            base_q + (15 << 16),
+            base_q + (16 << 16),
+        ]
         p1 = b"".join([
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85)),
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-90)),
-            _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_V9"),
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85), q_ts=self._phy_qs[0]),
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-90), q_ts=self._phy_qs[1]),
+            _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_V9", q_ts=self._phy_qs[1]),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
                 _rrc_ota_body(101, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+                q_ts=self._phy_qs[1],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
                 _rrc_ota_body(101, 2100, 11, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+                q_ts=self._phy_qs[1],
             ),
         ])
         p2 = b"".join([
-            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82)),
+            _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82), q_ts=self._phy_qs[2]),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 12, lte_decode.CH_BCCH_BCH, b"MIB_2"),
+                q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 13, lte_decode.CH_PCCH, b"PCCH_2"),
+                q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
                 _rrc_ota_body(102, 2200, 14, lte_decode.CH_BCCH_DLSCH, b"SIB1_2"),
+                q_ts=self._phy_qs[2],
             ),
         ])
         with open(file1, "wb") as f:
@@ -212,7 +226,12 @@ class TestLteDecodeBatching(unittest.TestCase):
         try:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2)
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+            phy_ts_rows = [r[0] for r in conn.execute("SELECT ts FROM phy ORDER BY rowid").fetchall()]
+            self.assertEqual(len(phy_ts_rows), 3)
+            for ts, q in zip(phy_ts_rows, self._phy_qs):
+                self.assertAlmostEqual(ts, lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3, delta=1e-6)
+            self.assertLess(phy_ts_rows[0], phy_ts_rows[1])
+            self.assertLess(phy_ts_rows[1], phy_ts_rows[2])
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
             paging_row = conn.execute("SELECT n, recs FROM paging").fetchone()
             self.assertEqual(paging_row, (2, 4))
@@ -323,6 +342,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
     def test_ld_test_mirrors_batching_and_preserves_ring_path(self):
         self.assertEqual(ld_test.RING, "/root/deck/ld_test_ring")
+        self.assertFalse(hasattr(ld_test, "decode_sib"))
         self._write_multi_file_dlfs()
         connect_calls, spies, out, err = self._run_decode_with_spy(ld_test)
 
