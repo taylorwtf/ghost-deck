@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for Ghost Deck API JSON error serialization and HTTP 500 handling."""
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+sys.path.insert(0, DECK_DIR)
+
+import deck_server  # noqa: E402
+
+
+def _init_test_db(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE IF NOT EXISTS watch (key TEXT PRIMARY KEY, ts REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, txt TEXT)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS wifi "
+        "(bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz TEXT, rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS rssi_hist (key TEXT, ts REAL, v REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cells (ts REAL, sim TEXT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INT, cn0 REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS phy (ts REAL, rssi REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS mib (ts REAL, json TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS sib1 (ts REAL, pci INT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS ring_manifest (path TEXT, size INT, sha TEXT, ts REAL)")
+    conn.commit()
+    conn.close()
+
+
+class TestDeckServerErrorSerialization(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_err_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        _init_test_db(self.db_path)
+
+        self.token = "test-error-serialization-token-0123456789abcdef"
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_token = deck_server.AUTH_TOKEN
+        deck_server.RFDB = self.db_path
+        deck_server.AUTH_TOKEN = self.token
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.AUTH_TOKEN = self._orig_token
+
+    def _get(self, path):
+        req = urllib.request.Request(
+            self.base_url + path,
+            headers={"Authorization": f"Bearer {self.token}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8"), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8"), dict(e.headers)
+
+    def _assert_security_and_json_headers(self, headers):
+        lower = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(lower.get("content-type"), "application/json")
+        self.assertEqual(lower.get("cache-control"), "no-store")
+        self.assertEqual(lower.get("x-content-type-options"), "nosniff")
+        self.assertEqual(lower.get("x-frame-options"), "SAMEORIGIN")
+
+    def test_field_non_numeric_mhz_injection_returns_500_valid_json(self):
+        """Exact verification check from the task spec."""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:ff", "TestAP", 1, "2412", -50, "WPA2", "Vendor", 1000.0, 2000.0),
+        )
+        conn.execute(
+            "UPDATE wifi SET mhz = ? WHERE bssid = ?",
+            ('2412", "injected": true, "x": "', "aa:bb:cc:dd:ee:ff"),
+        )
+        conn.commit()
+        conn.close()
+
+        with self.assertLogs("deck_server", level="ERROR") as cm:
+            status, body, headers = self._get("/api/field")
+
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {"error": "internal server error"})
+        self.assertNotIn("injected", parsed)
+        self.assertNotIn("2412", body)
+        self.assertTrue(any("/api/field" in msg for msg in cm.output))
+
+    def test_exports_missing_dir_returns_500_without_path_disclosure(self):
+        """GET /api/exports returns HTTP 500 and omits internal filesystem path."""
+        with mock.patch("deck_server.os.listdir", side_effect=FileNotFoundError("[Errno 2] No such file or directory: '/data/adb/edge-core/export'")):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._get("/api/exports")
+
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {"error": "internal server error"})
+        self.assertNotIn("/data/adb/edge-core/export", body)
+        self.assertTrue(any("/api/exports" in msg for msg in cm.output))
+
+    def test_all_five_endpoints_serialize_special_char_exceptions_safely(self):
+        """All five GET routes return HTTP 500, valid JSON, no leaked paths/quotes/backslashes/newlines."""
+        malicious_exc = RuntimeError(
+            'boom "quote" \\backslash\\\nline2 ", "injected": true, "p": "/data/adb/edge-core/export/rf.db'
+        )
+        cases = [
+            ("/api/stage2", "deck_server.s2_bundle"),
+            ("/api/exports", "deck_server.os.listdir"),
+            ("/api/field", "deck_server.field_bundle"),
+            ("/api/insights", "deck_server.insights_bundle"),
+            ("/api/hist", "deck_server.hist_bundle"),
+        ]
+        for path, target in cases:
+            with self.subTest(path=path):
+                with mock.patch(target, side_effect=malicious_exc):
+                    with self.assertLogs("deck_server", level="ERROR") as cm:
+                        status, body, headers = self._get(path)
+
+                self.assertEqual(status, 500)
+                self._assert_security_and_json_headers(headers)
+                parsed = json.loads(body)
+                self.assertEqual(parsed, {"error": "internal server error"})
+                self.assertNotIn("injected", parsed)
+                self.assertNotIn("/data/adb/edge-core", body)
+                self.assertNotIn("backslash", body)
+                self.assertTrue(any(path in msg for msg in cm.output))
+
+    def test_contact_api_missing_key_returns_400_valid_json(self):
+        status, body, headers = self._get("/api/contact")
+        self.assertEqual(status, 400)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"err": "key"})
+
+    def test_success_responses_preserve_schemas(self):
+        """Healthy HTTP 200 responses on affected endpoints remain intact."""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("11:22:33:44:55:66", "GoodAP", 6, "2437", -55, "WPA2", "Vendor", 1000.0, 2000.0),
+        )
+        conn.commit()
+        conn.close()
+
+        status, body, _ = self._get("/api/field")
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertIn("keys", parsed)
+        self.assertIn("evts", parsed)
+        self.assertIn("watch", parsed)
+
+        status, body, _ = self._get("/api/insights")
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertIn("contacts", parsed)
+
+        status, body, _ = self._get("/api/hist")
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertIsInstance(parsed, dict)
+
+        status, body, _ = self._get("/api/stage2")
+        self.assertEqual(status, 200)
+        parsed = json.loads(body)
+        self.assertIn("wifi", parsed)
+        self.assertIn("ring", parsed)
+
+
+if __name__ == "__main__":
+    unittest.main()

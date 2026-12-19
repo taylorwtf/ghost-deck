@@ -232,7 +232,7 @@ class TestEtagCacheAndConnectionClosing(unittest.TestCase):
         missing_path = os.path.join(self.tmpdir, "does_not_exist.db")
         deck_server.RFDB = missing_path
         code, body, hdrs = self._get("/api/meta")
-        self.assertEqual(code, 200)
+        self.assertEqual(code, 500)
         self.assertEqual(hdrs.get("Cache-Control"), "no-store")
         self.assertIsNone(hdrs.get("ETag"))
         parsed = json.loads(body.decode("utf-8"))
