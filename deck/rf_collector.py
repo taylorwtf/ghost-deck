@@ -4,10 +4,15 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import trusted_io
+
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"
+SIDE = "/data/adb/edge-core/rf_state.json"
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -276,8 +281,8 @@ def lte_poll(db, st):
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        s = json.load(open(SIDE))
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
+        sim, cells = trusted_io.read_rf_state(SIDE)
+        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), sim, json.dumps(cells)))
         db.commit()
     except Exception:
         pass
