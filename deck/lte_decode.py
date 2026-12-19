@@ -16,7 +16,8 @@ PYLIBS = deck_config.PYLIBS_DIR
 if PYLIBS and PYLIBS not in sys.path:
     sys.path.insert(0, PYLIBS)
 
-RING = deck_config.RING_DIR
+RINGS = [deck_config.USB_RING_DIR, deck_config.RING_DIR]
+RING = RINGS[-1]
 
 def ensure_pycrate():
     try:
@@ -377,26 +378,26 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = sorted(os.listdir(RING))
-        ring_set = set(ring_files)
+        ring_files = [(ring, path) for ring in RINGS if os.path.isdir(ring) for path in sorted(os.listdir(ring))]
+        ring_set = {ring + ":" + path for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
-        for path in ring_files:
+        for ring, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
-            p = os.path.join(RING, path)
+            p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(path, 0)
+            off = st["offsets"].get(ring + ":" + path, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(path)
+                cached = _sha_cache.get(ring + ":" + path)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
@@ -479,10 +480,10 @@ def decode_once():
                             cells[(phy, freq)] = rec
                             n_parsed += 1
             if hasher is not None:
-                _sha_cache[path] = (ino, hashed_off, hasher)
+                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(path, None)
-            pending_offsets[path] = off
+                _sha_cache.pop(ring + ":" + path, None)
+            pending_offsets[ring + ":" + path] = off
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
