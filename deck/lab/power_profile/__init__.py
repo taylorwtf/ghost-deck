@@ -9,7 +9,24 @@ Production files (``deck/deck_server.py``, ``boot/99-deck.sh``,
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        lab_runtime_dir,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        lab_runtime_dir,
+    )
 
 ENV_OPT_IN = "DECK_LAB_POWER_PROFILE"
 
@@ -21,6 +38,7 @@ STATUS_STANDBY = "STANDBY"
 STANDBY_OPT_IN_DISABLED = "STANDBY_OPT_IN_DISABLED"
 STANDBY_SYSFS_UNAVAILABLE = "STANDBY_SYSFS_UNAVAILABLE"
 STANDBY_LOCK_CONTENTION = "STANDBY_LOCK_CONTENTION"
+STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
 STANDBY_NO_WRITABLE_CONTROLS = "STANDBY_NO_WRITABLE_CONTROLS"
 STANDBY_NO_WRITABLE_PMIC = "STANDBY_NO_WRITABLE_PMIC"
 STANDBY_WRITE_ERROR = "STANDBY_WRITE_ERROR"
@@ -32,16 +50,17 @@ VERIFY_READONLY = "verified_readonly"
 VERIFY_MISSING = "missing"
 VERIFY_UNVERIFIED = "unverified"
 
-# Default paths
+# Default paths (strictly isolated under /data/local/lab/power_profile/ or DECK_LAB_RUNTIME_ROOT)
 PACKAGE_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = str(PACKAGE_DIR / "out")
+DEFAULT_OUT_DIR = str(lab_runtime_dir("power_profile"))
 DEFAULT_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")
 DEFAULT_PROFILE_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_session.jsonl")
 DEFAULT_GUARD_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.jsonl")
-DEFAULT_GUARD_STATE_PATH = "/var/log/sentinel/guard.state"
+DEFAULT_GUARD_STATE_PATH = os.path.join(DEFAULT_OUT_DIR, "guard.state")
+DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 
 # Target sysfs attribute groups
 PMIC_CONTROL_ATTRS = (

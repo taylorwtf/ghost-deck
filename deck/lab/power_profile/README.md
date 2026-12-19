@@ -10,12 +10,12 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
    - Includes a real-signal benchmark mode sampling `current_now * voltage_now / 1e9` mW and thermal zones using the exact scaling rules of `deck/deck_server.py:L309-L345` to offline JSONL logs.
 2. **Stage 2 — Opt-In Profile Switcher (`profiles.py`)**:
    - Supports `recon_low_heat`, `balanced`, and `burst` profiles.
-   - Snapshots all probed writable `cpufreq` and `devfreq` settings to `out/baseline_snapshot.json` before any write.
+   - Snapshots all probed writable `cpufreq` and `devfreq` settings to `/data/local/lab/power_profile/baseline_snapshot.json` before any write.
    - Enforces a mandatory deadman timer (`--deadman-seconds > 0`) plus `SIGINT`, `SIGTERM`, `atexit`, and `finally` restoration so original governors and frequency limits restore automatically on exit, crash, signal, or timeout.
-   - Logs real mW and thermal deltas to offline JSONL (`out/profile_session.jsonl`).
+   - Logs real mW and thermal deltas to size-capped rotating offline JSONL (`/data/local/lab/power_profile/profile_session.jsonl`).
 3. **Versioned Battery-Ceiling Guard (`battery_guard.py`)**:
    - Applies 40%–80% charge hysteresis using only PMIC attributes confirmed writable by Stage 1 (`charging_enabled`, `input_suspend`, or `constant_charge_current_max`).
-   - Atomically updates `/var/log/sentinel/guard.state` in the whitespace-delimited format expected by `deck/deck_server.py:L343` (`<state_token> <capacity> <unix_ts>`).
+   - Atomically updates `/data/local/lab/power_profile/guard.state` (configurable via `--guard-state-path` or `DECK_LAB_RUNTIME_ROOT`) in the whitespace-delimited format expected by `deck/deck_server.py:L343` (`<state_token> <capacity> <unix_ts>`), keeping lab state isolated from production `/data/adb/edge-core/guard.state` until graduation.
    - Enters `STANDBY` with a clear diagnostic if no writable PMIC attribute exists, and restores original PMIC charging control on `SIGINT`/`SIGTERM` or daemon exit.
 
 ## Guardrails
@@ -25,7 +25,8 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
 - **ZERO-MOCK**: Never synthesizes fake mW, thermal, `devfreq`, or PMIC readings.
 - **OFFLINE-FIRST**: Python 3 standard library only; zero external network calls.
 - **SELF-HEALING**: Catches all `OSError` and `PermissionError` failures, degrades cleanly to `STANDBY`, and always attempts baseline restoration on failure.
-- **Single-writer safety**: Acquires a non-blocking `flock` lockfile before mutating governors or PMIC nodes and refuses concurrent writers with `STANDBY` (`STANDBY_LOCK_CONTENTION`).
+- **Single-writer & symlink safety**: Acquires a non-blocking `flock` lockfile under `/data/local/lab/power_profile/power_profile.lock` (`O_NOFOLLOW`, mode `0o600`) before mutating governors or PMIC nodes, refusing concurrent writers with `STANDBY` (`STANDBY_LOCK_CONTENTION`) and symlinked lock paths with `STANDBY` (`STANDBY_LOCK_UNSAFE_SYMLINK`).
+- **Bounded lab storage**: All runtime artifacts default under `/data/local/lab/power_profile/` (overridable via `DECK_LAB_RUNTIME_ROOT`), and all JSONL logs rotate under a 10 MiB aggregate cap via `deck/lab/runtime.py`.
 
 ## Unverified Hardware Assumptions
 
@@ -39,7 +40,7 @@ Until Stage 1 runs on-device on the TB-X704V:
 ```sh
 # 1. Stage 1 read-only capability probe + 5-minute real-signal baseline benchmark
 DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/probe.py \
-  --manifest-out /root/deck/lab/power_profile/out/capability_manifest.json \
+  --manifest-out /data/local/lab/power_profile/capability_manifest.json \
   --benchmark-seconds 300 --interval 5
 
 # 2. Stage 2 opt-in endurance profile with 10-minute deadman timer

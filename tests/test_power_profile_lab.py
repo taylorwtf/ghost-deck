@@ -17,8 +17,20 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.power_profile import (
+    DEFAULT_BENCHMARK_LOG_PATH,
+    DEFAULT_GUARD_LOG_PATH,
+    DEFAULT_GUARD_STATE_PATH,
+    DEFAULT_JSONL_BACKUPS,
+    DEFAULT_JSONL_MAX_BYTES,
+    DEFAULT_LOCK_PATH,
+    DEFAULT_MANIFEST_PATH,
+    DEFAULT_OUT_DIR,
+    DEFAULT_PROFILE_LOG_PATH,
+    DEFAULT_SNAPSHOT_PATH,
     ENV_OPT_IN,
+    PACKAGE_DIR,
     STANDBY_LOCK_CONTENTION,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
     STANDBY_NO_WRITABLE_CONTROLS,
     STANDBY_NO_WRITABLE_PMIC,
     STANDBY_OPT_IN_DISABLED,
@@ -37,7 +49,13 @@ from deck.lab.power_profile.battery_guard import (
     evaluate_hysteresis,
     format_guard_state,
 )
-from deck.lab.power_profile.io_utils import SingleInstanceLock, check_sysfs_available
+from deck.lab.power_profile.io_utils import (
+    LockBusyError,
+    SingleInstanceLock,
+    append_jsonl,
+    check_sysfs_available,
+    map_lock_error_reason,
+)
 from deck.lab.power_profile.probe import (
     read_battery_telemetry,
     read_thermal_zones,
@@ -46,6 +64,14 @@ from deck.lab.power_profile.probe import (
     run_capability_probe,
 )
 from deck.lab.power_profile.profiles import PowerProfileSession
+from deck.lab.runtime import (
+    DEFAULT_JSONL_BACKUPS as RUNTIME_DEFAULT_JSONL_BACKUPS,
+    DEFAULT_MAX_JSONL_BYTES as RUNTIME_DEFAULT_MAX_JSONL_BYTES,
+    ENV_RUNTIME_ROOT,
+    LockContentionError,
+    RotatingJsonlWriter,
+    STANDBY_LOCK_CONTENDED,
+)
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -730,6 +756,307 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+
+class TestPowerProfileLabRuntimeIsolation(unittest.TestCase):
+    def test_default_paths_resolve_under_data_local_lab_power_profile(self) -> None:
+        # When DECK_LAB_RUNTIME_ROOT is unset, defaults live under /data/local/lab/power_profile
+        expected_prefix = (
+            os.path.join(
+                os.environ.get(ENV_RUNTIME_ROOT, "").strip() or "/data/local/lab",
+                "power_profile",
+            )
+        )
+        default_paths = {
+            "DEFAULT_OUT_DIR": DEFAULT_OUT_DIR,
+            "DEFAULT_LOCK_PATH": DEFAULT_LOCK_PATH,
+            "DEFAULT_MANIFEST_PATH": DEFAULT_MANIFEST_PATH,
+            "DEFAULT_BENCHMARK_LOG_PATH": DEFAULT_BENCHMARK_LOG_PATH,
+            "DEFAULT_SNAPSHOT_PATH": DEFAULT_SNAPSHOT_PATH,
+            "DEFAULT_PROFILE_LOG_PATH": DEFAULT_PROFILE_LOG_PATH,
+            "DEFAULT_GUARD_LOG_PATH": DEFAULT_GUARD_LOG_PATH,
+            "DEFAULT_GUARD_STATE_PATH": DEFAULT_GUARD_STATE_PATH,
+        }
+        self.assertEqual(DEFAULT_OUT_DIR, expected_prefix)
+        for label, value in default_paths.items():
+            self.assertTrue(
+                value == expected_prefix or value.startswith(expected_prefix + os.sep),
+                f"{label} expected under {expected_prefix}, got {value!r}",
+            )
+            self.assertNotIn(str(PACKAGE_DIR), value, f"{label} leaked into git tree")
+            self.assertNotIn("/var/log/sentinel", value, f"{label} leaked to /var/log/sentinel")
+            self.assertNotIn("/data/adb/edge-core", value, f"{label} leaked to /data/adb/edge-core")
+
+        self.assertEqual(DEFAULT_JSONL_MAX_BYTES, RUNTIME_DEFAULT_MAX_JSONL_BYTES)
+        self.assertEqual(DEFAULT_JSONL_BACKUPS, RUNTIME_DEFAULT_JSONL_BACKUPS)
+
+        # Verify clean subprocess without DECK_LAB_RUNTIME_ROOT uses /data/local/lab/power_profile
+        clean_env = {k: v for k, v in os.environ.items() if k != ENV_RUNTIME_ROOT}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, deck.lab.power_profile as pp; "
+                    "print(json.dumps({"
+                    "'out': pp.DEFAULT_OUT_DIR, "
+                    "'guard_state': pp.DEFAULT_GUARD_STATE_PATH, "
+                    "'lock': pp.DEFAULT_LOCK_PATH}))"
+                ),
+            ],
+            cwd=str(REPO_ROOT),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        resolved = json.loads(proc.stdout)
+        self.assertEqual(resolved["out"], "/data/local/lab/power_profile")
+        self.assertEqual(
+            resolved["guard_state"], "/data/local/lab/power_profile/guard.state"
+        )
+        self.assertEqual(
+            resolved["lock"], "/data/local/lab/power_profile/power_profile.lock"
+        )
+
+    def test_zero_writes_outside_deck_lab_runtime_root_with_default_paths(self) -> None:
+        repo_out_dir = PACKAGE_DIR / "out"
+        existed_before = repo_out_dir.exists()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="84")
+            runtime_root = os.path.join(tmp, "lab_runtime")
+            env = {
+                ENV_OPT_IN: "1",
+                ENV_RUNTIME_ROOT: runtime_root,
+            }
+            expected_dir = Path(runtime_root) / "power_profile"
+
+            # 1. Benchmark with omitted log_path
+            bench = run_benchmark(
+                duration_seconds=0.1,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                env=env,
+                max_samples=2,
+            )
+            self.assertEqual(bench["status"], STATUS_OK)
+            self.assertEqual(
+                bench["log_path"], str(expected_dir / "baseline_benchmark.jsonl")
+            )
+            self.assertTrue((expected_dir / "baseline_benchmark.jsonl").is_file())
+
+            # 2. PowerProfileSession with omitted lock/snapshot/log paths
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                env=env,
+                install_signals=False,
+            )
+            res_prof = session.run(duration_seconds=0.08)
+            self.assertEqual(res_prof["status"], STATUS_OK)
+            self.assertEqual(
+                session.lock_path, str(expected_dir / "power_profile.lock")
+            )
+            self.assertEqual(
+                res_prof["snapshot_path"], str(expected_dir / "baseline_snapshot.json")
+            )
+            self.assertEqual(
+                res_prof["log_path"], str(expected_dir / "profile_session.jsonl")
+            )
+            self.assertTrue((expected_dir / "power_profile.lock").is_file())
+            self.assertTrue((expected_dir / "baseline_snapshot.json").is_file())
+            self.assertTrue((expected_dir / "profile_session.jsonl").is_file())
+
+            # 3. BatteryGuard with omitted lock/guard_state/log paths
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                env=env,
+                install_signals=False,
+            )
+            res_guard = guard.run(once=True)
+            self.assertEqual(res_guard["status"], STATUS_OK)
+            self.assertEqual(
+                res_guard["guard_state_path"], str(expected_dir / "guard.state")
+            )
+            self.assertEqual(
+                guard.log_path, str(expected_dir / "battery_guard.jsonl")
+            )
+            self.assertTrue((expected_dir / "guard.state").is_file())
+            self.assertTrue((expected_dir / "battery_guard.jsonl").is_file())
+
+            # Repo tree must remain untouched
+            self.assertEqual(repo_out_dir.exists(), existed_before)
+
+    def test_rotating_jsonl_caps_aggregate_bytes_across_helpers_and_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. append_jsonl wrapper
+            cap = 2048
+            backups = 2
+            raw_log = os.path.join(tmp, "raw.jsonl")
+            writer = RotatingJsonlWriter(
+                raw_log, max_total_bytes=cap, backup_count=backups
+            )
+            for idx in range(80):
+                append_jsonl(
+                    raw_log,
+                    {"seq": idx, "payload": "A" * 120},
+                    writer=writer,
+                )
+            self.assertLessEqual(writer.total_bytes(), cap)
+            self.assertTrue(os.path.exists(raw_log))
+            self.assertTrue(os.path.exists(f"{raw_log}.1"))
+
+            # 2. run_benchmark
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="85")
+            bench_log = os.path.join(tmp, "bench.jsonl")
+            bench = run_benchmark(
+                duration_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                log_path=bench_log,
+                env={ENV_OPT_IN: "1"},
+                sleep_fn=lambda _s: None,
+                max_samples=25,
+                jsonl_max_bytes=cap,
+                jsonl_backups=1,
+            )
+            self.assertEqual(bench["status"], STATUS_OK)
+            bench_total = RotatingJsonlWriter(
+                bench_log, max_total_bytes=cap, backup_count=1
+            ).total_bytes()
+            self.assertGreater(bench_total, 0)
+            self.assertLessEqual(bench_total, cap)
+            self.assertTrue(os.path.exists(f"{bench_log}.1"))
+
+            # 3. PowerProfileSession
+            prof_log = os.path.join(tmp, "prof.jsonl")
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "prof.lock"),
+                snapshot_path=os.path.join(tmp, "prof_snap.json"),
+                log_path=prof_log,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+                jsonl_max_bytes=cap,
+                jsonl_backups=1,
+            )
+            res_prof = session.run(duration_seconds=0.5)
+            self.assertEqual(res_prof["status"], STATUS_OK)
+            self.assertGreater(session._log_writer.total_bytes(), 0)
+            self.assertLessEqual(session._log_writer.total_bytes(), cap)
+
+            # 4. BatteryGuard
+            guard_log = os.path.join(tmp, "guard.jsonl")
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                log_path=guard_log,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+                jsonl_max_bytes=cap,
+                jsonl_backups=1,
+            )
+            res_guard = guard.run(max_cycles=15)
+            self.assertEqual(res_guard["status"], STATUS_OK)
+            self.assertGreater(guard._log_writer.total_bytes(), 0)
+            self.assertLessEqual(guard._log_writer.total_bytes(), cap)
+            self.assertTrue(os.path.exists(f"{guard_log}.1"))
+
+    def test_symlink_lock_refused_without_modifying_canary_across_components(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="82")
+            canary = Path(tmp) / "canary.txt"
+            canary_content = "DO_NOT_OVERWRITE_CANARY_42\n"
+            canary.write_text(canary_content, encoding="utf-8")
+
+            sym_lock = os.path.join(tmp, "symlink.lock")
+            os.symlink(str(canary), sym_lock)
+
+            # 1. SingleInstanceLock directly
+            lock = SingleInstanceLock(sym_lock)
+            with self.assertRaises(LockBusyError) as ctx:
+                lock.acquire()
+            self.assertIsInstance(ctx.exception, LockContentionError)
+            self.assertEqual(ctx.exception.reason, STANDBY_LOCK_UNSAFE_SYMLINK)
+            self.assertIsNone(ctx.exception.owner_pid)
+            self.assertEqual(canary.read_text(encoding="utf-8"), canary_content)
+
+            # 2. PowerProfileSession
+            session = PowerProfileSession(
+                profile="balanced",
+                deadman_seconds=5.0,
+                sys_root=str(sys_root),
+                lock_path=sym_lock,
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "prof.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_prof = session.run(duration_seconds=0.1)
+            self.assertEqual(res_prof["status"], STATUS_STANDBY)
+            self.assertEqual(res_prof["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+            self.assertEqual(canary.read_text(encoding="utf-8"), canary_content)
+
+            # 3. BatteryGuard
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=sym_lock,
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_guard = guard.run(once=True)
+            self.assertEqual(res_guard["status"], STATUS_STANDBY)
+            self.assertEqual(res_guard["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+            self.assertEqual(canary.read_text(encoding="utf-8"), canary_content)
+
+            # 4. Contention preserves owner_pid and reason mapping
+            real_lock = os.path.join(tmp, "real.lock")
+            with SingleInstanceLock(real_lock):
+                with self.assertRaises(LockBusyError) as busy_ctx:
+                    SingleInstanceLock(real_lock).acquire()
+                self.assertEqual(busy_ctx.exception.reason, STANDBY_LOCK_CONTENDED)
+                self.assertEqual(busy_ctx.exception.owner_pid, os.getpid())
+                self.assertEqual(
+                    map_lock_error_reason(busy_ctx.exception), STANDBY_LOCK_CONTENTION
+                )
+
+            # 5. Non-contention lock I/O error maps to STANDBY_WRITE_ERROR
+            io_err = LockBusyError(
+                real_lock, reason="STANDBY_LOCK_IO_ERROR:13"
+            )
+            self.assertEqual(map_lock_error_reason(io_err), STANDBY_WRITE_ERROR)
+
+    def test_direct_script_help_execution_without_pythonpath(self) -> None:
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        for rel in (
+            "deck/lab/power_profile/probe.py",
+            "deck/lab/power_profile/profiles.py",
+            "deck/lab/power_profile/battery_guard.py",
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / rel), "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Direct execution failed for {rel}: {proc.stderr}",
+            )
 
 
 if __name__ == "__main__":

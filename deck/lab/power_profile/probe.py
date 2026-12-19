@@ -37,6 +37,8 @@ from deck.lab.power_profile import (
     CPUFREQ_CONTROL_ATTRS,
     CPUFREQ_INFO_ATTRS,
     DEFAULT_BENCHMARK_LOG_PATH,
+    DEFAULT_JSONL_BACKUPS,
+    DEFAULT_JSONL_MAX_BYTES,
     DEFAULT_MANIFEST_PATH,
     DEVFREQ_CONTROL_ATTRS,
     DEVFREQ_INFO_ATTRS,
@@ -49,8 +51,10 @@ from deck.lab.power_profile import (
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
     USB_TELEMETRY_ATTRS,
     VERIFY_UNVERIFIED,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
+    RotatingJsonlWriter,
     append_jsonl,
     atomic_write_json,
     check_sysfs_available,
@@ -457,13 +461,20 @@ def run_benchmark(
     interval_seconds: float = 5.0,
     sys_root: str = "/sys",
     proc_root: str = "/proc",
-    log_path: str = DEFAULT_BENCHMARK_LOG_PATH,
+    log_path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     max_samples: Optional[int] = None,
+    jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+    jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
 ) -> Dict[str, Any]:
     """Run Stage 1 real-signal baseline benchmark, logging mW and thermals to JSONL."""
+    resolved_log_path = (
+        str(lab_runtime_dir("power_profile", env=env) / "baseline_benchmark.jsonl")
+        if log_path is None
+        else log_path
+    )
     if not is_opt_in_enabled(env):
         return {
             "stage": "stage1_benchmark",
@@ -471,7 +482,7 @@ def run_benchmark(
             "reason": STANDBY_OPT_IN_DISABLED,
             "utc": utc_iso(),
             "samples": 0,
-            "log_path": log_path,
+            "log_path": resolved_log_path,
         }
 
     sysfs_status = check_sysfs_available(sys_root=sys_root, proc_root=proc_root)
@@ -483,7 +494,7 @@ def run_benchmark(
             "utc": utc_iso(),
             "sysfs": sysfs_status,
             "samples": 0,
-            "log_path": log_path,
+            "log_path": resolved_log_path,
         }
 
     interval = max(0.05, float(interval_seconds))
@@ -495,6 +506,11 @@ def run_benchmark(
     mw_values: List[int] = []
     temp_values: List[float] = []
     write_errors: List[str] = []
+    log_writer = RotatingJsonlWriter(
+        resolved_log_path,
+        max_total_bytes=jsonl_max_bytes,
+        backup_count=jsonl_backups,
+    )
 
     while True:
         snap = sample_telemetry(sys_root=sys_root)
@@ -504,7 +520,7 @@ def run_benchmark(
             **snap,
         }
         try:
-            append_jsonl(log_path, record)
+            append_jsonl(resolved_log_path, record, writer=log_writer)
         except OSError as exc:
             write_errors.append(f"{type(exc).__name__}: {exc}")
 
@@ -527,7 +543,7 @@ def run_benchmark(
         "status": STATUS_OK,
         "reason": "benchmark_complete",
         "utc": utc_iso(),
-        "log_path": log_path,
+        "log_path": resolved_log_path,
         "duration_seconds": round(monotonic_fn() - start, 3),
         "samples": samples,
         "valid_mw_samples": len(mw_values),
@@ -581,7 +597,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--log-path",
-        default=DEFAULT_BENCHMARK_LOG_PATH,
+        default=None,
         help=f"JSONL log file for benchmark samples (default: {DEFAULT_BENCHMARK_LOG_PATH}).",
     )
     parser.add_argument(

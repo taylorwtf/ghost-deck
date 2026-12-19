@@ -36,26 +36,32 @@ if __package__ in (None, ""):
 
 from deck.lab.power_profile import (
     DEFAULT_DEADMAN_SECONDS,
+    DEFAULT_JSONL_BACKUPS,
+    DEFAULT_JSONL_MAX_BYTES,
     DEFAULT_LOCK_PATH,
     DEFAULT_PROFILE_LOG_PATH,
     DEFAULT_SNAPSHOT_PATH,
     ENV_OPT_IN,
     PROFILES,
     STANDBY_LOCK_CONTENTION,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
     STANDBY_NO_WRITABLE_CONTROLS,
     STANDBY_OPT_IN_DISABLED,
     STANDBY_SYSFS_UNAVAILABLE,
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
+    RotatingJsonlWriter,
     SingleInstanceLock,
     append_jsonl,
     atomic_write_json,
     check_sysfs_available,
     is_opt_in_enabled,
+    map_lock_error_reason,
     safe_write_text,
     utc_iso,
 )
@@ -344,31 +350,47 @@ class PowerProfileSession:
         interval_seconds: float = 5.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
-        lock_path: str = DEFAULT_LOCK_PATH,
-        snapshot_path: str = DEFAULT_SNAPSHOT_PATH,
-        log_path: str = DEFAULT_PROFILE_LOG_PATH,
+        lock_path: Optional[str] = None,
+        snapshot_path: Optional[str] = None,
+        log_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+        jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
     ) -> None:
         if profile not in PROFILES:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILES}")
         if deadman_seconds <= 0:
             raise ValueError("deadman_seconds must be strictly positive (> 0)")
 
+        runtime_dir = lab_runtime_dir("power_profile", env=env)
         self.profile = profile
         self.deadman_seconds = float(deadman_seconds)
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.sys_root = sys_root
         self.proc_root = proc_root
-        self.lock_path = lock_path
-        self.snapshot_path = snapshot_path
-        self.log_path = log_path
+        self.lock_path = (
+            str(runtime_dir / "power_profile.lock") if lock_path is None else lock_path
+        )
+        self.snapshot_path = (
+            str(runtime_dir / "baseline_snapshot.json")
+            if snapshot_path is None
+            else snapshot_path
+        )
+        self.log_path = (
+            str(runtime_dir / "profile_session.jsonl") if log_path is None else log_path
+        )
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self._log_writer = RotatingJsonlWriter(
+            self.log_path,
+            max_total_bytes=jsonl_max_bytes,
+            backup_count=jsonl_backups,
+        )
 
         self._restore_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -401,6 +423,7 @@ class PowerProfileSession:
                         "error_count": res["error_count"],
                         "utc": res["utc"],
                     },
+                    writer=self._log_writer,
                 )
             except OSError:
                 pass
@@ -472,7 +495,7 @@ class PowerProfileSession:
                 "stage": "stage2_profile",
                 "profile": self.profile,
                 "status": STATUS_STANDBY,
-                "reason": STANDBY_LOCK_CONTENTION,
+                "reason": map_lock_error_reason(exc),
                 "error": str(exc),
                 "utc": now,
             }
@@ -578,6 +601,7 @@ class PowerProfileSession:
                         "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
                         "utc": utc_iso(),
                     },
+                    writer=self._log_writer,
                 )
             except OSError:
                 pass
@@ -618,6 +642,7 @@ class PowerProfileSession:
                             "devfreq_governors": snap["devfreq_governors"],
                             "utc": snap["utc"],
                         },
+                        writer=self._log_writer,
                     )
                 except OSError:
                     pass
@@ -704,17 +729,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     parser.add_argument(
         "--lock-path",
-        default=DEFAULT_LOCK_PATH,
+        default=None,
         help=f"Single-writer flock path (default: {DEFAULT_LOCK_PATH}).",
     )
     parser.add_argument(
         "--snapshot-path",
-        default=DEFAULT_SNAPSHOT_PATH,
+        default=None,
         help=f"Baseline snapshot JSON path (default: {DEFAULT_SNAPSHOT_PATH}).",
     )
     parser.add_argument(
         "--log-path",
-        default=DEFAULT_PROFILE_LOG_PATH,
+        default=None,
         help=f"Session JSONL log path (default: {DEFAULT_PROFILE_LOG_PATH}).",
     )
     return parser

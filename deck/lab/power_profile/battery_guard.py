@@ -11,7 +11,8 @@ Safety guarantees:
   - Uses ONLY PMIC attributes confirmed writable by Stage 1 ``probe.py``:
     ``charging_enabled``, ``input_suspend``, or ``constant_charge_current_max``.
   - Enters ``STANDBY`` with a clear diagnostic if no writable PMIC node exists.
-  - Writes ``/var/log/sentinel/guard.state`` (configurable) in the whitespace-
+  - Writes ``/data/local/lab/power_profile/guard.state`` (configurable via
+    ``--guard-state-path`` or ``DECK_LAB_RUNTIME_ROOT``) in the whitespace-
     delimited format expected by ``deck/deck_server.py:L343``
     (``<state_token> <capacity> <unix_ts>``).
   - Restores the original PMIC attribute value on ``SIGINT``/``SIGTERM`` or
@@ -40,10 +41,13 @@ from deck.lab.power_profile import (
     DEFAULT_GUARD_LOG_PATH,
     DEFAULT_GUARD_STATE_PATH,
     DEFAULT_HIGH_PCT,
+    DEFAULT_JSONL_BACKUPS,
+    DEFAULT_JSONL_MAX_BYTES,
     DEFAULT_LOCK_PATH,
     DEFAULT_LOW_PCT,
     ENV_OPT_IN,
     STANDBY_LOCK_CONTENTION,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
     STANDBY_NO_WRITABLE_PMIC,
     STANDBY_OPT_IN_DISABLED,
     STANDBY_SYSFS_UNAVAILABLE,
@@ -51,14 +55,17 @@ from deck.lab.power_profile import (
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
+    RotatingJsonlWriter,
     SingleInstanceLock,
     append_jsonl,
     atomic_write_text,
     check_sysfs_available,
     is_opt_in_enabled,
+    map_lock_error_reason,
     safe_read_text,
     safe_write_text,
     utc_iso,
@@ -181,30 +188,46 @@ class BatteryGuard:
         interval_seconds: float = 30.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
-        lock_path: str = DEFAULT_LOCK_PATH,
-        guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
-        log_path: str = DEFAULT_GUARD_LOG_PATH,
+        lock_path: Optional[str] = None,
+        guard_state_path: Optional[str] = None,
+        log_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+        jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
     ) -> None:
         if not (0 < low_pct < high_pct <= 100):
             raise ValueError(
                 f"Invalid hysteresis thresholds: low_pct={low_pct}, high_pct={high_pct}"
             )
+        runtime_dir = lab_runtime_dir("power_profile", env=env)
         self.low_pct = int(low_pct)
         self.high_pct = int(high_pct)
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.sys_root = sys_root
         self.proc_root = proc_root
-        self.lock_path = lock_path
-        self.guard_state_path = guard_state_path
-        self.log_path = log_path
+        self.lock_path = (
+            str(runtime_dir / "power_profile.lock") if lock_path is None else lock_path
+        )
+        self.guard_state_path = (
+            str(runtime_dir / "guard.state")
+            if guard_state_path is None
+            else guard_state_path
+        )
+        self.log_path = (
+            str(runtime_dir / "battery_guard.jsonl") if log_path is None else log_path
+        )
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self._log_writer = RotatingJsonlWriter(
+            self.log_path,
+            max_total_bytes=jsonl_max_bytes,
+            backup_count=jsonl_backups,
+        )
 
         self._stop_event = threading.Event()
         self._exit_reason = "completed"
@@ -282,7 +305,7 @@ class BatteryGuard:
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
-                "reason": STANDBY_LOCK_CONTENTION,
+                "reason": map_lock_error_reason(exc),
                 "error": str(exc),
                 "utc": now,
             }
@@ -423,6 +446,7 @@ class BatteryGuard:
                             "guard_state_error": state_err,
                             "utc": utc_iso(),
                         },
+                        writer=self._log_writer,
                     )
                 except OSError:
                     pass
@@ -526,17 +550,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     parser.add_argument(
         "--lock-path",
-        default=DEFAULT_LOCK_PATH,
+        default=None,
         help=f"Single-writer flock path (default: {DEFAULT_LOCK_PATH}).",
     )
     parser.add_argument(
         "--guard-state-path",
-        default=DEFAULT_GUARD_STATE_PATH,
+        default=None,
         help=f"Path to guard.state (default: {DEFAULT_GUARD_STATE_PATH}).",
     )
     parser.add_argument(
         "--log-path",
-        default=DEFAULT_GUARD_LOG_PATH,
+        default=None,
         help=f"JSONL log path (default: {DEFAULT_GUARD_LOG_PATH}).",
     )
     return parser

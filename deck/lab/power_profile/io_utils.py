@@ -6,16 +6,43 @@ Strictly Python 3 standard library only, offline-first, and self-healing.
 from __future__ import annotations
 
 import errno
-import fcntl
 import json
 import os
 import stat
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        LockContentionError,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        is_lock_held,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        LockContentionError,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        is_lock_held,
+    )
+
 from . import (
     ENV_OPT_IN,
+    STANDBY_LOCK_CONTENTION,
+    STANDBY_LOCK_UNSAFE_SYMLINK,
+    STANDBY_WRITE_ERROR,
     VERIFY_MISSING,
     VERIFY_READONLY,
     VERIFY_UNVERIFIED,
@@ -35,63 +62,30 @@ def utc_iso(ts: Optional[float] = None) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 
 
-class LockBusyError(RuntimeError):
-    """Raised when another writer already holds the non-blocking flock."""
+class LockBusyError(LockContentionError):
+    """Raised when another writer already holds the non-blocking flock or lock path is unsafe."""
 
 
-class SingleInstanceLock:
-    """Non-blocking flock-based single-writer lockfile."""
+class SingleInstanceLock(LabInstanceLock):
+    """Non-blocking flock-based single-writer lockfile with symlink refusal."""
 
-    def __init__(self, lock_path: str) -> None:
-        self.lock_path = lock_path
-        self._fd: Optional[int] = None
+    def acquire(self) -> None:  # type: ignore[override]
+        res = self.try_acquire()
+        if not res.acquired:
+            raise LockBusyError(
+                res.lock_path,
+                owner_pid=res.owner_pid,
+                reason=res.reason,
+            )
 
-    def acquire(self) -> None:
-        parent = os.path.dirname(os.path.abspath(self.lock_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(fd)
-            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-                raise LockBusyError(
-                    f"Lock already held: {self.lock_path}"
-                ) from exc
-            raise
-        try:
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            os.fsync(fd)
-        except OSError:
-            pass
-        self._fd = fd
 
-    def release(self) -> None:
-        fd = self._fd
-        if fd is None:
-            return
-        self._fd = None
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-    @property
-    def locked(self) -> bool:
-        return self._fd is not None
-
-    def __enter__(self) -> "SingleInstanceLock":
-        self.acquire()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
+def map_lock_error_reason(exc: LockBusyError) -> str:
+    """Map a ``LockBusyError`` reason into a power_profile STANDBY reason code."""
+    if exc.reason == STANDBY_LOCK_UNSAFE_SYMLINK:
+        return STANDBY_LOCK_UNSAFE_SYMLINK
+    if exc.reason in (STANDBY_LOCK_CONTENDED, STANDBY_LOCK_CONTENTION):
+        return STANDBY_LOCK_CONTENTION
+    return STANDBY_WRITE_ERROR
 
 
 def atomic_write_text(path: str, content: str) -> None:
@@ -123,16 +117,21 @@ def atomic_write_json(path: str, payload: Mapping[str, Any]) -> None:
     atomic_write_text(path, text)
 
 
-def append_jsonl(path: str, record: Mapping[str, Any]) -> None:
-    """Append a single compact JSON record to a JSONL file."""
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    line = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
-    with open(abs_path, "a", encoding="utf-8") as handle:
-        handle.write(line)
-        handle.flush()
+def append_jsonl(
+    path: str,
+    record: Mapping[str, Any],
+    *,
+    max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+    backup_count: int = DEFAULT_JSONL_BACKUPS,
+    writer: Optional[RotatingJsonlWriter] = None,
+) -> None:
+    """Append a single compact JSON record through the size-capped rotating writer."""
+    target_writer = writer or RotatingJsonlWriter(
+        path,
+        max_total_bytes=max_total_bytes,
+        backup_count=backup_count,
+    )
+    target_writer.append(record)
 
 
 def safe_read_text(path: str) -> Optional[str]:
