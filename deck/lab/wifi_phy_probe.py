@@ -17,9 +17,13 @@ Guardrails:
 import argparse
 import json
 import os
+import re
+import shutil
 import signal
 import socket
 import sqlite3
+import stat
+import subprocess
 import sys
 import threading
 import time
@@ -58,11 +62,21 @@ DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock")
 DEFAULT_TIMEOUT = 1.5
 DEFAULT_INTERVAL = 15.0
 DEFAULT_MAX_BSS = 64
+DEFAULT_SCAN_WAIT_S = 1.0
+MAX_SCAN_WAIT_S = 5.0
+MAX_RSSI_HISTORY_SAMPLES = 64
 DEFAULT_RETENTION_S = DEFAULT_SQLITE_RETENTION_S
 DEFAULT_MAX_DB_BYTES = DEFAULT_SQLITE_MAX_BYTES
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy")
+LOCAL_PHY_CAPS_TABLE = "local_phy_caps"
+
+# Physical validity bounds matching deck/lab/wifi_motion_lab.py (ZERO-MOCK).
+MIN_VALID_RSSI_DBM = -120
+MAX_VALID_RSSI_DBM = -1
+MIN_VALID_NOISE_DBM = -120
+MAX_VALID_NOISE_DBM = -1
 
 # Fields whose availability on the stock Lenovo Tab 4 10 Plus (TB-X704V)
 # prima 3.18.140 wpa_supplicant driver requires on-device hardware verification.
@@ -90,13 +104,77 @@ def _safe_int(val):
         return None
 
 
+def is_valid_rssi(val):
+    """Return True if val is a physically plausible Wi-Fi RSSI in dBm (-120..-1)."""
+    return val is not None and MIN_VALID_RSSI_DBM <= val <= MAX_VALID_RSSI_DBM
+
+
+def is_valid_noise(val):
+    """Return True if val is a physically plausible Wi-Fi noise floor in dBm (-120..-1)."""
+    return val is not None and MIN_VALID_NOISE_DBM <= val <= MAX_VALID_NOISE_DBM
+
+
+def is_valid_freq(val):
+    """Return True if val is a valid positive Wi-Fi frequency in MHz."""
+    return val is not None and val > 0
+
+
+def is_valid_linkspeed(val):
+    """Return True if val is a valid positive Wi-Fi link speed in Mbps."""
+    return val is not None and val > 0
+
+
+def _valid_rssi(val):
+    return val if is_valid_rssi(val) else None
+
+
+def _valid_noise(val):
+    return val if is_valid_noise(val) else None
+
+
+def _valid_freq(val):
+    return val if is_valid_freq(val) else None
+
+
+def _valid_linkspeed(val):
+    return val if is_valid_linkspeed(val) else None
+
+
+def preflight_wpa_socket(sock_path=DEFAULT_SOCK):
+    """Read-only preflight check for the wpa_supplicant control socket.
+
+    Verifies path existence, Unix domain socket type (S_ISSOCK), and read/write
+    permissions without invoking mount() or modifying the filesystem.
+    """
+    if not sock_path:
+        return {"status": "STANDBY", "reason": "socket_path_empty"}
+    try:
+        st = os.stat(sock_path)
+    except FileNotFoundError:
+        return {"status": "STANDBY", "reason": "socket_absent"}
+    except PermissionError:
+        return {"status": "STANDBY", "reason": "socket_permission_denied"}
+    except OSError:
+        return {"status": "STANDBY", "reason": "socket_stat_error"}
+
+    if not stat.S_ISSOCK(st.st_mode):
+        return {"status": "STANDBY", "reason": "not_a_socket"}
+
+    has_rw_bits = bool(st.st_mode & 0o444) and bool(st.st_mode & 0o222)
+    if not has_rw_bits or not os.access(sock_path, os.R_OK | os.W_OK):
+        return {"status": "STANDBY", "reason": "socket_permission_denied"}
+
+    return {"status": "OK", "reason": None}
+
+
 def wpa_cmd(cmd, sock_path=DEFAULT_SOCK, timeout=DEFAULT_TIMEOUT):
     """Send a single wpa_supplicant control command with a bounded timeout.
 
     Returns (status, payload) where status is 'OK' or 'STANDBY'.
     """
-    if not sock_path or not os.path.exists(sock_path):
-        return "STANDBY", "ERR socket_absent"
+    preflight = preflight_wpa_socket(sock_path)
+    if preflight["status"] != "OK":
+        return "STANDBY", "ERR " + preflight["reason"]
 
     sock_dir = os.path.dirname(sock_path) or "/tmp"
     client_path = os.path.join(
@@ -167,10 +245,12 @@ def parse_scan_results(raw):
         bssid = p[0].strip()
         if not bssid or ":" not in bssid:
             continue
-        freq = _safe_int(p[1])
-        rssi = _safe_int(p[2])
-        if freq is None or rssi is None:
+        raw_freq = _safe_int(p[1])
+        raw_rssi = _safe_int(p[2])
+        if raw_freq is None or raw_rssi is None:
             continue
+        freq = _valid_freq(raw_freq)
+        rssi = _valid_rssi(raw_rssi)
         flags = p[3].strip() or None
         ssid = (p[4].strip() if len(p) >= 5 else "") or "<hidden>"
         rows.append(
@@ -256,8 +336,109 @@ def parse_ies(ie_hex):
     return out
 
 
+def _standby_local_phy_caps(reason):
+    return {
+        "status": "STANDBY",
+        "reason": reason,
+        "wiphy": None,
+        "ftm_initiator": None,
+        "ftm_responder": None,
+        "channel_widths_mhz": None,
+        "ht_supported": None,
+        "vht_supported": None,
+    }
+
+
+def parse_iw_phy(raw):
+    """Parse read-only `iw phy` output for local RTT (802.11mc FTM) and width caps."""
+    if not raw or not raw.strip():
+        return _standby_local_phy_caps("iw_empty_output")
+
+    wiphy_match = re.search(r"^\s*Wiphy\s+(\S+)", raw, re.MULTILINE)
+    if not wiphy_match:
+        return _standby_local_phy_caps("iw_empty_output")
+    wiphy = wiphy_match.group(1)
+
+    ht_supported = bool(
+        re.search(r"\bHT20(?:/HT40)?\b|HT\s+RX\s+MCS\s+rate", raw, re.IGNORECASE)
+    )
+    vht_supported = bool(re.search(r"\bVHT\s+Capabilities\b", raw, re.IGNORECASE))
+
+    widths = set()
+    if ht_supported or re.search(r"\b20\s*MHz\b|\bFrequencies:", raw, re.IGNORECASE):
+        widths.add(20)
+    if re.search(r"\bHT20/HT40\b|\bHT40\b|\b40\s*MHz\b", raw, re.IGNORECASE):
+        widths.add(40)
+    if vht_supported or re.search(r"\b80\s*MHz\b", raw, re.IGNORECASE):
+        widths.add(80)
+    for line in raw.splitlines():
+        if re.search(r"neither\s+160\s+nor\s+80\+80", line, re.IGNORECASE):
+            continue
+        if re.search(r"\b160\s*MHz\b", line, re.IGNORECASE):
+            widths.add(160)
+            break
+
+    ftm_initiator = bool(
+        re.search(
+            r"\bFTM_INITIATOR\b|\bFTM\s+initiator\b|\b802\.11mc\s+initiator\b",
+            raw,
+            re.IGNORECASE,
+        )
+    )
+    ftm_responder = bool(
+        re.search(
+            r"\bFTM_RESPONDER\b|\bFTM\s+responder\b|\b802\.11mc\s+responder\b",
+            raw,
+            re.IGNORECASE,
+        )
+    )
+
+    return {
+        "status": "LIVE",
+        "reason": None,
+        "wiphy": wiphy,
+        "ftm_initiator": ftm_initiator,
+        "ftm_responder": ftm_responder,
+        "channel_widths_mhz": sorted(widths),
+        "ht_supported": ht_supported,
+        "vht_supported": vht_supported,
+    }
+
+
+def probe_local_nl80211_caps(timeout=DEFAULT_TIMEOUT, iw_bin="iw"):
+    """Run read-only `iw phy` with a bounded timeout to audit local driver capabilities."""
+    if not iw_bin:
+        return _standby_local_phy_caps("iw_not_found")
+    if os.path.sep not in iw_bin and shutil.which(iw_bin) is None:
+        return _standby_local_phy_caps("iw_not_found")
+    try:
+        proc = subprocess.run(
+            [iw_bin, "phy"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return _standby_local_phy_caps("iw_not_found")
+    except subprocess.TimeoutExpired:
+        return _standby_local_phy_caps("iw_timeout")
+    except PermissionError:
+        return _standby_local_phy_caps("iw_permission_denied")
+    except OSError:
+        return _standby_local_phy_caps("iw_error")
+
+    if proc.returncode != 0:
+        err_text = (proc.stderr or "").lower()
+        if any(tok in err_text for tok in ("permission denied", "operation not permitted", "eperm", "eacces")):
+            return _standby_local_phy_caps("iw_permission_denied")
+        return _standby_local_phy_caps(f"iw_rc_{proc.returncode}")
+
+    return parse_iw_phy(proc.stdout)
+
+
 def parse_signal_poll(raw):
-    """Parse wpa_supplicant SIGNAL_POLL output. Missing fields remain None."""
+    """Parse wpa_supplicant SIGNAL_POLL output. Missing/invalid fields remain None."""
     kv = parse_kv_lines(raw)
     if not kv:
         return {
@@ -270,20 +451,24 @@ def parse_signal_poll(raw):
             "width": None,
             "raw": {},
         }
+    rssi = _valid_rssi(_safe_int(kv.get("RSSI")))
+    noise = _valid_noise(_safe_int(kv.get("NOISE")))
+    freq = _valid_freq(_safe_int(kv.get("FREQUENCY")))
+    linkspeed = _valid_linkspeed(_safe_int(kv.get("LINKSPEED")))
     return {
-        "status": "LIVE",
-        "rssi": _safe_int(kv.get("RSSI")),
-        "noise": _safe_int(kv.get("NOISE")),
+        "status": "LIVE" if rssi is not None else "STANDBY",
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("SNR")),
-        "freq": _safe_int(kv.get("FREQUENCY")),
-        "linkspeed": _safe_int(kv.get("LINKSPEED")),
+        "freq": freq,
+        "linkspeed": linkspeed,
         "width": kv.get("WIDTH") or None,
         "raw": kv,
     }
 
 
 def parse_bss(raw, fallback_bssid=None):
-    """Parse wpa_supplicant BSS <bssid> output. Missing fields remain None."""
+    """Parse wpa_supplicant BSS <bssid> output. Missing/invalid fields remain None."""
     kv = parse_kv_lines(raw)
     if not kv:
         return None
@@ -294,9 +479,9 @@ def parse_bss(raw, fallback_bssid=None):
     return {
         "bssid": bssid,
         "ssid": kv.get("ssid") or "<hidden>",
-        "freq": _safe_int(kv.get("freq")),
-        "rssi": _safe_int(kv.get("level")),
-        "noise": _safe_int(kv.get("noise")),
+        "freq": _valid_freq(_safe_int(kv.get("freq"))),
+        "rssi": _valid_rssi(_safe_int(kv.get("level"))),
+        "noise": _valid_noise(_safe_int(kv.get("noise"))),
         "snr": _safe_int(kv.get("snr")),
         "age": _safe_int(kv.get("age")),
         "tsf": _safe_int(kv.get("tsf")),
@@ -352,10 +537,40 @@ def init_lab_db(db_path=DEFAULT_DB):
             ftm_initiator INTEGER,
             raw_keys TEXT
         );
+        CREATE TABLE IF NOT EXISTS local_phy_caps (
+            ts REAL,
+            status TEXT,
+            reason TEXT,
+            wiphy TEXT,
+            ftm_initiator INTEGER,
+            ftm_responder INTEGER,
+            channel_widths_json TEXT,
+            ht_supported INTEGER,
+            vht_supported INTEGER
+        );
         """
     )
     conn.commit()
     return conn
+
+
+def _ensure_local_phy_caps_table(conn):
+    """Ensure local_phy_caps table exists on pre-existing wifi_phy.db files."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS local_phy_caps (
+            ts REAL,
+            status TEXT,
+            reason TEXT,
+            wiphy TEXT,
+            ftm_initiator INTEGER,
+            ftm_responder INTEGER,
+            channel_widths_json TEXT,
+            ht_supported INTEGER,
+            vht_supported INTEGER
+        )
+        """
+    )
 
 
 def prune_lab_db(
@@ -367,10 +582,17 @@ def prune_lab_db(
     batch_size=1000,
     max_batches=20,
 ):
-    """Prune expired rows across probe_cycles, signal_poll, and bss_phy."""
+    """Prune expired rows across probe_cycles, signal_poll, bss_phy, and local_phy_caps."""
+    tables = list(LAB_DB_TABLES)
+    has_caps = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (LOCAL_PHY_CAPS_TABLE,),
+    ).fetchone()
+    if has_caps:
+        tables.append(LOCAL_PHY_CAPS_TABLE)
     return prune_sqlite_tables(
         conn,
-        LAB_DB_TABLES,
+        tables,
         now=now,
         retention_s=retention_s,
         max_db_bytes=max_db_bytes,
@@ -396,6 +618,48 @@ def summarize_unverified_fields(signal_data, bss_records):
     return status
 
 
+def _update_scan_rssi_variance(bss_records, scan_rows, rssi_history):
+    """Update per-BSSID valid RSSI samples and compute scan-to-scan mean & variance.
+
+    Variance is computed only when 2+ valid RSSI samples exist; single-cycle runs
+    leave variance as None.
+    """
+    cycle_rssi = {}
+    for row in scan_rows:
+        bssid = row.get("bssid")
+        rssi = row.get("rssi")
+        if bssid and is_valid_rssi(rssi):
+            cycle_rssi[bssid] = rssi
+    for rec in bss_records:
+        bssid = rec.get("bssid")
+        rssi = rec.get("rssi")
+        if bssid and is_valid_rssi(rssi):
+            cycle_rssi[bssid] = rssi
+
+    stats = {}
+    for bssid, rssi in cycle_rssi.items():
+        if rssi_history is not None:
+            samples = rssi_history.setdefault(bssid, [])
+            samples.append(rssi)
+            if len(samples) > MAX_RSSI_HISTORY_SAMPLES:
+                del samples[:-MAX_RSSI_HISTORY_SAMPLES]
+        else:
+            samples = [rssi]
+
+        n = len(samples)
+        mean_val = sum(samples) / n
+        if n >= 2:
+            var_val = round(sum((x - mean_val) ** 2 for x in samples) / (n - 1), 4)
+        else:
+            var_val = None
+        stats[bssid] = {
+            "count": n,
+            "mean": round(mean_val, 3),
+            "variance": var_val,
+        }
+    return stats
+
+
 def probe_once(
     sock_path=DEFAULT_SOCK,
     db_conn=None,
@@ -405,18 +669,32 @@ def probe_once(
     jsonl_writer=None,
     jsonl_max_bytes=DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups=DEFAULT_JSONL_BACKUPS,
+    active_scan=False,
+    scan_wait_s=DEFAULT_SCAN_WAIT_S,
+    rssi_history=None,
+    local_phy_caps=None,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
     t0 = time.monotonic()
     ts = time.time()
 
-    if not sock_path or not os.path.exists(sock_path):
+    preflight = preflight_wpa_socket(sock_path)
+    caps = local_phy_caps if local_phy_caps is not None else probe_local_nl80211_caps(timeout=timeout)
+    scan_rows = []
+
+    if preflight["status"] != "OK":
         signal_data = parse_signal_poll("")
         bss_records = []
         status = "STANDBY"
     else:
         sig_status, sig_raw = wpa_cmd("SIGNAL_POLL", sock_path=sock_path, timeout=timeout)
         signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
+
+        if active_scan:
+            trig_status, _trig_raw = wpa_cmd("SCAN", sock_path=sock_path, timeout=timeout)
+            bounded_wait = min(max(0.0, float(scan_wait_s)), MAX_SCAN_WAIT_S)
+            if trig_status == "OK" and bounded_wait > 0:
+                time.sleep(bounded_wait)
 
         scan_status, scan_raw = wpa_cmd("SCAN_RESULTS", sock_path=sock_path, timeout=timeout)
         scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
@@ -440,18 +718,23 @@ def probe_once(
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     field_status = summarize_unverified_fields(signal_data, bss_records)
+    scan_rssi_variance = _update_scan_rssi_variance(bss_records, scan_rows, rssi_history)
 
     cycle = {
         "ts": ts,
         "status": status,
         "latency_ms": latency_ms,
         "bss_count": len(bss_records),
+        "socket_preflight": preflight,
         "signal_poll": signal_data,
         "bss": bss_records,
+        "scan_rssi_variance": scan_rssi_variance,
+        "local_phy_caps": caps,
         "unverified_prima_fields": field_status,
     }
 
     if db_conn is not None:
+        _ensure_local_phy_caps_table(db_conn)
         db_conn.execute(
             "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
             (
@@ -499,6 +782,20 @@ def probe_once(
                     json.dumps(rec["raw_keys"]),
                 ),
             )
+        db_conn.execute(
+            "INSERT INTO local_phy_caps VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                ts,
+                caps["status"],
+                caps["reason"],
+                caps["wiphy"],
+                None if caps["ftm_initiator"] is None else int(caps["ftm_initiator"]),
+                None if caps["ftm_responder"] is None else int(caps["ftm_responder"]),
+                None if caps["channel_widths_mhz"] is None else json.dumps(caps["channel_widths_mhz"]),
+                None if caps["ht_supported"] is None else int(caps["ht_supported"]),
+                None if caps["vht_supported"] is None else int(caps["vht_supported"]),
+            ),
+        )
         db_conn.commit()
 
     if jsonl_writer is not None:
@@ -555,6 +852,17 @@ def main(argv=None):
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="seconds between cycles")
     parser.add_argument("--duration", type=float, default=0.0, help="total run duration in seconds (0=forever)")
     parser.add_argument("--max-bss", type=int, default=DEFAULT_MAX_BSS, help="max BSSIDs queried per cycle")
+    parser.add_argument(
+        "--active-scan",
+        action="store_true",
+        help="opt-in active SCAN trigger before reading SCAN_RESULTS (default: passive cached reads)",
+    )
+    parser.add_argument(
+        "--scan-wait",
+        type=float,
+        default=DEFAULT_SCAN_WAIT_S,
+        help="bounded wait in seconds after active SCAN trigger (capped at 5s)",
+    )
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
     args = parser.parse_args(argv)
 
@@ -592,6 +900,7 @@ def main(argv=None):
     conn = init_lab_db(args.db)
     start = time.monotonic()
     last_prune = 0.0
+    rssi_history = {}
     try:
         while not stop_flag:
             cycle = probe_once(
@@ -601,6 +910,9 @@ def main(argv=None):
                 jsonl_writer=jsonl_writer,
                 timeout=args.timeout,
                 max_bss=args.max_bss,
+                active_scan=args.active_scan,
+                scan_wait_s=args.scan_wait,
+                rssi_history=rssi_history,
             )
             now_mono = time.monotonic()
             if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
