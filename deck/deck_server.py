@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, errno, glob, hashlib, hmac, html, ipaddress, json, logging, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, threading, time
 from collections import OrderedDict, deque
 from contextlib import closing
 from http.cookies import SimpleCookie
@@ -609,7 +609,7 @@ def _get_daemons():
 def vault(n=40):
     out = []
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             for path, size, sha, ts in c.execute(
                     "select path,size,sha,ts from ring_manifest order by ts desc limit ?", (n,)):
                 out.append({"name": path, "size": size, "sha": sha, "ts": ts})
@@ -719,7 +719,7 @@ def field_prov():
             d["ring_n"] = sum(1 for _ in f)
     except Exception:
         try:
-            with closing(s2_db()) as c:
+            with contextlib.closing(s2_db()) as c:
                 d["ring_n"] = c.execute("select count(*) from ring_manifest").fetchone()[0]
         except Exception:
             d["ring_n"] = -1
@@ -762,7 +762,7 @@ def heat(hours=6, bucket=300):
     t0 = now - hours * 3600
     rows = []
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
                              "join wifi w on w.bssid = substr(r.key,3) "
                              "where r.ts > ?", (t0,)).fetchall()
@@ -781,7 +781,7 @@ def heat(hours=6, bucket=300):
 def atlas(n=24):
     out = []
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
             labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
@@ -809,7 +809,7 @@ def atlas(n=24):
 def lte_truth(hours=24):
     out = {"hours": hours}
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             now = time.time(); t0 = now - hours * 3600
             rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
             per = {}
@@ -1030,15 +1030,17 @@ def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
-        with closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time())); c.commit()
+        with contextlib.closing(wr_db()) as c:
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            c.commit()
         evt("CTRL", "watch " + p["key"]); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
-        with closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],)); c.commit()
+        with contextlib.closing(wr_db()) as c:
+            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            c.commit()
         evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
-        with closing(wr_db()) as c:
+        with contextlib.closing(wr_db()) as c:
             if p.get("txt"):
                 c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
             else:
@@ -1114,7 +1116,7 @@ def do_action(p, auth_token=None):
                 return {"ok": False, "err": "could not allocate unique export directory"}
             man = {}
             errors = {}
-            with closing(s2_db()) as c:
+            with contextlib.closing(s2_db()) as c:
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
@@ -1207,9 +1209,6 @@ PROJECTION_CACHE_MAX = 32
 _PROJECTION_CACHE = OrderedDict()
 _PROJECTION_CACHE_LOCK = threading.Lock()
 _RFDB_REV_LOCK = threading.Lock()
-_RFDB_REV_CONN = None
-_RFDB_REV_PATH = None
-_RFDB_REV_INO = None
 _RFDB_REV_EPOCH = 0
 
 
@@ -1221,63 +1220,59 @@ def _stat_tuple(path):
         return None
 
 
-def _close_rev_conn_locked():
-    global _RFDB_REV_CONN, _RFDB_REV_PATH, _RFDB_REV_INO
-    if _RFDB_REV_CONN is not None:
-        try:
-            _RFDB_REV_CONN.close()
-        except Exception:
-            pass
-    _RFDB_REV_CONN = None
-    _RFDB_REV_PATH = None
-    _RFDB_REV_INO = None
+def _read_db_header_sig(db_path):
+    try:
+        with open(db_path, "rb") as fh:
+            hdr = fh.read(100)
+        return (hdr[24:28], hdr[40:44])
+    except OSError:
+        return None
+
+
+def _read_wal_sig(wal_path, size):
+    try:
+        with open(wal_path, "rb") as fh:
+            head = fh.read(32)
+            tail = b""
+            if size > 32:
+                fh.seek(max(32, size - 24))
+                tail = fh.read(24)
+        return (head, tail)
+    except OSError:
+        return None
 
 
 def reset_projection_cache():
-    """Close the reusable revision connection and clear cached projection payloads."""
+    """Clear cached projection payloads and bump the revision epoch."""
     global _RFDB_REV_EPOCH
     with _RFDB_REV_LOCK:
-        _close_rev_conn_locked()
         _RFDB_REV_EPOCH += 1
     with _PROJECTION_CACHE_LOCK:
         _PROJECTION_CACHE.clear()
 
 
 def get_rfdb_rev(time_bucket_s=None):
-    """Return a lightweight SQLite revision token for RFDB, or None on missing/locked DB."""
-    global _RFDB_REV_CONN, _RFDB_REV_PATH, _RFDB_REV_INO, _RFDB_REV_EPOCH
+    """Return a lightweight, zero-FD SQLite revision token for RFDB, or None on missing/unreadable DB."""
     db_path = RFDB
     db_st = _stat_tuple(db_path)
     if db_st is None:
-        with _RFDB_REV_LOCK:
-            _close_rev_conn_locked()
         return None
-    with _RFDB_REV_LOCK:
-        try:
-            if (_RFDB_REV_CONN is None
-                    or _RFDB_REV_PATH != db_path
-                    or _RFDB_REV_INO != db_st[2]):
-                _close_rev_conn_locked()
-                _RFDB_REV_EPOCH += 1
-                _RFDB_REV_CONN = sqlite3.connect(
-                    "file:%s?mode=ro" % db_path,
-                    uri=True,
-                    check_same_thread=False,
-                    timeout=0.5,
-                )
-                _RFDB_REV_PATH = db_path
-                _RFDB_REV_INO = db_st[2]
-            row = _RFDB_REV_CONN.execute("PRAGMA data_version").fetchone()
-            data_ver = row[0] if row else None
-            epoch = _RFDB_REV_EPOCH
-        except Exception:
-            _close_rev_conn_locked()
-            return None
-    wal_st = _stat_tuple(db_path + "-wal")
+    db_sig = _read_db_header_sig(db_path)
+    if db_sig is None:
+        return None
+    wal_path = db_path + "-wal"
+    wal_st = _stat_tuple(wal_path)
+    wal_sig = None
     if wal_st is not None and wal_st[1] == 0:
         wal_st = None
+    elif wal_st is not None:
+        wal_sig = _read_wal_sig(wal_path, wal_st[1])
+        if wal_sig is None:
+            wal_st = None
+    with _RFDB_REV_LOCK:
+        epoch = _RFDB_REV_EPOCH
     bucket = int(time.time() // time_bucket_s) if time_bucket_s else None
-    raw = "%r|%r|%r|%r|%r" % (db_st, wal_st, data_ver, epoch, bucket)
+    raw = "%r|%r|%r|%r|%r|%r" % (db_st, db_sig, wal_st, wal_sig, epoch, bucket)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1358,7 +1353,7 @@ def hist_bundle():
     nowS = _t.time()
     out = {"phy": [], "cellcounts": [], "events": []}
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             rows = c.execute("select ts,rssi from phy where ts>? order by ts",
                              (nowS - 86400,)).fetchall()
             step = max(1, len(rows) // 400)
@@ -1492,6 +1487,9 @@ _S2_CACHE = {
     "key": None,
     "payload_bytes": None,
     "content_hash": None,
+    "generation": 0,
+    "inflight": {},
+    "refreshing": {},
 }
 
 
@@ -1501,36 +1499,148 @@ def invalidate_s2_cache():
         _S2_CACHE["key"] = None
         _S2_CACHE["payload_bytes"] = None
         _S2_CACHE["content_hash"] = None
+        _S2_CACHE["generation"] += 1
+        _S2_CACHE["inflight"].clear()
+        _S2_CACHE["refreshing"].clear()
+
+
+def _format_json_ts(ts_val):
+    if ts_val is None:
+        return b"null"
+    if isinstance(ts_val, bool):
+        return b"true" if ts_val else b"false"
+    if isinstance(ts_val, int):
+        return str(ts_val).encode("ascii")
+    if isinstance(ts_val, float):
+        if math.isfinite(ts_val):
+            return repr(ts_val).encode("ascii")
+        if math.isnan(ts_val):
+            return b"NaN"
+        return b"Infinity" if ts_val > 0 else b"-Infinity"
+    return json.encoder.encode_basestring(str(ts_val)).encode("utf-8")
+
+
+def _serialize_s2_bundle(bundle):
+    has_ts = "ts" in bundle
+    stable = {k: v for k, v in bundle.items() if k != "ts"} if has_ts else bundle
+    stable_bytes = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    content_hash = hashlib.sha256(stable_bytes).hexdigest()
+    if not has_ts:
+        return stable_bytes, content_hash
+    ts_bytes = _format_json_ts(bundle["ts"])
+    if stable_bytes == b"{}":
+        payload_bytes = b'{"ts":' + ts_bytes + b"}"
+    else:
+        payload_bytes = b'{"ts":' + ts_bytes + b"," + stable_bytes[1:]
+    return payload_bytes, content_hash
 
 
 def _s2_content_hash(bundle):
-    stable = {k: v for k, v in bundle.items() if k != "ts"}
-    raw = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    _, content_hash = _serialize_s2_bundle(bundle)
+    return content_hash
+
+
+def _build_s2_snapshot():
+    return _serialize_s2_bundle(s2_bundle())
+
+
+def _refresh_s2_snapshot_bg(cache_key, gen, token):
+    try:
+        payload_bytes, content_hash = _build_s2_snapshot()
+    except Exception:
+        LOGGER.exception("Background s2_bundle refresh failed")
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["refreshing"].get(cache_key) is token:
+                del _S2_CACHE["refreshing"][cache_key]
+        return
+    with _S2_CACHE_LOCK:
+        if _S2_CACHE["refreshing"].get(cache_key) is token:
+            del _S2_CACHE["refreshing"][cache_key]
+        if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING) == cache_key:
+            _S2_CACHE["built_at"] = time.monotonic()
+            _S2_CACHE["key"] = cache_key
+            _S2_CACHE["payload_bytes"] = payload_bytes
+            _S2_CACHE["content_hash"] = content_hash
 
 
 def get_s2_snapshot():
     cache_key = (RFDB, SENT, RING_DIR, USB_RING)
+    flight = None
+    is_leader = False
+    stale_snapshot = None
+    refresh_args = None
+
     with _S2_CACHE_LOCK:
         now_mono = time.monotonic()
-        if (
-            _S2_CACHE["payload_bytes"] is not None
-            and _S2_CACHE["key"] == cache_key
-            and (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL
-        ):
-            return _S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"]
-        bundle = s2_bundle()
-        payload_bytes = json.dumps(bundle).encode("utf-8")
-        content_hash = _s2_content_hash(bundle)
-        _S2_CACHE["built_at"] = time.monotonic()
-        _S2_CACHE["key"] = cache_key
-        _S2_CACHE["payload_bytes"] = payload_bytes
-        _S2_CACHE["content_hash"] = content_hash
-        return payload_bytes, content_hash
+        if _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key:
+            stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
+            if (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL:
+                return stale_snapshot
+            if cache_key not in _S2_CACHE["refreshing"]:
+                token = object()
+                _S2_CACHE["refreshing"][cache_key] = token
+                refresh_args = (cache_key, _S2_CACHE["generation"], token)
+        else:
+            flight = _S2_CACHE["inflight"].get(cache_key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": _S2_CACHE["generation"],
+                    "result": None,
+                    "error": None,
+                }
+                _S2_CACHE["inflight"][cache_key] = flight
+                is_leader = True
+
+    if stale_snapshot is not None:
+        if refresh_args is not None:
+            try:
+                t = threading.Thread(
+                    target=_refresh_s2_snapshot_bg,
+                    args=refresh_args,
+                    daemon=True,
+                    name="s2-snapshot-refresh",
+                )
+                t.start()
+            except Exception:
+                with _S2_CACHE_LOCK:
+                    if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                        del _S2_CACHE["refreshing"][cache_key]
+        return stale_snapshot
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        result = _build_s2_snapshot()
+        flight["result"] = result
+        with _S2_CACHE_LOCK:
+            if (
+                _S2_CACHE["generation"] == flight["generation"]
+                and (RFDB, SENT, RING_DIR, USB_RING) == cache_key
+            ):
+                _S2_CACHE["built_at"] = time.monotonic()
+                _S2_CACHE["key"] = cache_key
+                _S2_CACHE["payload_bytes"] = result[0]
+                _S2_CACHE["content_hash"] = result[1]
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        return result
+    except BaseException as exc:
+        flight["error"] = exc
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
 
 def csv_export(table):
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
             lines = [",".join(cols)]
@@ -1542,7 +1652,7 @@ def csv_export(table):
 
 def geojson_export():
     try:
-        with closing(s2_db()) as c:
+        with contextlib.closing(s2_db()) as c:
             feats = []
             for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
                 feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
@@ -1589,7 +1699,7 @@ def mib_fp(mib):
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
-    with closing(s2_db()) as c:
+    with contextlib.closing(s2_db()) as c:
         per = {}
         for key, ts, v in c.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
             d = per.setdefault(key, [])
@@ -1651,14 +1761,17 @@ def field_bundle():
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
-    with closing(s2_db()) as c:
-        mhz_map = {}
-        labels = {}
+    mhz_map = {}
+    labels = {}
+    rows = {}
+    evts = []
+    prev_fp = {}
+    import re as _re
+    with contextlib.closing(s2_db()) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if mhz:
                 mhz_map["w:" + b] = float(mhz)
                 labels["w:" + b] = ssid or b
-        rows = {}
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
@@ -1666,8 +1779,6 @@ def field_bundle():
                 cur = d.get(mi)
                 if cur is None or v > cur:
                     d[mi] = v
-        evts = []
-        prev_fp = {}
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
             try:
                 arr = json.loads(data)
@@ -1692,7 +1803,6 @@ def field_bundle():
                     if k in prev_fp and prev_fp[k] != fp:
                         evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG"})
                     prev_fp[k] = fp
-        import re as _re
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
@@ -2396,7 +2506,7 @@ class H(BaseHTTPRequestHandler):
         if not key:
             self._send_json_error(400, "key", key="err"); return
         def _build():
-            with closing(s2_db()) as c:
+            with contextlib.closing(s2_db()) as c:
                 out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
                 if key.startswith("w:"):
                     r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
@@ -2422,7 +2532,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             mins = 40
         def _build():
-            with closing(s2_db()) as c:
+            with contextlib.closing(s2_db()) as c:
                 t0 = time.time() - mins * 60
                 keys = [r[0] for r in c.execute(
                     "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
@@ -2435,7 +2545,7 @@ class H(BaseHTTPRequestHandler):
 
     def meta_api(self):
         def _build():
-            with closing(s2_db()) as c:
+            with contextlib.closing(s2_db()) as c:
                 watch = [r[0] for r in c.execute("SELECT key FROM watch")]
                 occ = {}
                 for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
