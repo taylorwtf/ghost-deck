@@ -1,0 +1,696 @@
+"""Minimal Python stdlib Qualcomm QMUX / QMI framing for read-only DMS & NAS queries.
+
+Supports:
+- CTL (``0x00``):
+  - ``0x0022`` ``QMI_CTL_GET_CLIENT_ID`` (allocate client ID)
+  - ``0x0023`` ``QMI_CTL_RELEASE_CLIENT_ID`` (release client ID)
+- DMS (``0x02``):
+  - ``0x0023`` ``QMI_DMS_GET_DEVICE_REV_ID`` (device revision / firmware string)
+  - ``0x002D`` ``QMI_DMS_GET_OPERATING_MODE`` (operating mode)
+- NAS (``0x03``):
+  - ``0x0024`` ``QMI_NAS_GET_SERVING_SYSTEM`` (serving system & radio tech)
+  - ``0x0020`` ``QMI_NAS_GET_SIGNAL_STRENGTH`` (signal strength / RSRP / RSRQ)
+
+Operating rules:
+- Strictly read-only DMS and NAS queries; never issues reset, power, or NV writes.
+- Every allocated QMI client ID is released in ``finally`` (including on timeout,
+  transport error, ``SIGTERM``, or ``SIGINT``).
+- ZERO-MOCK: Never fabricates revision strings, RF bands, or signal metrics.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import select
+import socket
+import struct
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+from . import (
+    DEFAULT_QMI_TIMEOUT,
+    STANDBY_NODE_ABSENT,
+    STANDBY_NODE_BUSY,
+    STANDBY_PERMISSION_DENIED,
+    STANDBY_UNSUPPORTED,
+)
+
+# QMUX framing constants.
+QMUX_IF_TYPE = 0x01
+QMUX_FLAG_CONTROL_POINT = 0x00
+QMUX_FLAG_SERVICE = 0x80
+
+# QMI service IDs.
+QMI_SVC_CTL = 0x00
+QMI_SVC_DMS = 0x02
+QMI_SVC_NAS = 0x03
+
+# QMI SDU flags.
+QMI_CTL_FLAG_REQUEST = 0x00
+QMI_CTL_FLAG_RESPONSE = 0x01
+QMI_CTL_FLAG_INDICATION = 0x02
+
+QMI_SVC_FLAG_REQUEST = 0x00
+QMI_SVC_FLAG_RESPONSE = 0x02
+QMI_SVC_FLAG_INDICATION = 0x04
+
+# QMI message IDs (strictly read-only + CTL lifecycle).
+QMI_CTL_GET_CLIENT_ID = 0x0022
+QMI_CTL_RELEASE_CLIENT_ID = 0x0023
+
+QMI_DMS_GET_DEVICE_REV_ID = 0x0023
+QMI_DMS_GET_OPERATING_MODE = 0x002D
+
+QMI_NAS_GET_SIGNAL_STRENGTH = 0x0020
+QMI_NAS_GET_SERVING_SYSTEM = 0x0024
+
+# Standard QMI Result TLV type.
+QMI_TLV_RESULT = 0x02
+
+DMS_OPERATING_MODES: Dict[int, str] = {
+    0: "online",
+    1: "low_power",
+    2: "factory_test",
+    3: "offline",
+    4: "resetting",
+    5: "shutting_down",
+    6: "persistent_low_power",
+    7: "mode_only_low_power",
+}
+
+NAS_REGISTRATION_STATES: Dict[int, str] = {
+    0: "not_registered",
+    1: "registered",
+    2: "not_registered_searching",
+    3: "registration_denied",
+    4: "registration_unknown",
+}
+
+NAS_RADIO_INTERFACES: Dict[int, str] = {
+    0x00: "NO_SVC",
+    0x01: "CDMA_1X",
+    0x02: "CDMA_1XEVDO",
+    0x03: "AMPS",
+    0x04: "GSM",
+    0x05: "UMTS",
+    0x08: "LTE",
+    0x09: "TD_SCDMA",
+    0x0C: "NR5G",
+}
+
+
+def encode_tlv(tlv_type: int, value: bytes) -> bytes:
+    """Encode a single QMI TLV: ``uint8 type + uint16 LE length + value``."""
+    return struct.pack("<BH", tlv_type & 0xFF, len(value)) + value
+
+
+def decode_tlvs(payload: bytes) -> Dict[int, bytes]:
+    """Decode QMI TLVs from ``payload`` safely (raises ``ValueError`` on truncation)."""
+    tlvs: Dict[int, bytes] = {}
+    offset = 0
+    total = len(payload)
+    while offset < total:
+        if offset + 3 > total:
+            raise ValueError(f"Truncated QMI TLV header at offset {offset}")
+        tlv_type, tlv_len = struct.unpack_from("<BH", payload, offset)
+        offset += 3
+        if offset + tlv_len > total:
+            raise ValueError(
+                f"Truncated QMI TLV 0x{tlv_type:02X}: need {tlv_len} bytes, "
+                f"have {total - offset}"
+            )
+        tlvs[tlv_type] = payload[offset : offset + tlv_len]
+        offset += tlv_len
+    return tlvs
+
+
+def encode_qmux_frame(
+    service_type: int,
+    client_id: int,
+    txn_id: int,
+    msg_id: int,
+    tlvs: Optional[Dict[int, bytes]] = None,
+    qmux_flags: int = QMUX_FLAG_CONTROL_POINT,
+    sdu_flags: Optional[int] = None,
+) -> bytes:
+    """Encode a complete Qualcomm QMUX + QMI SDU frame."""
+    tlv_bytes = b""
+    if tlvs:
+        for tlv_type, value in tlvs.items():
+            tlv_bytes += encode_tlv(tlv_type, value)
+
+    if service_type == QMI_SVC_CTL:
+        flags = QMI_CTL_FLAG_REQUEST if sdu_flags is None else sdu_flags
+        sdu = struct.pack("<BBHH", flags & 0xFF, txn_id & 0xFF, msg_id & 0xFFFF, len(tlv_bytes))
+    else:
+        flags = QMI_SVC_FLAG_REQUEST if sdu_flags is None else sdu_flags
+        sdu = struct.pack("<BHHH", flags & 0xFF, txn_id & 0xFFFF, msg_id & 0xFFFF, len(tlv_bytes))
+
+    sdu += tlv_bytes
+    # QMUX length excludes the 1-byte if_type prefix.
+    qmux_len = 5 + len(sdu)
+    header = struct.pack(
+        "<BHBBB",
+        QMUX_IF_TYPE,
+        qmux_len,
+        qmux_flags & 0xFF,
+        service_type & 0xFF,
+        client_id & 0xFF,
+    )
+    return header + sdu
+
+
+def decode_qmux_frame(frame: bytes) -> Dict[str, object]:
+    """Decode a complete Qualcomm QMUX + QMI SDU frame into a structured dict."""
+    if len(frame) < 12:
+        raise ValueError(f"QMUX frame too short: {len(frame)} bytes")
+    if_type, qmux_len, qmux_flags, service_type, client_id = struct.unpack_from("<BHBBB", frame, 0)
+    if if_type != QMUX_IF_TYPE:
+        raise ValueError(f"Invalid QMUX if_type: 0x{if_type:02X}")
+    expected_total = 1 + qmux_len
+    if len(frame) < expected_total:
+        raise ValueError(
+            f"Truncated QMUX frame: expected {expected_total} bytes, got {len(frame)}"
+        )
+
+    sdu = frame[6:expected_total]
+    if service_type == QMI_SVC_CTL:
+        if len(sdu) < 6:
+            raise ValueError(f"CTL SDU too short: {len(sdu)} bytes")
+        sdu_flags, txn_id, msg_id, tlv_len = struct.unpack_from("<BBHH", sdu, 0)
+        tlv_payload = sdu[6:]
+    else:
+        if len(sdu) < 7:
+            raise ValueError(f"Service SDU too short: {len(sdu)} bytes")
+        sdu_flags, txn_id, msg_id, tlv_len = struct.unpack_from("<BHHH", sdu, 0)
+        tlv_payload = sdu[7:]
+
+    if len(tlv_payload) < tlv_len:
+        raise ValueError(
+            f"Truncated QMI SDU TLV payload: expected {tlv_len}, got {len(tlv_payload)}"
+        )
+
+    tlvs = decode_tlvs(tlv_payload[:tlv_len])
+    result_code: Optional[int] = None
+    error_code: Optional[int] = None
+    if QMI_TLV_RESULT in tlvs and len(tlvs[QMI_TLV_RESULT]) >= 4:
+        result_code, error_code = struct.unpack_from("<HH", tlvs[QMI_TLV_RESULT], 0)
+
+    return {
+        "if_type": if_type,
+        "length": qmux_len,
+        "qmux_flags": qmux_flags,
+        "service_type": service_type,
+        "client_id": client_id,
+        "sdu_flags": sdu_flags,
+        "txn_id": txn_id,
+        "msg_id": msg_id,
+        "tlv_len": tlv_len,
+        "tlvs": tlvs,
+        "result_code": result_code,
+        "error_code": error_code,
+    }
+
+
+def parse_dms_device_rev(decoded: Dict[str, object]) -> Dict[str, object]:
+    """Parse ``QMI_DMS_GET_DEVICE_REV_ID`` (``0x0023``) response."""
+    tlvs: Dict[int, bytes] = decoded["tlvs"]  # type: ignore[assignment]
+    ok = decoded.get("result_code") == 0
+    rev = ""
+    if ok and 0x01 in tlvs:
+        rev = tlvs[0x01].rstrip(b"\x00").decode("utf-8", "replace").strip()
+    return {
+        "ok": ok and bool(rev),
+        "device_rev_id": rev or None,
+        "msm8953_present": "MSM8953" in rev.upper() if rev else False,
+        "mpss_present": "MPSS" in rev.upper() if rev else False,
+        "error_code": decoded.get("error_code"),
+    }
+
+
+def parse_dms_operating_mode(decoded: Dict[str, object]) -> Dict[str, object]:
+    """Parse ``QMI_DMS_GET_OPERATING_MODE`` (``0x002D``) response."""
+    tlvs: Dict[int, bytes] = decoded["tlvs"]  # type: ignore[assignment]
+    ok = decoded.get("result_code") == 0
+    mode_id: Optional[int] = None
+    mode_name: Optional[str] = None
+    if ok and 0x01 in tlvs and len(tlvs[0x01]) >= 1:
+        mode_id = tlvs[0x01][0]
+        mode_name = DMS_OPERATING_MODES.get(mode_id, f"unknown_{mode_id}")
+    return {
+        "ok": ok and mode_id is not None,
+        "operating_mode_id": mode_id,
+        "operating_mode": mode_name,
+        "error_code": decoded.get("error_code"),
+    }
+
+
+def parse_nas_serving_system(decoded: Dict[str, object]) -> Dict[str, object]:
+    """Parse ``QMI_NAS_GET_SERVING_SYSTEM`` (``0x0024``) response."""
+    tlvs: Dict[int, bytes] = decoded["tlvs"]  # type: ignore[assignment]
+    ok = decoded.get("result_code") == 0
+    reg_state: Optional[str] = None
+    radio_interfaces: List[str] = []
+    mcc: Optional[int] = None
+    mnc: Optional[int] = None
+
+    if ok and 0x01 in tlvs and len(tlvs[0x01]) >= 5:
+        raw = tlvs[0x01]
+        reg_id = raw[0]
+        reg_state = NAS_REGISTRATION_STATES.get(reg_id, f"unknown_{reg_id}")
+        count = raw[4]
+        for idx in range(min(count, len(raw) - 5)):
+            rat_code = raw[5 + idx]
+            radio_interfaces.append(NAS_RADIO_INTERFACES.get(rat_code, f"RAT_0x{rat_code:02X}"))
+
+    if ok and 0x12 in tlvs and len(tlvs[0x12]) >= 4:
+        mcc, mnc = struct.unpack_from("<HH", tlvs[0x12], 0)
+
+    return {
+        "ok": ok and reg_state is not None,
+        "registration_state": reg_state,
+        "radio_interfaces": radio_interfaces,
+        "mcc": mcc,
+        "mnc": mnc,
+        "error_code": decoded.get("error_code"),
+    }
+
+
+def parse_nas_signal_strength(decoded: Dict[str, object]) -> Dict[str, object]:
+    """Parse ``QMI_NAS_GET_SIGNAL_STRENGTH`` (``0x0020``) response."""
+    tlvs: Dict[int, bytes] = decoded["tlvs"]  # type: ignore[assignment]
+    ok = decoded.get("result_code") == 0
+    rssi_dbm: Optional[int] = None
+    radio_interface: Optional[str] = None
+    rsrq_db: Optional[int] = None
+    rsrp_dbm: Optional[int] = None
+
+    if ok and 0x01 in tlvs and len(tlvs[0x01]) >= 2:
+        sig_val, rat_code = struct.unpack_from("<bB", tlvs[0x01], 0)
+        rssi_dbm = sig_val
+        radio_interface = NAS_RADIO_INTERFACES.get(rat_code, f"RAT_0x{rat_code:02X}")
+
+    if ok and 0x14 in tlvs and len(tlvs[0x14]) >= 2:
+        rsrq_val, _ = struct.unpack_from("<bB", tlvs[0x14], 0)
+        rsrq_db = rsrq_val
+
+    if ok and 0x18 in tlvs and len(tlvs[0x18]) >= 2:
+        (rsrp_val,) = struct.unpack_from("<h", tlvs[0x18], 0)
+        rsrp_dbm = rsrp_val
+
+    return {
+        "ok": ok and (rssi_dbm is not None or rsrp_dbm is not None or rsrq_db is not None),
+        "rssi_dbm": rssi_dbm,
+        "radio_interface": radio_interface,
+        "rsrq_db": rsrq_db,
+        "rsrp_dbm": rsrp_dbm,
+        "error_code": decoded.get("error_code"),
+    }
+
+
+class QmuxTransport:
+    """Minimal non-blocking ``select``-bounded transport over an fd or Unix socket."""
+
+    def __init__(
+        self,
+        fd: Optional[int] = None,
+        sock: Optional[socket.socket] = None,
+        owns_handle: bool = True,
+    ) -> None:
+        if fd is None and sock is None:
+            raise ValueError("Either fd or sock must be provided")
+        self._fd = fd
+        self._sock = sock
+        self._owns_handle = owns_handle
+        self._closed = False
+        self._rx_buf = bytearray()
+
+    def fileno(self) -> int:
+        if self._sock is not None:
+            return self._sock.fileno()
+        assert self._fd is not None
+        return self._fd
+
+    def send_frame(
+        self,
+        frame: bytes,
+        timeout: float = DEFAULT_QMI_TIMEOUT,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        view = memoryview(frame)
+        sent = 0
+        fn = self.fileno()
+        while sent < len(frame):
+            if stop_event is not None and stop_event.is_set():
+                raise TimeoutError("Stopped before QMUX send completed")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out writing QMUX frame")
+            _, writable, _ = select.select([], [fn], [], min(0.15, remaining))
+            if not writable:
+                continue
+            try:
+                if self._sock is not None:
+                    n = self._sock.send(view[sent:])
+                else:
+                    n = os.write(fn, view[sent:])
+                if n <= 0:
+                    raise OSError(errno.EPIPE, "QMUX transport closed during send")
+                sent += n
+            except BlockingIOError:
+                continue
+
+    def recv_frame(
+        self,
+        timeout: float = DEFAULT_QMI_TIMEOUT,
+        stop_event: Optional[threading.Event] = None,
+    ) -> bytes:
+        """Read one complete QMUX frame bounded by ``timeout``."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        fn = self.fileno()
+        expected_total: Optional[int] = None
+
+        while True:
+            if expected_total is None and len(self._rx_buf) >= 3:
+                if_type, qmux_len = struct.unpack_from("<BH", self._rx_buf, 0)
+                if if_type != QMUX_IF_TYPE or qmux_len < 5:
+                    self._rx_buf.clear()
+                    raise ValueError(
+                        f"Malformed QMUX prefix: if_type=0x{if_type:02X}, len={qmux_len}"
+                    )
+                expected_total = 1 + qmux_len
+            if expected_total is not None and len(self._rx_buf) >= expected_total:
+                frame = bytes(self._rx_buf[:expected_total])
+                del self._rx_buf[:expected_total]
+                return frame
+
+            if stop_event is not None and stop_event.is_set():
+                raise TimeoutError("Stopped before QMUX recv completed")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out reading QMUX frame")
+            readable, _, _ = select.select([fn], [], [], min(0.15, remaining))
+            if not readable:
+                continue
+            need = 4096 if expected_total is None else max(1, expected_total - len(self._rx_buf))
+            try:
+                if self._sock is not None:
+                    chunk = self._sock.recv(need)
+                else:
+                    chunk = os.read(fn, need)
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
+            if not chunk:
+                raise OSError(errno.ECONNRESET, "QMUX peer closed connection")
+            self._rx_buf.extend(chunk)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._owns_handle:
+            return
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        elif self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+
+class QmiClientSession:
+    """Manages read-only QMUX CTL/DMS/NAS transactions with guaranteed CID release."""
+
+    def __init__(
+        self,
+        transport: QmuxTransport,
+        timeout: float = DEFAULT_QMI_TIMEOUT,
+        stop_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.transport = transport
+        self.timeout = timeout
+        self.stop_event = stop_event
+        self._ctl_txn = 0
+        self._svc_txn = 0
+        self.allocated_cids: List[Tuple[int, int]] = []
+        self.released_cids: List[Tuple[int, int]] = []
+
+    def _next_ctl_txn(self) -> int:
+        self._ctl_txn = (self._ctl_txn % 255) + 1
+        return self._ctl_txn
+
+    def _next_svc_txn(self) -> int:
+        self._svc_txn = (self._svc_txn % 65535) + 1
+        return self._svc_txn
+
+    def _transact(
+        self,
+        service_type: int,
+        client_id: int,
+        msg_id: int,
+        tlvs: Optional[Dict[int, bytes]] = None,
+        allow_during_stop: bool = False,
+    ) -> Tuple[bytes, Dict[str, object]]:
+        txn_id = self._next_ctl_txn() if service_type == QMI_SVC_CTL else self._next_svc_txn()
+        req = encode_qmux_frame(
+            service_type=service_type,
+            client_id=client_id,
+            txn_id=txn_id,
+            msg_id=msg_id,
+            tlvs=tlvs,
+        )
+        effective_stop = None if allow_during_stop else self.stop_event
+        self.transport.send_frame(req, timeout=self.timeout, stop_event=effective_stop)
+
+        deadline = time.monotonic() + max(0.05, float(self.timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for QMI response svc=0x{service_type:02X} "
+                    f"msg=0x{msg_id:04X}"
+                )
+            raw = self.transport.recv_frame(timeout=remaining, stop_event=effective_stop)
+            decoded = decode_qmux_frame(raw)
+            # Ignore unsolicited indications while waiting for our matching response.
+            if (
+                decoded["service_type"] == service_type
+                and decoded["txn_id"] == txn_id
+                and decoded["msg_id"] == msg_id
+            ):
+                return raw, decoded
+
+    def allocate_client_id(self, service_type: int) -> int:
+        """Allocate a QMI client ID via ``QMI_CTL_GET_CLIENT_ID`` (``0x0022``)."""
+        _, decoded = self._transact(
+            service_type=QMI_SVC_CTL,
+            client_id=0x00,
+            msg_id=QMI_CTL_GET_CLIENT_ID,
+            tlvs={0x01: struct.pack("<B", service_type & 0xFF)},
+        )
+        if decoded.get("result_code") != 0:
+            raise RuntimeError(
+                f"CTL allocate client ID failed for svc=0x{service_type:02X}: "
+                f"err={decoded.get('error_code')}"
+            )
+        tlvs: Dict[int, bytes] = decoded["tlvs"]  # type: ignore[assignment]
+        if 0x01 not in tlvs or len(tlvs[0x01]) < 2:
+            raise ValueError("CTL allocate response missing TLV 0x01")
+        resp_svc, cid = struct.unpack_from("<BB", tlvs[0x01], 0)
+        if resp_svc != service_type:
+            raise ValueError(
+                f"CTL allocate service mismatch: expected 0x{service_type:02X}, got 0x{resp_svc:02X}"
+            )
+        self.allocated_cids.append((service_type, cid))
+        return cid
+
+    def release_client_id(self, service_type: int, client_id: int) -> bool:
+        """Release a QMI client ID via ``QMI_CTL_RELEASE_CLIENT_ID`` (``0x0023``)."""
+        try:
+            _, decoded = self._transact(
+                service_type=QMI_SVC_CTL,
+                client_id=0x00,
+                msg_id=QMI_CTL_RELEASE_CLIENT_ID,
+                tlvs={0x01: struct.pack("<BB", service_type & 0xFF, client_id & 0xFF)},
+                allow_during_stop=True,
+            )
+            ok = decoded.get("result_code") == 0
+            if ok:
+                self.released_cids.append((service_type, client_id))
+            return ok
+        except (OSError, TimeoutError, ValueError):
+            return False
+
+    def release_all_client_ids(self) -> List[Dict[str, int]]:
+        """Release every allocated client ID that has not yet been released."""
+        pending = list(self.allocated_cids)
+        self.allocated_cids.clear()
+        for svc, cid in pending:
+            if (svc, cid) not in self.released_cids:
+                self.release_client_id(svc, cid)
+        return [{"service_type": svc, "client_id": cid} for svc, cid in self.released_cids]
+
+    def query_dms_device_rev(self, client_id: int) -> Tuple[str, Dict[str, object]]:
+        raw, decoded = self._transact(QMI_SVC_DMS, client_id, QMI_DMS_GET_DEVICE_REV_ID)
+        return raw.hex()[:256], parse_dms_device_rev(decoded)
+
+    def query_dms_operating_mode(self, client_id: int) -> Tuple[str, Dict[str, object]]:
+        raw, decoded = self._transact(QMI_SVC_DMS, client_id, QMI_DMS_GET_OPERATING_MODE)
+        return raw.hex()[:256], parse_dms_operating_mode(decoded)
+
+    def query_nas_serving_system(self, client_id: int) -> Tuple[str, Dict[str, object]]:
+        raw, decoded = self._transact(QMI_SVC_NAS, client_id, QMI_NAS_GET_SERVING_SYSTEM)
+        return raw.hex()[:256], parse_nas_serving_system(decoded)
+
+    def query_nas_signal_strength(self, client_id: int) -> Tuple[str, Dict[str, object]]:
+        # Optional TLV 0x10 request mask (uint16 LE) requests RSSI/RSRQ/RSRP read-only.
+        raw, decoded = self._transact(
+            QMI_SVC_NAS,
+            client_id,
+            QMI_NAS_GET_SIGNAL_STRENGTH,
+            tlvs={0x10: struct.pack("<H", 0x00FF)},
+        )
+        return raw.hex()[:256], parse_nas_signal_strength(decoded)
+
+
+def _errno_to_standby(err: int) -> str:
+    if err in (errno.EACCES, errno.EPERM):
+        return STANDBY_PERMISSION_DENIED
+    if err in (errno.ENOENT, errno.ENXIO, errno.ENODEV):
+        return STANDBY_NODE_ABSENT
+    if err == errno.EBUSY:
+        return STANDBY_NODE_BUSY
+    return STANDBY_UNSUPPORTED
+
+
+def probe_qmi_transport(
+    transport: QmuxTransport,
+    timeout: float = DEFAULT_QMI_TIMEOUT,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[str, object]:
+    """Run read-only DMS + NAS QMI queries over ``transport``, always releasing CIDs."""
+    session = QmiClientSession(transport, timeout=timeout, stop_event=stop_event)
+    raw_excerpts: Dict[str, str] = {}
+    dms_rev: Optional[Dict[str, object]] = None
+    dms_opmode: Optional[Dict[str, object]] = None
+    nas_serving: Optional[Dict[str, object]] = None
+    nas_signal: Optional[Dict[str, object]] = None
+    errors: List[str] = []
+
+    try:
+        # 1. Read-only DMS queries (0x02).
+        if stop_event is None or not stop_event.is_set():
+            try:
+                dms_cid = session.allocate_client_id(QMI_SVC_DMS)
+                try:
+                    raw_hex, dms_rev = session.query_dms_device_rev(dms_cid)
+                    raw_excerpts["dms_device_rev"] = raw_hex
+                except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                    errors.append(f"dms_device_rev: {exc}")
+                if stop_event is None or not stop_event.is_set():
+                    try:
+                        raw_hex, dms_opmode = session.query_dms_operating_mode(dms_cid)
+                        raw_excerpts["dms_operating_mode"] = raw_hex
+                    except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                        errors.append(f"dms_operating_mode: {exc}")
+            except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                errors.append(f"dms_allocate: {exc}")
+
+        # 2. Read-only NAS queries (0x03).
+        if stop_event is None or not stop_event.is_set():
+            try:
+                nas_cid = session.allocate_client_id(QMI_SVC_NAS)
+                try:
+                    raw_hex, nas_serving = session.query_nas_serving_system(nas_cid)
+                    raw_excerpts["nas_serving_system"] = raw_hex
+                except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                    errors.append(f"nas_serving_system: {exc}")
+                if stop_event is None or not stop_event.is_set():
+                    try:
+                        raw_hex, nas_signal = session.query_nas_signal_strength(nas_cid)
+                        raw_excerpts["nas_signal_strength"] = raw_hex
+                    except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                        errors.append(f"nas_signal_strength: {exc}")
+            except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                errors.append(f"nas_allocate: {exc}")
+    finally:
+        released = session.release_all_client_ids()
+        transport.close()
+
+    verified = bool(
+        (dms_rev and dms_rev.get("ok"))
+        or (dms_opmode and dms_opmode.get("ok"))
+        or (nas_serving and nas_serving.get("ok"))
+        or (nas_signal and nas_signal.get("ok"))
+    )
+
+    return {
+        "protocol": "QMI_QMUX",
+        "status": "VERIFIED" if verified else STANDBY_UNSUPPORTED,
+        "raw_excerpts": raw_excerpts,
+        "parsed_telemetry": {
+            "verified": verified,
+            "dms_device_rev": dms_rev,
+            "dms_operating_mode": dms_opmode,
+            "nas_serving_system": nas_serving,
+            "nas_signal_strength": nas_signal,
+        },
+        "errors": errors,
+        "client_ids_released": released,
+    }
+
+
+def probe_qmi_endpoint(
+    path: str,
+    is_unix_socket: bool = False,
+    timeout: float = DEFAULT_QMI_TIMEOUT,
+    stop_event: Optional[threading.Event] = None,
+) -> Dict[str, object]:
+    """Connect to an uncontested QMI char device or ``qmuxd`` Unix socket and probe."""
+    transport: Optional[QmuxTransport] = None
+    try:
+        if is_unix_socket:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            try:
+                sock.connect(path)
+                sock.setblocking(False)
+            except OSError:
+                sock.close()
+                raise
+            transport = QmuxTransport(sock=sock)
+        else:
+            fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            transport = QmuxTransport(fd=fd)
+    except OSError as exc:
+        standby = _errno_to_standby(exc.errno or errno.EIO)
+        return {
+            "path": path,
+            "protocol": "QMI_QMUX",
+            "status": standby,
+            "raw_excerpts": {},
+            "parsed_telemetry": {
+                "verified": False,
+                "dms_device_rev": None,
+                "dms_operating_mode": None,
+                "nas_serving_system": None,
+                "nas_signal_strength": None,
+            },
+            "errors": [exc.strerror or str(exc)],
+            "client_ids_released": [],
+        }
+
+    result = probe_qmi_transport(transport, timeout=timeout, stop_event=stop_event)
+    result["path"] = path
+    return result

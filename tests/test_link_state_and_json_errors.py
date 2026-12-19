@@ -67,6 +67,7 @@ class _ServerTestBase(unittest.TestCase):
         deck_server.ACKS_FILE = self.acks_file
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server.AUTH_TOKEN = self.token
+        deck_server.invalidate_s2_cache()
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.port = self.httpd.server_address[1]
@@ -108,20 +109,23 @@ class TestServerJsonErrors(_ServerTestBase):
         ]
         for path, fn_name in cases:
             with self.subTest(endpoint=path):
+                deck_server.invalidate_s2_cache()
                 with mock.patch.object(deck_server, fn_name, side_effect=RuntimeError(err_msg)):
-                    status, body, headers = self._get(path)
+                    with self.assertLogs("deck_server", level="ERROR"):
+                        status, body, headers = self._get(path)
                 self.assertEqual(status, 500)
                 self.assertIn("application/json", headers.get("Content-Type", ""))
                 parsed = json.loads(body.decode("utf-8"))
-                self.assertEqual(parsed, {"error": err_msg})
+                self.assertEqual(parsed, {"error": "internal server error"})
 
         with self.subTest(endpoint="/api/exports"):
             with mock.patch.object(deck_server.os, "listdir", side_effect=RuntimeError(err_msg)):
-                status, body, headers = self._get("/api/exports")
+                with self.assertLogs("deck_server", level="ERROR"):
+                    status, body, headers = self._get("/api/exports")
             self.assertEqual(status, 500)
             self.assertIn("application/json", headers.get("Content-Type", ""))
             parsed = json.loads(body.decode("utf-8"))
-            self.assertEqual(parsed, {"error": err_msg})
+            self.assertEqual(parsed, {"error": "internal server error"})
 
     def test_stage2_healthy_response_preserves_schema(self):
         status, body, _ = self._get("/api/stage2")
@@ -247,6 +251,10 @@ class TestClientLinkStateMachine(_ServerTestBase):
                     '() => !IS_CACHED && LINK.mode === "http_poll" && document.querySelector("#rbLink .rb-v").textContent === "HTTP POLL"',
                     timeout=5000,
                 )
+                page.wait_for_function(
+                    '() => { var c = JSON.parse(localStorage.getItem("deck_swr_v1") || "{}"); return c.M && c.M.wifi && c.M.wifi[0] && c.M.wifi[0].ssid === "LIVE-POLL-AP"; }',
+                    timeout=5000,
+                )
                 poll_state = page.evaluate("""() => ({
                     isCached: IS_CACHED,
                     linkMode: LINK.mode,
@@ -270,11 +278,13 @@ class TestClientLinkStateMachine(_ServerTestBase):
                 # poll() must reject payload, preserve M and lastMsg, and show FEED ERROR + HTTP ERR.
                 prior_last_msg = poll_state["lastMsg"]
                 stage2_mode["fail"] = True
-                page.evaluate("() => poll()")
-                page.wait_for_function(
-                    '() => LINK.mode === "error" && document.querySelector("#rbLink .rb-v").textContent === "HTTP ERR"',
-                    timeout=5000,
-                )
+                deck_server.invalidate_s2_cache()
+                with self.assertLogs("deck_server", level="ERROR"):
+                    page.evaluate("() => poll()")
+                    page.wait_for_function(
+                        '() => LINK.mode === "error" && document.querySelector("#rbLink .rb-v").textContent === "HTTP ERR"',
+                        timeout=5000,
+                    )
                 err_state = page.evaluate("""() => ({
                     linkMode: LINK.mode,
                     linkErr: LINK.err,
@@ -286,7 +296,7 @@ class TestClientLinkStateMachine(_ServerTestBase):
                     ssid: M && M.wifi && M.wifi[0] ? M.wifi[0].ssid : null
                 })""")
                 self.assertEqual(err_state["linkMode"], "error")
-                self.assertIn('db "locked" failure', err_state["linkErr"])
+                self.assertEqual(err_state["linkErr"], "internal server error")
                 self.assertEqual(err_state["lastMsg"], prior_last_msg)
                 self.assertEqual(err_state["ssid"], "LIVE-POLL-AP")
                 self.assertIn("FEED ERROR", err_state["sub"])
