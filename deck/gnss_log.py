@@ -23,9 +23,16 @@ import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
+MAX_LOG_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 1
 LOCK = "/root/deck/gnss_log.lock"
 RFDB = "/root/deck/rf.db"
 HEARTBEAT_S = 600
+
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
+from state_io import RotatingJsonlWriter
 
 def dumpsys_location():
     for cmd in (["/system/bin/dumpsys", "location"],
@@ -91,10 +98,20 @@ def db_insert_fix(ts, f):
     except Exception:
         return False
 
+def open_log_writer(path=None, max_bytes=None, backup_count=None):
+    return RotatingJsonlWriter(
+        path or OUT,
+        max_bytes=MAX_LOG_BYTES if max_bytes is None else max_bytes,
+        backup_count=LOG_BACKUPS if backup_count is None else backup_count,
+    )
+
 def emit(fh, rec):
     rec["ts"] = rec.get("ts", time.time())
-    fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    fh.flush()
+    if hasattr(fh, "write_record"):
+        fh.write_record(rec)
+    else:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        fh.flush()
 
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
@@ -131,7 +148,7 @@ def main():
         sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    fh = open(OUT, "a")
+    fh = open_log_writer()
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
               "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "
