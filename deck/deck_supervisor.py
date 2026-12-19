@@ -4,12 +4,13 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
+import errno, fcntl, json, math, os, shutil, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
+LOCK_PATH = os.path.join(DECK, "run", "deck_supervisor.lock")
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
@@ -640,11 +641,85 @@ def run_cycle(
         maybe_daily_export(ts)
 
 
-def main():
-    while True:
-        run_cycle()
-        time.sleep(20)
+def acquire_supervisor_lock(lock_path=None, expected_uid=None):
+    """Acquire a non-blocking exclusive flock on the supervisor lockfile and record PID.
+
+    Verifies parent directory and lockfile trust (no symlinks, expected owner,
+    non-group/world-writable). Returns the open file descriptor (non-inheritable
+    FD_CLOEXEC; caller must keep it open for the process lifetime) or None if
+    another instance already holds the lock. Raises OSError on untrusted paths.
+    """
+    path = lock_path or os.environ.get("DECK_SUPERVISOR_LOCK_PATH") or LOCK_PATH
+    if not path:
+        raise OSError("empty supervisor lock path")
+    uid = EXPECTED_UID if expected_uid is None else expected_uid
+
+    lock_dir = os.path.dirname(path) or "."
+    if os.path.islink(lock_dir):
+        raise OSError("lock directory is a symlink: %s" % lock_dir)
+    if not os.path.exists(lock_dir):
+        grandparent = os.path.dirname(lock_dir)
+        if grandparent:
+            ok, err = verify_trusted_dir(grandparent, expected_uid=uid)
+            if not ok:
+                raise OSError("lock parent %s" % err)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        os.chmod(lock_dir, 0o700)
+
+    ok, err = verify_trusted_dir(lock_dir, expected_uid=uid)
+    if not ok:
+        raise OSError("lock %s" % err)
+
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("lock file %s is not a regular file" % path)
+        if uid is not None and st.st_uid != uid:
+            raise OSError(
+                "lock file %s owned by uid %d (expected %d)" % (path, st.st_uid, uid)
+            )
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o022) != 0:
+            raise OSError(
+                "lock file %s has unsafe mode %04o (group/world-writable)" % (path, mode)
+            )
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def main(lock_path=None, expected_uid=None):
+    try:
+        lock_fd = acquire_supervisor_lock(lock_path=lock_path, expected_uid=expected_uid)
+    except OSError as exc:
+        _log("REFUSED lock: %s" % exc)
+        sys.exit(1)
+    if lock_fd is None:
+        _log("another deck_supervisor instance is already running; exiting")
+        return 0
+
+    try:
+        while True:
+            run_cycle()
+            time.sleep(20)
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

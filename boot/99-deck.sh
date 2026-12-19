@@ -15,6 +15,7 @@ PSTORE_MAX_FILES="${PSTORE_MAX_FILES:-20}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
@@ -26,10 +27,14 @@ BOOT_HUNG_THRESHOLD="${BOOT_HUNG_THRESHOLD:-6}"
 BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
 BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
+BOOT_LOCK_FILE="${BOOT_LOCK_FILE:-/data/adb/edge-core/99-deck.lock}"
+BOOT_LOCK_EXPECTED_UID="${BOOT_LOCK_EXPECTED_UID:-0}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 TRUST_ERR=""
 MOUNT_ERR=""
+_BOOT_LOCK_MODE=""
+_BOOT_LOCK_DIR=""
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -634,9 +639,172 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+# --- single-instance boot-hook lock (flock with atomic mkdir+PID fallback) ---
+# Returns: 0 = acquired, 1 = contention (another instance active), 2 = untrusted/error.
+acquire_boot_lock() {
+  _bl_file="${1:-${BOOT_LOCK_FILE:-/data/adb/edge-core/99-deck.lock}}"
+  _bl_uid="${2:-${BOOT_LOCK_EXPECTED_UID:-0}}"
+  _BOOT_LOCK_MODE=""
+  _BOOT_LOCK_DIR=""
+  TRUST_ERR=""
+
+  if [ -z "$_bl_file" ]; then
+    TRUST_ERR="empty boot lock path"
+    return 2
+  fi
+  if [ -L "$_bl_file" ]; then
+    TRUST_ERR="boot lock $_bl_file is a symlink"
+    return 2
+  fi
+
+  _bl_parent=$(dirname "$_bl_file")
+  if [ ! -e "$_bl_parent" ] && [ ! -L "$_bl_parent" ]; then
+    mkdir -p "$_bl_parent" 2>/dev/null && chmod 700 "$_bl_parent" 2>/dev/null || true
+  fi
+  if ! verify_trusted_dir "$_bl_parent" "$_bl_uid"; then
+    return 2
+  fi
+
+  _bl_pid=$(sh -c 'echo $PPID' 2>/dev/null)
+  case "$_bl_pid" in
+    ''|*[!0-9]*) _bl_pid="$$" ;;
+  esac
+
+  if [ "${BOOT_LOCK_NO_FLOCK:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
+    if [ -e "$_bl_file" ] && [ ! -f "$_bl_file" ]; then
+      TRUST_ERR="boot lock $_bl_file is not a regular file"
+      return 2
+    fi
+    exec 9>>"$_bl_file" 2>/dev/null || {
+      TRUST_ERR="failed to open boot lock $_bl_file"
+      return 2
+    }
+    chmod 600 "$_bl_file" 2>/dev/null || true
+    if ! flock -n 9 2>/dev/null; then
+      exec 9>&-
+      return 1
+    fi
+    printf '%s\n' "$_bl_pid" > "$_bl_file" 2>/dev/null || true
+    _BOOT_LOCK_MODE="flock"
+    return 0
+  fi
+
+  # Fallback for minimal Toybox/BusyBox shells lacking flock: atomic mkdir + PID check
+  _bl_dir="${_bl_file}.d"
+  if [ -L "$_bl_dir" ]; then
+    TRUST_ERR="boot lock dir $_bl_dir is a symlink"
+    return 2
+  fi
+
+  if ! mkdir "$_bl_dir" 2>/dev/null; then
+    if [ ! -d "$_bl_dir" ]; then
+      TRUST_ERR="failed to create boot lock dir $_bl_dir"
+      return 2
+    fi
+    _bl_holder=""
+    if [ -f "$_bl_dir/pid" ] && [ ! -L "$_bl_dir/pid" ]; then
+      _bl_holder=$(head -n 1 "$_bl_dir/pid" 2>/dev/null | tr -d '[:space:]')
+    fi
+    case "$_bl_holder" in
+      ''|*[!0-9]*)
+        # Missing or non-numeric PID: could be mid-init or corrupt; do not steal if newly created
+        if [ -f "$_bl_dir/pid" ]; then
+          rm -f "$_bl_dir/pid" 2>/dev/null || true
+          rmdir "$_bl_dir" 2>/dev/null || return 1
+          mkdir "$_bl_dir" 2>/dev/null || return 1
+        else
+          return 1
+        fi
+        ;;
+      *)
+        if kill -0 "$_bl_holder" 2>/dev/null; then
+          return 1
+        fi
+        # Stale lock from dead PID (e.g., sudden reboot or crash): clean up and retry atomically
+        rm -f "$_bl_dir/pid" 2>/dev/null || true
+        rmdir "$_bl_dir" 2>/dev/null || return 1
+        mkdir "$_bl_dir" 2>/dev/null || return 1
+        ;;
+    esac
+  fi
+
+  chmod 700 "$_bl_dir" 2>/dev/null || true
+  printf '%s\n' "$_bl_pid" > "$_bl_dir/pid" 2>/dev/null || true
+  chmod 600 "$_bl_dir/pid" 2>/dev/null || true
+  _BOOT_LOCK_MODE="mkdir"
+  _BOOT_LOCK_DIR="$_bl_dir"
+  return 0
+}
+
+release_boot_lock() {
+  if [ "$_BOOT_LOCK_MODE" = "flock" ]; then
+    exec 9>&- 2>/dev/null || true
+  elif [ "$_BOOT_LOCK_MODE" = "mkdir" ] && [ -n "$_BOOT_LOCK_DIR" ]; then
+    rm -f "$_BOOT_LOCK_DIR/pid" 2>/dev/null || true
+    rmdir "$_BOOT_LOCK_DIR" 2>/dev/null || true
+  fi
+  _BOOT_LOCK_MODE=""
+  _BOOT_LOCK_DIR=""
+}
+
+# --- /proc interpreter check for deck_supervisor.py (ignores sh -c wrappers) ---
+is_supervisor_alive() {
+  _isa_proc="${1:-${PROC_ROOT:-/proc}}"
+  _isa_target="${2:-/root/deck/deck_supervisor.py}"
+  for _isa_cmd in "$_isa_proc"/[0-9]*/cmdline; do
+    [ -r "$_isa_cmd" ] || continue
+    _isa_found=0
+    _isa_idx=0
+    while IFS= read -r _isa_arg || [ -n "$_isa_arg" ]; do
+      if [ "$_isa_idx" -eq 0 ]; then
+        _isa_base="${_isa_arg##*/}"
+        case "$_isa_base" in
+          python|python[0-9]|python[0-9].*) ;;
+          *) break ;;
+        esac
+      else
+        case "$_isa_arg" in
+          "$_isa_target")
+            _isa_found=1
+            break
+            ;;
+          -c|-m)
+            break
+            ;;
+          --)
+            ;;
+          -*)
+            ;;
+          *)
+            break
+            ;;
+        esac
+      fi
+      _isa_idx=$((_isa_idx + 1))
+    done <<EOF_ISA
+$(tr '\0' '\n' < "$_isa_cmd" 2>/dev/null)
+EOF_ISA
+    if [ "$_isa_found" -eq 1 ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 main_loop() {
-  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
+
+  acquire_boot_lock
+  _ml_lock_rc=$?
+  if [ "$_ml_lock_rc" -eq 1 ]; then
+    boot_log "[BOOT] another 99-deck.sh instance is already running; exiting"
+    return 0
+  elif [ "$_ml_lock_rc" -ne 0 ]; then
+    boot_log "[BOOT] REFUSED boot lock: ${TRUST_ERR:-lock acquisition failed}"
+    return 1
+  fi
+
+  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
 
   boot_log "[BOOT] 99-deck.sh starting"
   harvest_pstore || true
@@ -648,7 +816,7 @@ main_loop() {
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
-  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
+  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null 9>&- &
 
   sync 2>/dev/null || true
 
@@ -733,13 +901,13 @@ main_loop() {
         _ml_fail_prep=0
 
         _ml_wd_err=""
-        if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+        if ! is_supervisor_alive; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &" 9>&-
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &' 9>&-
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then
@@ -748,7 +916,7 @@ main_loop() {
               if [ "$_ml_verify_delay" -gt 0 ]; then
                 sleep "$_ml_verify_delay"
               fi
-              if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+              if ! is_supervisor_alive; then
                 _ml_wd_err="deck_supervisor.py exited immediately after launch"
               else
                 boot_log "[BOOT] deck supervisor (re)launched"
@@ -779,10 +947,10 @@ main_loop() {
         _ml_sshd_err=""
         if ! pgrep -f "sshd -p 2222" >/dev/null 2>&1; then
           if prepare_host_log; then
-            chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG"
+            chroot "$CH" /usr/sbin/sshd -p 2222 2>>"$HOST_LOG" 9>&-
           else
             boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching sshd without log file"
-            chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null
+            chroot "$CH" /usr/sbin/sshd -p 2222 2>/dev/null 9>&-
           fi
           _ml_sshd_rc=$?
           if [ "$_ml_sshd_rc" -ne 0 ]; then
@@ -861,8 +1029,10 @@ main_loop() {
 
     sleep "$_ml_loop_int"
   done
+  release_boot_lock
 }
 
 if [ "${DECK_BOOT_LIB_ONLY:-0}" != "1" ]; then
+  trap 'release_boot_lock' EXIT INT TERM
   main_loop
 fi

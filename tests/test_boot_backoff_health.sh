@@ -213,9 +213,12 @@ setup_case() {
   KMSG_PATH="$CASE_DIR/kmsg"
   KMSG="$CASE_DIR/kmsg"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
+  PROC_ROOT="$CASE_DIR/proc"
   BOOT_HEALTH_FILE="$EDGE_CORE_DIR/boot-health.state"
   STAGE2_HEALTH_FILE="$EDGE_CORE_DIR/stage2-health.state"
   BOOT_HEALTH_EXPECTED_UID=0
+  BOOT_LOCK_FILE="$EDGE_CORE_DIR/99-deck.lock"
+  BOOT_LOCK_EXPECTED_UID=0
   BCB_HELPER="$CASE_DIR/missing_bcb.sh"
   PIL_STATUS_FILE="$CASE_DIR/missing_pil"
   PIL_FIRMWARE_IMAGE_DIR="$CASE_DIR/missing_fw"
@@ -232,7 +235,7 @@ setup_case() {
   TRUST_ERR=""
   MOUNT_ERR=""
 
-  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR"
+  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$EDGE_CORE_DIR" "$LOG_DIR" "$PROC_ROOT"
   chmod 755 "$CH" "$CH/root"
   chmod 700 "$EDGE_CORE_DIR" "$DECK_DIR" "$LOG_DIR"
   printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
@@ -413,11 +416,12 @@ tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
 EOF
-# deck_supervisor.py is running, sshd exits immediately after launch
+# deck_supervisor.py is running in fake $PROC_ROOT, sshd exits immediately after launch
+mkdir -p "$PROC_ROOT/4242"
+printf '/usr/bin/python3\0-u\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/4242/cmdline"
 cat > "$MOCK_BIN/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
-  *deck_supervisor.py*) exit 0 ;;
   *"sshd -p 2222"*) exit 1 ;;
 esac
 exit 1
@@ -464,12 +468,15 @@ exit 0
 EOF
 chmod 755 "$MOCK_BIN/mount"
 
-# pgrep reports daemons running once chroot launches them
+# chroot populates fake $PROC_ROOT for deck_supervisor.py and marker for sshd
 cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
-  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *deck_supervisor.py*)
+    mkdir -p "$PROC_ROOT/5001"
+    printf '/usr/bin/python3\0-u\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/5001/cmdline"
+    ;;
   *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
 esac
 exit 0
@@ -479,7 +486,6 @@ chmod 755 "$MOCK_BIN/chroot"
 cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
-  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
   *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1
@@ -721,7 +727,10 @@ cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
 case "\$*" in
-  *deck_supervisor.py*) : > "$STATE_DIR/wd_up" ;;
+  *deck_supervisor.py*)
+    mkdir -p "$PROC_ROOT/6001"
+    printf '/usr/bin/python3\0-u\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/6001/cmdline"
+    ;;
   *"sshd -p 2222"*) : > "$STATE_DIR/sshd_up" ;;
 esac
 exit 0
@@ -731,7 +740,6 @@ chmod 755 "$MOCK_BIN/chroot"
 cat > "$MOCK_BIN/pgrep" <<EOF
 #!/bin/sh
 case "\$*" in
-  *deck_supervisor.py*) [ -f "$STATE_DIR/wd_up" ] && exit 0 || exit 1 ;;
   *"sshd -p 2222"*) [ -f "$STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
 esac
 exit 1

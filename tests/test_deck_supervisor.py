@@ -1,6 +1,11 @@
+import errno
 import os
+import signal
+import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -388,6 +393,221 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertIn("/root/deck/deck_supervisor.py", boot_99)
         self.assertNotIn("deck_watchdog.sh", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+
+
+class TestDeckSupervisorLockfile(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="deck_sup_lock_")
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        os.makedirs(self.deck, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        self.run_dir = os.path.join(self.deck, "run")
+        self.lock_path = os.path.join(self.run_dir, "deck_supervisor.lock")
+        self.log_path = os.path.join(self.deck, "logs", "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.procs = []
+
+    def tearDown(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def _wait_for_pid_file(self, path, expected_pid, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        expected = "%d\n" % expected_pid
+        while time.monotonic() < deadline:
+            if os.path.exists(path):
+                with open(path, "r", encoding="ascii") as fh:
+                    if fh.read() == expected:
+                        return True
+            time.sleep(0.05)
+        return False
+
+    def _spawn_lock_holder(self, lock_path):
+        code = (
+            "import os, sys, time; "
+            f"sys.path.insert(0, {DECK_DIR!r}); "
+            "import deck_supervisor; "
+            f"fd = deck_supervisor.acquire_supervisor_lock({lock_path!r}, expected_uid={self.uid}); "
+            "assert fd is not None; "
+            "time.sleep(30)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.procs.append(proc)
+        return proc
+
+    def test_acquire_creates_0700_dir_0600_lock_writes_pid_and_is_cloexec(self):
+        fd = deck_supervisor.acquire_supervisor_lock(
+            lock_path=self.lock_path, expected_uid=self.uid
+        )
+        self.assertIsNotNone(fd)
+        try:
+            self.assertEqual(stat.S_IMODE(os.lstat(self.run_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(self.lock_path).st_mode), 0o600)
+            self.assertFalse(os.get_inheritable(fd), "lock FD must be non-inheritable (O_CLOEXEC)")
+            with open(self.lock_path, "r", encoding="ascii") as fh:
+                self.assertEqual(fh.read(), "%d\n" % os.getpid())
+        finally:
+            os.close(fd)
+
+    def test_env_override_deck_supervisor_lock_path(self):
+        env_lock = os.path.join(self.deck, "custom_run", "sup.lock")
+        with mock.patch.dict(os.environ, {"DECK_SUPERVISOR_LOCK_PATH": env_lock}):
+            fd = deck_supervisor.acquire_supervisor_lock(expected_uid=self.uid)
+        self.assertIsNotNone(fd)
+        try:
+            self.assertTrue(os.path.isfile(env_lock))
+            with open(env_lock, "r", encoding="ascii") as fh:
+                self.assertEqual(fh.read(), "%d\n" % os.getpid())
+        finally:
+            os.close(fd)
+
+    def test_contention_returns_none_and_main_exits_cleanly_without_truncating_pid(self):
+        holder = self._spawn_lock_holder(self.lock_path)
+        self.assertTrue(
+            self._wait_for_pid_file(self.lock_path, holder.pid),
+            "Holder did not write PID to lockfile",
+        )
+
+        # In-process contention returns None
+        self.assertIsNone(
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=self.lock_path, expected_uid=self.uid
+            )
+        )
+
+        # Separate supervisor process exits 0 cleanly and logs contention
+        env = os.environ.copy()
+        env["DECK_DIR"] = self.deck
+        env["DECK_LOG_FILE"] = self.log_path
+        env["DECK_KMSG"] = self.kmsg_path
+        env["DECK_EXPECTED_UID"] = str(self.uid)
+        env["DECK_SUPERVISOR_LOCK_PATH"] = self.lock_path
+        second = subprocess.run(
+            [sys.executable, "-u", os.path.join(DECK_DIR, "deck_supervisor.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIsNone(holder.poll(), "Holder process should still be running")
+
+        # Holder PID must remain intact (not truncated)
+        with open(self.lock_path, "r", encoding="ascii") as fh:
+            self.assertEqual(fh.read(), "%d\n" % holder.pid)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("already running", fh.read())
+
+    def test_refuses_symlinked_lockfile_and_preserves_target(self):
+        os.makedirs(self.run_dir, mode=0o700)
+        os.chmod(self.run_dir, 0o700)
+        canary = os.path.join(self.tmpdir.name, "canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("DO-NOT-CLOBBER\n")
+        os.symlink(canary, self.lock_path)
+
+        with self.assertRaises(OSError) as ctx:
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=self.lock_path, expected_uid=self.uid
+            )
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "DO-NOT-CLOBBER\n")
+
+        # Dangling symlink is also refused without creating target
+        dangling_target = os.path.join(self.tmpdir.name, "dangling_target")
+        dangling_link = os.path.join(self.run_dir, "dangling.lock")
+        os.symlink(dangling_target, dangling_link)
+        with self.assertRaises(OSError) as ctx2:
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=dangling_link, expected_uid=self.uid
+            )
+        self.assertEqual(ctx2.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(dangling_target))
+
+    def test_refuses_untrusted_parent_dir_and_wrong_uid_and_world_writable_lock(self):
+        # Symlinked parent directory
+        os.makedirs(self.run_dir, mode=0o700)
+        os.chmod(self.run_dir, 0o700)
+        sym_run = os.path.join(self.deck, "sym_run")
+        os.symlink(self.run_dir, sym_run)
+        with self.assertRaises(OSError) as ctx:
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=os.path.join(sym_run, "deck_supervisor.lock"),
+                expected_uid=self.uid,
+            )
+        self.assertIn("symlink", str(ctx.exception))
+
+        # World-writable parent directory
+        os.chmod(self.run_dir, 0o777)
+        with self.assertRaises(OSError) as ctx2:
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=self.lock_path, expected_uid=self.uid
+            )
+        self.assertIn("group/world-writable", str(ctx2.exception))
+        os.chmod(self.run_dir, 0o700)
+
+        # World-writable existing lockfile
+        with open(self.lock_path, "w", encoding="ascii") as fh:
+            fh.write("12345\n")
+        os.chmod(self.lock_path, 0o666)
+        with self.assertRaises(OSError) as ctx3:
+            deck_supervisor.acquire_supervisor_lock(
+                lock_path=self.lock_path, expected_uid=self.uid
+            )
+        self.assertIn("group/world-writable", str(ctx3.exception))
+        os.chmod(self.lock_path, 0o600)
+
+        # Wrong UID fails closed (when non-root)
+        if self.uid != 0:
+            with self.assertRaises(OSError) as ctx4:
+                deck_supervisor.acquire_supervisor_lock(
+                    lock_path=self.lock_path, expected_uid=0
+                )
+            self.assertIn("expected 0", str(ctx4.exception))
+
+        # main() fails closed (exits non-zero) on untrusted lock path
+        os.chmod(self.run_dir, 0o777)
+        env = os.environ.copy()
+        env["DECK_DIR"] = self.deck
+        env["DECK_LOG_FILE"] = self.log_path
+        env["DECK_KMSG"] = self.kmsg_path
+        env["DECK_EXPECTED_UID"] = str(self.uid)
+        env["DECK_SUPERVISOR_LOCK_PATH"] = self.lock_path
+        res = subprocess.run(
+            [sys.executable, "-u", os.path.join(DECK_DIR, "deck_supervisor.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        os.chmod(self.run_dir, 0o700)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_lock_released_after_holder_exits_or_sigkill(self):
+        holder = self._spawn_lock_holder(self.lock_path)
+        self.assertTrue(self._wait_for_pid_file(self.lock_path, holder.pid))
+
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=5)
+
+        fd = deck_supervisor.acquire_supervisor_lock(
+            lock_path=self.lock_path, expected_uid=self.uid
+        )
+        self.assertIsNotNone(fd, "Lock should be acquirable after holder SIGKILL")
+        try:
+            with open(self.lock_path, "r", encoding="ascii") as fh:
+                self.assertEqual(fh.read(), "%d\n" % os.getpid())
+        finally:
+            os.close(fd)
 
 
 if __name__ == "__main__":

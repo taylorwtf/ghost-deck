@@ -117,6 +117,10 @@ setup_case() {
   LOG_DIR="$DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
+  PROC_ROOT="$CASE_DIR/proc"
+  BOOT_LOCK_FILE="$STATE_DIR/99-deck.lock"
+  BOOT_LOCK_EXPECTED_UID=0
+  BOOT_LOCK_NO_FLOCK=0
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
@@ -124,9 +128,9 @@ setup_case() {
   TRUST_ERR=""
   MOUNT_ERR=""
 
-  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR"
+  mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR" "$PROC_ROOT"
   chmod 755 "$CH" "$CH/root"
-  chmod 700 "$DECK_DIR" "$LOG_DIR"
+  chmod 700 "$STATE_DIR" "$DECK_DIR" "$LOG_DIR"
   printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
   chmod 700 "$DECK_DIR/deck_supervisor.py"
   : > "$PROC_MOUNTS"
@@ -1210,6 +1214,142 @@ fi
 assert_not_contains "stage2 world-writable DECK_LOG_DIR receives no daemon output" "DAEMON_WRITE_MARKER" "$DIR_AFTER"
 assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "deck log untrusted" "$S2_OUT"
 chmod 700 "$WW_LOG_DIR"
+teardown_case
+
+# ==============================================================================
+# 13. boot/99-deck.sh: /proc is_supervisor_alive() and boot-hook lockfile guards
+# ==============================================================================
+
+# 13a. is_supervisor_alive() rejects hung sh -c wrapper and matches -u, direct, and shebang Python runs
+setup_case "supervisor_proc_guard"
+mkdir -p "$PROC_ROOT/101" "$PROC_ROOT/102" "$PROC_ROOT/103"
+printf '/bin/sh\0-c\0export PATH=/usr/bin:/bin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> /root/deck/logs/deck.log 2>&1 &\0' > "$PROC_ROOT/101/cmdline"
+printf '/usr/bin/python3\0-c\0print("/root/deck/deck_supervisor.py")\0' > "$PROC_ROOT/102/cmdline"
+printf '/usr/bin/python3\0-u\0/root/deck/deck_server.py\0' > "$PROC_ROOT/103/cmdline"
+
+if is_supervisor_alive "$PROC_ROOT"; then
+  fail "is_supervisor_alive rejects hung sh -c wrapper, python -c, and other daemons" "returned 0"
+else
+  pass "is_supervisor_alive rejects hung sh -c wrapper, python -c, and other daemons"
+fi
+
+# Verify main_loop() still launches deck_supervisor.py when only a hung sh -c wrapper is present
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "main_loop launches deck_supervisor.py despite hung sh -c wrapper" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+
+# Match standard /usr/bin/python3 -u /root/deck/deck_supervisor.py
+mkdir -p "$PROC_ROOT/201"
+printf '/usr/bin/python3\0-u\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/201/cmdline"
+if is_supervisor_alive "$PROC_ROOT"; then
+  pass "is_supervisor_alive detects /usr/bin/python3 -u /root/deck/deck_supervisor.py"
+else
+  fail "is_supervisor_alive detects /usr/bin/python3 -u /root/deck/deck_supervisor.py" "returned non-zero"
+fi
+rm -rf "$PROC_ROOT/201"
+
+# Match manual /usr/bin/python3 /root/deck/deck_supervisor.py (no -u)
+mkdir -p "$PROC_ROOT/202"
+printf '/usr/bin/python3\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/202/cmdline"
+if is_supervisor_alive "$PROC_ROOT"; then
+  pass "is_supervisor_alive detects direct /usr/bin/python3 /root/deck/deck_supervisor.py (no -u)"
+else
+  fail "is_supervisor_alive detects direct /usr/bin/python3 /root/deck/deck_supervisor.py (no -u)" "returned non-zero"
+fi
+
+# Verify main_loop() does NOT spawn a duplicate when direct Python supervisor is already alive
+: > "$STATE_DIR/chroot.log"
+main_loop 2>/dev/null
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_not_contains "main_loop skips launch when direct Python supervisor is running" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+rm -rf "$PROC_ROOT/202"
+
+# Match shebang run (python3 /root/deck/deck_supervisor.py)
+mkdir -p "$PROC_ROOT/203"
+printf 'python3\0/root/deck/deck_supervisor.py\0' > "$PROC_ROOT/203/cmdline"
+if is_supervisor_alive "$PROC_ROOT"; then
+  pass "is_supervisor_alive detects shebang python3 /root/deck/deck_supervisor.py"
+else
+  fail "is_supervisor_alive detects shebang python3 /root/deck/deck_supervisor.py" "returned non-zero"
+fi
+teardown_case
+
+# 13b. Boot-hook lock contention (flock path) prevents concurrent main_loop() execution
+if command -v flock >/dev/null 2>&1; then
+  setup_case "boot_lock_flock_contention"
+  cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+  (
+    exec 9>>"$BOOT_LOCK_FILE"
+    flock -n 9 || exit 1
+    printf '99999\n' > "$BOOT_LOCK_FILE"
+    "$REAL_SLEEP" 5
+  ) &
+  _HOLDER_PID=$!
+  _wait_i=0
+  while [ "$_wait_i" -lt 40 ] && [ ! -s "$BOOT_LOCK_FILE" ]; do
+    "$REAL_SLEEP" 0.05 2>/dev/null || "$REAL_SLEEP" 1
+    _wait_i=$((_wait_i + 1))
+  done
+
+  BOOT_MAX_LOOPS=1
+  main_loop 2>/dev/null
+  _ML_RC=$?
+  kill "$_HOLDER_PID" 2>/dev/null || true
+  wait "$_HOLDER_PID" 2>/dev/null || true
+
+  assert_eq "flock contention exits 0 cleanly" "0" "$_ML_RC"
+  assert_eq "flock contention invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+  assert_contains "flock contention logs already running" "already running" "$(cat "$HOST_LOG")"
+  teardown_case
+fi
+
+# 13c. Boot-hook fallback lock (mkdir + PID) rejects active holder and recovers stale dead PID
+setup_case "boot_lock_mkdir_fallback"
+BOOT_LOCK_NO_FLOCK=1
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+"$REAL_SLEEP" 5 &
+_ALIVE_PID=$!
+mkdir -p "${BOOT_LOCK_FILE}.d"
+printf '%s\n' "$_ALIVE_PID" > "${BOOT_LOCK_FILE}.d/pid"
+
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+_ML_RC=$?
+kill "$_ALIVE_PID" 2>/dev/null || true
+wait "$_ALIVE_PID" 2>/dev/null || true
+
+assert_eq "mkdir fallback contention with live PID exits 0 cleanly" "0" "$_ML_RC"
+assert_eq "mkdir fallback contention invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_contains "mkdir fallback contention logs already running" "already running" "$(cat "$HOST_LOG")"
+
+# Now simulate a stale lock left behind by a dead PID -> main_loop recovers and runs
+mkdir -p "${BOOT_LOCK_FILE}.d"
+printf '999999\n' > "${BOOT_LOCK_FILE}.d/pid"
+: > "$STATE_DIR/chroot.log"
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_MAX_LOOPS=1
+main_loop 2>/dev/null
+_ML_RC2=$?
+assert_eq "mkdir fallback recovers stale dead PID lock and runs" "0" "$_ML_RC2"
+assert_contains "mkdir fallback after stale recovery launches deck_supervisor.py" "deck_supervisor.py" "$(cat "$STATE_DIR/chroot.log")"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
