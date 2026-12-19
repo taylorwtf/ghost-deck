@@ -485,12 +485,21 @@ def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
 
 
 def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
-    """Ensure every EFS shell command is strictly read-only.
+    """Ensure every EFS shell command is strictly a single printable read-only line.
 
-    Raises ``ValueError`` if any write or unknown command is supplied.
+    Raises ``ValueError`` if any line break, control character, write command,
+    or unknown command is supplied.
     """
     validated: List[str] = []
     for raw_cmd in commands:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_cmd):
+            raise ValueError(
+                f"EFS command contains forbidden control characters: {raw_cmd!r}"
+            )
+        if raw_cmd and raw_cmd.splitlines() != [raw_cmd]:
+            raise ValueError(
+                f"EFS command must be a single line without line breaks: {raw_cmd!r}"
+            )
         stripped = raw_cmd.strip()
         if not stripped:
             continue
@@ -505,7 +514,7 @@ def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
                 f"EFS command {verb!r} is not in read-only allowlist "
                 f"{sorted(READONLY_EFS_COMMANDS)}"
             )
-        validated.append(stripped)
+        validated.append(shlex.join(tokens))
     return validated
 
 
