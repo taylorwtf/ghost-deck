@@ -13,14 +13,31 @@
 import argparse
 import json
 import os
+import signal
 import socket
 import struct
 import sys
 import time
 
-_DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_LAB_DIR = os.path.dirname(os.path.abspath(__file__))
+_DECK_DIR = os.path.dirname(_LAB_DIR)
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+
+try:
+    from deck.lab.runtime import (
+        LabInstanceLock,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    if _LAB_DIR not in sys.path:
+        sys.path.insert(0, _LAB_DIR)
+    from runtime import (  # type: ignore
+        LabInstanceLock,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
 
 import lte_decode  # reuse qc_ts, parse_ext, CH_NAMES, LOG_PHY_SERING, LOG_RRC_OTA
 import trusted_io
@@ -35,8 +52,9 @@ PHY_RSSI2_OFF = 22                            # uncertified plausible 2nd antenn
 
 DEFAULT_TAP_HOST = "127.0.0.1"
 DEFAULT_TAP_PORT = 10000
-DEFAULT_OUT_DIR = "/root/deck/lab/phy_tap"
-DEFAULT_STATE_FILE = "/root/deck/lab/lte_phy_tap_state.json"
+DEFAULT_OUT_DIR = str(lab_runtime_path("lte_phy_tap", "phy_tap"))
+DEFAULT_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
+DEFAULT_LOCKFILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap.lock"))
 DEFAULT_SIDECAR_FILE = "/data/adb/edge-core/rf_state.json"
 DEFAULT_CAP_BYTES = 50 * 1024 * 1024          # 50 MB hard cap for lab JSONL store
 DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024      # 5 MB per JSONL rotation file
@@ -541,6 +559,8 @@ def main(argv=None):
                     help="Local size-capped JSONL output directory")
     ap.add_argument("--state-file", default=os.environ.get("LTE_LAB_STATE_FILE", DEFAULT_STATE_FILE),
                     help="Local lab status JSON file")
+    ap.add_argument("--lockfile", default=os.environ.get("LTE_LAB_LOCKFILE", DEFAULT_LOCKFILE),
+                    help="Non-blocking flock single-instance lockfile")
     ap.add_argument("--cap-bytes", type=int, default=_env_int("LTE_LAB_CAP_BYTES", DEFAULT_CAP_BYTES),
                     help="Maximum total bytes retained in --out-dir")
     ap.add_argument("--max-file-bytes", type=int,
@@ -551,6 +571,16 @@ def main(argv=None):
                     help="Seconds of silence before transitioning to STANDBY")
     args = ap.parse_args(argv)
 
+    lock = LabInstanceLock(args.lockfile)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        print(
+            f"[lte_phy_tap] status={lock_res.status} reason={lock_res.reason} "
+            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+            flush=True,
+        )
+        return 0
+
     worker = LtePhyTapWorker(
         tap_host=args.host,
         tap_port=args.port,
@@ -560,11 +590,25 @@ def main(argv=None):
         max_file_bytes=args.max_file_bytes,
         silence_timeout_s=args.silence_timeout,
     )
+
+    def _handle_sig(_signum, _frame):
+        worker.stop()
+
+    old_sigint = signal.getsignal(signal.SIGINT)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
     try:
         worker.run()
     except KeyboardInterrupt:
         worker.stop()
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        lock.release()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

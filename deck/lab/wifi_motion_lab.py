@@ -32,12 +32,31 @@ import sys
 import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+try:
+    from deck.lab.runtime import (
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import (  # type: ignore
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+
 LAB_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SOCK = "/data/misc/wifi/sockets/wlan0"
 DEFAULT_PROC_WIRELESS = "/proc/net/wireless"
 DEFAULT_IFACE = "wlan0"
-DEFAULT_STATE_FILE = os.path.join(LAB_DIR, "wifi_motion_state.json")
-DEFAULT_EVENTS_FILE = os.path.join(LAB_DIR, "wifi_motion_events.jsonl")
+DEFAULT_STATE_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_state.json"))
+DEFAULT_EVENTS_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_events.jsonl"))
+DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_lab.lock"))
 
 DEFAULT_POLL_HZ = 2.0
 DEFAULT_WINDOW_S = 30.0
@@ -517,69 +536,6 @@ def atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-class RotatingJsonlWriter:
-    """Size-bounded JSONL event writer with automatic rotation under a total disk cap."""
-
-    def __init__(
-        self,
-        path: str,
-        max_total_bytes: int = DEFAULT_MAX_EVENTS_BYTES,
-        backup_count: int = DEFAULT_BACKUP_COUNT,
-    ) -> None:
-        if max_total_bytes < 512:
-            raise ValueError("max_total_bytes must be >= 512")
-        if backup_count < 0:
-            raise ValueError("backup_count must be >= 0")
-        self.path = path
-        self.max_total_bytes = int(max_total_bytes)
-        self.backup_count = int(backup_count)
-        self.segment_cap = max(256, self.max_total_bytes // (self.backup_count + 1))
-
-    def _rotate(self) -> None:
-        if self.backup_count == 0:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
-            return
-
-        # Shift backups from oldest down: .(N-1) -> .N
-        for idx in range(self.backup_count, 1, -1):
-            src = f"{self.path}.{idx - 1}"
-            dst = f"{self.path}.{idx}"
-            if os.path.exists(src):
-                os.replace(src, dst)
-
-        if os.path.exists(self.path):
-            os.replace(self.path, f"{self.path}.1")
-
-    def append(self, record: Dict[str, Any]) -> None:
-        parent = os.path.dirname(os.path.abspath(self.path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        line = (json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-        try:
-            current_size = os.path.getsize(self.path)
-        except OSError:
-            current_size = 0
-
-        if current_size > 0 and current_size + len(line) > self.segment_cap:
-            self._rotate()
-
-        with open(self.path, "ab") as fh:
-            fh.write(line)
-
-    def total_bytes(self) -> int:
-        total = 0
-        paths = [self.path] + [f"{self.path}.{i}" for i in range(1, self.backup_count + 1)]
-        for p in paths:
-            try:
-                total += os.path.getsize(p)
-            except OSError:
-                pass
-        return total
-
-
 # ---------------------------------------------------------------------------
 # Opt-in read-only reader helpers (never modify rf.db or lab runtime files)
 # ---------------------------------------------------------------------------
@@ -895,6 +851,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--iface", default=DEFAULT_IFACE, help="Wi-Fi interface name (default: wlan0)")
     p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Atomic JSON state output path")
     p.add_argument("--events-file", default=DEFAULT_EVENTS_FILE, help="Rotating JSONL events log path")
+    p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
     p.add_argument("--poll-hz", type=float, default=DEFAULT_POLL_HZ, help="Polling rate in Hz (recommended 1-2)")
     p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Sliding window seconds (default: 30)")
     p.add_argument("--short-window-s", type=float, default=DEFAULT_SHORT_WINDOW_S, help="Short variance window seconds (5-15)")
@@ -935,6 +892,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         except KeyboardInterrupt:
             return 0
 
+    lock = LabInstanceLock(args.lockfile)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        print(
+            f"[wifi_motion_lab] status={lock_res.status} reason={lock_res.reason} "
+            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+            flush=True,
+        )
+        return 0
+
     ensure_socks_mount()
     cfg = DetectorConfig(
         window_s=args.window_s,
@@ -968,10 +935,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     def _handle_sig(_signum: int, _frame: Any) -> None:
         daemon.request_stop()
 
+    old_sigint = signal.getsignal(signal.SIGINT)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
 
-    daemon.run(max_samples=args.max_samples, duration_s=args.duration_s)
+    try:
+        daemon.run(max_samples=args.max_samples, duration_s=args.duration_s)
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        lock.release()
     return 0
 
 
