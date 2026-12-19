@@ -1287,7 +1287,7 @@ fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_not_contains "prep() normalizes CH so mount targets have no //" "//" "$MOUNT_LOG_CONTENT"
 assert_contains "prep() mounts canonical /proc when CH had trailing slash" "$CANON_CH/proc" "$MOUNT_LOG_CONTENT"
-assert_eq "prep() mounts all 4 targets on first run" "4" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "prep() mounts all 6 targets on first run" "6" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 
 CH="${CANON_CH}//"
 : > "$STATE_DIR/mount.log"
@@ -1368,6 +1368,37 @@ fi
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "prep() logs optional mount degraded warning for symlinked wifi parent" "WARN optional mount degraded" "$LOG_CONTENT"
 assert_contains "prep() logs symlink reason for wifi parent" "symlink" "$LOG_CONTENT"
+teardown_case
+
+# 13f2. prep() rejects symlinked optional /system target and /apex parent dir, logs warning, returns 0
+setup_case "prep_symlink_system_apex"
+EXT_SYS="$CASE_DIR/external_system"
+EXT_APEX="$CASE_DIR/external_apex"
+mkdir -p "$EXT_SYS" "$EXT_APEX"
+ln -s "$EXT_SYS" "$CH/system"
+ln -s "$EXT_APEX" "$CH/apex"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$_tgt" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional system and apex are symlinks"
+else
+  fail "prep() returns 0 when optional system and apex are symlinks" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount symlinked /system" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not mount under symlinked /apex" "com.android.runtime" "$MOUNT_LOG_CONTENT"
+if [ ! -e "$EXT_APEX/com.android.runtime" ]; then
+  pass "prep() does not create com.android.runtime inside symlinked apex target"
+else
+  fail "prep() does not create com.android.runtime inside symlinked apex target" "com.android.runtime was created"
+fi
 teardown_case
 
 # 13g. stage2-service.sh rejects symlinked parent dir and symlinked leaf (both lib-loaded and fallback)
