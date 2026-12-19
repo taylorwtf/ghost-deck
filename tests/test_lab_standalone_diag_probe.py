@@ -242,8 +242,13 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(empty_stats["phy_rssi_0xb112"], 0)
 
     def test_readonly_efs_command_guard_rejects_writes(self):
-        allowed = probe_mod.validate_readonly_efs_commands(["device_info", "ls /"])
-        self.assertEqual(allowed, ["device_info", "ls /"])
+        allowed = probe_mod.validate_readonly_efs_commands(
+            ["device_info", "ls /", "  stat   /nv/item  ", "cat /policyman/policy.xml", "", "   "]
+        )
+        self.assertEqual(
+            allowed,
+            ["device_info", "ls /", "stat /nv/item", "cat /policyman/policy.xml"],
+        )
 
         for bad_cmd in (
             "put /tmp/a /nv/item",
@@ -253,9 +258,87 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "mv /a /b",
             "ln /a /b",
             "unknown_cmd",
+            "ls /\nrm /efs/inert_canary",
+            "ls /\rput /a /b",
+            "device_info\r\nchmod 777 /",
+            "\nls /",
+            "ls /\n",
+            "\n",
+            "\r\n",
+            "ls /\x00rm /efs/inert_canary",
+            "ls /\x1b[31m",
+            "ls /\x7f",
+            "ls\t/",
+            "ls /\u2028rm /efs/inert_canary",
+            "ls /\u2029rm /efs/inert_canary",
+            "ls /\u0085rm /efs/inert_canary",
+            "ls /\u2028",
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_cmd!r}"):
                 probe_mod.validate_readonly_efs_commands([bad_cmd])
+
+    def test_cli_efs_probe_rejects_multiline_injection_before_launching_subprocesses(self):
+        injected_cmd = "ls /\nrm /efs/inert_canary"
+        bridge_marker = os.path.join(self.tmpdir, "bridge_started")
+        qcsuper_stdin_log = os.path.join(self.tmpdir, "qcsuper_stdin.txt")
+
+        mock_bridge = os.path.join(self.tmpdir, "inert_bridge.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                f"touch {bridge_marker!r}\n"
+                "echo 'Connection to Diag established'\n"
+                "sleep 30\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "inert_qcsuper.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                f"with open({qcsuper_stdin_log!r}, 'w', encoding='utf-8') as out:\n"
+                "    out.write(sys.stdin.read())\n"
+            )
+
+        env = os.environ.copy()
+        env[probe_mod.ENV_OPT_IN] = "1"
+        cmd = [
+            sys.executable,
+            os.path.join(LAB_DIR, "standalone_diag_probe.py"),
+            "--diag-path",
+            self.diag_path,
+            "--lockfile",
+            self.lockfile,
+            "--report-path",
+            self.report_path,
+            "--bridge-src",
+            mock_bridge,
+            "--bridge-dst",
+            self.bridge_dst,
+            "--qcsuper-script",
+            mock_qcsuper,
+            "--ring-dir",
+            self.ring_dir,
+            "--capture-seconds",
+            "1",
+            "--no-iptables-guard",
+            "--efs-probe",
+            "--efs-cmd",
+            injected_cmd,
+        ]
+        res = subprocess.run(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10.0,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ValueError", res.stderr)
+        self.assertFalse(os.path.exists(bridge_marker), "adb_bridge stub must not be launched")
+        self.assertFalse(os.path.exists(qcsuper_stdin_log), "qcsuper stub must not be launched")
+        self.assertFalse(os.path.exists(self.bridge_dst), "adb_bridge must not be staged")
 
     def test_end_to_end_real_signal_pass_and_optional_efs_probe(self):
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge.sh")
