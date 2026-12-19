@@ -1292,22 +1292,34 @@ function updateSparkNode(row,skey){
   return;
  }
  if(!row.spVis){row.spVis=true;row.spSvg.style.display="";}
- var pts=(HISTS&&HISTS[skey])||[];
+ var src=(TM.on&&TM_HISTS)?TM_HISTS:HISTS;
+ var pts=(src&&src[skey])||[];
  var n=pts.length;
+ if(TM.on&&n){
+  var lo=0,hi=n,tMax=TM.t;
+  while(lo<hi){var mid=(lo+hi)>>1;if(pts[mid][0]<=tMax)lo=mid+1;else hi=mid;}
+  n=lo;
+ }
  var lastTs=n?pts[n-1][0]:-1;
  var lastRaw=n?pts[n-1][1]:null;
- if(row.spRev===HISTS_REV&&skey===row.spKey&&n===row.spLen&&lastTs===row.spLastTs&&lastRaw===row.spLastRaw)return;
- row.spRev=HISTS_REV;row.spKey=skey;row.spLen=n;row.spLastTs=lastTs;row.spLastRaw=lastRaw;
+ var rev=TM.on?(HISTS_REV+":"+(TM_HISTS?1:0)+":"+Math.floor(TM.t)):HISTS_REV;
+ if(row.spRev===rev&&skey===row.spKey&&n===row.spLen&&lastTs===row.spLastTs&&lastRaw===row.spLastRaw)return;
+ row.spRev=rev;row.spKey=skey;row.spLen=n;row.spLastTs=lastTs;row.spLastRaw=lastRaw;
  if(n<2){
   if(!row.spFlat){row.spFlat=true;row.spLine.style.display="";row.spPoly.style.display="none";}
   return;
  }
  if(row.spFlat){row.spFlat=false;row.spLine.style.display="none";row.spPoly.style.display="";}
- var step=Math.max(1,Math.floor(n/20)),coords=[],mn=-105,mx=-35,lastV=-90,i;
+ var step=Math.max(1,Math.floor(n/20)),coords=[],mn=-105,mx=-35,lastV=-90,i,lastIdx=-1;
  for(i=0;i<n;i+=step){
-  var v=pts[i][1];lastV=v;
+  var v=pts[i][1];lastV=v;lastIdx=i;
   var x=(i/(n-1))*58+1,y=14-Math.max(0,Math.min(1,(v-mn)/(mx-mn)))*12;
   coords.push(x.toFixed(1)+","+y.toFixed(1));
+ }
+ if(lastIdx!==n-1){
+  var lv=pts[n-1][1];lastV=lv;
+  var ly=14-Math.max(0,Math.min(1,(lv-mn)/(mx-mn)))*12;
+  coords.push("59.0,"+ly.toFixed(1));
  }
  var ptsStr=coords.join(" ");
  var col=lastV>-62?"#2dccd3":lastV>-80?"#009ca6":"#8b97ad";
@@ -2756,7 +2768,7 @@ function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){
    x.beginPath();x.arc(ex,eyy,9,0,6.29);x.stroke();}}
  if(TM.on){var ty=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
   if(ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
-   x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,ty+2,FW,FH-ty);}}
+   x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,Math.max(0,ty-2));}}
  if(FL.evt&&F&&F.evts)for(i=0;i<F.evts.length;i++){var e=F.evts[i],age=F.t1-e.t;
   if(age>1200||age<0)continue;
   var ph=((nowT-e.t)%4)/4,r=5+24*ph,al=(1-ph)*0.8;
