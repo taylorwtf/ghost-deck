@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -384,6 +386,145 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertGreater(len(body), 100)
+
+    def _request_no_redirect(self, method, path, body=None, headers=None):
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            if isinstance(body, dict):
+                data = json.dumps(body).encode("utf-8")
+                hdrs.setdefault("Content-Type", "application/json")
+            else:
+                data = body
+        req = urllib.request.Request(self.base_url + path, data=data, headers=hdrs, method=method)
+        try:
+            with opener.open(req, timeout=5) as resp:
+                return resp.status, resp.read(), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), dict(e.headers)
+
+    def test_query_token_rejected_on_http_get_and_post(self):
+        for param in ("deck_token", "token"):
+            code, _, _ = self._request("GET", f"/api/meta?{param}={self.token}")
+            self.assertEqual(code, 401, f"Expected 401 for GET /api/meta?{param}=..., got {code}")
+
+            code, _, _ = self._request(
+                "POST",
+                f"/api/action?{param}={self.token}",
+                body={"action": "watch_add", "key": f"inert-query-token-{param}"},
+                headers={"Origin": self.base_url},
+            )
+            self.assertEqual(code, 401, f"Expected 401 for POST /api/action?{param}=..., got {code}")
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key FROM watch").fetchall()
+        conn.close()
+        self.assertEqual(rows, [])
+
+        # Cookie auth must continue working on both GET and POST
+        cookie_hdr = {"Cookie": f"deck_token={self.token}"}
+        code, _, _ = self._request("GET", "/api/meta", headers=cookie_hdr)
+        self.assertEqual(code, 200)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "watch_add", "key": "cookie-auth-ok"},
+            headers={"Cookie": f"deck_token={self.token}", "Origin": self.base_url},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+    def test_set_cookie_includes_httponly_and_conditional_secure(self):
+        # Plain loopback HTTP: HttpOnly + SameSite=Strict, no Secure
+        code, _, idx_hdrs = self._request("GET", "/")
+        self.assertEqual(code, 200)
+        idx_cookie = idx_hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", idx_cookie)
+        self.assertIn("HttpOnly", idx_cookie)
+        self.assertIn("SameSite=Strict", idx_cookie)
+        self.assertNotIn("Secure", idx_cookie)
+
+        code, _, map_hdrs = self._request_no_redirect(
+            "GET", "/map", headers={"Authorization": f"Bearer {self.token}"}
+        )
+        self.assertEqual(code, 302)
+        map_cookie = map_hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", map_cookie)
+        self.assertIn("SameSite=Strict", map_cookie)
+        self.assertNotIn("Secure", map_cookie)
+
+        code, _, map_sub_hdrs = self._request(
+            "GET", "/map/?kiosk=1", headers={"Authorization": f"Bearer {self.token}"}
+        )
+        self.assertEqual(code, 200)
+        map_sub_cookie = map_sub_hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", map_sub_cookie)
+        self.assertIn("SameSite=Strict", map_sub_cookie)
+        self.assertNotIn("Secure", map_sub_cookie)
+
+        # Trusted loopback proxy with X-Forwarded-Proto: https -> includes Secure
+        xfp_hdrs = {"X-Forwarded-Proto": "https"}
+        code, _, idx_https_hdrs = self._request("GET", "/", headers=xfp_hdrs)
+        self.assertEqual(code, 200)
+        idx_https_cookie = idx_https_hdrs.get("Set-Cookie", "")
+        self.assertIn("HttpOnly", idx_https_cookie)
+        self.assertIn("SameSite=Strict", idx_https_cookie)
+        self.assertIn("Secure", idx_https_cookie)
+
+        code, _, map_https_hdrs = self._request_no_redirect(
+            "GET",
+            "/map",
+            headers={"Authorization": f"Bearer {self.token}", "X-Forwarded-Proto": "https"},
+        )
+        self.assertEqual(code, 302)
+        self.assertIn("HttpOnly", map_https_hdrs.get("Set-Cookie", ""))
+        self.assertIn("Secure", map_https_hdrs.get("Set-Cookie", ""))
+
+        code, _, map_sub_https_hdrs = self._request(
+            "GET",
+            "/map/?kiosk=1",
+            headers={"Authorization": f"Bearer {self.token}", "X-Forwarded-Proto": "https"},
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("HttpOnly", map_sub_https_hdrs.get("Set-Cookie", ""))
+        self.assertIn("Secure", map_sub_https_hdrs.get("Set-Cookie", ""))
+
+        # Untrusted non-loopback peer sending X-Forwarded-Proto: https -> must not emit Secure
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            code, _, remote_hdrs = self._request(
+                "GET",
+                "/",
+                headers={"Authorization": f"Bearer {self.token}", "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(code, 200)
+            remote_cookie = remote_hdrs.get("Set-Cookie", "")
+            self.assertIn("HttpOnly", remote_cookie)
+            self.assertNotIn("Secure", remote_cookie)
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
+
+        # Direct TLS socket -> emits Secure regardless of client IP
+        handler = deck_server.H.__new__(deck_server.H)
+        handler.connection = mock.MagicMock(spec=ssl.SSLSocket)
+        handler.headers = {}
+        handler.client_address = ("198.51.100.10", 54321)
+        tls_cookie = handler._format_auth_cookie(self.token)
+        self.assertIn("HttpOnly", tls_cookie)
+        self.assertIn("SameSite=Strict", tls_cookie)
+        self.assertIn("Secure", tls_cookie)
+
+    def test_index_html_exportfile_links_omit_query_token(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html_src = fh.read()
+        self.assertIn("/api/exportfile?dir=", html_src)
+        self.assertNotIn("&deck_token=", html_src)
 
     def test_subprocess_refuses_non_loopback_without_token(self):
         env = dict(os.environ)
