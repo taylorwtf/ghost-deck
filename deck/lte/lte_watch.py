@@ -2,8 +2,8 @@
 # lte_watch.py - LTE/DIAG single-consumer owner + QCSuper ring for TB-X704V STAGE2
 # Opens /dev/diag (driver enforces single-open; retries past hq_ftm by evicting it),
 # serves it raw over a root-only Unix domain socket (/run/lte_watch/diag.sock) with
-# an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
-# unix:... into a size-capped ring, and publishes lte_state.json for the deck.
+# an opt-in read-only Unix fanout tap (/run/lte_watch/diag_tap.sock, LTE_DIAG_TAP_SOCK),
+# runs qcsuper --tcp unix:... into a size-capped ring, and publishes lte_state.json for the deck.
 # No simulated data: state reflects reality.
 import collections, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
@@ -18,27 +18,27 @@ CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilitie
 ROTATE_S = 600
 SOCK_DIR = "/run/lte_watch"
 SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
+TAP_SOCK_PATH = os.path.join(SOCK_DIR, "diag_tap.sock")
 ALLOWED_UID = 0
-TAP_PORT_ENV = "LTE_DIAG_TAP_PORT"
+TAP_SOCK_ENV = "LTE_DIAG_TAP_SOCK"
 TAP_QUEUE_MAX_ENV = "LTE_DIAG_TAP_QUEUE_MAX"
 DEFAULT_TAP_QUEUE_MAX = 256
 CTRL_QUEUE_MAX_ENV = "LTE_DIAG_CTRL_QUEUE_MAX"
 DEFAULT_CTRL_QUEUE_MAX = 512
+BRIDGE_READY_TIMEOUT_S = 10.0
 log = lambda *a: print("[lte_watch]", *a, flush=True)
 
-def parse_tap_port(val=None):
-    raw = os.environ.get(TAP_PORT_ENV, "") if val is None else str(val)
+def parse_tap_sock(val=None):
+    raw = os.environ.get(TAP_SOCK_ENV, "") if val is None else str(val)
     raw = raw.strip()
-    if not raw:
+    if not raw or raw.lower() in ("0", "false", "no", "off", "none"):
         return None
-    try:
-        p = int(raw, 10)
-    except ValueError:
-        log("ignoring invalid %s=%r" % (TAP_PORT_ENV, raw))
+    if raw.lower() in ("1", "true", "yes", "on"):
+        return TAP_SOCK_PATH
+    if not os.path.isabs(raw):
+        log("ignoring invalid %s=%r (must be absolute path or boolean)" % (TAP_SOCK_ENV, raw))
         return None
-    if p <= 0 or p > 65535:
-        return None
-    return p
+    return raw
 
 def parse_tap_queue_max(val=None):
     raw = os.environ.get(TAP_QUEUE_MAX_ENV, "") if val is None else str(val)
@@ -64,16 +64,22 @@ def parse_ctrl_queue_max(val=None):
 
 def sim_state():
     try:
-        d = json.load(open(SIDE))
+        with open(SIDE) as f:
+            d = json.load(f)
         return d.get("sim", "UNKNOWN")
     except Exception:
         return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
 
-def write_state(st):
-    snap = dict(st)
+def write_state(st, lock=None):
+    if lock is not None:
+        with lock:
+            snap = dict(st)
+    else:
+        snap = dict(st)
     # preserve diag-decoded fields from lte_decode if fresh
     try:
-        old = json.load(open(STATE))
+        with open(STATE) as f:
+            old = json.load(f)
         if time.time() - old.get("diag_decode_ts", 0) < 900:
             if old.get("cells") and not snap.get("cells"):
                 snap["cells"] = old["cells"]
@@ -83,10 +89,18 @@ def write_state(st):
             snap["rrc_logs_total"] = old.get("rrc_logs_total")
     except Exception:
         pass
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(snap, f)
-    os.replace(tmp, STATE)
+    tmp = "%s.tmp.%d.%d" % (STATE, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(snap, f)
+        os.replace(tmp, STATE)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def open_diag():
     for attempt in range(1, 40):
@@ -217,18 +231,18 @@ class _TapSubscriber:
             self.close()
 
 class DiagBridge:
-    """Single /dev/diag reader with root-only Unix control socket and opt-in read-only fanout."""
+    """Single /dev/diag reader with root-only Unix control socket and opt-in read-only Unix fanout."""
 
-    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_port=None, tap_queue_max=None, ctrl_queue_max=None):
+    def __init__(self, fd, st, sock_path=None, allowed_uid=None, tap_sock_path=None, tap_queue_max=None, ctrl_queue_max=None, state_lock=None):
         self.fd = fd
         self.st = st
         self.sock_path = SOCK_PATH if sock_path is None else sock_path
         self.allowed_uid = ALLOWED_UID if allowed_uid is None else allowed_uid
-        self.tap_port = tap_port
+        self.tap_sock_path = tap_sock_path or None
         self.tap_queue_max = parse_tap_queue_max(tap_queue_max)
         self.ctrl_queue_max = parse_ctrl_queue_max(ctrl_queue_max)
         self._stop = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = state_lock if state_lock is not None else threading.Lock()
         self._consumer_cond = threading.Condition(self._lock)
         self._diag_write_lock = threading.Lock()
         self._ctrl_sock = None
@@ -237,21 +251,25 @@ class DiagBridge:
         self._ctrl_srv = None
         self._tap_srv = None
         self._ctrl_bound = False
-        self.bound_tap_port = None
+        self._tap_bound = False
+        self.bound_tap_sock = None
         self._threads = []
 
-        self.st.setdefault("bytes", 0)
-        self.st.setdefault("bridge_clients", 0)
-        self.st.setdefault("control_rejected", 0)
-        self.st.setdefault("bridge_rejected_busy", 0)
-        self.st.setdefault("bridge_rejected_uid", 0)
-        self.st.setdefault("ctrl_overflow_disconnects", 0)
-        self.st.setdefault("diag_error", None)
-        self.st["tap_port"] = None
-        self.st["tap_error"] = None
-        self.st.setdefault("tap_clients", 0)
-        self.st.setdefault("tap_dropped", 0)
-        self.st.setdefault("tap_write_rejected", 0)
+        with self._lock:
+            self.st.setdefault("bytes", 0)
+            self.st.setdefault("bridge_clients", 0)
+            self.st.setdefault("control_rejected", 0)
+            self.st.setdefault("bridge_rejected_busy", 0)
+            self.st.setdefault("bridge_rejected_uid", 0)
+            self.st.setdefault("ctrl_stalled", 0)
+            self.st.setdefault("ctrl_overflow_disconnects", 0)
+            self.st.setdefault("diag_error", None)
+            self.st["tap_sock"] = None
+            self.st["tap_error"] = None
+            self.st.setdefault("tap_clients", 0)
+            self.st.setdefault("tap_dropped", 0)
+            self.st.setdefault("tap_write_rejected", 0)
+            self.st.setdefault("tap_rejected_uid", 0)
 
     def start(self):
         try:
@@ -273,29 +291,45 @@ class DiagBridge:
             self._ctrl_srv.listen(5)
             self._ctrl_srv.settimeout(0.2)
 
-            if self.tap_port is not None:
+            if self.tap_sock_path is not None:
                 tap_srv = None
                 try:
-                    tap_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    tap_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    tap_srv.bind(("127.0.0.1", self.tap_port))
+                    if os.path.abspath(self.tap_sock_path) == os.path.abspath(self.sock_path):
+                        raise OSError("tap_sock_path must differ from control sock_path")
+                    tap_dir = os.path.dirname(os.path.abspath(self.tap_sock_path))
+                    _prepare_socket_dir(tap_dir)
+                    if os.path.lexists(self.tap_sock_path):
+                        os.unlink(self.tap_sock_path)
+                    tap_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    old_umask = os.umask(0o177)
+                    try:
+                        tap_srv.bind(self.tap_sock_path)
+                    finally:
+                        os.umask(old_umask)
+                    os.chmod(self.tap_sock_path, 0o600)
+                    if os.geteuid() == 0:
+                        os.chown(self.tap_sock_path, 0, 0)
                     tap_srv.listen(8)
                     tap_srv.settimeout(0.2)
                     self._tap_srv = tap_srv
-                    self.bound_tap_port = self._tap_srv.getsockname()[1]
-                    self.st["tap_port"] = self.bound_tap_port
-                    self.st["tap_error"] = None
-                    log("read-only DIAG tap listening on 127.0.0.1:%d (queue=%d)"
-                        % (self.bound_tap_port, self.tap_queue_max))
+                    self._tap_bound = True
+                    self.bound_tap_sock = self.tap_sock_path
+                    with self._lock:
+                        self.st["tap_sock"] = self.bound_tap_sock
+                        self.st["tap_error"] = None
+                    log("read-only DIAG tap listening on unix:%s (queue=%d)"
+                        % (self.bound_tap_sock, self.tap_queue_max))
                 except OSError as e:
                     if tap_srv is not None:
                         _close_sock(tap_srv)
                     self._tap_srv = None
-                    self.bound_tap_port = None
-                    self.st["tap_port"] = None
-                    self.st["tap_error"] = str(e)
-                    log("WARNING: failed to bind read-only DIAG tap on 127.0.0.1:%d (%s); continuing without tap"
-                        % (self.tap_port, e))
+                    self._tap_bound = False
+                    self.bound_tap_sock = None
+                    with self._lock:
+                        self.st["tap_sock"] = None
+                        self.st["tap_error"] = str(e)
+                    log("WARNING: failed to bind read-only DIAG tap on %s (%s); continuing without tap"
+                        % (self.tap_sock_path, e))
 
             targets = [self._diag_reader_loop, self._ctrl_accept_loop]
             if self._tap_srv is not None:
@@ -322,6 +356,9 @@ class DiagBridge:
             subs = list(self._tap_subs)
             threads = list(self._threads)
             ctrl_bound = self._ctrl_bound
+            tap_bound = self._tap_bound
+            self._ctrl_bound = False
+            self._tap_bound = False
             self._consumer_cond.notify_all()
         for srv in (ctrl_srv, tap_srv):
             if srv is not None:
@@ -342,6 +379,12 @@ class DiagBridge:
             try:
                 if os.path.lexists(self.sock_path):
                     os.unlink(self.sock_path)
+            except OSError:
+                pass
+        if tap_bound and self.tap_sock_path:
+            try:
+                if os.path.lexists(self.tap_sock_path):
+                    os.unlink(self.tap_sock_path)
             except OSError:
                 pass
 
@@ -408,6 +451,9 @@ class DiagBridge:
                             self._ctrl_sock is ctrl_sock and self._ctrl_queue is ctrl_q
                         )
                         if still_current:
+                            self.st["ctrl_stalled"] = (
+                                self.st.get("ctrl_stalled", 0) + 1
+                            )
                             self.st["ctrl_overflow_disconnects"] = (
                                 self.st.get("ctrl_overflow_disconnects", 0) + 1
                             )
@@ -427,6 +473,7 @@ class DiagBridge:
         if fail_reason is not None and not self._stop.is_set():
             with self._lock:
                 self.st["diag_open"] = False
+                self.st["status"] = "DIAG_UNAVAILABLE"
                 self.st["diag_error"] = fail_reason
             log("diag reader failed (%s); stopping bridge" % fail_reason)
             self.stop()
@@ -528,6 +575,14 @@ class DiagBridge:
             except OSError:
                 break
 
+            uid = _get_peer_uid(c)
+            if uid is None or uid != self.allowed_uid:
+                with self._lock:
+                    self.st["tap_rejected_uid"] = self.st.get("tap_rejected_uid", 0) + 1
+                log("reject diag tap client uid=%s" % uid)
+                _close_sock(c)
+                continue
+
             sub = _TapSubscriber(
                 c,
                 maxlen=self.tap_queue_max,
@@ -557,16 +612,19 @@ class DiagBridge:
         with self._lock:
             self.st["tap_write_rejected"] = self.st.get("tap_write_rejected", 0) + 1
 
-def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_event=None, tap_port=None, ctrl_queue_max=None, exit_event=None):
-    if tap_port is None:
-        tap_port = parse_tap_port()
+def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_event=None, tap_sock_path=None, ctrl_queue_max=None, exit_event=None, state_lock=None):
+    if tap_sock_path is None:
+        tap_sock_path = parse_tap_sock()
+    elif not tap_sock_path:
+        tap_sock_path = None
     bridge = DiagBridge(
         fd,
         st,
         sock_path=sock_path,
         allowed_uid=allowed_uid,
-        tap_port=tap_port,
+        tap_sock_path=tap_sock_path,
         ctrl_queue_max=ctrl_queue_max,
+        state_lock=state_lock,
     )
     try:
         bridge.start()
@@ -594,13 +652,17 @@ def ring_bytes():
             pass
     return tot
 
-def trim_ring(st):
+def trim_ring(st, lock=None):
     while ring_bytes() > CAP_BYTES:
         files = sorted(os.listdir(RING))
         if not files:
             break
         os.unlink(os.path.join(RING, files[0]))
-        st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        if lock is not None:
+            with lock:
+                st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        else:
+            st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
 
 def _terminate_proc(proc):
     if proc.poll() is None:
@@ -641,7 +703,7 @@ def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
         _terminate_proc(proc)
         raise
 
-def capture_loop(fd, st, stop_event=None):
+def capture_loop(fd, st, stop_event=None, lock=None):
     os.makedirs(RING, exist_ok=True)
     seq = 0
     while stop_event is None or not stop_event.is_set():
@@ -650,13 +712,28 @@ def capture_loop(fd, st, stop_event=None):
         pcap = os.path.join(RING, "cap_%s.pcap" % ts)
         cmd = [sys.executable, "qcsuper.py", "--tcp", "unix:" + SOCK_PATH,
                "--pcap-dump", pcap, "--dlf-dump", pcap + ".dlf"]
-        st["capture_cmd"] = " ".join(cmd)
+        cmd_str = " ".join(cmd)
+        if lock is not None:
+            with lock:
+                st["capture_cmd"] = cmd_str
+        else:
+            st["capture_cmd"] = cmd_str
         t0 = time.time()
         try:
             rotated = _run_capture_window(cmd, ROTATE_S, stop_event=stop_event)
-            st["last_rotation"] = ts + " (rotated)" if rotated else ts
+            rot_val = ts + " (rotated)" if rotated else ts
+            if lock is not None:
+                with lock:
+                    st["last_rotation"] = rot_val
+            else:
+                st["last_rotation"] = rot_val
         except Exception as e:
-            st["capture_error"] = str(e)
+            err_str = str(e)
+            if lock is not None:
+                with lock:
+                    st["capture_error"] = err_str
+            else:
+                st["capture_error"] = err_str
             if stop_event is not None:
                 if stop_event.wait(timeout=10):
                     break
@@ -670,64 +747,142 @@ def capture_loop(fd, st, stop_event=None):
                     break
             else:
                 time.sleep(20)
-        st["ring_files"] = len(os.listdir(RING))
-        st["ring_bytes"] = ring_bytes()
-        trim_ring(st)
+        n_files = len(os.listdir(RING))
+        n_bytes = ring_bytes()
+        if lock is not None:
+            with lock:
+                st["ring_files"] = n_files
+                st["ring_bytes"] = n_bytes
+        else:
+            st["ring_files"] = n_files
+            st["ring_bytes"] = n_bytes
+        trim_ring(st, lock=lock)
 
 def main():
     os.makedirs(RING, exist_ok=True)
+    state_lock = threading.Lock()
     st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
           "sim": sim_state(), "diag_open": False}
-    write_state(st)
+    try:
+        write_state(st, lock=state_lock)
+    except OSError as e:
+        log("write_state failed:", e)
     fd = open_diag()
     if fd is None:
-        st["status"] = "DIAG_UNAVAILABLE"
-        write_state(st)
+        with state_lock:
+            st["status"] = "DIAG_UNAVAILABLE"
+        try:
+            write_state(st, lock=state_lock)
+        except OSError as e:
+            log("write_state failed:", e)
         sys.exit(1)
-    st["diag_open"] = True
-    st["sim"] = sim_state()
-    st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"
-    st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
+    sim = sim_state()
+    with state_lock:
+        st["diag_open"] = True
+        st["sim"] = sim
+        st["status"] = "CAPTURE_STANDBY_NO_SIM" if sim != "READY" else "CAPTURE_ARMED"
+        st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
 
-    bridge_exit = threading.Event()
+    bridge_dead = threading.Event()
+    ready_event = threading.Event()
     def _run_bridge():
         try:
-            serve_diag(fd, st, exit_event=bridge_exit)
+            serve_diag(
+                fd,
+                st,
+                stop_event=bridge_dead,
+                ready_event=ready_event,
+                exit_event=bridge_dead,
+                state_lock=state_lock,
+            )
         except Exception as e:
-            st["diag_open"] = False
-            st["diag_error"] = str(e)
+            with state_lock:
+                st["diag_open"] = False
+                st["status"] = "DIAG_UNAVAILABLE"
+                st["diag_error"] = str(e)
             log("serve_diag terminated with error:", e)
         finally:
-            bridge_exit.set()
+            bridge_dead.set()
 
-    state_thread = threading.Thread(target=write_state_loop, args=(st, bridge_exit), daemon=True)
+    state_thread = threading.Thread(
+        target=write_state_loop,
+        args=(st, bridge_dead),
+        kwargs={"lock": state_lock},
+        daemon=True,
+    )
     state_thread.start()
     bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
     bridge_thread.start()
-    capture_loop(fd, st, stop_event=bridge_exit)
+
+    ready_deadline = time.monotonic() + BRIDGE_READY_TIMEOUT_S
+    while not ready_event.is_set() and not bridge_dead.is_set():
+        remaining = ready_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready_event.wait(timeout=min(0.1, remaining))
+
+    if not ready_event.is_set():
+        with state_lock:
+            st["diag_open"] = False
+            if not st.get("diag_error"):
+                st["diag_error"] = "bridge_ready_timeout"
+            st["status"] = "DIAG_UNAVAILABLE"
+            st["ts"] = time.strftime("%FT%T%z")
+        bridge_dead.set()
+        bridge_thread.join(timeout=2.0)
+        state_thread.join(timeout=1.0)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            write_state(st, lock=state_lock)
+        except OSError as e:
+            log("write_state failed:", e)
+        sys.exit(1)
+
+    capture_loop(fd, st, stop_event=bridge_dead, lock=state_lock)
+    bridge_dead.set()
     bridge_thread.join(timeout=2.0)
     state_thread.join(timeout=1.0)
-    st["diag_open"] = False
-    st["status"] = "DIAG_FAILED"
-    st["ts"] = time.strftime("%FT%T%z")
+    with state_lock:
+        st["diag_open"] = False
+        if st.get("status") != "DIAG_UNAVAILABLE":
+            st["status"] = "DIAG_FAILED"
+        st["ts"] = time.strftime("%FT%T%z")
     try:
         os.close(fd)
     except OSError:
         pass
-    write_state(st)
+    try:
+        write_state(st, lock=state_lock)
+    except OSError as e:
+        log("write_state failed:", e)
     sys.exit(1)
 
-def write_state_loop(st, stop_event=None):
+def write_state_loop(st, stop_event=None, lock=None, interval=10):
     while stop_event is None or not stop_event.is_set():
-        st["sim"] = sim_state()
-        if st.get("diag_open"):
-            st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"
-        st["ts"] = time.strftime("%FT%T%z")
-        write_state(st)
-        if stop_event is not None:
-            stop_event.wait(timeout=10)
+        sim = sim_state()
+        ts = time.strftime("%FT%T%z")
+        if lock is not None:
+            with lock:
+                st["sim"] = sim
+                if st.get("diag_open"):
+                    st["status"] = "CAPTURE_STANDBY_NO_SIM" if sim != "READY" else "CAPTURE_ARMED"
+                st["ts"] = ts
         else:
-            time.sleep(10)
+            st["sim"] = sim
+            if st.get("diag_open"):
+                st["status"] = "CAPTURE_STANDBY_NO_SIM" if sim != "READY" else "CAPTURE_ARMED"
+            st["ts"] = ts
+        try:
+            write_state(st, lock=lock)
+        except OSError as e:
+            log("write_state failed:", e)
+        if stop_event is not None:
+            stop_event.wait(timeout=interval)
+        else:
+            time.sleep(interval)
 
 if __name__ == "__main__":
     main()

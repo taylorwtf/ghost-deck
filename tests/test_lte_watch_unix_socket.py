@@ -74,6 +74,7 @@ class TestLteWatchUnixSocket(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="lte_watch_test_")
         self.sock_dir = os.path.join(self.tmpdir, "run_lte_watch")
         self.sock_path = os.path.join(self.sock_dir, "diag.sock")
+        self.tap_sock_path = os.path.join(self.sock_dir, "diag_tap.sock")
         self.dev_sock, self.bridge_sock = socket.socketpair(
             socket.AF_UNIX, socket.SOCK_STREAM
         )
@@ -93,7 +94,7 @@ class TestLteWatchUnixSocket(unittest.TestCase):
                 pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _start_bridge(self, st=None, allowed_uid=None):
+    def _start_bridge(self, st=None, allowed_uid=None, tap_sock_path=""):
         if st is None:
             st = {}
         self.server_thread = threading.Thread(
@@ -105,6 +106,7 @@ class TestLteWatchUnixSocket(unittest.TestCase):
                 "allowed_uid": allowed_uid,
                 "stop_event": self.stop_event,
                 "ready_event": self.ready_event,
+                "tap_sock_path": tap_sock_path,
             },
             daemon=True,
         )
@@ -117,6 +119,7 @@ class TestLteWatchUnixSocket(unittest.TestCase):
     def test_defaults_point_to_root_only_unix_socket(self):
         self.assertEqual(lte_watch.SOCK_DIR, "/run/lte_watch")
         self.assertEqual(lte_watch.SOCK_PATH, "/run/lte_watch/diag.sock")
+        self.assertEqual(lte_watch.TAP_SOCK_PATH, "/run/lte_watch/diag_tap.sock")
         self.assertEqual(lte_watch.ALLOWED_UID, 0)
         self.assertFalse(hasattr(lte_watch, "PORT"))
 
@@ -158,6 +161,46 @@ class TestLteWatchUnixSocket(unittest.TestCase):
 
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", 9999), timeout=0.5)
+
+    def test_opt_in_tap_uses_only_af_unix_0600_and_enforces_peercred(self):
+        created_families = []
+        real_socket = socket.socket
+
+        def _tracking_socket(family=socket.AF_INET, *args, **kwargs):
+            created_families.append(family)
+            return real_socket(family, *args, **kwargs)
+
+        st = {}
+        peer_ctx = (
+            mock.patch("lte_watch._get_peer_uid", return_value=1001)
+            if os.geteuid() == 0
+            else mock.MagicMock()
+        )
+        with peer_ctx, mock.patch("lte_watch.socket.socket", side_effect=_tracking_socket):
+            self._start_bridge(st=st, tap_sock_path=self.tap_sock_path)
+
+            self.assertEqual(created_families, [socket.AF_UNIX, socket.AF_UNIX])
+            self.assertNotIn(socket.AF_INET, created_families)
+
+            tap_stat = os.stat(self.tap_sock_path)
+            self.assertTrue(stat.S_ISSOCK(tap_stat.st_mode))
+            self.assertEqual(stat.S_IMODE(tap_stat.st_mode), 0o600)
+
+            client = real_socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.settimeout(1.0)
+            try:
+                client.connect(self.tap_sock_path)
+                self.dev_sock.sendall(b"AUDIT_TAP_READ_PROBE\n")
+                try:
+                    received = client.recv(4096)
+                except (ConnectionResetError, BrokenPipeError):
+                    received = b""
+                self.assertEqual(received, b"")
+            finally:
+                client.close()
+
+        self.assertEqual(st.get("tap_clients", 0), 0)
+        self.assertGreaterEqual(st.get("tap_rejected_uid", 0), 1)
 
     def test_non_root_peer_credentials_rejected_by_default(self):
         st = {}
