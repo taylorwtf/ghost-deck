@@ -170,7 +170,9 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             "_rspec": lte_decode._rspec,
         }
         self._saved_cache = dict(lte_decode._rrc_cache)
+        self._saved_sha_cache = dict(lte_decode._sha_cache)
         lte_decode._rrc_cache.clear()
+        lte_decode._sha_cache.clear()
 
         lte_decode.RING = self.ring_dir
         lte_decode.RFDB = self.rfdb
@@ -186,6 +188,8 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             setattr(lte_decode, k, v)
         lte_decode._rrc_cache.clear()
         lte_decode._rrc_cache.update(self._saved_cache)
+        lte_decode._sha_cache.clear()
+        lte_decode._sha_cache.update(self._saved_sha_cache)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_batched_sib1_inserts_match_and_use_single_connection(self):
@@ -385,6 +389,295 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         ).fetchone()
         conn.close()
         self.assertEqual(row, (dlf_name, len(blob), expected_sha))
+
+    def test_incremental_sha256_multi_cycle_appends_and_pruning(self):
+        dlf_name = "growing.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88))
+        chunk = rec * 20
+
+        lte_decode._rspec = False
+        full_data = bytearray()
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            for cycle in range(5):
+                with open(dlf_path, "ab") as fh:
+                    fh.write(chunk)
+                full_data.extend(chunk)
+                lte_decode.decode_once()
+
+                expected_sha = hashlib.sha256(full_data).hexdigest()[:32]
+                conn = sqlite3.connect(self.rfdb)
+                row = conn.execute(
+                    "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
+
+            self.assertEqual(spy_sha.call_count, 0)
+            self.assertIn(dlf_name, lte_decode._sha_cache)
+
+            # Removing the file from RING must prune its cache entry on the next pass
+            os.unlink(dlf_path)
+            lte_decode.decode_once()
+            self.assertNotIn(dlf_name, lte_decode._sha_cache)
+
+    def test_incremental_sha256_fallback_after_restart_and_inode_change(self):
+        dlf_name = "restart.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        rec1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-80)) * 5
+        rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85)) * 5
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            # Cycle 1: initial write, streamed without _sha256_file
+            with open(dlf_path, "wb") as fh:
+                fh.write(rec1)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 0)
+
+            # Simulate mid-file daemon restart: clear in-memory _sha_cache, append more data
+            lte_decode._sha_cache.clear()
+            with open(dlf_path, "ab") as fh:
+                fh.write(rec2)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 1)
+
+            expected_after_restart = hashlib.sha256(rec1 + rec2).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (len(rec1 + rec2), expected_after_restart))
+
+            # Seed cache with current state, then replace file with a new inode that is larger
+            rec3 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-92)) * 15
+            # Prime cache for current inode/offset first so mismatch is strictly due to inode change
+            st_now = os.stat(dlf_path)
+            lte_decode._sha_cache[dlf_name] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
+
+            tmp_new = dlf_path + ".new"
+            with open(tmp_new, "wb") as fh:
+                fh.write(rec3)
+            os.replace(tmp_new, dlf_path)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 2)
+
+            expected_after_replace = hashlib.sha256(rec3).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row2 = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row2, (len(rec3), expected_after_replace))
+
+    def test_incremental_sha256_mid_pass_exception_does_not_corrupt_cache(self):
+        dlf_name = "flaky.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        chunk1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84)) * 4
+        chunk2 = (
+            _pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(10, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:1"),
+            )
+            + _pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(11, 5110, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1:2"),
+            )
+        )
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            # Cycle 1 succeeds and populates _sha_cache
+            with open(dlf_path, "wb") as fh:
+                fh.write(chunk1)
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 0)
+            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+
+            # Cycle 2 appends chunk2 and crashes mid-file
+            with open(dlf_path, "ab") as fh:
+                fh.write(chunk2)
+            calls = {"n": 0}
+
+            def flaky_dl_sch(msg):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("boom mid-pass")
+                return {"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}
+
+            with mock.patch("lte_decode.dl_sch_facts", side_effect=flaky_dl_sch):
+                lte_decode.decode_once()
+
+            # Cached offset must remain at chunk1 length (uncorrupted)
+            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+
+            # Cycle 3 replays cleanly without calling _sha256_file
+            with mock.patch(
+                "lte_decode.dl_sch_facts",
+                return_value={"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+            ):
+                lte_decode.decode_once()
+
+            self.assertEqual(spy_sha.call_count, 0)
+            expected_sha = hashlib.sha256(chunk1 + chunk2).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row = conn.execute(
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (len(chunk1 + chunk2), expected_sha))
+
+    def test_incremental_sha256_truncated_trailing_packet_falls_back(self):
+        dlf_name = "truncated.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        good_rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-86))
+        # Header claims ln=64 (52B body), but only 10B of body are present
+        trunc_rec = struct.pack("<HHQ", 64, lte_decode.LOG_PHY_SERING, 0x1000000000) + b"\x00" * 10
+        blob = good_rec + trunc_rec
+        with open(dlf_path, "wb") as fh:
+            fh.write(blob)
+
+        lte_decode._rspec = False
+        with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 1)
+
+        expected_sha = hashlib.sha256(blob).hexdigest()[:32]
+        conn = sqlite3.connect(self.rfdb)
+        row = conn.execute(
+            "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, (len(blob), expected_sha))
+
+    def _make_channel_spec(self):
+        def dec_bch(obj, raw):
+            if raw.startswith(b"MIB"):
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        def dec_pcch(obj, raw):
+            if raw.startswith(b"PCCH"):
+                obj._val = {
+                    "message": {
+                        "c1": ("paging", {"paging-RecordList": [{"ue": 1}]})
+                    }
+                }
+            else:
+                raise ValueError("not pcch")
+
+        def dec_dlsch(obj, raw):
+            if raw.startswith(b"SIB1"):
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (4242, 28),
+                                    "trackingAreaCode": (77, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            },
+                                            "cellReservedForOperatorUse": "notReserved",
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not sib1")
+
+        return _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_dlsch),
+        })
+
+    def test_rrc_channel_dispatch_all_five_channels(self):
+        dlf_path = os.path.join(self.ring_dir, "channels.dlf")
+        records = [
+            _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_BCH, b"MIB_PKT", ev=2),
+            _pack_rrc_ota_ext(102, 2100, 2, lte_decode.CH_PCCH, b"PCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(103, 2100, 3, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2),
+            _pack_rrc_ota_ext(104, 2100, 4, lte_decode.CH_CCCH, b"CCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(105, 2100, 5, lte_decode.CH_DL_DCCH, b"DCCH_PKT", ev=2),
+        ]
+        with open(dlf_path, "wb") as fh:
+            for payload in records:
+                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        lte_decode._rspec = self._make_channel_spec()
+        with mock.patch("lte_decode._adec", wraps=lte_decode._adec) as spy_adec:
+            lte_decode.decode_once()
+
+        called_classes = [c.args[0] for c in spy_adec.call_args_list]
+        self.assertEqual(
+            called_classes,
+            ["BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"],
+        )
+        for cls_name in ("BCCH_BCH_Message", "PCCH_Message", "BCCH_DL_SCH_Message"):
+            self.assertEqual(lte_decode._rrc_cache[cls_name].from_uper_calls, 1)
+
+        with open(self.cells_f) as fh:
+            cells = json.load(fh)
+        by_pci = {c["pci"]: c for c in cells}
+        self.assertEqual(set(by_pci.keys()), {101, 102, 103, 104, 105})
+        self.assertEqual(by_pci[104]["ch"], "CCCH")
+        self.assertEqual(by_pci[105]["ch"], "DL_DCCH")
+        self.assertEqual(by_pci[103]["cell_id"], 4242)
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["rrc_logs_total"], 5)
+        self.assertEqual(state["mib_obs"], 1)
+        self.assertEqual(state["paging_win"], 1)
+
+    def test_rrc_channel_fallback_for_ev0_and_unknown_chtype(self):
+        dlf_path = os.path.join(self.ring_dir, "fallback.dlf")
+        records = [
+            # ev == 0: must probe all classes even if chtype claims CCCH
+            _pack_rrc_ota_ext(201, 2200, 1, lte_decode.CH_CCCH, b"MIB_V0", ev=0),
+            _pack_rrc_ota_ext(202, 2200, 2, lte_decode.CH_CCCH, b"PCCH_V0", ev=0),
+            _pack_rrc_ota_ext(203, 2200, 3, lte_decode.CH_CCCH, b"SIB1_V0", ev=0),
+            # ev > 0 with unknown chtype (0x99): must probe all classes
+            _pack_rrc_ota_ext(204, 2200, 4, 0x99, b"MIB_UNK", ev=2),
+            _pack_rrc_ota_ext(205, 2200, 5, 0x99, b"PCCH_UNK", ev=2),
+            _pack_rrc_ota_ext(206, 2200, 6, 0x99, b"SIB1_UNK", ev=2),
+        ]
+        with open(dlf_path, "wb") as fh:
+            for payload in records:
+                fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        lte_decode._rspec = self._make_channel_spec()
+        lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["rrc_logs_total"], 6)
+        self.assertEqual(state["mib_obs"], 2)
+        self.assertEqual(state["paging_win"], 2)
+
+        conn = sqlite3.connect(self.rfdb)
+        sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
+        conn.close()
+        self.assertEqual(sib1_pcis, [203, 206])
 
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
