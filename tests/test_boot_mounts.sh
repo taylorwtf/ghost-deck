@@ -127,8 +127,8 @@ setup_case() {
   mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR"
   chmod 755 "$CH" "$CH/root"
   chmod 700 "$DECK_DIR" "$LOG_DIR"
-  printf '#!/bin/sh\necho watchdog\n' > "$DECK_DIR/deck_watchdog.sh"
-  chmod 700 "$DECK_DIR/deck_watchdog.sh"
+  printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
+  chmod 700 "$DECK_DIR/deck_supervisor.py"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
@@ -408,7 +408,8 @@ chmod 755 "$MOCK_BIN/mount"
 main_loop
 
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
-assert_contains "main_loop() launches deck_watchdog.sh when required mounts succeed" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -478,6 +479,7 @@ S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
   STAGE2_MOUNT_ONLY=1 \
   DECK_BOOT_LIB="$CASE_DIR/missing_99_deck.sh" \
+  CH="$CH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -506,6 +508,7 @@ S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
   STAGE2_MOUNT_ONLY=1 \
   DECK_BOOT_LIB="$CASE_DIR/missing_99_deck.sh" \
+  CH="$CH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -798,17 +801,17 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+wait_for_lines "$STATE_DIR/chroot.log" 4 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
 assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches trusted deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
-# 11f. Healthy Stage 2 setup launches all 7 daemons with Linux PATH and $CH
+# 11f. Healthy Stage 2 setup launches all 6 one-shot daemons (no duplicate supervisor) with Linux PATH and $CH
 setup_stage2_full_case "stage2_healthy_path_propagation"
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -826,14 +829,15 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 PKILL_LOG_CONTENT=$(cat "$STATE_DIR/pkill.log")
 AM_LOG_CONTENT=$(cat "$STATE_DIR/am.log")
 
 assert_eq "stage2 healthy run exits 0" "0" "$S2_RC"
-assert_eq "stage2 healthy run launches all 7 chroot commands" "7" "$CHROOT_CALLS"
+assert_eq "stage2 healthy run launches all 6 chroot commands (no duplicate supervisor)" "6" "$CHROOT_CALLS"
+assert_not_contains "stage2 healthy run does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 healthy run evicts hq_ftm" "-f hq_ftm" "$PKILL_LOG_CONTENT"
 assert_contains "stage2 healthy run starts deckkiosk activity" "com.local.deckkiosk/.MainActivity" "$AM_LOG_CONTENT"
 assert_not_contains "stage2 healthy run uses \$CH instead of hardcoded /data/local/linux" "/data/local/linux" "$CHROOT_LOG_CONTENT"
@@ -844,7 +848,6 @@ for _s2_expected in \
   "/root/deck/rf_watchdog.py" \
   "/root/deck/usb_pull.py" \
   "/root/deck/lte_decode.py" \
-  "/root/deck/deck_supervisor.py" \
   "/root/deck/launch_keep.sh"; do
   _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
   assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
@@ -853,6 +856,360 @@ done
 
 LAUNCH_KEEP_CONTENT=$(cat "$REPO_ROOT/deck/launch_keep.sh")
 assert_contains "deck/launch_keep.sh exports Linux PATH" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" "$LAUNCH_KEEP_CONTENT"
+teardown_case
+
+# ==============================================================================
+# 12. boot/stage2-service.sh bootstrap, mount-order, and log trust regressions
+# ==============================================================================
+
+# 12a. Symlinked DECK_BOOT_LIB is refused before sourcing (0 payload execution)
+setup_stage2_full_case "stage2_boot_lib_symlink"
+EVIL_PAYLOAD="$CASE_DIR/evil_lib.sh"
+EVIL_MARKER="$STATE_DIR/evil_executed"
+EVIL_LINK="$CASE_DIR/symlink_99_deck.sh"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 700 "$EVIL_PAYLOAD"
+ln -s "$EVIL_PAYLOAD" "$EVIL_LINK"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$EVIL_LINK" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 symlinked DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ]; then
+  pass "stage2 symlinked DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 symlinked DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 symlinked DECK_BOOT_LIB logs refusal to stdout" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 symlinked DECK_BOOT_LIB logs symlink reason" "symlink" "$S2_OUT"
+assert_contains "stage2 symlinked DECK_BOOT_LIB logs refusal to kmsg" "REFUSED boot library" "$KMSG_CONTENT"
+assert_eq "stage2 symlinked DECK_BOOT_LIB invokes pkill 0 times" "0" "$(wc -l < "$STATE_DIR/pkill.log" | tr -d ' ')"
+assert_eq "stage2 symlinked DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+# 12b. World-writable (0777) and non-root-owned DECK_BOOT_LIB are refused before sourcing
+setup_stage2_full_case "stage2_boot_lib_world_writable"
+EVIL_PAYLOAD="$CASE_DIR/ww_lib.sh"
+EVIL_MARKER="$STATE_DIR/evil_ww_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 777 "$EVIL_PAYLOAD"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$EVIL_PAYLOAD" \
+  CH="$CH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 mode-0777 DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ]; then
+  pass "stage2 mode-0777 DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 mode-0777 DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 mode-0777 DECK_BOOT_LIB logs refusal" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 mode-0777 DECK_BOOT_LIB mentions group/world-writable" "group/world-writable" "$S2_OUT"
+assert_eq "stage2 mode-0777 DECK_BOOT_LIB invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_lib_nonroot"
+EVIL_PAYLOAD="$CASE_DIR/nonroot_lib.sh"
+EVIL_MARKER="$STATE_DIR/evil_nonroot_executed"
+cat > "$EVIL_PAYLOAD" <<EOF
+#!/bin/sh
+printf 'pwned\n' > "$EVIL_MARKER"
+EOF
+chmod 700 "$EVIL_PAYLOAD"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$EVIL_PAYLOAD" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$EVIL_PAYLOAD" \
+  CH="$CH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 non-root DECK_BOOT_LIB exits non-zero" "1" "$S2_RC"
+if [ ! -e "$EVIL_MARKER" ]; then
+  pass "stage2 non-root DECK_BOOT_LIB executes 0 payload commands"
+else
+  fail "stage2 non-root DECK_BOOT_LIB executes 0 payload commands" "payload marker was created"
+fi
+assert_contains "stage2 non-root DECK_BOOT_LIB logs refusal" "REFUSED boot library" "$S2_OUT"
+assert_contains "stage2 non-root DECK_BOOT_LIB mentions wrong uid" "owned by uid 1000" "$S2_OUT"
+teardown_case
+
+# 12c. Symlinked / world-writable CH prevents WIFI_SOCKETS_DST mkdir and mount
+setup_stage2_full_case "stage2_ch_symlink_blocks_wifi_mkdir_normal"
+ESCAPE_TARGET="$CASE_DIR/escape_target"
+mkdir -p "$ESCAPE_TARGET"
+chmod 700 "$ESCAPE_TARGET"
+CH_SYM="$CASE_DIR/ch_symlink_escape"
+ln -s "$ESCAPE_TARGET" "$CH_SYM"
+: > "$PROC_MOUNTS"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH_SYM" \
+  DECK_DIR="$CH_SYM/root/deck" \
+  LOG_DIR="$CH_SYM/root/deck/logs" \
+  HOST_LOG="$CH_SYM/root/deck/logs/deck.log" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$CH_SYM/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 normal mode symlinked CH exits non-zero" "1" "$S2_RC"
+if [ ! -e "$ESCAPE_TARGET/data/misc/wifi/sockets" ]; then
+  pass "stage2 normal mode symlinked CH does not create WIFI_SOCKETS_DST outside chroot"
+else
+  fail "stage2 normal mode symlinked CH does not create WIFI_SOCKETS_DST outside chroot" "directory was created"
+fi
+assert_eq "stage2 normal mode symlinked CH invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_contains "stage2 normal mode symlinked CH logs wifi mount refusal" "REFUSED wifi sockets mount" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_ch_symlink_blocks_wifi_mkdir_mount_only"
+ESCAPE_TARGET="$CASE_DIR/escape_target"
+mkdir -p "$ESCAPE_TARGET"
+chmod 700 "$ESCAPE_TARGET"
+CH_SYM="$CASE_DIR/ch_symlink_escape"
+ln -s "$ESCAPE_TARGET" "$CH_SYM"
+: > "$PROC_MOUNTS"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$CASE_DIR/missing_99_deck.sh" \
+  CH="$CH_SYM" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$CH_SYM/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 STAGE2_MOUNT_ONLY symlinked CH exits non-zero" "1" "$S2_RC"
+if [ ! -e "$ESCAPE_TARGET/data/misc/wifi/sockets" ]; then
+  pass "stage2 STAGE2_MOUNT_ONLY symlinked CH does not create WIFI_SOCKETS_DST"
+else
+  fail "stage2 STAGE2_MOUNT_ONLY symlinked CH does not create WIFI_SOCKETS_DST" "directory was created"
+fi
+assert_eq "stage2 STAGE2_MOUNT_ONLY symlinked CH invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_contains "stage2 STAGE2_MOUNT_ONLY symlinked CH logs refusal" "REFUSED wifi sockets mount" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_ch_ww_blocks_wifi_mkdir_mount_only"
+rm -rf "$WIFI_DST"
+chmod 777 "$CH"
+: > "$PROC_MOUNTS"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$CASE_DIR/missing_99_deck.sh" \
+  CH="$CH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 STAGE2_MOUNT_ONLY world-writable CH exits non-zero" "1" "$S2_RC"
+if [ ! -e "$WIFI_DST" ]; then
+  pass "stage2 STAGE2_MOUNT_ONLY world-writable CH does not create WIFI_SOCKETS_DST"
+else
+  fail "stage2 STAGE2_MOUNT_ONLY world-writable CH does not create WIFI_SOCKETS_DST" "directory was created"
+fi
+assert_eq "stage2 STAGE2_MOUNT_ONLY world-writable CH invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_contains "stage2 STAGE2_MOUNT_ONLY world-writable CH mentions unsafe mode" "group/world-writable" "$S2_OUT"
+chmod 755 "$CH"
+teardown_case
+
+# 12d. Symlinked or world-writable STAGE2_DECK_LOG / DECK_LOG_DIR skips rotation and writes
+setup_stage2_full_case "stage2_untrusted_deck_log_symlink"
+DECOY_LOG="$CASE_DIR/decoy_target.txt"
+SYM_LOG="$LOG_DIR/symlink_deck.log"
+printf 'ORIGINAL_SECRET_CONTENT_LONGER_THAN_LIMIT\n' > "$DECOY_LOG"
+chmod 600 "$DECOY_LOG"
+ln -s "$DECOY_LOG" "$SYM_LOG"
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+printf 'DAEMON_WRITE_MARKER:%s\n' "\$*"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  LOG_MAX_BYTES=10 \
+  LOG_MAX_BACKUPS=3 \
+  DECK_LOG_DIR="$LOG_DIR" \
+  STAGE2_DECK_LOG="$SYM_LOG" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+DECOY_AFTER=$(cat "$DECOY_LOG")
+assert_eq "stage2 symlinked STAGE2_DECK_LOG leaves decoy target untouched" "ORIGINAL_SECRET_CONTENT_LONGER_THAN_LIMIT" "$DECOY_AFTER"
+if [ ! -e "${SYM_LOG}.1" ]; then
+  pass "stage2 symlinked STAGE2_DECK_LOG does not rotate"
+else
+  fail "stage2 symlinked STAGE2_DECK_LOG does not rotate" "backup .1 was created"
+fi
+assert_not_contains "stage2 symlinked STAGE2_DECK_LOG receives no daemon output" "DAEMON_WRITE_MARKER" "$DECOY_AFTER"
+assert_contains "stage2 symlinked STAGE2_DECK_LOG logs untrusted warning" "deck log untrusted" "$S2_OUT"
+assert_contains "stage2 symlinked STAGE2_DECK_LOG mentions symlink" "symlink" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_untrusted_deck_log_world_writable"
+WW_LOG="$LOG_DIR/ww_deck.log"
+printf 'ORIGINAL_WW_CONTENT_LONGER_THAN_LIMIT\n' > "$WW_LOG"
+chmod 666 "$WW_LOG"
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+printf 'DAEMON_WRITE_MARKER:%s\n' "\$*"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  LOG_MAX_BYTES=10 \
+  LOG_MAX_BACKUPS=3 \
+  DECK_LOG_DIR="$LOG_DIR" \
+  STAGE2_DECK_LOG="$WW_LOG" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+WW_AFTER=$(cat "$WW_LOG")
+assert_eq "stage2 world-writable STAGE2_DECK_LOG leaves file untouched" "ORIGINAL_WW_CONTENT_LONGER_THAN_LIMIT" "$WW_AFTER"
+if [ ! -e "${WW_LOG}.1" ]; then
+  pass "stage2 world-writable STAGE2_DECK_LOG does not rotate"
+else
+  fail "stage2 world-writable STAGE2_DECK_LOG does not rotate" "backup .1 was created"
+fi
+assert_not_contains "stage2 world-writable STAGE2_DECK_LOG receives no daemon output" "DAEMON_WRITE_MARKER" "$WW_AFTER"
+assert_contains "stage2 world-writable STAGE2_DECK_LOG logs untrusted warning" "deck log untrusted" "$S2_OUT"
+assert_contains "stage2 world-writable STAGE2_DECK_LOG mentions group/world-writable" "group/world-writable" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_untrusted_deck_log_dir_world_writable"
+WW_LOG_DIR="$CASE_DIR/ww_logs"
+mkdir -p "$WW_LOG_DIR"
+chmod 777 "$WW_LOG_DIR"
+DIR_LOG="$WW_LOG_DIR/deck.log"
+printf 'ORIGINAL_DIR_CONTENT_LONGER_THAN_LIMIT\n' > "$DIR_LOG"
+chmod 600 "$DIR_LOG"
+cat > "$MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chroot.log"
+printf 'DAEMON_WRITE_MARKER:%s\n' "\$*"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chroot"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  LOG_MAX_BYTES=10 \
+  LOG_MAX_BACKUPS=3 \
+  DECK_LOG_DIR="$WW_LOG_DIR" \
+  STAGE2_DECK_LOG="$DIR_LOG" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+DIR_AFTER=$(cat "$DIR_LOG")
+assert_eq "stage2 world-writable DECK_LOG_DIR leaves log file untouched" "ORIGINAL_DIR_CONTENT_LONGER_THAN_LIMIT" "$DIR_AFTER"
+if [ ! -e "${DIR_LOG}.1" ]; then
+  pass "stage2 world-writable DECK_LOG_DIR does not rotate"
+else
+  fail "stage2 world-writable DECK_LOG_DIR does not rotate" "backup .1 was created"
+fi
+assert_not_contains "stage2 world-writable DECK_LOG_DIR receives no daemon output" "DAEMON_WRITE_MARKER" "$DIR_AFTER"
+assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "deck log untrusted" "$S2_OUT"
+chmod 700 "$WW_LOG_DIR"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

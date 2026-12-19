@@ -228,6 +228,8 @@ def save_state(st):
         json.dump(st, sf)
     os.replace(tmp, STATE_F)
 
+_sha_cache = {}
+
 def _sha256_file(path, chunk_size=65536):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -315,68 +317,118 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        for path in sorted(os.listdir(RING)):
+        ring_files = sorted(os.listdir(RING))
+        ring_set = set(ring_files)
+        for k in list(_sha_cache):
+            if k not in ring_set:
+                del _sha_cache[k]
+        for path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(RING, path)
-            sz = os.path.getsize(p)
+            st_stat = os.stat(p)
+            sz = st_stat.st_size
+            ino = st_stat.st_ino
             off = st["offsets"].get(path, 0)
             if off >= sz:
                 continue
-            f = open(p, "rb")
-            f.seek(off)
-            while True:
-                h = f.read(12)
-                if len(h) < 12:
-                    break
-                ln, lt = struct.unpack("<HH", h[:4])
-                if ln < 12 or ln > 65535:
-                    off += 12
-                    continue
-                body = f.read(ln - 12)
-                off += ln
-                if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                    q = struct.unpack("<Q", h[4:12])[0]
-                    rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                    if -140 <= rssi <= -20:
-                        phy_samples.append((qc_ts(q), rssi))
-                if lt == LOG_PCCH_V9:
-                    v = _adec("PCCH_Message", body, 2)
-                    if v:
-                        pages += 1
-                        page_recs += page_count(v)
-                if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                    pr = parse_ext(body)
-                    if pr:
-                        phy, freq, sfn, chtype, msg = pr
-                        rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                               "ch": CH_NAMES.get(chtype, hex(chtype)),
-                               "t": time.time()}
-                        if msg:
-                            # chtype unreliable in v0 logs; strict APER class-tries
-                            v = _adec("BCCH_BCH_Message", msg, 2)
-                            if v:
-                                mfp = mib_facts(v)
-                                if mfp:
-                                    mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                            else:
-                                v = _adec("PCCH_Message", msg, 2)
-                                if v:
-                                    pages += 1
-                                    page_recs += page_count(v)
+            if off == 0:
+                hasher = hashlib.sha256()
+                hashed_off = 0
+            else:
+                cached = _sha_cache.get(path)
+                if cached is not None and cached[0] == ino and cached[1] == off:
+                    hasher = cached[2].copy()
+                    hashed_off = off
+                else:
+                    hasher = None
+                    hashed_off = -1
+            with open(p, "rb") as f:
+                f.seek(off)
+                while True:
+                    h = f.read(12)
+                    if len(h) < 12:
+                        break
+                    if hasher is not None:
+                        hasher.update(h)
+                        hashed_off += len(h)
+                    ln, lt = struct.unpack("<HH", h[:4])
+                    if ln < 12 or ln > 65535:
+                        off += 12
+                        continue
+                    body = f.read(ln - 12)
+                    if hasher is not None:
+                        hasher.update(body)
+                        hashed_off += len(body)
+                    off += ln
+                    if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                        q = struct.unpack("<Q", h[4:12])[0]
+                        rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                        if -140 <= rssi <= -20:
+                            phy_samples.append((qc_ts(q), rssi))
+                    if lt == LOG_PCCH_V9:
+                        v = _adec("PCCH_Message", body, 2)
+                        if v:
+                            pages += 1
+                            page_recs += page_count(v)
+                    if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                        pr = parse_ext(body)
+                        if pr:
+                            phy, freq, sfn, chtype, msg = pr
+                            ev = body[0]
+                            rec = {"pci": phy, "earfcn": freq, "src": "diag",
+                                   "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                   "t": time.time()}
+                            if msg:
+                                if ev > 0 and chtype in CH_NAMES:
+                                    if chtype == CH_BCCH_BCH:
+                                        v = _adec("BCCH_BCH_Message", msg, 2)
+                                        if v:
+                                            mfp = mib_facts(v)
+                                            if mfp:
+                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    elif chtype == CH_PCCH:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                    elif chtype == CH_BCCH_DLSCH:
+                                        f2 = dl_sch_facts(msg)
+                                        if f2:
+                                            rec.update(f2)
+                                            if f2.get("cell_id") is not None:
+                                                sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                                 else:
-                                    f2 = dl_sch_facts(msg)
-                                    if f2:
-                                        rec.update(f2)
-                                        if f2.get("cell_id") is not None:
-                                            sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                        cells[(phy, freq)] = rec
-                        n_parsed += 1
+                                    # chtype unreliable in v0 logs or unknown; strict APER class-tries
+                                    v = _adec("BCCH_BCH_Message", msg, 2)
+                                    if v:
+                                        mfp = mib_facts(v)
+                                        if mfp:
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                    else:
+                                        v = _adec("PCCH_Message", msg, 2)
+                                        if v:
+                                            pages += 1
+                                            page_recs += page_count(v)
+                                        else:
+                                            f2 = dl_sch_facts(msg)
+                                            if f2:
+                                                rec.update(f2)
+                                                if f2.get("cell_id") is not None:
+                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
+                            cells[(phy, freq)] = rec
+                            n_parsed += 1
+            if hasher is not None:
+                _sha_cache[path] = (ino, hashed_off, hasher)
+            else:
+                _sha_cache.pop(path, None)
             pending_offsets[path] = off
-            f.close()
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
-                    hsh = _sha256_file(p)
+                    if hasher is not None and hashed_off == sz and off == sz:
+                        hsh = hasher.copy().hexdigest()[:32]
+                    else:
+                        hsh = _sha256_file(p)
                     manifest_rows.append((path, sz, hsh, time.time()))
                     manifest_shas[path] = sz
                 except Exception:
