@@ -181,6 +181,130 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         with self.assertRaises(PermissionError):
             probe_mod.stage_adb_bridge(vendored, sym_dst)
 
+    def test_default_bridge_dst_is_root_only_under_edge_core(self):
+        dst = probe_mod.DEFAULT_BRIDGE_DST
+        self.assertTrue(
+            dst.startswith("/data/adb/edge-core/"),
+            f"Expected DEFAULT_BRIDGE_DST under /data/adb/edge-core/, got {dst}",
+        )
+        self.assertFalse(dst.startswith("/data/local/tmp"))
+        self.assertFalse(dst.startswith("/tmp"))
+
+    def test_stage_adb_bridge_rejects_writable_and_symlink_directories(self):
+        vendored = probe_mod.DEFAULT_BRIDGE_SRC
+
+        for bad_mode in (0o770, 0o775, 0o777):
+            bad_dir = os.path.join(self.tmpdir, f"bad_dir_{oct(bad_mode)}")
+            os.mkdir(bad_dir, 0o700)
+            os.chmod(bad_dir, bad_mode)
+            with self.assertRaises(PermissionError, msg=f"mode={oct(bad_mode)}"):
+                probe_mod.stage_adb_bridge(vendored, os.path.join(bad_dir, "adb_bridge_lab"))
+
+        # World-writable ancestor containing a 0700 child must also be rejected.
+        writable_parent = os.path.join(self.tmpdir, "writable_parent")
+        os.mkdir(writable_parent, 0o700)
+        os.chmod(writable_parent, 0o777)
+        safe_child = os.path.join(writable_parent, "safe_child")
+        os.mkdir(safe_child, 0o700)
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(vendored, os.path.join(safe_child, "adb_bridge_lab"))
+
+        # Symlink staging directory and symlink ancestor must be rejected.
+        real_dir = os.path.join(self.tmpdir, "real_dir")
+        os.mkdir(real_dir, 0o700)
+        sym_dir = os.path.join(self.tmpdir, "sym_dir")
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(vendored, os.path.join(sym_dir, "adb_bridge_lab"))
+        with self.assertRaises(PermissionError):
+            probe_mod.stage_adb_bridge(
+                vendored, os.path.join(sym_dir, "nested", "adb_bridge_lab")
+            )
+
+        # Staging directly into /tmp (1777) must be rejected.
+        if os.path.isdir("/tmp"):
+            with self.assertRaises(PermissionError):
+                probe_mod.stage_adb_bridge(
+                    vendored, "/tmp/adb_bridge_lab_should_not_exist"
+                )
+
+        # Missing nested directories under a trusted parent are created with 0700.
+        nested_dir = os.path.join(self.tmpdir, "nested_a", "nested_b")
+        nested_dst = os.path.join(nested_dir, "adb_bridge_lab")
+        staged = probe_mod.stage_adb_bridge(vendored, nested_dst)
+        self.assertEqual(staged, nested_dst)
+        self.assertEqual(stat.S_IMODE(os.lstat(nested_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(staged).st_mode), 0o700)
+
+    def test_verify_staged_binary_checks_regular_file_owner_and_mode(self):
+        staged = probe_mod.stage_adb_bridge(probe_mod.DEFAULT_BRIDGE_SRC, self.bridge_dst)
+        probe_mod._verify_staged_binary(staged)
+
+        # Reject non-0700 permissions.
+        os.chmod(staged, 0o755)
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(staged)
+        os.chmod(staged, 0o700)
+
+        # Reject symlink.
+        sym_path = os.path.join(self.tmpdir, "sym_staged")
+        os.symlink(staged, sym_path)
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(sym_path)
+
+        # Reject directory.
+        with self.assertRaises(PermissionError):
+            probe_mod._verify_staged_binary(self.tmpdir)
+
+    def test_run_installs_iptables_guard_before_staging_and_rejects_untrusted_dir(self):
+        canary_out = os.path.join(self.tmpdir, "canary.out")
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_untrusted.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho EXECUTED > {canary_out}\n")
+        os.chmod(mock_bridge, 0o700)
+
+        bad_stage_dir = os.path.join(self.tmpdir, "world_writable_stage")
+        os.mkdir(bad_stage_dir, 0o700)
+        os.chmod(bad_stage_dir, 0o777)
+
+        call_order = []
+        orig_stage = probe_mod.stage_adb_bridge
+
+        def _tracking_stage(src, dst):
+            call_order.append("stage")
+            return orig_stage(src, dst)
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            bridge_dst=os.path.join(bad_stage_dir, "adb_bridge_lab"),
+            enable_iptables_guard=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        orig_install = runner._iptables_guard.install
+        orig_remove = runner._iptables_guard.remove
+
+        def _tracking_install():
+            call_order.append("iptables_install")
+            return False
+
+        def _tracking_remove():
+            call_order.append("iptables_remove")
+            return orig_remove()
+
+        runner._iptables_guard.install = _tracking_install
+        runner._iptables_guard.remove = _tracking_remove
+        probe_mod.stage_adb_bridge = _tracking_stage
+        try:
+            with self.assertRaises(PermissionError):
+                runner.run()
+        finally:
+            probe_mod.stage_adb_bridge = orig_stage
+            runner._iptables_guard.install = orig_install
+            runner._iptables_guard.remove = orig_remove
+
+        self.assertEqual(call_order, ["iptables_install", "stage", "iptables_remove"])
+        self.assertFalse(os.path.exists(canary_out))
+
     def test_ring_size_capping_trims_oldest_files(self):
         self.assertEqual(probe_mod.DEFAULT_RING_CAP_BYTES, 50 * 1024 * 1024)
         os.makedirs(self.ring_dir, exist_ok=True)
