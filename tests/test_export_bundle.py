@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -226,19 +227,31 @@ class TestExportBundle(unittest.TestCase):
 class TestSupervisorDailyExport(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_sup_test_")
+        os.chmod(self.tmpdir, 0o700)
         self.log_path = os.path.join(self.tmpdir, "deck.log")
         self._orig_log = deck_supervisor.LOG
+        self._orig_expected_uid = deck_supervisor.EXPECTED_UID
+        self._orig_last_sntp = deck_supervisor.last_sntp
         self._orig_day = deck_supervisor.last_export_day
         self._orig_attempt = deck_supervisor.last_export_attempt
+        self._orig_export_thread = deck_supervisor._EXPORT_THREAD
 
         deck_supervisor.LOG = self.log_path
+        deck_supervisor.EXPECTED_UID = os.getuid()
         deck_supervisor.last_export_day = None
         deck_supervisor.last_export_attempt = None
+        deck_supervisor._EXPORT_THREAD = None
 
     def tearDown(self):
+        worker = deck_supervisor._EXPORT_THREAD
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
         deck_supervisor.LOG = self._orig_log
+        deck_supervisor.EXPECTED_UID = self._orig_expected_uid
+        deck_supervisor.last_sntp = self._orig_last_sntp
         deck_supervisor.last_export_day = self._orig_day
         deck_supervisor.last_export_attempt = self._orig_attempt
+        deck_supervisor._EXPORT_THREAD = self._orig_export_thread
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _mock_response(self, payload_bytes):
@@ -332,6 +345,107 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertFalse(deck_supervisor.maybe_daily_export(now=2000.0))
             self.assertEqual(m_exp.call_count, 0)
             self.assertIsNone(deck_supervisor.last_export_day)
+
+    def test_maybe_daily_export_retries_after_backward_wall_clock_step(self):
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return "20261217"
+            if fmt == "%H%M":
+                return "0003"
+            return ""
+
+        wall_times = iter([1765000500.0, 1765000230.0, 1765000260.0])
+        mono_times = iter([100.0, 130.0, 160.0])
+
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor.time, "time", side_effect=lambda: next(wall_times)), \
+             mock.patch.object(deck_supervisor.time, "monotonic", side_effect=lambda: next(mono_times)), \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp:
+            # First attempt fails at monotonic=100
+            self.assertFalse(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 1)
+
+            # Wall clock stepped backward by 270s, monotonic=130 (<60s cooldown): skip
+            self.assertFalse(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 1)
+
+            # Wall clock still behind initial time, monotonic=160 (>=60s cooldown): retries and succeeds
+            self.assertTrue(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 2)
+            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+
+    def test_run_cycle_dispatches_daily_export_async_single_flight(self):
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return "20261217"
+            if fmt == "%H%M":
+                return "0002"
+            return ""
+
+        started = threading.Event()
+        release = threading.Event()
+        export_calls = []
+
+        def slow_export():
+            export_calls.append(threading.current_thread().name)
+            started.set()
+            release.wait(timeout=5.0)
+            return True
+
+        deck_supervisor.last_sntp = 500.0
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "snapshot_proc", return_value=[]), \
+             mock.patch.object(deck_supervisor, "is_kiosk_alive", return_value=True), \
+             mock.patch.object(deck_supervisor, "check_ble_poll_target", return_value=(False, "absent")), \
+             mock.patch.object(deck_supervisor, "sntp") as m_sntp, \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=slow_export):
+            t0 = time.monotonic()
+            deck_supervisor.run_cycle(
+                daemons=[],
+                log_path=self.log_path,
+                expected_uid=os.getuid(),
+                refusal_state={},
+                now=500.0,
+                run_periodic=True,
+                enable_wifi_motion_lab=False,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertEqual(len(export_calls), 1)
+            m_sntp.assert_not_called()
+
+            # Second cycle even after cooldown must NOT spawn a duplicate export while first is in flight
+            deck_supervisor.run_cycle(
+                daemons=[],
+                log_path=self.log_path,
+                expected_uid=os.getuid(),
+                refusal_state={},
+                now=600.0,
+                run_periodic=True,
+                enable_wifi_motion_lab=False,
+            )
+            self.assertEqual(len(export_calls), 1)
+
+            worker = deck_supervisor._EXPORT_THREAD
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.daemon)
+            release.set()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+
+            # Subsequent cycle on same day does not re-dispatch after completion
+            deck_supervisor.run_cycle(
+                daemons=[],
+                log_path=self.log_path,
+                expected_uid=os.getuid(),
+                refusal_state={},
+                now=700.0,
+                run_periodic=True,
+                enable_wifi_motion_lab=False,
+            )
+            self.assertEqual(len(export_calls), 1)
 
 
 if __name__ == "__main__":

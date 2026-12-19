@@ -132,6 +132,79 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         self.assertNotIn("/data/local/deck.log", src)
         self.assertIn("/data/local/linux/root/deck/logs/deck.log", src)
 
+    def test_internal_log_refuses_world_writable_paths_and_falls_back_to_kmsg(self):
+        # 1. World-writable log directory (0777)
+        unsafe_dir = os.path.join(self.tmpdir.name, "world_dir")
+        os.mkdir(unsafe_dir, 0o700)
+        os.chmod(unsafe_dir, 0o777)
+        dir_log = os.path.join(unsafe_dir, "deck.log")
+        kmsg_path = os.path.join(self.tmpdir.name, "kmsg_dir")
+
+        with mock.patch.object(deck_supervisor, "LOG", dir_log), \
+             mock.patch.object(deck_supervisor, "KMSG", kmsg_path), \
+             mock.patch.object(deck_supervisor, "EXPECTED_UID", os.getuid()):
+            ok = deck_supervisor._log("world writable dir test")
+
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(dir_log))
+        with open(kmsg_path, "r", encoding="utf-8") as kf:
+            self.assertIn("[ghost-deck] [SUP] world writable dir test", kf.read())
+
+        # 2. Trusted dir (0700) containing a world-writable log file (0666)
+        safe_dir = os.path.join(self.tmpdir.name, "safe_dir")
+        os.mkdir(safe_dir, 0o700)
+        os.chmod(safe_dir, 0o700)
+        unsafe_log = os.path.join(safe_dir, "deck.log")
+        with open(unsafe_log, "w", encoding="utf-8") as fh:
+            fh.write("")
+        os.chmod(unsafe_log, 0o666)
+        kmsg_file = os.path.join(self.tmpdir.name, "kmsg_file")
+
+        with mock.patch.object(deck_supervisor, "LOG", unsafe_log), \
+             mock.patch.object(deck_supervisor, "KMSG", kmsg_file), \
+             mock.patch.object(deck_supervisor, "EXPECTED_UID", os.getuid()):
+            ok = deck_supervisor._log("world writable file test")
+
+        self.assertFalse(ok)
+        with open(unsafe_log, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "")
+        with open(kmsg_file, "r", encoding="utf-8") as kf:
+            self.assertIn("[ghost-deck] [SUP] world writable file test", kf.read())
+
+    def test_internal_log_refuses_wrong_uid_and_falls_back_to_kmsg(self):
+        log_dir = os.path.join(self.tmpdir.name, "uid_dir")
+        os.mkdir(log_dir, 0o700)
+        os.chmod(log_dir, 0o700)
+        log_path = os.path.join(log_dir, "deck.log")
+        kmsg_path = os.path.join(self.tmpdir.name, "kmsg_uid")
+
+        with mock.patch.object(deck_supervisor, "LOG", log_path), \
+             mock.patch.object(deck_supervisor, "KMSG", kmsg_path), \
+             mock.patch.object(deck_supervisor, "EXPECTED_UID", os.getuid() + 1):
+            ok = deck_supervisor._log("wrong uid test")
+
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(log_path))
+        with open(kmsg_path, "r", encoding="utf-8") as kf:
+            self.assertIn("[ghost-deck] [SUP] wrong uid test", kf.read())
+
+    def test_internal_log_writes_to_trusted_path_when_uid_and_mode_match(self):
+        log_dir = os.path.join(self.tmpdir.name, "trusted_dir")
+        os.mkdir(log_dir, 0o700)
+        os.chmod(log_dir, 0o700)
+        log_path = os.path.join(log_dir, "deck.log")
+        kmsg_path = os.path.join(self.tmpdir.name, "kmsg_trusted")
+
+        with mock.patch.object(deck_supervisor, "LOG", log_path), \
+             mock.patch.object(deck_supervisor, "KMSG", kmsg_path), \
+             mock.patch.object(deck_supervisor, "EXPECTED_UID", os.getuid()):
+            ok = deck_supervisor._log("trusted log test")
+
+        self.assertTrue(ok)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "[SUP] trusted log test\n")
+        self.assertFalse(os.path.exists(kmsg_path))
+
 
 if __name__ == "__main__":
     unittest.main()

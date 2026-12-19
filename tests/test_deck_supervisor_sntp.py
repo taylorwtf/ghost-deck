@@ -272,6 +272,67 @@ class TestDeckSupervisorSNTP(unittest.TestCase):
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(resource_warnings, [])
 
+    def test_run_cycle_sntp_survives_backward_wall_clock_step(self):
+        orig_last_sntp = deck_supervisor.last_sntp
+        wall_clock = [1765007200.0]
+        mono_clock = [15.0]
+        sntp_calls = []
+
+        def fake_sntp():
+            sntp_calls.append((mono_clock[0], wall_clock[0]))
+            if len(sntp_calls) == 1:
+                # Simulate SNTP stepping a fast RTC backward by 2 hours
+                wall_clock[0] -= 7200.0
+            return True
+
+        try:
+            deck_supervisor.last_sntp = None
+            with mock.patch.object(deck_supervisor.time, "time", side_effect=lambda: wall_clock[0]), \
+                 mock.patch.object(deck_supervisor.time, "monotonic", side_effect=lambda: mono_clock[0]), \
+                 mock.patch.object(deck_supervisor, "snapshot_proc", return_value=[]), \
+                 mock.patch.object(deck_supervisor, "is_kiosk_alive", return_value=True), \
+                 mock.patch.object(deck_supervisor, "check_ble_poll_target", return_value=(False, "absent")), \
+                 mock.patch.object(deck_supervisor, "write_log", return_value=True), \
+                 mock.patch.object(deck_supervisor, "verify_trusted_log", return_value=(False, "skip")), \
+                 mock.patch.object(deck_supervisor, "maybe_daily_export_async", return_value=False), \
+                 mock.patch.object(deck_supervisor, "sntp", side_effect=fake_sntp):
+                # First cycle right after boot (monotonic < 1800): must still run SNTP
+                deck_supervisor.run_cycle(
+                    daemons=[],
+                    expected_uid=os.getuid(),
+                    refusal_state={},
+                    run_periodic=True,
+                    enable_wifi_motion_lab=False,
+                )
+                self.assertEqual(len(sntp_calls), 1)
+
+                # Advance monotonic by 985s (wall clock still well behind initial value)
+                mono_clock[0] = 1000.0
+                wall_clock[0] += 985.0
+                deck_supervisor.run_cycle(
+                    daemons=[],
+                    expected_uid=os.getuid(),
+                    refusal_state={},
+                    run_periodic=True,
+                    enable_wifi_motion_lab=False,
+                )
+                self.assertEqual(len(sntp_calls), 1)
+
+                # Advance monotonic past 1800s since first sync (wall clock STILL < initial 1765007200)
+                mono_clock[0] = 1816.0
+                wall_clock[0] += 816.0
+                self.assertLess(wall_clock[0], 1765007200.0)
+                deck_supervisor.run_cycle(
+                    daemons=[],
+                    expected_uid=os.getuid(),
+                    refusal_state={},
+                    run_periodic=True,
+                    enable_wifi_motion_lab=False,
+                )
+                self.assertEqual(len(sntp_calls), 2)
+        finally:
+            deck_supervisor.last_sntp = orig_last_sntp
+
 
 if __name__ == "__main__":
     unittest.main()

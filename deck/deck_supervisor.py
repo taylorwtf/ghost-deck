@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
+import json, math, os, shutil, socket, stat, struct, subprocess, sys, threading, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -324,7 +324,7 @@ def open_daemon_log(
 
 
 def _log(msg):
-    write_log("[SUP] %s" % msg)
+    return write_log("[SUP] %s" % msg, expected_uid=EXPECTED_UID)
 
 
 def sntp():
@@ -397,10 +397,12 @@ def daily_export():
         return False
 
 
-last_sntp = 0.0
+last_sntp = None
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
+_EXPORT_LOCK = threading.Lock()
+_EXPORT_THREAD = None
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 
@@ -497,7 +499,7 @@ def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
 def maybe_daily_export(now=None):
     global last_export_day, last_export_attempt
     if now is None:
-        now = time.time()
+        now = time.monotonic()
     day = time.strftime("%Y%m%d")
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         if last_export_attempt is None or (now - last_export_attempt) >= EXPORT_RETRY_COOLDOWN:
@@ -506,6 +508,51 @@ def maybe_daily_export(now=None):
                 last_export_day = day
                 return True
     return False
+
+
+def _run_daily_export_worker(day):
+    global last_export_day, _EXPORT_THREAD
+    try:
+        ok = daily_export()
+    except Exception as exc:
+        _log("daily_export worker error: %s" % exc)
+        ok = False
+    with _EXPORT_LOCK:
+        if ok:
+            last_export_day = day
+        if _EXPORT_THREAD is threading.current_thread():
+            _EXPORT_THREAD = None
+
+
+def maybe_daily_export_async(now=None):
+    """Dispatch daily_export() on a single-flight daemon thread so run_cycle() never blocks."""
+    global last_export_attempt, _EXPORT_THREAD
+    if now is None:
+        now = time.monotonic()
+    day = time.strftime("%Y%m%d")
+    if time.strftime("%H%M") >= "0010":
+        return False
+    with _EXPORT_LOCK:
+        if last_export_day == day:
+            return False
+        if _EXPORT_THREAD is not None and _EXPORT_THREAD.is_alive():
+            return False
+        if last_export_attempt is not None and (now - last_export_attempt) < EXPORT_RETRY_COOLDOWN:
+            return False
+        last_export_attempt = now
+        worker = threading.Thread(
+            target=_run_daily_export_worker,
+            args=(day,),
+            name="deck-daily-export",
+            daemon=True,
+        )
+        _EXPORT_THREAD = worker
+        try:
+            worker.start()
+        except Exception:
+            _EXPORT_THREAD = None
+            raise
+    return True
 
 
 def run_cycle(
@@ -633,11 +680,11 @@ def run_cycle(
 
     # 5. Periodic clock discipline and daily export
     if run_periodic:
-        ts = time.time() if now is None else now
-        if ts - last_sntp > 1800:
+        ts = time.monotonic() if now is None else now
+        if last_sntp is None or (ts - last_sntp) > 1800:
             last_sntp = ts
             sntp()
-        maybe_daily_export(ts)
+        maybe_daily_export_async(ts)
 
 
 def main():
