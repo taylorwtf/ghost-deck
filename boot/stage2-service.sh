@@ -113,6 +113,130 @@ _s2_log() {
   fi
 }
 
+TRUST_ERR="${TRUST_ERR:-}"
+
+_s2_get_uid() {
+  _path="$1"
+  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_s2_get_mode() {
+  _path="$1"
+  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_s2_verify_trusted_dir() {
+  _dir="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+  if [ -L "$_dir" ]; then
+    TRUST_ERR="directory $_dir is a symlink"
+    return 1
+  fi
+  if [ ! -d "$_dir" ]; then
+    TRUST_ERR="directory $_dir does not exist"
+    return 1
+  fi
+
+  _uid=$(_s2_get_uid "$_dir") || {
+    TRUST_ERR="failed to stat uid for directory $_dir"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_s2_get_mode "$_dir") || {
+    TRUST_ERR="failed to stat mode for directory $_dir"
+    return 1
+  }
+  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_verify_trusted_file() {
+  _file="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_file" ]; then
+    TRUST_ERR="empty file path"
+    return 1
+  fi
+
+  _parent=$(dirname "$_file")
+  if ! _s2_verify_trusted_dir "$_parent" "$_expected_uid"; then
+    TRUST_ERR="parent $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_file" ]; then
+    TRUST_ERR="file $_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_file" ]; then
+    TRUST_ERR="file $_file is not a regular file"
+    return 1
+  fi
+
+  _uid=$(_s2_get_uid "$_file") || {
+    TRUST_ERR="failed to stat uid for file $_file"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_s2_get_mode "$_file") || {
+    TRUST_ERR="failed to stat mode for file $_file"
+    return 1
+  }
+  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+    TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_prepare_deck_log() {
+  TRUST_ERR=""
+  if [ -z "$DECK_LOG_DIR" ]; then
+    TRUST_ERR="empty log directory path"
+    return 1
+  fi
+  if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
+    _s2_log_parent=$(dirname "$DECK_LOG_DIR")
+    if ! verify_trusted_dir "$_s2_log_parent" 0; then
+      TRUST_ERR="log dir parent $TRUST_ERR"
+      return 1
+    fi
+    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+  fi
+  verify_trusted_dir "$DECK_LOG_DIR" 0 || return 1
+  verify_trusted_log "$STAGE2_DECK_LOG" 0 || return 1
+  return 0
+}
+
 _s2_write_health() {
   _s2h_phase="${1:-unknown}"
   _s2h_status="${2:-UNKNOWN}"
@@ -238,7 +362,13 @@ _s2_launch_py() {
     _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
     return 1
   fi
-  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$STAGE2_DECK_LOG" </dev/null >/dev/null 2>&1 &
+  if _s2_prepare_deck_log; then
+    _lp_log="$STAGE2_DECK_LOG"
+  else
+    _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
+    _lp_log="/dev/null"
+  fi
+  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
   if [ "$_lp_echo_pid" = "1" ]; then
     stage2_log "$_lp_name launched pid=$!"
   fi
@@ -263,61 +393,91 @@ stage2_main() {
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0
-  if [ -r "$DECK_BOOT_LIB" ]; then
-    DECK_BOOT_LIB_ONLY=1
-    # shellcheck source=./99-deck.sh
-    . "$DECK_BOOT_LIB"
-    _s2_lib_loaded=1
+  if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
+    if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
+      DECK_BOOT_LIB_ONLY=1
+      # shellcheck source=./99-deck.sh
+      . "$DECK_BOOT_LIB"
+      _s2_lib_loaded=1
+    else
+      if [ -z "$TRUST_ERR" ]; then
+        TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+      fi
+      stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
+    fi
   fi
 
-  _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
-  _s2_mkdir_rc=$?
-  if [ "$_s2_mkdir_rc" -ne 0 ]; then
-    _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
-    stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
-  elif [ "$_s2_lib_loaded" -eq 1 ]; then
-    if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
-      stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+  _s2_ch_trusted=0
+  if [ "$_s2_lib_loaded" -eq 1 ]; then
+    if verify_chroot_paths "$CH" 0; then
+      _s2_ch_trusted=1
     fi
   else
-    _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
-    _s2_mounted=0
-    if [ -r "$_s2_mounts" ]; then
-      _s2_mnt=""
-      while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
-        if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
-          _s2_mounted=1
-          break
-        fi
-        _s2_mnt=""
-      done < "$_s2_mounts"
+    if _s2_verify_trusted_dir "$CH" 0; then
+      _s2_ch_trusted=1
     fi
-    if [ "$_s2_mounted" -eq 0 ]; then
-      _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
-      _s2_rc=$?
-      if [ "$_s2_rc" -ne 0 ]; then
-        _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
-        stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
-      else
-        _s2_mounted=0
-        if [ -r "$_s2_mounts" ]; then
+  fi
+
+  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
+    _s2_ch_trusted=0
+    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  fi
+
+  if [ "$_s2_ch_trusted" -ne 1 ]; then
+    stage2_log "[STAGE2] ERROR: REFUSED wifi sockets mount: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+  else
+    _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
+    _s2_mkdir_rc=$?
+    if [ "$_s2_mkdir_rc" -ne 0 ]; then
+      _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
+      stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
+    elif [ "$_s2_lib_loaded" -eq 1 ]; then
+      if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
+        stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+      fi
+    else
+      _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
+      _s2_mounted=0
+      if [ -r "$_s2_mounts" ]; then
+        _s2_mnt=""
+        while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+          if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+            _s2_mounted=1
+            break
+          fi
           _s2_mnt=""
-          while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
-            if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
-              _s2_mounted=1
-              break
-            fi
+        done < "$_s2_mounts"
+      fi
+      if [ "$_s2_mounted" -eq 0 ]; then
+        _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
+        _s2_rc=$?
+        if [ "$_s2_rc" -ne 0 ]; then
+          _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
+          stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
+        else
+          _s2_mounted=0
+          if [ -r "$_s2_mounts" ]; then
             _s2_mnt=""
-          done < "$_s2_mounts"
-        fi
-        if [ "$_s2_mounted" -eq 0 ]; then
-          stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+            while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+              if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+                _s2_mounted=1
+                break
+              fi
+              _s2_mnt=""
+            done < "$_s2_mounts"
+          fi
+          if [ "$_s2_mounted" -eq 0 ]; then
+            stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+          fi
         fi
       fi
     fi
   fi
 
   if [ "${STAGE2_MOUNT_ONLY:-0}" = "1" ]; then
+    if [ "$_s2_ch_trusted" -ne 1 ]; then
+      return 1
+    fi
     return 0
   fi
 
@@ -384,10 +544,11 @@ stage2_main() {
     fi
   done
 
-  if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
-    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+  if _s2_prepare_deck_log; then
+    rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+  else
+    _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); skipping rotation"
   fi
-  rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
 
   _s2_refused_count=0
   _s2_refused_targets=""
