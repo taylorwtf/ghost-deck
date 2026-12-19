@@ -570,12 +570,12 @@ main_loop() {
   check_pil_guard_status 0
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
-  # sys.boot_completed=1 never delays chroot mounts, deck_watchdog.sh, or sshd.
+  # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
 
   sync 2>/dev/null || true
 
-  # --- supervise the deck watchdog ---
+  # --- supervise the deck supervisor ---
   _ml_loops=0
   while true; do
     if [ "${BOOT_MAX_LOOPS:-0}" -gt 0 ] && [ "$_ml_loops" -ge "$BOOT_MAX_LOOPS" ]; then
@@ -602,18 +602,18 @@ main_loop() {
       continue
     fi
 
-    if ! pgrep -f deck_watchdog.sh >/dev/null 2>&1; then
-      if verify_trusted_script "$DECK_DIR/deck_watchdog.sh" 0; then
+    if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
+      if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
         if prepare_host_log; then
-          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+          chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
         else
-          boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_watchdog.sh without log file"
-          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+          boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
+          chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
         fi
-        boot_log "[BOOT] deck watchdog (re)launched"
+        boot_log "[BOOT] deck supervisor (re)launched"
         sync 2>/dev/null || true
       else
-        boot_log "[BOOT] REFUSED deck_watchdog.sh: $TRUST_ERR"
+        boot_log "[BOOT] REFUSED deck_supervisor.py: $TRUST_ERR"
         sync 2>/dev/null || true
       fi
     fi

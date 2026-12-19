@@ -127,8 +127,8 @@ setup_case() {
   mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR"
   chmod 755 "$CH" "$CH/root"
   chmod 700 "$DECK_DIR" "$LOG_DIR"
-  printf '#!/bin/sh\necho watchdog\n' > "$DECK_DIR/deck_watchdog.sh"
-  chmod 700 "$DECK_DIR/deck_watchdog.sh"
+  printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
+  chmod 700 "$DECK_DIR/deck_supervisor.py"
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
@@ -408,7 +408,8 @@ chmod 755 "$MOCK_BIN/mount"
 main_loop
 
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
-assert_contains "main_loop() launches deck_watchdog.sh when required mounts succeed" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
 teardown_case
 
@@ -797,17 +798,17 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+wait_for_lines "$STATE_DIR/chroot.log" 4 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
 assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches trusted deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
-# 11f. Healthy Stage 2 setup launches all 7 daemons with Linux PATH and $CH
+# 11f. Healthy Stage 2 setup launches all 6 one-shot daemons (no duplicate supervisor) with Linux PATH and $CH
 setup_stage2_full_case "stage2_healthy_path_propagation"
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -825,14 +826,15 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
 CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 PKILL_LOG_CONTENT=$(cat "$STATE_DIR/pkill.log")
 AM_LOG_CONTENT=$(cat "$STATE_DIR/am.log")
 
 assert_eq "stage2 healthy run exits 0" "0" "$S2_RC"
-assert_eq "stage2 healthy run launches all 7 chroot commands" "7" "$CHROOT_CALLS"
+assert_eq "stage2 healthy run launches all 6 chroot commands (no duplicate supervisor)" "6" "$CHROOT_CALLS"
+assert_not_contains "stage2 healthy run does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 healthy run evicts hq_ftm" "-f hq_ftm" "$PKILL_LOG_CONTENT"
 assert_contains "stage2 healthy run starts deckkiosk activity" "com.local.deckkiosk/.MainActivity" "$AM_LOG_CONTENT"
 assert_not_contains "stage2 healthy run uses \$CH instead of hardcoded /data/local/linux" "/data/local/linux" "$CHROOT_LOG_CONTENT"
@@ -843,7 +845,6 @@ for _s2_expected in \
   "/root/deck/rf_watchdog.py" \
   "/root/deck/usb_pull.py" \
   "/root/deck/lte_decode.py" \
-  "/root/deck/deck_supervisor.py" \
   "/root/deck/launch_keep.sh"; do
   _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
   assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
