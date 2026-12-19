@@ -1121,19 +1121,60 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+def _parse_valid_rsrp(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v == 0 or v <= -200 or v > 0:
+        return None
+    return int(val) if isinstance(val, int) else v
+
+
+def _parse_lte_key(key):
+    """Return (pci_str, earfcn_str_or_None) for 'L:<pci>:<earfcn>' or 'c:<pci>', else None."""
+    if not isinstance(key, str):
+        return None
+    if key.startswith("L:"):
+        parts = key.split(":")
+        if len(parts) >= 3 and parts[1] and parts[1] != "?":
+            e_str = parts[2] if (parts[2] and parts[2] != "?") else None
+            return (parts[1], e_str)
+        return None
+    if key.startswith("c:"):
+        pci_str = key[2:]
+        if pci_str and pci_str != "?":
+            return (pci_str, None)
+        return None
+    return None
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
     if p.get("action") == "watch_add" and p.get("key"):
+        wkey = p["key"]
+        lte_k = _parse_lte_key(wkey)
         with contextlib.closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
+            if lte_k and wkey.startswith("L:"):
+                c.execute("DELETE FROM watch WHERE key=?", ("c:" + lte_k[0],))
             c.commit()
-        evt("CTRL", "watch " + p["key"]); return {"ok": True}
+        evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
+        wkey = p["key"]
+        lte_k = _parse_lte_key(wkey)
         with contextlib.closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+            c.execute("DELETE FROM watch WHERE key=?", (wkey,))
+            if lte_k:
+                if wkey.startswith("L:"):
+                    c.execute("DELETE FROM watch WHERE key=?", ("c:" + lte_k[0],))
+                elif wkey.startswith("c:"):
+                    c.execute("DELETE FROM watch WHERE key LIKE ?", ("L:" + lte_k[0] + ":%",))
             c.commit()
-        evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
+        evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         with contextlib.closing(wr_db()) as c:
             if p.get("txt"):
@@ -1913,6 +1954,7 @@ def field_bundle():
                 cur = d.get(mi)
                 if cur is None or v > cur:
                     d[mi] = v
+        pci_earfcn = {}
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
             for cell in _parse_cells_payload(data):
                 pci = cell.get("pci")
@@ -1925,9 +1967,14 @@ def field_bundle():
                 k = "L:%s:%s" % (pci, e)
                 mhz_map[k] = mhz
                 labels.setdefault(k, "PCI " + str(pci))
+                pci_earfcn[str(pci)] = e
+                rsrp = _parse_valid_rsrp(cell.get("rsrp"))
                 mi = int((ts - t0) // 60)
-                if 0 <= mi < mins:
-                    rows.setdefault(k, {})[mi] = -45
+                if rsrp is not None and 0 <= mi < mins:
+                    d = rows.setdefault(k, {})
+                    cur = d.get(mi)
+                    if cur is None or rsrp > cur:
+                        d[mi] = rsrp
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
@@ -1938,13 +1985,22 @@ def field_bundle():
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
             mhz = None
             if data:
-                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                sdata = str(data)
+                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", sdata)
                 if m:
                     mhz = mhz_map.get("w:" + m.group(0).lower())
                 if mhz is None:
-                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", sdata)
                     if m2:
                         mhz = earfcn_mhz(int(m2.group(1)))
+                if mhz is None and sdata in mhz_map:
+                    mhz = mhz_map[sdata]
+                if mhz is None and kind == "NEW_CELL":
+                    m3 = _re.match(r"\s*(?:PCI\s+)?([0-9]{1,4})(?::|$|\s)", sdata)
+                    if m3:
+                        fe = pci_earfcn.get(m3.group(1))
+                        if fe is not None:
+                            mhz = earfcn_mhz(fe)
             if mhz is None:
                 continue
             evts.append({"t": ts, "mhz": mhz, "rule": kind})
@@ -2612,19 +2668,94 @@ class H(BaseHTTPRequestHandler):
         if not key:
             self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+        lte_k = _parse_lte_key(key)
+        cutoff_7d = time.time() - 7 * 86400
+        days = set()
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
-            out["hist"].reverse()
-            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-            if n: out["note"] = n[0]
-            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+            elif lte_k:
+                pci_str, earfcn_str = lte_k
+                lte_facts = None
+                lte_hist = []
+                for ts, data in c.execute("SELECT ts,data FROM cells ORDER BY ts"):
+                    for cell in _parse_cells_payload(data):
+                        cpci = cell.get("pci")
+                        if cpci is None or str(cpci) != pci_str:
+                            continue
+                        ce = cell.get("earfcn")
+                        if earfcn_str is not None and (ce is None or str(ce) != earfcn_str):
+                            continue
+                        if lte_facts is None:
+                            lte_facts = {
+                                "pci": cpci,
+                                "earfcn": None,
+                                "mhz": None,
+                                "rsrp": None,
+                                "tac": None,
+                                "cell_id": None,
+                                "mcc": None,
+                                "mnc": None,
+                                "first": ts,
+                                "last": ts,
+                            }
+                        else:
+                            if ts < lte_facts["first"]:
+                                lte_facts["first"] = ts
+                            if ts > lte_facts["last"]:
+                                lte_facts["last"] = ts
+                        if ce is not None:
+                            lte_facts["earfcn"] = ce
+                            cmhz = earfcn_mhz(ce)
+                            if cmhz is not None:
+                                lte_facts["mhz"] = cmhz
+                        rsrp = _parse_valid_rsrp(cell.get("rsrp"))
+                        if rsrp is not None:
+                            lte_facts["rsrp"] = rsrp
+                            lte_hist.append([round(ts), rsrp])
+                        for fld in ("tac", "cell_id", "mcc", "mnc"):
+                            if cell.get(fld) is not None:
+                                lte_facts[fld] = cell.get(fld)
+                        if ts > cutoff_7d:
+                            days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                if lte_facts is not None:
+                    out["facts"] = lte_facts
+                if lte_hist:
+                    out["hist"] = lte_hist[-720:]
+            if not out["hist"]:
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                    out["hist"].append([round(ts), v])
+                out["hist"].reverse()
+            # Resolve notes and watch across canonical L:<pci>:<earfcn> and legacy c:<pci> keys
+            alias_keys = [key]
+            if lte_k:
+                pci_str, earfcn_str = lte_k
+                leg_key = "c:" + pci_str
+                if leg_key not in alias_keys:
+                    alias_keys.append(leg_key)
+                if earfcn_str is None and out["facts"] and out["facts"].get("earfcn") is not None:
+                    can_key = "L:%s:%s" % (pci_str, out["facts"]["earfcn"])
+                    if can_key not in alias_keys:
+                        alias_keys.append(can_key)
+            for ak in alias_keys:
+                n = c.execute("SELECT txt FROM notes WHERE key=?", (ak,)).fetchone()
+                if n and n[0]:
+                    out["note"] = n[0]
+                    break
+            if not out["note"] and lte_k and lte_k[1] is None:
+                n = c.execute("SELECT txt FROM notes WHERE key LIKE ? ORDER BY key LIMIT 1", ("L:" + lte_k[0] + ":%",)).fetchone()
+                if n and n[0]:
+                    out["note"] = n[0]
+            for ak in alias_keys:
+                if c.execute("SELECT ts FROM watch WHERE key=?", (ak,)).fetchone():
+                    out["watch"] = True
+                    break
+            if not out["watch"] and lte_k and lte_k[1] is None:
+                if c.execute("SELECT ts FROM watch WHERE key LIKE ? LIMIT 1", ("L:" + lte_k[0] + ":%",)).fetchone():
+                    out["watch"] = True
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, cutoff_7d)):
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
             out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))

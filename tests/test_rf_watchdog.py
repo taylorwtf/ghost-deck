@@ -312,6 +312,43 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_new_cell_event_includes_earfcn_and_preserves_base_dedup(self):
+        now_ts = time.time()
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "cells": [
+                        {"pci": 100, "tac": 1234, "earfcn": 600, "rsrp": -97, "t": now_ts},
+                        {"pci": 200, "tac": 5678, "t": now_ts},
+                    ]
+                },
+                f,
+            )
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertIn("100:1234", base["cells"])
+        self.assertIn("200:5678", base["cells"])
+
+        conn = sqlite3.connect(self.db_path)
+        evts = conn.execute(
+            "SELECT kind, data FROM events WHERE kind='NEW_CELL' ORDER BY rowid"
+        ).fetchall()
+        conn.close()
+        self.assertEqual(len(evts), 2)
+        self.assertEqual(evts[0], ("NEW_CELL", "100:1234 EARFCN 600"))
+        self.assertEqual(evts[1], ("NEW_CELL", "200:5678"))
+
+        # Re-running cycle with same cells must not insert duplicate NEW_CELL rows.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        conn = sqlite3.connect(self.db_path)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='NEW_CELL'"
+        ).fetchone()[0]
+        conn.close()
+        self.assertEqual(count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,8 +194,14 @@ def run_cycle(base, alerts, dirty=False):
                                    "key": "CELL:" + key_id,
                                    "data": "PCI %s TAC %s EARFCN %s" % (
                                        pci, tac or "unknown", c.get("earfcn"))})
+                    earfcn = c.get("earfcn")
+                    evt_data = (
+                        "%s EARFCN %s" % (key_id, earfcn)
+                        if earfcn is not None
+                        else key_id
+                    )
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
+                               (ts, "watchdog", "NEW_CELL", evt_data))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
             with open(MIB_OBS) as f:

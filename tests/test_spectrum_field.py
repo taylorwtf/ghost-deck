@@ -273,13 +273,13 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         conn = _create_field_db(self.db_path)
         now = time.time()
         cells_payload = [
-            {"pci": 10, "earfcn": 68636},  # Band 71 -> 622.0 MHz
-            {"pci": 12, "earfcn": 5110},  # Band 12 -> 739.0 MHz
-            {"pci": 20, "earfcn": 900},  # Band 2  -> 1960.0 MHz
-            {"pci": 41, "earfcn": 40620},  # Band 41 -> 2593.0 MHz
-            {"pci": 66, "earfcn": 66786},  # Band 66 -> 2145.0 MHz
-            {"pci": 99, "earfcn": 99999},  # Unknown -> skipped
-            {"pci": 98, "earfcn": "bad"},  # Non-int -> skipped without raising
+            {"pci": 10, "earfcn": 68636, "rsrp": -95},  # Band 71 -> 622.0 MHz
+            {"pci": 12, "earfcn": 5110, "rsrp": -88},  # Band 12 -> 739.0 MHz
+            {"pci": 20, "earfcn": 900, "rsrp": -91},  # Band 2  -> 1960.0 MHz
+            {"pci": 41, "earfcn": 40620, "rsrp": -84},  # Band 41 -> 2593.0 MHz
+            {"pci": 66, "earfcn": 66786, "rsrp": -97},  # Band 66 -> 2145.0 MHz
+            {"pci": 99, "earfcn": 99999, "rsrp": -90},  # Unknown -> skipped
+            {"pci": 98, "earfcn": "bad", "rsrp": -90},  # Non-int -> skipped without raising
         ]
         for step in range(4):
             conn.execute(
@@ -304,6 +304,175 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
             self.assertAlmostEqual(by_key[key]["mhz"], mhz, places=1)
         self.assertNotIn("L:99:99999", by_key)
         self.assertNotIn("L:98:bad", by_key)
+
+    def test_lte_rsrp_projection_strongest_per_minute_and_omits_missing_or_invalid(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # Anchor mid-minute so +1s stays in the same minute bucket as base_ts.
+        base_ts = now - 60 * 30 - 30
+        # PCI 100 / EARFCN 600 (1930.0 MHz): 3 valid minute buckets, first with two readings (-105 and -97 -> keep -97)
+        samples = [
+            (base_ts, [{"pci": 100, "earfcn": 600, "rsrp": -105}]),
+            (base_ts + 1, [{"pci": 100, "earfcn": 600, "rsrp": -97}]),
+            (base_ts + 120, [{"pci": 100, "earfcn": 600, "rsrp": -97}]),
+            (base_ts + 240, [{"pci": 100, "earfcn": 600, "rsrp": -97}]),
+            (base_ts + 360, [{"pci": 100, "earfcn": 600, "rsrp": None}]),
+            (base_ts + 480, [{"pci": 100, "earfcn": 600, "rsrp": "bad"}]),
+            (base_ts + 600, [{"pci": 100, "earfcn": 600, "rsrp": 0}]),
+            (base_ts + 720, [{"pci": 100, "earfcn": 600, "rsrp": True}]),
+            # PCI 101 / EARFCN 600: only missing/invalid RSRP -> must be omitted completely
+            (base_ts, [{"pci": 101, "earfcn": 600}]),
+            (base_ts + 120, [{"pci": 101, "earfcn": 600, "rsrp": None}]),
+            (base_ts + 240, [{"pci": 101, "earfcn": 600, "rsrp": -250}]),
+            (base_ts + 360, [{"pci": 101, "earfcn": 600, "rsrp": 15}]),
+        ]
+        for ts, payload in samples:
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (ts, "READY", json.dumps(payload)),
+            )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertIn("L:100:600", by_key)
+        self.assertNotIn("L:101:600", by_key)
+        decoded = [ord(ch) - 143 for ch in by_key["L:100:600"]["row"] if ord(ch) != 32]
+        self.assertEqual(decoded, [-97, -97, -97])
+        self.assertNotIn(-45, decoded)
+
+    def test_new_cell_events_with_earfcn_and_legacy_pci_fallback(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # Seed cells so PCI 100 -> EARFCN 600 (1930.0 MHz) is known in the window.
+        for step in range(4):
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (
+                    now - (step + 1) * 120,
+                    "READY",
+                    json.dumps([{"pci": 100, "earfcn": 600, "rsrp": -97}]),
+                ),
+            )
+        # 1) New format with explicit EARFCN (Band 4 EARFCN 1950 -> 2110.0 MHz)
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (now - 600, "NEW_CELL", "205:4321 EARFCN 1950"),
+        )
+        # 2) Legacy format without EARFCN (PCI 100 -> resolves via pci_earfcn to 1930.0 MHz)
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (now - 300, "NEW_CELL", "100:1234"),
+        )
+        # 3) Legacy format for unknown PCI -> skipped (no fabricated MHz)
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (now - 200, "NEW_CELL", "999:1234"),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        new_cell_evts = [e for e in bundle["evts"] if e["rule"] == "NEW_CELL"]
+        mhzs = sorted(round(e["mhz"], 1) for e in new_cell_evts)
+        self.assertEqual(mhzs, [1930.0, 2110.0])
+
+    def test_contact_api_lte_canonical_and_legacy_keys_and_watch_sync(self):
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        conn = _create_field_db(self.db_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, txt TEXT)")
+        # Recreate watch with (key, ts) matching production schema
+        conn.execute("DROP TABLE watch")
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        now = time.time()
+        for step, rsrp in enumerate((-101, -99, -97, -95)):
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (
+                    now - (4 - step) * 60,
+                    "READY",
+                    json.dumps([
+                        {
+                            "pci": 100,
+                            "earfcn": 600,
+                            "rsrp": rsrp,
+                            "tac": 1234,
+                            "cell_id": 56789,
+                            "mcc": 310,
+                            "mnc": 410,
+                        }
+                    ]),
+                ),
+            )
+        # Seed legacy watch & note on c:100
+        conn.execute("INSERT INTO watch VALUES (?,?)", ("c:100", now - 60))
+        conn.execute("INSERT INTO notes VALUES (?,?)", ("c:100", "legacy note"))
+        conn.commit()
+        conn.close()
+
+        token = "test-lte-contact-token-0123456789abcdef"
+        orig_tok = deck_server.AUTH_TOKEN
+        deck_server.AUTH_TOKEN = token
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            def _get(path):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            def _post(path, body):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{path}",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            for qkey in ("L:100:600", "c:100"):
+                res = _get(f"/api/contact?key={qkey}")
+                self.assertIsNotNone(res["facts"], f"Expected non-null facts for {qkey}")
+                self.assertEqual(res["facts"]["pci"], 100)
+                self.assertEqual(res["facts"]["earfcn"], 600)
+                self.assertAlmostEqual(res["facts"]["mhz"], 1930.0, places=1)
+                self.assertEqual(res["facts"]["rsrp"], -95)
+                self.assertEqual(res["facts"]["tac"], 1234)
+                self.assertEqual(res["facts"]["cell_id"], 56789)
+                self.assertEqual(res["facts"]["mcc"], 310)
+                self.assertEqual(res["facts"]["mnc"], 410)
+                self.assertIsNotNone(res["facts"]["first"])
+                self.assertIsNotNone(res["facts"]["last"])
+                self.assertEqual([pt[1] for pt in res["hist"]], [-101, -99, -97, -95])
+                self.assertGreaterEqual(res["active_days_7d"], 1)
+                self.assertTrue(res["watch"])
+                self.assertEqual(res["note"], "legacy note")
+
+            # Unwatching via canonical L:100:600 must also clear legacy c:100
+            _post("/api/action", {"action": "watch_del", "key": "L:100:600"})
+            self.assertFalse(_get("/api/contact?key=L:100:600")["watch"])
+            self.assertFalse(_get("/api/contact?key=c:100")["watch"])
+
+            # Re-watching via canonical L:100:600 resolves True for both keys
+            _post("/api/action", {"action": "watch_add", "key": "L:100:600"})
+            self.assertTrue(_get("/api/contact?key=L:100:600")["watch"])
+            self.assertTrue(_get("/api/contact?key=c:100")["watch"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.AUTH_TOKEN = orig_tok
 
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
@@ -1034,6 +1203,233 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 page.wait_for_timeout(20)
             page.wait_for_timeout(300)
             self.assertEqual(page.evaluate("window._bfCalls"), 1)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_lte_watch_sync_between_hud_and_spectrum_field_and_drawer(self):
+        now = time.time()
+        watch_list = []
+        watch_actions = []
+        field_payload = {
+            "t0": now - 1440 * 60,
+            "t1": now,
+            "mins": 1440,
+            "keys": [
+                {
+                    "k": "L:100:600",
+                    "kind": "lte",
+                    "mhz": 1930.0,
+                    "label": "PCI 100",
+                    "row": " " * 900 + "." * 540,  # chr(-97 + 143) = '.'
+                },
+                {
+                    "k": "w:aa:bb:cc:dd:ee:01",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "HOME-2G",
+                    "row": " " * 500 + "U" * 940,
+                },
+            ],
+            "evts": [
+                {"t": now - 120, "mhz": 1930.0, "rule": "NEW_CELL"},
+            ],
+            "watch": watch_list,
+        }
+
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(_make_mock_field_prov()),
+                )
+            elif "/api/field" in url:
+                payload = dict(field_payload)
+                payload["watch"] = list(watch_list)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(payload),
+                )
+            elif "/api/meta" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {"watch": list(watch_list), "occ": {}, "presence_1h": 1, "hist_rows": 4}
+                    ),
+                )
+            elif "/api/contact" in url:
+                is_watched = ("L:100:600" in watch_list) or ("c:100" in watch_list)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "key": "L:100:600",
+                            "facts": {
+                                "pci": 100,
+                                "earfcn": 600,
+                                "mhz": 1930.0,
+                                "rsrp": -97,
+                                "tac": 1234,
+                                "cell_id": 56789,
+                                "mcc": 310,
+                                "mnc": 410,
+                                "first": now - 1800,
+                                "last": now - 10,
+                            },
+                            "hist": [
+                                [round(now - 300), -101],
+                                [round(now - 180), -99],
+                                [round(now - 60), -97],
+                            ],
+                            "active_days_7d": 1,
+                            "note": "",
+                            "watch": is_watched,
+                        }
+                    ),
+                )
+            elif "/api/action" in url and route.request.method == "POST":
+                body = json.loads(route.request.post_data or "{}")
+                watch_actions.append(body)
+                act = body.get("action")
+                k = body.get("key")
+                if act == "watch_add" and k:
+                    if k not in watch_list:
+                        watch_list.append(k)
+                elif act == "watch_del" and k:
+                    watch_list[:] = [w for w in watch_list if w not in (k, "c:100", "L:100:600")]
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True}),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        try:
+            page.route("**/api/**", _route_api)
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    if (window.ws) { window.ws.onclose = null; try { window.ws.close(); } catch(e) {} }
+                    window.connect = function(){};
+                    window.poll = function(){};
+                    window.M = {
+                        state: {
+                            lte: 'DIAG_LIVE_VIA_USB',
+                            wifi: 'SCANNING',
+                            lte_cells: [{pci: 100, earfcn: 600, rsrp: -97, t: Date.now()/1000 - 5, src: 'diag'}],
+                            ts: new Date().toISOString()
+                        },
+                        wifi: [{bssid: 'aa:bb:cc:dd:ee:01', ssid: 'HOME-2G', mhz: 2437, chan: 6, rssi: -60, first: Date.now()/1000 - 600, last: Date.now()/1000 - 5}],
+                        watchdog: {alerts: [], rules_active: []}
+                    };
+                    window.WATCH = {};
+                    window.HISTS = {};
+                    window.render();
+                }"""
+            )
+
+            # 1. HUD row for PCI 100 uses canonical data-k="L:100:600"
+            lte_row = page.locator("#cb .row[data-k='L:100:600']")
+            self.assertEqual(lte_row.count(), 1)
+            self.assertEqual(
+                page.evaluate("document.querySelector(\"#cb .row[data-k='L:100:600'] .wk\").style.display"),
+                "none",
+            )
+
+            # 2. Click HUD row -> open drawer -> click WATCH *
+            lte_row.click()
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            dw_text = page.locator("#dwB").inner_text()
+            self.assertIn("100", dw_text)
+            self.assertIn("600", dw_text)
+            self.assertIn("-97 dBm", dw_text)
+            self.assertIn("1 / 7", dw_text)
+
+            page.locator("#dwS").click()
+            page.wait_for_function("document.getElementById('dwS').textContent === 'UNWATCH'")
+            self.assertEqual(watch_actions[-1], {"action": "watch_add", "key": "L:100:600"})
+            self.assertEqual(
+                page.evaluate("document.querySelector(\"#cb .row[data-k='L:100:600'] .wk\").style.display"),
+                "",
+            )
+            page.locator("#dwX").click()
+
+            # 3. Switch to Spectrum Field and verify cyan watch ring + label are drawn for L:100:600
+            page.evaluate("setView('field');")
+            page.wait_for_function("typeof F !== 'undefined' && F !== null && FIMG !== null")
+            page.wait_for_timeout(150)
+
+            ring_drawn = page.evaluate(
+                """() => {
+                    var arcs = [];
+                    var origArc = CanvasRenderingContext2D.prototype.arc;
+                    CanvasRenderingContext2D.prototype.arc = function(x, y, r) {
+                        arcs.push({x: x, y: y, r: r, stroke: this.strokeStyle});
+                        return origArc.apply(this, arguments);
+                    };
+                    try { fieldLoop(); } finally {
+                        CanvasRenderingContext2D.prototype.arc = origArc;
+                    }
+                    var targetX = fX(1930.0);
+                    return arcs.some(function(a) {
+                        return Math.abs(a.x - targetX) < 2 && String(a.stroke).indexOf('45, 204, 211') >= 0;
+                    });
+                }"""
+            )
+            self.assertTrue(ring_drawn, "Expected pulsing cyan watch ring on LTE trace at 1930 MHz")
+
+            # 4. Click LTE trace in Spectrum Field -> drawer opens -> toggle UNWATCH -> HUD badge clears
+            pt = page.evaluate(
+                """() => {
+                    var r = document.getElementById('field').getBoundingClientRect();
+                    return {
+                        x: r.left + fX(1930.0) * (r.width / FW),
+                        y: r.top + fY(1300) * (r.height / FH)
+                    };
+                }"""
+            )
+            page.mouse.click(pt["x"], pt["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            self.assertEqual(page.locator("#dwS").inner_text(), "UNWATCH")
+
+            page.locator("#dwS").click()
+            page.wait_for_function("document.getElementById('dwS').textContent === 'WATCH *'")
+            self.assertEqual(watch_actions[-1], {"action": "watch_del", "key": "L:100:600"})
+            page.locator("#dwX").click()
+            page.evaluate("setView('hud');")
+            self.assertEqual(
+                page.evaluate("document.querySelector(\"#cb .row[data-k='L:100:600'] .wk\").style.display"),
+                "none",
+            )
+
+            # 5. Legacy c:100 in F.watch and WATCH still matches L:100:600 cleanly
+            legacy_match = page.evaluate(
+                """() => {
+                    WATCH = {'c:100': 1};
+                    F.watch = ['c:100'];
+                    render();
+                    var hudVis = document.querySelector(\"#cb .row[data-k='L:100:600'] .wk\").style.display !== 'none';
+                    return {hudVis: hudVis, fieldMatch: isWatchedList('L:100:600', F.watch)};
+                }"""
+            )
+            self.assertTrue(legacy_match["hudVis"])
+            self.assertTrue(legacy_match["fieldMatch"])
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

@@ -254,7 +254,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
                     now - offset,
                     "ABSENT",
                     json.dumps([
-                        {"pci": 101, "earfcn": 5180, "mib": mib_val},
+                        {"pci": 101, "earfcn": 5180, "rsrp": -92, "mib": mib_val},
                         "stray-non-dict",
                         {"not_a_cell": True},
                     ]),
@@ -270,7 +270,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
                     "READY",
                     json.dumps({
                         "sim": "READY",
-                        "cells": [{"pci": 202, "earfcn": 1950}],
+                        "cells": [{"pci": 202, "earfcn": 1950, "rsrp": -85}],
                     }),
                 ),
             )
@@ -282,7 +282,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
                 (
                     now - offset,
                     "READY",
-                    json.dumps({"sim": "READY", "pci": 303, "earfcn": 600}),
+                    json.dumps({"sim": "READY", "pci": 303, "earfcn": 600, "rsrp": -97}),
                 ),
             )
 
