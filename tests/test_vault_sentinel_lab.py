@@ -1,0 +1,648 @@
+"""Unit tests for the isolated vault_sentinel lab spike (deck/lab/vault_sentinel/)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from deck.lab.vault_sentinel import (
+    CURATED_TRACEPOINTS,
+    ENV_OPT_IN,
+    STATE_LIVE_SENTINEL,
+    STATE_LIVE_VAULT_SEALED,
+    STATE_PREFLIGHT_READY,
+    STATE_STANDBY_LOCK_CONTENTION,
+    STATE_STANDBY_NO_DEBUGFS,
+    STATE_STANDBY_NO_HWRNG,
+    STATE_STANDBY_OPT_IN_DISABLED,
+)
+from deck.lab.vault_sentinel.gates import evaluate_all_gates
+from deck.lab.vault_sentinel.io_utils import (
+    acquire_exclusive_lock,
+    append_bounded_jsonl,
+    release_exclusive_lock,
+    write_json_atomic,
+)
+from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
+from deck.lab.vault_sentinel.sentinel import (
+    RollingRateDetector,
+    TracepointSentinel,
+    collect_cpufreq_snapshot,
+    collect_devfreq_snapshot,
+    parse_trace_event_counts,
+)
+from deck.lab.vault_sentinel.vault_ledger import (
+    HwrngUnavailableError,
+    hash_confined_ring_file,
+    read_hwrng_bytes,
+    seal_ring_manifest,
+)
+from deck.lab.vault_sentinel.verify import (
+    run_tamper_detection_check,
+    verify_ledger_and_files,
+)
+
+
+def _create_rfdb_with_segments(
+    rfdb_path: Path,
+    ring_dir: Path,
+    count: int = 5,
+) -> list[tuple[str, Path, str]]:
+    """Create ``count`` real ring files and matching ``ring_manifest`` rows."""
+    ring_dir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(rfdb_path))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ring_manifest"
+            "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+        )
+        created = []
+        base_ts = 1760000000.0
+        for idx in range(1, count + 1):
+            fname = f"seg_{idx:03d}.dlf"
+            payload = f"REAL-RF-RING-SEGMENT-{idx:03d}-PAYLOAD-".encode("ascii") * 64
+            fpath = ring_dir / fname
+            fpath.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            conn.execute(
+                "INSERT OR REPLACE INTO ring_manifest VALUES(?,?,?,?)",
+                (fname, len(payload), digest, base_ts + idx),
+            )
+            created.append((fname, fpath, digest))
+        conn.commit()
+    finally:
+        conn.close()
+    return created
+
+
+def _create_fake_hwrng(path: Path, size: int = 4096) -> Path:
+    """Create a deterministic non-symlink entropy source file for local testing."""
+    data = bytes(((i * 73 + 19) % 256) for i in range(size))
+    path.write_bytes(data)
+    return path
+
+
+def _create_fake_tracing_dir(root: Path) -> Path:
+    """Create a simulated debugfs tracing tree with curated tracepoints."""
+    tracing = root / "tracing"
+    events = tracing / "events"
+    for subsys, ev_names in CURATED_TRACEPOINTS.items():
+        for ev in ev_names:
+            ev_dir = events / subsys / ev
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            (ev_dir / "enable").write_text("0\n", encoding="ascii")
+    (tracing / "trace").write_text("# tracer: nop\n", encoding="ascii")
+    return tracing
+
+
+def _create_fake_sysfs(sys_root: Path) -> Path:
+    """Create simulated cpufreq and devfreq sysfs entries."""
+    cpu0 = sys_root / "devices" / "system" / "cpu" / "cpu0" / "cpufreq"
+    cpu0.mkdir(parents=True, exist_ok=True)
+    (cpu0 / "scaling_cur_freq").write_text("1804800\n", encoding="ascii")
+    (cpu0 / "scaling_governor").write_text("interactive\n", encoding="ascii")
+
+    df = sys_root / "class" / "devfreq" / "1c00000.qcom,kgsl-3d0"
+    df.mkdir(parents=True, exist_ok=True)
+    (df / "cur_freq").write_text("400000000\n", encoding="ascii")
+    (df / "min_freq").write_text("133000000\n", encoding="ascii")
+    (df / "max_freq").write_text("650000000\n", encoding="ascii")
+    (df / "governor").write_text("msm-adreno-tz\n", encoding="ascii")
+    return sys_root
+
+
+class TestVaultSentinelOptInAndGuards(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_sentinel_test_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_opt_in_disabled_exits_zero_with_standby_and_zero_synthetic(self) -> None:
+        code, report = run_probe(out_dir=self.out_dir, env={})
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        self.assertEqual(report["synthetic_records"], 0)
+        self.assertIsNone(report["preflight"])
+        status = json.loads((self.out_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        self.assertEqual(status["synthetic_records"], 0)
+
+    def test_cli_without_opt_in_exits_zero(self) -> None:
+        env = dict(os.environ)
+        env.pop(ENV_OPT_IN, None)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "probe.py"),
+                "--out-dir",
+                str(self.out_dir),
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["state"], STATE_STANDBY_OPT_IN_DISABLED)
+        self.assertEqual(payload["synthetic_records"], 0)
+
+    def test_lock_contention_returns_standby_lock_contention(self) -> None:
+        lock_path = self.out_dir / "vault_sentinel.lock"
+        fd = acquire_exclusive_lock(lock_path)
+        self.assertIsNotNone(fd)
+        try:
+            code, report = run_probe(
+                out_dir=self.out_dir,
+                env={ENV_OPT_IN: "1"},
+                lock_path=lock_path,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], STATE_STANDBY_LOCK_CONTENTION)
+            self.assertEqual(report["synthetic_records"], 0)
+        finally:
+            release_exclusive_lock(fd)
+
+    def test_preflight_degrades_cleanly_when_interfaces_absent(self) -> None:
+        pre = run_capability_preflight(
+            hwrng_path=self.root / "no_hwrng",
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=self.root / "no_rf.db",
+            ring_dirs=(self.root / "no_ring",),
+            sys_root=self.root / "no_sys",
+        )
+        self.assertEqual(pre["hwrng"]["state"], STATE_STANDBY_NO_HWRNG)
+        self.assertFalse(pre["hwrng"]["live_read_ok"])
+        self.assertEqual(pre["debugfs"]["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertFalse(pre["ring_manifest"]["accessible"])
+        self.assertEqual(pre["synthetic_records"], 0)
+
+    def test_preflight_ready_when_all_interfaces_available(self) -> None:
+        hwrng = _create_fake_hwrng(self.root / "hwrng")
+        tracing = _create_fake_tracing_dir(self.root)
+        sys_root = _create_fake_sysfs(self.root / "sys")
+        ring_dir = self.root / "ring"
+        rfdb = self.root / "rf.db"
+        _create_rfdb_with_segments(rfdb, ring_dir, count=2)
+        mounts = self.root / "mounts"
+        mounts.write_text(
+            "debugfs /sys/kernel/debug debugfs rw,relatime 0 0\n",
+            encoding="ascii",
+        )
+
+        pre = run_capability_preflight(
+            hwrng_path=hwrng,
+            tracing_dir=tracing,
+            proc_mounts_path=mounts,
+            rfdb_path=rfdb,
+            ring_dirs=(ring_dir,),
+            sys_root=sys_root,
+        )
+        self.assertEqual(pre["state"], STATE_PREFLIGHT_READY)
+        self.assertTrue(pre["hwrng"]["live_read_ok"])
+        self.assertEqual(pre["debugfs"]["state"], "DEBUGFS_READY")
+        self.assertTrue(pre["debugfs"]["mounts"]["debugfs_mounted"])
+        self.assertTrue(pre["ring_manifest"]["accessible"])
+        self.assertEqual(pre["ring_manifest"]["ring_manifest_rows"], 2)
+        self.assertTrue(pre["cpufreq"]["available"])
+        self.assertTrue(pre["devfreq"]["available"])
+
+
+class TestSignedVaultLedgerAndVerification(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_ledger_test_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.ring_dir = self.root / "ring"
+        self.rfdb = self.root / "rf.db"
+        self.hwrng = _create_fake_hwrng(self.root / "hwrng")
+        self.segments = _create_rfdb_with_segments(self.rfdb, self.ring_dir, count=5)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_seal_five_segments_and_verify_offline(self) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 5)
+        self.assertEqual(res["total_sealed"], 5)
+        self.assertEqual(res["synthetic_records"], 0)
+
+        # Key file must be owner-only (0o600)
+        key_mode = os.stat(self.out_dir / "vault_key.json").st_mode & 0o777
+        self.assertEqual(key_mode, 0o600)
+
+        # Idempotent re-seal adds 0 duplicates
+        res2 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res2["sealed_new"], 0)
+        self.assertEqual(res2["total_sealed"], 5)
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["errors"], [])
+
+    def test_one_byte_ring_file_tamper_fails_immediately(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        # Flip 1 byte in segment 3
+        _fname, fpath, _digest = self.segments[2]
+        raw = bytearray(fpath.read_bytes())
+        raw[10] ^= 0x01
+        fpath.write_bytes(bytes(raw))
+
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("file_sha_mismatch", errs)
+
+    def test_one_byte_ledger_row_tamper_fails_immediately(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        row2 = json.loads(lines[1])
+        # Flip 1 hex char in hwrng_nonce
+        n = row2["hwrng_nonce"]
+        row2["hwrng_nonce"] = ("a" if n[0] != "a" else "b") + n[1:]
+        lines[1] = json.dumps(row2, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("chain_hash_mismatch", errs)
+        self.assertIn("signature_mismatch", errs)
+
+    def test_non_destructive_tamper_self_check_passes(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        report = run_tamper_detection_check(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+            out_dir=self.out_dir,
+        )
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"])
+        self.assertTrue(report["ledger_tamper_detected"])
+        # Confirm original archive is still intact
+        ver = verify_ledger_and_files(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"])
+
+    def test_missing_hwrng_returns_standby_zero_synthetic(self) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.root / "missing_hwrng",
+        )
+        self.assertEqual(res["state"], STATE_STANDBY_NO_HWRNG)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((self.out_dir / "vault_key.json").exists())
+        self.assertFalse((self.out_dir / "vault_ledger.jsonl").exists())
+
+    def test_hwrng_rejects_symlink_and_short_eof(self) -> None:
+        link = self.root / "hwrng_link"
+        os.symlink(self.hwrng, link)
+        with self.assertRaises(HwrngUnavailableError):
+            read_hwrng_bytes(link, nbytes=16)
+
+        short = self.root / "short_hwrng"
+        short.write_bytes(b"\x01\x02")
+        with self.assertRaises(HwrngUnavailableError):
+            read_hwrng_bytes(short, nbytes=16)
+
+    def test_path_confinement_rejects_traversal_symlinks_dirs_and_oversized(
+        self,
+    ) -> None:
+        canary = self.root / "canary.txt"
+        canary.write_bytes(b"SECRET-CANARY")
+        escape_link = self.ring_dir / "escape.dlf"
+        os.symlink(canary, escape_link)
+        internal_link = self.ring_dir / "internal.dlf"
+        os.symlink(self.segments[0][1], internal_link)
+        subdir = self.ring_dir / "subdir"
+        subdir.mkdir()
+
+        for bad in (
+            "../canary.txt",
+            str(canary),
+            "sub/seg.dlf",
+            "seg\x00.dlf",
+            "",
+            ".",
+            "..",
+        ):
+            res = hash_confined_ring_file(bad, ring_dirs=(self.ring_dir,))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["err"], "invalid_name")
+
+        for link_name in ("escape.dlf", "internal.dlf"):
+            res = hash_confined_ring_file(link_name, ring_dirs=(self.ring_dir,))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["err"], "invalid_path")
+
+        res_dir = hash_confined_ring_file("subdir", ring_dirs=(self.ring_dir,))
+        self.assertFalse(res_dir["ok"])
+
+        res_big = hash_confined_ring_file(
+            self.segments[0][0],
+            ring_dirs=(self.ring_dir,),
+            max_bytes=16,
+        )
+        self.assertFalse(res_big["ok"])
+        self.assertEqual(res_big["err"], "too_large")
+
+
+class TestTracepointSentinelAndRotation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_sentinel_tp_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.tracing = _create_fake_tracing_dir(self.root)
+        self.sys_root = _create_fake_sysfs(self.root / "sys")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_missing_debugfs_degrades_to_standby_no_debugfs(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.root / "missing_tracing",
+            sys_root=self.sys_root,
+        )
+        report = sentinel.run(duration_seconds=0.1, install_signals=False)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["synthetic_records"], 0)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+
+    def test_sentinel_detects_anomaly_captures_freq_and_tears_down_cleanly(
+        self,
+    ) -> None:
+        trace_file = self.tracing / "trace"
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=2,
+            z_threshold=2.0,
+            min_anomaly_rate_hz=10.0,
+        )
+        # Prime baseline with low normal rates
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        # Inject a burst of irq_handler_entry events into simulated trace buffer
+        burst = (
+            "\n".join(
+                f"  kworker/0:1-12 [000] d.h1 100.000{i:03d}: irq_handler_entry: irq=42 name=msm_smd"
+                for i in range(40)
+            )
+            + "\n"
+        )
+        trace_file.write_text(burst, encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            detector=detector,
+        )
+        report = sentinel.run(duration_seconds=0.12, install_signals=False)
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertGreaterEqual(report["anomalies_detected"], 1)
+        self.assertEqual(report["synthetic_records"], 0)
+
+        # Verify every curated enable file was restored to "0"
+        for subsys, ev_names in CURATED_TRACEPOINTS.items():
+            for ev in ev_names:
+                val = (
+                    (self.tracing / "events" / subsys / ev / "enable")
+                    .read_text(encoding="ascii")
+                    .strip()
+                )
+                self.assertEqual(val, "0", f"{subsys}/{ev} still enabled!")
+
+        # Verify anomaly record includes cpufreq and devfreq snapshots
+        anomalies = [
+            json.loads(line)
+            for line in (self.out_dir / "anomalies.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertGreaterEqual(len(anomalies), 1)
+        self.assertEqual(anomalies[0]["anomaly"]["event"], "irq_handler_entry")
+        self.assertTrue(anomalies[0]["cpufreq"]["available"])
+        self.assertTrue(anomalies[0]["devfreq"]["available"])
+
+    def test_sigterm_triggers_clean_tracepoint_teardown(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+        )
+
+        def _send_sigterm() -> None:
+            time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        t = threading.Thread(target=_send_sigterm, daemon=True)
+        t.start()
+        report = sentinel.run(duration_seconds=5.0, install_signals=True)
+        t.join(timeout=2.0)
+
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertLess(report["elapsed_sec"], 2.0)
+        for subsys, ev_names in CURATED_TRACEPOINTS.items():
+            for ev in ev_names:
+                val = (
+                    (self.tracing / "events" / subsys / ev / "enable")
+                    .read_text(encoding="ascii")
+                    .strip()
+                )
+                self.assertEqual(val, "0")
+
+    def test_oldest_first_rotation_respects_cap_and_preserves_protected_files(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        ledger = self.out_dir / "vault_ledger.jsonl"
+        ledger.write_text('{"protected":true}\n', encoding="utf-8")
+
+        anom = self.out_dir / "anomalies.jsonl"
+        for i in range(40):
+            append_bounded_jsonl(
+                anom,
+                {"idx": i, "payload": "X" * 120},
+                max_file_bytes=400,
+                max_dir_bytes=1200,
+            )
+
+        self.assertTrue(ledger.is_file())
+        self.assertEqual(ledger.read_text(encoding="utf-8"), '{"protected":true}\n')
+        rot_total = sum(
+            p.stat().st_size
+            for p in self.out_dir.iterdir()
+            if p.is_file() and p.name != "vault_ledger.jsonl"
+        )
+        self.assertLessEqual(rot_total, 1200)
+
+    def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
+        sample = (
+            "# comment line\n"
+            "  swapper/0-0 [000] d..1 1.001: sched_switch: prev=a next=b\n"
+            "  swapper/0-0 [000] d..1 1.002: sched_switch: prev=b next=c\n"
+            "  kworker-7 [001] d..1 1.003: cpu_frequency: state=1804800 cpu_id=0\n"
+            "  kworker-7 [001] d..1 1.004: unrelated_event: foo=1\n"
+        )
+        counts = parse_trace_event_counts(
+            sample, ("sched_switch", "cpu_frequency", "netif_rx")
+        )
+        self.assertEqual(counts, {"sched_switch": 2, "cpu_frequency": 1, "netif_rx": 0})
+        self.assertTrue(collect_cpufreq_snapshot(self.sys_root)["available"])
+        self.assertTrue(collect_devfreq_snapshot(self.sys_root)["available"])
+
+
+class TestGraduationGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="vault_gates_test_")
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.ring_dir = self.root / "ring"
+        self.rfdb = self.root / "rf.db"
+        self.hwrng = _create_fake_hwrng(self.root / "hwrng")
+        _create_rfdb_with_segments(self.rfdb, self.ring_dir, count=5)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_gates_pending_when_empty(self) -> None:
+        res = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res["graduation_ready"])
+        self.assertEqual(res["gates"][0]["status"], "PENDING")
+        self.assertEqual(res["gates"][1]["status"], "PENDING")
+        self.assertEqual(res["gates"][2]["status"], "PENDING")
+        self.assertEqual(res["gates"][3]["status"], "BLOCKED")
+
+    def test_gates_pass_when_all_criteria_met_and_fail_on_budget_violation(
+        self,
+    ) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        run_tamper_detection_check(
+            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+            out_dir=self.out_dir,
+        )
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        write_json_atomic(
+            self.out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "lab_cpu_pct": 0.45,
+                "peak_total_rss_mb": 198.2,
+                "enabled_after_teardown": 0,
+                "new_oom_events": [],
+            },
+        )
+
+        res = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertTrue(res["graduation_ready"], res)
+        self.assertEqual(res["gates"][3]["status"], "READY")
+
+        # Violating CPU budget (>= 2%) or leaving tracepoint enabled must FAIL Gate 2
+        write_json_atomic(
+            self.out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "lab_cpu_pct": 2.4,
+                "peak_total_rss_mb": 198.2,
+                "enabled_after_teardown": 1,
+                "new_oom_events": [],
+            },
+        )
+        res_fail = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res_fail["graduation_ready"])
+        self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
+        self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
+
+
+if __name__ == "__main__":
+    unittest.main()

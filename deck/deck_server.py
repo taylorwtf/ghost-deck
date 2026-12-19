@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, errno, glob, hashlib, hmac, html, ipaddress, json, logging, os, re, secrets, select, stat, subprocess, threading, time
+import base64, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, stat, subprocess, threading, time
 from db import ro_db, rw_db
 from collections import deque
 from http.cookies import SimpleCookie
@@ -1356,6 +1356,9 @@ _S2_CACHE = {
     "key": None,
     "payload_bytes": None,
     "content_hash": None,
+    "generation": 0,
+    "inflight": {},
+    "refreshing": {},
 }
 
 
@@ -1365,32 +1368,144 @@ def invalidate_s2_cache():
         _S2_CACHE["key"] = None
         _S2_CACHE["payload_bytes"] = None
         _S2_CACHE["content_hash"] = None
+        _S2_CACHE["generation"] += 1
+        _S2_CACHE["inflight"].clear()
+        _S2_CACHE["refreshing"].clear()
+
+
+def _format_json_ts(ts_val):
+    if ts_val is None:
+        return b"null"
+    if isinstance(ts_val, bool):
+        return b"true" if ts_val else b"false"
+    if isinstance(ts_val, int):
+        return str(ts_val).encode("ascii")
+    if isinstance(ts_val, float):
+        if math.isfinite(ts_val):
+            return repr(ts_val).encode("ascii")
+        if math.isnan(ts_val):
+            return b"NaN"
+        return b"Infinity" if ts_val > 0 else b"-Infinity"
+    return json.encoder.encode_basestring(str(ts_val)).encode("utf-8")
+
+
+def _serialize_s2_bundle(bundle):
+    has_ts = "ts" in bundle
+    stable = {k: v for k, v in bundle.items() if k != "ts"} if has_ts else bundle
+    stable_bytes = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    content_hash = hashlib.sha256(stable_bytes).hexdigest()
+    if not has_ts:
+        return stable_bytes, content_hash
+    ts_bytes = _format_json_ts(bundle["ts"])
+    if stable_bytes == b"{}":
+        payload_bytes = b'{"ts":' + ts_bytes + b"}"
+    else:
+        payload_bytes = b'{"ts":' + ts_bytes + b"," + stable_bytes[1:]
+    return payload_bytes, content_hash
 
 
 def _s2_content_hash(bundle):
-    stable = {k: v for k, v in bundle.items() if k != "ts"}
-    raw = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    _, content_hash = _serialize_s2_bundle(bundle)
+    return content_hash
+
+
+def _build_s2_snapshot():
+    return _serialize_s2_bundle(s2_bundle())
+
+
+def _refresh_s2_snapshot_bg(cache_key, gen, token):
+    try:
+        payload_bytes, content_hash = _build_s2_snapshot()
+    except Exception:
+        LOGGER.exception("Background s2_bundle refresh failed")
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["refreshing"].get(cache_key) is token:
+                del _S2_CACHE["refreshing"][cache_key]
+        return
+    with _S2_CACHE_LOCK:
+        if _S2_CACHE["refreshing"].get(cache_key) is token:
+            del _S2_CACHE["refreshing"][cache_key]
+        if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING) == cache_key:
+            _S2_CACHE["built_at"] = time.monotonic()
+            _S2_CACHE["key"] = cache_key
+            _S2_CACHE["payload_bytes"] = payload_bytes
+            _S2_CACHE["content_hash"] = content_hash
 
 
 def get_s2_snapshot():
     cache_key = (RFDB, SENT, RING_DIR, USB_RING)
+    flight = None
+    is_leader = False
+    stale_snapshot = None
+    refresh_args = None
+
     with _S2_CACHE_LOCK:
         now_mono = time.monotonic()
-        if (
-            _S2_CACHE["payload_bytes"] is not None
-            and _S2_CACHE["key"] == cache_key
-            and (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL
-        ):
-            return _S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"]
-        bundle = s2_bundle()
-        payload_bytes = json.dumps(bundle).encode("utf-8")
-        content_hash = _s2_content_hash(bundle)
-        _S2_CACHE["built_at"] = time.monotonic()
-        _S2_CACHE["key"] = cache_key
-        _S2_CACHE["payload_bytes"] = payload_bytes
-        _S2_CACHE["content_hash"] = content_hash
-        return payload_bytes, content_hash
+        if _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key:
+            stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
+            if (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL:
+                return stale_snapshot
+            if cache_key not in _S2_CACHE["refreshing"]:
+                token = object()
+                _S2_CACHE["refreshing"][cache_key] = token
+                refresh_args = (cache_key, _S2_CACHE["generation"], token)
+        else:
+            flight = _S2_CACHE["inflight"].get(cache_key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": _S2_CACHE["generation"],
+                    "result": None,
+                    "error": None,
+                }
+                _S2_CACHE["inflight"][cache_key] = flight
+                is_leader = True
+
+    if stale_snapshot is not None:
+        if refresh_args is not None:
+            try:
+                t = threading.Thread(
+                    target=_refresh_s2_snapshot_bg,
+                    args=refresh_args,
+                    daemon=True,
+                    name="s2-snapshot-refresh",
+                )
+                t.start()
+            except Exception:
+                with _S2_CACHE_LOCK:
+                    if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                        del _S2_CACHE["refreshing"][cache_key]
+        return stale_snapshot
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        result = _build_s2_snapshot()
+        flight["result"] = result
+        with _S2_CACHE_LOCK:
+            if (
+                _S2_CACHE["generation"] == flight["generation"]
+                and (RFDB, SENT, RING_DIR, USB_RING) == cache_key
+            ):
+                _S2_CACHE["built_at"] = time.monotonic()
+                _S2_CACHE["key"] = cache_key
+                _S2_CACHE["payload_bytes"] = result[0]
+                _S2_CACHE["content_hash"] = result[1]
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        return result
+    except BaseException as exc:
+        flight["error"] = exc
+        with _S2_CACHE_LOCK:
+            if _S2_CACHE["inflight"].get(cache_key) is flight:
+                del _S2_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
 
 def csv_export(table):
     try:
