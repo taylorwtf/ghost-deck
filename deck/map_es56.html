@@ -47,6 +47,8 @@ if (!Array.prototype.flatMap) {
 }
 /* point the core's REST at the deck's HA proxy; WS falls back to polling */
 (function () {
+  var curScript = document.currentScript;
+  var scriptNonce = curScript ? (curScript.nonce || (curScript.getAttribute && curScript.getAttribute("nonce")) || "") : "";
   function getDeckToken() {
     var m = document.querySelector('meta[name="deck-token"]');
     if (m && m.getAttribute("content")) return m.getAttribute("content");
@@ -235,6 +237,7 @@ if (!Array.prototype.flatMap) {
     .then(function (t) {
       if (t === null) return;
       var s = document.createElement("script");
+      if (scriptNonce && s.setAttribute) { s.setAttribute("nonce", scriptNonce); }
       s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
       document.body.appendChild(s);
     })

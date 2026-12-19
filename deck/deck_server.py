@@ -278,6 +278,39 @@ def verify_auth_token(candidate):
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
+_INLINE_SCRIPT_TAG_RE = re.compile(
+    rb"<script(?![^>]*\bsrc\s*=)(?![^>]*\bnonce\s*=)(\s[^>]*)?>",
+    re.IGNORECASE,
+)
+
+
+def _inject_script_nonce(raw_html, nonce):
+    if not nonce:
+        return raw_html
+    nonce_bytes = html.escape(nonce, quote=True).encode("ascii")
+
+    def _repl(match):
+        attrs = match.group(1) or b""
+        return b'<script nonce="' + nonce_bytes + b'"' + attrs + b">"
+
+    return _INLINE_SCRIPT_TAG_RE.sub(_repl, raw_html)
+
+
+def _build_html_csp(nonce):
+    return (
+        "default-src 'self'; "
+        f"script-src 'self' 'nonce-{nonce}'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self' ws: wss:; "
+        "img-src 'self' data: blob:; "
+        "media-src 'self'; "
+        "font-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'self'"
+    )
+
+
 def _inject_deck_token_meta(raw_html, token):
     if not token:
         return raw_html
@@ -1040,9 +1073,11 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     except OSError as e:
         if e.errno == errno.ELOOP:
             return {"ok": False, "err": "not whitelisted"}
-        return {"ok": False, "err": str(e)}
-    except Exception as e:
-        return {"ok": False, "err": str(e)}
+        LOGGER.exception("Failed to read allowed state file %s", requested_file)
+        return {"ok": False, "err": "file read failed"}
+    except Exception:
+        LOGGER.exception("Unexpected error reading allowed state file %s", requested_file)
+        return {"ok": False, "err": "internal server error"}
     finally:
         if fd is not None:
             try:
@@ -1114,8 +1149,9 @@ def do_action(p, auth_token=None):
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("Action baseline failed")
+            return {"ok": False, "err": "internal server error"}
     if a == "decode":
         try:
             out = subprocess.run(
@@ -1123,8 +1159,9 @@ def do_action(p, auth_token=None):
                 capture_output=True, text=True, timeout=300)
             evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
             return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("Action decode failed")
+            return {"ok": False, "err": "internal server error"}
     if a == "export":
         try:
             import hashlib, csv as _csv
@@ -1158,8 +1195,9 @@ def do_action(p, auth_token=None):
                         with open(fp, "rb") as fh:
                             digest = hashlib.sha256(fh.read()).hexdigest()[:32]
                         man[t] = [len(rows), digest]
-                    except Exception as te:
-                        errors[t] = str(te)
+                    except Exception:
+                        LOGGER.exception("Export failed for table %s", t)
+                        errors[t] = "export failed"
             man_path = os.path.join(d, "manifest.json")
             tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
             try:
@@ -1179,9 +1217,10 @@ def do_action(p, auth_token=None):
             if not man:
                 return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
             return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
-        except Exception as e:
-            evt("EXPORT", ("export failed: %s" % e)[:200])
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("Action export failed")
+            evt("EXPORT", "export failed")
+            return {"ok": False, "err": "internal server error"}
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
@@ -1195,8 +1234,9 @@ def do_action(p, auth_token=None):
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
                 return {"ok": True, "updated": True}
             return {"ok": True, "updated": False}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("Action persist_decode failed")
+            return {"ok": False, "err": "internal server error"}
     if a == "selfpull":
         import urllib.request
         out = []
@@ -1208,8 +1248,9 @@ def do_action(p, auth_token=None):
                     "http://127.0.0.1:8099/" + name, timeout=20).read()
                 open("/root/deck/" + name, "wb").write(d)
                 out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
+            except Exception:
+                LOGGER.exception("Action selfpull failed for %s", name)
+                out.append([name, "upstream error"])
         evt("CTRL", "selfpull: " + str(out)[:180])
         return {"ok": True, "pulled": out}
     if a == "readf":
@@ -1335,9 +1376,9 @@ def s2_bundle():
     try:
         with open("/data/adb/edge-core/phy_rssi.json") as fh:
             b["phy"] = json.load(fh)
-    except Exception as e:
+    except Exception:
         b["phy"] = None
-        b["phy_err"] = repr(e)
+        b["phy_err"] = "unavailable"
     try:
         with open("/data/adb/edge-core/mib_obs.json") as fh:
             b["mib"] = json.load(fh)
@@ -1561,8 +1602,9 @@ def csv_export(table):
             for r in cur:
                 lines.append(",".join(str(x).replace(",", ";") for x in r))
             return "\n".join(lines)
-    except Exception as e:
-        return "# export unavailable: %s" % e
+    except Exception:
+        LOGGER.exception("CSV export failed for table %s", table)
+        return "# export unavailable"
 
 def geojson_export():
     try:
@@ -1573,8 +1615,9 @@ def geojson_export():
                               "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
             return json.dumps({"type": "FeatureCollection", "features": feats,
                                "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
-    except Exception as e:
-        return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+    except Exception:
+        LOGGER.exception("GeoJSON export failed")
+        return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": "export unavailable"}})
 
 
 
@@ -1949,8 +1992,9 @@ class H(BaseHTTPRequestHandler):
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
-        except Exception as e:
-            self._send(502, json.dumps({"ok": False, "err": str(e)}))
+        except Exception:
+            LOGGER.exception("HA proxy upstream error on %s", self.path)
+            self._send(502, json.dumps({"ok": False, "err": "upstream error"}))
     def log_message(self, *a): pass
     def _ws(self):
         if not self._check_origin_and_host():
@@ -2009,6 +2053,9 @@ class H(BaseHTTPRequestHandler):
         has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
         if not has_cc:
             self.send_header("Cache-Control", "no-store")
+        has_rp = bool(extra_headers) and any(k.lower() == "referrer-policy" for k in extra_headers)
+        if not has_rp:
+            self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         if extra_headers:
@@ -2035,6 +2082,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(304)
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
+            self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.end_headers()
             return
@@ -2055,6 +2103,7 @@ class H(BaseHTTPRequestHandler):
         length = max(0, end - start + 1)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
+        self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('ETag', etag)
         self.send_header('Accept-Ranges', 'bytes')
@@ -2160,8 +2209,9 @@ class H(BaseHTTPRequestHandler):
                 res = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
-        except Exception as e:
-            return {'ok': False, 'err': f'xAI request failed: {e}'}
+        except Exception:
+            LOGGER.exception("xAI image generation request failed")
+            return {'ok': False, 'err': 'upstream error'}
         data_list = res.get('data') or []
         if not data_list:
             return {'ok': False, 'err': 'empty image response from xAI'}
@@ -2218,8 +2268,11 @@ class H(BaseHTTPRequestHandler):
             pass
         if path_only in ("/", "/index.html"):
             try:
-                body = open(f"{DECK_DIR}/index.html", "rb").read()
-                extra = {}
+                with open(f"{DECK_DIR}/index.html", "rb") as fh:
+                    body = fh.read()
+                nonce = secrets.token_urlsafe(16)
+                body = _inject_script_nonce(body, nonce)
+                extra = {"Content-Security-Policy": _build_html_csp(nonce)}
                 tok = self._extract_auth_token(allow_query_token=False)
                 if not tok and self._client_is_loopback():
                     tok = get_active_auth_token()
@@ -2227,7 +2280,9 @@ class H(BaseHTTPRequestHandler):
                     body = _inject_deck_token_meta(body, tok)
                     extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
                 self._send(200, body, "text/html", extra_headers=extra)
-            except Exception: self._send(500, b"index.html missing")
+            except Exception:
+                LOGGER.exception("Failed to serve %s", path_only)
+                self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
         elif path_only.startswith('/assets/'):
@@ -2241,6 +2296,7 @@ class H(BaseHTTPRequestHandler):
                 return
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
             if authed_tok:
                 self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
             self.send_header("Location", HA_MAP_PATH)
@@ -2369,20 +2425,29 @@ class H(BaseHTTPRequestHandler):
             if path_only == "/map/apartment-map.js":
                 import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
+                    with open(MAP_CORE, "rb") as fh:
+                        self._send(200, fh.read(), "text/javascript")
                 except Exception:
                     try:
                         with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
                             self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    except Exception:
+                        LOGGER.exception("Failed to fetch /map/apartment-map.js from upstream")
+                        self._send(502, json.dumps({"ok": False, "err": "upstream error"}))
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as fh:
+                        body = fh.read()
+                    nonce = secrets.token_urlsafe(16)
+                    body = _inject_script_nonce(body, nonce)
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {"Content-Security-Policy": _build_html_csp(nonce)}
+                    if authed_tok:
+                        extra["Set-Cookie"] = f"deck_token={authed_tok}; Path=/; SameSite=Strict"
                     self._send(200, body, "text/html", extra_headers=extra)
-                except Exception: self._send(500, b"map_es56.html missing")
+                except Exception:
+                    LOGGER.exception("Failed to serve %s", path_only)
+                    self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
@@ -2479,19 +2544,33 @@ class H(BaseHTTPRequestHandler):
                 cur['source'] = src
                 _write_op_active(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
-            except Exception as e:
+            except json.JSONDecodeError:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid JSON payload'}))
+            except ValueError as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                    return
                 self._send(200, json.dumps(self._op_generate(p)))
-            except Exception as e:
-                self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            except json.JSONDecodeError:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid JSON payload'}))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         if path_only == '/api/ack':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                    return
                 aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
                 d = acks_get()
                 d[aid] = st
@@ -2499,8 +2578,11 @@ class H(BaseHTTPRequestHandler):
                 with open(tmp, 'w') as af: af.write(json.dumps(d))
                 os.replace(tmp, ACKS_FILE)
                 self._send(200, json.dumps({'ok': True, 'acks': d}))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except json.JSONDecodeError:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid JSON payload'}))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         if path_only == '/api/verify':
             try:
@@ -2517,11 +2599,17 @@ class H(BaseHTTPRequestHandler):
                 else:
                     status = 200
                 self._send(status, json.dumps(res))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except json.JSONDecodeError:
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid JSON payload'}))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         try:
             p = json.loads(self.rfile.read(n))
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({"ok": False, "err": "invalid payload"}))
+                return
             res = do_action(p, auth_token=authed_tok)
             try:
                 with open(ACTLOG_JSONL, "a") as af:
@@ -2532,8 +2620,13 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+        except json.JSONDecodeError:
+            self._send(400, json.dumps({"ok": False, "err": "invalid JSON payload"}))
+        except ValueError:
+            self._send(400, json.dumps({"ok": False, "err": "invalid request"}))
+        except Exception:
+            LOGGER.exception("API error on %s", path_only)
+            self._send(500, json.dumps({"ok": False, "err": "internal server error"}))
 
 LAST_KIOSK_TS = [0.0]
 
