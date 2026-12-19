@@ -121,6 +121,7 @@ class TestRfCollectorLtePoll(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_collector_lte_poll_")
+        os.chmod(self.tmpdir, 0o700)
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self.side_path = os.path.join(self.tmpdir, "rf_state.json")
         self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
@@ -147,15 +148,38 @@ class TestRfCollectorLtePoll(unittest.TestCase):
     def _write_sidecar(self, obj):
         with open(self.side_path, "w") as f:
             json.dump(obj, f)
+        os.chmod(self.side_path, 0o600)
 
-    def test_dict_with_cells_list_stores_canonical_json_list(self):
+    def test_normalize_sidecar_cells_helper_shapes(self):
+        self.assertEqual(
+            rf_collector._normalize_sidecar_cells({
+                "sim": "READY",
+                "cells": [
+                    {"pci": 101, "earfcn": 5180},
+                    "bad-entry",
+                    {"non_cell": True},
+                    {"pci": 202, "earfcn": 1950},
+                ],
+            }),
+            [{"pci": 101, "earfcn": 5180}, {"pci": 202, "earfcn": 1950}],
+        )
+        single = {"sim": "ABSENT", "pci": 303, "earfcn": 5230}
+        self.assertEqual(rf_collector._normalize_sidecar_cells(single), [single])
+        self.assertEqual(
+            rf_collector._normalize_sidecar_cells([
+                {"pci": 404, "earfcn": 600},
+                "junk",
+                {"pci": 0, "earfcn": 5180},
+            ]),
+            [{"pci": 404, "earfcn": 600}, {"pci": 0, "earfcn": 5180}],
+        )
+
+    def test_valid_trusted_sidecar_stores_canonical_json_list(self):
         self._write_sidecar({
             "sim": "READY",
             "cells": [
                 {"pci": 101, "earfcn": 5180},
-                "bad-entry",
-                {"non_cell": True},
-                {"pci": 202, "earfcn": 1950},
+                {"pci": 0, "earfcn": 1950},
             ],
         })
         st = {}
@@ -169,30 +193,7 @@ class TestRfCollectorLtePoll(unittest.TestCase):
         self.assertIsInstance(decoded, list)
         self.assertEqual(
             decoded,
-            [{"pci": 101, "earfcn": 5180}, {"pci": 202, "earfcn": 1950}],
-        )
-
-    def test_single_cell_dict_stores_single_element_json_list(self):
-        cell = {"sim": "ABSENT", "pci": 303, "earfcn": 5230}
-        self._write_sidecar(cell)
-        rf_collector.lte_poll(self.db, {})
-
-        rows = self.db.execute("SELECT sim, data FROM cells").fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "ABSENT")
-        self.assertEqual(json.loads(rows[0][1]), [cell])
-
-    def test_top_level_list_stores_json_list_with_default_sim(self):
-        cells = [{"pci": 404, "earfcn": 600}, "junk", {"pci": 0, "earfcn": 5180}]
-        self._write_sidecar(cells)
-        rf_collector.lte_poll(self.db, {})
-
-        rows = self.db.execute("SELECT sim, data FROM cells").fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "?")
-        self.assertEqual(
-            json.loads(rows[0][1]),
-            [{"pci": 404, "earfcn": 600}, {"pci": 0, "earfcn": 5180}],
+            [{"pci": 101, "earfcn": 5180}, {"pci": 0, "earfcn": 1950}],
         )
 
     def test_skips_insert_when_no_valid_cells_exist(self):
@@ -200,6 +201,7 @@ class TestRfCollectorLtePoll(unittest.TestCase):
             {"sim": "ABSENT", "gnss": {"lat": 37.7, "lon": -122.4}},
             {"sim": "ABSENT", "cells": []},
             {"sim": "ABSENT", "cells": ["bad", 42, {}, {"foo": "bar"}]},
+            {"sim": "ABSENT", "pci": 303, "earfcn": 5230},
             [],
             ["not", "cells", {}],
         ]
@@ -210,6 +212,7 @@ class TestRfCollectorLtePoll(unittest.TestCase):
         # Also test malformed JSON in sidecar
         with open(self.side_path, "w") as f:
             f.write("{broken json")
+        os.chmod(self.side_path, 0o600)
         rf_collector.lte_poll(self.db, {})
 
         count = self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0]
@@ -221,6 +224,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
 
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="deck_cells_loopback_")
+        os.chmod(self.tmpdir, 0o700)
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self.side_path = os.path.join(self.tmpdir, "rf_state.json")
         self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
@@ -307,9 +311,10 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
         # 6) Also ingest a fresh sidecar payload via rf_collector.lte_poll()
         with open(self.side_path, "w") as f:
             json.dump(
-                {"sim": "SIDECAR_SIM", "cells": [{"pci": 404, "earfcn": 5230}]},
+                {"sim": "NOT_READY", "cells": [{"pci": 404, "earfcn": 5230}]},
                 f,
             )
+        os.chmod(self.side_path, 0o600)
         rf_collector.lte_poll(self.conn, {})
 
         # Start loopback HTTP server
@@ -356,7 +361,7 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
         status, data = self._get_json("/api/lte_truth")
         self.assertEqual(status, 200)
         self.assertEqual(data["hours"], 24)
-        self.assertEqual(data["sim"], "SIDECAR_SIM")
+        self.assertEqual(data["sim"], "NOT_READY")
         self.assertIsNotNone(data["sim_ts"])
         self.assertEqual(data["mib"], {"bw": 20, "phich": "normal"})
         self.assertIsNotNone(data["mib_ts"])
