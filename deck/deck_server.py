@@ -637,7 +637,7 @@ _ACTLOG_TAILER = _JsonlTailer(_actlog_reset, _actlog_line)
 def alerts_count():
     return _ALERTS_TAILER.sync(
         ALERTS_JSONL,
-        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else -1,
+        lambda exists, _ver: _ALERTS_STATE["line_count"] if exists else 0,
     )
 
 
@@ -822,7 +822,7 @@ def estate():
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
     d["daemons_total"] = len(DAEMON_NAMES)
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
-    except Exception: d["rfdb_bytes"] = -1
+    except Exception: d["rfdb_bytes"] = 0
     try:
         st = os.statvfs("/data")
         d["data_free_mb"] = (st.f_bavail * st.f_frsize) // 1048576

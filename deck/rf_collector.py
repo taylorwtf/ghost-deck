@@ -2,7 +2,7 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
@@ -21,7 +21,7 @@ def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = deck_config.WIFI_SOCKETS_DIR.encode()
+        src = b"/data/vendor/wifi/wpa/sockets"
         dst = CHROOT_SOCKETS_DIR.encode()
         os.makedirs(CHROOT_SOCKETS_DIR, exist_ok=True)
         libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
@@ -136,6 +136,10 @@ def dumpsys_bss():
             continue
         ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
         rows.append((p[0], mhz, rssi, ssid))
+    if not rows:
+        m = re.search(r"mWifiInfo SSID:\s*([^,]+),\s*BSSID:\s*([0-9a-fA-F:]{17}),.*?RSSI:\s*(-?\d+).*?Frequency:\s*(\d+)MHz", out)
+        if m:
+            rows.append((m.group(2), int(m.group(4)), int(m.group(3)), m.group(1)))
     return rows
 
 HIST_T = {}
