@@ -171,6 +171,7 @@ setup_case_env() {
   PIL_MOUNT_BIN="$MOCK_BIN/mount"
   PIL_CHMOD_BIN="chmod"
   PIL_CHOWN_BIN="$MOCK_BIN/chown"
+  PIL_MV_BIN="mv"
   PIL_RESTORECON_BIN="$MOCK_BIN/restorecon"
   PIL_SYNC_BIN="$MOCK_BIN/sync"
 
@@ -523,9 +524,14 @@ PIL_CHOWN_BIN="$MOCK_BIN/chown_fail"
 PIL_CHMOD_BIN="$MOCK_BIN/chmod_fail"
 assert_pass "vfat restore succeeds when chmod and chown exit 1" pil_guard_run
 assert_eq "vfat restore status is OK_RESTORED" "OK_RESTORED" "$PIL_LAST_STATUS"
+assert_eq "vfat restore performs exactly 2 mount calls (rw then ro)" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
 assert_pass "vfat restored /firmware/image passes pil_check_dir" pil_check_dir "$PIL_FIRMWARE_IMAGE_DIR" "$PIL_MANIFEST_FILE"
 assert_file_contains "vfat restore logs warning for chmod failure" "$PIL_BOOT_LOG" "WARN_PERM_IGNORED: chmod 0644 failed on vfat"
 assert_file_contains "vfat restore logs warning for chown failure" "$PIL_BOOT_LOG" "WARN_PERM_IGNORED: chown 0:0 failed on vfat"
+assert_file_contains "vfat restore logs chmod warning to kmsg" "$PIL_KMSG_PATH" "WARN_PERM_IGNORED: chmod 0644 failed on vfat"
+assert_file_contains "vfat restore logs chown warning to kmsg" "$PIL_KMSG_PATH" "WARN_PERM_IGNORED: chown 0:0 failed on vfat"
+assert_eq "vfat restore leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
 
 # POSIX filesystem (ext4) still aborts with FAIL_RESTORE on chown failure
 setup_case_env "posix_chown_fail"
@@ -578,6 +584,88 @@ BAD_EXTRA_MANIFEST="$TMPDIR_ROOT/a506_zap_bad_extra.sha256"
 printf '%s *a506_zap.mdt extra_field\n' "$EXPECTED_MDT_HASH" > "$BAD_EXTRA_MANIFEST"
 assert_fail "pil_manifest_hash_for still rejects extra third field" pil_manifest_hash_for "$BAD_EXTRA_MANIFEST" "a506_zap.mdt"
 assert_fail "flash_manifest_hash_for still rejects extra third field" flash_manifest_hash_for "$BAD_EXTRA_MANIFEST" "a506_zap.mdt"
+
+# ============================================================================
+# 12. Mid-restore rollback prevents torn firmware (existing and missing segments)
+# ============================================================================
+# Mock mv that fails when committing staged .tmp -> a506_zap.b01, but allows rollback moves.
+REAL_MV=$(command -v mv)
+cat > "$MOCK_BIN/mv_fail_b01" <<EOF
+#!/bin/sh
+case "\$*" in
+  *".a506_zap.b01.tmp."* )
+    exit 1
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/mv_fail_b01"
+
+# 12a. All 4 segments exist with old mismatched content -> rollback restores all 4 originals
+setup_case_env "rollback_existing"
+printf 'OLD-MDT-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+printf 'OLD-B00-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+printf 'OLD-B01-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01"
+printf 'OLD-B02-CONTENT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
+PIL_MV_BIN="$MOCK_BIN/mv_fail_b01"
+
+assert_fail "mid-commit mv failure on b01 aborts restore" pil_guard_run
+assert_eq "mid-commit failure status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_file_contains "rollback restores original a506_zap.mdt" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt" "OLD-MDT-CONTENT"
+assert_file_contains "rollback restores original a506_zap.b00" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00" "OLD-B00-CONTENT"
+assert_file_contains "rollback preserves original a506_zap.b01" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01" "OLD-B01-CONTENT"
+assert_file_contains "rollback preserves original a506_zap.b02" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02" "OLD-B02-CONTENT"
+assert_eq "rollback remounts rw then ro" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_file_contains "rollback remounts ro after failure" "$MOUNT_LOG" "-o remount,ro $PIL_FIRMWARE_MOUNT"
+assert_eq "rollback leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+
+# 12b. Original b00 was missing before restore -> rollback restores mdt and removes newly moved b00
+setup_case_env "rollback_missing_orig"
+printf 'OLD-MDT-ONLY\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+PIL_MV_BIN="$MOCK_BIN/mv_fail_b01"
+
+assert_fail "mid-commit failure with missing original b00 aborts restore" pil_guard_run
+assert_file_contains "rollback restores original a506_zap.mdt when b00 was missing" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt" "OLD-MDT-ONLY"
+assert_fail "rollback removes newly moved a506_zap.b00 that had no backup" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+assert_fail "a506_zap.b01 remains absent after rollback" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01"
+assert_fail "a506_zap.b02 remains absent after rollback" test -e "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
+assert_eq "rollback with missing originals leaves zero temp or backup files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+
+# ============================================================================
+# 13. Live fastboot flash in boot/flash-modem.sh succeeds without adb
+# ============================================================================
+FASTBOOT_LOG="$TMPDIR_ROOT/fastboot.log"
+ADB_CALL_LOG="$TMPDIR_ROOT/adb_calls.log"
+: > "$FASTBOOT_LOG"
+: > "$ADB_CALL_LOG"
+
+cat > "$MOCK_BIN/fastboot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$FASTBOOT_LOG"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/fastboot"
+
+cat > "$MOCK_BIN/adb_unavailable" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$ADB_CALL_LOG"
+echo "error: no devices/emulators found" >&2
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/adb_unavailable"
+
+FASTBOOT_BIN="$MOCK_BIN/fastboot"
+ADB_BIN="$MOCK_BIN/adb_unavailable"
+
+LIVE_OUT=$(flash_modem_main --manifest "$PIL_MANIFEST_FILE" --serial "TBX704V" "$FAKE_MODEM_IMG" 2>&1)
+LIVE_RC=$?
+assert_eq "live fastboot flash succeeds without adb" "0" "$LIVE_RC"
+assert_file_contains "live flash invokes fastboot flash modem with serial" "$FASTBOOT_LOG" "-s TBX704V flash modem $FAKE_MODEM_IMG"
+assert_eq "live flash does not invoke adb while in fastboot mode" "0" "$(wc -l < "$ADB_CALL_LOG" | tr -d ' ')"
+assert_str_contains "live flash instructs operator to run --verify-only" "$LIVE_OUT" "--verify-only"
+assert_str_contains "live flash prints serial in --verify-only hint" "$LIVE_OUT" "--serial TBX704V"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
