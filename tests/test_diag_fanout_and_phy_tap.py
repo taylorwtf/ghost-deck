@@ -664,7 +664,7 @@ class TestHdlcAndPhyTap(unittest.TestCase):
         self.assertEqual(deframer.invalid_frames, 1)
 
     def test_multi_radio_wrapper_unpack(self):
-        qc_raw = (50 * 1000000) << 20
+        qc_raw = ((50 * 1000000) << 20) + (15 << 16)
         pkt = _make_diag_log_hdlc(0xB112, qc_raw, _make_0xb112_payload(-91, -83), multi_radio=True)
         deframer = lte_phy_tap.HdlcDeframer()
         frames = deframer.feed(pkt)
@@ -673,10 +673,33 @@ class TestHdlcAndPhyTap(unittest.TestCase):
         self.assertEqual(log_type, 0xB112)
         self.assertEqual(qraw, qc_raw)
         rec = lte_phy_tap.decode_log_record(log_type, qraw, payload, sim="ABSENT")
+        self.assertAlmostEqual(
+            rec["qc_ts"], lte_decode.QC_EPOCH + (qc_raw >> 16) * 1.25e-3, delta=1e-6
+        )
         self.assertEqual(rec["rssi_ant0_dbm"], -91)
         self.assertEqual(rec["rssi_ant1_uncertified_dbm"], -83)
         self.assertIsNone(rec["rsrp"])
         self.assertIsNone(rec["rsrq"])
+
+    def test_decode_log_record_monotonic_qc_ts_across_20ms_boundary(self):
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        payload = _make_0xb112_payload(-87, -78)
+        prev = None
+        for step in range(32):
+            q = base_q + (step << 16)
+            rec = lte_phy_tap.decode_log_record(0xB112, q, payload, sim="ABSENT")
+            expected = lte_decode.QC_EPOCH + (q >> 16) * 1.25e-3
+            self.assertAlmostEqual(rec["qc_ts"], expected, delta=1e-6)
+            if prev is not None:
+                self.assertGreater(rec["qc_ts"], prev)
+                self.assertAlmostEqual(rec["qc_ts"] - prev, 1.25e-3, delta=1e-6)
+            prev = rec["qc_ts"]
+
+        r_before = lte_phy_tap.decode_log_record(0xB112, base_q | 0xFFFFF, payload, sim="ABSENT")
+        r_after = lte_phy_tap.decode_log_record(0xB112, (base_ticks + 1) << 20, payload, sim="ABSENT")
+        self.assertGreaterEqual(r_after["qc_ts"], r_before["qc_ts"])
+        self.assertLess(r_after["qc_ts"] - r_before["qc_ts"], 1e-6)
 
     def test_offline_first_rejects_non_unix_tap_path(self):
         with tempfile.TemporaryDirectory() as td:
@@ -835,8 +858,9 @@ class TestHdlcAndPhyTap(unittest.TestCase):
             try:
                 self.assertTrue(_wait_for(lambda: st["bridge_clients"] == 1 and st["tap_clients"] == 1))
 
-                qc_raw_1 = (1700000000 - lte_decode.QC_EPOCH) * 50 << 20
-                qc_raw_2 = qc_raw_1 + (1 << 20)
+                base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+                qc_raw_1 = base_q + (15 << 16)
+                qc_raw_2 = base_q + (16 << 16)
                 f1 = _make_diag_log_hdlc(0xB112, qc_raw_1, _make_0xb112_payload(-85, -77))
                 f2 = _make_diag_log_hdlc(
                     0xB0C0, qc_raw_2, _make_0xb0c0_payload(pci=208, earfcn=2000, sfn=512, chtype=0x2D)
@@ -863,7 +887,11 @@ class TestHdlcAndPhyTap(unittest.TestCase):
 
                 phy_rec, rrc_rec = recs[0], recs[1]
                 self.assertEqual(phy_rec["type"], "phy_0xb112")
-                self.assertAlmostEqual(phy_rec["qc_ts"], lte_decode.qc_ts(qc_raw_1), places=6)
+                self.assertAlmostEqual(
+                    phy_rec["qc_ts"],
+                    lte_decode.QC_EPOCH + (qc_raw_1 >> 16) * 1.25e-3,
+                    delta=1e-6,
+                )
                 self.assertEqual(phy_rec["rssi_ant0_dbm"], -85)
                 self.assertEqual(phy_rec["rssi_ant0_cert"], "field_verified_off17")
                 self.assertEqual(phy_rec["rssi_ant1_uncertified_dbm"], -77)
@@ -875,7 +903,12 @@ class TestHdlcAndPhyTap(unittest.TestCase):
                 self.assertEqual(phy_rec["sim"], "ABSENT")
 
                 self.assertEqual(rrc_rec["type"], "rrc_ota_0xb0c0")
-                self.assertAlmostEqual(rrc_rec["qc_ts"], lte_decode.qc_ts(qc_raw_2), places=6)
+                self.assertAlmostEqual(
+                    rrc_rec["qc_ts"],
+                    lte_decode.QC_EPOCH + (qc_raw_2 >> 16) * 1.25e-3,
+                    delta=1e-6,
+                )
+                self.assertAlmostEqual(rrc_rec["qc_ts"] - phy_rec["qc_ts"], 1.25e-3, delta=1e-6)
                 self.assertEqual(rrc_rec["pci"], 208)
                 self.assertEqual(rrc_rec["earfcn"], 2000)
                 self.assertEqual(rrc_rec["sfn"], 512)
