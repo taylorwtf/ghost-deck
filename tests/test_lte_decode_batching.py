@@ -190,7 +190,10 @@ class TestLteDecodeBatching(unittest.TestCase):
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch.multiple(mod, **self.paths), \
+        patch_paths = dict(self.paths)
+        if hasattr(mod, "RINGS"):
+            patch_paths["RINGS"] = [self.ring_dir]
+        with mock.patch.multiple(mod, **patch_paths), \
              mock.patch.object(mod, "_adec", side_effect=_fake_adec), \
              mock.patch.object(mod.sqlite3, "connect", side_effect=spy_connect), \
              redirect_stdout(stdout_buf), \
@@ -326,7 +329,8 @@ class TestLteDecodeBatching(unittest.TestCase):
             conn.close()
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["offsets"], sizes)
+        expected_offsets = {f"{self.ring_dir}:{k}": v for k, v in sizes.items()}
+        self.assertEqual(state["offsets"], expected_offsets)
         self.assertEqual(state["sha"], sizes)
         self.assertIn("qc_offset", state)
 
@@ -437,7 +441,12 @@ class TestLteDecodeBatching(unittest.TestCase):
 
                         with open(self.paths["STATE_F"]) as sf:
                             state_after_retry = json.load(sf)
-                        self.assertEqual(state_after_retry["offsets"], sizes)
+                        expected_offsets = (
+                            {f"{ring_dir}:{k}": v for k, v in sizes.items()}
+                            if hasattr(mod, "RINGS")
+                            else sizes
+                        )
+                        self.assertEqual(state_after_retry["offsets"], expected_offsets)
                         self.assertEqual(state_after_retry["sha"], sizes)
                         summary = json.loads(out.strip())
                         self.assertEqual(
@@ -453,11 +462,12 @@ class TestLteDecodeBatching(unittest.TestCase):
             f.write(chunk1)
 
         # Pass 1 succeeds and commits chunk1
+        off_key = f"{self.ring_dir}:0001.dlf"
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st1 = json.load(sf)
-        self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st1["offsets"][off_key], len(chunk1))
 
         # Append chunk2 with a shifted timestamp and fail commit on Pass 2
         q_shifted = ((1700001000 - lte_decode.QC_EPOCH) * 50) << 20
@@ -468,7 +478,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertIn("db_err", err)
         with open(self.paths["STATE_F"]) as sf:
             st2 = json.load(sf)
-        self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st2["offsets"][off_key], len(chunk1))
         self.assertEqual(st2.get("qc_offset"), st1.get("qc_offset"))
 
         # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
@@ -476,7 +486,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st3 = json.load(sf)
-        self.assertEqual(st3["offsets"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["offsets"][off_key], len(chunk1) + len(chunk2))
         self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
 
         conn = sqlite3.connect(self.db_path)
@@ -503,7 +513,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
+        self.assertEqual(state["offsets"][f"{self.ring_dir}:ignored.dlf"], len(ignored_pkt))
         self.assertEqual(state.get("sha", {}), {})
 
     def test_outer_exception_preserves_live_lte_state_and_handles_cold_start(self):
@@ -522,6 +532,8 @@ class TestLteDecodeBatching(unittest.TestCase):
                         "MIB_F": os.path.join(td, "mib_obs.json"),
                         "PAGE_F": os.path.join(td, "paging_obs.json"),
                     }
+                    if hasattr(mod, "RINGS"):
+                        paths["RINGS"] = [missing_ring]
 
                     # Warm start: prior DIAG_SIB_LIVE state must be preserved on outer exception
                     prior_live = {
