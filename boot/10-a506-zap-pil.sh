@@ -79,10 +79,12 @@ pil_verify_trusted_dir() {
     PIL_ERR="failed to stat mode for directory $_td_dir"
     return 1
   }
-  if [ $(( (0$_td_mode) & 0022 )) -ne 0 ]; then
-    PIL_ERR="directory $_td_dir has unsafe mode $_td_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_td_mode" in
+    *[2367]?|*[2367])
+      PIL_ERR="directory $_td_dir has unsafe mode $_td_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -125,10 +127,12 @@ pil_verify_trusted_file() {
     PIL_ERR="failed to stat mode for file $_tf_file"
     return 1
   }
-  if [ $(( (0$_tf_mode) & 0022 )) -ne 0 ]; then
-    PIL_ERR="file $_tf_file has unsafe mode $_tf_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_tf_mode" in
+    *[2367]?|*[2367])
+      PIL_ERR="file $_tf_file has unsafe mode $_tf_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }

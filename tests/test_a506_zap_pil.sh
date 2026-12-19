@@ -667,5 +667,85 @@ assert_eq "live flash does not invoke adb while in fastboot mode" "0" "$(wc -l <
 assert_str_contains "live flash instructs operator to run --verify-only" "$LIVE_OUT" "--verify-only"
 assert_str_contains "live flash prints serial in --verify-only hint" "$LIVE_OUT" "--serial TBX704V"
 
+# ============================================================================
+# 14. Mode-matrix regression tests for boot/10-a506-zap-pil.sh (mksh-safe)
+# ============================================================================
+PIL_MODE_MOCK_BIN="$TMPDIR_ROOT/pil_mode_mock_bin"
+mkdir -p "$PIL_MODE_MOCK_BIN"
+cat > "$PIL_MODE_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '%s\n' "${MOCK_STAT_UID:-0}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_STAT_TARGET:-}" ]; then
+    printf '%s\n' "${MOCK_STAT_MODE:-}"
+  else
+    printf '%s\n' "${MOCK_STAT_DEFAULT_MODE:-0700}"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$PIL_MODE_MOCK_BIN/stat"
+
+PIL_MODE_DIR="$TMPDIR_ROOT/pil_mode_matrix"
+mkdir -p "$PIL_MODE_DIR"
+chmod 700 "$PIL_MODE_DIR"
+PIL_MODE_FILE="$PIL_MODE_DIR/a506_zap.sha256"
+printf 'manifest\n' > "$PIL_MODE_FILE"
+chmod 600 "$PIL_MODE_FILE"
+
+_pil_saved_path="$PATH"
+PATH="$PIL_MODE_MOCK_BIN:$_pil_saved_path"
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in 0755 0750 0700 0644 0640 0600 2755; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$PIL_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "10-a506-zap-pil.sh pil_verify_trusted_dir accepts safe mode $_m" \
+    pil_verify_trusted_dir "$PIL_MODE_DIR" 0
+
+  MOCK_STAT_TARGET="$PIL_MODE_FILE"
+  export MOCK_STAT_TARGET
+  assert_pass "10-a506-zap-pil.sh pil_verify_trusted_file accepts safe mode $_m" \
+    pil_verify_trusted_file "$PIL_MODE_FILE" 0
+done
+
+for _m in 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$PIL_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "10-a506-zap-pil.sh pil_verify_trusted_dir rejects unsafe mode $_m" \
+    pil_verify_trusted_dir "$PIL_MODE_DIR" 0
+  assert_str_contains "pil_verify_trusted_dir unsafe mode $_m error format" "$PIL_ERR" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$PIL_MODE_FILE"
+  export MOCK_STAT_TARGET
+  assert_fail "10-a506-zap-pil.sh pil_verify_trusted_file rejects unsafe mode $_m" \
+    pil_verify_trusted_file "$PIL_MODE_FILE" 0
+  assert_str_contains "pil_verify_trusted_file unsafe mode $_m error format" "$PIL_ERR" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$PIL_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "10-a506-zap-pil.sh pil_verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    pil_verify_trusted_dir "$PIL_MODE_DIR" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$_pil_saved_path"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -998,5 +998,103 @@ for _f in "$FB_DIR"/*.tmp.* "$TMPDIR_ROOT/s2_fb_trust/gw_parent"/*.tmp.*; do
 done
 assert_eq "inline fallback writer leaves zero temp files after refusals" "0" "$_fb_leftover_tmp"
 
+# ==============================================================================
+# 10. Mode-matrix regression tests for boot/stage2-service.sh (mksh-safe)
+# ==============================================================================
+S2_MODE_MOCK_BIN="$TMPDIR_ROOT/s2_mode_mock_bin"
+mkdir -p "$S2_MODE_MOCK_BIN"
+cat > "$S2_MODE_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '%s\n' "${MOCK_STAT_UID:-0}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_STAT_TARGET:-}" ]; then
+    printf '%s\n' "${MOCK_STAT_MODE:-}"
+  else
+    printf '%s\n' "${MOCK_STAT_DEFAULT_MODE:-0700}"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$S2_MODE_MOCK_BIN/stat"
+
+S2_MODE_DIR="$TMPDIR_ROOT/s2_mode_matrix"
+mkdir -p "$S2_MODE_DIR"
+chmod 700 "$S2_MODE_DIR"
+S2_MODE_FILE="$S2_MODE_DIR/boot-lib.sh"
+S2_MODE_HEALTH="$S2_MODE_DIR/stage2-health.state"
+S2_MODE_KMSG="$TMPDIR_ROOT/s2_mode_kmsg"
+printf '#!/bin/sh\n' > "$S2_MODE_FILE"
+printf 'phase=init\n' > "$S2_MODE_HEALTH"
+: > "$S2_MODE_KMSG"
+chmod 700 "$S2_MODE_FILE"
+chmod 600 "$S2_MODE_HEALTH"
+
+(
+  PATH="$S2_MODE_MOCK_BIN:$ORIG_PATH"
+  MOCK_STAT_UID="0"
+  MOCK_STAT_DEFAULT_MODE="0700"
+  export PATH MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+  DECK_STAGE2_LIB_ONLY=1
+  KMSG="$S2_MODE_KMSG"
+  STAGE2_HEALTH_FILE="$S2_MODE_HEALTH"
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  _s2_lib_loaded=0
+
+  for _m in 0755 0750 0700 0644 0640 0600 2755; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
+
+    MOCK_STAT_TARGET="$S2_MODE_DIR"
+    export MOCK_STAT_TARGET
+    _s2_verify_trusted_dir "$S2_MODE_DIR" 0 || exit 21
+    _s2_write_health "stage2_mode" "HEALTHY" 0 "safe parent $_m" 0 || exit 22
+
+    MOCK_STAT_TARGET="$S2_MODE_FILE"
+    export MOCK_STAT_TARGET
+    _s2_verify_trusted_file "$S2_MODE_FILE" 0 || exit 23
+
+    MOCK_STAT_TARGET="$S2_MODE_HEALTH"
+    export MOCK_STAT_TARGET
+    _s2_write_health "stage2_mode" "HEALTHY" 0 "safe file $_m" 0 || exit 24
+  done
+
+  for _m in 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
+
+    MOCK_STAT_TARGET="$S2_MODE_DIR"
+    export MOCK_STAT_TARGET
+    if _s2_verify_trusted_dir "$S2_MODE_DIR" 0; then exit 31; fi
+    if _s2_write_health "stage2_mode" "DEGRADED" 1 "unsafe parent $_m" 0; then exit 32; fi
+
+    MOCK_STAT_TARGET="$S2_MODE_FILE"
+    export MOCK_STAT_TARGET
+    if _s2_verify_trusted_file "$S2_MODE_FILE" 0; then exit 33; fi
+
+    MOCK_STAT_TARGET="$S2_MODE_HEALTH"
+    export MOCK_STAT_TARGET
+    if _s2_write_health "stage2_mode" "DEGRADED" 1 "unsafe file $_m" 0; then exit 34; fi
+  done
+
+  for _bad in "" "0888" "rwxr-xr-x"; do
+    MOCK_STAT_MODE="$_bad"
+    export MOCK_STAT_MODE
+    MOCK_STAT_TARGET="$S2_MODE_DIR"
+    export MOCK_STAT_TARGET
+    if _s2_verify_trusted_dir "$S2_MODE_DIR" 0; then exit 41; fi
+    if _s2_write_health "stage2_mode" "DEGRADED" 1 "bad parent" 0; then exit 42; fi
+  done
+
+  exit 0
+)
+S2_MODE_RC=$?
+assert_eq "boot/stage2-service.sh mode matrix (safe, unsafe, invalid) passes for dir, file, and fallback health writer" "0" "$S2_MODE_RC"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

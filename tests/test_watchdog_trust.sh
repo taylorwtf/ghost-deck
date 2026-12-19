@@ -361,5 +361,109 @@ assert_fail "group-writable lte/ subdir is rejected" \
   verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
 chmod 700 "$LTE_SUBDIR"
 
+# 14. Mode-matrix regression tests for boot/99-deck.sh (mksh-safe POSIX case checks)
+MODE_MOCK_BIN="$TMPDIR_ROOT/mode_mock_bin"
+mkdir -p "$MODE_MOCK_BIN"
+cat > "$MODE_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '%s\n' "${MOCK_STAT_UID:-0}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_STAT_TARGET:-}" ]; then
+    printf '%s\n' "${MOCK_STAT_MODE:-}"
+  else
+    printf '%s\n' "${MOCK_STAT_DEFAULT_MODE:-0700}"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MODE_MOCK_BIN/stat"
+
+MODE_TEST_DIR="$TMPDIR_ROOT/boot99_mode_matrix"
+mkdir -p "$MODE_TEST_DIR"
+chmod 700 "$MODE_TEST_DIR"
+MODE_TEST_SCRIPT="$MODE_TEST_DIR/script.sh"
+MODE_TEST_LOG="$MODE_TEST_DIR/deck.log"
+printf '#!/bin/sh\necho ok\n' > "$MODE_TEST_SCRIPT"
+printf 'log\n' > "$MODE_TEST_LOG"
+chmod 700 "$MODE_TEST_SCRIPT"
+chmod 600 "$MODE_TEST_LOG"
+
+SAFE_MODES="0755 0750 0700 0644 0640 0600 2755"
+UNSAFE_MODES="0777 0776 0775 0770 0720 0664 0602 0020 0002"
+
+PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in $SAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "boot/99-deck.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "boot/99-deck.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_pass "boot/99-deck.sh verify_trusted_log accepts safe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+for _m in $UNSAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "boot/99-deck.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  assert_err_contains "boot/99-deck.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "boot/99-deck.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  assert_err_contains "boot/99-deck.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "boot/99-deck.sh verify_trusted_log rejects unsafe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+  assert_err_contains "boot/99-deck.sh verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "boot/99-deck.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+
+# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh
+OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh || true)
+if [ -z "$OCTAL_ARITH_HITS" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
