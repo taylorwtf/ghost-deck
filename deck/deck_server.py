@@ -1670,9 +1670,74 @@ def insights_bundle():
             key=lambda k: out["contacts"][k]["slope"])[:50]
         return out
 
+_FIELD_BSSID_RE = re.compile(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+_FIELD_EARFCN_RE = re.compile(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})")
+
+FIELD_CACHE_TTL = 15.0
+_FIELD_CACHE_LOCK = threading.Lock()
+_FIELD_CACHE = {
+    "built_at": 0.0,
+    "key": None,
+    "payload_bytes": None,
+    "generation": 0,
+    "inflight": {},
+}
+
+
+def invalidate_field_cache():
+    with _FIELD_CACHE_LOCK:
+        _FIELD_CACHE["built_at"] = 0.0
+        _FIELD_CACHE["key"] = None
+        _FIELD_CACHE["payload_bytes"] = None
+        _FIELD_CACHE["generation"] += 1
+        _FIELD_CACHE["inflight"].clear()
+
+
+def _file_stat_stamp(path, ignore_empty=False):
+    try:
+        st = os.stat(path)
+        if ignore_empty and st.st_size == 0:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _field_cache_key():
+    db_path = RFDB
+    return (
+        db_path,
+        _file_stat_stamp(db_path),
+        _file_stat_stamp(db_path + "-wal", ignore_empty=True),
+    )
+
+
+def _encode_field_spans(minute_map):
+    spans = []
+    start_mi = None
+    prev_mi = None
+    buf = []
+    for m in sorted(minute_map):
+        ch = chr(max(33, min(126, int(minute_map[m]) + 143)))
+        if start_mi is None:
+            start_mi = m
+            prev_mi = m
+            buf = [ch]
+        elif m == prev_mi + 1:
+            buf.append(ch)
+            prev_mi = m
+        else:
+            spans.append([start_mi, "".join(buf)])
+            start_mi = m
+            prev_mi = m
+            buf = [ch]
+    if start_mi is not None:
+        spans.append([start_mi, "".join(buf)])
+    return spans
+
+
 def field_bundle():
-    import time as _t
-    now = _t.time()
+    now = time.time()
     mins = 1440
     t0 = now - mins * 60
     mhz_map = {}
@@ -1680,7 +1745,6 @@ def field_bundle():
     rows = {}
     evts = []
     prev_fp = {}
-    import re as _re
     with contextlib.closing(s2_db()) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if mhz:
@@ -1722,11 +1786,11 @@ def field_bundle():
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
             mhz = None
             if data:
-                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                m = _FIELD_BSSID_RE.search(data)
                 if m:
                     mhz = mhz_map.get("w:" + m.group(0).lower())
                 if mhz is None:
-                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    m2 = _FIELD_EARFCN_RE.search(str(data))
                     if m2:
                         mhz = earfcn_mhz(int(m2.group(1)))
             if mhz is None:
@@ -1737,9 +1801,9 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
         keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+                         "kind": "lte" if k.startswith("L:") else "wifi",
+                         "spans": _encode_field_spans(d)})
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}
@@ -1753,6 +1817,60 @@ def field_bundle():
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
             "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
             "watch": watch}
+
+
+def get_field_snapshot():
+    cache_key = _field_cache_key()
+    flight = None
+    is_leader = False
+
+    with _FIELD_CACHE_LOCK:
+        now_mono = time.monotonic()
+        if (
+            _FIELD_CACHE["payload_bytes"] is not None
+            and _FIELD_CACHE["key"] == cache_key
+            and (now_mono - _FIELD_CACHE["built_at"]) < FIELD_CACHE_TTL
+        ):
+            return _FIELD_CACHE["payload_bytes"]
+        flight = _FIELD_CACHE["inflight"].get(cache_key)
+        if flight is None:
+            flight = {
+                "event": threading.Event(),
+                "generation": _FIELD_CACHE["generation"],
+                "result": None,
+                "error": None,
+            }
+            _FIELD_CACHE["inflight"][cache_key] = flight
+            is_leader = True
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        payload_bytes = json.dumps(field_bundle(), separators=(",", ":")).encode("utf-8")
+        flight["result"] = payload_bytes
+        with _FIELD_CACHE_LOCK:
+            if (
+                _FIELD_CACHE["generation"] == flight["generation"]
+                and _field_cache_key() == cache_key
+            ):
+                _FIELD_CACHE["built_at"] = time.monotonic()
+                _FIELD_CACHE["key"] = cache_key
+                _FIELD_CACHE["payload_bytes"] = payload_bytes
+            if _FIELD_CACHE["inflight"].get(cache_key) is flight:
+                del _FIELD_CACHE["inflight"][cache_key]
+        return payload_bytes
+    except BaseException as exc:
+        flight["error"] = exc
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["inflight"].get(cache_key) is flight:
+                del _FIELD_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
 
 class H(BaseHTTPRequestHandler):
     def _is_ha_authorized(self, authed_tok=None):
@@ -2342,7 +2460,7 @@ class H(BaseHTTPRequestHandler):
             self.hists_api()
         elif path_only == "/api/field":
             try:
-                self._send(200, json.dumps(field_bundle()))
+                self._send(200, get_field_snapshot())
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")

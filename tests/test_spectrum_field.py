@@ -242,12 +242,24 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         bundle = deck_server.field_bundle()
         by_key = {item["k"]: item for item in bundle["keys"]}
         self.assertIn("w:" + bssid, by_key)
-        row = by_key["w:" + bssid]["row"]
-        self.assertEqual(len(row), 1440)
+        item = by_key["w:" + bssid]
+        self.assertNotIn("row", item)
+        spans = item["spans"]
+        self.assertIsInstance(spans, list)
+        self.assertEqual(len(spans), len(rssi_values))
 
-        # Missing minutes must be encoded as space (ASCII 32), never '.'.
-        self.assertIn(" ", row)
-        decoded = [ord(ch) - 143 for ch in row if ord(ch) != 32]
+        # Every span must be strictly increasing, non-adjacent, and ASCII 33..126.
+        decoded = []
+        prev_end = -2
+        for start_mi, chars in spans:
+            self.assertGreater(start_mi, prev_end + 1)
+            self.assertGreater(len(chars), 0)
+            for ch in chars:
+                code = ord(ch)
+                self.assertGreaterEqual(code, 33)
+                self.assertLessEqual(code, 126)
+                decoded.append(code - 143)
+            prev_end = start_mi + len(chars) - 1
         self.assertEqual(
             len(decoded),
             len(rssi_values),
@@ -257,17 +269,135 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertIn(-94, decoded)
         # Specifically verify -94 dBm encodes to ASCII 49 ('1'), not ASCII 32 or 46.
         self.assertEqual(chr(-94 + 143), "1")
-        self.assertIn("1", row)
+        self.assertTrue(any("1" in chars for _, chars in spans))
 
         # Outlier clamping check: all encoded valid samples stay in ASCII 33..126.
-        ext_row = by_key["w:" + bssid_ext]["row"]
-        ext_codes = [ord(ch) for ch in ext_row if ord(ch) != 32]
+        ext_item = by_key["w:" + bssid_ext]
+        self.assertNotIn("row", ext_item)
+        ext_spans = ext_item["spans"]
+        self.assertEqual(len(ext_spans), 1)  # 5 contiguous minutes -> 1 span
+        ext_codes = [ord(ch) for _, chars in ext_spans for ch in chars]
         self.assertEqual(len(ext_codes), 5)
         for code in ext_codes:
             self.assertGreaterEqual(code, 33)
             self.assertLessEqual(code, 126)
         self.assertEqual(ext_codes[0], 33)  # -200 clamped to 33
         self.assertEqual(ext_codes[-1], 126)  # +20 clamped to 126
+
+    def test_sparse_spans_grouping_non_adjacency_and_legacy_row_equivalence(self):
+        minute_map = {
+            0: -100,
+            1: -94,
+            2: -80,
+            5: -70,
+            100: -50,
+            101: -49,
+            1439: -40,
+        }
+        spans = deck_server._encode_field_spans(minute_map)
+        self.assertEqual(
+            spans,
+            [
+                [0, chr(43) + "1" + chr(63)],
+                [5, chr(73)],
+                [100, chr(93) + chr(94)],
+                [1439, chr(103)],
+            ],
+        )
+        # Reconstruct 1,440-char legacy row and confirm exact character equality.
+        legacy_row = "".join(
+            chr(max(33, min(126, int(minute_map[m]) + 143))) if m in minute_map else " "
+            for m in range(1440)
+        )
+        reconstructed = [" "] * 1440
+        prev_end = -2
+        for start_mi, chars in spans:
+            self.assertGreater(start_mi, prev_end + 1)
+            for offset, ch in enumerate(chars):
+                self.assertGreaterEqual(ord(ch), 33)
+                self.assertLessEqual(ord(ch), 126)
+                reconstructed[start_mi + offset] = ch
+            prev_end = start_mi + len(chars) - 1
+        self.assertEqual("".join(reconstructed), legacy_row)
+
+    def test_field_snapshot_cache_hits_ttl_mtime_wal_and_rfdb_swap(self):
+        conn = _create_field_db(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        now = time.time()
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            ("aa:bb:cc:dd:ee:11", "CacheAP", 6, 2437, -55, "WPA2", "Test", now - 600, now),
+        )
+        for i in range(4):
+            conn.execute(
+                "INSERT INTO rssi_hist VALUES (?,?,?)",
+                ("w:aa:bb:cc:dd:ee:11", now - (i + 1) * 60, -55 - i),
+            )
+        conn.commit()
+        conn.close()
+
+        orig_ttl = deck_server.FIELD_CACHE_TTL
+        orig_bundle = deck_server.field_bundle
+        deck_server.FIELD_CACHE_TTL = 5.0
+        deck_server.invalidate_field_cache()
+        calls = []
+
+        def counted_bundle():
+            calls.append(1)
+            return orig_bundle()
+
+        deck_server.field_bundle = counted_bundle
+        try:
+            # 1. Cold build executes field_bundle() once; repeat call hits cache.
+            p1 = deck_server.get_field_snapshot()
+            p2 = deck_server.get_field_snapshot()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(p1, p2)
+            parsed1 = json.loads(p1.decode("utf-8"))
+            self.assertEqual(len(parsed1["keys"]), 1)
+            self.assertIn("spans", parsed1["keys"][0])
+            self.assertNotIn("row", parsed1["keys"][0])
+
+            # 2. Modifying DB in WAL mode invalidates cache immediately.
+            writer = sqlite3.connect(self.db_path)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+                ("aa:bb:cc:dd:ee:22", "CacheAP2", 36, 5180, -60, "WPA2", "Test", now - 600, now),
+            )
+            for i in range(4):
+                writer.execute(
+                    "INSERT INTO rssi_hist VALUES (?,?,?)",
+                    ("w:aa:bb:cc:dd:ee:22", now - (i + 1) * 60, -60 - i),
+                )
+            writer.commit()
+            try:
+                p3 = deck_server.get_field_snapshot()
+                self.assertEqual(len(calls), 2)
+                parsed3 = json.loads(p3.decode("utf-8"))
+                self.assertEqual(len(parsed3["keys"]), 2)
+            finally:
+                writer.close()
+
+            # 3. Swapping RFDB to another temporary SQLite file invalidates cache.
+            db2_path = os.path.join(self.tmpdir, "rf2.db")
+            conn2 = _create_field_db(db2_path)
+            conn2.commit()
+            conn2.close()
+            deck_server.RFDB = db2_path
+            p4 = deck_server.get_field_snapshot()
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(json.loads(p4.decode("utf-8"))["keys"], [])
+
+            # 4. TTL expiration triggers rebuild even when DB is unchanged.
+            deck_server.FIELD_CACHE_TTL = 0.02
+            time.sleep(0.03)
+            deck_server.get_field_snapshot()
+            self.assertEqual(len(calls), 4)
+        finally:
+            deck_server.field_bundle = orig_bundle
+            deck_server.FIELD_CACHE_TTL = orig_ttl
+            deck_server.invalidate_field_cache()
 
     def test_field_bundle_includes_all_lte_bands_and_skips_unknown(self):
         conn = _create_field_db(self.db_path)
@@ -912,6 +1042,116 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertLessEqual(after_return["maxQueued"], 1)
             self.assertNotEqual(after_return["fraf"], 0)
             self.assertGreaterEqual(after_return["runs"], 1)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_sparse_spans_canvas_pixel_parity_and_edge_hit_testing(self):
+        legacy_payload = _make_mock_field()
+        # Add a multi-span emitter with gaps at edges (minute 0, mid, minute 1439)
+        row_chars = [" "] * 1440
+        for m, ch in [
+            (0, "1"),
+            (1, "S"),
+            (2, "Y"),
+            (500, "U"),
+            (501, "V"),
+            (1438, "W"),
+            (1439, "Z"),
+        ]:
+            row_chars[m] = ch
+        legacy_payload["keys"].append(
+            {
+                "k": "w:aa:bb:cc:dd:ee:99",
+                "kind": "wifi",
+                "mhz": 5500.0,
+                "label": "EDGE-SPANS",
+                "row": "".join(row_chars),
+            }
+        )
+
+        # Convert legacy payload to sparse spans payload
+        spans_payload = json.loads(json.dumps(legacy_payload))
+        for item in spans_payload["keys"]:
+            row = item.pop("row")
+            spans = []
+            start = None
+            buf = []
+            for idx, ch in enumerate(row):
+                if ch != " ":
+                    if start is None:
+                        start = idx
+                        buf = [ch]
+                    else:
+                        buf.append(ch)
+                elif start is not None:
+                    spans.append([start, "".join(buf)])
+                    start = None
+                    buf = []
+            if start is not None:
+                spans.append([start, "".join(buf)])
+            item["spans"] = spans
+
+        page, errors = self._open_field_page(spans_payload)
+        try:
+            # 1. Verify pixel-exact canvas parity between spans and legacy row rendering.
+            parity = page.evaluate(
+                """(args) => {
+                    F = args.spansPayload;
+                    buildField();
+                    var spansUrl = FIMG.toDataURL();
+
+                    F = args.legacyPayload;
+                    buildField();
+                    var legacyUrl = FIMG.toDataURL();
+
+                    // Restore spans payload
+                    F = args.spansPayload;
+                    buildField();
+
+                    // Exhaustively compare fieldHasHit across all edge and interior minutes
+                    var mismatches = [];
+                    for (var i = 0; i < args.spansPayload.keys.length; i++) {
+                        var spKe = args.spansPayload.keys[i];
+                        var rwKe = args.legacyPayload.keys[i];
+                        if (lastMi(spKe) !== lastMi(rwKe)) {
+                            mismatches.push({kind: 'lastMi', k: spKe.k, sp: lastMi(spKe), rw: lastMi(rwKe)});
+                        }
+                        for (var mi = -5; mi <= 1445; mi++) {
+                            var hSp = fieldHasHit(spKe, mi);
+                            var hRw = fieldHasHit(rwKe, mi);
+                            if (hSp !== hRw) {
+                                mismatches.push({kind: 'hit', k: spKe.k, mi: mi, sp: hSp, rw: hRw});
+                                break;
+                            }
+                        }
+                    }
+                    return {equalCanvas: spansUrl === legacyUrl, mismatches: mismatches};
+                }""",
+                {"spansPayload": spans_payload, "legacyPayload": legacy_payload},
+            )
+            self.assertTrue(
+                parity["equalCanvas"],
+                "Canvas rendered from sparse spans must match legacy row pixel-for-pixel",
+            )
+            self.assertEqual(parity["mismatches"], [])
+
+            # 2. Verify click hit-testing on spans payload opens expected drawer.
+            page.evaluate(
+                "window._opened = []; window.openDrawer = function(k) { window._opened.push(k); };"
+            )
+            pt = page.evaluate(
+                """() => {
+                    var r = document.getElementById('field').getBoundingClientRect();
+                    var cx = r.left + fX(5500.0) * (r.width / FW);
+                    var cy = r.top + fY(500) * (r.height / FH);
+                    return {x: cx, y: cy};
+                }"""
+            )
+            page.mouse.click(pt["x"], pt["y"])
+            opened = page.evaluate("window._opened[window._opened.length - 1]")
+            self.assertEqual(opened, "w:aa:bb:cc:dd:ee:99")
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
