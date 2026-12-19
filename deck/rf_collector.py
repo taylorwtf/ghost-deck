@@ -41,6 +41,20 @@ def ensure_socks_mount():
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+PRUNE_INTERVAL_S = 3600
+RETENTION_S = 7 * 86400
+PRUNE_BATCH = 10000
+PRUNE_MAX_BATCHES = 10
+TABLE_RETENTION_S = {
+    "rssi_hist": RETENTION_S,
+    "events": 30 * 86400,
+    "cells": RETENTION_S,
+    "phy": RETENTION_S,
+    "sib1": RETENTION_S,
+    "mib": RETENTION_S,
+    "paging": RETENTION_S,
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -59,6 +73,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS ble(addr TEXT PRIMARY KEY,name TEXT,rssi INTEGER,
       vendor TEXT,company_id TEXT,mfr_data TEXT,service_uuids TEXT,
       tracker_hint TEXT,first REAL,last REAL,seen_count INTEGER DEFAULT 1);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     c.commit()
     return c
@@ -155,6 +172,30 @@ def hist_add(db, key, v, now):
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
+def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if now < RETENTION_S:
+        return 0
+    cutoff = now - RETENTION_S
+    total_deleted = 0
+    for _ in range(max_batches):
+        cur = db.execute(
+            "DELETE FROM rssi_hist WHERE rowid IN ("
+            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
+            ")",
+            (cutoff, batch_size),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        db.commit()
+        total_deleted += deleted
+        if deleted < batch_size:
+            break
+    if total_deleted > 0:
+        try:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+    return total_deleted
+
 def wifi_poll(db, oui, st):
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
@@ -182,27 +223,34 @@ def wifi_poll(db, oui, st):
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
             n += 1
-        if int(st.get("cycles", 0)) % 600 == 0:
-            db.execute("DELETE FROM rssi_hist WHERE ts<?", (time.time() - 7 * 86400,))
         db.commit()
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
         st["wifi_src"] = "dumpsys"
         return
-    lines = r.splitlines()[1:]
+    lines = r.splitlines()
+    if lines and lines[0].lower().startswith("bssid"):
+        lines = lines[1:]
     now = time.time()
     n = 0
     for ln in lines:
-        p = ln.split("\t")
-        if len(p) < 5:
+        if not ln.strip():
             continue
-        bssid, freq, q, lvl, ss_enc = p[0], p[1], p[2], p[3], p[4]
+        p = ln.split("\t", 4)
+        if len(p) < 4:
+            continue
+        bssid = p[0].strip()
+        if not bssid or ":" not in bssid:
+            continue
+        freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
+        ssid_raw = p[4].strip() if len(p) >= 5 else ""
         try:
             mhz = int(freq)
+            rssi = int(signal_level)
         except ValueError:
             continue
-        enc = ss_enc.split()[0] if ss_enc else "?"
-        ssid = ss_enc[len(enc):].strip() or "<hidden>"
+        enc = flags or "?"
+        ssid = ssid_raw or "<hidden>"
         if mhz < 2500:
             chan = 14 if mhz == 2484 else (mhz - 2407) // 5
         else:
@@ -212,11 +260,11 @@ def wifi_poll(db, oui, st):
         row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
         if row:
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=COALESCE(NULLIF(?, ''), vendor),last=? WHERE bssid=?",
-                       (ssid, chan, mhz, int(lvl), enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, int(lvl), now)
+                       (ssid, chan, mhz, rssi, enc, vend, now, bssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                       (bssid, ssid, chan, mhz, int(lvl), enc, vend, now, now))
+                       (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
         n += 1
     db.commit()
@@ -324,22 +372,22 @@ def ble_poll(db, oui, st, sidecar=None, ttl_s=None, expected_uid=None):
     ok, _reason = verify_trusted_sidecar(path, expected_uid=expected_uid)
     if not ok:
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
     try:
         with open(path, "r", encoding="utf-8") as fh:
             snap = json.load(fh)
     except Exception:
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
     if not isinstance(snap, dict):
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
     if snap.get("status") != "LIVE" or snap.get("adapter_enabled") is False:
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
     now = time.time()
     try:
@@ -348,13 +396,13 @@ def ble_poll(db, oui, st, sidecar=None, ttl_s=None, expected_uid=None):
         snap_ts = 0.0
     if snap_ts <= 0 or (now - snap_ts) > ttl or (snap_ts - now) > 300:
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
 
     devices = snap.get("devices")
     if not isinstance(devices, list):
         st["ble"] = "STANDBY_STACK_LOCKED"
-        st["ble_devices"] = 0
+        st.pop("ble_devices", None)
         return
 
     n = 0
@@ -439,12 +487,40 @@ def ble_poll(db, oui, st, sidecar=None, ttl_s=None, expected_uid=None):
     st["ble_src"] = str(snap.get("source") or "android_ble_bridge")
 
 
+def prune_db(db, now=None):
+    if now is None:
+        now = time.time()
+    try:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for table in LAZY_LTE_TABLES:
+            if table in existing:
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+        for table, window_s in TABLE_RETENTION_S.items():
+            if table in existing and now >= window_s:
+                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return True
+    except sqlite3.OperationalError as e:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        log("prune_db error:", e)
+        return False
+
 def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    last_prune = 0.0
     while True:
         t0 = time.time()
         if not os.path.exists(SOCK):
@@ -454,6 +530,9 @@ def main():
         usb_poll(db, st)
         lte_poll(db, st)
         ble_poll(db, oui, st)
+        if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+            prune_db(db, time.time())
+            last_prune = time.monotonic()
         st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
         tmp = OUT + ".tmp"
         with open(tmp, "w") as f:

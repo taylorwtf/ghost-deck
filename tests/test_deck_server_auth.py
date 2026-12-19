@@ -2,6 +2,9 @@
 """Unit and integration tests for Ghost Deck bearer-token auth, Host/Origin validation, and localhost binding."""
 
 import base64
+import contextlib
+import http.client
+import io
 import json
 import os
 import socket
@@ -67,12 +70,18 @@ class TestDeckServerAuth(unittest.TestCase):
         self._orig_acks = deck_server.ACKS_FILE
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_token_file = deck_server.DECK_TOKEN_FILE
+        self._orig_readf_base = deck_server.READF_BASE_DIR
+
+        self.readf_base = os.path.join(self.tmpdir, "adb")
+        self.edge_core_dir = os.path.join(self.readf_base, "edge-core")
+        os.makedirs(self.edge_core_dir, exist_ok=True)
 
         deck_server.RFDB = self.db_path
         deck_server.RING_DIR = self.ring_dir
         deck_server.ACKS_FILE = self.acks_file
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server.AUTH_TOKEN = self.token
+        deck_server.READF_BASE_DIR = self.readf_base
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.port = self.httpd.server_address[1]
@@ -88,6 +97,7 @@ class TestDeckServerAuth(unittest.TestCase):
         deck_server.ACKS_FILE = self._orig_acks
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.DECK_TOKEN_FILE = self._orig_token_file
+        deck_server.READF_BASE_DIR = self._orig_readf_base
 
     def _request(self, method, path, body=None, headers=None):
         hdrs = dict(headers or {})
@@ -214,8 +224,6 @@ class TestDeckServerAuth(unittest.TestCase):
             "/api/export/geojson",
             "/api/stage2",
             "/ring/sample.pcap",
-            "/map",
-            "/map/",
             "/map/apartment-map.js",
             "/ham/api/states",
             "/ws",
@@ -223,6 +231,46 @@ class TestDeckServerAuth(unittest.TestCase):
         for path in endpoints:
             code, _, _ = self._request("GET", path)
             self.assertEqual(code, 401, f"Expected 401 for unauthenticated GET {path}, got {code}")
+
+    def test_loopback_direct_map_and_map_slash_bootstrap_token(self):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/map")
+            resp = conn.getresponse()
+            resp.read()
+            hdrs = dict(resp.getheaders())
+            self.assertEqual(resp.status, 302)
+            self.assertEqual(hdrs.get("Location"), "/map/?kiosk=1")
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+        finally:
+            conn.close()
+
+        code, body, hdrs = self._request("GET", "/map/")
+        self.assertEqual(code, 200)
+        self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+        cookie = hdrs.get("Set-Cookie", "")
+        self.assertIn(f"deck_token={self.token}", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+
+    def test_non_loopback_unauth_map_and_ham_return_401(self):
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            for path in ("/map", "/map/", "/map/apartment-map.js", "/ham/api/states"):
+                code, body, hdrs = self._request(
+                    "GET",
+                    path,
+                    headers={"X-Forwarded-For": "127.0.0.1"},
+                )
+                self.assertEqual(code, 401, f"Expected 401 for unauthenticated LAN GET {path}, got {code}")
+                self.assertNotIn(self.token.encode("utf-8"), body)
+                self.assertNotIn("deck_token=", hdrs.get("Set-Cookie", ""))
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
 
     def test_wrong_token_returns_401(self):
         code, _, _ = self._request(
@@ -352,6 +400,235 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("AUTH INIT FAILED", proc.stderr)
+
+    def test_readf_exact_allowlisted_files_succeed(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        payloads = {
+            "lte_state.json": '{"cells": [1, 2]}',
+            "decoded_cells.json": '{"decoded": true}',
+            "decode_state.json": '{"status": "idle"}',
+            "watchdog_state.json": '{"ok": 1}',
+        }
+        for fname, content in payloads.items():
+            with open(os.path.join(self.edge_core_dir, fname), "w", encoding="utf-8") as fh:
+                fh.write(content)
+
+        for fname, content in payloads.items():
+            for key in (f"edge-core/{fname}", f"/data/adb/edge-core/{fname}"):
+                code, body, _ = self._request(
+                    "POST",
+                    "/api/action",
+                    body={"action": "readf", "file": key},
+                    headers=hdrs,
+                )
+                self.assertEqual(code, 200)
+                data = json.loads(body)
+                self.assertTrue(data["ok"], f"Expected ok=True for {key}, got {data}")
+                self.assertEqual(data["head"], content)
+                self.assertEqual(data["len"], len(content))
+
+    def test_readf_bounds_large_file_read(self):
+        large_content = "A" * 10000
+        with open(os.path.join(self.edge_core_dir, "lte_state.json"), "w", encoding="utf-8") as fh:
+            fh.write(large_content)
+        res = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/lte_state.json"},
+            auth_token=self.token,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["head"]), 900)
+        self.assertEqual(res["head"], "A" * 900)
+        self.assertEqual(res["len"], len(large_content))
+
+    def test_readf_rejects_non_string_file_values(self):
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for bad_val in (None, 123, True, ["edge-core/lte_state.json"], {"file": "edge-core/lte_state.json"}):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": bad_val},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+
+    def test_readf_rejects_substring_bypass_and_canary_symlink(self):
+        """Regression test for CWE-22 substring allowlist bypass and symlink escape."""
+        canary_marker = "INERT_CANARY_READF_BYPASS_7f3a9c\n"
+        canary_path = os.path.join(self.tmpdir, "canary_target.txt")
+        with open(canary_path, "w", encoding="utf-8") as fh:
+            fh.write(canary_marker)
+
+        # Attack 1: external path containing allowlisted substring (exact verification check from spec)
+        ext_edge = os.path.join(self.tmpdir, "edge-core")
+        os.makedirs(ext_edge, exist_ok=True)
+        ext_link = os.path.join(ext_edge, "lte_state.json")
+        os.symlink(canary_path, ext_link)
+
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for bad_path in (
+            ext_link,
+            "/tmp/edge-core/lte_state.json",
+            "/data/adb/edge-core/lte_state.json.bak",
+            "prefix/edge-core/lte_state.json",
+            "edge-core/lte_state.json/extra",
+            "/data/adb/edge-core/../canary_target.txt",
+        ):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": bad_path},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            data = json.loads(body)
+            self.assertEqual(data, {"ok": False, "err": "not whitelisted"}, f"Bypass for {bad_path}: {data}")
+            self.assertNotIn("INERT_CANARY_READF_BYPASS_7f3a9c", body.decode("utf-8"))
+
+        # Attack 2: symlink placed inside allowlisted base dir pointing outside
+        inside_escape_link = os.path.join(self.edge_core_dir, "lte_state.json")
+        os.symlink(canary_path, inside_escape_link)
+        for key in ("edge-core/lte_state.json", "/data/adb/edge-core/lte_state.json"):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": key},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+            self.assertNotIn("INERT_CANARY_READF_BYPASS_7f3a9c", body.decode("utf-8"))
+
+        # Attack 3: symlink inside allowlisted base dir pointing to another file inside base dir (O_NOFOLLOW)
+        real_watchdog = os.path.join(self.edge_core_dir, "watchdog_state.json")
+        with open(real_watchdog, "w", encoding="utf-8") as fh:
+            fh.write('{"wd": true}')
+        inside_same_dir_link = os.path.join(self.edge_core_dir, "decode_state.json")
+        os.symlink(real_watchdog, inside_same_dir_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "readf", "file": "edge-core/decode_state.json"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+
+    def test_readf_rejects_directory_and_handles_missing_file_gracefully(self):
+        # Directory at allowlisted filename must be rejected
+        os.makedirs(os.path.join(self.edge_core_dir, "decoded_cells.json"), exist_ok=True)
+        res_dir = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/decoded_cells.json"},
+            auth_token=self.token,
+        )
+        self.assertEqual(res_dir, {"ok": False, "err": "not whitelisted"})
+
+        # Missing allowlisted file must return clean error
+        res_missing = deck_server.do_action(
+            {"action": "readf", "file": "edge-core/watchdog_state.json"},
+            auth_token=self.token,
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertIn("err", res_missing)
+
+    def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
+        deck_server.STATE.pop("_uas", None)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            for i in range(300):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request(
+                        "GET",
+                        "/nonexistent",
+                        headers={
+                            "Host": f"127.0.0.1:{self.port}",
+                            "User-Agent": f"ua-canary-{i}",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 404)
+                finally:
+                    conn.close()
+        self.assertIsNone(deck_server.STATE.get("_uas"))
+        self.assertNotIn("WEBVIEW-UA", buf.getvalue())
+
+    def test_concurrent_unique_user_agents_no_mutation_errors(self):
+        deck_server.STATE.pop("_uas", None)
+        errors = []
+
+        def worker(worker_id):
+            try:
+                for i in range(40):
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                    try:
+                        conn.request(
+                            "GET",
+                            "/nonexistent",
+                            headers={
+                                "Host": f"127.0.0.1:{self.port}",
+                                "User-Agent": f"concurrent-ua-{worker_id}-{i}",
+                            },
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        if resp.status != 404:
+                            errors.append(f"unexpected status {resp.status}")
+                    finally:
+                        conn.close()
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=worker, args=(w,)) for w in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertIsNone(deck_server.STATE.get("_uas"))
+
+    def test_kiosk_user_agent_updates_last_kiosk_ts(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        try:
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+
+            # Missing User-Agent header should not error or update LAST_KIOSK_TS
+            raw_no_ua = f"GET /nonexistent HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+            resp = self._raw_http(raw_no_ua)
+            self.assertTrue(resp.startswith(b"HTTP/1.0 404") or resp.startswith(b"HTTP/1.1 404"), resp[:80])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Empty and non-kiosk User-Agent headers should not update LAST_KIOSK_TS
+            for ua in ("", "Mozilla/5.0 (X11; Linux x86_64)"):
+                code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": ua})
+                self.assertEqual(code, 404)
+                self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Kiosk User-Agent containing "wv" should update LAST_KIOSK_TS
+            before_wv = time.time()
+            code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": "Mozilla/5.0 (Linux; Android 10; wv)"})
+            self.assertEqual(code, 404)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_wv)
+
+            # Kiosk User-Agent containing "deckkiosk" should update LAST_KIOSK_TS
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            before_kiosk = time.time()
+            code, _, _ = self._request("GET", "/nonexistent", headers={"User-Agent": "deckkiosk/1.0"})
+            self.assertEqual(code, 404)
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
 
 
 if __name__ == "__main__":

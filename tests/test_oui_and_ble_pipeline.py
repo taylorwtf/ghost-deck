@@ -166,7 +166,7 @@ class TestBlePollAndCollector(unittest.TestCase):
         st2 = {}
         rf_collector.ble_poll(self.db, self.oui, st2, sidecar=sidecar, ttl_s=60, expected_uid=self.uid)
         self.assertEqual(st2["ble"], "STANDBY_STACK_LOCKED")
-        self.assertEqual(st2["ble_devices"], 0)
+        self.assertEqual(st2.get("ble_devices", 0), 0)
 
     def test_ble_poll_rejects_untrusted_stale_and_disabled_sidecars(self):
         sidecar = os.path.join(self.root_dir, "ble_state.json")
