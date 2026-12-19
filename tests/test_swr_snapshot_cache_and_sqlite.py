@@ -196,8 +196,10 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
         self.assertEqual(json.loads(warm_payload.decode("utf-8"))["seq"], 1)
         self.assertEqual(build_count, 1)
 
-        # Wait past TTL so cache is warm and stale
+        # Wait past TTL and mutate an input so cache is warm, stale, and dirty
         time.sleep(0.03)
+        with open(os.path.join(self.sent_dir, "deck_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"lte": "DIAG_LIVE_VIA_USB", "wifi": "LIVE", "lte_cells": [], "rev": 2}, fh)
 
         # Launch 6 concurrent callers on the warm stale cache
         barrier = threading.Barrier(6)
@@ -272,6 +274,8 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
         self.assertEqual(json.loads(p1)["seq"], 1)
 
         time.sleep(0.02)
+        with open(os.path.join(self.sent_dir, "deck_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"lte": "DIAG_LIVE_VIA_USB", "wifi": "LIVE", "lte_cells": [], "rev": 2}, fh)
         # Triggers background refresh #2, returns stale #1
         p_stale, _ = deck_server.get_s2_snapshot()
         self.assertEqual(json.loads(p_stale)["seq"], 1)

@@ -329,6 +329,278 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_idle_get_s2_snapshot_skips_rebuilds_when_inputs_unchanged(self):
+        deck_server.S2_CACHE_TTL = 0.02
+        build_count = 0
+        build_lock = threading.Lock()
+        orig_s2_bundle = deck_server.s2_bundle
+
+        def counted_s2_bundle():
+            nonlocal build_count
+            with build_lock:
+                build_count += 1
+            return orig_s2_bundle()
+
+        deck_server.s2_bundle = counted_s2_bundle
+
+        # Initial cold build
+        p1, h1 = deck_server.get_s2_snapshot()
+        self.assertEqual(build_count, 1)
+
+        # Repeated calls well past multiple TTL windows with zero file mutations
+        for _ in range(8):
+            time.sleep(0.03)
+            p_next, h_next = deck_server.get_s2_snapshot()
+            self.assertEqual((p_next, h_next), (p1, h1))
+
+        # Allow any mistakenly spawned background thread to run before asserting
+        time.sleep(0.05)
+        self.assertEqual(
+            build_count,
+            1,
+            "Unchanged stage-2 inputs must not trigger s2_bundle() rebuilds",
+        )
+
+        # invalidate_s2_cache() must still force an immediate rebuild
+        deck_server.invalidate_s2_cache()
+        deck_server.get_s2_snapshot()
+        self.assertEqual(build_count, 2)
+
+    def test_each_stage2_input_mutation_triggers_rebuild_and_ws_push(self):
+        # Use WAL mode on rf.db so we can verify rf.db-wal writes trigger rebuilds
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.commit()
+        conn.close()
+
+        deck_server.S2_CACHE_TTL = 0.02
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        writer = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            _, raw0 = _ws_recv_frame(sock, buf, timeout=2.0)
+            msg0 = json.loads(raw0.decode("utf-8"))
+            self.assertNotIn("hb", msg0)
+
+            def wait_for_ws_msg(predicate, label):
+                deadline = time.monotonic() + 2.0
+                last = None
+                while time.monotonic() < deadline:
+                    _, raw = _ws_recv_frame(sock, buf, timeout=1.0)
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("hb"):
+                        continue
+                    last = msg
+                    if predicate(msg):
+                        return msg
+                self.fail(f"Timed out waiting for WS update after {label}; last={last}")
+
+            # 1. deck_state.json
+            with open(self.state_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "lte": "STANDBY",
+                        "wifi": "LIVE",
+                        "wifi_networks": 5,
+                        "lte_cells": [{"pci": 101, "earfcn": 2100, "rsrp": -75}],
+                    },
+                    fh,
+                )
+            wait_for_ws_msg(
+                lambda m: (m.get("state") or {}).get("wifi_networks") == 5,
+                "deck_state.json",
+            )
+
+            # 2. watchdog_state.json
+            with open(self.wd_file, "w", encoding="utf-8") as fh:
+                json.dump({"rules_active": ["NEW_BSSID", "PAGING_SPIKE"], "alerts": [{"id": 1}]}, fh)
+            wait_for_ws_msg(
+                lambda m: len((m.get("watchdog") or {}).get("alerts") or []) == 1,
+                "watchdog_state.json",
+            )
+
+            # 3. decoded_cells.json
+            with open(os.path.join(self.sent_dir, "decoded_cells.json"), "w", encoding="utf-8") as fh:
+                json.dump([{"pci": 202, "earfcn": 2100, "tac": 99}], fh)
+            wait_for_ws_msg(
+                lambda m: any(c.get("pci") == 202 for c in (m.get("state") or {}).get("lte_cells") or []),
+                "decoded_cells.json",
+            )
+
+            # 4. phy_rssi.json
+            with open(os.path.join(self.sent_dir, "phy_rssi.json"), "w", encoding="utf-8") as fh:
+                json.dump({"last_rssi": -61}, fh)
+            wait_for_ws_msg(
+                lambda m: (m.get("phy") or {}).get("last_rssi") == -61,
+                "phy_rssi.json",
+            )
+
+            # 5. mib_obs.json
+            with open(os.path.join(self.sent_dir, "mib_obs.json"), "w", encoding="utf-8") as fh:
+                json.dump({"obs": 7}, fh)
+            wait_for_ws_msg(
+                lambda m: (m.get("mib") or {}).get("obs") == 7,
+                "mib_obs.json",
+            )
+
+            # 6. paging_obs.json
+            with open(os.path.join(self.sent_dir, "paging_obs.json"), "w", encoding="utf-8") as fh:
+                json.dump({"pages": 13}, fh)
+            wait_for_ws_msg(
+                lambda m: (m.get("paging") or {}).get("pages") == 13,
+                "paging_obs.json",
+            )
+
+            # 7. ha_ok
+            ha_path = os.path.join(self.sent_dir, "ha_ok")
+            with open(ha_path, "w", encoding="utf-8") as fh:
+                fh.write("ok\n")
+            wait_for_ws_msg(lambda m: m.get("ha_ts") is not None, "ha_ok")
+
+            # 8. rf.db via WAL write (rf.db-wal grows without checkpointing main db)
+            writer = sqlite3.connect(self.db_path)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (time.time(), "ABSENT", json.dumps([{"pci": 303, "earfcn": 2100}])),
+            )
+            writer.commit()
+            self.assertGreater(os.path.getsize(self.db_path + "-wal"), 0)
+            wait_for_ws_msg(lambda m: m.get("cells_n") == 2, "rf.db-wal")
+
+            # 9. RING_DIR file
+            with open(os.path.join(self.ring_dir, "seg_0001.pcap"), "wb") as fh:
+                fh.write(b"\x00" * 512)
+            wait_for_ws_msg(
+                lambda m: any(r.get("name") == "seg_0001.pcap" for r in (m.get("ring") or [])),
+                "RING_DIR",
+            )
+
+            # 10. USB_RING file
+            with open(os.path.join(self.usb_ring, "diag_0001.dlf"), "wb") as fh:
+                fh.write(b"\x00" * 1024)
+            wait_for_ws_msg(
+                lambda m: any(r.get("name") == "usb__diag_0001.dlf" for r in (m.get("ring") or []))
+                and (m.get("state") or {}).get("lte") == "DIAG_LIVE_VIA_USB"
+                and (m.get("state") or {}).get("lte_diag_bytes") == 1024,
+                "USB_RING",
+            )
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_usb_ring_freshness_expiry_invalidates_diag_live_without_disk_writes(self):
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"lte": "STANDBY", "wifi": "LIVE", "lte_cells": []}, fh)
+
+        usb_file = os.path.join(self.usb_ring, "expiring.dlf")
+        with open(usb_file, "wb") as fh:
+            fh.write(b"x" * 2048)
+        # Set mtime to 0.20s before the 900-second freshness window expires
+        almost_stale = time.time() - (deck_server.USB_FRESH_WINDOW - 0.20)
+        os.utime(usb_file, (almost_stale, almost_stale))
+
+        deck_server.S2_CACHE_TTL = 0.02
+        build_count = 0
+        orig_s2_bundle = deck_server.s2_bundle
+
+        def counted_s2_bundle():
+            nonlocal build_count
+            build_count += 1
+            return orig_s2_bundle()
+
+        deck_server.s2_bundle = counted_s2_bundle
+        deck_server.invalidate_s2_cache()
+
+        # Initial build sees fresh USB artifact -> DIAG_LIVE_VIA_USB
+        p1, _ = deck_server.get_s2_snapshot()
+        b1 = json.loads(p1.decode("utf-8"))
+        self.assertEqual(b1["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(b1["state"]["lte_diag_bytes"], 2048)
+        self.assertEqual(build_count, 1)
+
+        # Wait past the 900s freshness threshold with ZERO disk writes
+        time.sleep(0.30)
+
+        # Trigger background rebuild on expiry, then wait for swap
+        deadline = time.monotonic() + 1.5
+        b2 = b1
+        while time.monotonic() < deadline:
+            p2, _ = deck_server.get_s2_snapshot()
+            b2 = json.loads(p2.decode("utf-8"))
+            if b2["state"]["lte"] == "STANDBY":
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(b2["state"]["lte"], "STANDBY")
+        self.assertNotIn("lte_diag_bytes", b2["state"])
+        self.assertEqual(build_count, 2)
+
+        # Further idle polls past TTL must not trigger additional rebuilds
+        for _ in range(5):
+            time.sleep(0.03)
+            deck_server.get_s2_snapshot()
+        time.sleep(0.05)
+        self.assertEqual(build_count, 2)
+
+    def test_s2_bundle_scans_usb_ring_once_with_identical_ring_and_lte_fields(self):
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"lte": "STANDBY", "wifi": "LIVE", "lte_cells": []}, fh)
+        with open(os.path.join(self.ring_dir, "a.pcap"), "wb") as fh:
+            fh.write(b"1" * 100)
+        with open(os.path.join(self.usb_ring, "b.dlf"), "wb") as fh:
+            fh.write(b"2" * 300)
+        with open(os.path.join(self.usb_ring, "c.pcap"), "wb") as fh:
+            fh.write(b"3" * 400)
+        with open(os.path.join(self.usb_ring, ".hidden.dlf"), "wb") as fh:
+            fh.write(b"4" * 999)
+
+        orig_scandir = os.scandir
+        usb_scans = 0
+
+        def counted_scandir(path="."):
+            nonlocal usb_scans
+            if path == self.usb_ring:
+                usb_scans += 1
+            return orig_scandir(path)
+
+        deck_server.os.scandir = counted_scandir
+        try:
+            bundle = deck_server.s2_bundle()
+        finally:
+            deck_server.os.scandir = orig_scandir
+
+        self.assertEqual(usb_scans, 1, "s2_bundle() must scan USB_RING only once per rebuild")
+        self.assertEqual(bundle["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(bundle["state"]["lte_diag_bytes"], 700)
+        self.assertEqual(bundle["ring"], deck_server.ring_files())
+        self.assertEqual(
+            bundle["ring"],
+            [
+                {"name": "a.pcap", "size": 100},
+                {"name": "usb__b.dlf", "size": 300},
+                {"name": "usb__c.pcap", "size": 400},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
