@@ -21,6 +21,11 @@
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
 import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
 LOCK = "/root/deck/gnss_log.lock"
@@ -98,27 +103,7 @@ def emit(fh, rec):
 
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
-    parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        lf = os.fdopen(fd, "r+")
-    except Exception:
-        os.close(fd)
-        raise
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        lf.close()
-        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-            return None
-        raise
-    lf.seek(0)
-    lf.truncate(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
-    return lf
+    return safe_io.open_nofollow_lock(path, mode=0o600, create_parent=False)
 
 def main():
     try:
@@ -131,7 +116,11 @@ def main():
         sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
-    fh = open(OUT, "a")
+    try:
+        fh = safe_io.open_nofollow_append(OUT)
+    except OSError as e:
+        print("[gnss_log] failed to open output %s: %s" % (OUT, e), file=sys.stderr, flush=True)
+        sys.exit(1)
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
               "verdict": "GPS HAL chain ends in libloc_stub (no hardware backend); "

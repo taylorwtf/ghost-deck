@@ -382,7 +382,6 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             "sensor_probe.DEFAULT_LAB_DIR": sensor_probe.DEFAULT_LAB_DIR,
             "sensor_probe.DEFAULT_STATE_FILE": sensor_probe.DEFAULT_STATE_FILE,
             "sensor_probe.DEFAULT_JSONL_FILE": sensor_probe.DEFAULT_JSONL_FILE,
-            "sensor_probe.DEFAULT_LOCK_FILE": sensor_probe.DEFAULT_LOCK_FILE,
             "gnss_probe.DEFAULT_OUT_DIR": str(gnss_probe.DEFAULT_OUT_DIR),
             "gnss_probe.DEFAULT_LOCK_PATH": str(gnss_probe.DEFAULT_LOCK_PATH),
             "rtl_sdr.DEFAULT_OUT_DIR": str(rtl_sdr.DEFAULT_OUT_DIR),
@@ -398,8 +397,9 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             self.assertNotIn("/root/deck/lab", path_val, f"{label} leaked into /root/deck/lab")
             self.assertNotIn("/data/adb/edge-core", path_val, f"{label} leaked into /data/adb/edge-core")
 
-        # Shared hardware ALSA arbitration lock must remain untouched for talk_ptt.py coordination
+        # Root-owned lockfiles under /root/deck/ (CWE-59 defense & ALSA coordination)
         self.assertEqual(acoustic_probe.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
+        self.assertEqual(sensor_probe.DEFAULT_LOCK_FILE, "/root/deck/sensor_probe.lock")
 
     def test_direct_script_execution_chroot_style(self) -> None:
         scripts = [

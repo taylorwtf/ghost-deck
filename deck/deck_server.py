@@ -7,6 +7,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 LOGGER = logging.getLogger("deck_server")
 
 B = "/sys/class/power_supply/battery"
@@ -2495,9 +2500,13 @@ class H(BaseHTTPRequestHandler):
                 aid = str(p.get('id', '')); st = str(p.get('state', 'ACK'))
                 d = acks_get()
                 d[aid] = st
-                tmp = ACKS_FILE + '.tmp'
-                with open(tmp, 'w') as af: af.write(json.dumps(d))
-                os.replace(tmp, ACKS_FILE)
+                safe_io.atomic_write_json_safe(
+                    ACKS_FILE,
+                    d,
+                    prefix='.tmp_acks_',
+                    suffix='.json',
+                    create_parent=True,
+                )
                 self._send(200, json.dumps({'ok': True, 'acks': d}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
@@ -2524,11 +2533,14 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open(ACTLOG_JSONL, "a") as af:
+                with safe_io.open_nofollow_append(ACTLOG_JSONL) as af:
                     af.write(json.dumps({"ts": time.time(),
                                          "action": p.get("action"),
                                          "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
                                          "result": res}) + "\n")
+            except OSError as log_err:
+                if log_err.errno in (errno.ELOOP, errno.EINVAL):
+                    LOGGER.warning("actlog write refused for %s: %s", ACTLOG_JSONL, log_err)
             except Exception:
                 pass
             self._send(200, json.dumps(res))
