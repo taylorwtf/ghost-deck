@@ -876,27 +876,86 @@ def _parse_cells_payload(data):
             return [parsed]
     return []
 
+def _compress_bucket_runs(buckets):
+    if not buckets:
+        return []
+    ordered = sorted(buckets)
+    runs = []
+    start = ordered[0]
+    end = ordered[0]
+    for b in ordered[1:]:
+        if b == end + 1:
+            end = b
+        else:
+            runs.append([start, end])
+            start = b
+            end = b
+    runs.append([start, end])
+    return runs
+
+
 def lte_truth(hours=24):
-    out = {"hours": hours}
+    bucket_s = 600
+    win_s = max(bucket_s, hours * 3600)
+    bucket_count = max(1, int(round(win_s / bucket_s)))
+    out = {"hours": hours, "bucket_s": bucket_s, "bucket_count": bucket_count}
     try:
         with contextlib.closing(s2_db()) as c:
-            now = time.time(); t0 = now - hours * 3600
+            now = time.time()
+            t0 = now - win_s
+            out["window_start"] = t0
+            out["window_end"] = now
             rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
             per = {}
-            sim = None; sim_ts = None
+            sim = None
+            sim_ts = None
             for ts, s_, data in rows:
-                if s_: sim = s_; sim_ts = ts
+                ts_f = float(ts)
+                if s_:
+                    sim = s_
+                    sim_ts = ts_f
+                b = int((ts_f - t0) // bucket_s)
+                if b < 0:
+                    b = 0
+                elif b >= bucket_count:
+                    b = bucket_count - 1
                 for r in _parse_cells_payload(data):
-                    k = str(r.get("pci"))
-                    e = per.setdefault(k, {"pci": r.get("pci"), "earfcn": r.get("earfcn"), "hits": []})
-                    e["hits"].append(ts)
-                    if r.get("earfcn") is not None: e["earfcn"] = r.get("earfcn")
+                    pci = r.get("pci")
+                    earfcn = r.get("earfcn")
+                    k = (pci, earfcn)
+                    e = per.get(k)
+                    if e is None:
+                        e = {"pci": pci, "earfcn": earfcn, "hits": [], "buckets": set()}
+                        per[k] = e
+                    e["hits"].append(ts_f)
+                    e["buckets"].add(b)
             cells = []
-            for k, e in sorted(per.items(), key=lambda kv: -len(kv[1]["hits"]))[:10]:
-                cells.append({"pci": e["pci"], "earfcn": e["earfcn"], "n": len(e["hits"]),
-                              "first": e["hits"][0], "last": e["hits"][-1]})
+            ordered = sorted(
+                per.items(),
+                key=lambda kv: (
+                    -len(kv[1]["hits"]),
+                    -kv[1]["hits"][-1],
+                    kv[1]["pci"] is None,
+                    str(kv[1]["pci"]),
+                    kv[1]["earfcn"] is None,
+                    str(kv[1]["earfcn"]),
+                ),
+            )
+            for _, e in ordered[:10]:
+                runs = _compress_bucket_runs(e["buckets"])
+                cells.append({
+                    "pci": e["pci"],
+                    "earfcn": e["earfcn"],
+                    "n": len(e["hits"]),
+                    "first": e["hits"][0],
+                    "last": e["hits"][-1],
+                    "bucket_runs": runs,
+                    "active_buckets": len(e["buckets"]),
+                })
             out["cells"] = cells
-            out["sim"] = sim; out["sim_ts"] = sim_ts
+            out["total_cells"] = len(per)
+            out["sim"] = sim
+            out["sim_ts"] = sim_ts
             mib = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
             out["mib"] = json.loads(mib[1]) if mib else None
             out["mib_ts"] = mib[0] if mib else None
