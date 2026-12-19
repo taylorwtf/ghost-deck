@@ -268,7 +268,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(summary, {"rrc_parsed": 0, "cells": 0, "mibs": 0, "pages": 0})
 
     def test_commit_failure_rolls_back_preserves_sha_and_updates_sidecars(self):
-        self._write_multi_file_dlfs()
+        sizes = self._write_multi_file_dlfs()
         connect_calls, spies, out, err = self._run_decode_with_spy(
             lte_decode, fail_on_commit=True
         )
@@ -296,11 +296,8 @@ class TestLteDecodeBatching(unittest.TestCase):
         finally:
             conn.close()
 
-        # Verify st["sha"] and st["offsets"] were NOT updated
-        with open(self.paths["STATE_F"]) as sf:
-            state = json.load(sf)
-        self.assertEqual(state.get("sha", {}), {})
-        self.assertEqual(state.get("offsets", {}), {})
+        # Verify save_state() was NOT called on rollback (offsets, sha, qc_offset unpersisted)
+        self.assertFalse(os.path.exists(self.paths["STATE_F"]))
 
         # Verify JSON sidecars were still written so downstream readers do not stall
         for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
@@ -309,6 +306,29 @@ class TestLteDecodeBatching(unittest.TestCase):
             lte_state = json.load(lf)
         self.assertEqual(lte_state["state"], "DIAG_SIB_LIVE")
         self.assertEqual(len(lte_state["cells"]), 2)
+
+        # Second healthy pass retries from offset 0 and commits all 6 tables + state
+        connect_calls2, spies2, _, err2 = self._run_decode_with_spy(
+            lte_decode, fail_on_commit=False
+        )
+        self.assertEqual(err2, "")
+        self.assertEqual(len(connect_calls2), 1)
+        self.assertIn("COMMIT", spies2[0].executed)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 3)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM mib").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT n, recs FROM paging").fetchone(), (2, 4))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+        finally:
+            conn.close()
+        with open(self.paths["STATE_F"]) as sf:
+            state = json.load(sf)
+        self.assertEqual(state["offsets"], sizes)
+        self.assertEqual(state["sha"], sizes)
+        self.assertIn("qc_offset", state)
 
     def test_db_upsert_obs_wrapper_uses_hardened_connection(self):
         connect_calls = []
@@ -375,17 +395,14 @@ class TestLteDecodeBatching(unittest.TestCase):
                     try:
                         sizes = self._write_multi_file_dlfs()
 
-                        # Pass 1: commit fails -> offsets and sha must remain empty
+                        # Pass 1: commit fails -> state file must not be written
                         connect_calls, spies, _, err = self._run_decode_with_spy(
                             mod, fail_on_commit=True
                         )
                         self.assertEqual(len(connect_calls), 1)
                         self.assertIn("db_err", err)
                         self.assertIn("ROLLBACK", spies[0].executed)
-                        with open(self.paths["STATE_F"]) as sf:
-                            state_after_fail = json.load(sf)
-                        self.assertEqual(state_after_fail.get("offsets", {}), {})
-                        self.assertEqual(state_after_fail.get("sha", {}), {})
+                        self.assertFalse(os.path.exists(self.paths["STATE_F"]))
 
                         # Pass 2: healthy retry -> all six tables, offsets, and sha populate
                         connect_calls, spies, out, err = self._run_decode_with_spy(
@@ -442,8 +459,9 @@ class TestLteDecodeBatching(unittest.TestCase):
             st1 = json.load(sf)
         self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
 
-        # Append chunk2 and fail commit on Pass 2
-        chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77))
+        # Append chunk2 with a shifted timestamp and fail commit on Pass 2
+        q_shifted = ((1700001000 - lte_decode.QC_EPOCH) * 50) << 20
+        chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77), q_ts=q_shifted)
         with open(dlf_path, "ab") as f:
             f.write(chunk2)
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=True)
@@ -451,6 +469,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         with open(self.paths["STATE_F"]) as sf:
             st2 = json.load(sf)
         self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st2.get("qc_offset"), st1.get("qc_offset"))
 
         # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
@@ -486,6 +505,106 @@ class TestLteDecodeBatching(unittest.TestCase):
             state = json.load(sf)
         self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
         self.assertEqual(state.get("sha", {}), {})
+
+    def test_outer_exception_preserves_live_lte_state_and_handles_cold_start(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                with tempfile.TemporaryDirectory() as td:
+                    lte_state_path = os.path.join(td, "lte_state.json")
+                    missing_ring = os.path.join(td, "does_not_exist")
+                    paths = {
+                        "RING": missing_ring,
+                        "RFDB": os.path.join(td, "rf.db"),
+                        "PHY_F": os.path.join(td, "phy_rssi.json"),
+                        "LTE_STATE": lte_state_path,
+                        "STATE_F": os.path.join(td, "decode_state.json"),
+                        "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                        "MIB_F": os.path.join(td, "mib_obs.json"),
+                        "PAGE_F": os.path.join(td, "paging_obs.json"),
+                    }
+
+                    # Warm start: prior DIAG_SIB_LIVE state must be preserved on outer exception
+                    prior_live = {
+                        "state": "DIAG_SIB_LIVE",
+                        "sim": "ABSENT",
+                        "cells": [{"pci": 101, "earfcn": 2100, "cell_id": 1001}],
+                        "rrc_logs_total": 5,
+                        "mib_obs": 2,
+                        "paging_win": 1,
+                        "diag_decode_ts": 1700000000.0,
+                        "rsrp": -92,
+                        "band": 12,
+                    }
+                    with open(lte_state_path, "w", encoding="utf-8") as lf:
+                        json.dump(prior_live, lf)
+
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with mock.patch.multiple(mod, **paths), \
+                         redirect_stdout(out_buf), \
+                         redirect_stderr(err_buf):
+                        mod.decode_once()
+
+                    self.assertIn("decode_err", err_buf.getvalue())
+                    self.assertEqual(json.loads(out_buf.getvalue().strip())["rrc_parsed"], -1)
+                    with open(lte_state_path, encoding="utf-8") as lf:
+                        after_warm_err = json.load(lf)
+                    self.assertEqual(after_warm_err["state"], "DIAG_SIB_LIVE")
+                    self.assertEqual(after_warm_err["cells"], prior_live["cells"])
+                    self.assertEqual(after_warm_err["rrc_logs_total"], 5)
+                    self.assertEqual(after_warm_err["diag_decode_ts"], 1700000000.0)
+                    self.assertEqual(after_warm_err["rsrp"], -92)
+                    self.assertEqual(after_warm_err["band"], 12)
+
+                    # Cold start: no prior diag_decode_ts -> write DIAG_SILENT without clobbering lte_watch fields
+                    cold_watch = {"rsrp": -98, "band": 4}
+                    with open(lte_state_path, "w", encoding="utf-8") as lf:
+                        json.dump(cold_watch, lf)
+
+                    out_buf2, err_buf2 = io.StringIO(), io.StringIO()
+                    with mock.patch.multiple(mod, **paths), \
+                         redirect_stdout(out_buf2), \
+                         redirect_stderr(err_buf2):
+                        mod.decode_once()
+
+                    self.assertIn("decode_err", err_buf2.getvalue())
+                    with open(lte_state_path, encoding="utf-8") as lf:
+                        after_cold_err = json.load(lf)
+                    self.assertEqual(after_cold_err["state"], "DIAG_SILENT")
+                    self.assertEqual(after_cold_err["cells"], [])
+                    self.assertEqual(after_cold_err["rrc_logs_total"], -1)
+                    self.assertGreater(after_cold_err["diag_decode_ts"], 0)
+                    self.assertEqual(after_cold_err["rsrp"], -98)
+                    self.assertEqual(after_cold_err["band"], 4)
+
+    def test_qc_ts_and_dlf_reader_monotonic_across_20ms_rollover(self):
+        qcsuper_src = os.path.join(DECK_DIR, "lte", "qcsuper", "src")
+        if qcsuper_src not in sys.path:
+            sys.path.insert(0, qcsuper_src)
+        from qcsuper.inputs.dlf_read import DlfReader
+
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        base_q = base_ticks << 20
+        q_before = base_q | 0xFFFFF
+        q_after = (base_ticks + 1) << 20
+
+        for fn in (lte_decode.qc_ts, ld_test.qc_ts):
+            t_before = fn(q_before)
+            t_after = fn(q_after)
+            self.assertGreaterEqual(t_after, t_before)
+            self.assertLess(t_after - t_before, 1e-6)
+
+        stream = _dlf_packet(0xB112, b"\x00" * 4, q_ts=q_before) + _dlf_packet(
+            0xB112, b"\x00" * 4, q_ts=q_after
+        )
+        reader = DlfReader(io.BytesIO(stream))
+        dispatched = []
+        reader.dispatch_diag_log = lambda lt, data, hdr, ts: dispatched.append(ts)
+        with self.assertRaises(SystemExit) as cm:
+            reader.read_loop()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(len(dispatched), 2)
+        self.assertGreaterEqual(dispatched[1], dispatched[0])
+        self.assertLess(dispatched[1] - dispatched[0], 1e-6)
 
 
 if __name__ == "__main__":

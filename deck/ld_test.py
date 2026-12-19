@@ -210,6 +210,7 @@ def decode_once():
         manifest_rows = []
         manifest_shas = {}
         pending_offsets = {}
+        pending_qc_offset = None
         phy_rows = []
         mib_rows = []
         paging_rows = []
@@ -320,7 +321,7 @@ def decode_once():
             else:
                 _sha_cache.pop(path, None)
             pending_offsets[path] = off
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+            if off >= sz and st.get("sha", {}).get(path) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
@@ -336,7 +337,7 @@ def decode_once():
         if phy_samples:
             samples = list(phy_samples)
             try:
-                st["qc_offset"] = round(
+                pending_qc_offset = round(
                     samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
             except Exception:
@@ -388,12 +389,15 @@ def decode_once():
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
                                   paging_rows=paging_rows, cells_rows=cells_rows)
+        except Exception as e:
+            print("db_err", e, file=sys.stderr)
+        else:
             st["offsets"].update(pending_offsets)
             if flushed and manifest_shas:
                 st.setdefault("sha", {}).update(manifest_shas)
-        except Exception as e:
-            print("db_err", e, file=sys.stderr)
-        save_state(st)
+            if pending_qc_offset is not None:
+                st["qc_offset"] = pending_qc_offset
+            save_state(st)
     except Exception as e:
         st = None
         cells = {}
@@ -418,7 +422,7 @@ def decode_once():
             ls = json.load(lf)
     except Exception:
         pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+    if ls.get("diag_decode_ts", 0) and n_parsed <= 0 and not mibs and not pages:
         pass  # nothing new decoded; keep prior decoded fields
     else:
         ls.update(upd)
