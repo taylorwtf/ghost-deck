@@ -4,10 +4,15 @@
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
 import ctypes, glob, json, os, socket, sqlite3, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import trusted_io
+
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"
+SIDE = "/data/adb/edge-core/rf_state.json"
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -26,6 +31,16 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+TABLE_RETENTION_S = {
+    "rssi_hist": RETENTION_S,
+    "events": 30 * 86400,
+    "cells": RETENTION_S,
+    "phy": RETENTION_S,
+    "sib1": RETENTION_S,
+    "mib": RETENTION_S,
+    "paging": RETENTION_S,
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -41,6 +56,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     c.commit()
     return c
@@ -74,13 +92,13 @@ def wpa(cmd):
         out = []
         while True:
             try:
-                d = s.recv(4096)
+                d = s.recv(65536)
             except socket.timeout:
                 break
             if not d: break
             out.append(d.decode("utf-8", "replace"))
-            if len(d) < 4096: break
-        return "\n".join(out)
+            if len(d) < 65536: break
+        return "".join(out)
     except Exception as e:
         return "ERR " + str(e)
     finally:
@@ -174,6 +192,7 @@ def wifi_poll(db, oui, st):
                            (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
+                hist_add(db, "w:" + bssid, lvl, now)
             n += 1
         db.commit()
         st["wifi"] = "LIVE"
@@ -218,6 +237,7 @@ def wifi_poll(db, oui, st):
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
                        (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
+            hist_add(db, "w:" + bssid, rssi, now)
         n += 1
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
@@ -263,11 +283,38 @@ def lte_poll(db, st):
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        s = json.load(open(SIDE))
-        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), s.get("sim", "?"), json.dumps(s)))
+        sim, cells = trusted_io.read_rf_state(SIDE)
+        db.execute("INSERT INTO cells VALUES(?,?,?)", (time.time(), sim, json.dumps(cells)))
         db.commit()
     except Exception:
         pass
+
+def prune_db(db, now=None):
+    if now is None:
+        now = time.time()
+    try:
+        existing = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for table in LAZY_LTE_TABLES:
+            if table in existing:
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+        for table, window_s in TABLE_RETENTION_S.items():
+            if table in existing and now >= window_s:
+                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return True
+    except sqlite3.OperationalError as e:
+        try:
+            db.rollback()
+        except sqlite3.Error:
+            pass
+        log("prune_db error:", e)
+        return False
 
 def main():
     db = db_init()
@@ -278,23 +325,31 @@ def main():
     last_prune = 0.0
     while True:
         t0 = time.time()
-        if not os.path.exists(SOCK):
-            ensure_socks_mount()
-        st = {"ts": time.strftime("%FT%T%z")}
-        wifi_poll(db, oui, st)
-        if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-            prune_rssi_hist(db, time.time())
-            last_prune = time.monotonic()
-        usb_poll(db, st)
-        lte_poll(db, st)
-        st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-        st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-        tmp = OUT + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, OUT)
-        wpa("SCAN")
-        time.sleep(max(1, SCAN_S - (time.time() - t0)))
+        try:
+            if not os.path.exists(SOCK):
+                ensure_socks_mount()
+            st = {"ts": time.strftime("%FT%T%z")}
+            wifi_poll(db, oui, st)
+            usb_poll(db, st)
+            lte_poll(db, st)
+            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+                prune_db(db, time.time())
+                last_prune = time.monotonic()
+            st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+            st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+            tmp = OUT + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, OUT)
+            wpa("SCAN")
+        except Exception as e:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            log("loop error:", e)
+        finally:
+            time.sleep(max(1, SCAN_S - (time.time() - t0)))
 
 if __name__ == "__main__":
     main()

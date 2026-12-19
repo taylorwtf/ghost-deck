@@ -24,7 +24,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from deck.lab.sensor_probe import (
+    DEFAULT_JSONL_BACKUPS,
     DEFAULT_JSONL_FILE,
+    DEFAULT_JSONL_MAX_BYTES,
     DEFAULT_LOCK_FILE,
     DEFAULT_STATE_FILE,
     SENSOR_TYPES,
@@ -52,6 +54,7 @@ from deck.lab.sensor_probe.evdev import (
 from deck.lab.sensor_probe.fusion import Complementary9DOFFilter
 from deck.lab.sensor_probe.io_utils import (
     LockBusyError,
+    RotatingJsonlWriter,
     SingleInstanceLock,
     append_jsonl,
     atomic_write_json,
@@ -127,6 +130,8 @@ class LabFusionDaemon:
         mag_alpha: float = 0.92,
         declination_deg: float = 0.0,
         scale_overrides: Optional[Dict[str, float]] = None,
+        jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+        jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
     ) -> None:
         self.sys_root = sys_root
         self.proc_root = proc_root
@@ -134,6 +139,11 @@ class LabFusionDaemon:
         self.state_file = state_file
         self.jsonl_file = jsonl_file
         self.lock_file = lock_file
+        self.jsonl_writer = RotatingJsonlWriter(
+            jsonl_file,
+            max_total_bytes=jsonl_max_bytes,
+            backup_count=jsonl_backups,
+        )
         self.poll_interval_s = max(0.005, float(poll_interval_s))
         self.emit_interval_s = max(0.02, float(emit_interval_s))
         self.rescan_interval_s = max(0.5, float(rescan_interval_s))
@@ -440,6 +450,7 @@ class LabFusionDaemon:
                         k: v.to_dict() for k, v in inv.sensors.items()
                     },
                 },
+                writer=self.jsonl_writer,
             )
             atomic_write_json(self.state_file, self.build_state_snapshot("RUNNING"))
 
@@ -459,7 +470,11 @@ class LabFusionDaemon:
                     atomic_write_json(
                         self.state_file, self.build_state_snapshot("RUNNING")
                     )
-                    append_jsonl(self.jsonl_file, self.build_jsonl_record())
+                    append_jsonl(
+                        self.jsonl_file,
+                        self.build_jsonl_record(),
+                        writer=self.jsonl_writer,
+                    )
                     last_emit_mono = now_mono
 
                 time.sleep(self.poll_interval_s)
@@ -478,6 +493,7 @@ class LabFusionDaemon:
                         "pid": os.getpid(),
                         "disabled_on_exit": disabled,
                     },
+                    writer=self.jsonl_writer,
                 )
             except OSError:
                 pass
@@ -516,6 +532,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dev-root", default="/dev")
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--jsonl-file", default=DEFAULT_JSONL_FILE)
+    parser.add_argument("--jsonl-max-bytes", type=int, default=DEFAULT_JSONL_MAX_BYTES)
+    parser.add_argument("--jsonl-backups", type=int, default=DEFAULT_JSONL_BACKUPS)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
     parser.add_argument("--poll-interval", type=float, default=0.05)
     parser.add_argument("--emit-interval", type=float, default=0.2)
@@ -550,6 +568,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         mag_alpha=args.mag_alpha,
         declination_deg=args.declination_deg,
         scale_overrides=overrides,
+        jsonl_max_bytes=args.jsonl_max_bytes,
+        jsonl_backups=args.jsonl_backups,
     )
     return daemon.run(duration_s=args.duration)
 

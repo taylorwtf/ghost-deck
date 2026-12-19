@@ -110,6 +110,8 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "DECK_TOKEN_FILE": deck_server.DECK_TOKEN_FILE,
             "_TELEMETRY_SNAPSHOT": deck_server._TELEMETRY_SNAPSHOT,
+            "_TELEMETRY_LAST_REQUEST_TS": deck_server._TELEMETRY_LAST_REQUEST_TS,
+            "TELEMETRY_ACTIVE_WINDOW": deck_server.TELEMETRY_ACTIVE_WINDOW,
             "DAEMON_SCAN_TTL": deck_server.DAEMON_SCAN_TTL,
         }
 
@@ -124,6 +126,8 @@ class TestTelemetryAndTailer(unittest.TestCase):
         deck_server.AUTH_TOKEN = self.token
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server._TELEMETRY_SNAPSHOT = None
+        deck_server._TELEMETRY_LAST_REQUEST_TS = None
+        deck_server._TELEMETRY_WAKE.clear()
         deck_server._GNSS_TAILER.reset()
         deck_server._ALERTS_TAILER.reset()
         deck_server._ACTLOG_TAILER.reset()
@@ -134,6 +138,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
     def tearDown(self):
         for k, v in self._orig.items():
             setattr(deck_server, k, v)
+        deck_server._TELEMETRY_WAKE.clear()
         deck_server._GNSS_TAILER.reset()
         deck_server._ALERTS_TAILER.reset()
         deck_server._ACTLOG_TAILER.reset()
@@ -212,6 +217,121 @@ class TestTelemetryAndTailer(unittest.TestCase):
             release_dumpsys.set()
             httpd.shutdown()
             httpd.server_close()
+
+    def test_telemetry_loop_idle_does_not_collect(self):
+        """Idle telemetry_loop must perform zero collections and stop cleanly."""
+        stop = threading.Event()
+        with mock.patch.object(deck_server, "collect_telemetry_once") as m_collect:
+            t = threading.Thread(
+                target=deck_server.telemetry_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "active_window": 0.2},
+                daemon=True,
+            )
+            t.start()
+            time.sleep(0.18)
+            self.assertEqual(m_collect.call_count, 0)
+            stop.set()
+            t.join(timeout=1.0)
+            self.assertFalse(t.is_alive(), "telemetry_loop did not exit on stop_event while idle")
+            self.assertEqual(m_collect.call_count, 0)
+
+    def test_telemetry_loop_wakes_on_demand_and_pauses_after_window(self):
+        """telemetry() wakes telemetry_loop immediately; loop pauses after active_window expires."""
+        stop = threading.Event()
+        collected = threading.Event()
+        calls = []
+
+        def fake_collect():
+            calls.append(time.monotonic())
+            collected.set()
+            return deck_server._empty_telemetry_snapshot()
+
+        with mock.patch.object(deck_server, "collect_telemetry_once", side_effect=fake_collect):
+            t = threading.Thread(
+                target=deck_server.telemetry_loop,
+                kwargs={"interval": 0.02, "stop_event": stop, "active_window": 0.12},
+                daemon=True,
+            )
+            t.start()
+            try:
+                # Stays idle before any telemetry() call
+                time.sleep(0.08)
+                self.assertEqual(len(calls), 0)
+
+                # First telemetry() call returns immediately and wakes the loop
+                t0 = time.perf_counter()
+                snap = deck_server.telemetry()
+                self.assertLess((time.perf_counter() - t0) * 1000.0, 20.0)
+                self.assertIn("cpu", snap)
+                self.assertTrue(collected.wait(timeout=0.5), "telemetry_loop did not wake on telemetry()")
+
+                # Keeps collecting periodically while inside active_window
+                time.sleep(0.07)
+                self.assertGreaterEqual(len(calls), 2)
+
+                # Wait past active_window so loop transitions back to idle
+                time.sleep(0.18)
+                count_after_pause = len(calls)
+                time.sleep(0.12)
+                self.assertEqual(
+                    len(calls),
+                    count_after_pause,
+                    "telemetry_loop continued collecting after active_window expired",
+                )
+
+                # A subsequent telemetry() call wakes the loop again
+                collected.clear()
+                deck_server.telemetry()
+                self.assertTrue(collected.wait(timeout=0.5), "telemetry_loop did not re-wake on demand")
+                self.assertGreater(len(calls), count_after_pause)
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive())
+
+    def test_telemetry_loop_idle_vs_active_subprocess_forks(self):
+        """Idle loop performs zero subprocess forks; active loop collects and caches snapshot."""
+        stop = threading.Event()
+        collected = threading.Event()
+        orig_collect = deck_server.collect_telemetry_once
+
+        def tracked_collect():
+            res = orig_collect()
+            collected.set()
+            return res
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "ip":
+                return subprocess.CompletedProcess(cmd, 0, stdout="inet 10.0.0.5/24\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="rssi[-48]\n", stderr="")
+
+        with (
+            mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run) as m_run,
+            mock.patch.object(deck_server, "collect_telemetry_once", side_effect=tracked_collect),
+        ):
+            t = threading.Thread(
+                target=deck_server.telemetry_loop,
+                kwargs={"interval": 0.05, "stop_event": stop, "active_window": 0.2},
+                daemon=True,
+            )
+            t.start()
+            try:
+                time.sleep(0.15)
+                self.assertEqual(m_run.call_count, 0, "Idle telemetry_loop forked subprocesses")
+
+                # First call returns empty snapshot immediately while waking background collector
+                first = deck_server.telemetry()
+                self.assertEqual(first["ips"], [])
+                self.assertTrue(collected.wait(timeout=1.0), "Active telemetry_loop did not collect")
+                self.assertGreaterEqual(m_run.call_count, 1)
+
+                # Subsequent call returns populated snapshot
+                second = deck_server.telemetry()
+                self.assertEqual(second["ips"], ["10.0.0.5"])
+            finally:
+                stop.set()
+                t.join(timeout=1.0)
+                self.assertFalse(t.is_alive())
 
     def test_ips_uses_explicit_timeout(self):
         with mock.patch.object(

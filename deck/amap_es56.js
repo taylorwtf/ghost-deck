@@ -219,9 +219,9 @@ const STYLE = `
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid ${P.line};border-radius:4px;padding:0 14px;height:44px;
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
  display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
-.amap button:hover{border-color:${P.line2};background:${P.panel2}}
+.amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;padding:0;justify-content:center}
 .amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
@@ -271,8 +271,9 @@ const STYLE = `
 .amap.idle #gFurn{opacity:.25}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
-.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #2A3A4E;
+.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
   border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+.amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
 .amap .hermes .hico{width:20px;height:20px;display:inline-grid;place-items:center;font-size:15px}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
@@ -314,6 +315,8 @@ const STYLE = `
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
+.amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
@@ -323,8 +326,9 @@ const STYLE = `
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid ${P.line};border-radius:4px;
+.amap .bar{position:relative;height:62px;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
+.amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
 .amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:20px;font-weight:600;
  font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
@@ -337,33 +341,40 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid ${P.line};cursor:pointer;
+.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
+.amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid ${P.line2};border-radius:4px;
+.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
+.amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
- border:1px solid ${P.line2};color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
-.amap dialog{background:${P.panel};color:${P.txt};border:1px solid ${P.line2};border-radius:6px;padding:20px;
+.amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
  min-width:min(520px,92vw);font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
- border:1px solid ${P.line};border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+.amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus{outline-offset:-2px}
+.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
+.amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){.amap aside{display:none}}
 `;
 const SKELETON = `
@@ -645,6 +656,13 @@ class MapCore {
     this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
     this._vReply = "";
     this._vState = "offline";
+    this._vRendered = null;
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = false;
+    this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
@@ -658,30 +676,92 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
-    b.onclick = () => fetch(
-      this.voiceUrl + "/hold",
-      { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
-    ).catch(() => {
-    });
-    setInterval(() => this.voicePoll(), 1500);
+    b.onclick = () => {
+      this._voiceFails = 0;
+      const done = () => {
+        this._voiceFails = 0;
+        this.voicePoll();
+      };
+      fetch(
+        this.voiceUrl + "/hold",
+        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+      ).then(done, done);
+    };
+    if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
+      this._voiceVisBound = true;
+      this._onVoiceVis = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          if (this._voiceTimer) {
+            clearTimeout(this._voiceTimer);
+            this._voiceTimer = null;
+          }
+        } else {
+          this.voicePoll();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVoiceVis);
+    }
+    this.voiceSchedule(1500);
+  }
+  voiceSchedule(delay) {
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._voiceTimer = setTimeout(() => {
+      this._voiceTimer = null;
+      this.voicePoll();
+    }, delay);
   }
   voicePoll() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (this._voicePolling) return;
     const b = this.el("#bHermes");
     if (!b) return;
-    fetch(this.voiceUrl + "/status").then((r) => r.json()).then((st) => this.voiceState(b, st.state, st.reply)).catch(() => this.voiceState(b, "offline", null));
+    if (this._voiceTimer) {
+      clearTimeout(this._voiceTimer);
+      this._voiceTimer = null;
+    }
+    this._voicePolling = true;
+    fetch(this.voiceUrl + "/status")
+      .then((r) => {
+        if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
+        return r.json();
+      })
+      .then((st) => {
+        this._voicePolling = false;
+        this._voiceFails = 0;
+        this.voiceState(b, st && st.state, st && st.reply);
+        this.voiceSchedule(1500);
+      })
+      .catch(() => {
+        this._voicePolling = false;
+        this._voiceFails = (this._voiceFails || 0) + 1;
+        this.voiceState(b, "offline", null);
+        const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+        this.voiceSchedule(delay);
+      });
   }
   voiceState(b, st, reply) {
-    this._vState = st || "offline";
-    b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
-    b.classList.add("st-" + this._vState);
-    b.querySelector(".htx").textContent = {
-      idle: "HERMES",
-      listening: "LISTENING",
-      transcribing: "HEARING",
-      thinking: "THINKING",
-      speaking: "SPEAKING",
-      offline: "OFFLINE"
-    }[this._vState] || "HERMES";
+    const next = st || "offline";
+    this._vState = next;
+    if (next !== this._vRendered) {
+      this._vRendered = next;
+      b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
+      b.classList.add("st-" + next);
+      const htx = b.querySelector(".htx");
+      if (htx) {
+        htx.textContent = {
+          idle: "HERMES",
+          listening: "LISTENING",
+          transcribing: "HEARING",
+          thinking: "THINKING",
+          speaking: "SPEAKING",
+          offline: "OFFLINE"
+        }[next] || "HERMES";
+      }
+    }
     if (reply && reply !== this._vReply) {
       this._vReply = reply;
       this.toast("HERMES: " + reply);
@@ -879,7 +959,7 @@ class MapCore {
       const s = this.states[data.entity_id] || (this.states[data.entity_id] = { entity_id: data.entity_id, state: "off", attributes: {} });
       if (svc === "turn_on") {
         s.state = "on";
-        s.attributes.brightness = data.brightness == null ? s.attributes.brightness || 200 : data.brightness;
+        s.attributes.brightness = Number.isFinite(data.brightness) ? data.brightness : s.attributes.brightness || 200;
       }
       if (svc === "turn_on" && data.hs_color) s.attributes.hs_color = data.hs_color;
       if (svc === "turn_off") {
@@ -903,9 +983,14 @@ class MapCore {
       return false;
     }
   }
+  normalizePct(pct) {
+    const raw = typeof pct === "number" ? pct : typeof pct === "string" && pct.trim() !== "" ? +pct : NaN;
+    return Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 100;
+  }
   async turnOn(e, pct, kelvinV, colorV) {
-    if (pct <= 0) return this.call("turn_off", { entity_id: e });
-    const d = { entity_id: e, brightness: Math.max(1, Math.round(pct * 2.55)) };
+    const p = this.normalizePct(pct);
+    if (p <= 0) return this.call("turn_off", { entity_id: e });
+    const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
     if (kelvinV && this.canTemp(e)) d.kelvin = kelvinV;
     if (colorV && this.canColor(e)) d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
@@ -957,11 +1042,13 @@ class MapCore {
     const list = all.filter((e) => this.live(e) && !this.unreachable(e));
     const skipped = all.length - list.length;
     if (!list.length) return this.toast("no controllable lamps in " + r.name, true);
+    const p = what === "off" ? 0 : this.normalizePct(pct);
+    const isOff = what === "off" || p <= 0;
     for (const e of list) {
-      if (what === "off") await this.call("turn_off", { entity_id: e });
-      else await this.turnOn(e, pct);
+      if (isOff) await this.call("turn_off", { entity_id: e });
+      else await this.turnOn(e, p);
     }
-    this.toast(r.name + " \xB7 " + (what === "off" ? "off" : pct + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
+    this.toast(r.name + " \xB7 " + (isOff ? "off" : p + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
   }
   async runScene(sc) {
     const rooms = sc.rooms || {};
@@ -1948,7 +2035,10 @@ class MapCore {
           else this.turnOn(id, a === "on" ? this.brightness(id) || 100 : +a, this.sheetK, col);
         } else {
           if (a === "off") this.roomAction(id, "off");
-          else this.roomAction(id, "on", +a);
+          else {
+            const pct = a === "on" ? 100 : +a;
+            this.roomAction(id, "on", Number.isFinite(pct) ? pct : 100);
+          }
         }
       };
     });
@@ -2001,15 +2091,17 @@ class MapCore {
     this.paint();
     this.toast(on ? "edit mode" : "editing done");
   }
+  async allOff(requireConfirm) {
+    const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
+    const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
+    if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
+    if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
+    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
+    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+  }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
-    this.el("#bAllOff").onclick = async () => {
-      const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
-      const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
-      if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
-      for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
-    };
+    this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
@@ -2132,7 +2224,6 @@ class MapCore {
       sw.className = "sw";
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
-      inp.style.cssText = `flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid ${P.line};border-radius:3px;font:inherit`;
       inp.value = r.name == null ? "" : String(r.name);
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
@@ -2666,7 +2757,7 @@ if (!customElements.get(TAG)) customElements.define(TAG, ApartmentMapCard);
       if (sc) core.runScene(sc);
       else core.toast("no scene named " + name, true);
     },
-    allOff: () => core.wrap.querySelector("#bAllOff").click()
+    allOff: () => core.allOff()
   };
   if (q.get("edit") === "1" && !core.kiosk) core.setEdit(true);
 })();
