@@ -312,6 +312,138 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def _cipher_events(self):
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute(
+            "SELECT src, kind, data FROM events WHERE kind LIKE 'CIPHER_%' ORDER BY rowid"
+        ).fetchall()
+        conn.close()
+        return rows
+
+    def test_classify_wifi_cipher_cases(self):
+        cases = [
+            # Unknown / fallback / empty / non-string
+            (None, "UNKNOWN"),
+            ("", "UNKNOWN"),
+            ("   ", "UNKNOWN"),
+            ("?", "UNKNOWN"),
+            (" ? ", "UNKNOWN"),
+            (123, "UNKNOWN"),
+            ([], "UNKNOWN"),
+            ("[]", "UNKNOWN"),
+            ("[ ]", "UNKNOWN"),
+            ("garbage", "UNKNOWN"),
+            ("[WAPI-PSK][ESS]", "UNKNOWN"),
+            ("[ESS]garbage", "UNKNOWN"),
+            ("][ESS][", "UNKNOWN"),
+            ("[WPA", "UNKNOWN"),
+            # Open networks (Android ScanResult, wpa_supplicant flags, legacy literal)
+            ("[ESS]", "OPEN"),
+            ("[IBSS]", "OPEN"),
+            ("[ESS][WPS]", "OPEN"),
+            ("[WPS][ESS]", "OPEN"),
+            ("[ESS][UTF-8]", "OPEN"),
+            ("[ESS][P2P]", "OPEN"),
+            ("[ESS][WPS-PBC][UTF-8][P2P]", "OPEN"),
+            ("  [ess]  ", "OPEN"),
+            ("OPEN", "OPEN"),
+            (" open ", "OPEN"),
+            ("[OPEN][ESS]", "OPEN"),
+            ("[ESS", "OPEN"),
+            # Legacy WEP
+            ("[WEP][ESS]", "WEP"),
+            ("[WEP][IBSS]", "WEP"),
+            ("[WEP-40][ESS]", "WEP"),
+            ("[wep][ess]", "WEP"),
+            ("WEP", "WEP"),
+            ("[WEP", "WEP"),
+            # Legacy WPA-PSK / WPA1 without WPA2/RSN/SAE
+            ("[WPA-PSK-TKIP][ESS]", "WPA-PSK"),
+            ("[WPA-PSK-CCMP][ESS]", "WPA-PSK"),
+            ("[WPA-PSK-TKIP+CCMP][ESS]", "WPA-PSK"),
+            ("[WPA-NONE-TKIP][IBSS]", "WPA-PSK"),
+            ("[WPA-EAP-TKIP][ESS]", "WPA-PSK"),
+            ("[wpa-psk-tkip][ess]", "WPA-PSK"),
+            ("WPA-PSK", "WPA-PSK"),
+            ("[WPA-PSK-TK", "WPA-PSK"),
+            # Strong / modern / transition-mode networks
+            ("[WPA2-PSK-CCMP][ESS]", "STRONG"),
+            ("[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]", "STRONG"),
+            ("[WPA3-SAE-CCMP][ESS]", "STRONG"),
+            ("[RSN-SAE-CCMP][ESS]", "STRONG"),
+            ("[RSN-OWE-CCMP][ESS]", "STRONG"),
+            ("[OWE][ESS]", "STRONG"),
+            ("[WPA-PSK-CCMP][WPA2-PSK-CCMP][ESS]", "STRONG"),
+            ("[WPA-PSK-TKIP+CCMP][WPA2-PSK-TKIP+CCMP][ESS]", "STRONG"),
+            ("[WPA2-EAP-CCMP][ESS]", "STRONG"),
+            ("[WPA2-EAP/SHA1-CCMP][RSN-EAP/SHA1-CCMP][ESS]", "STRONG"),
+            ("[WPA-EAP-CCMP][ESS]", "STRONG"),
+            ("[EAP-GCMP][ESS]", "STRONG"),
+            ("[wpa2-psk-ccmp][ess]", "STRONG"),
+            ("WPA2", "STRONG"),
+            ("WPA3", "STRONG"),
+            ("RSN", "STRONG"),
+            ("SAE", "STRONG"),
+            ("OWE", "STRONG"),
+            ("[WPA2-PSK", "STRONG"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(rf_watchdog.classify_wifi_cipher(raw), expected)
+
+    def test_run_cycle_classifies_capabilities_and_deduplicates_daily(self):
+        day1_ts = 1700000000.0
+        day2_ts = day1_ts + 86400.0
+        self._insert_wifi([
+            ("aa:11:22:33:44:01", "CoffeeOpen", 1, 2412, -55, "[ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:02", "AdHocOpen", 6, 2437, -60, "[IBSS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:03", "LegacyWpa", 11, 2462, -62, "[WPA-PSK-TKIP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:04", "OldWep", 1, 2412, -65, "[WEP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:05", "StrongWpa2", 36, 5180, -50, "[WPA2-PSK-CCMP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:06", "StrongRsn", 40, 5200, -52, "[WPA2-PSK-CCMP][RSN-PSK-CCMP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:07", "StrongWpa3", 44, 5220, -48, "[WPA3-SAE-CCMP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:08", "TransitionNet", 48, 5240, -54, "[WPA-PSK-CCMP][WPA2-PSK-CCMP][ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:09", "FallbackUnknown", 1, 2412, -70, "?", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:0a", "EmptyCipher", 6, 2437, -72, "", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:0b", "NullCipher", 11, 2462, -73, None, "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:0c", "<hidden>", 1, 2412, -66, "[ESS]", "V", day1_ts, day1_ts),
+            ("aa:11:22:33:44:0d", "", 6, 2437, -68, "[WEP][ESS]", "V", day1_ts, day1_ts),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}, "cipher_evt": None}
+        alerts = []
+
+        with mock.patch("rf_watchdog.time.time", return_value=day1_ts):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            expected_day1 = [
+                ("watchdog", "CIPHER_OPEN", "CoffeeOpen aa:11:22:33:44:01"),
+                ("watchdog", "CIPHER_OPEN", "AdHocOpen aa:11:22:33:44:02"),
+                ("watchdog", "CIPHER_WPA-PSK", "LegacyWpa aa:11:22:33:44:03"),
+                ("watchdog", "CIPHER_WEP", "OldWep aa:11:22:33:44:04"),
+            ]
+            self.assertEqual(self._cipher_events(), expected_day1)
+            self.assertEqual(
+                set(base["cipher_evt"].keys()),
+                {
+                    "aa:11:22:33:44:01|OPEN",
+                    "aa:11:22:33:44:02|OPEN",
+                    "aa:11:22:33:44:03|WPA-PSK",
+                    "aa:11:22:33:44:04|WEP",
+                },
+            )
+
+            # Second cycle on same day must deduplicate all cipher events and not mark dirty.
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertFalse(wrote)
+            self.assertEqual(self._cipher_events(), expected_day1)
+
+        # Next day should emit once again per insecure BSSID.
+        with mock.patch("rf_watchdog.time.time", return_value=day2_ts):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            self.assertEqual(len(self._cipher_events()), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, re, sqlite3, time
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -42,6 +42,75 @@ def ha_push(entity, state, attrs):
         urllib.request.urlopen(req, timeout=5).read()
     except Exception:
         pass
+
+
+INSECURE_WIFI_CIPHERS = ("OPEN", "WEP", "WPA-PSK")
+
+_STRONG_PROTO_RE = re.compile(r"(?<![A-Z0-9])(?:WPA2|WPA3|RSN|SAE|OWE)(?![A-Z0-9])")
+_EAP_RE = re.compile(r"(?<![A-Z0-9])EAP(?![A-Z0-9])")
+_MODERN_SUITE_RE = re.compile(
+    r"(?<![A-Z0-9])(?:CCMP|GCMP|SUITE[_-]B|SHA256|SHA384|BIP|AES)(?![A-Z0-9])"
+)
+_WEP_RE = re.compile(r"(?<![A-Z0-9])WEP(?![A-Z0-9])")
+_WPA_LEGACY_RE = re.compile(r"(?<![A-Z0-9])WPA-")
+_BRACKET_TOKEN_RE = re.compile(r"\[([^\[\]]+)(?:\]|$)")
+_BRACKET_SEGMENT_RE = re.compile(r"\[[^\[\]]*(?:\]|$)")
+_OPEN_NON_SECURITY_FLAGS = frozenset(
+    {
+        "ESS",
+        "IBSS",
+        "WPS",
+        "UTF-8",
+        "P2P",
+        "HS20",
+        "MESH",
+        "DMG",
+        "PBSS",
+        "OCB",
+        "PREAUTH",
+        "MFPC",
+        "MFPR",
+        "OPEN",
+    }
+)
+
+
+def classify_wifi_cipher(cipher):
+    """Classify a raw wifi.cipher capability string into a canonical security class.
+
+    Returns one of: 'OPEN', 'WEP', 'WPA-PSK', 'STRONG', or 'UNKNOWN'.
+    """
+    if not isinstance(cipher, str):
+        return "UNKNOWN"
+    raw = cipher.strip()
+    if not raw or raw == "?":
+        return "UNKNOWN"
+    upper = raw.upper()
+
+    if _STRONG_PROTO_RE.search(upper):
+        return "STRONG"
+    if _EAP_RE.search(upper) and _MODERN_SUITE_RE.search(upper):
+        return "STRONG"
+    if _WEP_RE.search(upper):
+        return "WEP"
+    if _WPA_LEGACY_RE.search(upper):
+        return "WPA-PSK"
+    if upper == "OPEN":
+        return "OPEN"
+
+    if "[" in upper:
+        remainder = _BRACKET_SEGMENT_RE.sub("", upper).strip()
+        if not remainder:
+            tokens = [t.strip() for t in _BRACKET_TOKEN_RE.findall(upper) if t.strip()]
+            if tokens and all(
+                tok in _OPEN_NON_SECURITY_FLAGS
+                or tok.startswith("WPS-")
+                or tok.startswith("P2P-")
+                for tok in tokens
+            ):
+                return "OPEN"
+
+    return "UNKNOWN"
 
 
 def normalize_base(base):
@@ -171,14 +240,19 @@ def run_cycle(base, alerts, dirty=False):
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
+            cipher_cls = classify_wifi_cipher(cipher)
+            if cipher_cls in INSECURE_WIFI_CIPHERS and ssid and ssid != "<hidden>":
                 _day = int(ts // 86400)
                 _ce = base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                if not isinstance(_ce, dict):
+                    _ce = {}
+                    base["cipher_evt"] = _ce
+                dedup_key = bssid + "|" + cipher_cls
+                if _ce.get(dedup_key) != _day:
+                    _ce[dedup_key] = _day
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+                               (ts, "watchdog", "CIPHER_" + cipher_cls, f"{ssid} {bssid}"))
         cells = st.get("cells") or []
         if cells:
             for c in cells:
