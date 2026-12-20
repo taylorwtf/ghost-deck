@@ -206,25 +206,36 @@ const STYLE = `
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .amap svg.ic{width:15px;height:15px;display:block;flex:0 0 auto}
-.amap header{display:flex;align-items:center;gap:10px;padding:0 16px;height:56px;flex:0 0 auto;
+/* header reflow & Chrome 56 margin spacing (WCAG 1.4.10 / 2.5.8) */
+.amap header{display:flex;flex-wrap:wrap;align-items:center;padding:2px 16px;min-height:56px;height:auto;flex:0 0 auto;
  background:${P.panel};border-bottom:1px solid ${P.line};z-index:6}
-.amap .brand{display:flex;align-items:center;gap:8px;color:${P.txt};font-weight:600;letter-spacing:.22em;
+.amap header>*{margin:3px 10px 3px 0}
+.amap header>*:last-child{margin-right:0}
+.amap header>.spacer,.amap header>#sceneBtns{margin:0}
+.amap #sceneBtns{display:inline-flex;flex-wrap:wrap;align-items:center;max-width:100%}
+.amap #sceneBtns>button{margin:3px 10px 3px 0}
+.amap .brand{display:flex;align-items:center;flex-shrink:0;color:${P.txt};font-weight:600;letter-spacing:.22em;
  text-transform:uppercase;font-size:11px}
-.amap .brand svg{width:14px;height:14px;color:${P.ui}}
-.amap .chips{display:flex;align-items:center;gap:18px;color:${P.dim};font-size:13px;letter-spacing:.06em;
- text-transform:uppercase;overflow:hidden;white-space:nowrap}
+.amap .brand>*+*{margin-left:8px}
+.amap .brand svg{width:14px;height:14px;color:${P.ui};flex-shrink:0}
+.amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:13px;letter-spacing:.06em;
+ text-transform:uppercase;overflow:visible;white-space:normal;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
+.amap .chips>span{margin:2px 18px 2px 0;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
+.amap .chips>span:last-child{margin-right:0}
 .amap .chips b{color:${P.txt};font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
-.amap .chips .clk{font-size:32px;font-weight:600;letter-spacing:.04em;color:${P.txt};
+.amap .chips .clk{font-size:32px;line-height:1.1;font-weight:600;letter-spacing:.04em;color:${P.txt};
  font-variant-numeric:tabular-nums;text-transform:none}
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
  background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
- display:inline-flex;align-items:center;gap:7px;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+ display:inline-flex;align-items:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.amap button>*+*{margin-left:7px}
 .amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
-.amap button.icon{width:44px;padding:0;justify-content:center}
-.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600;gap:9px}
+.amap button.icon{width:44px;min-width:44px;min-height:44px;padding:0;justify-content:center;flex-shrink:0}
+.amap button.scene{height:44px;font-size:12.5px;letter-spacing:.14em;font-weight:600}
+.amap button.scene>*+*{margin-left:9px}
 .amap button.scene svg{width:18px;height:18px}
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
@@ -271,11 +282,12 @@ const STYLE = `
 .amap.idle #gFurn{opacity:.25}
 /* Hermes voice surface: one dot tells the whole state at a glance. The pulse runs
    only while a session is live (a 9px compositor blip, not a repaint storm). */
-.amap .hermes{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
+.amap .hermes{display:flex;align-items:center;flex-shrink:0;min-height:44px;background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);
   border-radius:8px;color:#9FB2C8;font:inherit;font-size:12.5px;letter-spacing:.14em;cursor:pointer}
+.amap .hermes>*+*{margin-left:8px}
 .amap .hermes:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .hermes .hdot{width:9px;height:9px;border-radius:50%;background:#3C4E63;flex:none;transition:background .2s,box-shadow .2s}
-.amap .hermes .hico{width:20px;height:20px;display:inline-grid;place-items:center;font-size:15px}
+.amap .hermes .hico{width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;font-size:15px}
 .amap .hermes .hico img{width:20px;height:20px;object-fit:contain}
 .amap .hermes.st-listening .hdot{background:#FFC85E;box-shadow:0 0 10px #FFC85E;animation:amapvp 1s ease-in-out infinite}
 .amap .hermes.st-transcribing .hdot,.amap .hermes.st-thinking .hdot{background:#FFC85E;box-shadow:0 0 6px #FFC85E}
@@ -376,6 +388,23 @@ const STYLE = `
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){.amap aside{display:none}}
+@media (max-width:720px){
+ .amap{overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
+ .amap header{padding:6px 10px}
+ .amap header>*{margin:3px 8px 3px 0}
+ .amap header>.spacer{display:none}
+ .amap header>#sceneBtns{margin:0}
+ .amap #sceneBtns>button{margin:3px 8px 3px 0}
+ .amap .chips{flex:1 0 100%;width:100%;font-size:12px}
+ .amap .chips>span{margin:2px 12px 2px 0}
+ .amap .chips b{font-size:14px}
+ .amap .chips .clk{font-size:20px}
+ .amap button{padding:0 10px}
+ .amap button.icon{padding:0}
+ .amap button.scene,.amap .hermes{font-size:11.5px;letter-spacing:.1em}
+ .amap main{flex:1 0 auto;min-height:260px}
+ .amap #stage{min-height:260px}
+}
 `;
 const SKELETON = `
 <header>
@@ -385,7 +414,7 @@ const SKELETON = `
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
-  <span id="sceneBtns" style="display:contents"></span>
+  <span id="sceneBtns"></span>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
