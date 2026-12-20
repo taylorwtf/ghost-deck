@@ -46,6 +46,8 @@ from deck.lab.power_profile import (
     STANDBY_SYSFS_UNAVAILABLE,
     STATUS_OK,
     STATUS_STANDBY,
+    THERMAL_ALERT_C,
+    THERMAL_MAX_VALID_C,
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
     USB_TELEMETRY_ATTRS,
     VERIFY_UNVERIFIED,
@@ -89,12 +91,13 @@ def read_thermal_zones(sys_root: str = "/sys") -> List[Dict[str, Any]]:
             continue  # unconnected on this board
         else:
             scaled = val / 1000.0  # bms/pmu/charger: milli-degrees
-        if 0 < scaled < 90:
+        if 0 < scaled <= THERMAL_MAX_VALID_C:
             out.append(
                 {
                     "zone": typ,
                     "path": zone_dir,
                     "c": round(scaled, 1),
+                    "thermal_alert": scaled >= THERMAL_ALERT_C,
                 }
             )
     return out
@@ -312,6 +315,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
+    thermal_alert = any(bool(z.get("thermal_alert")) for z in thermals)
 
     cpu_govs: Dict[str, Optional[str]] = {}
     pattern = os.path.join(
@@ -340,6 +344,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,
+        "thermal_alert": thermal_alert,
         "zram": zram,
         "cpu_governors": cpu_govs,
         "devfreq_governors": devfreq_govs,
@@ -438,6 +443,7 @@ def run_capability_probe(
             "zram_present": telemetry["zram"] is not None,
             "mW": telemetry["mW"],
             "max_temp_c": telemetry["max_temp_c"],
+            "thermal_alert": telemetry["thermal_alert"],
         },
         "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
     }

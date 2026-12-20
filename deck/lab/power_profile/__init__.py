@@ -105,6 +105,12 @@ DEFAULT_LOW_PCT = 40
 DEFAULT_HIGH_PCT = 80
 DEFAULT_DEADMAN_SECONDS = 300.0
 
+THERMAL_MAX_VALID_C = 125.0
+THERMAL_ALERT_C = 90.0
+DEFAULT_THERMAL_HIGH_C = 75.0
+DEFAULT_THERMAL_LOW_C = 65.0
+THERMAL_STEP_DOWN_PROFILE = "recon_low_heat"
+
 UNVERIFIED_HARDWARE_ASSUMPTIONS = (
     "Writable PMIC charging attributes (charging_enabled, input_suspend, "
     "constant_charge_current_max) remain unverified until Stage 1 probe.py "
