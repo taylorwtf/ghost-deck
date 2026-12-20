@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Offline real-signal verification script for deck/lab/optical_probe/.
+
+Evaluates recorded Stage B outputs under ``/data/local/lab/optical_probe/``:
+1. Lens-covered vs. lit-room luminance delta: verifies ``max_luma - min_luma``
+   exceeds the measurable real-signal delta threshold with zero synthetic values.
+2. Hand-wave motion energy spike: verifies peak ``motion_energy`` rises clearly
+   above the static baseline noise floor.
+3. Alert-correlation timestamp alignment: verifies at least one recorded
+   ``rf_optical_witness`` links a target ``deck/rf_watchdog.py`` alert rule to
+   a live optical witness window within ``--max-align-sec``.
+4. Storage cap and lock hygiene: verifies JSONL storage stays strictly within
+   the ``RotatingJsonlWriter`` cap and the ``flock`` lockfile is released.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import statistics
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+if __package__ in (None, ""):
+    sys.path.insert(
+        0,
+        os.path.dirname(
+            os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            )
+        ),
+    )
+
+from deck.lab.optical_probe import (
+    DEFAULT_LOCK_FILE,
+    DEFAULT_MAX_JSONL_BYTES,
+    DEFAULT_SAMPLES_JSONL,
+    DEFAULT_WITNESS_JSONL,
+    STATUS_LIVE,
+    TARGET_ALERT_RULES,
+)
+from deck.lab.runtime import is_lock_held
+
+DEFAULT_MIN_LUMA_DELTA = 25.0
+DEFAULT_MIN_MOTION_DELTA = 5.0
+DEFAULT_MIN_MOTION_SNR = 2.5
+DEFAULT_MAX_ALIGN_SEC = 15.0
+
+
+def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
+    """Load records from an active JSONL file and any rotated ``.N`` backups."""
+    records: List[Dict[str, Any]] = []
+    backups: List[tuple[int, str]] = []
+    for candidate in glob.glob(f"{base_path}.*"):
+        suffix = candidate[len(base_path) + 1 :]
+        if suffix.isdigit():
+            backups.append((int(suffix), candidate))
+    # Oldest backup first, active file last
+    ordered_paths = [p for _, p in sorted(backups, reverse=True)]
+    if os.path.isfile(base_path):
+        ordered_paths.append(base_path)
+
+    for path in ordered_paths:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict):
+                        records.append(rec)
+        except OSError:
+            continue
+    return records
+
+
+def verify_luminance_delta(
+    samples: List[Dict[str, Any]],
+    *,
+    min_delta: float = DEFAULT_MIN_LUMA_DELTA,
+) -> Dict[str, Any]:
+    """Check lens-covered (dark) vs. lit-room luminance separation."""
+    lumas = [
+        float(rec["mean_luma"])
+        for rec in samples
+        if rec.get("status") == STATUS_LIVE
+        and isinstance(rec.get("mean_luma"), (int, float))
+        and not isinstance(rec.get("mean_luma"), bool)
+    ]
+    if len(lumas) < 2:
+        return {
+            "passed": False,
+            "reason": "insufficient_live_luma_samples",
+            "sample_count": len(lumas),
+            "min_luma": None,
+            "max_luma": None,
+            "delta_luma": None,
+            "required_min_delta": min_delta,
+        }
+    min_l = min(lumas)
+    max_l = max(lumas)
+    delta = max_l - min_l
+    passed = delta >= float(min_delta)
+    return {
+        "passed": passed,
+        "reason": "ok" if passed else "luminance_delta_below_threshold",
+        "sample_count": len(lumas),
+        "min_luma": round(min_l, 4),
+        "max_luma": round(max_l, 4),
+        "delta_luma": round(delta, 4),
+        "required_min_delta": float(min_delta),
+    }
+
+
+def verify_motion_energy_spike(
+    samples: List[Dict[str, Any]],
+    *,
+    min_delta: float = DEFAULT_MIN_MOTION_DELTA,
+    min_snr: float = DEFAULT_MIN_MOTION_SNR,
+) -> Dict[str, Any]:
+    """Check hand-wave motion energy spike above the static noise floor."""
+    motions = [
+        float(rec["motion_energy"])
+        for rec in samples
+        if rec.get("status") == STATUS_LIVE
+        and isinstance(rec.get("motion_energy"), (int, float))
+        and not isinstance(rec.get("motion_energy"), bool)
+    ]
+    if len(motions) < 2:
+        return {
+            "passed": False,
+            "reason": "insufficient_motion_samples",
+            "sample_count": len(motions),
+            "static_floor": None,
+            "peak_motion_energy": None,
+            "spike_delta": None,
+            "snr": None,
+        }
+
+    # Estimate static noise floor as the median of the lower half of readings
+    sorted_m = sorted(motions)
+    lower_half = sorted_m[: max(1, len(sorted_m) // 2)]
+    floor = statistics.median(lower_half)
+    peak = sorted_m[-1]
+    spike_delta = peak - floor
+    snr = peak / max(floor, 0.1)
+    passed = spike_delta >= float(min_delta) and snr >= float(min_snr)
+    return {
+        "passed": passed,
+        "reason": "ok" if passed else "motion_spike_below_threshold",
+        "sample_count": len(motions),
+        "static_floor": round(floor, 4),
+        "peak_motion_energy": round(peak, 4),
+        "spike_delta": round(spike_delta, 4),
+        "snr": round(snr, 3),
+        "required_min_delta": float(min_delta),
+        "required_min_snr": float(min_snr),
+    }
+
+
+def verify_alert_correlation(
+    witness_records: List[Dict[str, Any]],
+    *,
+    max_align_sec: float = DEFAULT_MAX_ALIGN_SEC,
+) -> Dict[str, Any]:
+    """Check that at least one target RF alert aligns to a live optical window."""
+    target_set = set(TARGET_ALERT_RULES)
+    aligned: List[Dict[str, Any]] = []
+    unaligned_count = 0
+
+    for rec in witness_records:
+        if rec.get("record_type") != "rf_optical_witness":
+            continue
+        alert = rec.get("alert") or {}
+        window = rec.get("optical_window") or {}
+        rule = str(alert.get("rule") or "")
+        if rule not in target_set:
+            continue
+        delta = window.get("nearest_sample_delta_s")
+        if (
+            window.get("correlated") is True
+            and window.get("optical_status") == STATUS_LIVE
+            and isinstance(window.get("mean_luma"), (int, float))
+            and isinstance(delta, (int, float))
+            and abs(float(delta)) <= float(max_align_sec)
+        ):
+            aligned.append(
+                {
+                    "rule": rule,
+                    "nearest_sample_delta_s": float(delta),
+                    "mean_luma": window.get("mean_luma"),
+                    "peak_motion_energy": window.get("peak_motion_energy"),
+                }
+            )
+        else:
+            unaligned_count += 1
+
+    passed = len(aligned) >= 1
+    best_delta = (
+        min(abs(item["nearest_sample_delta_s"]) for item in aligned)
+        if aligned
+        else None
+    )
+    return {
+        "passed": passed,
+        "reason": "ok" if passed else "no_aligned_rf_optical_witness",
+        "aligned_count": len(aligned),
+        "unaligned_count": unaligned_count,
+        "rules_matched": sorted({item["rule"] for item in aligned}),
+        "best_abs_delta_s": round(best_delta, 3) if best_delta is not None else None,
+        "max_align_sec": float(max_align_sec),
+    }
+
+
+def verify_storage_and_lock(
+    samples_path: str,
+    witness_path: str,
+    lock_path: str,
+    *,
+    max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+) -> Dict[str, Any]:
+    """Verify aggregate JSONL bytes <= cap and flock lockfile is released."""
+    total_bytes = 0
+    for base in (samples_path, witness_path):
+        candidates = [base] + glob.glob(f"{base}.*")
+        for p in set(candidates):
+            try:
+                if os.path.isfile(p):
+                    total_bytes += os.path.getsize(p)
+            except OSError:
+                pass
+
+    lock_held = is_lock_held(lock_path)
+    within_cap = total_bytes <= int(max_total_bytes)
+    passed = within_cap and not lock_held
+    reason = "ok"
+    if not within_cap:
+        reason = "storage_cap_exceeded"
+    elif lock_held:
+        reason = "lockfile_still_held"
+    return {
+        "passed": passed,
+        "reason": reason,
+        "total_jsonl_bytes": total_bytes,
+        "max_total_bytes": int(max_total_bytes),
+        "lock_held": lock_held,
+    }
+
+
+def run_verification(
+    *,
+    samples_jsonl: str = str(DEFAULT_SAMPLES_JSONL),
+    witness_jsonl: str = str(DEFAULT_WITNESS_JSONL),
+    lock_file: str = str(DEFAULT_LOCK_FILE),
+    min_luma_delta: float = DEFAULT_MIN_LUMA_DELTA,
+    min_motion_delta: float = DEFAULT_MIN_MOTION_DELTA,
+    min_motion_snr: float = DEFAULT_MIN_MOTION_SNR,
+    max_align_sec: float = DEFAULT_MAX_ALIGN_SEC,
+    max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+) -> Dict[str, Any]:
+    samples = load_jsonl_stream(samples_jsonl)
+    witness_records = load_jsonl_stream(witness_jsonl)
+
+    luma_res = verify_luminance_delta(samples, min_delta=min_luma_delta)
+    motion_res = verify_motion_energy_spike(
+        samples, min_delta=min_motion_delta, min_snr=min_motion_snr
+    )
+    corr_res = verify_alert_correlation(
+        witness_records, max_align_sec=max_align_sec
+    )
+    hygiene_res = verify_storage_and_lock(
+        samples_jsonl, witness_jsonl, lock_file, max_total_bytes=max_total_bytes
+    )
+
+    all_passed = (
+        luma_res["passed"]
+        and motion_res["passed"]
+        and corr_res["passed"]
+        and hygiene_res["passed"]
+    )
+    return {
+        "status": "PASS" if all_passed else "FAIL",
+        "passed": all_passed,
+        "checks": {
+            "luminance_delta": luma_res,
+            "motion_energy_spike": motion_res,
+            "alert_correlation": corr_res,
+            "storage_and_lock": hygiene_res,
+        },
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Offline real-signal verifier for deck/lab/optical_probe/."
+    )
+    parser.add_argument(
+        "--samples-jsonl",
+        default=str(DEFAULT_SAMPLES_JSONL),
+        help=f"Path to optical_samples.jsonl (default: {DEFAULT_SAMPLES_JSONL}).",
+    )
+    parser.add_argument(
+        "--witness-jsonl",
+        default=str(DEFAULT_WITNESS_JSONL),
+        help=f"Path to optical_witness.jsonl (default: {DEFAULT_WITNESS_JSONL}).",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=str(DEFAULT_LOCK_FILE),
+        help=f"Path to optical_probe.lock (default: {DEFAULT_LOCK_FILE}).",
+    )
+    parser.add_argument(
+        "--min-luma-delta",
+        type=float,
+        default=DEFAULT_MIN_LUMA_DELTA,
+        help="Minimum lens-covered vs. lit-room luminance delta (default: 25.0).",
+    )
+    parser.add_argument(
+        "--min-motion-delta",
+        type=float,
+        default=DEFAULT_MIN_MOTION_DELTA,
+        help="Minimum hand-wave motion spike delta above floor (default: 5.0).",
+    )
+    parser.add_argument(
+        "--min-motion-snr",
+        type=float,
+        default=DEFAULT_MIN_MOTION_SNR,
+        help="Minimum peak-to-floor motion SNR ratio (default: 2.5).",
+    )
+    parser.add_argument(
+        "--max-align-sec",
+        type=float,
+        default=DEFAULT_MAX_ALIGN_SEC,
+        help="Maximum alert-to-optical timestamp delta in seconds (default: 15.0).",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_JSONL_BYTES,
+        help=f"Maximum aggregate JSONL bytes (default: {DEFAULT_MAX_JSONL_BYTES}).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON verification report.",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    report = run_verification(
+        samples_jsonl=args.samples_jsonl,
+        witness_jsonl=args.witness_jsonl,
+        lock_file=args.lock_file,
+        min_luma_delta=args.min_luma_delta,
+        min_motion_delta=args.min_motion_delta,
+        min_motion_snr=args.min_motion_snr,
+        max_align_sec=args.max_align_sec,
+        max_total_bytes=args.max_bytes,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"=== Optical Probe Real-Signal Verification: {report['status']} ===")
+        for name, detail in report["checks"].items():
+            mark = "PASS" if detail["passed"] else "FAIL"
+            print(f"  [{mark}] {name}: {detail['reason']}")
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

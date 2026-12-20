@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Stage B opt-in RF-correlated optical witness worker.
+
+Gated behind ``DECK_LAB_OPTICAL_PROBE=1``. When unset, stays in ``STANDBY``
+(``STANDBY_OPT_IN_REQUIRED``) with zero hardware capture.
+
+Uses ``deck/lab/runtime.py``:
+- ``LabInstanceLock`` for single-instance ``flock`` enforcement
+  (``STANDBY_LOCK_CONTENDED`` on duplicate invocation, clean release on exit
+  or ``SIGINT``/``SIGTERM``).
+- ``RotatingJsonlWriter`` to cap aggregate JSONL storage under
+  ``/data/local/lab/optical_probe/`` (default 10 MiB total across samples +
+  witness streams).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+
+if __package__ in (None, ""):
+    sys.path.insert(
+        0,
+        os.path.dirname(
+            os.path.dirname(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            )
+        ),
+    )
+
+from deck.lab.optical_probe import (
+    DEFAULT_MAX_JSONL_BYTES,
+    DEFAULT_WATCHDOG_STATE,
+    ENV_OPT_IN,
+    MODULE_NAME,
+    REASON_LOCK_CONTENDED,
+    REASON_OPT_IN_REQUIRED,
+    STATUS_LIVE,
+    STATUS_STANDBY,
+    atomic_write_json,
+    get_bridge_dir,
+    is_opt_in_enabled,
+)
+from deck.lab.optical_probe.backends import (
+    DEFAULT_BRIDGE_STALE_SEC,
+    BaseOpticalBackend,
+    create_backend,
+)
+from deck.lab.optical_probe.correlator import (
+    DEFAULT_CORRELATION_WINDOW_SEC,
+    OpticalWitnessCorrelator,
+    WatchdogAlertTailer,
+)
+from deck.lab.runtime import (
+    LabInstanceLock,
+    RotatingJsonlWriter,
+    lab_runtime_dir,
+)
+
+
+class OpticalWitnessWorker:
+    """Isolated Stage B optical witness runner."""
+
+    def __init__(
+        self,
+        *,
+        runtime_dir: Optional[Path] = None,
+        lock_file: Optional[Path] = None,
+        state_file: Optional[Path] = None,
+        samples_jsonl: Optional[Path] = None,
+        witness_jsonl: Optional[Path] = None,
+        watchdog_state_path: str = DEFAULT_WATCHDOG_STATE,
+        backend_mode: str = "auto",
+        device_path: Optional[str] = None,
+        dev_root: str = "/dev",
+        bridge_dir: Optional[str] = None,
+        stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        window_sec: float = DEFAULT_CORRELATION_WINDOW_SEC,
+        interval_sec: float = 1.0,
+        max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
+        env: Optional[Mapping[str, str]] = None,
+        backend: Optional[BaseOpticalBackend] = None,
+    ) -> None:
+        self.env = os.environ if env is None else env
+        self.runtime_dir = (
+            Path(runtime_dir)
+            if runtime_dir is not None
+            else lab_runtime_dir(MODULE_NAME, env=self.env)
+        )
+        self.lock_file = (
+            Path(lock_file)
+            if lock_file is not None
+            else self.runtime_dir / "optical_probe.lock"
+        )
+        self.state_file = (
+            Path(state_file)
+            if state_file is not None
+            else self.runtime_dir / "optical_state.json"
+        )
+        self.samples_jsonl = (
+            Path(samples_jsonl)
+            if samples_jsonl is not None
+            else self.runtime_dir / "optical_samples.jsonl"
+        )
+        self.witness_jsonl = (
+            Path(witness_jsonl)
+            if witness_jsonl is not None
+            else self.runtime_dir / "optical_witness.jsonl"
+        )
+        self.watchdog_state_path = watchdog_state_path
+        self.backend_mode = backend_mode
+        self.device_path = device_path
+        self.dev_root = dev_root
+        self.bridge_dir = (
+            bridge_dir if bridge_dir is not None else get_bridge_dir(env=self.env)
+        )
+        self.stale_sec = max(1.0, float(stale_sec))
+        self.window_sec = max(1.0, float(window_sec))
+        self.interval_sec = max(0.05, float(interval_sec))
+        self.max_total_bytes = max(1024, int(max_total_bytes))
+        self._injected_backend = backend
+        self._stop_requested = False
+
+        # Split aggregate JSONL cap cleanly so samples + witness stay strictly <= max_total_bytes
+        samples_cap = max(512, int(self.max_total_bytes * 0.7))
+        witness_cap = max(512, self.max_total_bytes - samples_cap)
+        self.samples_writer = RotatingJsonlWriter(
+            self.samples_jsonl, max_total_bytes=samples_cap
+        )
+        self.witness_writer = RotatingJsonlWriter(
+            self.witness_jsonl, max_total_bytes=witness_cap
+        )
+
+    def request_stop(self, *_args: Any) -> None:
+        self._stop_requested = True
+
+    def run(
+        self,
+        *,
+        once: bool = False,
+        max_cycles: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Run Stage B optical witness loop with opt-in and flock guards."""
+        ts_start = time.time()
+
+        # 1. Explicit opt-in gate (DECK_LAB_OPTICAL_PROBE=1)
+        if not is_opt_in_enabled(self.env):
+            return {
+                "stage": "B",
+                "ts": round(ts_start, 3),
+                "status": STATUS_STANDBY,
+                "reason": REASON_OPT_IN_REQUIRED,
+                "opt_in_env": ENV_OPT_IN,
+                "cycles": 0,
+                "live_samples": 0,
+                "standby_samples": 0,
+                "witness_records": 0,
+                "backend": self.backend_mode,
+            }
+
+        # 2. Single-instance flock guard via LabInstanceLock
+        lock = LabInstanceLock(self.lock_file)
+        lock_res = lock.try_acquire()
+        if not lock_res.acquired:
+            return {
+                "stage": "B",
+                "ts": round(ts_start, 3),
+                "status": STATUS_STANDBY,
+                "reason": lock_res.reason or REASON_LOCK_CONTENDED,
+                "lock_path": str(self.lock_file),
+                "owner_pid": lock_res.owner_pid,
+                "cycles": 0,
+                "live_samples": 0,
+                "standby_samples": 0,
+                "witness_records": 0,
+                "backend": self.backend_mode,
+            }
+
+        prev_sigterm = None
+        prev_sigint = None
+        signals_installed = False
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, self.request_stop)
+            prev_sigint = signal.signal(signal.SIGINT, self.request_stop)
+            signals_installed = True
+        except ValueError:
+            # Running in non-main thread during unit tests
+            signals_installed = False
+
+        backend = (
+            self._injected_backend
+            if self._injected_backend is not None
+            else create_backend(
+                self.backend_mode,
+                device_path=self.device_path,
+                dev_root=self.dev_root,
+                bridge_dir=self.bridge_dir,
+                stale_sec=self.stale_sec,
+            )
+        )
+        tailer = WatchdogAlertTailer(self.watchdog_state_path)
+        correlator = OpticalWitnessCorrelator(window_sec=self.window_sec)
+
+        cycles = 0
+        live_samples = 0
+        standby_samples = 0
+        witness_records = 0
+        last_sample_dict: Optional[Dict[str, Any]] = None
+        target_cycles = 1 if once else max_cycles
+
+        try:
+            os.makedirs(self.runtime_dir, exist_ok=True)
+            while not self._stop_requested:
+                cycle_ts = time.time()
+                sample = backend.read_sample(now=cycle_ts)
+                sample_dict = sample.to_dict()
+                last_sample_dict = sample_dict
+                correlator.add_sample(sample_dict)
+                self.samples_writer.append(sample_dict)
+
+                if sample.status == STATUS_LIVE:
+                    live_samples += 1
+                else:
+                    standby_samples += 1
+
+                new_alerts = tailer.poll_new_alerts()
+                for alert in new_alerts:
+                    record = correlator.correlate_alert(alert, now=cycle_ts)
+                    self.witness_writer.append(record)
+                    witness_records += 1
+
+                cycles += 1
+                state_snapshot = {
+                    "stage": "B",
+                    "ts": round(cycle_ts, 3),
+                    "pid": os.getpid(),
+                    "status": sample.status,
+                    "reason": sample.reason,
+                    "backend": sample.backend,
+                    "cycles": cycles,
+                    "live_samples": live_samples,
+                    "standby_samples": standby_samples,
+                    "witness_records": witness_records,
+                    "watchdog_tailer_status": tailer.last_status,
+                    "watchdog_state_path": self.watchdog_state_path,
+                    "storage_bytes": (
+                        self.samples_writer.total_bytes()
+                        + self.witness_writer.total_bytes()
+                    ),
+                    "storage_cap_bytes": self.max_total_bytes,
+                    "last_sample": sample_dict,
+                }
+                atomic_write_json(self.state_file, state_snapshot)
+
+                if target_cycles is not None and cycles >= target_cycles:
+                    break
+                if not self._stop_requested:
+                    time.sleep(self.interval_sec)
+
+            final_status = (
+                last_sample_dict["status"] if last_sample_dict else STATUS_STANDBY
+            )
+            final_reason = (
+                last_sample_dict["reason"] if last_sample_dict else "STOPPED"
+            )
+            return {
+                "stage": "B",
+                "ts": round(time.time(), 3),
+                "status": final_status,
+                "reason": final_reason,
+                "stopped_by_signal": self._stop_requested,
+                "backend": (
+                    last_sample_dict["backend"]
+                    if last_sample_dict
+                    else self.backend_mode
+                ),
+                "cycles": cycles,
+                "live_samples": live_samples,
+                "standby_samples": standby_samples,
+                "witness_records": witness_records,
+                "storage_bytes": (
+                    self.samples_writer.total_bytes()
+                    + self.witness_writer.total_bytes()
+                ),
+                "storage_cap_bytes": self.max_total_bytes,
+                "runtime_dir": str(self.runtime_dir),
+            }
+        finally:
+            try:
+                backend.close()
+            except Exception:
+                pass
+            lock.release()
+            if signals_installed:
+                try:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                    signal.signal(signal.SIGINT, prev_sigint)
+                except ValueError:
+                    pass
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Stage B opt-in RF-correlated optical witness worker "
+            f"(requires {ENV_OPT_IN}=1)."
+        )
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "v4l2", "camera2_bridge"),
+        default="auto",
+        help="Capture backend selection (default: auto).",
+    )
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Explicit V4L2 device node (e.g. /dev/video0).",
+    )
+    parser.add_argument(
+        "--dev-root",
+        default="/dev",
+        help="Devfs root for V4L2 auto-discovery (default: /dev).",
+    )
+    parser.add_argument(
+        "--bridge-dir",
+        default=None,
+        help="Android Camera2 bind-mount bridge directory.",
+    )
+    parser.add_argument(
+        "--stale-sec",
+        type=float,
+        default=DEFAULT_BRIDGE_STALE_SEC,
+        help="Maximum age in seconds for Camera2 bridge JSON (default: 30).",
+    )
+    parser.add_argument(
+        "--watchdog-state",
+        default=DEFAULT_WATCHDOG_STATE,
+        help=f"Read-only path to watchdog_state.json (default: {DEFAULT_WATCHDOG_STATE}).",
+    )
+    parser.add_argument(
+        "--window-sec",
+        type=float,
+        default=DEFAULT_CORRELATION_WINDOW_SEC,
+        help="RF alert optical correlation window in seconds (default: 15).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Sampling interval in seconds (default: 1.0).",
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        default=None,
+        help="Override runtime directory (default: /data/local/lab/optical_probe).",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=None,
+        help="Override flock lockfile path.",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_MAX_JSONL_BYTES,
+        help=f"Aggregate RotatingJsonlWriter byte cap (default: {DEFAULT_MAX_JSONL_BYTES}).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Execute a single capture + correlation cycle and exit.",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Stop cleanly after N capture cycles.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON summary to stdout.",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    worker = OpticalWitnessWorker(
+        runtime_dir=Path(args.runtime_dir) if args.runtime_dir else None,
+        lock_file=Path(args.lock_file) if args.lock_file else None,
+        watchdog_state_path=args.watchdog_state,
+        backend_mode=args.backend,
+        device_path=args.device,
+        dev_root=args.dev_root,
+        bridge_dir=args.bridge_dir,
+        stale_sec=args.stale_sec,
+        window_sec=args.window_sec,
+        interval_sec=args.interval,
+        max_total_bytes=args.max_bytes,
+    )
+    summary = worker.run(once=args.once, max_cycles=args.max_cycles)
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[optical_probe] stage=B status={summary['status']} "
+            f"reason={summary['reason']} cycles={summary['cycles']} "
+            f"live={summary['live_samples']} witness={summary['witness_records']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

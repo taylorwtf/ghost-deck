@@ -1,0 +1,549 @@
+"""Stage B capture backends: direct V4L2 and Android Camera2 bind-mount bridge.
+
+ZERO-MOCK: Both backends return explicit ``STANDBY_*`` results whenever camera
+hardware, permissions, or bridge outputs are absent, busy, stale, or malformed.
+Neither backend ever synthesizes luminance or motion readings.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import errno
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from deck.lab.optical_probe import (
+    DEFAULT_BRIDGE_DIR,
+    DEFAULT_BRIDGE_FILENAME,
+    REASON_BRIDGE_INVALID,
+    REASON_BRIDGE_MISSING,
+    REASON_BRIDGE_STALE,
+    REASON_CAMERA_BUSY,
+    REASON_NO_BACKEND,
+    REASON_NO_CAMERA_NODES,
+    REASON_PERMISSION_DENIED,
+    REASON_V4L2_UNAVAILABLE,
+    STATUS_LIVE,
+    STATUS_STANDBY,
+)
+from deck.lab.optical_probe.metrics import (
+    compute_luminance_stats,
+    compute_motion_energy,
+    decode_luma_grid_payload,
+    extract_luma_grid_from_buffer,
+)
+from deck.lab.optical_probe.probe import VIDIOC_QUERYCAP, _parse_v4l2_capability
+
+# Linux V4L2 format ioctl helpers
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+# sizeof(struct v4l2_format) is 208 on 64-bit Linux (4-byte type + 4-byte pad + 200-byte union)
+# and 204 on 32-bit Linux.
+_V4L2_FMT_SIZE = 208 if struct.calcsize("P") == 8 else 204
+_V4L2_FMT_UNION_OFFSET = 8 if struct.calcsize("P") == 8 else 4
+VIDIOC_G_FMT = (3 << 30) | (_V4L2_FMT_SIZE << 16) | (ord("V") << 8) | 4
+
+MAX_BRIDGE_FILE_BYTES = 512 * 1024  # 512 KiB safety ceiling for bridge JSON
+DEFAULT_BRIDGE_STALE_SEC = 30.0
+DEFAULT_V4L2_READ_TIMEOUT_SEC = 1.5
+MAX_V4L2_FRAME_BYTES = 8 * 1024 * 1024  # 8 MiB safety ceiling per single read
+
+
+@dataclasses.dataclass
+class OpticalSample:
+    """Bounded scalar optical reading (never stores raw photographs)."""
+
+    ts: float
+    status: str
+    reason: str
+    backend: str
+    source: Optional[str] = None
+    mean_luma: Optional[float] = None
+    min_luma: Optional[float] = None
+    max_luma: Optional[float] = None
+    luma_std: Optional[float] = None
+    motion_energy: Optional[float] = None
+    max_pixel_delta: Optional[float] = None
+    changed_fraction: Optional[float] = None
+    frame_width: Optional[int] = None
+    frame_height: Optional[int] = None
+    pixel_format: Optional[str] = None
+    camera_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ts": round(self.ts, 3),
+            "status": self.status,
+            "reason": self.reason,
+            "backend": self.backend,
+            "source": self.source,
+            "mean_luma": self.mean_luma,
+            "min_luma": self.min_luma,
+            "max_luma": self.max_luma,
+            "luma_std": self.luma_std,
+            "motion_energy": self.motion_energy,
+            "max_pixel_delta": self.max_pixel_delta,
+            "changed_fraction": self.changed_fraction,
+            "frame_width": self.frame_width,
+            "frame_height": self.frame_height,
+            "pixel_format": self.pixel_format,
+            "camera_id": self.camera_id,
+        }
+
+
+def _fourcc_to_str(fourcc: int) -> str:
+    chars = [
+        chr((fourcc >> shift) & 0xFF) for shift in (0, 8, 16, 24)
+    ]
+    return "".join(c if 32 <= ord(c) < 127 else "?" for c in chars)
+
+
+class BaseOpticalBackend:
+    name: str = "none"
+
+    def read_sample(self, now: Optional[float] = None) -> OpticalSample:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return
+
+
+class V4L2Backend(BaseOpticalBackend):
+    """Direct V4L2 low-rate frame reader using stdlib ``fcntl.ioctl`` + ``os.read``."""
+
+    name = "v4l2"
+
+    def __init__(
+        self,
+        device_path: Optional[str] = None,
+        *,
+        dev_root: str = "/dev",
+        read_timeout_s: float = DEFAULT_V4L2_READ_TIMEOUT_SEC,
+    ) -> None:
+        self.dev_root = dev_root
+        self.device_path = device_path
+        self.read_timeout_s = max(0.1, float(read_timeout_s))
+        self._fd: Optional[int] = None
+        self._active_path: Optional[str] = None
+        self._fmt_info: Optional[Tuple[int, int, str, int]] = None
+        self._prev_luma: Optional[List[float]] = None
+
+    def _resolve_device_path(self) -> Optional[str]:
+        if self.device_path:
+            return self.device_path
+        candidates = sorted(glob.glob(os.path.join(self.dev_root, "video*")))
+        return candidates[0] if candidates else None
+
+    def _open_if_needed(self) -> Tuple[bool, str]:
+        if self._fd is not None:
+            return True, "OK"
+        target = self._resolve_device_path()
+        if not target or not os.path.exists(target):
+            return False, REASON_NO_CAMERA_NODES
+
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                return False, REASON_PERMISSION_DENIED
+            if exc.errno == errno.EBUSY:
+                return False, REASON_CAMERA_BUSY
+            if exc.errno == errno.ENOENT:
+                return False, REASON_NO_CAMERA_NODES
+            return False, f"{REASON_V4L2_UNAVAILABLE}:{exc.errno}"
+
+        # Verify V4L2 capture capability and query current pixel format
+        cap_buf = bytearray(104)
+        try:
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap_buf, True)
+            caps = _parse_v4l2_capability(bytes(cap_buf))
+            if not caps or not caps.get("supports_video_capture"):
+                os.close(fd)
+                return False, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
+
+            fmt_buf = bytearray(_V4L2_FMT_SIZE)
+            struct.pack_into("<I", fmt_buf, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            fcntl.ioctl(fd, VIDIOC_G_FMT, fmt_buf, True)
+            width, height, pixfmt, _field, _bpl, sizeimage = struct.unpack_from(
+                "<IIIIII", fmt_buf, _V4L2_FMT_UNION_OFFSET
+            )
+            fourcc = _fourcc_to_str(pixfmt)
+            if width <= 0 or height <= 0:
+                os.close(fd)
+                return False, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
+            read_size = min(
+                MAX_V4L2_FRAME_BYTES,
+                max(sizeimage, width * height * 3),
+            )
+        except OSError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if exc.errno == errno.EBUSY:
+                return False, REASON_CAMERA_BUSY
+            err_name = errno.errorcode.get(exc.errno or 0, str(exc.errno))
+            return False, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
+
+        self._fd = fd
+        self._active_path = target
+        self._fmt_info = (width, height, fourcc, read_size)
+        return True, "OK"
+
+    def read_sample(self, now: Optional[float] = None) -> OpticalSample:
+        ts = time.time() if now is None else float(now)
+        ok, reason = self._open_if_needed()
+        if not ok or self._fd is None or self._fmt_info is None:
+            return OpticalSample(
+                ts=ts,
+                status=STATUS_STANDBY,
+                reason=reason,
+                backend=self.name,
+                source=self.device_path or self._active_path,
+            )
+
+        width, height, fourcc, read_size = self._fmt_info
+        try:
+            ready, _, _ = select.select([self._fd], [], [], self.read_timeout_s)
+            if not ready:
+                return OpticalSample(
+                    ts=ts,
+                    status=STATUS_STANDBY,
+                    reason=f"{REASON_V4L2_UNAVAILABLE}:read_timeout",
+                    backend=self.name,
+                    source=self._active_path,
+                )
+            raw = os.read(self._fd, read_size)
+        except OSError as exc:
+            self.close()
+            if exc.errno == errno.EBUSY:
+                return OpticalSample(
+                    ts=ts,
+                    status=STATUS_STANDBY,
+                    reason=REASON_CAMERA_BUSY,
+                    backend=self.name,
+                    source=self._active_path,
+                )
+            err_name = errno.errorcode.get(exc.errno or 0, str(exc.errno))
+            return OpticalSample(
+                ts=ts,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_V4L2_UNAVAILABLE}:{err_name}",
+                backend=self.name,
+                source=self._active_path,
+            )
+
+        extracted = extract_luma_grid_from_buffer(raw, width, height, fourcc)
+        if extracted is None:
+            return OpticalSample(
+                ts=ts,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_V4L2_UNAVAILABLE}:unsupported_or_short_frame:{fourcc}",
+                backend=self.name,
+                source=self._active_path,
+                frame_width=width,
+                frame_height=height,
+                pixel_format=fourcc,
+            )
+
+        _, _, luma_ints = extracted
+        luma = [float(v) for v in luma_ints]
+        stats = compute_luminance_stats(luma)
+        motion = compute_motion_energy(self._prev_luma, luma)
+        self._prev_luma = luma
+
+        return OpticalSample(
+            ts=ts,
+            status=STATUS_LIVE,
+            reason="OK",
+            backend=self.name,
+            source=self._active_path,
+            mean_luma=stats["mean_luma"] if stats else None,
+            min_luma=stats["min_luma"] if stats else None,
+            max_luma=stats["max_luma"] if stats else None,
+            luma_std=stats["luma_std"] if stats else None,
+            motion_energy=motion["motion_energy"] if motion else None,
+            max_pixel_delta=motion["max_pixel_delta"] if motion else None,
+            changed_fraction=motion["changed_fraction"] if motion else None,
+            frame_width=width,
+            frame_height=height,
+            pixel_format=fourcc,
+        )
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        self._fmt_info = None
+
+
+class Camera2BridgeBackend(BaseOpticalBackend):
+    """Android Camera2 bind-mount bridge reader (mirrors ``com.local.wifiscan``).
+
+    Reads bounded JSON frame summaries from ``<bridge_dir>/optical_frame.json``
+    (or fallback ``<bridge_dir>/frame_summary.json``). Supports either:
+    1. Compact ``luma_grid`` (1D/2D int list or base64 8-bit luma bytes), from
+       which luminance and frame-difference motion energy are computed locally.
+    2. Pre-computed scalar ``mean_luma`` (and optional ``motion_energy``) from
+       the Android Camera2 helper.
+    """
+
+    name = "camera2_bridge"
+
+    def __init__(
+        self,
+        bridge_dir: str = DEFAULT_BRIDGE_DIR,
+        *,
+        filename: str = DEFAULT_BRIDGE_FILENAME,
+        stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
+    ) -> None:
+        self.bridge_dir = bridge_dir
+        self.filename = filename
+        self.stale_sec = max(1.0, float(stale_sec))
+        self.max_file_bytes = max(1024, int(max_file_bytes))
+        self._prev_luma: Optional[List[float]] = None
+        self._last_frame_ts: Optional[float] = None
+
+    def _candidate_paths(self) -> List[str]:
+        primary = os.path.join(self.bridge_dir, self.filename)
+        fallback = os.path.join(self.bridge_dir, "frame_summary.json")
+        if fallback == primary:
+            return [primary]
+        return [primary, fallback]
+
+    def read_sample(self, now: Optional[float] = None) -> OpticalSample:
+        ts_now = time.time() if now is None else float(now)
+        chosen: Optional[str] = None
+        for path in self._candidate_paths():
+            if os.path.isfile(path) and not os.path.islink(path):
+                chosen = path
+                break
+
+        if chosen is None:
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=REASON_BRIDGE_MISSING,
+                backend=self.name,
+                source=os.path.join(self.bridge_dir, self.filename),
+            )
+
+        try:
+            st = os.stat(chosen)
+            if st.st_size <= 0 or st.st_size > self.max_file_bytes:
+                return OpticalSample(
+                    ts=ts_now,
+                    status=STATUS_STANDBY,
+                    reason=f"{REASON_BRIDGE_INVALID}:size_{st.st_size}",
+                    backend=self.name,
+                    source=chosen,
+                )
+            with open(chosen, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=REASON_BRIDGE_INVALID,
+                backend=self.name,
+                source=chosen,
+            )
+
+        if not isinstance(doc, dict):
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=REASON_BRIDGE_INVALID,
+                backend=self.name,
+                source=chosen,
+            )
+
+        # Staleness check (mirrors deck/rf_collector.py:wifiscan_poll)
+        raw_ts = doc.get("ts")
+        if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:missing_ts",
+                backend=self.name,
+                source=chosen,
+            )
+        frame_ts = float(raw_ts)
+        if ts_now - frame_ts > self.stale_sec:
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=REASON_BRIDGE_STALE,
+                backend=self.name,
+                source=chosen,
+            )
+
+        # If the helper itself reports STANDBY / camera busy, propagate cleanly
+        helper_status = str(doc.get("status") or STATUS_LIVE).upper()
+        if helper_status.startswith("STANDBY"):
+            return OpticalSample(
+                ts=frame_ts,
+                status=STATUS_STANDBY,
+                reason=str(doc.get("reason") or helper_status),
+                backend=self.name,
+                source=chosen,
+                camera_id=str(doc.get("camera_id")) if doc.get("camera_id") is not None else None,
+            )
+
+        width = doc.get("width") if isinstance(doc.get("width"), int) else None
+        height = doc.get("height") if isinstance(doc.get("height"), int) else None
+        pixfmt = str(doc.get("pixel_format")) if doc.get("pixel_format") else "CAMERA2_LUMA"
+        camera_id = str(doc.get("camera_id")) if doc.get("camera_id") is not None else None
+
+        # Path 1: compact luma grid -> compute luminance and frame-difference locally
+        if "luma_grid" in doc and doc["luma_grid"] is not None:
+            luma = decode_luma_grid_payload(doc["luma_grid"])
+            if luma is None:
+                return OpticalSample(
+                    ts=ts_now,
+                    status=STATUS_STANDBY,
+                    reason=f"{REASON_BRIDGE_INVALID}:bad_luma_grid",
+                    backend=self.name,
+                    source=chosen,
+                )
+            stats = compute_luminance_stats(luma)
+            # Only update previous frame if this is a newer frame timestamp
+            if self._last_frame_ts is not None and frame_ts == self._last_frame_ts:
+                motion = None
+            else:
+                motion = compute_motion_energy(self._prev_luma, luma)
+                self._prev_luma = luma
+                self._last_frame_ts = frame_ts
+
+            return OpticalSample(
+                ts=frame_ts,
+                status=STATUS_LIVE,
+                reason="OK",
+                backend=self.name,
+                source=chosen,
+                mean_luma=stats["mean_luma"] if stats else None,
+                min_luma=stats["min_luma"] if stats else None,
+                max_luma=stats["max_luma"] if stats else None,
+                luma_std=stats["luma_std"] if stats else None,
+                motion_energy=motion["motion_energy"] if motion else None,
+                max_pixel_delta=motion["max_pixel_delta"] if motion else None,
+                changed_fraction=motion["changed_fraction"] if motion else None,
+                frame_width=width,
+                frame_height=height,
+                pixel_format=pixfmt,
+                camera_id=camera_id,
+            )
+
+        # Path 2: pre-computed scalar summary from Android Camera2 helper
+        mean_luma = doc.get("mean_luma")
+        if isinstance(mean_luma, bool) or not isinstance(mean_luma, (int, float)):
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:missing_luma",
+                backend=self.name,
+                source=chosen,
+            )
+        mean_luma_f = float(mean_luma)
+        if not (0.0 <= mean_luma_f <= 255.0):
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:luma_out_of_range",
+                backend=self.name,
+                source=chosen,
+            )
+
+        def _opt_float(key: str) -> Optional[float]:
+            v = doc.get(key)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+            return round(float(v), 4)
+
+        self._last_frame_ts = frame_ts
+        return OpticalSample(
+            ts=frame_ts,
+            status=STATUS_LIVE,
+            reason="OK",
+            backend=self.name,
+            source=chosen,
+            mean_luma=round(mean_luma_f, 4),
+            min_luma=_opt_float("min_luma"),
+            max_luma=_opt_float("max_luma"),
+            luma_std=_opt_float("luma_std"),
+            motion_energy=_opt_float("motion_energy"),
+            max_pixel_delta=_opt_float("max_pixel_delta"),
+            changed_fraction=_opt_float("changed_fraction"),
+            frame_width=width,
+            frame_height=height,
+            pixel_format=pixfmt,
+            camera_id=camera_id,
+        )
+
+
+class AutoOpticalBackend(BaseOpticalBackend):
+    """Selects direct V4L2 if reachable, else falls back to Camera2 bridge."""
+
+    name = "auto"
+
+    def __init__(
+        self,
+        *,
+        device_path: Optional[str] = None,
+        dev_root: str = "/dev",
+        bridge_dir: str = DEFAULT_BRIDGE_DIR,
+        stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+    ) -> None:
+        self.v4l2 = V4L2Backend(device_path=device_path, dev_root=dev_root)
+        self.bridge = Camera2BridgeBackend(bridge_dir=bridge_dir, stale_sec=stale_sec)
+
+    def read_sample(self, now: Optional[float] = None) -> OpticalSample:
+        v_sample = self.v4l2.read_sample(now=now)
+        if v_sample.status == STATUS_LIVE:
+            return v_sample
+        b_sample = self.bridge.read_sample(now=now)
+        if b_sample.status == STATUS_LIVE:
+            return b_sample
+        return OpticalSample(
+            ts=time.time() if now is None else float(now),
+            status=STATUS_STANDBY,
+            reason=f"{REASON_NO_BACKEND}:v4l2={v_sample.reason},bridge={b_sample.reason}",
+            backend="auto",
+            source=b_sample.source or v_sample.source,
+        )
+
+    def close(self) -> None:
+        self.v4l2.close()
+        self.bridge.close()
+
+
+def create_backend(
+    backend_mode: str = "auto",
+    *,
+    device_path: Optional[str] = None,
+    dev_root: str = "/dev",
+    bridge_dir: str = DEFAULT_BRIDGE_DIR,
+    stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+) -> BaseOpticalBackend:
+    mode = (backend_mode or "auto").strip().lower()
+    if mode == "v4l2":
+        return V4L2Backend(device_path=device_path, dev_root=dev_root)
+    if mode == "camera2_bridge":
+        return Camera2BridgeBackend(bridge_dir=bridge_dir, stale_sec=stale_sec)
+    if mode == "auto":
+        return AutoOpticalBackend(
+            device_path=device_path,
+            dev_root=dev_root,
+            bridge_dir=bridge_dir,
+            stale_sec=stale_sec,
+        )
+    raise ValueError(f"Unsupported backend mode: {backend_mode!r}")
