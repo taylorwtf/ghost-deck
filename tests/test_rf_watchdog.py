@@ -58,6 +58,7 @@ class TestRfWatchdog(unittest.TestCase):
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "LOCK_PATH": rf_watchdog.LOCK_PATH,
             "ha_push": rf_watchdog.ha_push,
             "_hb": rf_watchdog._hb,
         }
@@ -71,6 +72,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.LOCK_PATH = os.path.join(self.tmpdir, "run", "rf_watchdog.lock")
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
@@ -381,6 +383,170 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertTrue(wrote)
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+
+    def test_combined_new_bssid_and_mib_change_in_wal_uses_single_timeout15_connection(self):
+        # Put database into WAL mode (matching rf_collector.py) to reproduce the former self-deadlock.
+        conn = sqlite3.connect(self.db_path)
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        conn.close()
+        self.assertEqual(mode.lower(), "wal")
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:99", "DeadlockNet", 1, 2412, -48, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(old_fp)}
+        connect_calls = []
+        orig_connect = sqlite3.connect
+
+        def tracked_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            return orig_connect(*args, **kwargs)
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracked_connect):
+            t0 = time.monotonic()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 2.0, f"run_cycle took {elapsed:.3f}s (possible SQLite lock contention)")
+        self.assertEqual(len(connect_calls), 1, f"expected 1 sqlite3.connect call, got {connect_calls}")
+        self.assertEqual(connect_calls[0][0], (self.db_path,))
+        self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib"], new_fp)
+        self.assertTrue(any(a.get("rule") == "NEW_BSSID" for a in alerts))
+        self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+
+        new_bssid_events = self._fetch_events("NEW_BSSID")
+        reconfig_events = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(new_bssid_events), 1)
+        self.assertEqual(len(reconfig_events), 1)
+        self.assertEqual(reconfig_events[0][1], "watchdog")
+        self.assertEqual(json.loads(reconfig_events[0][3]), new_fp)
+
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["mib"], new_fp)
+
+    def test_mib_obs_missing_or_invalid_json_ignored_but_db_errors_propagate(self):
+        # Missing MIB_OBS file should be ignored cleanly.
+        base = {"bssids": {}, "ssid_bss": {}, "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "CELL_RECONFIG"], [])
+
+        # Invalid JSON in MIB_OBS should be ignored cleanly.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            f.write("{not valid json")
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "CELL_RECONFIG"], [])
+
+        # Database OperationalError during CELL_RECONFIG insert must not be swallowed, and db must close.
+        new_fp = {"dl_bw": 100, "phich": 1, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        closed = {"count": 0}
+        orig_connect = sqlite3.connect
+
+        class FailingReconfigConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+
+            def execute(self, sql, params=()):
+                if "CELL_RECONFIG" in params:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, params)
+
+            def commit(self):
+                return self._conn.commit()
+
+            def close(self):
+                closed["count"] += 1
+                return self._conn.close()
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingReconfigConn(orig_connect(*a, **kw))):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(closed["count"], 1)
+
+    def test_main_recovers_from_sqlite_operational_error_preserving_state(self):
+        import io
+
+        class StopLoop(Exception):
+            pass
+
+        initial_base = {"bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Home", "first": 1.0}}, "ssid_bss": {}}
+        seen_calls = []
+        sleep_calls = []
+
+        def fake_run_cycle(base, alerts, dirty=False):
+            seen_calls.append((dict(base), list(alerts), dirty, dict(rf_watchdog.ALERT_T)))
+            if len(seen_calls) == 1:
+                # Populate alerts and ALERT_T on cycle 1; dirty starts True and succeeds.
+                rf_watchdog.fresh("TEST_RULE", "k1")
+                alerts.append({"ts": "t1", "sev": "INFO", "rule": "TEST_RULE", "data": "d1"})
+                return base, alerts, True
+            if len(seen_calls) == 2:
+                # Cycle 2 hits transient SQLite lock contention.
+                raise sqlite3.OperationalError("database is locked")
+            # Cycle 3 succeeds after recovery.
+            return base, alerts, False
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 3:
+                raise StopLoop()
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.load_base", return_value=(initial_base, True)), \
+             mock.patch("rf_watchdog.run_cycle", side_effect=fake_run_cycle), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(StopLoop):
+                rf_watchdog.main()
+
+        self.assertEqual(len(seen_calls), 3)
+        self.assertEqual(sleep_calls, [rf_watchdog.CYCLE, rf_watchdog.CYCLE, rf_watchdog.CYCLE])
+        self.assertIn("database is locked", stderr_buf.getvalue())
+        # Cycle 3 must still have the alerts and ALERT_T cooldown from cycle 1.
+        self.assertEqual(len(seen_calls[2][1]), 1)
+        self.assertEqual(seen_calls[2][1][0]["rule"], "TEST_RULE")
+        self.assertTrue(len(seen_calls[2][3]) >= 1)
+
+        # Also verify pending dirty=True is preserved when cycle 1 itself fails with OperationalError.
+        dirty_calls = []
+        sleep_calls.clear()
+
+        def failing_first_cycle(base, alerts, dirty=False):
+            dirty_calls.append(dirty)
+            if len(dirty_calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return base, alerts, True
+
+        def fake_sleep_two(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 2:
+                raise StopLoop()
+
+        stderr_buf2 = io.StringIO()
+        with mock.patch("rf_watchdog.load_base", return_value=(dict(initial_base), True)), \
+             mock.patch("rf_watchdog.run_cycle", side_effect=failing_first_cycle), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep_two), \
+             mock.patch("sys.stderr", stderr_buf2):
+            with self.assertRaises(StopLoop):
+                rf_watchdog.main()
+
+        self.assertEqual(dirty_calls, [True, True])
+        self.assertEqual(sleep_calls, [rf_watchdog.CYCLE, rf_watchdog.CYCLE])
+        self.assertIn("database is locked", stderr_buf2.getvalue())
 
 
 class TestRfWatchdogHaPush(unittest.TestCase):

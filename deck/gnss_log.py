@@ -19,7 +19,7 @@
 # Output: /data/local/gnss.jsonl (chroot view; host path
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
-import errno, fcntl, json, os, re, sqlite3, subprocess, sys, time
+import errno, fcntl, json, math, os, re, sqlite3, subprocess, sys, time
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -54,34 +54,82 @@ def num(pat, s):
     except ValueError:
         return None
 
+def _parse_float(raw):
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
 def parse_fixes(text):
     """Parse the 'Last Known Locations:' block (not Coarse Intervals).
-    Defensive: separators may be ':' or '='; absent fields stay None."""
+    Supports Android Location[<provider> <lat>,<lon> ...] strings with
+    legacy lat=/lon= key-value fallback; absent fields stay None."""
     fixes = []
     in_block = False
+    header_indent = None
     for ln in text.splitlines():
         s = ln.strip()
+        if not s:
+            continue
+        expanded = ln.expandtabs()
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if in_block and indent <= header_indent:
+            in_block = False
+            header_indent = None
         if s.startswith("Last Known Locations:"):
             in_block = True
+            header_indent = indent
             continue
-        if s.startswith("Last Known Locations Coarse") or s.startswith("Geofences:"):
+        if s.startswith(("Last Known Locations Coarse", "Geofences:")):
             in_block = False
+            header_indent = None
             continue
         if not in_block:
             continue
-        lat = num(r"lat(?:itude)?[:=]\s*(-?\d+(?:\.\d+)?)", s)
-        if lat is None:
+        if "Location[" in s:
+            outer_m = re.match(r"([A-Za-z0-9_.\-]+):\s*Location\[", s)
+            loc_m = re.search(
+                r"Location\[\s*([A-Za-z0-9_.\-]+)\s+([^\s,\]]+),\s*([^\s\]]+)",
+                s,
+            )
+            if not loc_m:
+                continue
+            lat = _parse_float(loc_m.group(2))
+            lon = _parse_float(loc_m.group(3))
+            if lat is None or lon is None:
+                continue
+            provider = outer_m.group(1) if outer_m else loc_m.group(1)
+            body = s[loc_m.end():]
+            et_m = re.search(r"\bet[:=]\s*([+\-]?\d[^\s\]\}]*)", body)
+            tm = re.search(r"\btime[:=]\s*([0-9][0-9:\- ]*(?:GMT[+\-]\d{4})?)", body)
+            reported_time = (
+                et_m.group(1).strip() if et_m else (tm.group(1).strip() if tm else None)
+            )
+            fixes.append({
+                "provider": provider,
+                "reported_time": reported_time,
+                "lat": lat,
+                "lon": lon,
+                "alt_m": num(r"\b(?:alt|altitude)[:=]\s*(-?\d+(?:\.\d+)?)", body),
+                "speed_mps": num(r"\b(?:vel|speed)[:=]\s*(-?\d+(?:\.\d+)?)", body),
+                "accuracy_m": num(r"\b(?:hAcc|acc|accuracy)[:=]\s*(-?\d+(?:\.\d+)?)", body),
+            })
             continue
-        pm = re.search(r"provider[:=]\s*([A-Za-z0-9_.\-]+)", s)
-        tm = re.search(r"time[:=]\s*([0-9][0-9:\- ]*(?:GMT[+\-]\d{4})?)", s)
+        lat = num(r"\blat(?:itude)?[:=]\s*(-?\d+(?:\.\d+)?)", s)
+        lon = num(r"\blon(?:gitude)?[:=]\s*(-?\d+(?:\.\d+)?)", s)
+        if lat is None or lon is None:
+            continue
+        pm = re.search(r"\bprovider[:=]\s*([A-Za-z0-9_.\-]+)", s)
+        tm = re.search(r"\btime[:=]\s*([0-9][0-9:\- ]*(?:GMT[+\-]\d{4})?)", s)
         fixes.append({
             "provider": pm.group(1) if pm else None,
             "reported_time": tm.group(1).strip() if tm else None,
             "lat": lat,
-            "lon": num(r"lon(?:gitude)?[:=]\s*(-?\d+(?:\.\d+)?)", s),
-            "alt_m": num(r"(?:alt|altitude)[:=]\s*(-?\d+(?:\.\d+)?)", s),
-            "speed_mps": num(r"speed[:=]\s*(-?\d+(?:\.\d+)?)", s),
-            "accuracy_m": num(r"accuracy[:=]\s*(-?\d+(?:\.\d+)?)", s),
+            "lon": lon,
+            "alt_m": num(r"\b(?:alt|altitude)[:=]\s*(-?\d+(?:\.\d+)?)", s),
+            "speed_mps": num(r"\b(?:vel|speed)[:=]\s*(-?\d+(?:\.\d+)?)", s),
+            "accuracy_m": num(r"\b(?:hAcc|acc|accuracy)[:=]\s*(-?\d+(?:\.\d+)?)", s),
         })
     return fixes
 
@@ -157,8 +205,7 @@ def main():
                          "table (feeds /api/export/gnss + geojson). sats/cn0 NULL "
                          "(not exposed by dumpsys on this build)."})
 
-    last_fix_key = None
-    last_fix_emit = 0.0
+    last_fix_by_provider = {}
     n_fix = n_nofix = cycles = 0
     last_hb = time.time()
     while True:
@@ -174,7 +221,8 @@ def main():
                 for p, f in best.items():
                     key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
                            f.get("speed_mps"), f.get("reported_time"))
-                    if key != last_fix_key or t0 - last_fix_emit >= 60:
+                    prev = last_fix_by_provider.get(p)
+                    if prev is None or key != prev[0] or t0 - prev[1] >= 60:
                         rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
                                "provider": p, "reported_time": f.get("reported_time"),
                                "lat": f.get("lat"), "lon": f.get("lon"),
@@ -184,8 +232,7 @@ def main():
                         emit(fh, rec)
                         if db_insert_fix(t0, f):
                             n_fix += 1
-                        last_fix_key = key
-                        last_fix_emit = t0
+                        last_fix_by_provider[p] = (key, t0)
             else:
                 emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
                 n_nofix += 1

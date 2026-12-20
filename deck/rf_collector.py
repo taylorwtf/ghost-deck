@@ -411,23 +411,31 @@ def wifi_poll(db, oui, st):
     st["wifi_networks"] = n
     st["wifi_5ghz_seen"] = band5
 
-def usb_poll(db, st):
-    found = []
+SEEN_SDR = set()
+
+def usb_poll(db, st, seen_sdr=None):
+    if seen_sdr is None:
+        seen_sdr = SEEN_SDR
+    found = set()
     for d in glob.glob("/sys/bus/usb/devices/*/idVendor"):
         try:
-            v = open(d).read().strip()
-            pid = open(d.replace("idVendor", "idProduct")).read().strip()
+            with open(d) as vf, open(d.replace("idVendor", "idProduct")) as pf:
+                v = vf.read().strip()
+                pid = pf.read().strip()
             if v == "0bda" and pid in ("2832", "2838", "b838", "b832"):
-                found.append(v + ":" + pid)
+                found.add(v + ":" + pid)
         except OSError:
             pass
+    seen_sdr.intersection_update(found)
     if found:
         st["rtl_sdr"] = "PRESENT_NO_KERNEL_DRIVER"  # no dvb/rtl .ko in stock kernel (audit-verified)
-        for f in found:
-            if not st.get("_sdr_" + f):
-                st["_sdr_" + f] = True
-                db.execute("INSERT INTO events VALUES(?,?,?,?)", (time.time(), "usb", "rtl_sdr_present", f))
-                db.commit()
+        new_devices = sorted(found - seen_sdr)
+        if new_devices:
+            now = time.time()
+            for f in new_devices:
+                db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "usb", "rtl_sdr_present", f))
+            db.commit()
+            seen_sdr.update(new_devices)
     else:
         st["rtl_sdr"] = "STANDBY_NOT_PRESENT"
     st["sdcard"] = "STANDBY" if not glob.glob("/sys/block/mmcblk1") else "MOUNTED"

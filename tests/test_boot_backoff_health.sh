@@ -1097,5 +1097,396 @@ chmod 600 "$S2_MODE_HEALTH"
 S2_MODE_RC=$?
 assert_eq "boot/stage2-service.sh mode matrix (safe, unsafe, invalid) passes for dir, file, and fallback health writer" "0" "$S2_MODE_RC"
 
+# ==============================================================================
+# 14. Stage 2 port 8400 probe unit tests (_s2_port_8400_listening)
+# ==============================================================================
+P8400_DIR="$TMPDIR_ROOT/s2_port_probe"
+P8400_BIN="$P8400_DIR/bin"
+mkdir -p "$P8400_BIN"
+for _p8400_cmd in grep cat chmod rm; do
+  _p8400_real=$(command -v "$_p8400_cmd")
+  ln -s "$_p8400_real" "$P8400_BIN/$_p8400_cmd"
+done
+
+P8400_TCP_V4="$P8400_DIR/proc_net_tcp_v4"
+cat > "$P8400_TCP_V4" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:20D0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0
+EOF
+
+P8400_TCP_V4_LOWER="$P8400_DIR/proc_net_tcp_v4_lower"
+cat > "$P8400_TCP_V4_LOWER" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:20d0 00000000:0000 0a 00000000:00000000 00:00000000 00000000     0        0 12346 1 0000000000000000 100 0 0 10 0
+EOF
+
+P8400_TCP_V6="$P8400_DIR/proc_net_tcp6"
+cat > "$P8400_TCP_V6" <<'EOF'
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:20D0 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12347 1 0000000000000000 100 0 0 10 0
+EOF
+
+P8400_TCP_NON_LISTEN="$P8400_DIR/proc_net_tcp_non_listen"
+cat > "$P8400_TCP_NON_LISTEN" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:20D0 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 12348 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:20D0 0100007F:C351 06 00000000:00000000 00:00000000 00000000     0        0 12349 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:C352 0100007F:20D0 0A 00000000:00000000 00:00000000 00000000     0        0 12350 1 0000000000000000 100 0 0 10 0
+EOF
+
+P8400_TCP_EMPTY="$P8400_DIR/proc_net_tcp_empty"
+cat > "$P8400_TCP_EMPTY" <<'EOF'
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+EOF
+
+P8400_NO_FILE="$P8400_DIR/does_not_exist"
+
+(
+  PATH="$P8400_BIN"
+  export PATH
+  DECK_STAGE2_LIB_ONLY=1
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+
+  # 14a. IPv4 /proc/net/tcp LISTEN (0A) uppercase hex :20D0
+  PROC_NET_TCP="$P8400_TCP_V4"
+  PROC_NET_TCP6="$P8400_NO_FILE"
+  _s2_port_8400_listening || exit 10
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 11
+
+  # 14b. IPv4 /proc/net/tcp LISTEN (0a) lowercase hex :20d0
+  PROC_NET_TCP="$P8400_TCP_V4_LOWER"
+  PROC_NET_TCP6="$P8400_NO_FILE"
+  _s2_port_8400_listening || exit 12
+
+  # 14c. IPv6 /proc/net/tcp6 LISTEN (0A)
+  PROC_NET_TCP="$P8400_TCP_EMPTY"
+  PROC_NET_TCP6="$P8400_TCP_V6"
+  _s2_port_8400_listening || exit 13
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 14
+
+  # 14d. Non-LISTEN states (01 ESTABLISHED, 06 TIME_WAIT, remote :20D0) rejected
+  PROC_NET_TCP="$P8400_TCP_NON_LISTEN"
+  PROC_NET_TCP6="$P8400_NO_FILE"
+  if _s2_port_8400_listening; then exit 15; fi
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 16
+
+  # 14e. Missing backends -> returns 1 and S2_PORT_PROBE_BACKEND_RAN=0
+  PROC_NET_TCP="$P8400_NO_FILE"
+  PROC_NET_TCP6="$P8400_NO_FILE"
+  if _s2_port_8400_listening; then exit 17; fi
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "0" ] || exit 18
+
+  # 14f. Tab-separated netstat output matches
+  cat > "$P8400_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp\t0\t0\t0.0.0.0:8400\t0.0.0.0:*\tLISTEN\n'
+exit 0
+EOF
+  chmod 755 "$P8400_BIN/netstat"
+  _s2_port_8400_listening || exit 19
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 20
+
+  # 14g. Port-prefix :84000 rejected in netstat output
+  cat > "$P8400_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp\t0\t0\t0.0.0.0:84000\t0.0.0.0:*\tLISTEN\n'
+exit 0
+EOF
+  chmod 755 "$P8400_BIN/netstat"
+  if _s2_port_8400_listening; then exit 21; fi
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 22
+
+  # 14h. ss fallback when netstat is absent
+  rm -f "$P8400_BIN/netstat"
+  cat > "$P8400_BIN/ss" <<'EOF'
+#!/bin/sh
+printf 'State\tRecv-Q\tSend-Q\tLocal Address:Port\tPeer Address:Port\n'
+printf 'LISTEN\t0\t128\t0.0.0.0:8400\t0.0.0.0:*\n'
+exit 0
+EOF
+  chmod 755 "$P8400_BIN/ss"
+  _s2_port_8400_listening || exit 23
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 24
+
+  # 14i. Port-prefix :84000 rejected in ss output
+  cat > "$P8400_BIN/ss" <<'EOF'
+#!/bin/sh
+printf 'LISTEN 0 128 0.0.0.0:84000 0.0.0.0:*\n'
+exit 0
+EOF
+  chmod 755 "$P8400_BIN/ss"
+  if _s2_port_8400_listening; then exit 25; fi
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "1" ] || exit 26
+
+  # 14j. Failing ss and netstat commands leave S2_PORT_PROBE_BACKEND_RAN=0
+  cat > "$P8400_BIN/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  cat > "$P8400_BIN/netstat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  chmod 755 "$P8400_BIN/ss" "$P8400_BIN/netstat"
+  if _s2_port_8400_listening; then exit 27; fi
+  [ "$S2_PORT_PROBE_BACKEND_RAN" = "0" ] || exit 28
+
+  exit 0
+)
+P8400_UNIT_RC=$?
+assert_eq "_s2_port_8400_listening unit matrix (/proc v4/v6, non-LISTEN, tab netstat, ss fallback, :84000 reject, missing/failing backends)" "0" "$P8400_UNIT_RC"
+
+# ==============================================================================
+# 15. Stage 2 integration tests for port 8400 probe backends & diagnostics
+# ==============================================================================
+# 15a. Stage 2 succeeds via IPv4 /proc/net/tcp LISTEN (0A) when ss and netstat fail
+setup_stage2_case "stage2_probe_proc_tcp_v4"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/ss" "$MOCK_BIN/netstat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_TCP_V4" \
+  PROC_NET_TCP6="$P8400_NO_FILE" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 IPv4 /proc/net/tcp probe exits 0" "0" "$S2_RC"
+assert_eq "stage2 IPv4 /proc/net/tcp probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_not_contains "stage2 IPv4 /proc/net/tcp emits no missing-backend warning" "no port 8400 probe backend" "$S2_OUT"
+teardown_case
+
+# 15b. Stage 2 succeeds via IPv6 /proc/net/tcp6 LISTEN (0A)
+setup_stage2_case "stage2_probe_proc_tcp_v6"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/ss" "$MOCK_BIN/netstat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_TCP_EMPTY" \
+  PROC_NET_TCP6="$P8400_TCP_V6" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 IPv6 /proc/net/tcp6 probe exits 0" "0" "$S2_RC"
+assert_eq "stage2 IPv6 /proc/net/tcp6 probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+# 15c. Stage 2 succeeds via tab-separated netstat output
+setup_stage2_case "stage2_probe_tab_netstat"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp\t0\t0\t0.0.0.0:8400\t0.0.0.0:*\tLISTEN\n'
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ss" "$MOCK_BIN/netstat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_NO_FILE" \
+  PROC_NET_TCP6="$P8400_NO_FILE" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 tab-separated netstat probe exits 0" "0" "$S2_RC"
+assert_eq "stage2 tab-separated netstat probe writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+# 15d. Stage 2 succeeds via ss fallback when netstat is absent
+setup_stage2_case "stage2_probe_ss_fallback"
+rm -f "$MOCK_BIN/netstat"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+printf 'LISTEN 0 128 0.0.0.0:8400 0.0.0.0:*\n'
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ss"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_NO_FILE" \
+  PROC_NET_TCP6="$P8400_NO_FILE" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+assert_eq "stage2 ss fallback exits 0 when netstat is absent" "0" "$S2_RC"
+assert_eq "stage2 ss fallback writes status=HEALTHY" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+teardown_case
+
+# 15e. Stage 2 rejects non-LISTEN /proc states and :84000 port prefix
+setup_stage2_case "stage2_probe_reject_non_listen_and_prefix"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+printf 'LISTEN 0 128 0.0.0.0:84000 0.0.0.0:*\n'
+exit 0
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp\t0\t0\t0.0.0.0:84000\t0.0.0.0:*\tLISTEN\n'
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/ss" "$MOCK_BIN/netstat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_TCP_NON_LISTEN" \
+  PROC_NET_TCP6="$P8400_NO_FILE" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 non-LISTEN + :84000 prefix exits 1" "1" "$S2_RC"
+assert_eq "stage2 non-LISTEN + :84000 prefix writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "stage2 non-LISTEN + :84000 prefix invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_not_contains "stage2 non-LISTEN + :84000 emits no missing-backend warning" "no port 8400 probe backend" "$S2_OUT"
+teardown_case
+
+# 15f. Stage 2 logs exactly one diagnostic warning when no probe backend works
+setup_stage2_case "stage2_probe_missing_backend_warning"
+cat > "$MOCK_BIN/ss" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$MOCK_BIN/netstat" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/ss" "$MOCK_BIN/netstat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=2 \
+  STAGE2_WAIT_MAX_ATTEMPTS=2 \
+  STAGE2_WAIT_INTERVAL=1 \
+  STAGE2_RETRY_BACKOFF_INITIAL=3 \
+  STAGE2_RETRY_BACKOFF_MAX=5 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  KMSG_PATH="$KMSG_PATH" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  PROC_NET_TCP="$P8400_NO_FILE" \
+  PROC_NET_TCP6="$P8400_NO_FILE" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+WARN_COUNT=$(printf '%s\n' "$S2_OUT" | grep -c 'no port 8400 probe backend' || true)
+assert_eq "stage2 missing probe backends exits 1" "1" "$S2_RC"
+assert_eq "stage2 missing probe backends emits exactly 1 warning across wait sequence" "1" "$WARN_COUNT"
+assert_eq "stage2 missing probe backends writes phase=stage2_wait_8400" "stage2_wait_8400" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "stage2 missing probe backends writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "stage2 missing probe backends invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
