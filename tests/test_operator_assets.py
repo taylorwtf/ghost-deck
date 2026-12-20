@@ -3,7 +3,9 @@
 
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -241,6 +243,89 @@ class TestOperatorAssets(unittest.TestCase):
             self.assertEqual(act["portrait"], "/assets/operator_hud.webp")
             self.assertEqual(act["video"], "/assets/operator_splash.mp4")
             self.assertEqual(act["source"], "local")
+
+    def test_apply_operator_updates_boot_op_tag_and_is_es5(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        # Verify the visible bootOpTag element exists in the boot splash markup
+        self.assertIn('id="bootOpTag"', html)
+
+        # Extract applyOperator(op) function body up to renderRoster()
+        start = html.index("function applyOperator(op){")
+        end = html.index("function renderRoster(){", start)
+        fn_src = html[start:end]
+
+        # Static checks: null-guarded bootOpTag textContent update & RECON01 fallback
+        self.assertIn('var nm=(op.name||"RECON01").toUpperCase();', fn_src)
+        self.assertRegex(
+            fn_src,
+            r'var\s+bt=\$\("bootOpTag"\);if\(bt\)bt\.textContent="OP // "\+nm;',
+        )
+        self.assertNotIn("bootOpTag.innerHTML", fn_src)
+
+        # Enforce strict ES5 compatibility for Chrome 56 WebView
+        for pattern, label in [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, fn_src),
+                f"ES5 violation ({label}) found in applyOperator",
+            )
+
+        # Dynamic verification in Node.js when available
+        node_bin = shutil.which("node")
+        if node_bin:
+            driver = (
+                "var OP_STATE = {active: null, img: null, imgReady: false};\n"
+                "var els = {};\n"
+                "function $(id) { return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+                "function Image() { this.onload = null; this.src = ''; }\n"
+                + fn_src
+                + "\n"
+                "function resetEls(includeTag) {\n"
+                "  els = {\n"
+                "    bootOpName: {textContent: ''},\n"
+                "    bootOpStat: {textContent: ''},\n"
+                "    opTitle: {textContent: ''},\n"
+                "    opSrc: {textContent: ''},\n"
+                "    bootVid: {style: {}, getAttribute: function(){return '';}, setAttribute: function(){}, pause: function(){}, load: function(){}, play: function(){}},\n"
+                "    bootOpImg: {style: {}, src: ''}\n"
+                "  };\n"
+                "  if (includeTag) els.bootOpTag = {textContent: 'OP // RECON01'};\n"
+                "}\n"
+                "resetEls(true);\n"
+                "applyOperator({name: 'ghost_7', portrait: '/assets/operator_rig.png', video: '', source: 'grok'});\n"
+                "var res1 = {tag: els.bootOpTag.textContent, name: els.bootOpName.textContent, title: els.opTitle.textContent};\n"
+                "resetEls(true);\n"
+                "applyOperator({name: '', portrait: '/assets/operator_hud.png', video: '/assets/operator_splash.mp4', source: 'local'});\n"
+                "var res2 = {tag: els.bootOpTag.textContent, name: els.bootOpName.textContent};\n"
+                "resetEls(false);\n"
+                "applyOperator({name: 'vanguard', portrait: '/assets/operator_rig.png', video: '', source: 'local'});\n"
+                "var res3 = {name: els.bootOpName.textContent, title: els.opTitle.textContent};\n"
+                "console.log(JSON.stringify({res1: res1, res2: res2, res3: res3}));\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", driver],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["res1"]["tag"], "OP // GHOST_7")
+            self.assertEqual(out["res1"]["name"], "GHOST_7 · NEURAL RIG")
+            self.assertEqual(out["res1"]["title"], "OP · GHOST_7")
+            self.assertEqual(out["res2"]["tag"], "OP // RECON01")
+            self.assertEqual(out["res2"]["name"], "RECON01 · LIVE FEED")
+            self.assertEqual(out["res3"]["name"], "VANGUARD · NEURAL RIG")
+            self.assertEqual(out["res3"]["title"], "OP · VANGUARD")
 
 
 if __name__ == "__main__":
