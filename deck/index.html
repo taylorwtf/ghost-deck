@@ -2031,7 +2031,7 @@ document.addEventListener("touchend",function(e){
  setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
 },{passive:true});
 // ===== Stage3 pro layer =====
-var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null;
+var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DW_NOTE_DIRTY=false;
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){return r.json()}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
@@ -2072,7 +2072,7 @@ function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
 function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){return r.json()}).then(function(d){
  WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
  OCC=d.occ||{};PRES=d.presence_1h||0;
- if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK);}).catch(function(){});
+ if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});}).catch(function(){});
  fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h||{};HISTS_REV++;if(VIEW==="fx")drawFx2();if(VIEW==="graph")drawSigLab(false);if(M)render()}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
@@ -2550,8 +2550,17 @@ function alertSound(alerts){var nowS=NOW/1000;
   if(isNaN(ats)||nowS-ats>150)continue;var k=a.ts+"|"+a.rule;if(ALKNOWN[k])continue;ALKNOWN[k]=1;
   if(window._opPulse)window._opPulse(1.0);
   var rt=RTONE[a.rule];if(rt)chirp(rt[0],rt[1],0.13);else if(a.sev==="HIGH")chirp(3,1180,0.13);else sfx("alert");}}
-function openDrawer(skey){if(!skey)return;DRAWK=skey;
- fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){return r.json()}).then(function(d){
+function openDrawer(skey,opts){if(!skey)return;
+ var isRefresh=!!(opts&&opts.refresh);
+ var reqId=++DRAW_REQ_ID;
+ DRAWK=skey;
+ if(!isRefresh)DW_NOTE_DIRTY=false;
+ fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){
+  if(!r.ok)return null;
+  return r.json();
+ }).then(function(d){
+  if(!d||reqId!==DRAW_REQ_ID||DRAWK!==skey)return;
+  if(isRefresh&&$("drawer").style.display!=="block")return;
   DW=d;var f=d.facts||{};var rows=[["KEY",d.key]];
   if(f.ssid!==undefined)rows.push(["SSID",f.ssid||"<hidden>"]);
   if(f.bssid)rows.push(["BSSID",f.bssid]);
@@ -2574,8 +2583,13 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   var h="";for(var i=0;i<rows.length;i++)h+='<div class="k">'+esc(rows[i][0])+'</div><div class="v">'+esc(rows[i][1])+'</div>';
   $("dwT").textContent=String(f.ssid||f.bssid||d.key).toUpperCase();
   $("dwB").innerHTML='<div class="kv">'+h+'</div>';
-  $("dwN").value=d.note||"";
-  clearFieldError($("dwN"),$("dwNErr"));
+  var dwN=$("dwN"),dwNErr=$("dwNErr");
+  var keepNote=isRefresh&&(DW_NOTE_DIRTY||(dwN&&document.activeElement===dwN)||(dwNErr&&!!(dwNErr.textContent&&dwNErr.textContent.trim())));
+  if(!keepNote){
+   if(dwN)dwN.value=d.note||"";
+   clearFieldError(dwN,dwNErr);
+   DW_NOTE_DIRTY=false;
+  }
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
   $("drawer").style.display="block";drawDW();}).catch(function(){});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=(DW.hist||[]).slice().sort(function(a,b){return a[0]-b[0];});
@@ -2590,32 +2604,55 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var 
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
  var lp=pts[pts.length-1];x.fillStyle="#00FFCC";x.fillText(lp[1]+" dBm "+ago(lp[0])+" ago",660,16);}
-function closeDrawer(){$("drawer").style.display="none";DRAWK=null;clearFieldError($("dwN"),$("dwNErr"));}
+function closeDrawer(){DRAW_REQ_ID++;$("drawer").style.display="none";DRAWK=null;DW=null;DW_NOTE_DIRTY=false;clearFieldError($("dwN"),$("dwNErr"));}
 $("dwX").onclick=closeDrawer;
-if($("dwN"))$("dwN").addEventListener("input",function(){clearFieldError($("dwN"),$("dwNErr"));});
+if($("dwN"))$("dwN").addEventListener("input",function(){DW_NOTE_DIRTY=true;clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
- fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:DW.watch?"watch_del":"watch_add",key:DW.key})})
-  .then(function(){fm();});};
-$("dwNB").onclick=function(){if(!DW)return;
- var inp=$("dwN"),errEl=$("dwNErr");
+ var targetKey=DW.key,nextWatch=!DW.watch,inp=$("dwN"),errEl=$("dwNErr");
  clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:"note_set",key:DW.key,txt:inp.value})})
+  body:JSON.stringify({action:nextWatch?"watch_add":"watch_del",key:targetKey})})
  .then(function(r){
   return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
  })
  .then(function(res){
   if(res.ok&&res.data&&res.data.ok){
-   clearFieldError(inp,errEl);
-   toast("note saved");
+   if(DW&&DW.key===targetKey){
+    DW.watch=nextWatch;
+    $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
+    clearFieldError(inp,errEl);
+   }
+   fm();
   }else{
-   var msg=(res.data&&res.data.err)?("Failed to save note: "+res.data.err):("Failed to save note (HTTP "+(res.status||"error")+").");
-   setFieldError(inp,errEl,msg);
+   var msg=(res.data&&res.data.err)?("Failed to update watch: "+res.data.err):("Failed to update watch (HTTP "+(res.status||"error")+").");
+   if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg,{focus:false});
   }
  })
  .catch(function(){
-  setFieldError(inp,errEl,"Network error saving note.");
+  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error updating watch.",{focus:false});
+ });};
+$("dwNB").onclick=function(){if(!DW)return;
+ var targetKey=DW.key,inp=$("dwN"),errEl=$("dwNErr"),savedVal=inp?inp.value:"";
+ clearFieldError(inp,errEl);
+ fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({action:"note_set",key:targetKey,txt:savedVal})})
+ .then(function(r){
+  return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+ })
+ .then(function(res){
+  if(res.ok&&res.data&&res.data.ok){
+   if(DW&&DW.key===targetKey){
+    if(!inp||inp.value===savedVal)DW_NOTE_DIRTY=false;
+    clearFieldError(inp,errEl);
+   }
+   toast("note saved");
+  }else{
+   var msg=(res.data&&res.data.err)?("Failed to save note: "+res.data.err):("Failed to save note (HTTP "+(res.status||"error")+").");
+   if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg);
+  }
+ })
+ .catch(function(){
+  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error saving note.");
  });};
 var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
 function palList(q){var cons=normContacts(),out=[],i;
