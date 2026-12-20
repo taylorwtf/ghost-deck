@@ -546,6 +546,137 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(sleep_calls, [rf_watchdog.CYCLE, rf_watchdog.CYCLE])
         self.assertIn("database is locked", stderr_buf2.getvalue())
 
+    def test_open_cipher_alert_emission_and_cooldown(self):
+        t0 = 100 * 86400 + 1000.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "AirportFree", 6, 2437, -50, "OPEN", "V", t0, t0),
+            ("aa:bb:cc:dd:ee:02", "<hidden>", 1, 2412, -55, "OPEN", "V", t0, t0),
+            ("aa:bb:cc:dd:ee:03", "LegacyPSK", 11, 2462, -60, "WPA-PSK", "V", t0, t0),
+            ("aa:bb:cc:dd:ee:04", "UnknownCipher", 36, 5180, -65, "?", "V", t0, t0),
+            ("aa:bb:cc:dd:ee:05", "SecureNet", 44, 5220, -45, "WPA2", "V", t0, t0),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        open_alerts = [a for a in alerts if a.get("rule") == "OPEN_CIPHER"]
+        self.assertEqual(len(open_alerts), 1)
+        self.assertEqual(open_alerts[0]["sev"], "INFO")
+        self.assertEqual(open_alerts[0]["key"], "OPEN_CIPHER:aa:bb:cc:dd:ee:01")
+        self.assertEqual(open_alerts[0]["data"], "AirportFree aa:bb:cc:dd:ee:01")
+
+        # SQLite CIPHER_* events remain logged for OPEN, WPA-PSK, and ? on named SSIDs.
+        self.assertEqual(len(self._fetch_events("CIPHER_OPEN")), 1)
+        self.assertEqual(len(self._fetch_events("CIPHER_WPA-PSK")), 1)
+        self.assertEqual(len(self._fetch_events("CIPHER_?")), 1)
+
+        # Within 900s cooldown: no duplicate OPEN_CIPHER alert and no watchdog.json rewrite.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 300.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "OPEN_CIPHER"]), 1)
+        self.assertEqual(len(self._fetch_events("CIPHER_OPEN")), 1)
+
+        # After 900s cooldown on the same day: OPEN_CIPHER re-emits, but daily SQLite event is not duplicated.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 901.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "OPEN_CIPHER"]), 2)
+        self.assertEqual(len(self._fetch_events("CIPHER_OPEN")), 1)
+
+    def test_cipher_evt_prunes_stale_days_and_handles_missing_or_non_dict(self):
+        day_now = 102
+        t_now = day_now * 86400 + 500.0
+
+        # Stale keys from prior days are pruned and set dirty=True.
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cipher_evt": {
+                "aa:00:00:00:00:01|OPEN": 50,
+                "aa:00:00:00:00:02|WPA-PSK": 100,
+                "aa:00:00:00:00:03|?": 101,
+                "aa:00:00:00:00:04|OPEN": day_now,
+            },
+        }
+        with mock.patch("rf_watchdog.time.time", return_value=t_now):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["cipher_evt"], {"aa:00:00:00:00:04|OPEN": day_now})
+
+        # Next cycle with only current-day key: nothing pruned, dirty stays False.
+        with mock.patch("rf_watchdog.time.time", return_value=t_now + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base["cipher_evt"], {"aa:00:00:00:00:04|OPEN": day_now})
+
+        # Missing or non-dict cipher_evt must not raise and must not spuriously mark dirty on empty wifi.
+        for bad_val in (None, [], "corrupt"):
+            bad_base = {"bssids": {}, "ssid_bss": {}, "cipher_evt": bad_val}
+            with mock.patch("rf_watchdog.time.time", return_value=t_now):
+                bad_base, _, wrote = rf_watchdog.run_cycle(bad_base, [], dirty=False)
+            self.assertFalse(wrote)
+
+        # Non-dict cipher_evt is cleanly replaced when a matching cipher row arrives.
+        self._insert_wifi([
+            ("bb:00:00:00:00:01", "CafeOpen", 1, 2412, -50, "OPEN", "V", t_now, t_now),
+        ])
+        bad_base = {
+            "bssids": {"bb:00:00:00:00:01": {"ssid": "CafeOpen", "first": t_now}},
+            "ssid_bss": {"CafeOpen": {"bb:00:00:00:00:01": 2412}},
+            "cipher_evt": "not-a-dict",
+        }
+        with mock.patch("rf_watchdog.time.time", return_value=t_now):
+            bad_base, alerts, wrote = rf_watchdog.run_cycle(bad_base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(bad_base["cipher_evt"], {"bb:00:00:00:00:01|OPEN": day_now})
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "OPEN_CIPHER"]), 1)
+
+    def test_new_bssid_per_cycle_cap_across_multiple_cycles(self):
+        now_ts = time.time()
+        # Cycle 1: 12 new BSSIDs -> capped at 10 NEW_BSSID alerts, all 12 logged to SQLite.
+        self._insert_wifi([
+            (f"aa:00:00:00:00:{i:02x}", f"Net{i}", 1, 2412, -55, "WPA2", "V", now_ts, now_ts)
+            for i in range(12)
+        ])
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        nb_c1 = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_c1), 10)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 12)
+
+        # Cycle 2: 2 more new BSSIDs -> both emit NEW_BSSID alerts even though 10 remain in alerts buffer.
+        self._insert_wifi([
+            ("aa:00:00:00:01:01", "Net12", 6, 2437, -55, "WPA2", "V", now_ts + 10, now_ts + 10),
+            ("aa:00:00:00:01:02", "Net13", 11, 2462, -55, "WPA2", "V", now_ts + 10, now_ts + 10),
+        ])
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        nb_c2 = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_c2), 12)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 14)
+
+    def test_new_bssid_formats_channel_or_mhz_fallback(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("cc:00:00:00:00:01", "PosChan", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            ("cc:00:00:00:00:02", "ZeroChan", 0, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("cc:00:00:00:00:03", "NullChan", None, 5180, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        nb_data = [a["data"] for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertIn("PosChan cc:00:00:00:00:01 ch6", nb_data)
+        self.assertIn("ZeroChan cc:00:00:00:00:02 2412MHz", nb_data)
+        self.assertIn("NullChan cc:00:00:00:00:03 5180MHz", nb_data)
+        for d in nb_data:
+            self.assertNotIn("ch2412", d)
+            self.assertNotIn("ch2437", d)
+            self.assertNotIn("ch5180", d)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

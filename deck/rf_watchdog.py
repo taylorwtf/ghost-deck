@@ -216,9 +216,9 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = sqlite3.connect(DB, timeout=15)
     try:
-        rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        rows = db.execute("select bssid,ssid,chan,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
-        wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_last = {bssid: last for bssid, _, _, _, _, _, last in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
@@ -250,15 +250,30 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
-        for bssid, ssid, mhz, rssi, cipher, last in rows:
+        _day = int(ts // 86400)
+        _ce = base.get("cipher_evt")
+        if isinstance(_ce, dict):
+            stale_ce = [k for k, v in _ce.items() if v != _day]
+            if stale_ce:
+                for k in stale_ce:
+                    del _ce[k]
+                dirty = True
+
+        new_bssid_emitted = 0
+        for bssid, ssid, chan, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
                 base["bssids"][bssid] = {"ssid": ssid, "first": last}
                 dirty = True
-                # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
-                if n_nb < 10:
+                # flood control: cap NEW_BSSID alerts per cycle, DB event always logged
+                if new_bssid_emitted < 10:
+                    ch_label = (
+                        f"ch{chan}"
+                        if (isinstance(chan, int) and not isinstance(chan, bool) and chan > 0)
+                        else f"{mhz}MHz"
+                    )
                     alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                   "data": f"{ssid} {bssid} ch{mhz}"})
+                                   "data": f"{ssid} {bssid} {ch_label}"})
+                    new_bssid_emitted += 1
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
             if ssid and ssid != "<hidden>":
@@ -287,13 +302,25 @@ def run_cycle(base, alerts, dirty=False):
                     ssid_map[bssid] = mhz
                     dirty = True
             if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
-                _day = int(ts // 86400)
                 _ce = base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                if not isinstance(_ce, dict):
+                    _ce = {}
+                    base["cipher_evt"] = _ce
+                if _ce.get(bssid + "|" + cipher) != _day:
+                    _ce[bssid + "|" + cipher] = _day
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+                if cipher == "OPEN":
+                    key = f"OPEN_CIPHER:{bssid}"
+                    if fresh("OPEN_CIPHER", key):
+                        alerts.append({
+                            "ts": now(),
+                            "sev": "INFO",
+                            "rule": "OPEN_CIPHER",
+                            "key": key,
+                            "data": f"{ssid} {bssid}",
+                        })
         cells = st.get("cells") or []
         if cells:
             for c in cells:
