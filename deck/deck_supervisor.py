@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
+import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -59,6 +59,8 @@ AM_BIN = "/system/bin/am"
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
+DIAG_CONFLICT_PROC = "hq_ftm"
+LTE_WATCH_REL = "lte/lte_watch.py"
 
 CORE_DAEMON_REL = (
     "deck_server.py",
@@ -592,6 +594,39 @@ def is_kiosk_alive(package, snapshot):
     return find_kiosk_pid(package, snapshot) is not None
 
 
+def find_exact_process_pids(proc_name, snapshot):
+    """Return integer PIDs whose argv[0] basename matches proc_name exactly."""
+    pids = []
+    for pid_str, argv in snapshot:
+        if not argv:
+            continue
+        if os.path.basename(argv[0]) == proc_name:
+            try:
+                pids.append(int(pid_str))
+            except ValueError:
+                continue
+    return pids
+
+
+def evict_exact_process(proc_name, snapshot, log_fn=None, kill_fn=None):
+    """Send SIGTERM to processes matching proc_name exactly via /proc snapshot."""
+    killer = os.kill if kill_fn is None else kill_fn
+    evicted = []
+    for pid in find_exact_process_pids(proc_name, snapshot):
+        try:
+            killer(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            if log_fn is not None:
+                log_fn("[SUP] failed to evict %s pid=%d: %s" % (proc_name, pid, exc))
+        else:
+            evicted.append(pid)
+            if log_fn is not None:
+                log_fn("[SUP] evicted %s pid=%d" % (proc_name, pid))
+    return evicted
+
+
 def _record_refusal(key, target, reason, refusal_state, log_fn):
     """Log a refusal once per state change to avoid repeating every 20 seconds."""
     if refusal_state.get(key) != reason:
@@ -679,6 +714,7 @@ def run_cycle(
     snapshot = snapshot_proc(proc_root)
 
     # 1. Core Python daemons
+    lte_watch_path = os.path.normpath(os.path.join(base_deck, LTE_WATCH_REL))
     for path in daemon_list:
         if is_python_daemon_alive(path, snapshot):
             _clear_refusal(path, state)
@@ -687,6 +723,8 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        if os.path.normpath(path) == lte_watch_path:
+            evict_exact_process(DIAG_CONFLICT_PROC, snapshot, log_fn=log_line)
         try:
             p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
         except OSError as exc:

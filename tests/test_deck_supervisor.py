@@ -379,19 +379,117 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertIn("REFUSED %s" % talk_path, content)
         self.assertNotIn("wifi_motion_lab.py", content)
 
+    def test_find_and_evict_exact_hq_ftm_process(self):
+        # Exact basename matches should be evicted; wrappers/substrings must not.
+        _make_fake_proc(
+            self.proc_root,
+            {
+                "5001": ["/vendor/bin/hq_ftm"],
+                "5002": ["hq_ftm", "--daemon"],
+                "5003": ["/system/bin/sh", "-c", "echo hq_ftm"],
+                "5004": ["/vendor/bin/hq_ftm_helper"],
+            },
+        )
+        snap = deck_supervisor.snapshot_proc(self.proc_root)
+
+        pids = sorted(deck_supervisor.find_exact_process_pids("hq_ftm", snap))
+        self.assertEqual(pids, [5001, 5002])
+
+        killed = []
+        logs = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        evicted = deck_supervisor.evict_exact_process(
+            "hq_ftm", snap, log_fn=logs.append, kill_fn=fake_kill
+        )
+        self.assertEqual(sorted(evicted), [5001, 5002])
+        self.assertEqual(
+            sorted(killed),
+            [(5001, deck_supervisor.signal.SIGTERM), (5002, deck_supervisor.signal.SIGTERM)],
+        )
+        self.assertTrue(any("evicted hq_ftm pid=5001" in line for line in logs))
+        self.assertTrue(any("evicted hq_ftm pid=5002" in line for line in logs))
+
+    def test_run_cycle_evicts_hq_ftm_before_spawning_lte_watch(self):
+        # All daemons running except lte/lte_watch.py; hq_ftm is holding /dev/diag
+        self._populate_all_core_and_kiosk_running()
+        for pid in list(os.listdir(self.proc_root)):
+            cmdfile = os.path.join(self.proc_root, pid, "cmdline")
+            with open(cmdfile, "rb") as fh:
+                if b"lte/lte_watch.py" in fh.read():
+                    os.unlink(cmdfile)
+                    os.rmdir(os.path.join(self.proc_root, pid))
+        _make_fake_proc(
+            self.proc_root,
+            {
+                "6100": ["/vendor/bin/hq_ftm"],
+                "6101": ["/bin/sh", "-c", "sleep 60 # hq_ftm"],
+            },
+        )
+
+        events = []
+
+        def fake_kill(pid, sig):
+            events.append(("kill", pid, sig))
+
+        def fake_popen(cmd, **_kwargs):
+            events.append(("spawn", list(cmd)))
+            m = mock.MagicMock()
+            m.pid = 7777
+            return m
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        self.assertEqual(m_call.call_count, 0)
+        lte_path = os.path.join(self.deck, "lte/lte_watch.py")
+        self.assertEqual(
+            events,
+            [
+                ("kill", 6100, deck_supervisor.signal.SIGTERM),
+                ("spawn", [deck_supervisor.PYTHON_BIN, "-u", lte_path]),
+            ],
+        )
+
     def test_boot_hooks_prevent_dual_supervisor_launch(self):
         with open(os.path.join(REPO_ROOT, "boot", "99-deck.sh"), "r", encoding="utf-8") as fh:
             boot_99 = fh.read()
         with open(os.path.join(REPO_ROOT, "boot", "stage2-service.sh"), "r", encoding="utf-8") as fh:
             stage2 = fh.read()
 
-        # Single entry point: the boot hook launches deck_watchdog.sh, which
-        # launches deck_supervisor.py. The hook must never launch the
-        # supervisor directly (that was the dual-launch bug).
-        self.assertIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
-        self.assertNotIn("setsid /usr/bin/python3", boot_99)
-        self.assertNotIn("setsid python3", boot_99)
-        self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+        # Single supervisor entry point: boot/99-deck.sh launches deck_supervisor.py
+        # directly with DECK_BIND_HOST=0.0.0.0, checks with exact pgrep -fx, and
+        # never launches legacy deck_watchdog.sh.
+        self.assertIn(
+            'pgrep -fx "/usr/bin/python3 -u /root/deck/deck_supervisor.py"', boot_99
+        )
+        self.assertIn(
+            "DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py",
+            boot_99,
+        )
+        self.assertNotIn("deck_watchdog.sh", boot_99)
+
+        # Stage 2 must never spawn supervised daemons, evict hq_ftm late, or launch kiosk.
+        self.assertNotIn("pgrep -f", stage2)
+        self.assertNotIn("_s2_launch_py", stage2)
+        self.assertNotIn("pkill -f hq_ftm", stage2)
+        self.assertNotIn("am start", stage2)
+        self.assertNotIn("deck_watchdog.sh", stage2)
 
 
 if __name__ == "__main__":
