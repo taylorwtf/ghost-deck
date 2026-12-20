@@ -917,6 +917,8 @@ class SelfHealingGnssCapture:
             if duration_seconds is not None and duration_seconds > 0
             else None
         )
+        if duration_seconds == 0:
+            max_cycles = 1 if max_cycles is None else min(max_cycles, 1)
         backoff = self.initial_backoff_s
         cycles = 0
         last_snap: Dict[str, Any] = {}
@@ -1012,6 +1014,8 @@ class SelfHealingGnssCapture:
                                     fix_count=self.fix_count,
                                     modem_audit_summary=self.modem_audit_summary,
                                 )
+                        if duration_seconds == 0:
+                            break
                 except (SerialDisconnectError, OSError) as exc:
                     self._log_event(
                         "device_disconnected",
