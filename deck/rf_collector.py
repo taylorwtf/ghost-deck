@@ -170,11 +170,17 @@ def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCH
             pass
     return total_deleted
 
+WIFISCAN_PATHS = (
+    "/data/adb/edge-core/wifiscan/wifi_scan.json",
+    "/data/adb/edge-core/wifi_scan.json",
+)
+_LAST_WIFISCAN = None
+
 def wifiscan_poll(db, oui, st):
+    global _LAST_WIFISCAN
     # Native helper writes scan rows to its private dir; boot hook binds it at
     # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
-    for path in ("/data/adb/edge-core/wifiscan/wifi_scan.json",
-                 "/data/adb/edge-core/wifi_scan.json"):
+    for path in WIFISCAN_PATHS:
         try:
             with open(path) as fh:
                 doc = json.load(fh)
@@ -182,9 +188,14 @@ def wifiscan_poll(db, oui, st):
             continue
         ts = doc.get("ts", 0)
         rows = doc.get("rows", [])
-        if not rows or ts < time.time() - 120:
-            continue
         now = time.time()
+        if not rows or ts < now - 120:
+            continue
+        if _LAST_WIFISCAN is not None and _LAST_WIFISCAN[0] == path and _LAST_WIFISCAN[1] == ts:
+            st["wifi"] = "LIVE"
+            st["wifi_networks"] = _LAST_WIFISCAN[2]
+            st["wifi_src"] = "wifiscan"
+            return True
         n = 0
         for r in rows:
             try:
@@ -208,6 +219,7 @@ def wifiscan_poll(db, oui, st):
             n += 1
         if n:
             db.commit()
+            _LAST_WIFISCAN = (path, ts, n)
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
@@ -412,7 +424,8 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(st, f)
             os.replace(tmp, OUT)
-            wpa("SCAN")
+            if st.get("wifi_src") != "wifiscan":
+                wpa("SCAN")
         except Exception as e:
             try:
                 db.rollback()
