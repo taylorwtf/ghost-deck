@@ -9,6 +9,7 @@ from time import sleep, time
 from subprocess import run
 from shutil import which
 from struct import pack
+import signal
 
 from ..modules._enable_log_mixin import (
     EnableLogMixin,
@@ -56,6 +57,7 @@ class BaseInput:
 
         self.DIAG_TIMEOUT = 5
         self.DIAG_MAX_RETRANSMITS = 3
+        self.DEINIT_TIMEOUT = 2.5
 
         """
             Shutdown event sent from background threads to the main thread.
@@ -127,8 +129,24 @@ class BaseInput:
 
     def run(self):
 
+        prev_sigterm = None
+        installed_sigterm = False
+
         with self.shutdown_event:
             try:
+                if (
+                    hasattr(signal, 'SIGTERM')
+                    and current_thread() is main_thread()
+                ):
+                    def _handle_sigterm(signum, frame):
+                        if not self.program_is_terminating:
+                            raise KeyboardInterrupt
+
+                    prev_sigterm = signal.signal(
+                        signal.SIGTERM, _handle_sigterm
+                    )
+                    installed_sigterm = True
+
                 if self.modules:
                     # Initalize modules sequentially in the initialization
                     # thread, triggering the "on_init" callback from modules
@@ -143,9 +161,9 @@ class BaseInput:
                     self.shutdown_event.wait()
 
             except KeyboardInterrupt:
-                # The main thread stops when the use hits Ctrl+C, or there is no more
-                # active module and the last call to diag_input.remove_module()
-                # triggers a SIGABRT to the main thread
+                # The main thread stops when the user hits Ctrl+C, receives
+                # SIGTERM, or there is no more active module and the last call
+                # to diag_input.remove_module() wakes up the main thread.
 
                 pass
 
@@ -155,25 +173,36 @@ class BaseInput:
             finally:
                 self.program_is_terminating = True
 
-                with self.deinitialization_lock:
-                    with self.modules_lock:
-                        modules_remain = len(self.modules) > 0
+                try:
+                    # Flush and close file-backed output modules before any
+                    # remote DIAG teardown so buffered capture data is persisted
+                    # even if the modem stalls or socket EOF already occurred.
+                    self._flush_and_close_modules()
 
-                if not self.read_thread_did_shutdown and modules_remain:
-                    Thread(target=self._deinit_modules, daemon=True).start()
+                    with self.deinitialization_lock:
+                        with self.modules_lock:
+                            modules_remain = len(self.modules) > 0
 
-                    self.shutdown_event.wait()
+                    if not self.read_thread_did_shutdown and modules_remain:
+                        Thread(target=self._deinit_modules, daemon=True).start()
 
-                # When the daemon thread holding a terminal CLI is present, an abrupt
-                # shutdown may break the state of the terminal (suppress echo). Avoid
-                # this by restoring the TTY's state.
+                        self.shutdown_event.wait(timeout=self.DEINIT_TIMEOUT)
+                    elif modules_remain:
+                        self._finalize_modules_locally()
 
-                if which('stty'):
-                    run(['stty', 'sane'])
+                    # When the daemon thread holding a terminal CLI is present, an abrupt
+                    # shutdown may break the state of the terminal (suppress echo). Avoid
+                    # this by restoring the TTY's state.
 
-                # Apply any further actions to clean up the Input class's
+                    if which('stty'):
+                        run(['stty', 'sane'])
 
-                self.__del__()
+                    # Apply any further actions to clean up the Input class's
+
+                    self.__del__()
+                finally:
+                    if installed_sigterm:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
 
     def _read_thread(self):
 
@@ -651,8 +680,7 @@ class BaseInput:
                         error(format_exc())
 
                     finally:
-                        if hasattr(module, '__del__'):
-                            module.__del__()
+                        self._close_module(module)
 
             if (
                 removed
@@ -679,17 +707,77 @@ class BaseInput:
                     with self.shutdown_event:
                         self.shutdown_event.notify()
 
-    """
-        _deinit_modules: call remove_module() for all modules.
-    """
+    @staticmethod
+    def _close_module(module):
+        if hasattr(module, 'close'):
+            try:
+                module.close()
+            except Exception:
+                error(format_exc())
+        elif hasattr(module, '__del__'):
+            try:
+                module.__del__()
+            except Exception:
+                error(format_exc())
 
-    def _deinit_modules(self):
-
+    def _flush_and_close_modules(self):
         with self.modules_lock:
             modules_snapshot = list(self.modules)
 
         for module in modules_snapshot:
-            self.remove_module(module)
+            if hasattr(module, 'close'):
+                try:
+                    module.close()
+                except Exception:
+                    error(format_exc())
+
+    def _finalize_modules_locally(self):
+        with self.deinitialization_lock:
+            with self.modules_lock:
+                modules_snapshot = list(self.modules)
+                self.modules.clear()
+
+            for module in modules_snapshot:
+                self._close_module(module)
+
+    """
+        _deinit_modules: detach and deinitialize all remaining modules, then
+        clear active DIAG log masks in a single batched pass.
+    """
+
+    def _deinit_modules(self):
+        removed_log_module = False
+
+        try:
+            with self.deinitialization_lock:
+                with self.modules_lock:
+                    modules_snapshot = list(self.modules)
+                    self.modules.clear()
+
+                for module in modules_snapshot:
+                    if isinstance(module, EnableLogMixin):
+                        removed_log_module = True
+                    try:
+                        if hasattr(module, 'on_deinit') and hasattr(
+                            self, 'send_request'
+                        ):
+                            module.on_deinit()
+                    except Exception:
+                        error(format_exc())
+                    finally:
+                        self._close_module(module)
+
+            if (
+                removed_log_module
+                and hasattr(self, 'send_request')
+                and self.modules_already_initialized
+            ):
+                self._sync_log_masks()
+        except Exception:
+            error(format_exc())
+        finally:
+            with self.shutdown_event:
+                self.shutdown_event.notify()
 
     def dispose(self, disposing=True):
         """
