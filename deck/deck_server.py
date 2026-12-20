@@ -12,6 +12,12 @@ LOGGER = logging.getLogger("deck_server")
 B = "/sys/class/power_supply/battery"
 Z = "/sys/block/zram0"
 SENT = "/data/adb/edge-core"
+GOVERNOR_PRESETS = ("powersave", "interactive", "performance")
+GOVERNOR_CPU0_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+GOVERNOR_GLOB = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
+MAX_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/max_brightness"
+GUARD_SCRIPT = "/data/adb/modules/tb-x704v-edge/guard.sh"
 READF_BASE_DIR = "/data/adb"
 READF_MAX_CHARS = 900
 READF_MAX_BYTES = 4096
@@ -1204,6 +1210,25 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+def _pid_is_alive(pid_raw):
+    """Return positive int PID if the process exists, else None."""
+    if pid_raw is None:
+        return None
+    try:
+        pid = int(str(pid_raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+        return pid
+    except PermissionError:
+        return pid
+    except OSError:
+        return None
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1227,28 +1252,117 @@ def do_action(p, auth_token=None):
         return {"ok": True}
     a = p.get("action")
     if a == "governor":
-        g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        raw_val = p.get("value")
+        paths = sorted(glob.glob(GOVERNOR_GLOB))
+        if raw_val is None:
+            cur = rd(GOVERNOR_CPU0_PATH)
+            if cur is None and paths:
+                cur = rd(paths[0])
+            if cur in GOVERNOR_PRESETS:
+                g = GOVERNOR_PRESETS[(GOVERNOR_PRESETS.index(cur) + 1) % len(GOVERNOR_PRESETS)]
+            else:
+                g = GOVERNOR_PRESETS[0]
+        else:
+            if not isinstance(raw_val, str) or raw_val not in GOVERNOR_PRESETS:
+                return {"ok": False, "err": "invalid_governor"}
+            g = raw_val
+        if not paths:
+            return {"ok": False, "err": "governor_unavailable"}
+        try:
+            for c in paths:
+                with open(c, "w") as f:
+                    f.write(g)
+        except OSError as e:
+            return {"ok": False, "err": f"governor_write_failed: {e}"}
+        msg = f"governor -> {g}"
+        evt("CTRL", msg)
+        return {"ok": True, "gov": g, "msg": msg}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
-        evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        raw_mx = rd(MAX_BRIGHTNESS_PATH)
+        try:
+            mx = int(raw_mx) if raw_mx is not None else 255
+            if mx <= 0:
+                mx = 255
+        except (TypeError, ValueError):
+            mx = 255
+        min_v = min(10, mx)
+        raw_val = p.get("value")
+        if raw_val is None:
+            step = max(1, round(mx * 0.2))
+            floor = max(min_v, min(mx, step))
+            raw_cur = rd(BRIGHTNESS_PATH)
+            try:
+                cur = int(raw_cur) if raw_cur is not None else None
+            except (TypeError, ValueError):
+                cur = None
+            if cur is None:
+                v = floor
+            elif cur >= mx:
+                v = floor
+            else:
+                v = min(mx, cur + step)
+                if mx - v <= step // 4:
+                    v = mx
+        else:
+            if isinstance(raw_val, bool):
+                return {"ok": False, "err": "invalid_brightness"}
+            try:
+                v = int(raw_val)
+            except (TypeError, ValueError):
+                return {"ok": False, "err": "invalid_brightness"}
+            v = max(min_v, min(mx, v))
+        if not os.path.exists(BRIGHTNESS_PATH):
+            return {"ok": False, "err": "brightness_unavailable"}
+        try:
+            with open(BRIGHTNESS_PATH, "w") as f:
+                f.write(str(v))
+        except OSError as e:
+            return {"ok": False, "err": f"brightness_write_failed: {e}"}
+        msg = f"brightness -> {v}/{mx}"
+        evt("CTRL", msg)
+        return {"ok": True, "v": v, "max": mx, "msg": msg}
     if a == "guard_toggle":
         pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        statef = f"{SENT}/guard.state"
+        raw_pid = rd(pidf)
+        alive_pid = _pid_is_alive(raw_pid)
+        raw_val = p.get("value")
+        if raw_val is None:
+            target = "off" if alive_pid is not None else "on"
+        else:
+            if not isinstance(raw_val, str) or raw_val not in ("on", "off"):
+                return {"ok": False, "err": "invalid_guard_value"}
+            target = raw_val
+        if target == "off":
+            if alive_pid is not None:
+                try:
+                    subprocess.run(["kill", str(alive_pid)])
+                except OSError as e:
+                    return {"ok": False, "err": f"guard_stop_failed: {e}"}
+            try:
+                with open(pidf, "w") as f:
+                    f.write("")
+                with open(statef, "w") as f:
+                    f.write("off 0 now")
+            except OSError as e:
+                return {"ok": False, "err": f"guard_stop_failed: {e}"}
+            evt("CTRL", "guard OFF")
+            return {"ok": True, "state": "off", "msg": "guard OFF"}
+        if alive_pid is None:
+            if raw_pid:
+                try:
+                    with open(pidf, "w") as f:
+                        f.write("")
+                except OSError:
+                    pass
+            try:
+                proc = subprocess.run(["sh", GUARD_SCRIPT], start_new_session=True)
+            except OSError as e:
+                return {"ok": False, "err": f"guard_start_failed: {e}"}
+            if proc.returncode != 0:
+                return {"ok": False, "err": f"guard_start_failed (rc={proc.returncode})"}
+        evt("CTRL", "guard ON")
+        return {"ok": True, "state": "on", "msg": "guard ON"}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
