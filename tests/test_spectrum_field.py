@@ -305,6 +305,183 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertNotIn("L:99:99999", by_key)
         self.assertNotIn("L:98:bad", by_key)
 
+    def test_field_bundle_lte_presence_only_vs_measured_signal(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        # 1) SIM-less LTE cell (no rsrp/rssi) -> presence-only sentinel, never -45 dBm ('b')
+        # 2) Measured LTE cell (rsrp=-82, then -75) -> encoded actual dBm
+        # 3) Mixed within same minute: presence-only + measured rssi=-91 -> measured wins
+        for step in range(4):
+            ts = now - (step + 1) * 120 - 30
+            payload = [
+                {"pci": 101, "earfcn": 5110, "mib": {"dl_bw": "n50", "phich": "normal"}},
+                {"pci": 202, "earfcn": 900, "rsrp": -82 + step},
+                {"pci": 303, "earfcn": 5180},
+            ]
+            conn.execute("INSERT INTO cells VALUES (?,?,?)", (ts, "ABSENT", json.dumps(payload)))
+            # Second observation in same minute for PCI 303 with measured rssi=-91
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (ts + 5, "READY", json.dumps([{"pci": 303, "earfcn": 5180, "rssi": -91}])),
+            )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+
+        # Presence-only SIM-less LTE cell
+        simless_row = by_key["L:101:5110"]["row"]
+        simless_chars = [ch for ch in simless_row if ch != " "]
+        self.assertEqual(len(simless_chars), 4)
+        self.assertTrue(all(ch == deck_server.FIELD_PRESENCE_CHAR for ch in simless_chars))
+        self.assertNotIn(chr(-45 + 143), simless_row)
+
+        # Measured RSRP LTE cell
+        meas_row = by_key["L:202:900"]["row"]
+        meas_vals = sorted(ord(ch) - 143 for ch in meas_row if ch != " ")
+        self.assertEqual(meas_vals, [-82, -81, -80, -79])
+        self.assertNotIn(deck_server.FIELD_PRESENCE_CHAR, meas_row)
+
+        # Mixed same-minute cell preserves measured RSSI (-91) over presence-only
+        mixed_row = by_key["L:303:5180"]["row"]
+        mixed_vals = [ord(ch) - 143 for ch in mixed_row if ch != " "]
+        self.assertEqual(mixed_vals, [-91, -91, -91, -91])
+
+
+class TestContactApiLte(unittest.TestCase):
+    """On-demand LTE contact_api lookups for L:<pci>:<earfcn> and c:<pci> keys."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_lte_contact_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        conn = _create_field_db(self.db_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, txt TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS sib1 (ts REAL, pci INTEGER, earfcn INTEGER, data TEXT)")
+        conn.execute("DROP TABLE watch")
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        conn.commit()
+        conn.close()
+
+        self.token = "test-lte-contact-token-0123456789abcdef"
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_token = deck_server.AUTH_TOKEN
+        deck_server.RFDB = self.db_path
+        deck_server.AUTH_TOKEN = self.token
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.AUTH_TOKEN = self._orig_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _get_json(self, path):
+        import urllib.request
+
+        req = urllib.request.Request(
+            self.base_url + path,
+            headers={"Authorization": f"Bearer {self.token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            return json.loads(resp.read().decode("utf-8"))
+
+    def test_simless_lte_contact_and_c_fallback_with_7d_window(self):
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        # Outside 7-day window -> must be excluded from scan and active_days_7d
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (now - 9 * 86400, "ABSENT", json.dumps([{"pci": 101, "earfcn": 5110}])),
+        )
+        # Two distinct days within 7-day window
+        t_first = now - 2 * 86400
+        t_last = now - 120
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_first,
+                "ABSENT",
+                json.dumps([{"pci": 101, "earfcn": 5110, "mib": {"dl_bw": "n50", "phich": "normal"}}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO cells VALUES (?,?,?)",
+            (
+                t_last,
+                "ABSENT",
+                json.dumps([{"pci": 101, "earfcn": 5110, "mib": {"dl_bw": "n50", "phich": "normal", "sfn": 420}}]),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO sib1 VALUES (?,?,?,?)",
+            (
+                t_last,
+                101,
+                5110,
+                json.dumps({"cell_id": 12345678, "tac": 4096, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        for key in ("L:101:5110", "c:101"):
+            data = self._get_json(f"/api/contact?key={key}")
+            self.assertEqual(data["key"], key)
+            self.assertEqual(data["hist"], [])
+            self.assertEqual(data["active_days_7d"], 2)
+            facts = data["facts"]
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["pci"], 101)
+            self.assertEqual(facts["earfcn"], 5110)
+            self.assertAlmostEqual(facts["mhz"], 739.0, places=1)
+            self.assertEqual(facts["cell_id"], 12345678)
+            self.assertEqual(facts["tac"], 4096)
+            self.assertEqual(facts["mcc"], [3, 1, 0])
+            self.assertEqual(facts["mnc"], [4, 1, 0])
+            self.assertEqual(facts["mib"]["dl_bw"], "n50")
+            self.assertAlmostEqual(facts["first"], t_first, delta=1.0)
+            self.assertAlmostEqual(facts["last"], t_last, delta=1.0)
+            self.assertNotIn("rssi", facts)
+            self.assertNotIn("rsrp", facts)
+
+    def test_measured_lte_contact_returns_signal_and_hist(self):
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        pts = [(now - 300, -92), (now - 180, -85), (now - 60, -78)]
+        for ts, rsrp in pts:
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (ts, "READY", json.dumps([{"pci": 202, "earfcn": 900, "rsrp": rsrp}])),
+            )
+        conn.commit()
+        conn.close()
+
+        data = self._get_json("/api/contact?key=L:202:900")
+        facts = data["facts"]
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts["pci"], 202)
+        self.assertEqual(facts["earfcn"], 900)
+        self.assertAlmostEqual(facts["mhz"], 1960.0, places=1)
+        self.assertEqual(facts["rsrp"], -78.0)
+        self.assertNotIn("rssi", facts)
+        self.assertEqual(data["hist"], [[round(ts), float(v)] for ts, v in pts])
+        self.assertEqual(data["active_days_7d"], 1)
+
+    def test_unknown_lte_contact_returns_none_facts(self):
+        data = self._get_json("/api/contact?key=L:999:5110")
+        self.assertIsNone(data["facts"])
+        self.assertEqual(data["hist"], [])
+        self.assertEqual(data["active_days_7d"], 0)
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""
@@ -424,7 +601,10 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         )
         self.assertIn("#fieldWrap{flex:1 1 0;min-height:0;", css_block)
 
-        combined = self.tm_js + "\n" + self.field_js
+        drawer_start = self.html.index("function openDrawer(")
+        drawer_end = self.html.index("var PCMD=", drawer_start)
+        drawer_js = self.html[drawer_start:drawer_end]
+        combined = self.tm_js + "\n" + self.field_js + "\n" + drawer_js
         # Disallow ES6+ constructs and ResizeObserver in edited blocks.
         es6_patterns = [
             (r"\blet\s+", "let declaration"),
@@ -1034,6 +1214,208 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 page.wait_for_timeout(20)
             page.wait_for_timeout(300)
             self.assertEqual(page.evaluate("window._bfCalls"), 1)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_presence_only_lte_rendering_drawer_facts_and_watch_sync(self):
+        now = int(time.time())
+        mins = 1440
+        pres_char = deck_server.FIELD_PRESENCE_CHAR
+        # Strong -45 dBm Wi-Fi streak vs SIM-less presence-only LTE streak vs measured LTE streak
+        field_data = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "L:101:5110",
+                    "kind": "lte",
+                    "mhz": 739.0,
+                    "label": "PCI 101",
+                    "row": " " * 900 + pres_char * 540,
+                },
+                {
+                    "k": "L:202:900",
+                    "kind": "lte",
+                    "mhz": 1960.0,
+                    "label": "PCI 202",
+                    "row": " " * 900 + chr(-45 + 143) * 540,
+                },
+                {
+                    "k": "w:aa:bb:cc:dd:ee:45",
+                    "kind": "wifi",
+                    "mhz": 2437.0,
+                    "label": "STRONG-45",
+                    "row": " " * 900 + chr(-45 + 143) * 540,
+                },
+            ],
+            "evts": [],
+            "watch": [],
+        }
+        contact_payload = {
+            "key": "L:101:5110",
+            "hist": [],
+            "facts": {
+                "pci": 101,
+                "earfcn": 5110,
+                "mhz": 739.0,
+                "cell_id": 12345678,
+                "tac": 4096,
+                "mcc": [3, 1, 0],
+                "mnc": [4, 1, 0],
+                "mib": {"dl_bw": "n50", "phich": "normal"},
+                "first": now - 7200,
+                "last": now - 30,
+            },
+            "note": "",
+            "watch": False,
+            "active_days_7d": 3,
+        }
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(prov_payload))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/contact" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(contact_payload))
+            elif "/api/action" in url:
+                try:
+                    body = json.loads(route.request.post_data or "{}")
+                    if body.get("action") == "watch_add":
+                        contact_payload["watch"] = True
+                    elif body.get("action") == "watch_del":
+                        contact_payload["watch"] = False
+                except Exception:
+                    pass
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True}))
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded")
+            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.evaluate("setView('field');")
+            page.wait_for_function("typeof F !== 'undefined' && F !== null && FIMG !== null")
+            page.wait_for_timeout(150)
+
+            # 1. Sample pixels on presence-only LTE streak vs -45 dBm Wi-Fi streak
+            px_compare = page.evaluate(
+                """() => {
+                    var ctx = FIMG.getContext('2d');
+                    var yBase = Math.round(fY(1200));
+                    var xPres = Math.round(fX(739.0));
+                    var xHot = Math.round(fX(2437.0));
+                    var presBand = [];
+                    for (var dy = 0; dy < 4; dy++) {
+                        presBand.push(Array.from(ctx.getImageData(xPres, yBase + dy, 1, 1).data));
+                    }
+                    var hotPx = Array.from(ctx.getImageData(xHot, yBase, 1, 1).data);
+                    return {presBand: presBand, hotPx: hotPx};
+                }"""
+            )
+            hot_px = px_compare["hotPx"]
+            pres_band = px_compare["presBand"]
+            # Hot -45 dBm streak has high R > G + 80
+            self.assertGreater(hot_px[0], hot_px[1] + 80, f"Expected hot -45 dBm color, got {hot_px}")
+            # Presence-only LTE streak is neutral slate-blue (B >= G >= R, clearly above background, not hot red)
+            hi_px = max(pres_band, key=lambda p: p[2])
+            lo_px = min(pres_band, key=lambda p: p[2])
+            self.assertGreater(hi_px[2], 60, f"Expected visible neutral presence streak, got {hi_px}")
+            self.assertGreaterEqual(hi_px[2], hi_px[0], f"Expected neutral slate-blue, not red/orange: {hi_px}")
+            self.assertLess(hi_px[0], 140, f"Presence-only streak must not look like hot -45 dBm: {hi_px}")
+            # Distinct hatch pattern between alternating 2px bands
+            self.assertGreater(hi_px[2] - lo_px[2], 15, f"Expected hatch pattern contrast in {pres_band}")
+
+            # 2. Tap presence-only LTE streak -> opens contact drawer with LTE facts & honest empty-history text
+            pt = page.evaluate(
+                """() => {
+                    var r = document.getElementById('field').getBoundingClientRect();
+                    return {
+                        x: r.left + fX(739.0) * (r.width / FW),
+                        y: r.top + fY(1200) * (r.height / FH)
+                    };
+                }"""
+            )
+            page.evaluate(
+                """() => {
+                    window._dwTexts = [];
+                    var orig = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(text) {
+                        if (this.canvas && this.canvas.id === 'dwC') window._dwTexts.push(String(text));
+                        return orig.apply(this, arguments);
+                    };
+                }"""
+            )
+            page.mouse.click(pt["x"], pt["y"])
+            page.wait_for_function("document.getElementById('drawer').style.display === 'block'")
+            page.wait_for_timeout(80)
+
+            drawer_info = page.evaluate(
+                """() => ({
+                    title: document.getElementById('dwT').textContent,
+                    body: document.getElementById('dwB').textContent,
+                    btn: document.getElementById('dwS').textContent,
+                    dwTexts: window._dwTexts
+                })"""
+            )
+            self.assertIn("PCI 101", drawer_info["title"])
+            for expected_tok in ("101", "5110", "739 MHz", "UNMEASURED", "12345678", "4096", "310/410", "BW n50", "3 / 7"):
+                self.assertIn(expected_tok, drawer_info["body"], f"Missing {expected_tok} in {drawer_info['body']}")
+            self.assertNotIn("ch?", drawer_info["body"])
+            self.assertEqual(drawer_info["btn"], "WATCH *")
+            self.assertTrue(
+                any("UNMEASURED" in t for t in drawer_info["dwTexts"]),
+                f"Expected honest unmeasured history message on #dwC, got {drawer_info['dwTexts']}",
+            )
+
+            # 3. Toggle WATCH * -> immediately updates F.watch, resets FNEXT to 0, and rebuilds FIMG
+            page.evaluate(
+                """() => {
+                    FNEXT = Date.now();
+                    window._bfWatchCalls = 0;
+                    var orig = window.buildField;
+                    window.buildField = function() {
+                        window._bfWatchCalls++;
+                        return orig.apply(this, arguments);
+                    };
+                }"""
+            )
+            page.click("#dwS")
+            page.wait_for_function("document.getElementById('dwS').textContent === 'UNWATCH'")
+            after_add = page.evaluate(
+                """() => ({
+                    watch: F.watch.slice(),
+                    fnext: FNEXT,
+                    bfCalls: window._bfWatchCalls
+                })"""
+            )
+            self.assertIn("L:101:5110", after_add["watch"])
+            self.assertEqual(after_add["fnext"], 0)
+            self.assertGreaterEqual(after_add["bfCalls"], 1)
+
+            # Toggle UNWATCH -> immediately removes from F.watch, resets FNEXT to 0, rebuilds FIMG
+            page.evaluate("FNEXT = Date.now(); window._bfWatchCalls = 0;")
+            page.click("#dwS")
+            page.wait_for_function("document.getElementById('dwS').textContent === 'WATCH *'")
+            after_del = page.evaluate(
+                """() => ({
+                    watch: F.watch.slice(),
+                    fnext: FNEXT,
+                    bfCalls: window._bfWatchCalls
+                })"""
+            )
+            self.assertNotIn("L:101:5110", after_del["watch"])
+            self.assertEqual(after_del["fnext"], 0)
+            self.assertGreaterEqual(after_del["bfCalls"], 1)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

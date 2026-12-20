@@ -2161,6 +2161,188 @@ def insights_bundle():
             key=lambda k: out["contacts"][k]["slope"])[:50]
         return out
 
+FIELD_PRESENCE_CHAR = "\x7f"
+
+
+def _finite_signal_dbm(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    return f
+
+
+def _cell_signal_dbm(cell):
+    if not isinstance(cell, dict):
+        return None
+    for field in ("rsrp", "rssi"):
+        sig = _finite_signal_dbm(cell.get(field))
+        if sig is not None:
+            return sig
+    return None
+
+
+def _coerce_lte_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] == "-" and s[1:].isdigit())):
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_lte_contact_key(key):
+    if not isinstance(key, str):
+        return None
+    if key.startswith("L:"):
+        parts = key.split(":")
+        if len(parts) != 3:
+            return None
+        pci = _coerce_lte_int(parts[1])
+        earfcn = _coerce_lte_int(parts[2])
+        if pci is None or earfcn is None:
+            return None
+        return (pci, earfcn)
+    if key.startswith("c:"):
+        pci = _coerce_lte_int(key[2:])
+        if pci is None:
+            return None
+        return (pci, None)
+    return None
+
+
+def _query_lte_contact(conn, target_pci, target_earfcn, now=None):
+    if now is None:
+        now = time.time()
+    t7 = now - 7 * 86400
+    found = False
+    first_ts = None
+    last_ts = None
+    latest_earfcn = target_earfcn
+    latest_mib = None
+    latest_rsrp = None
+    latest_rssi = None
+    sib_fields = {"cell_id": None, "tac": None, "mcc": None, "mnc": None}
+    sib_ts = {"cell_id": -1.0, "tac": -1.0, "mcc": -1.0, "mnc": -1.0}
+    days = set()
+    lte_hist = []
+
+    try:
+        for ts, data in conn.execute(
+                "SELECT ts,data FROM cells WHERE ts>=? ORDER BY ts ASC", (t7,)):
+            for cell in _parse_cells_payload(data):
+                c_pci = _coerce_lte_int(cell.get("pci"))
+                if c_pci != target_pci:
+                    continue
+                c_earfcn = _coerce_lte_int(cell.get("earfcn"))
+                if target_earfcn is not None and c_earfcn != target_earfcn:
+                    continue
+                found = True
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                if c_earfcn is not None:
+                    latest_earfcn = c_earfcn
+                mib_val = cell.get("mib")
+                if mib_val is not None:
+                    latest_mib = mib_val
+                for sf in ("cell_id", "tac", "mcc", "mnc"):
+                    sv = cell.get(sf)
+                    if sv is not None and ts >= sib_ts[sf]:
+                        sib_fields[sf] = sv
+                        sib_ts[sf] = ts
+                rsrp = _finite_signal_dbm(cell.get("rsrp"))
+                rssi = _finite_signal_dbm(cell.get("rssi"))
+                if rsrp is not None:
+                    latest_rsrp = rsrp
+                if rssi is not None:
+                    latest_rssi = rssi
+                sig = rsrp if rsrp is not None else rssi
+                if sig is not None:
+                    lte_hist.append([round(ts), sig])
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(sib1)")}
+        if cols:
+            has_earfcn = "earfcn" in cols
+            if has_earfcn and target_earfcn is not None:
+                sib_rows = conn.execute(
+                    "SELECT ts, earfcn, data FROM sib1 WHERE pci=? AND earfcn=? "
+                    "ORDER BY ts DESC LIMIT 20",
+                    (target_pci, target_earfcn),
+                ).fetchall()
+            elif has_earfcn:
+                sib_rows = conn.execute(
+                    "SELECT ts, earfcn, data FROM sib1 WHERE pci=? "
+                    "ORDER BY ts DESC LIMIT 20",
+                    (target_pci,),
+                ).fetchall()
+            else:
+                sib_rows = [
+                    (r[0], None, r[1])
+                    for r in conn.execute(
+                        "SELECT ts, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20",
+                        (target_pci,),
+                    ).fetchall()
+                ]
+            for s_ts, s_earfcn, s_data in sib_rows:
+                try:
+                    j = json.loads(s_data) if isinstance(s_data, (str, bytes, bytearray)) else None
+                except Exception:
+                    j = None
+                if not isinstance(j, dict):
+                    continue
+                if target_earfcn is None and latest_earfcn is None and s_earfcn is not None:
+                    latest_earfcn = _coerce_lte_int(s_earfcn)
+                any_sib = False
+                for sf in ("cell_id", "tac", "mcc", "mnc"):
+                    sv = j.get(sf)
+                    if sv is not None:
+                        any_sib = True
+                        if sib_fields[sf] is None or (s_ts is not None and s_ts >= sib_ts[sf]):
+                            sib_fields[sf] = sv
+                            sib_ts[sf] = s_ts if s_ts is not None else 0.0
+                if any_sib and not found and s_ts is not None:
+                    found = True
+                    first_ts = s_ts if first_ts is None else min(first_ts, s_ts)
+                    last_ts = s_ts if last_ts is None else max(last_ts, s_ts)
+    except sqlite3.OperationalError:
+        pass
+
+    if not found:
+        return None, [], days
+
+    mhz = earfcn_mhz(latest_earfcn) if latest_earfcn is not None else None
+    facts = {
+        "pci": target_pci,
+        "earfcn": latest_earfcn,
+        "mhz": mhz,
+        "cell_id": sib_fields["cell_id"],
+        "tac": sib_fields["tac"],
+        "mcc": sib_fields["mcc"],
+        "mnc": sib_fields["mnc"],
+        "mib": latest_mib,
+        "first": first_ts,
+        "last": last_ts,
+    }
+    if latest_rsrp is not None:
+        facts["rsrp"] = latest_rsrp
+    if latest_rssi is not None:
+        facts["rssi"] = latest_rssi
+    return facts, lte_hist[-720:], days
+
+
 def field_bundle():
     import time as _t
     now = _t.time()
@@ -2198,7 +2380,14 @@ def field_bundle():
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
-                    rows.setdefault(k, {})[mi] = -45
+                    d = rows.setdefault(k, {})
+                    sig = _cell_signal_dbm(cell)
+                    if sig is not None:
+                        cur = d.get(mi)
+                        if cur is None or sig > cur:
+                            d[mi] = sig
+                    elif mi not in d:
+                        d[mi] = None
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
@@ -2224,7 +2413,11 @@ def field_bundle():
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
+        row = "".join(
+            (FIELD_PRESENCE_CHAR if d[m] is None else chr(max(33, min(126, int(d[m]) + 143))))
+            if m in d else " "
+            for m in range(mins)
+        )
         keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
                          "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
     evts.sort(key=lambda x: x["t"])
@@ -2897,13 +3090,22 @@ class H(BaseHTTPRequestHandler):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+            lte_key = _parse_lte_contact_key(key)
+            lte_hist = []
+            lte_days = set()
+            if lte_key is not None:
+                lte_facts, lte_hist, lte_days = _query_lte_contact(c, lte_key[0], lte_key[1])
+                if lte_facts is not None:
+                    out["facts"] = lte_facts
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
+            if not out["hist"] and lte_hist:
+                out["hist"] = lte_hist
             n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-            days = set()
+            days = set(lte_days)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
             out["active_days_7d"] = len(days)
