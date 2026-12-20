@@ -2259,10 +2259,13 @@ def field_bundle():
     import re as _re
     with contextlib.closing(s2_db()) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if mhz:
-                mhz_map["w:" + b] = float(mhz)
-                labels["w:" + b] = ssid or b
+            if b and mhz:
+                b_norm = str(b).strip().lower()
+                mhz_map["w:" + b_norm] = float(mhz)
+                labels["w:" + b_norm] = ssid or b_norm
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
+            if isinstance(k, str) and k.startswith("w:"):
+                k = "w:" + k[2:].strip().lower()
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 d = rows.setdefault(k, {})

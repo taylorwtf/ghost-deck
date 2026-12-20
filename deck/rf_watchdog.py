@@ -232,12 +232,12 @@ def run_cycle(base, alerts, dirty=False):
                 prev = wl.get(k, {}).get("last", 0)
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "msg": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
+                          "key": "WATCH:" + k,
+                          "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
+                    if fresh("WATCHLIST_SEEN", k):
                         alerts.append(_d)
-                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                               (ts, "watch", "WATCHLIST_SEEN", k))
-                    db.commit()
+                        db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                   (ts, "watch", "WATCHLIST_SEEN", k))
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
