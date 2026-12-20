@@ -128,12 +128,14 @@ def check_sysfs_available(
     sys_root: str = "/sys",
     proc_root: str = "/proc",
 ) -> Dict[str, Any]:
-    """Detect whether /sys is mounted and populated (handles Ubuntu chroot missing /sys).
+    """Detect whether /sys is mounted and populated (full mount or targeted subtrees).
 
     Checks directory existence, expected sysfs top-level subdirectories
     (``devices``, ``class``, ``block``), and ``<proc_root>/mounts`` when
     inspecting ``/sys`` (or when ``<proc_root>/mounts`` is explicitly provided
-    alongside a custom ``proc_root``).
+    alongside a custom ``proc_root``). Accepts either a full ``sysfs`` mount at
+    ``sys_root`` or one or more bind-mounted ``sysfs`` subtrees under
+    ``<sys_root>/`` (such as those mounted by ``boot/99-deck.sh``).
     """
     norm_sys = os.path.normpath(sys_root)
     result: Dict[str, Any] = {
@@ -143,6 +145,8 @@ def check_sysfs_available(
         "populated": False,
         "proc_mounts_checked": False,
         "proc_mounts_sysfs": None,
+        "mount_mode": None,
+        "mounted_subtrees": [],
         "reason": None,
     }
 
@@ -165,7 +169,8 @@ def check_sysfs_available(
         return result
 
     # When inspecting real /sys (or when a custom proc_root/mounts is supplied),
-    # cross-check /proc/mounts to catch unmounted chroot directories.
+    # cross-check /proc/mounts to catch unmounted chroot directories while
+    # accepting targeted sysfs subtree bind mounts under <sys_root>/.
     mounts_path = os.path.join(proc_root, "mounts")
     should_check_mounts = norm_sys == "/sys" or (
         os.path.normpath(proc_root) != "/proc" and os.path.isfile(mounts_path)
@@ -174,13 +179,26 @@ def check_sysfs_available(
         mounts_text = safe_read_text(mounts_path)
         if mounts_text is not None:
             result["proc_mounts_checked"] = True
-            mounted = False
+            full_mounted = False
+            subtree_prefix = norm_sys.rstrip("/") + "/"
+            mounted_subtrees = set()
             for line in mounts_text.splitlines():
                 parts = line.split()
-                if len(parts) >= 3 and parts[1] == norm_sys and parts[2] == "sysfs":
-                    mounted = True
-                    break
+                if len(parts) < 3 or parts[2] != "sysfs":
+                    continue
+                mp = os.path.normpath(parts[1])
+                if mp == norm_sys:
+                    full_mounted = True
+                elif mp.startswith(subtree_prefix) and len(mp) > len(subtree_prefix):
+                    mounted_subtrees.add(mp)
+            sorted_subtrees = sorted(mounted_subtrees)
+            mounted = full_mounted or bool(sorted_subtrees)
             result["proc_mounts_sysfs"] = mounted
+            result["mounted_subtrees"] = sorted_subtrees
+            if full_mounted:
+                result["mount_mode"] = "full"
+            elif sorted_subtrees:
+                result["mount_mode"] = "subtree"
             if not mounted:
                 result["reason"] = "sysfs_not_in_proc_mounts"
                 return result

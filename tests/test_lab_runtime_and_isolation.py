@@ -415,6 +415,7 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "sensor_probe" / "fusion_daemon.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "capture.py",
             REPO_ROOT / "deck" / "lab" / "gnss_probe" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "power_profile" / "gates.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "gates.py",
             REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py",
         ]

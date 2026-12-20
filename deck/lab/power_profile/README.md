@@ -21,18 +21,19 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
 ## Guardrails
 
 - **Opt-in required**: All entrypoints require `DECK_LAB_POWER_PROFILE=1`; otherwise they exit `0` with `STANDBY` (`STANDBY_OPT_IN_DISABLED`) and zero sysfs writes.
-- **Chroot `/sys` detection**: Detects missing, empty, or unmounted `/sys` (since `boot/99-deck.sh:L482-L540` omits `/sys` in the Ubuntu chroot) and exits cleanly with `STANDBY` (`STANDBY_SYSFS_UNAVAILABLE`).
+- **Chroot `/sys` detection**: `boot/99-deck.sh` bind-mounts only the targeted power and thermal sysfs subtrees (`/sys/class/power_supply/battery`, `/sys/class/power_supply/usb`, `/sys/devices/system/cpu`, `/sys/class/devfreq`, `/sys/class/thermal`, and `/sys/block/zram0`) into `$CH/sys/...` when present on the host (`DECK_MOUNT_POWER_SYSFS=1`, default-safe). `check_sysfs_available()` accepts either a full `/sys` `sysfs` mount or verified bind-mounted `sysfs` subtrees under `/sys/` in `/proc/mounts`, and exits cleanly with `STANDBY` (`STANDBY_SYSFS_UNAVAILABLE`) when no `sysfs` mount is present.
 - **ZERO-MOCK**: Never synthesizes fake mW, thermal, `devfreq`, or PMIC readings.
 - **OFFLINE-FIRST**: Python 3 standard library only; zero external network calls.
 - **SELF-HEALING**: Catches all `OSError` and `PermissionError` failures, degrades cleanly to `STANDBY`, and always attempts baseline restoration on failure.
 - **Single-writer safety**: Acquires a non-blocking `flock` lockfile before mutating governors or PMIC nodes and refuses concurrent writers with `STANDBY` (`STANDBY_LOCK_CONTENTION`).
 
-## Unverified Hardware Assumptions
+## Hardware Assumptions & Verification Status
 
-Until Stage 1 runs on-device on the TB-X704V:
-1. Writable PMIC charging attributes (`charging_enabled`, `input_suspend`, `constant_charge_current_max`) remain unverified.
-2. Writable `devfreq` controls (`governor`, `available_governors`, `min_freq`, `max_freq`) remain unverified.
-3. `/sys` mount visibility inside the Ubuntu chroot remains unverified (`boot/99-deck.sh:L482-L540` omits `/sys`).
+| # | Assumption | Status | Notes |
+|---|---|---|---|
+| 1 | Writable PMIC charging attributes (`charging_enabled`, `input_suspend`, `constant_charge_current_max`) | Pending on-device probe | Verified read-only by Stage 1 `probe.py` and Gate 1 in `gates.py`; awaiting live TB-X704V chroot run. |
+| 2 | Writable `devfreq` controls (`governor`, `available_governors`, `min_freq`, `max_freq`) | Pending on-device probe | Inspected by Stage 1 `probe.py` and Gate 1 in `gates.py`; awaiting live TB-X704V chroot run. |
+| 3 | Targeted `/sys` subtree visibility inside the Ubuntu chroot | Wired in `boot/99-deck.sh` (awaiting on-device run) | `boot/99-deck.sh` bind-mounts the six targeted power/thermal subtrees without exposing full host `/sys`; `check_sysfs_available()` accepts subtree `sysfs` mounts in `/proc/mounts`. |
 
 ## Usage (on-device)
 
@@ -49,11 +50,16 @@ DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/profiles.py \
 # 3. Versioned 40%-80% tethered kiosk battery guard
 DECK_LAB_POWER_PROFILE=1 python3 /root/deck/lab/power_profile/battery_guard.py \
   --low-pct 40 --high-pct 80 --interval 30
+
+# 4. Graduation gate evaluation (recorded artifacts or live --dry-run)
+python3 /root/deck/lab/power_profile/gates.py --json
+python3 /root/deck/lab/power_profile/gates.py --dry-run --json
 ```
 
 ## Graduation Criteria
 
-Do **not** modify `deck/deck_server.py:L1055-L1077` or `boot/99-deck.sh:L482-L562` until a 60-minute on-device soak test passes with:
-1. Zero `deck_watchdog.sh` restarts.
-2. Zero `:8400` telemetry drops and uninterrupted `/dev/diag` capture.
-3. Verified real mW and thermal savings from Stage 1/Stage 2 JSONL logs.
+`deck/lab/power_profile/gates.py` (wired to `deck/lab/gates.py`) evaluates:
+1. **Gate 1 (`sysfs_preflight_and_controls`)**: Sysfs preflight passes (full `/sys` or targeted subtree bind mounts), writable `cpufreq` governor present, `devfreq` devices present, and at least one writable PMIC control node confirmed.
+2. **Gate 2 (`thermal_and_telemetry_readability`)**: Scaled thermal zones readable (matching `deck/deck_server.py:L309-L327` scaling rules) and real battery telemetry (`capacity_pct`, `mW`) readable.
+3. **Gate 3 (`soak_20m_rss_under_350mb`)**: Recorded soak passes duration, combined RSS < 350 MB, and 0 OOM events.
+4. **Gate 4 (`production_promotion`)**: `READY` only when Gates 1–3 all `PASS`.

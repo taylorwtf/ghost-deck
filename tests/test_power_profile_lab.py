@@ -219,6 +219,62 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             self.assertFalse(status["available"])
             self.assertEqual(status["reason"], "sysfs_not_in_proc_mounts")
 
+    def test_check_sysfs_available_accepts_targeted_subtree_bind_mounts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            proc_dir = Path(tmp) / "proc"
+            proc_dir.mkdir()
+
+            # Targeted subtree bind mounts under sys_root/ (chroot layout)
+            subtrees = [
+                f"{sys_root}/class/power_supply/battery",
+                f"{sys_root}/class/power_supply/usb",
+                f"{sys_root}/devices/system/cpu",
+                f"{sys_root}/class/devfreq",
+                f"{sys_root}/class/thermal",
+                f"{sys_root}/block/zram0",
+            ]
+            mounts_lines = ["proc /proc proc rw,relatime 0 0"]
+            mounts_lines.extend(
+                f"sysfs {mp} sysfs rw,seclabel,relatime 0 0" for mp in subtrees
+            )
+            (proc_dir / "mounts").write_text(
+                "\n".join(mounts_lines) + "\n", encoding="utf-8"
+            )
+            status = check_sysfs_available(
+                sys_root=str(sys_root), proc_root=str(proc_dir)
+            )
+            self.assertTrue(status["available"])
+            self.assertTrue(status["proc_mounts_checked"])
+            self.assertTrue(status["proc_mounts_sysfs"])
+            self.assertEqual(status["mount_mode"], "subtree")
+            self.assertEqual(status["mounted_subtrees"], sorted(subtrees))
+            self.assertEqual(status["reason"], "ok")
+
+            # Full sysfs mount at exact sys_root still succeeds with mount_mode="full"
+            (proc_dir / "mounts").write_text(
+                f"proc /proc proc rw,relatime 0 0\nsysfs {sys_root} sysfs rw,relatime 0 0\n",
+                encoding="utf-8",
+            )
+            full_status = check_sysfs_available(
+                sys_root=str(sys_root), proc_root=str(proc_dir)
+            )
+            self.assertTrue(full_status["available"])
+            self.assertEqual(full_status["mount_mode"], "full")
+
+            # Decoy prefix or non-sysfs fstype must still fail
+            (proc_dir / "mounts").write_text(
+                f"sysfs {sys_root}_decoy/class/thermal sysfs rw 0 0\n"
+                f"tmpfs {sys_root}/class/power_supply/battery tmpfs rw 0 0\n",
+                encoding="utf-8",
+            )
+            bad_status = check_sysfs_available(
+                sys_root=str(sys_root), proc_root=str(proc_dir)
+            )
+            self.assertFalse(bad_status["available"])
+            self.assertFalse(bad_status["proc_mounts_sysfs"])
+            self.assertEqual(bad_status["reason"], "sysfs_not_in_proc_mounts")
+
     def test_capability_probe_inventory_and_deck_server_scaling_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(
@@ -730,6 +786,140 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+
+class TestPowerProfileGraduationGates(unittest.TestCase):
+    def test_gates_discovery_includes_power_profile(self) -> None:
+        from deck.lab.gates import discover_gate_modules, load_gate_module
+
+        discovered = discover_gate_modules()
+        self.assertIn("power_profile", discovered)
+        mod = load_gate_module("power_profile")
+        self.assertTrue(callable(getattr(mod, "evaluate_all_gates", None)))
+        self.assertTrue(callable(getattr(mod, "main", None)))
+
+    def test_gates_pass_with_mock_sysfs_subtrees_and_soak(self) -> None:
+        from deck.lab.power_profile.gates import evaluate_all_gates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            proc_dir = Path(tmp) / "proc"
+            proc_dir.mkdir()
+            (proc_dir / "mounts").write_text(
+                f"sysfs {sys_root}/class/power_supply/battery sysfs rw 0 0\n"
+                f"sysfs {sys_root}/devices/system/cpu sysfs rw 0 0\n"
+                f"sysfs {sys_root}/class/devfreq sysfs rw 0 0\n"
+                f"sysfs {sys_root}/class/thermal sysfs rw 0 0\n",
+                encoding="utf-8",
+            )
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+
+            # Without soak report: Gates 1 & 2 PASS, Gate 3 PENDING, Gate 4 BLOCKED
+            report_pending = evaluate_all_gates(
+                out_dir=out_dir,
+                sys_root=str(sys_root),
+                proc_root=str(proc_dir),
+            )
+            self.assertFalse(report_pending["graduation_ready"])
+            by_gate = {g["gate"]: g for g in report_pending["gates"]}
+            self.assertEqual(by_gate[1]["status"], "PASS")
+            self.assertEqual(by_gate[1]["sysfs_mount_mode"], "subtree")
+            self.assertEqual(by_gate[2]["status"], "PASS")
+            self.assertEqual(by_gate[2]["thermal_zone_count"], 3)
+            self.assertEqual(by_gate[3]["status"], "PENDING")
+            self.assertEqual(by_gate[4]["status"], "BLOCKED")
+
+            # Add passing soak report -> all gates PASS, Gate 4 READY
+            (out_dir / "latest_soak.json").write_text(
+                json.dumps(
+                    {
+                        "status": "PASS",
+                        "duration_nominal_sec": 1200.0,
+                        "peak_total_rss_mb": 145.0,
+                        "new_oom_events": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report_ready = evaluate_all_gates(
+                out_dir=out_dir,
+                sys_root=str(sys_root),
+                proc_root=str(proc_dir),
+            )
+            self.assertTrue(report_ready["graduation_ready"])
+            by_gate_ready = {g["gate"]: g for g in report_ready["gates"]}
+            self.assertEqual(by_gate_ready[3]["status"], "PASS")
+            self.assertEqual(by_gate_ready[4]["status"], "READY")
+
+            # Subprocess CLI check with --sys-root --proc-root --json
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/gates.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--sys-root",
+                    str(sys_root),
+                    "--proc-root",
+                    str(proc_dir),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["graduation_ready"])
+
+    def test_gates_fail_deterministically_on_unmounted_sysfs_or_missing_controls(self) -> None:
+        from deck.lab.power_profile.gates import evaluate_all_gates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Unmounted /proc/mounts -> Gate 1 & Gate 2 FAIL
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            proc_dir = Path(tmp) / "proc"
+            proc_dir.mkdir()
+            (proc_dir / "mounts").write_text("proc /proc proc rw 0 0\n", encoding="utf-8")
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+
+            res_unmounted = evaluate_all_gates(
+                out_dir=out_dir,
+                sys_root=str(sys_root),
+                proc_root=str(proc_dir),
+            )
+            self.assertFalse(res_unmounted["graduation_ready"])
+            g_map = {g["gate"]: g for g in res_unmounted["gates"]}
+            self.assertEqual(g_map[1]["status"], "FAIL")
+            self.assertIn("sysfs_not_in_proc_mounts", g_map[1]["reason"])
+            self.assertEqual(g_map[2]["status"], "FAIL")
+
+            # 2. Read-only PMIC -> Gate 1 FAIL with clear PMIC reason
+            sys_ro = _build_synthetic_sysfs(Path(tmp) / "sys_ro", pmic_mode=0o444)
+            res_ro = evaluate_all_gates(
+                out_dir=out_dir,
+                sys_root=str(sys_ro),
+            )
+            g_ro = {g["gate"]: g for g in res_ro["gates"]}
+            self.assertEqual(g_ro[1]["status"], "FAIL")
+            self.assertIn("PMIC", g_ro[1]["reason"])
+            self.assertFalse(g_ro[1]["checks"]["pmic_writable"])
+            self.assertEqual(g_ro[2]["status"], "PASS")
+
+            # 3. Artifact-based evaluation from capability_manifest.json
+            manifest_path = out_dir / "capability_manifest.json"
+            run_capability_probe(
+                sys_root=str(sys_root),
+                env={ENV_OPT_IN: "1"},
+                manifest_out=str(manifest_path),
+            )
+            res_artifact = evaluate_all_gates(out_dir=out_dir)
+            g_art = {g["gate"]: g for g in res_artifact["gates"]}
+            self.assertEqual(g_art[1]["status"], "PASS")
+            self.assertEqual(g_art[2]["status"], "PASS")
+            self.assertEqual(g_art[3]["status"], "PENDING")
 
 
 if __name__ == "__main__":

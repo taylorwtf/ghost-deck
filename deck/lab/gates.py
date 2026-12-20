@@ -16,10 +16,12 @@ Guardrails:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 try:
@@ -205,10 +207,29 @@ def run_gates_cli(
     return 0 if result["graduation_ready"] else 1
 
 
+def discover_gate_modules(lab_root: Optional[Path] = None) -> List[str]:
+    """Discover sibling lab packages under ``deck/lab/`` that define ``gates.py``."""
+    root = Path(lab_root) if lab_root is not None else Path(__file__).resolve().parent
+    if not root.is_dir():
+        return []
+    packages: List[str] = []
+    for entry in sorted(root.iterdir()):
+        if entry.is_dir() and (entry / "gates.py").is_file():
+            packages.append(entry.name)
+    return packages
+
+
+def load_gate_module(package_name: str) -> ModuleType:
+    """Import ``deck.lab.<package_name>.gates`` for a discovered lab package."""
+    return importlib.import_module(f"deck.lab.{package_name}.gates")
+
+
 __all__ = [
     "DEFAULT_MIN_SOAK_DURATION_SEC",
     "DEFAULT_RSS_BUDGET_MB",
     "assemble_gate_report",
+    "discover_gate_modules",
     "evaluate_soak_gate",
+    "load_gate_module",
     "run_gates_cli",
 ]

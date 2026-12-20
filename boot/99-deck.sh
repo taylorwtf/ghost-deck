@@ -38,6 +38,8 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+DECK_MOUNT_POWER_SYSFS="${DECK_MOUNT_POWER_SYSFS:-1}"
+POWER_SYSFS_ROOT="${POWER_SYSFS_ROOT:-/sys}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1064,6 +1066,32 @@ prep() {
     else
       mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
     fi
+  fi
+
+  # 9. Targeted power & thermal sysfs subtrees (optional; never mounts full /sys)
+  # Exposes only the explicit subtrees required by power_profile when present on host.
+  if [ "${DECK_MOUNT_POWER_SYSFS:-1}" = "1" ]; then
+    _pwr_sys_root="${POWER_SYSFS_ROOT:-/sys}"
+    _pwr_sys_root="${_pwr_sys_root%/}"
+    for _sub_rel in class/power_supply/usb devices/system/cpu class/devfreq class/thermal block/zram0; do
+      _sub_src="${_pwr_sys_root}/${_sub_rel}"
+      _sub_dst="$CH/sys/${_sub_rel}"
+      if [ ! -d "$_sub_src" ]; then
+        continue
+      fi
+      if [ -L "$_sub_dst" ]; then
+        boot_log "[BOOT] WARN optional mount refused: power sysfs target $_sub_dst is a symlink"
+      elif ! is_mounted "$_sub_dst"; then
+        _prep_mkdir_err=$(mkdir -p "$_sub_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_sub_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        else
+          mount_with_retry "$_sub_dst" optional -o bind "$_sub_src" "$_sub_dst" || true
+        fi
+      fi
+    done
   fi
 
   MOUNT_ERR=""

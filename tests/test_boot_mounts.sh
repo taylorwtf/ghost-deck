@@ -1840,5 +1840,122 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
+# ==============================================================================
+# 15. Targeted power & thermal sysfs subtree bind mounts (never mounts full /sys)
+# ==============================================================================
+setup_case "power_sysfs_targeted_subtrees"
+MOCK_SYS="$CASE_DIR/host_sys"
+mkdir -p \
+  "$MOCK_SYS/class/power_supply/battery" \
+  "$MOCK_SYS/class/power_supply/usb" \
+  "$MOCK_SYS/devices/system/cpu" \
+  "$MOCK_SYS/class/devfreq" \
+  "$MOCK_SYS/class/thermal" \
+  "$MOCK_SYS/block/zram0"
+BATTERY_SYSFS_SRC="$MOCK_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+POWER_SYSFS_ROOT="$MOCK_SYS"
+DECK_MOUNT_POWER_SYSFS=1
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'sysfs %s sysfs rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds mounting all targeted power/thermal sysfs subtrees"
+else
+  fail "prep() succeeds mounting all targeted power/thermal sysfs subtrees" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+for _rel in class/power_supply/battery class/power_supply/usb devices/system/cpu class/devfreq class/thermal block/zram0; do
+  assert_contains "prep() bind-mounts $_rel" "-o bind $MOCK_SYS/$_rel $CH/sys/$_rel" "$MOUNT_LOG_CONTENT"
+done
+# Must NEVER bind-mount full /sys
+if grep -Eq -- "-o bind (${MOCK_SYS}|/sys) ${CH}/sys$" "$STATE_DIR/mount.log"; then
+  fail "prep() never bind-mounts full /sys" "found full /sys bind mount"
+else
+  pass "prep() never bind-mounts full /sys"
+fi
+
+# Second prep() is idempotent (0 additional mount calls)
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "prep() is idempotent when targeted power/thermal subtrees are mounted"
+else
+  fail "prep() is idempotent when targeted power/thermal subtrees are mounted" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with power sysfs subtrees invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+# 15b. Missing optional host subtrees (e.g. zram0, devfreq) are safely skipped
+setup_case "power_sysfs_missing_optional_subtrees"
+MOCK_SYS="$CASE_DIR/host_sys_partial"
+mkdir -p \
+  "$MOCK_SYS/class/power_supply/battery" \
+  "$MOCK_SYS/devices/system/cpu" \
+  "$MOCK_SYS/class/thermal"
+BATTERY_SYSFS_SRC="$MOCK_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+POWER_SYSFS_ROOT="$MOCK_SYS"
+DECK_MOUNT_POWER_SYSFS=1
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'sysfs %s sysfs rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when optional host subtrees (devfreq, zram0, usb) are absent"
+else
+  fail "prep() succeeds when optional host subtrees (devfreq, zram0, usb) are absent" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "present subtree devices/system/cpu is mounted" "$CH/sys/devices/system/cpu" "$MOUNT_LOG_CONTENT"
+assert_contains "present subtree class/thermal is mounted" "$CH/sys/class/thermal" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent subtree class/devfreq is skipped" "$CH/sys/class/devfreq" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent subtree block/zram0 is skipped" "$CH/sys/block/zram0" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent subtree class/power_supply/usb is skipped" "$CH/sys/class/power_supply/usb" "$MOUNT_LOG_CONTENT"
+
+# 15c. DECK_MOUNT_POWER_SYSFS=0 disables mounting extra power/thermal subtrees
+setup_case "power_sysfs_opt_out_flag"
+MOCK_SYS="$CASE_DIR/host_sys_optout"
+mkdir -p \
+  "$MOCK_SYS/class/power_supply/battery" \
+  "$MOCK_SYS/class/thermal" \
+  "$MOCK_SYS/devices/system/cpu"
+BATTERY_SYSFS_SRC="$MOCK_SYS/class/power_supply/battery"
+BATTERY_SYSFS_DST="$CH/sys/class/power_supply/battery"
+POWER_SYSFS_ROOT="$MOCK_SYS"
+DECK_MOUNT_POWER_SYSFS=0
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'sysfs %s sysfs rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when DECK_MOUNT_POWER_SYSFS=0"
+else
+  fail "prep() succeeds when DECK_MOUNT_POWER_SYSFS=0" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "DECK_MOUNT_POWER_SYSFS=0 skips class/thermal" "$CH/sys/class/thermal" "$MOUNT_LOG_CONTENT"
+assert_not_contains "DECK_MOUNT_POWER_SYSFS=0 skips devices/system/cpu" "$CH/sys/devices/system/cpu" "$MOUNT_LOG_CONTENT"
+
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+POWER_SYSFS_ROOT="/sys"
+DECK_MOUNT_POWER_SYSFS=1
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
