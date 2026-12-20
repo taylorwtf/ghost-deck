@@ -380,23 +380,20 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertNotIn("fieldLoop()", self.tm_js)
 
     def test_field_loop_dedup_and_visibility_guards(self):
+        self.assertIn("function stopFieldLoop(){DeckLoops.stop(\"field\");}", self.field_js)
         self.assertIn(
-            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}",
+            'function fieldLoop(){if(!DeckLoops.enter("field"))return;',
             self.field_js,
         )
+        self.assertIn("function startFieldLoop(){DeckLoops.sync(\"field\");}", self.field_js)
         self.assertIn(
-            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}',
-            self.field_js,
-        )
-        self.assertIn(
-            'function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}',
+            'DeckLoops.register("field",function(){return VIEW==="field"&&!!FIMG&&!!$("field");},fieldLoop,function(id){FRAF=id;});',
             self.field_js,
         )
         set_view_start = self.html.index("function setView(")
         set_view_end = self.html.index("function connect(", set_view_start)
         set_view_js = self.html[set_view_start:set_view_end]
-        self.assertIn('v!=="field"', set_view_js)
-        self.assertIn("stopFieldLoop()", set_view_js)
+        self.assertIn("DeckLoops.sync();", set_view_js)
 
         vis_match = re.search(
             r'document\.addEventListener\("visibilitychange",[^\n]+\);',
@@ -405,9 +402,7 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIsNotNone(vis_match, "visibilitychange listener not found")
         vis_js = vis_match.group(0)
         self.assertIn("document.hidden", vis_js)
-        self.assertIn("stopFieldLoop()", vis_js)
-        self.assertIn('VIEW==="field"', vis_js)
-        self.assertIn("startFieldLoop()", vis_js)
+        self.assertIn("DeckLoops.sync();", vis_js)
 
     def test_chrome_56_strict_es5_and_css_avoids_gap(self):
         # Check #v-field CSS block has no CSS gap property
