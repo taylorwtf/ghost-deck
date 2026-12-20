@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, sys, threading, time, urllib.request
+import json, os, queue, shutil, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -28,6 +28,7 @@ _ha_worker = None
 _ha_consec_fails = 0
 _ha_cooldown_until = 0.0
 _HA_STOP = object()
+_pending_alerts = []
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
@@ -184,6 +185,49 @@ def normalize_base(base):
     return base, dirty
 
 
+def _atomic_write_json(path, obj):
+    """Atomically write JSON to path via sibling temp file, flush, os.fsync, and os.replace."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(
+        parent,
+        ".%s.%d.%d.tmp" % (os.path.basename(abs_path), os.getpid(), threading.get_ident()),
+    )
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _backup_corrupt_file(target):
+    """Preserve a corrupt baseline file at <target>.corrupt.<ts> (with collision/copy fallback)."""
+    ts = int(time.time())
+    backup_path = f"{target}.corrupt.{ts}"
+    seq = 1
+    while os.path.exists(backup_path):
+        backup_path = f"{target}.corrupt.{ts}.{seq}"
+        seq += 1
+    try:
+        os.rename(target, backup_path)
+        return backup_path
+    except OSError:
+        try:
+            shutil.copy2(target, backup_path)
+            return backup_path
+        except OSError:
+            return None
+
+
 def load_base(path=None):
     target = BASE if path is None else path
     base = {"bssids": {}, "ssid_bss": {}}
@@ -192,15 +236,39 @@ def load_base(path=None):
         with open(target) as f:
             base = json.load(f)
         loaded = True
-    except Exception:
+    except FileNotFoundError:
         pass
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        backup_path = _backup_corrupt_file(target) if os.path.isfile(target) else None
+        if backup_path:
+            msg = f"corrupt baseline {target} ({exc}); backed up to {backup_path}"
+        else:
+            msg = f"corrupt baseline {target} ({exc}); backup failed"
+        print(f"[rf_watchdog] WARNING: {msg}", file=sys.stderr, flush=True)
+        ts_str = now()
+        ha_push(
+            "sensor.rfdeck_alert",
+            "BASELINE_CORRUPT",
+            {"sev": "HIGH", "data": msg, "key": "BASELINE_CORRUPT", "ts": ts_str},
+        )
+        _pending_alerts.append({
+            "ts": ts_str,
+            "sev": "HIGH",
+            "rule": "BASELINE_CORRUPT",
+            "key": "BASELINE_CORRUPT",
+            "data": msg,
+            "_pushed": time.time(),
+        })
     base, dirty = normalize_base(base)
     return base, (dirty if loaded else False)
 
 
 def run_cycle(base, alerts, dirty=False):
-    if os.path.exists(WD_RESET):
-        os.unlink(WD_RESET)
+    if _pending_alerts:
+        alerts.extend(_pending_alerts)
+        _pending_alerts.clear()
+    reset_requested = os.path.exists(WD_RESET)
+    if reset_requested:
         base = {"bssids": {}, "ssid_bss": {}}
         alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         dirty = True
@@ -378,18 +446,19 @@ def run_cycle(base, alerts, dirty=False):
     if _hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     alerts = alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    _atomic_write_json(OUT, {
+        "ts": now(), "watch": "LIVE", "rules_active":
+        ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+         "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
+        "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"]),
+    })
     if dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(base, f)
-        os.replace(tmp, BASE)
+        _atomic_write_json(BASE, base)
+    if reset_requested:
+        try:
+            os.unlink(WD_RESET)
+        except FileNotFoundError:
+            pass
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
     return base, alerts, dirty

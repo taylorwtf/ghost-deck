@@ -74,12 +74,14 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog._pending_alerts.clear()
 
     def tearDown(self):
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
         rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        rf_watchdog._pending_alerts.clear()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _insert_wifi(self, rows):
@@ -818,6 +820,349 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+
+class TestRfWatchdogDurability(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_watchdog_durability_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.state_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.base_path = os.path.join(self.tmpdir, "watchdog.json")
+        self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
+        self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
+        self.paging_obs_path = os.path.join(self.tmpdir, "paging_obs.json")
+
+        _init_watchdog_db(self.db_path)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        self._orig_attrs = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+            "_hb": rf_watchdog._hb,
+        }
+        self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+
+        rf_watchdog.DB = self.db_path
+        rf_watchdog.STATE = self.state_path
+        rf_watchdog.BASE = self.base_path
+        rf_watchdog.OUT = self.out_path
+        rf_watchdog.WD_RESET = self.wd_reset_path
+        rf_watchdog.LTE_STATE = self.lte_state_path
+        rf_watchdog.MIB_OBS = self.mib_obs_path
+        rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog._hb = 0
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog._pending_alerts.clear()
+
+    def tearDown(self):
+        for k, v in self._orig_attrs.items():
+            setattr(rf_watchdog, k, v)
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        rf_watchdog._pending_alerts.clear()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _insert_wifi(self, rows):
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT OR REPLACE INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def test_atomic_write_json_fsyncs_before_replace_and_leaves_no_tmp(self):
+        target = os.path.join(self.tmpdir, "state.json")
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def tracked_fsync(fd):
+            events.append("fsync")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            self.assertEqual(os.path.dirname(src), os.path.dirname(os.path.abspath(dst)))
+            events.append(("replace", dst))
+            return orig_replace(src, dst)
+
+        with mock.patch("rf_watchdog.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            rf_watchdog._atomic_write_json(target, {"ok": True, "n": 7})
+
+        self.assertEqual(events, ["fsync", ("replace", target)])
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"ok": True, "n": 7})
+        leftovers = [name for name in os.listdir(self.tmpdir) if name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_write_json_cleans_up_tmp_on_fsync_or_dump_error(self):
+        target = os.path.join(self.tmpdir, "state.json")
+        with open(target, "w", encoding="utf-8") as f:
+            json.dump({"original": True}, f)
+
+        # Error during os.fsync must clean up temp file and preserve existing target.
+        with mock.patch("rf_watchdog.os.fsync", side_effect=OSError("disk I/O error")):
+            with self.assertRaises(OSError):
+                rf_watchdog._atomic_write_json(target, {"updated": True})
+
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"original": True})
+        self.assertEqual([n for n in os.listdir(self.tmpdir) if n.endswith(".tmp")], [])
+
+        # Error during json.dump (unserializable object) must clean up temp file.
+        with self.assertRaises(TypeError):
+            rf_watchdog._atomic_write_json(target, {"bad": object()})
+
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"original": True})
+        self.assertEqual([n for n in os.listdir(self.tmpdir) if n.endswith(".tmp")], [])
+
+    def test_run_cycle_fsyncs_out_and_base_before_replace(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:10", "SyncNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def tracked_fsync(fd):
+            events.append("fsync")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            events.append(("replace", dst))
+            return orig_replace(src, dst)
+
+        with mock.patch("rf_watchdog.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            self.assertTrue(wrote)
+            self.assertEqual(
+                events,
+                ["fsync", ("replace", self.out_path), "fsync", ("replace", self.base_path)],
+            )
+
+            # Unchanged cycle writes OUT only with fsync before replace.
+            events.clear()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertFalse(wrote)
+            self.assertEqual(events, ["fsync", ("replace", self.out_path)])
+
+    def test_wd_reset_preserved_on_mid_cycle_sqlite_error_and_applied_next_cycle(self):
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+
+        old_base = {
+            "bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "OldNet", "first": 100.0}},
+            "ssid_bss": {"OldNet": {"aa:bb:cc:dd:ee:01": 2412}},
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(old_base, f)
+
+        # Simulate mid-cycle SQLite OperationalError.
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(dict(old_base), [], dirty=False)
+
+        # WD_RESET must still exist because BASE was not persisted.
+        self.assertTrue(os.path.exists(self.wd_reset_path))
+
+        # Next successful cycle applies reset, persists cleared BASE, then unlinks WD_RESET.
+        events = []
+        orig_replace = os.replace
+        orig_unlink = os.unlink
+
+        def tracked_replace(src, dst):
+            events.append(("replace", dst))
+            return orig_replace(src, dst)
+
+        def tracked_unlink(p):
+            events.append(("unlink", p))
+            return orig_unlink(p)
+
+        with mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace), \
+             mock.patch("rf_watchdog.os.unlink", side_effect=tracked_unlink):
+            base, alerts, wrote = rf_watchdog.run_cycle(dict(old_base), [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+        base_idx = events.index(("replace", self.base_path))
+        unlink_idx = events.index(("unlink", self.wd_reset_path))
+        self.assertLess(base_idx, unlink_idx)
+
+    def test_wd_reset_preserved_when_base_write_fails(self):
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+
+        orig_atomic = rf_watchdog._atomic_write_json
+
+        def fail_on_base(path, obj):
+            if path == self.base_path:
+                raise OSError("ENOSPC")
+            return orig_atomic(path, obj)
+
+        with mock.patch("rf_watchdog._atomic_write_json", side_effect=fail_on_base):
+            with self.assertRaises(OSError):
+                rf_watchdog.run_cycle({"bssids": {"a": {}}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(os.path.exists(self.wd_reset_path))
+
+    def test_wd_reset_external_removal_before_unlink_is_tolerated(self):
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(time.time()))
+
+        orig_atomic = rf_watchdog._atomic_write_json
+
+        def write_and_remove_reset(path, obj):
+            orig_atomic(path, obj)
+            if path == self.base_path and os.path.exists(self.wd_reset_path):
+                os.unlink(self.wd_reset_path)
+
+        with mock.patch("rf_watchdog._atomic_write_json", side_effect=write_and_remove_reset):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {"a": {}}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+
+    def test_load_base_missing_file_is_silent(self):
+        import io
+
+        pushed = []
+        rf_watchdog.ha_push = lambda *args: pushed.append(args)
+        stderr_buf = io.StringIO()
+
+        with mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(pushed, [])
+        self.assertEqual(rf_watchdog._pending_alerts, [])
+        corrupt_files = [n for n in os.listdir(self.tmpdir) if ".corrupt." in n]
+        self.assertEqual(corrupt_files, [])
+
+    def test_load_base_corrupt_json_backs_up_warns_and_alerts(self):
+        import io
+
+        corrupt_payload = '{"bssids": {"aa:bb": truncated'
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            f.write(corrupt_payload)
+
+        pushed = []
+        rf_watchdog.ha_push = lambda *args: pushed.append(args)
+        stderr_buf = io.StringIO()
+
+        with mock.patch("rf_watchdog.time.time", return_value=1700000123.4), \
+             mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertFalse(os.path.exists(self.base_path))
+
+        expected_backup = f"{self.base_path}.corrupt.1700000123"
+        self.assertTrue(os.path.exists(expected_backup))
+        with open(expected_backup, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), corrupt_payload)
+
+        self.assertIn("WARNING", stderr_buf.getvalue())
+        self.assertIn(expected_backup, stderr_buf.getvalue())
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][0], "sensor.rfdeck_alert")
+        self.assertEqual(pushed[0][1], "BASELINE_CORRUPT")
+        self.assertEqual(pushed[0][2]["sev"], "HIGH")
+
+        # Next run_cycle should surface the BASELINE_CORRUPT alert in watchdog_state.json without double HA push.
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(any(a.get("rule") == "BASELINE_CORRUPT" for a in alerts))
+        alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(len(alert_pushes), 1)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_state = json.load(f)
+        self.assertTrue(any(a.get("rule") == "BASELINE_CORRUPT" for a in out_state["alerts"]))
+
+    def test_load_base_corrupt_collision_and_rename_fallback(self):
+        import io
+
+        # Pre-create a backup for the same second to test collision suffixing.
+        existing_backup = f"{self.base_path}.corrupt.1700000200"
+        with open(existing_backup, "w", encoding="utf-8") as f:
+            f.write("first-corrupt")
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            f.write("{second-corrupt")
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.time.time", return_value=1700000200.9), \
+             mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        collision_backup = f"{self.base_path}.corrupt.1700000200.1"
+        self.assertTrue(os.path.exists(collision_backup))
+        with open(existing_backup, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "first-corrupt")
+        with open(collision_backup, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{second-corrupt")
+
+        # Test copy fallback when os.rename raises OSError.
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            f.write("{third-corrupt")
+        stderr_buf2 = io.StringIO()
+        with mock.patch("rf_watchdog.time.time", return_value=1700000200.9), \
+             mock.patch("rf_watchdog.os.rename", side_effect=OSError("EXDEV")), \
+             mock.patch("sys.stderr", stderr_buf2):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        fallback_backup = f"{self.base_path}.corrupt.1700000200.2"
+        self.assertTrue(os.path.exists(fallback_backup))
+        with open(fallback_backup, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{third-corrupt")
+        self.assertIn("WARNING", stderr_buf2.getvalue())
+
+    def test_deck_server_baseline_action_fsyncs_wd_reset(self):
+        import deck_server
+
+        fsync_fds = []
+        orig_fsync = os.fsync
+
+        def tracked_fsync(fd):
+            fsync_fds.append(fd)
+            return orig_fsync(fd)
+
+        orig_sent = deck_server.SENT
+        deck_server.SENT = self.tmpdir
+        try:
+            with mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
+                 mock.patch.object(deck_server, "evt"), \
+                 mock.patch("deck_server.os.fsync", side_effect=tracked_fsync):
+                res = deck_server.do_action({"action": "baseline"}, auth_token="tok")
+        finally:
+            deck_server.SENT = orig_sent
+
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(len(fsync_fds), 1)
+        wd_reset_file = os.path.join(self.tmpdir, "wd_reset")
+        self.assertTrue(os.path.exists(wd_reset_file))
+        with open(wd_reset_file, "r", encoding="utf-8") as f:
+            float(f.read().strip())
 
 
 if __name__ == "__main__":

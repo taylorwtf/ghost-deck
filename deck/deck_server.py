@@ -1346,7 +1346,10 @@ def do_action(p, auth_token=None):
         evt("CTRL", "kiosk reloaded"); return {"ok": True}
     if a == "baseline":
         try:
-            with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
+            with open(f"{SENT}/wd_reset", "w") as f:
+                f.write(str(time.time()))
+                f.flush()
+                os.fsync(f.fileno())
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
         except Exception as e:
             return {"ok": False, "err": str(e)}
