@@ -163,6 +163,7 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 deck/                        ->  /root/deck                                     (inside the chroot)
 boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
 boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
+boot/bcb_hygiene.sh          ->  /data/adb/bcb_hygiene.sh                       (chown 0:0, chmod 700)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
