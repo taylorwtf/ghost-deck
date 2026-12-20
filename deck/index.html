@@ -422,7 +422,7 @@ body.sleep .pulse{animation:none}
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
 #bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
-#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent;mix-blend-mode:lighten}
+#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent}
 @keyframes opBreath{0%{transform:translateY(0px) scale(1)}50%{transform:translateY(-3px) scale(1.01)}100%{transform:translateY(0px) scale(1)}}
 #bootOpImg{animation:opBreath 4.2s ease-in-out infinite}
 .op-c{position:absolute;width:16px;height:16px;z-index:4;pointer-events:none}
@@ -3113,12 +3113,22 @@ var BOOT_RAF=0;
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
+ function teardownBootVid(release){
+  var bv=$("bootVid");
+  if(!bv)return;
+  try{bv.pause();}catch(e){}
+  if(release){
+   try{bv.removeAttribute("src");}catch(e){}
+   try{bv.load();}catch(e){}
+  }
+ }
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
   if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
+  teardownBootVid(true);
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);}
- function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
+ function done(){if(exiting)return;exiting=true;teardownBootVid(false);setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
   if(scRect&&scRect.width>0&&scRect.height>0){
@@ -3563,14 +3573,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var bs=$("bootOpStat");if(bs)bs.textContent=op.video?"OPTICAL SYNC · 24FPS":"STATIC LOCK";
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
+  var bz=$("bootz"),bootActive=!!(bz&&bz.parentNode&&(" "+bz.className+" ").indexOf(" morph ")<0);
   var bv=$("bootVid"),bi=$("bootOpImg");
   if(op.video){
    if(bi)bi.style.display="none";
-   if(bv){
+   if(bv&&bootActive){
     bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();}catch(e){}}
-    var bz=$("bootz");
-    if(!bz||bz.className!=="morph"){try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}}
+    try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}
    }
   }else{
    if(bv){
@@ -3637,9 +3647,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  loadOperators();
 
- // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
+ // Tactile lock chime on ENTER DECK (boot video teardown is centralized in done()/stopAnim())
  var eb=$("enterB");
- if(eb){eb.addEventListener("click",function(){sfx("lock");var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}});}
+ if(eb){eb.addEventListener("click",function(){sfx("lock");});}
 
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");
