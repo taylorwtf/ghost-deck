@@ -5,6 +5,8 @@ import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, lo
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 LOGGER = logging.getLogger("deck_server")
@@ -127,6 +129,80 @@ def _etag_matches(if_none_match, etag):
         if tag == norm_target:
             return True
     return False
+
+
+HA_PROXY_ALLOWED_SERVICE_DOMAINS = frozenset(("light", "switch", "script"))
+HA_PROXY_MAX_BYTES = 1024 * 1024
+HA_PROXY_MAX_ERROR_BYTES = 64 * 1024
+_HA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_HA_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.[a-z0-9_]{1,128}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic HTTP 3xx redirect following to prevent token leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HA_PROXY_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+class _UpstreamResponseTooLarge(Exception):
+    pass
+
+
+def _read_bounded(stream, max_bytes):
+    """Read at most max_bytes + 1 bytes from stream; raise if limit exceeded."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _UpstreamResponseTooLarge(f"upstream response exceeded {max_bytes} bytes")
+    return data
+
+
+def _validate_ha_proxy_request(method, raw_target):
+    """Validate and canonicalize a /ham/ proxy request.
+
+    Returns (upstream_path, is_map_scope, error_status, error_message).
+    """
+    if not isinstance(raw_target, str) or not raw_target:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    for ch in raw_target:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch.isspace() or ch in ("\\", "#"):
+            return None, False, 400, "invalid Home Assistant proxy path"
+    parsed = urlparse(raw_target)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/ham/"):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    raw_path = parsed.path
+    if "%" in raw_path:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    ha_path = raw_path[4:]
+    segments = ha_path.split("/")
+    if not ha_path.startswith("/") or any(seg in ("", ".", "..") for seg in segments[1:]):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    parts = segments[1:]
+    if method == "GET":
+        if parts == ["api", "states"]:
+            qs = parse_qs(parsed.query)
+            is_map_scope = "map" in qs.get("scope", [])
+            return "/api/states", is_map_scope, None, None
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "states":
+            entity_id = parts[2]
+            if not _HA_ENTITY_ID_RE.match(entity_id):
+                return None, False, 400, "invalid Home Assistant entity id"
+            return f"/api/states/{entity_id}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    if method == "POST":
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "services":
+            domain, service = parts[2], parts[3]
+            if domain not in HA_PROXY_ALLOWED_SERVICE_DOMAINS:
+                return None, False, 403, "forbidden Home Assistant service domain"
+            if not _HA_IDENT_RE.match(service):
+                return None, False, 400, "invalid Home Assistant service name"
+            return f"/api/services/{domain}/{service}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    return None, False, 403, "forbidden Home Assistant proxy method"
 
 
 DEFAULT_BIND_HOST = "127.0.0.1"
@@ -2394,30 +2470,30 @@ class H(BaseHTTPRequestHandler):
         )
     def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
         if not self._is_ha_authorized(authed_tok=authed_tok):
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        upstream_path, is_map_scope, err_status, err_msg = _validate_ha_proxy_request(
+            self.command, self.path
+        )
+        if err_status is not None:
+            self._send(err_status, json.dumps({"ok": False, "err": err_msg}))
             return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        parsed = urlparse(self.path)
-        ha_path = parsed.path[4:]
-        qs = parse_qs(parsed.query)
-        is_map_scope = (
-            self.command == "GET"
-            and ha_path == "/api/states"
-            and "map" in qs.get("scope", [])
-        )
-        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
+        url = HA_URL + upstream_path
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                raw = r.read()
+            with _HA_PROXY_OPENER.open(req, timeout=10) as r:
+                if 300 <= r.status < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                raw = _read_bounded(r, HA_PROXY_MAX_BYTES)
                 ctype = r.headers.get("Content-Type", "application/json")
                 if is_map_scope and r.status == 200:
                     try:
@@ -2435,7 +2511,22 @@ class H(BaseHTTPRequestHandler):
                         return
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            try:
+                if 300 <= e.code < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                err_body = _read_bounded(e, HA_PROXY_MAX_ERROR_BYTES)
+                ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+                self._send(e.code, err_body, ctype)
+            except _UpstreamResponseTooLarge:
+                self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
