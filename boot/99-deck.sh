@@ -36,6 +36,9 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+DECK_BIND_HOST="${DECK_BIND_HOST:-}"
+DECK_BIND_HOST_FILE="${DECK_BIND_HOST_FILE:-}"
+RESOLVED_DECK_BIND_HOST=""
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -204,6 +207,106 @@ verify_chroot_paths() {
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
   return 0
+}
+
+# Validate an optional DECK_BIND_HOST value (IPv4, IPv6, or hostname) with
+# strict shell-safe characters so it can never inject commands into chroot sh.
+validate_deck_bind_host() {
+  _vbh_host="${1:-}"
+  case "$_vbh_host" in
+    ''|-*|*[!0-9a-zA-Z.:-]*) return 1 ;;
+  esac
+  if [ "${#_vbh_host}" -gt 253 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# Resolve optional opt-in DECK_BIND_HOST from environment or trusted root-owned
+# config file ($DECK_BIND_HOST_FILE or $DECK_DIR/deck_bind_host).
+# Sets RESOLVED_DECK_BIND_HOST to the validated host when configured, or empty
+# when unset/invalid/untrusted (fail-safe to loopback default in deck_server.py).
+resolve_deck_bind_host() {
+  _rdbh_uid="${1:-${DECK_EXPECTED_UID:-0}}"
+  RESOLVED_DECK_BIND_HOST=""
+  _rdbh_val=""
+
+  if [ -n "${DECK_BIND_HOST:-}" ]; then
+    _rdbh_val=$(printf '%s' "$DECK_BIND_HOST" | tr -d '\r')
+    while [ "${_rdbh_val# }" != "$_rdbh_val" ] || [ "${_rdbh_val#	}" != "$_rdbh_val" ]; do
+      _rdbh_val="${_rdbh_val#[ 	]}"
+    done
+    while [ "${_rdbh_val% }" != "$_rdbh_val" ] || [ "${_rdbh_val%	}" != "$_rdbh_val" ]; do
+      _rdbh_val="${_rdbh_val%[ 	]}"
+    done
+    if [ -n "$_rdbh_val" ]; then
+      if validate_deck_bind_host "$_rdbh_val"; then
+        RESOLVED_DECK_BIND_HOST="$_rdbh_val"
+        return 0
+      fi
+      boot_log "[BOOT] WARNING: ignoring invalid DECK_BIND_HOST from environment" "$_rdbh_uid"
+      return 1
+    fi
+  fi
+
+  _rdbh_file="${DECK_BIND_HOST_FILE:-$DECK_DIR/deck_bind_host}"
+  if [ -z "$_rdbh_file" ]; then
+    return 0
+  fi
+  if [ ! -e "$_rdbh_file" ] && [ ! -L "$_rdbh_file" ]; then
+    return 0
+  fi
+
+  if ! verify_trusted_script "$_rdbh_file" "$_rdbh_uid"; then
+    boot_log "[BOOT] WARNING: ignoring untrusted DECK_BIND_HOST file $_rdbh_file ($TRUST_ERR)" "$_rdbh_uid"
+    return 1
+  fi
+
+  while IFS= read -r _rdbh_line || [ -n "$_rdbh_line" ]; do
+    _rdbh_line=$(printf '%s' "$_rdbh_line" | tr -d '\r')
+    while [ "${_rdbh_line# }" != "$_rdbh_line" ] || [ "${_rdbh_line#	}" != "$_rdbh_line" ]; do
+      _rdbh_line="${_rdbh_line#[ 	]}"
+    done
+    while [ "${_rdbh_line% }" != "$_rdbh_line" ] || [ "${_rdbh_line%	}" != "$_rdbh_line" ]; do
+      _rdbh_line="${_rdbh_line%[ 	]}"
+    done
+    case "$_rdbh_line" in
+      ''|'#'*) continue ;;
+      export\ DECK_BIND_HOST=*)
+        _rdbh_val="${_rdbh_line#export DECK_BIND_HOST=}"
+        break
+        ;;
+      DECK_BIND_HOST=*)
+        _rdbh_val="${_rdbh_line#DECK_BIND_HOST=}"
+        break
+        ;;
+      *)
+        _rdbh_val="$_rdbh_line"
+        break
+        ;;
+    esac
+  done < "$_rdbh_file"
+
+  case "$_rdbh_val" in
+    \"*\")
+      _rdbh_val="${_rdbh_val#\"}"
+      _rdbh_val="${_rdbh_val%\"}"
+      ;;
+    \'*\')
+      _rdbh_val="${_rdbh_val#\'}"
+      _rdbh_val="${_rdbh_val%\'}"
+      ;;
+  esac
+
+  if [ -z "$_rdbh_val" ]; then
+    return 0
+  fi
+  if validate_deck_bind_host "$_rdbh_val"; then
+    RESOLVED_DECK_BIND_HOST="$_rdbh_val"
+    return 0
+  fi
+  boot_log "[BOOT] WARNING: ignoring invalid DECK_BIND_HOST in $_rdbh_file" "$_rdbh_uid"
+  return 1
 }
 
 get_size() {
@@ -1176,11 +1279,24 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            resolve_deck_bind_host 0 || true
+            _ml_env_export="export PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+            if [ -n "$RESOLVED_DECK_BIND_HOST" ]; then
+              _ml_env_export="$_ml_env_export DECK_BIND_HOST=$RESOLVED_DECK_BIND_HOST"
+            fi
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              if [ -n "$RESOLVED_DECK_BIND_HOST" ]; then
+                chroot "$CH" /bin/sh -c "$_ml_env_export; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
+              else
+                ( unset DECK_BIND_HOST; chroot "$CH" /bin/sh -c "$_ml_env_export; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &" )
+              fi
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              if [ -n "$RESOLVED_DECK_BIND_HOST" ]; then
+                chroot "$CH" /bin/sh -c "$_ml_env_export; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &"
+              else
+                ( unset DECK_BIND_HOST; chroot "$CH" /bin/sh -c "$_ml_env_export; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &" )
+              fi
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

@@ -344,6 +344,10 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $CH/data/vendor/wifi/wpa/sockets tmpfs rw 0 0
+ext4 $CH/system ext4 ro 0 0
+ext4 $CH/apex/com.android.runtime ext4 ro 0 0
+ext4 $CH/data/adb/edge-core/wifiscan ext4 rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -410,6 +414,7 @@ main_loop
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_not_contains "main_loop() omits hardcoded DECK_BIND_HOST=0.0.0.0 by default" "DECK_BIND_HOST=0.0.0.0" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
 teardown_case
 

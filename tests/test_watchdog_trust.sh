@@ -465,5 +465,265 @@ else
   printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
+# 16. boot/99-deck.sh main_loop() trust enforcement & opt-in DECK_BIND_HOST tests
+REAL_STAT=$(command -v stat)
+
+setup_boot_main_loop_case() {
+  _mlc_name="$1"
+  ML_CASE_DIR="$TMPDIR_ROOT/$_mlc_name"
+  ML_MOCK_BIN="$ML_CASE_DIR/mock_bin"
+  ML_STATE_DIR="$ML_CASE_DIR/state"
+  CH="$ML_CASE_DIR/chroot"
+  DECK_DIR="$CH/root/deck"
+  LOG_DIR="$DECK_DIR/logs"
+  HOST_LOG="$LOG_DIR/deck.log"
+  CHROOT_LOG="/root/deck/logs/deck.log"
+  KMSG="$ML_CASE_DIR/kmsg"
+  PROC_MOUNTS="$ML_CASE_DIR/proc_mounts"
+  BOOT_HEALTH_FILE="$ML_CASE_DIR/edge-core/boot-health.state"
+  BOOT_HEALTH_EXPECTED_UID=0
+  BCB_HELPER="$ML_CASE_DIR/missing_bcb.sh"
+  PIL_STATUS_FILE="$ML_CASE_DIR/missing_pil"
+  PIL_FIRMWARE_IMAGE_DIR="$ML_CASE_DIR/missing_fw"
+  PSTORE_DIR="$ML_CASE_DIR/missing_pstore"
+  MOUNT_MAX_ATTEMPTS=1
+  MOUNT_INITIAL_DELAY=1
+  LOOP_INTERVAL=1
+  BOOT_BACKOFF_BASE=1
+  BOOT_BACKOFF_MAX=2
+  BOOT_DEGRADED_THRESHOLD=2
+  BOOT_HUNG_THRESHOLD=4
+  BOOT_DAEMON_VERIFY_DELAY=0
+  BOOT_MAX_LOOPS=1
+  DECK_BIND_HOST=""
+  DECK_BIND_HOST_FILE=""
+  RESOLVED_DECK_BIND_HOST=""
+  TRUST_ERR=""
+  MOUNT_ERR=""
+
+  mkdir -p "$ML_MOCK_BIN" "$ML_STATE_DIR" "$ML_CASE_DIR/edge-core" "$LOG_DIR"
+  chmod 755 "$CH" "$CH/root"
+  chmod 700 "$ML_CASE_DIR/edge-core" "$DECK_DIR" "$LOG_DIR"
+  printf '#!/usr/bin/env python3\nprint("supervisor")\n' > "$DECK_DIR/deck_supervisor.py"
+  chmod 700 "$DECK_DIR/deck_supervisor.py"
+  : > "$HOST_LOG"
+  chmod 600 "$HOST_LOG"
+  : > "$KMSG"
+  : > "$ML_STATE_DIR/chroot.log"
+  : > "$ML_STATE_DIR/chroot_env.log"
+  cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $CH/data/vendor/wifi/wpa/sockets tmpfs rw 0 0
+ext4 $CH/system ext4 ro 0 0
+ext4 $CH/apex/com.android.runtime ext4 ro 0 0
+ext4 $CH/data/adb/edge-core/wifiscan ext4 rw 0 0
+EOF
+
+  # Mock stat returning uid 0 (or overridden MOCK_UID_TARGET/MOCK_UID_VAL) with real file mode
+  cat > "$ML_MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ -n "\${MOCK_UID_TARGET:-}" ] && [ "\${3:-}" = "\${MOCK_UID_TARGET:-}" ]; then
+    printf '%s\n' "\${MOCK_UID_VAL:-2000}"
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+  chmod 755 "$ML_MOCK_BIN/stat"
+
+  cat > "$ML_MOCK_BIN/sleep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 755 "$ML_MOCK_BIN/sleep"
+
+  cat > "$ML_MOCK_BIN/sync" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 755 "$ML_MOCK_BIN/sync"
+
+  cat > "$ML_MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$ML_MOCK_BIN/mount"
+
+  cat > "$ML_MOCK_BIN/chroot" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$ML_STATE_DIR/chroot.log"
+printf 'DECK_BIND_HOST=%s\n' "\${DECK_BIND_HOST-<unset>}" >> "$ML_STATE_DIR/chroot_env.log"
+case "\$*" in
+  *"/usr/bin/python3 -u /root/deck/deck_supervisor.py"*) : > "$ML_STATE_DIR/sup_up" ;;
+  *"sshd -p 2222"*) : > "$ML_STATE_DIR/sshd_up" ;;
+esac
+exit 0
+EOF
+  chmod 755 "$ML_MOCK_BIN/chroot"
+
+  cat > "$ML_MOCK_BIN/pgrep" <<EOF
+#!/bin/sh
+case "\$*" in
+  *"/usr/bin/python3 -u /root/deck/deck_supervisor.py"*) [ -f "$ML_STATE_DIR/sup_up" ] && exit 0 || exit 1 ;;
+  *"sshd -p 2222"*) [ -f "$ML_STATE_DIR/sshd_up" ] && exit 0 || exit 1 ;;
+esac
+exit 1
+EOF
+  chmod 755 "$ML_MOCK_BIN/pgrep"
+
+  PATH="$ML_MOCK_BIN:$ORIG_PATH"
+}
+
+teardown_boot_main_loop_case() {
+  unset MOCK_UID_TARGET MOCK_UID_VAL
+  DECK_BIND_HOST=""
+  DECK_BIND_HOST_FILE=""
+  RESOLVED_DECK_BIND_HOST=""
+  PATH="$ORIG_PATH"
+}
+
+assert_str_contains() {
+  _asc_name="$1"
+  _asc_needle="$2"
+  _asc_haystack="$3"
+  case "$_asc_haystack" in
+    *"$_asc_needle"*)
+      PASS=$((PASS + 1))
+      printf 'PASS: %s\n' "$_asc_name"
+      ;;
+    *)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: %s (expected to contain "%s")\n' "$_asc_name" "$_asc_needle" >&2
+      ;;
+  esac
+}
+
+assert_str_not_contains() {
+  _asnc_name="$1"
+  _asnc_needle="$2"
+  _asnc_haystack="$3"
+  case "$_asnc_haystack" in
+    *"$_asnc_needle"*)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: %s (expected NOT to contain "%s")\n' "$_asnc_name" "$_asnc_needle" >&2
+      ;;
+    *)
+      PASS=$((PASS + 1))
+      printf 'PASS: %s\n' "$_asnc_name"
+      ;;
+  esac
+}
+
+# 16a. Untrusted deck_supervisor.py (symlink, group-writable, wrong UID) is refused by main_loop()
+setup_boot_main_loop_case "ml_refuse_symlink_sup"
+rm -f "$DECK_DIR/deck_supervisor.py"
+printf '#!/usr/bin/env python3\n' > "$ML_CASE_DIR/decoy_sup.py"
+chmod 700 "$ML_CASE_DIR/decoy_sup.py"
+ln -s "$ML_CASE_DIR/decoy_sup.py" "$DECK_DIR/deck_supervisor.py"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+LOG_OUT=$(cat "$HOST_LOG")
+HEALTH_OUT=$(cat "$BOOT_HEALTH_FILE")
+assert_str_not_contains "main_loop() refuses to chroot-launch symlinked deck_supervisor.py" "deck_supervisor.py" "$CHROOT_OUT"
+assert_str_not_contains "main_loop() never falls back to deck_watchdog.sh on symlinked supervisor" "deck_watchdog.sh" "$CHROOT_OUT"
+assert_str_contains "main_loop() logs REFUSED deck_supervisor.py for symlink" "REFUSED deck_supervisor.py:" "$LOG_OUT"
+assert_str_contains "main_loop() records stage1_watchdog refusal in boot-health.state" "phase=stage1_watchdog" "$HEALTH_OUT"
+teardown_boot_main_loop_case
+
+setup_boot_main_loop_case "ml_refuse_writable_sup"
+chmod 777 "$DECK_DIR/deck_supervisor.py"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+LOG_OUT=$(cat "$HOST_LOG")
+assert_str_not_contains "main_loop() refuses to chroot-launch world-writable deck_supervisor.py" "deck_supervisor.py" "$CHROOT_OUT"
+assert_str_contains "main_loop() logs unsafe mode refusal for deck_supervisor.py" "unsafe mode" "$LOG_OUT"
+teardown_boot_main_loop_case
+
+setup_boot_main_loop_case "ml_refuse_nonroot_sup"
+MOCK_UID_TARGET="$DECK_DIR/deck_supervisor.py"
+MOCK_UID_VAL="2000"
+export MOCK_UID_TARGET MOCK_UID_VAL
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+LOG_OUT=$(cat "$HOST_LOG")
+assert_str_not_contains "main_loop() refuses to chroot-launch non-root deck_supervisor.py" "deck_supervisor.py" "$CHROOT_OUT"
+assert_str_contains "main_loop() logs uid mismatch refusal for deck_supervisor.py" "expected 0" "$LOG_OUT"
+teardown_boot_main_loop_case
+
+# 16b. Trusted deck_supervisor.py default launch omits DECK_BIND_HOST (logged & log-fallback paths)
+setup_boot_main_loop_case "ml_default_loopback_logged"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+HEALTH_OUT=$(cat "$BOOT_HEALTH_FILE")
+assert_str_contains "main_loop() launches /usr/bin/python3 -u /root/deck/deck_supervisor.py in logged path" "/usr/bin/python3 -u /root/deck/deck_supervisor.py >> /root/deck/logs/deck.log" "$CHROOT_OUT"
+assert_str_not_contains "main_loop() logged path does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_OUT"
+assert_str_not_contains "main_loop() logged path omits DECK_BIND_HOST by default" "DECK_BIND_HOST" "$CHROOT_OUT"
+assert_str_contains "main_loop() reaches HEALTHY after launching deck_supervisor.py" "status=HEALTHY" "$HEALTH_OUT"
+teardown_boot_main_loop_case
+
+setup_boot_main_loop_case "ml_default_loopback_untrusted_log"
+chmod 666 "$HOST_LOG"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+assert_str_contains "main_loop() launches /usr/bin/python3 -u /root/deck/deck_supervisor.py in log-fallback path" "/usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1" "$CHROOT_OUT"
+assert_str_not_contains "main_loop() log-fallback path does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_OUT"
+assert_str_not_contains "main_loop() log-fallback path omits DECK_BIND_HOST by default" "DECK_BIND_HOST" "$CHROOT_OUT"
+teardown_boot_main_loop_case
+
+# 16c. Opt-in DECK_BIND_HOST via environment variable is forwarded into chroot
+setup_boot_main_loop_case "ml_optin_env_bind_host"
+DECK_BIND_HOST="192.168.1.50"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+assert_str_contains "main_loop() forwards explicit DECK_BIND_HOST env into chroot" "DECK_BIND_HOST=192.168.1.50" "$CHROOT_OUT"
+assert_str_contains "main_loop() still launches deck_supervisor.py with explicit DECK_BIND_HOST" "/usr/bin/python3 -u /root/deck/deck_supervisor.py" "$CHROOT_OUT"
+teardown_boot_main_loop_case
+
+# 16d. Opt-in DECK_BIND_HOST via trusted root-owned config file is forwarded; untrusted file is ignored
+setup_boot_main_loop_case "ml_optin_trusted_file_bind_host"
+DECK_BIND_HOST_FILE="$DECK_DIR/deck_bind_host"
+printf '# operator LAN bind config\nDECK_BIND_HOST=0.0.0.0\n' > "$DECK_BIND_HOST_FILE"
+chmod 600 "$DECK_BIND_HOST_FILE"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+assert_str_contains "main_loop() forwards DECK_BIND_HOST from trusted config file" "DECK_BIND_HOST=0.0.0.0" "$CHROOT_OUT"
+teardown_boot_main_loop_case
+
+setup_boot_main_loop_case "ml_reject_untrusted_file_bind_host"
+DECK_BIND_HOST_FILE="$DECK_DIR/deck_bind_host"
+printf '0.0.0.0\n' > "$DECK_BIND_HOST_FILE"
+chmod 666 "$DECK_BIND_HOST_FILE"
+main_loop 2>/dev/null
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+LOG_OUT=$(cat "$HOST_LOG")
+assert_str_not_contains "main_loop() ignores world-writable DECK_BIND_HOST file" "DECK_BIND_HOST" "$CHROOT_OUT"
+assert_str_contains "main_loop() logs warning for untrusted DECK_BIND_HOST file" "ignoring untrusted DECK_BIND_HOST file" "$LOG_OUT"
+teardown_boot_main_loop_case
+
+# 16e. Malicious/invalid DECK_BIND_HOST env value is rejected and stripped before chroot
+setup_boot_main_loop_case "ml_reject_invalid_env_bind_host"
+DECK_BIND_HOST="0.0.0.0; touch /tmp/pwn"
+export DECK_BIND_HOST
+main_loop 2>/dev/null
+unset DECK_BIND_HOST
+CHROOT_OUT=$(cat "$ML_STATE_DIR/chroot.log")
+CHROOT_ENV_OUT=$(cat "$ML_STATE_DIR/chroot_env.log")
+LOG_OUT=$(cat "$HOST_LOG")
+assert_str_not_contains "main_loop() does not forward shell-injection DECK_BIND_HOST into chroot args" "DECK_BIND_HOST" "$CHROOT_OUT"
+assert_str_contains "main_loop() unsets invalid DECK_BIND_HOST before invoking chroot" "DECK_BIND_HOST=<unset>" "$CHROOT_ENV_OUT"
+assert_str_contains "main_loop() logs warning for invalid DECK_BIND_HOST" "ignoring invalid DECK_BIND_HOST" "$LOG_OUT"
+teardown_boot_main_loop_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
