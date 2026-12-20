@@ -48,6 +48,16 @@ pil_get_mode() {
   printf '%s\n' "$_mode_out"
 }
 
+pil_mode_has_group_or_world_write() {
+  case "$1" in
+    ''|*[!0-7]*) return 0 ;;
+  esac
+  case "00$1" in
+    *[2367]?|*[2367]) return 0 ;;
+  esac
+  return 1
+}
+
 pil_verify_trusted_dir() {
   _td_dir="$1"
   _td_expected_uid="${2:-$PIL_EXPECTED_UID}"
@@ -79,12 +89,10 @@ pil_verify_trusted_dir() {
     PIL_ERR="failed to stat mode for directory $_td_dir"
     return 1
   }
-  case "$_td_mode" in
-    *[2367]?|*[2367])
-      PIL_ERR="directory $_td_dir has unsafe mode $_td_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if pil_mode_has_group_or_world_write "$_td_mode"; then
+    PIL_ERR="directory $_td_dir has unsafe mode $_td_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }
@@ -127,12 +135,10 @@ pil_verify_trusted_file() {
     PIL_ERR="failed to stat mode for file $_tf_file"
     return 1
   }
-  case "$_tf_mode" in
-    *[2367]?|*[2367])
-      PIL_ERR="file $_tf_file has unsafe mode $_tf_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if pil_mode_has_group_or_world_write "$_tf_mode"; then
+    PIL_ERR="file $_tf_file has unsafe mode $_tf_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }

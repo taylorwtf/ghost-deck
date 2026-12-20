@@ -392,8 +392,8 @@ printf 'log\n' > "$MODE_TEST_LOG"
 chmod 700 "$MODE_TEST_SCRIPT"
 chmod 600 "$MODE_TEST_LOG"
 
-SAFE_MODES="0755 0750 0700 0644 0640 0600 2755"
-UNSAFE_MODES="0777 0776 0775 0770 0720 0664 0602 0020 0002"
+SAFE_MODES="755 750 700 644 600 2755 0 0755 0750 0700 0644 0640 0600"
+UNSAFE_MODES="775 777 666 664 720 702 20 2 0777 0776 0775 0770 0720 0664 0602 0020 0002"
 
 PATH="$MODE_MOCK_BIN:$ORIG_PATH"
 MOCK_STAT_UID="0"
@@ -452,17 +452,166 @@ for _bad in "" "0888" "rwxr-xr-x"; do
     verify_trusted_dir "$MODE_TEST_DIR" 0
 done
 
+# 14b. Mode-matrix regression tests for deck/deck_watchdog.sh (mksh-safe POSIX case checks)
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+for _m in $SAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_log accepts safe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+for _m in $UNSAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_log rejects unsafe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+done
+
+# 14c. Mode-matrix regression tests for deck/lab/wifi_motion_lab_ctl.sh (mksh-safe POSIX case checks)
+DECK_LAB_CTL_LIB_ONLY=1
+# shellcheck source=../deck/lab/wifi_motion_lab_ctl.sh
+. "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh"
+
+for _m in $SAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+done
+
+for _m in $UNSAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  assert_err_contains "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  assert_err_contains "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/lab/wifi_motion_lab_ctl.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+done
+
+# 14d. Verify boot/stage2-service.sh sourcing boot/99-deck.sh accepts 755/750/700/644/600 and rejects 777
+STAGE2_SUBSHELL_RC=0
+(
+  DECK_STAGE2_LIB_ONLY=1
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
+  # shellcheck source=../boot/stage2-service.sh
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 || exit 11
+  DECK_BOOT_LIB_ONLY=1
+  # shellcheck source=../boot/99-deck.sh
+  . "$DECK_BOOT_LIB"
+
+  for _m in 755 750 700 644 600; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
+
+    MOCK_STAT_TARGET="$FAKE_CH"
+    export MOCK_STAT_TARGET
+    verify_chroot_paths "$FAKE_CH" 0 || exit 21
+
+    MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+    export MOCK_STAT_TARGET
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0 || exit 22
+  done
+
+  MOCK_STAT_MODE="777"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$FAKE_CH"
+  export MOCK_STAT_TARGET
+  if verify_chroot_paths "$FAKE_CH" 0; then exit 31; fi
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  if verify_trusted_script "$MODE_TEST_SCRIPT" 0; then exit 32; fi
+
+  exit 0
+) || STAGE2_SUBSHELL_RC=$?
+if [ "$STAGE2_SUBSHELL_RC" -eq 0 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/stage2-service.sh sourcing boot/99-deck.sh accepts 755/750/700/644/600 and rejects 777\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/stage2-service.sh sourcing boot/99-deck.sh mode check failed (rc=%d)\n' "$STAGE2_SUBSHELL_RC" >&2
+fi
+
 unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
 PATH="$ORIG_PATH"
 
-# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh
-OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh || true)
+# 15. Static regression check: block 0022 or leading-zero octal arithmetic in $(( ... )) across boot/ and deck/
+OCTAL_ARITH_HITS=$(find "$REPO_ROOT/boot" "$REPO_ROOT/deck" -name '*.sh' -type f | sort | xargs grep -En '(0022|&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' || true)
 if [ -z "$OCTAL_ARITH_HITS" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh\n'
+  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/ and deck/ shell scripts\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+  printf 'FAIL: leading-zero octal arithmetic detected in boot/ or deck/ shell scripts:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

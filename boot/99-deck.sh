@@ -59,6 +59,16 @@ get_mode() {
   printf '%s\n' "$_out"
 }
 
+mode_has_group_or_world_write() {
+  case "$1" in
+    ''|*[!0-7]*) return 0 ;;
+  esac
+  case "00$1" in
+    *[2367]?|*[2367]) return 0 ;;
+  esac
+  return 1
+}
+
 verify_trusted_dir() {
   _dir="$1"
   _expected_uid="${2:-0}"
@@ -90,12 +100,10 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_dir"
     return 1
   }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if mode_has_group_or_world_write "$_mode"; then
+    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }
@@ -138,12 +146,10 @@ verify_trusted_script() {
     TRUST_ERR="failed to stat mode for script $_script"
     return 1
   }
-  case "$_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if mode_has_group_or_world_write "$_mode"; then
+    TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }
@@ -186,12 +192,10 @@ verify_trusted_log() {
       TRUST_ERR="failed to stat mode for log $_log"
       return 1
     }
-    case "$_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
+    if mode_has_group_or_world_write "$_mode"; then
+      TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
+      return 1
+    fi
   fi
 
   return 0

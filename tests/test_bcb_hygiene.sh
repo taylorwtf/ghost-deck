@@ -463,7 +463,7 @@ printf 'bcb\n' > "$BCB_MODE_LOG"
 chmod 600 "$BCB_MODE_LOG"
 
 (
-  unset -f verify_trusted_dir verify_trusted_log verify_trusted_script get_uid get_mode 2>/dev/null || true
+  unset -f verify_trusted_dir verify_trusted_log verify_trusted_script get_uid get_mode mode_has_group_or_world_write 2>/dev/null || true
   PATH="$BCB_MODE_MOCK_BIN:$ORIG_PATH"
   MOCK_STAT_UID="0"
   MOCK_STAT_DEFAULT_MODE="0700"
@@ -479,7 +479,7 @@ chmod 600 "$BCB_MODE_LOG"
     exit 19
   fi
 
-  for _m in 0755 0750 0700 0644 0640 0600 2755; do
+  for _m in 755 750 700 644 600 2755 0 0755 0750 0700 0644 0640 0600; do
     MOCK_STAT_MODE="$_m"
     export MOCK_STAT_MODE
 
@@ -492,7 +492,7 @@ chmod 600 "$BCB_MODE_LOG"
     verify_trusted_log "$BCB_MODE_LOG" 0 || exit 22
   done
 
-  for _m in 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
+  for _m in 775 777 666 664 720 702 20 2 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
     MOCK_STAT_MODE="$_m"
     export MOCK_STAT_MODE
 

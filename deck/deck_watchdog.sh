@@ -30,6 +30,16 @@ get_mode() {
   printf '%s\n' "$_out"
 }
 
+mode_has_group_or_world_write() {
+  case "$1" in
+    ''|*[!0-7]*) return 0 ;;
+  esac
+  case "00$1" in
+    *[2367]?|*[2367]) return 0 ;;
+  esac
+  return 1
+}
+
 # Verify a directory is not a symlink, exists as a directory, is owned by expected_uid (default 0),
 # and is neither group-writable nor world-writable.
 verify_trusted_dir() {
@@ -63,7 +73,7 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_dir"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+  if mode_has_group_or_world_write "$_mode"; then
     TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
     return 1
   fi
@@ -111,7 +121,7 @@ verify_trusted_script() {
     TRUST_ERR="failed to stat mode for script $_script"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+  if mode_has_group_or_world_write "$_mode"; then
     TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
     return 1
   fi
@@ -158,7 +168,7 @@ verify_trusted_log() {
       TRUST_ERR="failed to stat mode for log $_log"
       return 1
     }
-    if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+    if mode_has_group_or_world_write "$_mode"; then
       TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
       return 1
     fi

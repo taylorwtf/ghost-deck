@@ -81,6 +81,18 @@ if ! command -v get_mode >/dev/null 2>&1; then
   }
 fi
 
+if ! command -v mode_has_group_or_world_write >/dev/null 2>&1; then
+  mode_has_group_or_world_write() {
+    case "$1" in
+      ''|*[!0-7]*) return 0 ;;
+    esac
+    case "00$1" in
+      *[2367]?|*[2367]) return 0 ;;
+    esac
+    return 1
+  }
+fi
+
 if ! command -v verify_trusted_dir >/dev/null 2>&1; then
   verify_trusted_dir() {
     _dir="$1"
@@ -95,12 +107,10 @@ if ! command -v verify_trusted_dir >/dev/null 2>&1; then
       return 1
     fi
     _mode=$(get_mode "$_dir") || { TRUST_ERR="failed to stat mode for directory $_dir"; return 1; }
-    case "$_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
+    if mode_has_group_or_world_write "$_mode"; then
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+    fi
     return 0
   }
 fi
@@ -125,12 +135,10 @@ if ! command -v verify_trusted_log >/dev/null 2>&1; then
         return 1
       fi
       _mode=$(get_mode "$_log") || { TRUST_ERR="failed to stat mode for log $_log"; return 1; }
-      case "$_mode" in
-        *[2367]?|*[2367])
-          TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-          return 1
-          ;;
-      esac
+      if mode_has_group_or_world_write "$_mode"; then
+        TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
+        return 1
+      fi
     fi
     return 0
   }

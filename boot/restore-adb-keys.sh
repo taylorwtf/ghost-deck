@@ -54,6 +54,16 @@ get_mode() {
   printf '%s\n' "$_gm_out"
 }
 
+mode_has_group_or_world_write() {
+  case "$1" in
+    ''|*[!0-7]*) return 0 ;;
+  esac
+  case "00$1" in
+    *[2367]?|*[2367]) return 0 ;;
+  esac
+  return 1
+}
+
 uid_in_list() {
   _uil_uid="$1"
   _uil_allowed="$2"
@@ -96,12 +106,10 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_vtd_dir"
     return 1
   }
-  case "$_vtd_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="directory $_vtd_dir has unsafe mode $_vtd_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if mode_has_group_or_world_write "$_vtd_mode"; then
+    TRUST_ERR="directory $_vtd_dir has unsafe mode $_vtd_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }
@@ -148,12 +156,10 @@ verify_trusted_source() {
     TRUST_ERR="failed to stat mode for source $_vts_src"
     return 1
   }
-  case "$_vts_mode" in
-    *[2367]?|*[2367])
-      TRUST_ERR="source $_vts_src has unsafe mode $_vts_mode (group/world-writable)"
-      return 1
-      ;;
-  esac
+  if mode_has_group_or_world_write "$_vts_mode"; then
+    TRUST_ERR="source $_vts_src has unsafe mode $_vts_mode (group/world-writable)"
+    return 1
+  fi
 
   return 0
 }
@@ -191,12 +197,10 @@ verify_trusted_adb_keys_target() {
       TRUST_ERR="failed to stat mode for target $_vtk_dst"
       return 1
     }
-    case "$_vtk_mode" in
-      *[2367]?|*[2367])
-        TRUST_ERR="target $_vtk_dst has unsafe mode $_vtk_mode (group/world-writable)"
-        return 1
-        ;;
-    esac
+    if mode_has_group_or_world_write "$_vtk_mode"; then
+      TRUST_ERR="target $_vtk_dst has unsafe mode $_vtk_mode (group/world-writable)"
+      return 1
+    fi
   fi
 
   return 0
