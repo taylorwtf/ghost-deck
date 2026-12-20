@@ -7,7 +7,7 @@ graduation criteria blocking production edits until on-device sign-off.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional
 
 VERIFIED_FACTS: List[Dict[str, Any]] = [
     {
@@ -183,7 +183,63 @@ GRADUATION_CRITERIA: Dict[str, Any] = {
 }
 
 
-def build_feasibility_matrix() -> Dict[str, Any]:
+def summarize_verification_readiness(
+    ledger: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Summarize aggregate Step 1 to 4 readiness from the local verification ledger."""
+    raw_steps: Mapping[str, Any] = {}
+    if isinstance(ledger, Mapping) and isinstance(ledger.get("steps"), Mapping):
+        raw_steps = ledger["steps"]
+
+    steps_summary: List[Dict[str, Any]] = []
+    ready_count = 0
+    for plan_step in REAL_SIGNAL_VERIFICATION_PLAN:
+        step_id = plan_step["step"]
+        entry = raw_steps.get(step_id)
+        if isinstance(entry, Mapping):
+            is_ready = bool(entry.get("ready", False))
+            status = str(entry.get("status", "PENDING"))
+            reason = str(entry.get("reason", "NOT_RECORDED"))
+            updated_at = entry.get("updated_at")
+            evidence = dict(entry.get("evidence", {})) if isinstance(entry.get("evidence"), Mapping) else {}
+        else:
+            is_ready = False
+            status = "PENDING"
+            reason = "NOT_RECORDED"
+            updated_at = None
+            evidence = {}
+
+        if is_ready:
+            ready_count += 1
+
+        steps_summary.append(
+            {
+                "step": step_id,
+                "name": plan_step["name"],
+                "requirement": plan_step["requirement"],
+                "status": status,
+                "ready": is_ready,
+                "reason": reason,
+                "updated_at": updated_at,
+                "evidence": evidence,
+            }
+        )
+
+    total_steps = len(REAL_SIGNAL_VERIFICATION_PLAN)
+    all_ready = ready_count == total_steps and total_steps > 0
+    return {
+        "ready_count": ready_count,
+        "total_steps": total_steps,
+        "all_steps_ready": all_ready,
+        "graduation_ready": all_ready,
+        "ledger_updated_at": ledger.get("updated_at") if isinstance(ledger, Mapping) else None,
+        "steps": steps_summary,
+    }
+
+
+def build_feasibility_matrix(
+    ledger: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """Return the complete structured hardware feasibility matrix."""
     return {
         "target_device": "Lenovo Tab 4 10 Plus (TB-X704V)",
@@ -200,5 +256,6 @@ def build_feasibility_matrix() -> Dict[str, Any]:
         "verified_facts": list(VERIFIED_FACTS),
         "unverified_capabilities": list(UNVERIFIED_CAPABILITIES),
         "real_signal_verification_plan": list(REAL_SIGNAL_VERIFICATION_PLAN),
+        "verification_readiness": summarize_verification_readiness(ledger),
         "graduation_criteria": dict(GRADUATION_CRITERIA),
     }

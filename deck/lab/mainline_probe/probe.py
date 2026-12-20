@@ -35,12 +35,20 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         lab_runtime_dir,
     )
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
-    from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
+    from deck.lab.mainline_probe.feasibility_matrix import (
+        build_feasibility_matrix,
+        summarize_verification_readiness,
+    )
+    from deck.lab.mainline_probe.ledger import (
+        load_verification_ledger,
+        update_ledger_step,
+    )
     from deck.lab.mainline_probe.lte_parity_gate import (
         evaluate_lte_parity,
         load_qmi_observation_file,
     )
     from deck.lab.mainline_probe.ram_boot import detect_fastboot_devices, run_ram_boot
+    from deck.lab.mainline_probe.stages import run_boot_mainline, run_verify_rollback
 else:
     from . import (
         DEFAULT_LOG_BACKUPS,
@@ -57,9 +65,14 @@ else:
         lab_runtime_dir,
     )
     from .artifacts import validate_all_offline_artifacts
-    from .feasibility_matrix import build_feasibility_matrix
+    from .feasibility_matrix import (
+        build_feasibility_matrix,
+        summarize_verification_readiness,
+    )
+    from .ledger import load_verification_ledger, update_ledger_step
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
+    from .stages import run_boot_mainline, run_verify_rollback
 
 
 def _utc_iso() -> str:
@@ -95,12 +108,20 @@ def execute_probe(
     sha256_manifest: Optional[str] = None,
     serial: Optional[str] = None,
     fastboot_bin: str = "fastboot",
+    adb_bin: str = "adb",
+    serial_device: Optional[str] = None,
+    transport: str = "auto",
+    verify_banner: bool = False,
+    poll_attempts: int = 5,
+    poll_interval_s: float = 1.0,
     dry_run: bool = False,
     qmi_observation_path: Optional[str] = None,
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
     runner: Optional[Callable[..., Any]] = None,
+    serial_reader: Optional[Callable[..., Any]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
     if not is_opt_in_enabled(env=env):
@@ -152,8 +173,36 @@ def execute_probe(
                 serial=serial,
                 fastboot_bin=fastboot_bin,
                 dry_run=dry_run,
+                verify_banner=verify_banner,
+                poll_attempts=poll_attempts,
+                poll_interval_s=poll_interval_s,
                 runner=runner,
+                sleep_fn=sleep_fn,
             )
+            if not dry_run and boot_res.get("executed"):
+                sha_info = boot_res.get("sha256") or {}
+                banner_info = boot_res.get("lk2nd_banner") or {}
+                step1_ready = bool(verify_banner and boot_res["status"] == STATUS_OK)
+                step1_status = (
+                    "VERIFIED"
+                    if step1_ready
+                    else ("IN_PROGRESS" if (not verify_banner and boot_res["status"] == STATUS_OK) else boot_res["status"])
+                )
+                update_ledger_step(
+                    runtime_dir,
+                    1,
+                    name="lk2nd_ram_boot_banner",
+                    status=step1_status,
+                    ready=step1_ready,
+                    reason=boot_res["reason"],
+                    evidence={
+                        "image_sha256": sha_info.get("actual_sha256"),
+                        "serial": serial,
+                        "banner_fields": banner_info.get("banner_fields", {}),
+                        "lk2nd_detected": banner_info.get("lk2nd_detected", False),
+                    },
+                    updated_at=ts,
+                )
             payload = {
                 "module": MODULE_NAME,
                 "action": action,
@@ -161,6 +210,87 @@ def execute_probe(
                 "status": boot_res["status"],
                 "reason": boot_res["reason"],
                 "ram_boot": boot_res,
+            }
+        elif action == "boot-mainline":
+            stage2_res = run_boot_mainline(
+                image_path=image_path,
+                expected_sha256=expected_sha256,
+                manifest_path=sha256_manifest,
+                serial=serial,
+                fastboot_bin=fastboot_bin,
+                adb_bin=adb_bin,
+                serial_device=serial_device,
+                transport=transport,
+                dry_run=dry_run,
+                poll_attempts=poll_attempts,
+                poll_interval_s=poll_interval_s,
+                runner=runner,
+                serial_reader=serial_reader,
+                sleep_fn=sleep_fn,
+            )
+            if not dry_run and stage2_res.get("executed"):
+                dmesg_scan = stage2_res.get("dmesg_scan") or {}
+                boot_info = stage2_res.get("boot") or {}
+                sha_info = boot_info.get("sha256") or {}
+                step2_ready = bool(
+                    stage2_res["status"] == STATUS_OK
+                    and stage2_res.get("uname_r")
+                    and dmesg_scan.get("all_signals_present")
+                )
+                step2_status = "VERIFIED" if step2_ready else stage2_res["status"]
+                update_ledger_step(
+                    runtime_dir,
+                    2,
+                    name="mainline_linux_dmesg",
+                    status=step2_status,
+                    ready=step2_ready,
+                    reason=stage2_res["reason"],
+                    evidence={
+                        "image_sha256": sha_info.get("actual_sha256"),
+                        "transport": stage2_res.get("transport"),
+                        "uname_r": stage2_res.get("uname_r"),
+                        "present_signals": dmesg_scan.get("present_signals", []),
+                        "missing_signals": dmesg_scan.get("missing_signals", []),
+                    },
+                    updated_at=ts,
+                )
+            payload = {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": ts,
+                "status": stage2_res["status"],
+                "reason": stage2_res["reason"],
+                "boot_mainline": stage2_res,
+            }
+        elif action == "verify-rollback":
+            stage3_res = run_verify_rollback(
+                serial=serial,
+                adb_bin=adb_bin,
+                runner=runner,
+            )
+            if stage3_res["status"] in (STATUS_OK, STATUS_FAIL):
+                step3_ready = bool(stage3_res.get("verified"))
+                update_ledger_step(
+                    runtime_dir,
+                    3,
+                    name="cold_reboot_lineageos_recovery",
+                    status="VERIFIED" if step3_ready else stage3_res["status"],
+                    ready=step3_ready,
+                    reason=stage3_res["reason"],
+                    evidence={
+                        "serial": serial,
+                        "uname_r": (stage3_res.get("checks", {}).get("uname_r") or {}).get("value"),
+                        "failed_checks": stage3_res.get("failed_checks", []),
+                    },
+                    updated_at=ts,
+                )
+            payload = {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": ts,
+                "status": stage3_res["status"],
+                "reason": stage3_res["reason"],
+                "verify_rollback": stage3_res,
             }
         elif action == "parity":
             obs = None
@@ -170,6 +300,22 @@ def execute_probe(
                 observation=obs,
                 allow_qmi_only_waiver=allow_qmi_only_waiver,
             )
+            if obs is not None:
+                step4_ready = bool(parity_res.get("graduation_allowed"))
+                update_ledger_step(
+                    runtime_dir,
+                    4,
+                    name="lte_parity_report",
+                    status="VERIFIED" if step4_ready else parity_res["status"],
+                    ready=step4_ready,
+                    reason=parity_res["reason"],
+                    evidence={
+                        "verdict": parity_res.get("verdict"),
+                        "present_qmi_fields": parity_res.get("present_qmi_fields", []),
+                        "missing_diag_frames": parity_res.get("missing_diag_frames", []),
+                    },
+                    updated_at=ts,
+                )
             payload = {
                 "module": MODULE_NAME,
                 "action": action,
@@ -179,21 +325,23 @@ def execute_probe(
                 "parity": parity_res,
             }
         elif action == "matrix":
+            ledger = load_verification_ledger(runtime_dir)
             payload = {
                 "module": MODULE_NAME,
                 "action": action,
                 "timestamp": ts,
                 "status": STATUS_OK,
                 "reason": "OK",
-                "matrix": build_feasibility_matrix(),
+                "matrix": build_feasibility_matrix(ledger=ledger),
             }
         else:
-            # Default "status": offline artifact validation + fastboot/device readiness + parity readiness
+            # Default "status": offline artifact validation + fastboot/device readiness + parity readiness + ledger
             artifacts = validate_all_offline_artifacts(
                 dts_path=dts_path,
                 manifest_path=panel_manifest_path,
             )
             fb_res = detect_fastboot_devices(
+                serial=serial,
                 fastboot_bin=fastboot_bin,
                 runner=runner,
             )
@@ -204,6 +352,9 @@ def execute_probe(
                 observation=obs,
                 allow_qmi_only_waiver=allow_qmi_only_waiver,
             )
+            ledger = load_verification_ledger(runtime_dir)
+            matrix = build_feasibility_matrix(ledger=ledger)
+            readiness = summarize_verification_readiness(ledger)
             if not artifacts["valid"]:
                 overall_status = STATUS_FAIL
                 overall_reason = FAIL_ARTIFACT_VALIDATION
@@ -227,11 +378,12 @@ def execute_probe(
                 "artifacts": artifacts,
                 "fastboot": fb_res,
                 "parity": parity_res,
+                "verification_readiness": readiness,
                 "matrix_summary": {
-                    "verified_facts_count": len(build_feasibility_matrix()["verified_facts"]),
-                    "unverified_capabilities_count": len(
-                        build_feasibility_matrix()["unverified_capabilities"]
-                    ),
+                    "verified_facts_count": len(matrix["verified_facts"]),
+                    "unverified_capabilities_count": len(matrix["unverified_capabilities"]),
+                    "ready_steps_count": readiness["ready_count"],
+                    "total_steps_count": readiness["total_steps"],
                 },
             }
 
@@ -259,6 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     p_status = sub.add_parser("status", help="Run offline readiness check (default).")
+    p_status.add_argument("--serial", default=None, help="Optional fastboot device serial.")
     p_status.add_argument("--fastboot-bin", default="fastboot")
     p_status.add_argument("--qmi-observation", default=None)
     p_status.add_argument("--allow-qmi-only-waiver", action="store_true")
@@ -267,15 +420,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--dts", default=None)
     p_val.add_argument("--panel-manifest", default=None)
 
-    p_boot = sub.add_parser("ram-boot", help="Verify SHA-256 and RAM-boot an image via fastboot boot.")
+    p_boot = sub.add_parser("ram-boot", help="Stage 1: Verify SHA-256 and RAM-boot an image via fastboot boot.")
     p_boot.add_argument("--image", default=None, help="Path to local prebuilt lk2nd/kernel image.")
     p_boot.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest.")
     p_boot.add_argument("--sha256-manifest", default=None, help="Local .sha256 manifest file.")
     p_boot.add_argument("--serial", default=None, help="Optional fastboot device serial.")
     p_boot.add_argument("--fastboot-bin", default="fastboot")
     p_boot.add_argument("--dry-run", action="store_true", help="Verify offline without running fastboot.")
+    p_boot.add_argument(
+        "--verify-banner",
+        action="store_true",
+        help="Poll fastboot re-enumeration and capture lk2nd banner fields via fastboot getvar.",
+    )
+    p_boot.add_argument("--poll-attempts", type=int, default=5, help="Max re-enumeration poll attempts.")
+    p_boot.add_argument("--poll-interval-s", type=float, default=1.0, help="Seconds between poll attempts.")
 
-    p_parity = sub.add_parser("parity", help="Evaluate mainline QMI vs /dev/diag LTE telemetry parity.")
+    p_mainline = sub.add_parser(
+        "boot-mainline",
+        help="Stage 2: Verify SHA-256, RAM-boot Linux 7.3.0, and capture uname -r and dmesg.",
+    )
+    p_mainline.add_argument("--image", default=None, help="Path to local stage-2 Linux 7.3.0 boot image.")
+    p_mainline.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest.")
+    p_mainline.add_argument("--sha256-manifest", default=None, help="Local .sha256 manifest file.")
+    p_mainline.add_argument("--serial", default=None, help="Optional fastboot/adb device serial.")
+    p_mainline.add_argument("--fastboot-bin", default="fastboot")
+    p_mainline.add_argument("--adb-bin", default="adb")
+    p_mainline.add_argument("--serial-device", default=None, help="Optional host serial console path (e.g. /dev/ttyUSB0).")
+    p_mainline.add_argument(
+        "--transport",
+        choices=("auto", "adb", "serial"),
+        default="auto",
+        help="Read-only log capture transport (default: auto).",
+    )
+    p_mainline.add_argument("--dry-run", action="store_true", help="Verify offline without running fastboot.")
+    p_mainline.add_argument("--poll-attempts", type=int, default=5, help="Max adb attach poll attempts.")
+    p_mainline.add_argument("--poll-interval-s", type=float, default=1.0, help="Seconds between poll attempts.")
+
+    p_rollback = sub.add_parser(
+        "verify-rollback",
+        help="Stage 3: Verify cold-reboot recovery to LineageOS 18.1 via read-only adb checks.",
+    )
+    p_rollback.add_argument("--serial", default=None, help="Optional adb device serial.")
+    p_rollback.add_argument("--adb-bin", default="adb")
+
+    p_parity = sub.add_parser("parity", help="Stage 4: Evaluate mainline QMI vs /dev/diag LTE telemetry parity.")
     p_parity.add_argument("--qmi-observation", default=None, help="Path to captured QMI/DIAG JSON.")
     p_parity.add_argument(
         "--allow-qmi-only-waiver",
@@ -304,6 +492,12 @@ def main(
         sha256_manifest=getattr(args, "sha256_manifest", None),
         serial=getattr(args, "serial", None),
         fastboot_bin=getattr(args, "fastboot_bin", "fastboot"),
+        adb_bin=getattr(args, "adb_bin", "adb"),
+        serial_device=getattr(args, "serial_device", None),
+        transport=getattr(args, "transport", "auto"),
+        verify_banner=bool(getattr(args, "verify_banner", False)),
+        poll_attempts=int(getattr(args, "poll_attempts", 5)),
+        poll_interval_s=float(getattr(args, "poll_interval_s", 1.0)),
         dry_run=bool(getattr(args, "dry_run", False)),
         qmi_observation_path=getattr(args, "qmi_observation", None),
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),

@@ -21,10 +21,12 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
 - `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
-- `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
+- `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection, ancestor symlink rejection, `--serial` filtering, offline SHA-256 verification, and Stage 1 `lk2nd` `fastboot getvar` banner capture.
+- `stages.py`: Stage 2 (`boot-mainline`) Linux `7.3.0` log capture (`uname -r` + `dmesg` scanning for `pm8953`, `goodix`, `msm`, `wcn36xx`) and Stage 3 (`verify-rollback`) read-only `adb` LineageOS `18.1` recovery checks.
+- `ledger.py`: Bounded local verification artifact ledger under `lab_runtime_dir("mainline_probe")`.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
-- `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, per-step readiness summary, and graduation criteria.
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `boot-mainline`, `verify-rollback`, `parity`, `matrix`).
 
 ## Usage
 
@@ -41,14 +43,29 @@ DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \
   --expected-sha256 <64-hex-sha256> \
   --dry-run
 
-# Live host-assisted RAM boot during maintenance window (zero flash writes)
+# Stage 1: Live host-assisted lk2nd RAM boot + banner verification (zero flash writes)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \
   --image /path/to/lk2nd-msm8953.img \
-  --sha256-manifest /path/to/lk2nd-msm8953.sha256
+  --sha256-manifest /path/to/lk2nd-msm8953.sha256 \
+  --serial 29c95dba \
+  --verify-banner
 
-# LTE parity gate evaluation against captured mainline QMI observation
+# Stage 2: RAM-boot Linux 7.3.0 image and capture uname -r + dmesg via read-only adb or serial
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe boot-mainline \
+  --image /path/to/linux-7.3.0-boot.img \
+  --sha256-manifest /path/to/linux-7.3.0-boot.sha256 \
+  --serial 29c95dba
+
+# Stage 3: Verify cold-reboot rollback to LineageOS 18.1 via read-only adb
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe verify-rollback \
+  --serial 29c95dba
+
+# Stage 4: LTE parity gate evaluation against captured mainline QMI observation
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe parity \
   --qmi-observation /path/to/mainline_qmi_capture.json
+
+# Check aggregate Step 1-4 readiness from the local verification ledger
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe status
 
 # Print structured hardware feasibility matrix
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe matrix

@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -31,6 +32,7 @@ from . import (
     STANDBY_CHECKSUM_MISSING,
     STANDBY_FASTBOOT_MISSING,
     STANDBY_IMAGE_MISSING,
+    STANDBY_LK2ND_BANNER_MISSING,
     STANDBY_NO_DEVICE,
     STATUS_FAIL,
     STATUS_OK,
@@ -75,6 +77,28 @@ PROTECTED_PARTITIONS = frozenset(
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HASH_CHUNK_BYTES = 65536
+DEFAULT_LK2ND_GETVAR_KEYS: Tuple[str, ...] = (
+    "version-bootloader",
+    "product",
+    "lk2nd",
+    "version",
+)
+
+
+def has_symlink_in_path(path: Union[str, Path]) -> bool:
+    """Return True if ``path`` or any ancestor directory component is a symlink.
+
+    Inspects every lexical component of ``path`` before any ``Path.resolve()``
+    call so symlinked parent directories cannot bypass no-symlink guardrails.
+    """
+    target = Path(path)
+    for candidate in (target, *target.parents):
+        # Skip root/current-dir markers that cannot meaningfully be symlinks
+        if str(candidate) in ("", ".", "/"):
+            continue
+        if candidate.is_symlink():
+            return True
+    return False
 
 
 class ForbiddenFastbootCommandError(ValueError):
@@ -153,8 +177,8 @@ def validate_fastboot_argv(argv: Sequence[str]) -> Tuple[bool, str]:
 def compute_sha256_file(path: Union[str, Path]) -> str:
     """Compute lowercase SHA-256 hex digest of a regular, non-symlink file."""
     target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"Refusing to hash symlink: {target}")
+    if has_symlink_in_path(target):
+        raise ValueError(f"Refusing to hash symlink or symlinked parent path: {target}")
     if not target.is_file():
         raise FileNotFoundError(f"Image file not found or not a regular file: {target}")
 
@@ -174,7 +198,7 @@ def load_expected_sha256_from_manifest(
 ) -> Optional[str]:
     """Look up a 64-hex SHA-256 digest for ``image_name`` in a local ``.sha256`` file."""
     mpath = Path(manifest_path)
-    if mpath.is_symlink() or not mpath.is_file():
+    if has_symlink_in_path(mpath) or not mpath.is_file():
         return None
 
     target_base = os.path.basename(image_name)
@@ -205,7 +229,7 @@ def verify_image_sha256(
 ) -> Dict[str, Any]:
     """Verify a local boot image against an expected SHA-256 digest offline."""
     target = Path(image_path)
-    if target.is_symlink():
+    if has_symlink_in_path(target):
         return {
             "status": STATUS_FAIL,
             "reason": FAIL_UNSAFE_IMAGE_PATH,
@@ -213,7 +237,18 @@ def verify_image_sha256(
             "image_path": str(target),
             "expected_sha256": None,
             "actual_sha256": None,
-            "detail": "Refusing symlinked image path",
+            "detail": "Refusing symlinked image path or parent directory",
+        }
+    if manifest_path is not None and has_symlink_in_path(manifest_path):
+        return {
+            "status": STATUS_FAIL,
+            "reason": FAIL_UNSAFE_IMAGE_PATH,
+            "verified": False,
+            "image_path": str(target),
+            "manifest_path": str(manifest_path),
+            "expected_sha256": None,
+            "actual_sha256": None,
+            "detail": "Refusing symlinked SHA-256 manifest path or parent directory",
         }
     if not target.is_file():
         return {
@@ -283,11 +318,13 @@ def verify_image_sha256(
 
 def detect_fastboot_devices(
     *,
+    serial: Optional[str] = None,
     fastboot_bin: str = "fastboot",
     timeout_s: float = 5.0,
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Detect attached fastboot devices without writing to any partition."""
+    target_serial = serial.strip() if serial and serial.strip() else None
     resolved_bin = shutil.which(fastboot_bin) if os.sep not in fastboot_bin else (
         fastboot_bin if os.path.isfile(fastboot_bin) and os.access(fastboot_bin, os.X_OK) else None
     )
@@ -297,6 +334,7 @@ def detect_fastboot_devices(
             "reason": STANDBY_FASTBOOT_MISSING,
             "fastboot_bin": None,
             "devices": [],
+            "requested_serial": target_serial,
             "detail": f"fastboot binary not found in PATH: {fastboot_bin}",
         }
 
@@ -320,6 +358,7 @@ def detect_fastboot_devices(
             "reason": STANDBY_NO_DEVICE,
             "fastboot_bin": resolved_bin,
             "devices": [],
+            "requested_serial": target_serial,
             "detail": f"fastboot devices check failed: {exc}",
         }
 
@@ -332,12 +371,36 @@ def detect_fastboot_devices(
         if len(parts) >= 2 and parts[1].lower() == "fastboot":
             devices.append({"serial": parts[0], "mode": parts[1]})
 
+    if target_serial is not None:
+        matched = [dev for dev in devices if dev["serial"] == target_serial]
+        if not matched:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": STANDBY_NO_DEVICE,
+                "fastboot_bin": resolved_bin,
+                "devices": devices,
+                "requested_serial": target_serial,
+                "detail": (
+                    f"Requested fastboot device serial {target_serial!r} not detected "
+                    f"(found {len(devices)} attached fastboot device(s))"
+                ),
+            }
+        return {
+            "status": STATUS_OK,
+            "reason": "OK",
+            "fastboot_bin": resolved_bin,
+            "devices": matched,
+            "requested_serial": target_serial,
+            "detail": f"Detected target fastboot device {target_serial!r}",
+        }
+
     if not devices:
         return {
             "status": STATUS_STANDBY,
             "reason": STANDBY_NO_DEVICE,
             "fastboot_bin": resolved_bin,
             "devices": [],
+            "requested_serial": None,
             "detail": "No device detected in fastboot mode",
         }
 
@@ -346,7 +409,178 @@ def detect_fastboot_devices(
         "reason": "OK",
         "fastboot_bin": resolved_bin,
         "devices": devices,
+        "requested_serial": None,
         "detail": f"Detected {len(devices)} fastboot device(s)",
+    }
+
+
+def _parse_getvar_output(key: str, stdout: str, stderr: str) -> Optional[str]:
+    """Extract the value for ``key`` from ``fastboot getvar`` stdout/stderr."""
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    key_low = key.strip().lower()
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("finished.") or line.lower().startswith("okay"):
+            continue
+        if line.lower().startswith("failed"):
+            continue
+        if line.startswith("(bootloader)"):
+            line = line[len("(bootloader)") :].strip()
+        if ":" in line:
+            lhs, rhs = line.split(":", 1)
+            if lhs.strip().lower() == key_low:
+                val = rhs.strip()
+                if val:
+                    return val
+    return None
+
+
+def capture_lk2nd_banner(
+    *,
+    serial: Optional[str] = None,
+    fastboot_bin: str = "fastboot",
+    poll_attempts: int = 5,
+    poll_interval_s: float = 1.0,
+    timeout_s: float = 10.0,
+    getvar_keys: Sequence[str] = DEFAULT_LK2ND_GETVAR_KEYS,
+    runner: Optional[Callable[..., Any]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Dict[str, Any]:
+    """Poll ``fastboot devices`` for re-enumeration and query ``fastboot getvar`` banner fields."""
+    attempts = max(1, int(poll_attempts))
+    interval = max(0.0, float(poll_interval_s))
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+
+    last_dev_res: Dict[str, Any] = {}
+    enumerated = False
+    resolved_bin: Optional[str] = None
+    attempts_used = 0
+
+    for attempt in range(attempts):
+        attempts_used = attempt + 1
+        dev_res = detect_fastboot_devices(
+            serial=serial,
+            fastboot_bin=fastboot_bin,
+            timeout_s=min(timeout_s, 10.0),
+            runner=runner,
+        )
+        last_dev_res = dev_res
+        if dev_res["reason"] == STANDBY_FASTBOOT_MISSING:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": STANDBY_FASTBOOT_MISSING,
+                "enumerated": False,
+                "poll_attempts_used": attempts_used,
+                "banner_fields": {},
+                "lk2nd_detected": False,
+                "detail": dev_res["detail"],
+            }
+        if dev_res["status"] == STATUS_OK:
+            enumerated = True
+            resolved_bin = dev_res["fastboot_bin"]
+            break
+        if attempt + 1 < attempts and interval > 0:
+            sleeper(interval)
+
+    if not enumerated or not resolved_bin:
+        return {
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_NO_DEVICE,
+            "enumerated": False,
+            "poll_attempts_used": attempts_used,
+            "devices": last_dev_res.get("devices", []),
+            "banner_fields": {},
+            "lk2nd_detected": False,
+            "detail": (
+                f"Device did not re-enumerate in fastboot mode after {attempts_used} poll attempt(s)"
+            ),
+        }
+
+    exec_fn = subprocess.run if runner is None else runner
+    banner_fields: Dict[str, str] = {}
+    raw_responses: Dict[str, Dict[str, Any]] = {}
+    commands_run: List[List[str]] = []
+    target_serial = serial.strip() if serial and serial.strip() else None
+
+    for key in getvar_keys:
+        var_name = str(key).strip()
+        if not var_name:
+            continue
+        argv: List[str] = [resolved_bin]
+        if target_serial:
+            argv.extend(["-s", target_serial])
+        argv.extend(["getvar", var_name])
+        ok, reason = validate_fastboot_argv(argv)
+        if not ok:
+            return {
+                "status": STATUS_FAIL,
+                "reason": FAIL_FORBIDDEN_COMMAND,
+                "enumerated": True,
+                "poll_attempts_used": attempts_used,
+                "banner_fields": banner_fields,
+                "lk2nd_detected": False,
+                "detail": reason,
+            }
+        commands_run.append(argv)
+        try:
+            proc = exec_fn(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raw_responses[var_name] = {"returncode": None, "error": str(exc)}
+            continue
+
+        out_txt = (proc.stdout or "").strip()
+        err_txt = (proc.stderr or "").strip()
+        raw_responses[var_name] = {
+            "returncode": proc.returncode,
+            "stdout": out_txt[:240],
+            "stderr": err_txt[:240],
+        }
+        if proc.returncode == 0:
+            parsed = _parse_getvar_output(var_name, out_txt, err_txt)
+            if parsed is not None:
+                banner_fields[var_name] = parsed
+
+    if not banner_fields:
+        return {
+            "status": STATUS_STANDBY,
+            "reason": STANDBY_LK2ND_BANNER_MISSING,
+            "enumerated": True,
+            "poll_attempts_used": attempts_used,
+            "commands": commands_run,
+            "banner_fields": {},
+            "raw_getvar": raw_responses,
+            "lk2nd_detected": False,
+            "detail": (
+                "Fastboot device re-enumerated but no bootloader banner fields were returned "
+                "by 'fastboot getvar' (ZERO-MOCK: no synthetic banner generated)."
+            ),
+        }
+
+    lk2nd_detected = any(
+        "lk2nd" in k.lower() or "lk2nd" in v.lower()
+        for k, v in banner_fields.items()
+    )
+    return {
+        "status": STATUS_OK,
+        "reason": "LK2ND_BANNER_VERIFIED",
+        "enumerated": True,
+        "poll_attempts_used": attempts_used,
+        "commands": commands_run,
+        "banner_fields": banner_fields,
+        "raw_getvar": raw_responses,
+        "lk2nd_detected": lk2nd_detected,
+        "detail": (
+            f"Captured {len(banner_fields)} fastboot getvar banner field(s) "
+            f"(lk2nd_detected={lk2nd_detected})"
+        ),
     }
 
 
@@ -359,7 +593,12 @@ def run_ram_boot(
     fastboot_bin: str = "fastboot",
     dry_run: bool = False,
     timeout_s: float = 30.0,
+    verify_banner: bool = False,
+    poll_attempts: int = 5,
+    poll_interval_s: float = 1.0,
+    getvar_keys: Sequence[str] = DEFAULT_LK2ND_GETVAR_KEYS,
     runner: Optional[Callable[..., Any]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> Dict[str, Any]:
     """Verify image SHA-256 offline and invoke ``fastboot boot <image>`` in RAM only.
 
@@ -423,6 +662,7 @@ def run_ram_boot(
         }
 
     dev_res = detect_fastboot_devices(
+        serial=serial,
         fastboot_bin=fastboot_bin,
         timeout_s=min(timeout_s, 10.0),
         runner=runner,
@@ -476,7 +716,7 @@ def run_ram_boot(
             "detail": f"fastboot boot exited with code {proc.returncode}",
         }
 
-    return {
+    result: Dict[str, Any] = {
         "status": STATUS_OK,
         "reason": "RAM_BOOT_DISPATCHED",
         "executed": True,
@@ -490,3 +730,21 @@ def run_ram_boot(
             "cold reboot will restore LineageOS 18.1 automatically."
         ),
     }
+
+    if verify_banner:
+        banner_res = capture_lk2nd_banner(
+            serial=serial,
+            fastboot_bin=fastboot_bin,
+            poll_attempts=poll_attempts,
+            poll_interval_s=poll_interval_s,
+            timeout_s=min(timeout_s, 10.0),
+            getvar_keys=getvar_keys,
+            runner=runner,
+            sleep_fn=sleep_fn,
+        )
+        result["lk2nd_banner"] = banner_res
+        result["status"] = banner_res["status"]
+        result["reason"] = banner_res["reason"]
+        result["detail"] = banner_res["detail"]
+
+    return result
