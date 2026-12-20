@@ -272,6 +272,37 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+AM_BIN="${AM_BIN:-/system/bin/am}"
+KIOSK_PKG="${KIOSK_PKG:-com.local.deckkiosk}"
+KIOSK_ACTIVITY="${KIOSK_ACTIVITY:-com.local.deckkiosk/.MainActivity}"
+KIOSK_WAIT_SECS="${KIOSK_WAIT_SECS:-2}"
+
+launch_kiosk() {
+  _lk_expected_uid="${1:-0}"
+  _lk_path="/system/bin:${PATH:-/usr/bin:/bin}"
+  _lk_err=$(PATH="$_lk_path" "$AM_BIN" start -n "$KIOSK_ACTIVITY" 2>&1 >/dev/null)
+  _lk_rc=$?
+  if [ "$_lk_rc" -ne 0 ]; then
+    _lk_err=$(printf '%s' "$_lk_err" | tr '\r\n' '  ' | cut -c1-200)
+    if [ -n "$_lk_err" ]; then
+      log_msg "[SUP] kiosk relaunch failed rc=$_lk_rc err=$_lk_err" "$_lk_expected_uid"
+    else
+      log_msg "[SUP] kiosk relaunch failed rc=$_lk_rc" "$_lk_expected_uid"
+    fi
+    return "$_lk_rc"
+  fi
+  if [ "${KIOSK_WAIT_SECS:-0}" -gt 0 ] 2>/dev/null; then
+    sleep "$KIOSK_WAIT_SECS"
+  fi
+  _lk_pid=$(pgrep -f "$KIOSK_PKG" 2>/dev/null | head -1)
+  if [ -z "$_lk_pid" ]; then
+    log_msg "[SUP] kiosk relaunch failed: process $KIOSK_PKG not running after am start" "$_lk_expected_uid"
+    return 1
+  fi
+  log_msg "[SUP] kiosk check relaunch pid=$_lk_pid" "$_lk_expected_uid"
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -312,10 +343,8 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+    if ! pgrep -f "$KIOSK_PKG" >/dev/null 2>&1; then
+      launch_kiosk 0 || true
     fi
     sleep 20
   done

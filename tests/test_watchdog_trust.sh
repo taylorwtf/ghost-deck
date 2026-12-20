@@ -465,5 +465,87 @@ else
   printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
+# 16. deck/deck_watchdog.sh launch_kiosk PATH prefix and exit-code checks
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+KIOSK_TEST_DIR="$TMPDIR_ROOT/kiosk_test"
+mkdir -p "$KIOSK_TEST_DIR/logs"
+chmod 700 "$KIOSK_TEST_DIR" "$KIOSK_TEST_DIR/logs"
+DECK="$KIOSK_TEST_DIR"
+LOG_DIR="$KIOSK_TEST_DIR/logs"
+LOG="$LOG_DIR/deck.log"
+KMSG="$TMPDIR_ROOT/kiosk_kmsg"
+KIOSK_WAIT_SECS=0
+
+MOCK_AM_FAIL="$TMPDIR_ROOT/mock_am_fail"
+cat > "$MOCK_AM_FAIL" <<'EOF'
+#!/bin/sh
+case "$PATH" in
+  /system/bin:*) ;;
+  *)
+    printf 'missing /system/bin prefix in PATH: %s\n' "$PATH" >&2
+    exit 99
+    ;;
+esac
+printf 'am failure detail\n' >&2
+exit 1
+EOF
+chmod 755 "$MOCK_AM_FAIL"
+
+AM_BIN="$MOCK_AM_FAIL"
+if PATH="/usr/bin:/bin" launch_kiosk "$CURRENT_UID"; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk should return non-zero when am fails\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk returns non-zero when am exits non-zero\n'
+fi
+
+if grep -q 'kiosk relaunch failed rc=1 err=am failure detail' "$LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk prepends /system/bin to PATH and logs am failure detail\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk did not log expected am failure (log: %s)\n' "$(cat "$LOG" 2>/dev/null)" >&2
+fi
+
+MOCK_AM_OK="$TMPDIR_ROOT/mock_am_ok"
+cat > "$MOCK_AM_OK" <<'EOF'
+#!/bin/sh
+case "$PATH" in
+  /system/bin:*) exit 0 ;;
+  *) exit 99 ;;
+esac
+EOF
+chmod 755 "$MOCK_AM_OK"
+
+KIOSK_MOCK_BIN="$TMPDIR_ROOT/kiosk_mock_bin"
+mkdir -p "$KIOSK_MOCK_BIN"
+cat > "$KIOSK_MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+printf '4242\n'
+exit 0
+EOF
+chmod 755 "$KIOSK_MOCK_BIN/pgrep"
+
+AM_BIN="$MOCK_AM_OK"
+if PATH="$KIOSK_MOCK_BIN:$ORIG_PATH" launch_kiosk "$CURRENT_UID"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk succeeds when am exits 0 and kiosk PID is present\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk should succeed when am exits 0 and kiosk PID is present\n' >&2
+fi
+
+if grep -q 'kiosk check relaunch pid=4242' "$LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_kiosk logs kiosk PID on successful relaunch\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_kiosk did not log expected kiosk PID\n' >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
