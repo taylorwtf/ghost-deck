@@ -74,6 +74,8 @@ DEFAULT_MAX_DB_BYTES = DEFAULT_SQLITE_MAX_BYTES
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy")
+MIN_VALID_DBM = -120
+MAX_VALID_DBM = -1
 
 # Fields whose availability on the stock Lenovo Tab 4 10 Plus (TB-X704V)
 # prima 3.18.140 wpa_supplicant driver requires on-device hardware verification.
@@ -99,6 +101,15 @@ def _safe_int(val):
         return int(s, 0) if s.lower().startswith("0x") else int(s)
     except ValueError:
         return None
+
+
+def is_valid_dbm(val):
+    """Return True if val is an integer dBm reading within [-120, -1]."""
+    return (
+        isinstance(val, int)
+        and not isinstance(val, bool)
+        and MIN_VALID_DBM <= val <= MAX_VALID_DBM
+    )
 
 
 def wpa_cmd(
@@ -281,7 +292,7 @@ def parse_ies(ie_hex):
 
 
 def parse_signal_poll(raw):
-    """Parse wpa_supplicant SIGNAL_POLL output. Missing fields remain None."""
+    """Parse wpa_supplicant SIGNAL_POLL output. Missing or invalid fields remain None."""
     kv = parse_kv_lines(raw)
     if not kv:
         return {
@@ -294,10 +305,25 @@ def parse_signal_poll(raw):
             "width": None,
             "raw": {},
         }
+    rssi = _safe_int(kv.get("RSSI"))
+    if not is_valid_dbm(rssi):
+        return {
+            "status": "STANDBY",
+            "rssi": None,
+            "noise": None,
+            "snr": None,
+            "freq": None,
+            "linkspeed": None,
+            "width": None,
+            "raw": kv,
+        }
+    noise = _safe_int(kv.get("NOISE"))
+    if not is_valid_dbm(noise):
+        noise = None
     return {
         "status": "LIVE",
-        "rssi": _safe_int(kv.get("RSSI")),
-        "noise": _safe_int(kv.get("NOISE")),
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("SNR")),
         "freq": _safe_int(kv.get("FREQUENCY")),
         "linkspeed": _safe_int(kv.get("LINKSPEED")),

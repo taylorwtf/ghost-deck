@@ -86,6 +86,69 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertEqual(failed["status"], "STANDBY")
         self.assertIsNone(failed["rssi"])
 
+    def test_parse_signal_poll_rejects_sentinel_and_missing_rssi(self):
+        # Disconnected sentinel RSSI=-9999 and NOISE=9999
+        neg_sentinel = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-9999\nLINKSPEED=0\nNOISE=9999\nFREQUENCY=0\n"
+        )
+        self.assertEqual(neg_sentinel["status"], "STANDBY")
+        self.assertIsNone(neg_sentinel["rssi"])
+        self.assertIsNone(neg_sentinel["noise"])
+        self.assertIsNone(neg_sentinel["snr"])
+        self.assertIsNone(neg_sentinel["freq"])
+        self.assertIsNone(neg_sentinel["linkspeed"])
+        self.assertIsNone(neg_sentinel["width"])
+        self.assertEqual(
+            neg_sentinel["raw"],
+            {"RSSI": "-9999", "LINKSPEED": "0", "NOISE": "9999", "FREQUENCY": "0"},
+        )
+
+        # Zero RSSI sentinel
+        zero_rssi = wifi_phy_probe.parse_signal_poll(
+            "RSSI=0\nLINKSPEED=0\nNOISE=0\nFREQUENCY=2412\n"
+        )
+        self.assertEqual(zero_rssi["status"], "STANDBY")
+        self.assertIsNone(zero_rssi["rssi"])
+        self.assertIsNone(zero_rssi["noise"])
+        self.assertIsNone(zero_rssi["freq"])
+        self.assertEqual(zero_rssi["raw"]["RSSI"], "0")
+
+        # Missing RSSI with other keys present
+        missing_rssi = wifi_phy_probe.parse_signal_poll("NOISE=9999\nFREQUENCY=2437\n")
+        self.assertEqual(missing_rssi["status"], "STANDBY")
+        self.assertIsNone(missing_rssi["rssi"])
+        self.assertIsNone(missing_rssi["noise"])
+        self.assertIsNone(missing_rssi["freq"])
+        self.assertEqual(missing_rssi["raw"], {"NOISE": "9999", "FREQUENCY": "2437"})
+
+        # Out-of-bounds boundaries
+        for bad_rssi in (-121, 1):
+            res = wifi_phy_probe.parse_signal_poll(f"RSSI={bad_rssi}\nFREQUENCY=5180\n")
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertIsNone(res["rssi"])
+            self.assertEqual(res["raw"]["RSSI"], str(bad_rssi))
+
+        # Valid boundaries (-120 and -1)
+        for good_rssi in (-120, -1):
+            res = wifi_phy_probe.parse_signal_poll(f"RSSI={good_rssi}\nFREQUENCY=5180\n")
+            self.assertEqual(res["status"], "LIVE")
+            self.assertEqual(res["rssi"], good_rssi)
+
+    def test_parse_signal_poll_coerces_sentinel_noise_when_live(self):
+        for bad_noise in ("9999", "0", "-121", "1"):
+            res = wifi_phy_probe.parse_signal_poll(
+                f"RSSI=-55\nNOISE={bad_noise}\nFREQUENCY=5180\nLINKSPEED=433\n"
+            )
+            self.assertEqual(res["status"], "LIVE")
+            self.assertEqual(res["rssi"], -55)
+            self.assertIsNone(res["noise"])
+            self.assertEqual(res["raw"]["NOISE"], bad_noise)
+
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(True))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(None))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-120))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-1))
+
     def test_parse_ies_width_and_ftm_bits(self):
         # HT Operation (tag 61): 22 bytes, byte[1] = 0x04 -> 40 MHz
         ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
@@ -316,6 +379,70 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             self.assertEqual(cycle_to["sock_path"], silent_sock)
         finally:
             silent_srv.stop()
+
+    def test_sentinel_signal_poll_without_bss_stays_standby(self):
+        sock_path = os.path.join(self.tmpdir, "disconnected_wlan0")
+        responses = {
+            "SIGNAL_POLL": "RSSI=-9999\nLINKSPEED=0\nNOISE=9999\nFREQUENCY=0\n",
+            "SCAN_RESULTS": "bssid / frequency / signal level / flags / ssid\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(self.db_path)
+        try:
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=self.jsonl_path,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle["status"], "STANDBY")
+            self.assertEqual(cycle["reason"], "NO_LIVE_WIFI")
+            self.assertEqual(cycle["bss_count"], 0)
+            self.assertEqual(cycle["signal_poll"]["status"], "STANDBY")
+            self.assertIsNone(cycle["signal_poll"]["rssi"])
+            self.assertIsNone(cycle["signal_poll"]["noise"])
+            self.assertEqual(cycle["signal_poll"]["raw"]["RSSI"], "-9999")
+            self.assertEqual(cycle["signal_poll"]["raw"]["NOISE"], "9999")
+            self.assertTrue(cycle["unverified_prima_fields"]["noise"].startswith("STANDBY:"))
+
+            sig_row = conn.execute(
+                "SELECT status, rssi, noise, freq, linkspeed, raw_json FROM signal_poll"
+            ).fetchone()
+            self.assertEqual(sig_row[:5], ("STANDBY", None, None, None, None))
+            self.assertEqual(json.loads(sig_row[5])["RSSI"], "-9999")
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_sentinel_signal_poll_with_ambient_bss_remains_live(self):
+        sock_path = os.path.join(self.tmpdir, "unassoc_scan_wlan0")
+        responses = {
+            "SIGNAL_POLL": "RSSI=-9999\nLINKSPEED=0\nNOISE=9999\nFREQUENCY=0\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:ff\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAmbientAP\n"
+            ),
+            "BSS aa:bb:cc:dd:ee:ff": (
+                "bssid=aa:bb:cc:dd:ee:ff\n"
+                "freq=2437\n"
+                "level=-62\n"
+                "ssid=AmbientAP\n"
+            ),
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, timeout=1.0)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["reason"], "OK")
+            self.assertEqual(cycle["bss_count"], 1)
+            self.assertEqual(cycle["signal_poll"]["status"], "STANDBY")
+            self.assertIsNone(cycle["signal_poll"]["rssi"])
+            self.assertIsNone(cycle["signal_poll"]["noise"])
+            self.assertEqual(cycle["signal_poll"]["raw"]["RSSI"], "-9999")
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":
