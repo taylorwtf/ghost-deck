@@ -1210,8 +1210,10 @@ def heartbeat_loop():
     import socket
     while True:
         try:
-            s = socket.socket(); s.settimeout(2); t0 = time.time()
-            s.connect(HEARTBEAT_TARGET); s.close()
+            with contextlib.closing(socket.socket()) as s:
+                s.settimeout(2)
+                t0 = time.time()
+                s.connect(HEARTBEAT_TARGET)
             hb_ms = round((time.time() - t0) * 1000, 1)
             with LOCK:
                 STATE["hb_ms"] = hb_ms
@@ -1783,6 +1785,7 @@ def s2_bundle():
 
 
 S2_CACHE_TTL = 2.0
+S2_CACHE_MAX_STALE = 30.0
 WS_POLL_INTERVAL = 2.0
 WS_HEARTBEAT_INTERVAL = 10.0
 _S2_CACHE_LOCK = threading.Lock()
@@ -1793,6 +1796,7 @@ _S2_CACHE = {
     "content_hash": None,
     "fingerprint": None,
     "usb_fresh_until": None,
+    "last_refresh_error": None,
     "generation": 0,
     "inflight": {},
     "refreshing": {},
@@ -1864,6 +1868,7 @@ def invalidate_s2_cache():
         _S2_CACHE["content_hash"] = None
         _S2_CACHE["fingerprint"] = None
         _S2_CACHE["usb_fresh_until"] = None
+        _S2_CACHE["last_refresh_error"] = None
         _S2_CACHE["generation"] += 1
         _S2_CACHE["inflight"].clear()
         _S2_CACHE["refreshing"].clear()
@@ -1936,11 +1941,13 @@ def _refresh_s2_snapshot_bg(cache_key, gen, token):
         payload_bytes, content_hash, fingerprint, usb_fresh_until = (
             _build_s2_snapshot_with_fp(cache_key)
         )
-    except Exception:
+    except Exception as exc:
         LOGGER.exception("Background s2_bundle refresh failed")
         with _S2_CACHE_LOCK:
             if _S2_CACHE["refreshing"].get(cache_key) is token:
                 del _S2_CACHE["refreshing"][cache_key]
+            if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING) == cache_key:
+                _S2_CACHE["last_refresh_error"] = f"{type(exc).__name__}: {exc}"
         return
     with _S2_CACHE_LOCK:
         if _S2_CACHE["refreshing"].get(cache_key) is token:
@@ -1952,6 +1959,7 @@ def _refresh_s2_snapshot_bg(cache_key, gen, token):
             _S2_CACHE["content_hash"] = content_hash
             _S2_CACHE["fingerprint"] = fingerprint
             _S2_CACHE["usb_fresh_until"] = usb_fresh_until
+            _S2_CACHE["last_refresh_error"] = None
 
 
 def get_s2_snapshot():
@@ -1967,9 +1975,11 @@ def get_s2_snapshot():
 
     with _S2_CACHE_LOCK:
         now_mono = time.monotonic()
-        if _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key:
+        cache_hit = _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key
+        cache_age = (now_mono - _S2_CACHE["built_at"]) if cache_hit else None
+        if cache_hit and cache_age < S2_CACHE_MAX_STALE:
             stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
-            if (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL:
+            if cache_age < S2_CACHE_TTL:
                 return stale_snapshot
             if cache_key not in _S2_CACHE["refreshing"]:
                 token = object()
@@ -2011,12 +2021,15 @@ def get_s2_snapshot():
                             and _S2_CACHE["fingerprint"] == current_fp
                         ):
                             _S2_CACHE["built_at"] = time.monotonic()
+                            _S2_CACHE["last_refresh_error"] = None
                     return stale_snapshot
                 spawn_refresh = True
-            except Exception:
+            except Exception as exc:
                 with _S2_CACHE_LOCK:
                     if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
                         del _S2_CACHE["refreshing"][cache_key]
+                    if _S2_CACHE["generation"] == cached_gen and _S2_CACHE["key"] == cache_key:
+                        _S2_CACHE["last_refresh_error"] = f"{type(exc).__name__}: {exc}"
                 raise
             if spawn_refresh:
                 try:
@@ -2027,10 +2040,13 @@ def get_s2_snapshot():
                         name="s2-snapshot-refresh",
                     )
                     t.start()
-                except Exception:
+                except Exception as exc:
+                    LOGGER.exception("Failed to spawn s2_bundle refresh thread")
                     with _S2_CACHE_LOCK:
                         if _S2_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
                             del _S2_CACHE["refreshing"][cache_key]
+                        if _S2_CACHE["generation"] == cached_gen and _S2_CACHE["key"] == cache_key:
+                            _S2_CACHE["last_refresh_error"] = f"{type(exc).__name__}: {exc}"
         return stale_snapshot
 
     if not is_leader:
@@ -2056,12 +2072,18 @@ def get_s2_snapshot():
                 _S2_CACHE["content_hash"] = content_hash
                 _S2_CACHE["fingerprint"] = fingerprint
                 _S2_CACHE["usb_fresh_until"] = usb_fresh_until
+                _S2_CACHE["last_refresh_error"] = None
             if _S2_CACHE["inflight"].get(cache_key) is flight:
                 del _S2_CACHE["inflight"][cache_key]
         return result
     except BaseException as exc:
         flight["error"] = exc
         with _S2_CACHE_LOCK:
+            if (
+                _S2_CACHE["generation"] == flight["generation"]
+                and (RFDB, SENT, RING_DIR, USB_RING) == cache_key
+            ):
+                _S2_CACHE["last_refresh_error"] = f"{type(exc).__name__}: {exc}"
             if _S2_CACHE["inflight"].get(cache_key) is flight:
                 del _S2_CACHE["inflight"][cache_key]
         raise
@@ -3022,21 +3044,30 @@ class H(BaseHTTPRequestHandler):
         if not key:
             self._send_json_error(400, "key", key="err"); return
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        with contextlib.closing(s2_db()) as c:
-            if key.startswith("w:"):
-                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
-                if r:
-                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
-            out["hist"].reverse()
-            n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-            if n: out["note"] = n[0]
-            if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-            out["active_days_7d"] = len(days)
+        try:
+            with contextlib.closing(s2_db()) as c:
+                if key.startswith("w:"):
+                    r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                    if r:
+                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                    out["hist"].append([round(ts), v])
+                out["hist"].reverse()
+                n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                if n: out["note"] = n[0]
+                if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
+                days = set()
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
+                    days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                out["active_days_7d"] = len(days)
+        except sqlite3.OperationalError:
+            LOGGER.exception("SQLite operational error on %s", self.path)
+            self._send_json_error(503, "database unavailable")
+            return
+        except Exception:
+            LOGGER.exception("API error on %s", self.path)
+            self._send_json_error(500, "internal server error")
+            return
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -3048,22 +3079,40 @@ class H(BaseHTTPRequestHandler):
             mins = 40
         t0 = time.time() - mins * 60
         out = {}
-        with contextlib.closing(s2_db()) as c:
-            keys = [r[0] for r in c.execute(
-                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-            for k in keys:
-                out[k] = [[round(ts), v] for ts, v in c.execute(
-                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
+        try:
+            with contextlib.closing(s2_db()) as c:
+                keys = [r[0] for r in c.execute(
+                    "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
+                for k in keys:
+                    out[k] = [[round(ts), v] for ts, v in c.execute(
+                        "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
+        except sqlite3.OperationalError:
+            LOGGER.exception("SQLite operational error on %s", self.path)
+            self._send_json_error(503, "database unavailable")
+            return
+        except Exception:
+            LOGGER.exception("API error on %s", self.path)
+            self._send_json_error(500, "internal server error")
+            return
         self._send(200, json.dumps(out))
 
     def meta_api(self):
-        with contextlib.closing(s2_db()) as c:
-            watch = [r[0] for r in c.execute("SELECT key FROM watch")]
-            occ = {}
-            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
-                occ[b] = nn
-            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+        try:
+            with contextlib.closing(s2_db()) as c:
+                watch = [r[0] for r in c.execute("SELECT key FROM watch")]
+                occ = {}
+                for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+                    occ[b] = nn
+                pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
+                hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+        except sqlite3.OperationalError:
+            LOGGER.exception("SQLite operational error on %s", self.path)
+            self._send_json_error(503, "database unavailable")
+            return
+        except Exception:
+            LOGGER.exception("API error on %s", self.path)
+            self._send_json_error(500, "internal server error")
+            return
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
     def do_POST(self):

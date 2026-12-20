@@ -1916,6 +1916,8 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  for(i=0;i<vs.length;i++){if(vs[i].id==="v-"+v)vs[i].classList.add("on");else vs[i].classList.remove("on");}
  renderActiveView();
  if(v==="hud"&&!HUD_RAF)HUD_RAF=requestAnimationFrame(hudScopeLoop);
+ if(v!=="hud"&&typeof stopOpRigLoop==="function")stopOpRigLoop();
+ if(v==="hud"&&typeof startOpRigLoop==="function")startOpRigLoop();
  if(v==="fx"){if(_isStale("exports",60000))loadExports();drawFx2();drawVault();}
  if(v==="act"){drawACTLog();}
  if(v!=="field"&&typeof stopFieldLoop==="function")stopFieldLoop();
@@ -2797,7 +2799,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(c)c.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
  if(dt)dt.textContent=d.toDateString().toUpperCase();}
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
-document.addEventListener("visibilitychange",function(){if(document.hidden){saveCache(true);if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();renderActiveView();refreshStaleEndpoints(VIEW);if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
+document.addEventListener("visibilitychange",function(){if(document.hidden){saveCache(true);if(typeof stopFieldLoop==="function")stopFieldLoop();if(typeof stopOpRigLoop==="function")stopOpRigLoop();}else{tickClock();renderActiveView();refreshStaleEndpoints(VIEW);if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();if(VIEW==="hud"&&typeof startOpRigLoop==="function")startOpRigLoop();}});
 window.addEventListener("pagehide",function(){saveCache(true);});
 if(loadCache()){render();if(INS)narr();}
 renderActs();connect();
@@ -3776,9 +3778,24 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  };
 
  // Reactive 2D Canvas Operator Rig (ng13 - zero gradients, Chrome 56 safe)
+ var opRigRaf=0;
+ function stopOpRigLoop(){
+  if(opRigRaf){
+   if(typeof cancelAnimationFrame==="function")cancelAnimationFrame(opRigRaf);
+   opRigRaf=0;
+  }
+ }
+ function startOpRigLoop(){
+  if(VIEW==="hud"&&!document.hidden&&!opRigRaf){
+   opRigRaf=requestAnimationFrame(drawOpRig);
+  }
+ }
+ window.startOpRigLoop=startOpRigLoop;
+ window.stopOpRigLoop=stopOpRigLoop;
+
  function drawOpRig(){
-  requestAnimationFrame(drawOpRig);
-  if(VIEW!=="hud")return;
+  opRigRaf=0;
+  if(VIEW!=="hud"||document.hidden)return;
   var c=$("opCanvas");if(!c)return;
   var x=c.getContext("2d"),W=c.width,H=c.height;
   OP_STATE.frame++;
@@ -3859,8 +3876,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   x.moveTo(m,H-m-L);x.lineTo(m,H-m);x.lineTo(m+L,H-m);
   x.moveTo(W-m-L,H-m);x.lineTo(W-m,H-m);x.lineTo(W-m,H-m-L);
   x.stroke();
+  startOpRigLoop();
  }
- requestAnimationFrame(drawOpRig);
+ startOpRigLoop();
 })();
 
 </script>

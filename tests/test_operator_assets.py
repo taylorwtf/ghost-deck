@@ -733,6 +733,111 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(out["selectErrSfx"], "alert")
         self.assertEqual(out["cycleSentName"], "RECON01")
 
+    def test_draw_op_rig_pauses_off_hud_and_when_hidden(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        # Verify setView and visibilitychange wire startOpRigLoop / stopOpRigLoop
+        set_view_start = html.index("function setView(v){")
+        set_view_end = html.index("function connect(){", set_view_start)
+        set_view_src = html[set_view_start:set_view_end]
+        self.assertIn("stopOpRigLoop()", set_view_src)
+        self.assertIn("startOpRigLoop()", set_view_src)
+
+        vis_line = [ln for ln in html.splitlines() if 'addEventListener("visibilitychange"' in ln]
+        self.assertEqual(len(vis_line), 1)
+        self.assertIn("stopOpRigLoop()", vis_line[0])
+        self.assertIn("startOpRigLoop()", vis_line[0])
+
+        marker = "// ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO ================="
+        start = html.index(marker)
+        end = html.index("</script>", start)
+        iife_src = html[start:end]
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for drawOpRig lifecycle verification")
+
+        driver = (
+            "var window = {};\n"
+            "var VIEW = 'hud';\n"
+            "var HUD_CONS = [], HUD_HOVER = null, DRAWK = null, DW = null;\n"
+            "var nextRafId = 1, rafCalls = 0, cancelledIds = [], lastRafCb = null, clearCount = 0;\n"
+            "function requestAnimationFrame(cb){ rafCalls++; lastRafCb = cb; return nextRafId++; }\n"
+            "function cancelAnimationFrame(id){ cancelledIds.push(id); }\n"
+            "function toast(){}\n"
+            "function sfx(){}\n"
+            "function esc(s){ return String(s||''); }\n"
+            "function setFieldError(){}\n"
+            "function clearFieldError(){}\n"
+            "function Image(){ this.onload=null; this.onerror=null; this.src=''; }\n"
+            "var fakeCtx = {\n"
+            "  clearRect:function(){ clearCount++; }, strokeStyle:'', lineWidth:1, beginPath:function(){},\n"
+            "  moveTo:function(){}, lineTo:function(){}, stroke:function(){}, fillStyle:'', font:'',\n"
+            "  textAlign:'left', save:function(){}, restore:function(){}, fillRect:function(){},\n"
+            "  drawImage:function(){}, fillText:function(){}\n"
+            "};\n"
+            "var els = { opCanvas: { width:276, height:316, getContext:function(){ return fakeCtx; } } };\n"
+            "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+            "var document = { hidden: false, querySelectorAll: function(){ return []; } };\n"
+            "function fetch(){ return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({items:[]}); }}); }\n"
+            + iife_src
+            + "\n"
+            "var out = {};\n"
+            "out.initRafCalls = rafCalls;\n"
+            "// Calling startOpRigLoop again while already scheduled must not duplicate\n"
+            "window.startOpRigLoop();\n"
+            "out.afterDupStartRafCalls = rafCalls;\n"
+            "// Running one frame on HUD draws and schedules next frame\n"
+            "var cb = lastRafCb; cb();\n"
+            "out.hudClearCount = clearCount;\n"
+            "out.afterHudFrameRafCalls = rafCalls;\n"
+            "// Leaving HUD cancels pending rAF and prevents re-scheduling\n"
+            "VIEW = 'field';\n"
+            "window.stopOpRigLoop();\n"
+            "out.cancelledAfterLeaveHud = cancelledIds.slice();\n"
+            "var beforeOffHud = rafCalls;\n"
+            "window.startOpRigLoop();\n"
+            "cb();\n"
+            "out.offHudRafDelta = rafCalls - beforeOffHud;\n"
+            "out.offHudClearCount = clearCount;\n"
+            "// Returning to HUD while hidden must stay paused\n"
+            "VIEW = 'hud';\n"
+            "document.hidden = true;\n"
+            "var beforeHidden = rafCalls;\n"
+            "window.startOpRigLoop();\n"
+            "cb();\n"
+            "out.hiddenRafDelta = rafCalls - beforeHidden;\n"
+            "out.hiddenClearCount = clearCount;\n"
+            "// Becoming visible on HUD resumes the loop\n"
+            "document.hidden = false;\n"
+            "window.startOpRigLoop();\n"
+            "out.resumedRafDelta = rafCalls - beforeHidden;\n"
+            "lastRafCb();\n"
+            "out.resumedClearCount = clearCount;\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["initRafCalls"], 1)
+        self.assertEqual(out["afterDupStartRafCalls"], 1)
+        self.assertEqual(out["hudClearCount"], 1)
+        self.assertEqual(out["afterHudFrameRafCalls"], 2)
+        self.assertEqual(out["cancelledAfterLeaveHud"], [2])
+        self.assertEqual(out["offHudRafDelta"], 0)
+        self.assertEqual(out["offHudClearCount"], 1)
+        self.assertEqual(out["hiddenRafDelta"], 0)
+        self.assertEqual(out["hiddenClearCount"], 1)
+        self.assertEqual(out["resumedRafDelta"], 1)
+        self.assertEqual(out["resumedClearCount"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

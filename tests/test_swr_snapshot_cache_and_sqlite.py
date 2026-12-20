@@ -129,6 +129,7 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
             "RING_MANIFEST": deck_server.RING_MANIFEST,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "S2_CACHE_TTL": deck_server.S2_CACHE_TTL,
+            "S2_CACHE_MAX_STALE": deck_server.S2_CACHE_MAX_STALE,
             "s2_db": deck_server.s2_db,
             "wr_db": deck_server.wr_db,
             "s2_bundle": deck_server.s2_bundle,
@@ -479,6 +480,200 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_pres_sqlite_handlers_return_503_on_operational_error_and_500_on_unexpected_error(self):
+        orig_s2_db = deck_server.s2_db
+        opens = 0
+        closes = 0
+        exc_to_raise = [None]
+
+        class _ErrConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self._closed = False
+
+            def execute(self, *args, **kwargs):
+                if exc_to_raise[0] is not None:
+                    raise exc_to_raise[0]
+                return self._inner.execute(*args, **kwargs)
+
+            def close(self):
+                nonlocal closes
+                if not self._closed:
+                    self._closed = True
+                    closes += 1
+                return self._inner.close()
+
+        def tracked_s2_db():
+            nonlocal opens
+            opens += 1
+            return _ErrConn(orig_s2_db())
+
+        deck_server.s2_db = tracked_s2_db
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+
+        def http_get(path):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                body = err.read().decode("utf-8")
+                err.close()
+                return err.code, json.loads(body)
+
+        endpoints = [
+            "/api/contact?key=w:aa:bb:cc:dd:ee:01",
+            "/api/hists?mins=60",
+            "/api/meta",
+        ]
+
+        try:
+            # 1. sqlite3.OperationalError -> HTTP 503 structured JSON, no path leakage
+            exc_to_raise[0] = sqlite3.OperationalError("database is locked: /data/adb/rf.db")
+            for path in endpoints:
+                before_opens = opens
+                status, payload = http_get(path)
+                self.assertEqual(status, 503, f"Expected 503 on {path}, got {status}: {payload}")
+                self.assertEqual(payload, {"error": "database unavailable"})
+                self.assertNotIn("/data/adb/rf.db", json.dumps(payload))
+                self.assertGreater(opens, before_opens)
+                self.assertEqual(opens, closes, f"{path} leaked SQLite connection on 503")
+
+            # 2. Unexpected Exception -> HTTP 500 structured JSON, no internal leakage
+            exc_to_raise[0] = RuntimeError("unexpected failure at /internal/secret")
+            for path in endpoints:
+                before_opens = opens
+                status, payload = http_get(path)
+                self.assertEqual(status, 500, f"Expected 500 on {path}, got {status}: {payload}")
+                self.assertEqual(payload, {"error": "internal server error"})
+                self.assertNotIn("/internal/secret", json.dumps(payload))
+                self.assertGreater(opens, before_opens)
+                self.assertEqual(opens, closes, f"{path} leaked SQLite connection on 500")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_s2_cache_expires_after_max_stale_on_refresh_failure_and_recovers(self):
+        deck_server.S2_CACHE_TTL = 0.02
+        deck_server.S2_CACHE_MAX_STALE = 0.09
+        mode = {"fail": False, "seq": 0}
+        bg_failed = threading.Event()
+
+        def controlled_bundle():
+            if mode["fail"]:
+                bg_failed.set()
+                raise sqlite3.OperationalError("simulated s2 db lock")
+            mode["seq"] += 1
+            return {"ts": time.time(), "seq": mode["seq"]}
+
+        deck_server.s2_bundle = controlled_bundle
+
+        # Cold build succeeds with seq=1
+        p1, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p1)["seq"], 1)
+        self.assertIsNone(deck_server._S2_CACHE["last_refresh_error"])
+
+        # Mutate source input and make subsequent builds fail
+        mode["fail"] = True
+        time.sleep(0.03)
+        with open(os.path.join(self.sent_dir, "deck_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"lte": "DIAG_LIVE_VIA_USB", "wifi": "LIVE", "lte_cells": [], "rev": 2}, fh)
+
+        # Within S2_CACHE_MAX_STALE, serves stale seq=1 and kicks off failing background refresh
+        p_stale, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p_stale)["seq"], 1)
+        self.assertTrue(bg_failed.wait(timeout=1.0))
+
+        # Wait for background refresh error to be recorded
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and deck_server._S2_CACHE["last_refresh_error"] is None:
+            time.sleep(0.005)
+        self.assertIsNotNone(deck_server._S2_CACHE["last_refresh_error"])
+        self.assertIn("simulated s2 db lock", deck_server._S2_CACHE["last_refresh_error"])
+
+        # Once age exceeds S2_CACHE_MAX_STALE, must stop serving stale bytes and surface error
+        time.sleep(0.08)
+        with self.assertRaises(sqlite3.OperationalError):
+            deck_server.get_s2_snapshot()
+        self.assertIsNotNone(deck_server._S2_CACHE["last_refresh_error"])
+
+        # Once backend recovers, foreground rebuild succeeds and clears last_refresh_error
+        mode["fail"] = False
+        p2, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p2)["seq"], 2)
+        self.assertIsNone(deck_server._S2_CACHE["last_refresh_error"])
+
+    def test_heartbeat_loop_closes_socket_on_connect_error_and_success(self):
+        import socket as socket_mod
+        from unittest import mock
+
+        class _StopLoop(BaseException):
+            pass
+
+        created = []
+        connect_behaviors = iter([
+            OSError("connection refused"),
+            socket_mod.timeout("timed out"),
+            None,
+        ])
+        observed_states = []
+
+        class _FakeSocket:
+            def __init__(self):
+                self.timeout = None
+                self.closed = False
+                self.connected_to = None
+                created.append(self)
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def connect(self, target):
+                self.connected_to = target
+                outcome = next(connect_behaviors)
+                if outcome is not None:
+                    raise outcome
+
+            def close(self):
+                self.closed = True
+
+        def fake_sleep(_secs):
+            with deck_server.LOCK:
+                observed_states.append((deck_server.STATE.get("hb_ok"), deck_server.STATE.get("hb_ms")))
+            if len(observed_states) >= 3:
+                raise _StopLoop()
+
+        orig_hb_ok = deck_server.STATE.get("hb_ok")
+        orig_hb_ms = deck_server.STATE.get("hb_ms")
+        try:
+            with mock.patch("socket.socket", side_effect=_FakeSocket), mock.patch.object(
+                deck_server.time, "sleep", side_effect=fake_sleep
+            ):
+                with self.assertRaises(_StopLoop):
+                    deck_server.heartbeat_loop()
+        finally:
+            with deck_server.LOCK:
+                deck_server.STATE["hb_ok"] = orig_hb_ok
+                deck_server.STATE["hb_ms"] = orig_hb_ms
+
+        self.assertEqual(len(created), 3)
+        for idx, sock in enumerate(created):
+            self.assertEqual(sock.timeout, 2)
+            self.assertTrue(sock.closed, f"Socket #{idx} leaked (not closed)")
+
+        self.assertEqual(observed_states[0], (False, None))
+        self.assertEqual(observed_states[1], (False, None))
+        self.assertTrue(observed_states[2][0])
+        self.assertIsInstance(observed_states[2][1], float)
+        self.assertGreaterEqual(observed_states[2][1], 0.0)
 
 
 if __name__ == "__main__":
