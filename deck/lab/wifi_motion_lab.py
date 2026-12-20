@@ -94,9 +94,13 @@ DEFAULT_MIN_STD_DBM = 0.5
 DEFAULT_MAX_EVENTS_BYTES = 5 * 1024 * 1024  # 5 MiB total cap
 DEFAULT_BACKUP_COUNT = 1
 DEFAULT_SCAN_INTERVAL_S = 5.0
+DEFAULT_SCAN_SETTLE_S = 1.5
 DEFAULT_AMBIENT_TOP_K = 5
 DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
+DEFAULT_AMBIENT_SCORE_MODE = "max"
+DEFAULT_AMBIENT_TOP_M = 2
+AMBIENT_SCORE_MODES = ("max", "top_m", "mean")
 MIN_AMBIENT_BSSIDS = 2
 
 MIN_VALID_RSSI_DBM = -120.0
@@ -465,9 +469,48 @@ class WpaSignalClient:
         return parse_scan_results(raw), None
 
 
+def _scan_snapshot_signature(
+    rows: Sequence[Dict[str, Any]],
+) -> Tuple[Tuple[str, int, float], ...]:
+    """Deterministic fingerprint of parsed SCAN_RESULTS for duplicate-cache detection."""
+    return tuple(
+        sorted(
+            (
+                str(r.get("bssid", "")).lower(),
+                int(r.get("freq", 0) or 0),
+                float(r.get("rssi_dbm", 0.0)),
+            )
+            for r in rows
+            if isinstance(r, dict) and r.get("bssid") and is_valid_rssi(r.get("rssi_dbm"))
+        )
+    )
+
+
+def _aggregate_perturbation(
+    values: Sequence[float],
+    mode: str = DEFAULT_AMBIENT_SCORE_MODE,
+    top_m: int = DEFAULT_AMBIENT_TOP_M,
+) -> float:
+    """Aggregate per-BSSID perturbation metrics using max, rank-weighted top-M, or mean."""
+    if not values:
+        return 0.0
+    sorted_vals = sorted(float(v) for v in values)
+    sorted_vals.reverse()
+    if mode == "max":
+        return sorted_vals[0]
+    if mode == "top_m":
+        k = max(1, min(int(top_m), len(sorted_vals)))
+        selected = sorted_vals[:k]
+        weights = [float(k - i) for i in range(k)]
+        return sum(v * w for v, w in zip(selected, weights)) / sum(weights)
+    if mode == "mean":
+        return sum(sorted_vals) / len(sorted_vals)
+    raise ValueError(f"Unsupported ambient_score_mode: {mode!r}")
+
+
 class RssiSampler:
     """Polls SIGNAL_POLL + STATUS first, falls back to /proc/net/wireless,
-    and optionally polls bounded SCAN_RESULTS when unassociated.
+    and optionally polls bounded two-phase SCAN -> SCAN_RESULTS when unassociated.
     """
 
     def __init__(
@@ -477,53 +520,147 @@ class RssiSampler:
         iface: str = DEFAULT_IFACE,
         unassociated_scan_mode: bool = False,
         scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S,
+        scan_settle_s: float = DEFAULT_SCAN_SETTLE_S,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         if scan_interval_s <= 0:
             raise ValueError("scan_interval_s must be > 0")
+        if scan_settle_s < 0:
+            raise ValueError("scan_settle_s must be >= 0")
         self.wpa_client = wpa_client if wpa_client is not None else WpaSignalClient()
         self.proc_wireless_path = proc_wireless_path
         self.iface = iface
         self.unassociated_scan_mode = bool(unassociated_scan_mode)
         self.scan_interval_s = float(scan_interval_s)
+        self.scan_settle_s = float(scan_settle_s)
         self._monotonic = monotonic_fn
         self._last_scan_mono: Optional[float] = None
+        self._scan_pending: bool = False
+        self._scan_triggered_mono: Optional[float] = None
         self._last_ambient_rows: Optional[List[Dict[str, Any]]] = None
+        self._last_scan_signature: Optional[Tuple[Tuple[str, int, float], ...]] = None
+        self._last_scan_degraded_reason: Optional[str] = None
+
+    def _reset_unassociated_scan_state(self) -> None:
+        self._scan_pending = False
+        self._scan_triggered_mono = None
+        self._last_ambient_rows = None
+        self._last_scan_signature = None
+        self._last_scan_degraded_reason = None
 
     def close(self) -> None:
         if self.wpa_client is not None:
             self.wpa_client.close()
+
+    def _read_settled_scan_results(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        assert self.wpa_client is not None
+        self._scan_pending = False
+        self._scan_triggered_mono = None
+        rows, res_err = self.wpa_client.query_scan_results()
+        if res_err is not None or rows is None:
+            err_code = res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
+            if err_code in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+                self._last_scan_degraded_reason = err_code
+                return None, err_code
+            self._last_scan_degraded_reason = err_code
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "ambient_bssids": list(self._last_ambient_rows) if self._last_ambient_rows is not None else [],
+                "scan_fresh": False,
+                "roam_guard_active": False,
+                "degraded_reason": err_code,
+            }, None
+
+        sig = _scan_snapshot_signature(rows)
+        if sig and self._last_scan_signature is not None and sig == self._last_scan_signature:
+            self._last_scan_degraded_reason = "SCAN_RESULTS_UNCHANGED"
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "ambient_bssids": list(rows),
+                "scan_fresh": False,
+                "roam_guard_active": False,
+                "degraded_reason": "SCAN_RESULTS_UNCHANGED",
+            }, None
+
+        self._last_scan_signature = sig if sig else None
+        self._last_ambient_rows = rows
+        self._last_scan_degraded_reason = None
+        return {
+            "source": "scan_results",
+            "sensing_mode": "unassociated_scan",
+            "ambient_bssids": rows,
+            "scan_fresh": True,
+            "roam_guard_active": False,
+            "degraded_reason": None,
+        }, None
 
     def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.wpa_client is None:
             return None, "WPA_SOCKET_MOUNT_MISSING"
 
         now = self._monotonic()
+
+        # Phase 2: If a SCAN was triggered, wait until scan_settle_s elapses before reading SCAN_RESULTS
+        if self._scan_pending:
+            elapsed = now - (self._scan_triggered_mono if self._scan_triggered_mono is not None else now)
+            if elapsed < self.scan_settle_s:
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "ambient_bssids": list(self._last_ambient_rows) if self._last_ambient_rows is not None else [],
+                    "scan_fresh": False,
+                    "scan_pending": True,
+                    "roam_guard_active": False,
+                    "degraded_reason": self._last_scan_degraded_reason,
+                }, None
+            return self._read_settled_scan_results()
+
+        # Phase 1: Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         due = self._last_scan_mono is None or (now - self._last_scan_mono) >= self.scan_interval_s
-        if not due and self._last_ambient_rows is not None:
+        if not due:
             return {
                 "source": "scan_results",
                 "sensing_mode": "unassociated_scan",
-                "ambient_bssids": list(self._last_ambient_rows),
+                "ambient_bssids": list(self._last_ambient_rows) if self._last_ambient_rows is not None else [],
                 "scan_fresh": False,
+                "roam_guard_active": False,
+                "degraded_reason": self._last_scan_degraded_reason,
             }, None
 
         self._last_scan_mono = now
-        # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
-        _ok, scan_err = self.wpa_client.trigger_scan()
+        ok, scan_err = self.wpa_client.trigger_scan()
         if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            self._last_scan_degraded_reason = scan_err
             return None, scan_err
 
-        rows, res_err = self.wpa_client.query_scan_results()
-        if res_err is not None or rows is None:
-            return None, res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
+        if not ok:
+            degraded = scan_err or "WPA_SCAN_FAIL"
+            self._last_scan_degraded_reason = degraded
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "ambient_bssids": list(self._last_ambient_rows) if self._last_ambient_rows is not None else [],
+                "scan_fresh": False,
+                "roam_guard_active": False,
+                "degraded_reason": degraded,
+            }, None
 
-        self._last_ambient_rows = rows
+        self._last_scan_degraded_reason = None
+        self._scan_pending = True
+        self._scan_triggered_mono = now
+        if self.scan_settle_s <= 0.0:
+            return self._read_settled_scan_results()
+
         return {
             "source": "scan_results",
             "sensing_mode": "unassociated_scan",
-            "ambient_bssids": rows,
-            "scan_fresh": True,
+            "ambient_bssids": list(self._last_ambient_rows) if self._last_ambient_rows is not None else [],
+            "scan_fresh": False,
+            "scan_pending": True,
+            "roam_guard_active": False,
+            "degraded_reason": None,
         }, None
 
     def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -531,6 +668,7 @@ class RssiSampler:
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
+                self._reset_unassociated_scan_state()
                 reading["sensing_mode"] = "associated"
                 has_bssid = bool(reading.get("bssid"))
                 reading["roam_guard_active"] = has_bssid
@@ -539,6 +677,7 @@ class RssiSampler:
 
         proc_reading, proc_reason = read_proc_wireless(self.proc_wireless_path, self.iface)
         if proc_reading is not None:
+            self._reset_unassociated_scan_state()
             proc_reading["sensing_mode"] = "associated"
             proc_reading["roam_guard_active"] = False
             proc_reading["degraded_reason"] = wpa_reason or "PROC_WIRELESS_FALLBACK"
@@ -570,6 +709,8 @@ class DetectorConfig:
     ambient_top_k: int = DEFAULT_AMBIENT_TOP_K
     ambient_warmup_samples: int = DEFAULT_AMBIENT_WARMUP_SAMPLES
     ambient_short_window_s: float = DEFAULT_AMBIENT_SHORT_WINDOW_S
+    ambient_score_mode: str = DEFAULT_AMBIENT_SCORE_MODE
+    ambient_top_m: int = DEFAULT_AMBIENT_TOP_M
 
 
 class MotionDetector:
@@ -585,6 +726,12 @@ class MotionDetector:
 
     def __init__(self, config: Optional[DetectorConfig] = None) -> None:
         self.cfg = config or DetectorConfig()
+        if self.cfg.ambient_score_mode not in AMBIENT_SCORE_MODES:
+            raise ValueError(
+                f"ambient_score_mode must be one of {AMBIENT_SCORE_MODES}, got {self.cfg.ambient_score_mode!r}"
+            )
+        if int(self.cfg.ambient_top_m) < 1:
+            raise ValueError("ambient_top_m must be >= 1")
         self._window: Deque[Tuple[float, float]] = collections.deque()
         self._ewma: Optional[float] = None
         self._link_status: str = "STANDBY"
@@ -635,7 +782,54 @@ class MotionDetector:
             if isinstance(bssid, str) and bssid and is_valid_rssi(rssi_val):
                 valid_entries.append({"bssid": bssid.lower(), "rssi_dbm": float(rssi_val)})
 
+        degraded_reason = reading.get("degraded_reason")
         ambient_count = len(valid_entries)
+
+        # Never push non-fresh/failed/pending/duplicate snapshots into _ambient_windows
+        if reading.get("scan_fresh") is False:
+            if self._last_ambient_result is not None:
+                held = dict(self._last_ambient_result)
+                held["prev_state"] = prev_state
+                held["state_changed"] = False
+                held["ambient_bssid_count"] = ambient_count if ambient_count > 0 else held.get("ambient_bssid_count", 0)
+                held["roam_guard_active"] = False
+                held["degraded_reason"] = degraded_reason
+                return held
+            self._link_status = "STANDBY"
+            self._state = "STANDBY"
+            self._reason = (
+                degraded_reason
+                or ("SCAN_PENDING" if reading.get("scan_pending") else "WARMUP")
+            )
+            return {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "bssid": None,
+                "roam_count": self.roam_count,
+                "roam_guard_active": False,
+                "degraded_reason": degraded_reason,
+                "ambient_bssid_count": ambient_count,
+                "ambient_score_mode": self.cfg.ambient_score_mode,
+                "top_perturbed_bssid": None,
+                "top_perturbed_variance": None,
+                "top_perturbed_z_score": None,
+                "ambient_bssid_metrics": [],
+                "rssi_dbm": None,
+                "ewma_dbm": None,
+                "variance": None,
+                "std_dbm": None,
+                "z_score": None,
+                "window_samples": 0,
+                "short_window_samples": 0,
+                "warmup_complete": False,
+                "reconnect_count": self._reconnect_count,
+            }
+
         if ambient_count < MIN_AMBIENT_BSSIDS:
             self.reset_ambient_windows()
             self._link_status = "STANDBY"
@@ -651,7 +845,14 @@ class MotionDetector:
                 "sensing_mode": "unassociated_scan",
                 "bssid": None,
                 "roam_count": self.roam_count,
+                "roam_guard_active": False,
+                "degraded_reason": degraded_reason,
                 "ambient_bssid_count": ambient_count,
+                "ambient_score_mode": self.cfg.ambient_score_mode,
+                "top_perturbed_bssid": None,
+                "top_perturbed_variance": None,
+                "top_perturbed_z_score": None,
+                "ambient_bssid_metrics": [],
                 "rssi_dbm": None,
                 "ewma_dbm": None,
                 "variance": None,
@@ -662,14 +863,6 @@ class MotionDetector:
                 "warmup_complete": False,
                 "reconnect_count": self._reconnect_count,
             }
-
-        # Between bounded scan intervals, hold prior ambient classification without duplicating samples
-        if reading.get("scan_fresh") is False and self._last_ambient_result is not None:
-            held = dict(self._last_ambient_result)
-            held["prev_state"] = prev_state
-            held["state_changed"] = False
-            held["ambient_bssid_count"] = ambient_count
-            return held
 
         reconnected = prev_link == "STANDBY"
         if reconnected:
@@ -712,8 +905,7 @@ class MotionDetector:
         short_cutoff = mono_ts - short_win_s
         min_samples = max(2, int(self.cfg.ambient_warmup_samples))
 
-        per_bssid_vars: List[float] = []
-        per_bssid_abs_z: List[float] = []
+        bssid_metrics_raw: List[Dict[str, Any]] = []
         total_full_samples = 0
         total_short_samples = 0
 
@@ -739,14 +931,27 @@ class MotionDetector:
             if ref_ewma is None:
                 ref_ewma = self._ambient_ewmas[bssid]
             z_val = (rssi - ref_ewma) / b_std
-            per_bssid_vars.append(s_var)
-            per_bssid_abs_z.append(abs(z_val))
+            bssid_metrics_raw.append(
+                {
+                    "bssid": bssid,
+                    "rssi_dbm": round(rssi, 3),
+                    "ewma_dbm": round(self._ambient_ewmas[bssid], 3),
+                    "variance": round(s_var, 4),
+                    "std_dbm": round(math.sqrt(s_var), 4),
+                    "z_score": round(z_val, 4),
+                    "window_samples": len(full_vals),
+                    "short_window_samples": len(short_vals),
+                    "_var": s_var,
+                    "_abs_z": abs(z_val),
+                    "_rssi": rssi,
+                }
+            )
 
         strongest = top_k[0]
         strongest_rssi = strongest["rssi_dbm"]
         strongest_ewma = self._ambient_ewmas[strongest["bssid"]]
 
-        if len(per_bssid_vars) < MIN_AMBIENT_BSSIDS:
+        if len(bssid_metrics_raw) < MIN_AMBIENT_BSSIDS:
             self._state = "STANDBY"
             self._reason = "WARMUP"
             out: Dict[str, Any] = {
@@ -759,7 +964,14 @@ class MotionDetector:
                 "sensing_mode": "unassociated_scan",
                 "bssid": None,
                 "roam_count": self.roam_count,
+                "roam_guard_active": False,
+                "degraded_reason": degraded_reason,
                 "ambient_bssid_count": ambient_count,
+                "ambient_score_mode": self.cfg.ambient_score_mode,
+                "top_perturbed_bssid": None,
+                "top_perturbed_variance": None,
+                "top_perturbed_z_score": None,
+                "ambient_bssid_metrics": [],
                 "rssi_dbm": round(strongest_rssi, 3),
                 "ewma_dbm": round(strongest_ewma, 3),
                 "variance": None,
@@ -773,9 +985,36 @@ class MotionDetector:
             self._last_ambient_result = dict(out)
             return out
 
-        agg_var = sum(per_bssid_vars) / len(per_bssid_vars)
+        bssid_metrics_raw.sort(
+            key=lambda m: (m["_var"], m["_abs_z"], m["_rssi"]),
+            reverse=True,
+        )
+        top_perturbed = bssid_metrics_raw[0]
+        ambient_bssid_metrics = [
+            {
+                "bssid": m["bssid"],
+                "rssi_dbm": m["rssi_dbm"],
+                "ewma_dbm": m["ewma_dbm"],
+                "variance": m["variance"],
+                "std_dbm": m["std_dbm"],
+                "z_score": m["z_score"],
+                "window_samples": m["window_samples"],
+                "short_window_samples": m["short_window_samples"],
+            }
+            for m in bssid_metrics_raw
+        ]
+
+        agg_var = _aggregate_perturbation(
+            [m["_var"] for m in bssid_metrics_raw],
+            mode=self.cfg.ambient_score_mode,
+            top_m=self.cfg.ambient_top_m,
+        )
         agg_std = math.sqrt(agg_var)
-        agg_z = sum(per_bssid_abs_z) / len(per_bssid_abs_z)
+        agg_z = _aggregate_perturbation(
+            [m["_abs_z"] for m in bssid_metrics_raw],
+            mode=self.cfg.ambient_score_mode,
+            top_m=self.cfg.ambient_top_m,
+        )
 
         enter_motion = (
             agg_var >= self.cfg.variance_threshold
@@ -809,7 +1048,14 @@ class MotionDetector:
             "sensing_mode": "unassociated_scan",
             "bssid": None,
             "roam_count": self.roam_count,
+            "roam_guard_active": False,
+            "degraded_reason": degraded_reason,
             "ambient_bssid_count": ambient_count,
+            "ambient_score_mode": self.cfg.ambient_score_mode,
+            "top_perturbed_bssid": top_perturbed["bssid"],
+            "top_perturbed_variance": top_perturbed["variance"],
+            "top_perturbed_z_score": top_perturbed["z_score"],
+            "ambient_bssid_metrics": ambient_bssid_metrics,
             "rssi_dbm": round(strongest_rssi, 3),
             "ewma_dbm": round(strongest_ewma, 3),
             "variance": round(agg_var, 4),
@@ -1149,6 +1395,11 @@ def build_summary(
         "roam_guard_active": state.get("roam_guard_active", False),
         "degraded_reason": state.get("degraded_reason"),
         "ambient_bssid_count": state.get("ambient_bssid_count", 0),
+        "ambient_score_mode": state.get("ambient_score_mode"),
+        "top_perturbed_bssid": state.get("top_perturbed_bssid"),
+        "top_perturbed_variance": state.get("top_perturbed_variance"),
+        "top_perturbed_z_score": state.get("top_perturbed_z_score"),
+        "ambient_bssid_metrics": state.get("ambient_bssid_metrics", []),
         "ts": state.get("ts"),
         "age_s": age_s,
         "stale": stale,
@@ -1294,53 +1545,71 @@ class WifiMotionLabDaemon:
                 "z_threshold": self.detector.cfg.z_threshold,
             },
         }
-        for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
+        for extra in (
+            "link_speed_mbps",
+            "noise_dbm",
+            "frequency_mhz",
+            "link_quality",
+            "interface",
+            "wpa_state",
+            "ambient_score_mode",
+            "top_perturbed_bssid",
+            "top_perturbed_variance",
+            "top_perturbed_z_score",
+            "ambient_bssid_metrics",
+        ):
             if extra in res:
                 state_doc[extra] = res[extra]
 
         atomic_write_json(self.state_path, state_doc)
 
         if res["state_changed"]:
-            self.events_writer.append(
-                {
-                    "event": "state_transition",
-                    "ts": ts_iso,
-                    "ts_epoch": state_doc["ts_epoch"],
-                    "prev_state": res["prev_state"],
-                    "state": res["state"],
-                    "link_status": res["link_status"],
-                    "reason": res["reason"],
-                    "source": res["source"],
-                    "sensing_mode": res["sensing_mode"],
-                    "bssid": res["bssid"],
-                    "roam_count": res["roam_count"],
-                    "ambient_bssid_count": res["ambient_bssid_count"],
-                    "rssi_dbm": res["rssi_dbm"],
-                    "ewma_dbm": res["ewma_dbm"],
-                    "variance": res["variance"],
-                    "z_score": res["z_score"],
-                }
-            )
+            ev_rec: Dict[str, Any] = {
+                "event": "state_transition",
+                "ts": ts_iso,
+                "ts_epoch": state_doc["ts_epoch"],
+                "prev_state": res["prev_state"],
+                "state": res["state"],
+                "link_status": res["link_status"],
+                "reason": res["reason"],
+                "source": res["source"],
+                "sensing_mode": res["sensing_mode"],
+                "bssid": res["bssid"],
+                "roam_count": res["roam_count"],
+                "ambient_bssid_count": res["ambient_bssid_count"],
+                "rssi_dbm": res["rssi_dbm"],
+                "ewma_dbm": res["ewma_dbm"],
+                "variance": res["variance"],
+                "z_score": res["z_score"],
+            }
+            if res.get("top_perturbed_bssid") is not None:
+                ev_rec["top_perturbed_bssid"] = res["top_perturbed_bssid"]
+            if res.get("degraded_reason") is not None:
+                ev_rec["degraded_reason"] = res["degraded_reason"]
+            self.events_writer.append(ev_rec)
         elif self.log_samples:
-            self.events_writer.append(
-                {
-                    "event": "sample",
-                    "ts": ts_iso,
-                    "ts_epoch": state_doc["ts_epoch"],
-                    "state": res["state"],
-                    "link_status": res["link_status"],
-                    "reason": res["reason"],
-                    "source": res["source"],
-                    "sensing_mode": res["sensing_mode"],
-                    "bssid": res["bssid"],
-                    "roam_count": res["roam_count"],
-                    "ambient_bssid_count": res["ambient_bssid_count"],
-                    "rssi_dbm": res["rssi_dbm"],
-                    "ewma_dbm": res["ewma_dbm"],
-                    "variance": res["variance"],
-                    "z_score": res["z_score"],
-                }
-            )
+            ev_rec = {
+                "event": "sample",
+                "ts": ts_iso,
+                "ts_epoch": state_doc["ts_epoch"],
+                "state": res["state"],
+                "link_status": res["link_status"],
+                "reason": res["reason"],
+                "source": res["source"],
+                "sensing_mode": res["sensing_mode"],
+                "bssid": res["bssid"],
+                "roam_count": res["roam_count"],
+                "ambient_bssid_count": res["ambient_bssid_count"],
+                "rssi_dbm": res["rssi_dbm"],
+                "ewma_dbm": res["ewma_dbm"],
+                "variance": res["variance"],
+                "z_score": res["z_score"],
+            }
+            if res.get("top_perturbed_bssid") is not None:
+                ev_rec["top_perturbed_bssid"] = res["top_perturbed_bssid"]
+            if res.get("degraded_reason") is not None:
+                ev_rec["degraded_reason"] = res["degraded_reason"]
+            self.events_writer.append(ev_rec)
 
         return state_doc
 
@@ -1411,6 +1680,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SCAN_INTERVAL_S,
         help="Minimum interval in seconds between active SCAN triggers in unassociated mode (default: 5.0)",
     )
+    p.add_argument(
+        "--scan-settle-s",
+        type=float,
+        default=DEFAULT_SCAN_SETTLE_S,
+        help="Delay in seconds between SCAN trigger and SCAN_RESULTS read in unassociated mode (default: 1.5)",
+    )
+    p.add_argument(
+        "--ambient-score-mode",
+        choices=AMBIENT_SCORE_MODES,
+        default=DEFAULT_AMBIENT_SCORE_MODE,
+        help="Ambient multi-BSSID perturbation aggregation mode: max, top_m, or mean (default: max)",
+    )
+    p.add_argument(
+        "--ambient-top-m",
+        type=int,
+        default=DEFAULT_AMBIENT_TOP_M,
+        help="Number of top perturbed BSSIDs to rank-weight when --ambient-score-mode=top_m (default: 2)",
+    )
     p.add_argument("--duration-s", type=float, default=None, help="Optional max runtime in seconds (for soak tests)")
     p.add_argument("--max-samples", type=int, default=None, help="Optional max poll iterations")
     p.add_argument("--summary", action="store_true", help="Read-only CLI summary mode (inspect state without running daemon)")
@@ -1459,6 +1746,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         warmup_samples=args.warmup_samples,
         variance_threshold=args.variance_threshold,
         z_threshold=args.z_threshold,
+        ambient_score_mode=args.ambient_score_mode,
+        ambient_top_m=args.ambient_top_m,
     )
     wpa_client = WpaSignalClient(sock_path=args.sock)
     sampler = RssiSampler(
@@ -1467,6 +1756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         iface=args.iface,
         unassociated_scan_mode=args.unassociated_scan_mode,
         scan_interval_s=args.scan_interval_s,
+        scan_settle_s=args.scan_settle_s,
     )
     detector = MotionDetector(cfg)
     writer = RotatingJsonlWriter(
