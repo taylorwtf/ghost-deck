@@ -8,6 +8,7 @@ Secondary trigger: fingerprint node (/dev/input/event2, gf3206); any event
 On release: finalize the tinycap wav, append a talk.jsonl line and an
   alerts.jsonl line. Single instance via flock.
 """
+import errno
 import os
 import sys
 import struct
@@ -16,6 +17,11 @@ import json
 import fcntl
 import subprocess
 import signal
+
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
 
 LOCK = "/root/deck/talk_ptt.lock"
 ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
@@ -72,23 +78,13 @@ def _release_alsa_lock():
 def _acquire_alsa_lock():
     global alsa_lock_fh
     _release_alsa_lock()
-    lock_dir = os.path.dirname(ALSA_LOCK)
-    if lock_dir:
-        os.makedirs(lock_dir, exist_ok=True)
-    fh = open(ALSA_LOCK, "a+")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        fh.seek(0)
-        fh.truncate()
-        fh.write("talk_ptt:%d\n" % os.getpid())
-        fh.flush()
-    except Exception:
-        try:
-            fh.close()
-        except OSError:
-            pass
-        raise
-    alsa_lock_fh = fh
+    alsa_lock_fh = safe_io.open_nofollow_lock(
+        ALSA_LOCK,
+        mode=0o600,
+        create_parent=True,
+        blocking=True,
+        pid_text="talk_ptt:%d\n" % os.getpid(),
+    )
 
 
 def stop_rec(now, why):
@@ -109,11 +105,11 @@ def stop_rec(now, why):
                 pass
         dur = round(now - rec_start, 2) if rec_start else 0
         size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
-        with open(TALK_JSONL, "a") as f:
+        with safe_io.open_nofollow_append(TALK_JSONL) as f:
             f.write(json.dumps({"ts": rec_start, "ts_end": now, "type": "talk",
                                 "dur": dur, "events": n_events, "wav": rec_path,
                                 "wav_bytes": size, "why": why}) + "\n")
-        with open(ALERTS, "a") as f:
+        with safe_io.open_nofollow_append(ALERTS) as f:
             f.write(json.dumps({"ts": now, "type": "talk",
                                 "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
                                 % (why, dur, rec_path, size)}) + "\n")
@@ -126,16 +122,40 @@ def stop_rec(now, why):
         _release_alsa_lock()
 
 
+def _prepare_wav_path(now):
+    if os.path.islink(TALK_DIR):
+        raise OSError(errno.ELOOP, "Refusing symlink TALK_DIR", TALK_DIR)
+    os.makedirs(TALK_DIR, exist_ok=True)
+    ts = int(now)
+    base_path = os.path.join(TALK_DIR, "talk_%d.wav" % ts)
+    try:
+        return safe_io.create_nofollow_excl_file(base_path, mode=0o644)
+    except FileExistsError:
+        for idx in range(1, 100):
+            cand = os.path.join(TALK_DIR, "talk_%d_%d.wav" % (ts, idx))
+            try:
+                return safe_io.create_nofollow_excl_file(cand, mode=0o644)
+            except FileExistsError:
+                continue
+        raise
+
+
 def start_rec(now):
     global rec_proc, rec_start, rec_path, n_events, active
-    os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
-    rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
+    created_path = None
     try:
+        rec_path = _prepare_wav_path(now)
+        created_path = rec_path
         rec_proc = subprocess.Popen(
             [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
+        if created_path is not None:
+            try:
+                os.unlink(created_path)
+            except OSError:
+                pass
         rec_proc = None
         rec_start = None
         rec_path = None
@@ -161,15 +181,18 @@ def check_timeouts(now=None):
 
 def main():
     global n_events, cur_slot, touch_last
+    if os.path.islink(TALK_DIR):
+        print("[talk_ptt] refusing symlink TALK_DIR %s" % TALK_DIR, file=sys.stderr, flush=True)
+        sys.exit(1)
     os.makedirs(TALK_DIR, exist_ok=True)
 
-    lock = open(LOCK, "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        lock = safe_io.open_nofollow_lock(LOCK, mode=0o600, create_parent=True)
+    except OSError as e:
+        print("[talk_ptt] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock is None:
         sys.exit(0)
-    lock.write(str(os.getpid()))
-    lock.flush()
 
     nodes = {}
     for path in ("/dev/input/event1", "/dev/input/event2"):
@@ -178,9 +201,13 @@ def main():
         except OSError:
             pass
 
-    with open(TALK_JSONL, "a") as f:
-        f.write(json.dumps({"ts": time.time(), "type": "init",
-                            "nodes": list(nodes), "gap": GAP}) + "\n")
+    try:
+        with safe_io.open_nofollow_append(TALK_JSONL) as f:
+            f.write(json.dumps({"ts": time.time(), "type": "init",
+                                "nodes": list(nodes), "gap": GAP}) + "\n")
+    except OSError as e:
+        print("[talk_ptt] failed to open %s: %s" % (TALK_JSONL, e), file=sys.stderr, flush=True)
+        sys.exit(1)
 
     while True:
         now = time.time()

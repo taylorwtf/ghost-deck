@@ -1,11 +1,22 @@
 """Atomic JSON state snapshots, rotating JSONL logging, and flock single-instance guards."""
 from __future__ import annotations
 
-import json
+import errno
+import fcntl
 import os
+import stat
 import sys
-import tempfile
-from typing import Any, Optional
+from typing import Any, IO, Optional
+
+try:
+    from deck import safe_io
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    import safe_io
 
 try:
     from deck.lab.runtime import (
@@ -37,39 +48,76 @@ class LockBusyError(LockContentionError):
 class SingleInstanceLock(LabInstanceLock):
     """Non-blocking flock-based single-instance guard."""
 
+    def __init__(self, lock_path: str) -> None:
+        super().__init__(lock_path)
+        self._fh: Optional[IO[str]] = None
+
     def acquire(self) -> None:  # type: ignore[override]
-        res = self.try_acquire()
-        if not res.acquired:
+        fh = safe_io.open_nofollow_lock(
+            self.lock_path,
+            mode=0o600,
+            create_parent=True,
+            blocking=False,
+            pid_text=f"{os.getpid()}\n",
+        )
+        if fh is None:
             raise LockBusyError(
-                res.lock_path,
-                owner_pid=res.owner_pid,
-                reason=res.reason,
-                message=f"Lock already held: {res.lock_path}",
+                self.lock_path,
+                message=f"Lock already held: {self.lock_path}",
             )
+        self._fh = fh
+        self._fd = fh.fileno()
+
+    def release(self) -> None:
+        fh = self._fh
+        if fh is None:
+            super().release()
+            return
+        self._fh = None
+        self._fd = None
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def is_lock_held(lock_path: str) -> bool:
+    """Return True if another process currently holds an flock on lock_path."""
+    if not os.path.lexists(lock_path):
+        return False
+    fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", lock_path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
     """Atomically write JSON to path via a sibling temp file + fsync + os.replace."""
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        prefix=".tmp_sensor_state_", suffix=".json", dir=parent
+    safe_io.atomic_write_json_safe(
+        path,
+        payload,
+        indent=2,
+        sort_keys=True,
+        trailing_newline=True,
+        prefix=".tmp_sensor_state_",
+        suffix=".json",
+        create_parent=True,
     )
-    try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, abs_path)
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
 
 
 def append_jsonl(

@@ -6,6 +6,11 @@ import json
 import os
 import threading
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 
 def atomic_write_json(path, data, **dump_kwargs):
     """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
@@ -86,10 +91,13 @@ class RotatingJsonlWriter:
 
     def _ensure_open(self):
         if self._fh is None or self._fh.closed:
-            parent = os.path.dirname(os.path.abspath(self.path))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            self._fh = open(self.path, "a", encoding="utf-8")
+            self._fh = safe_io.open_nofollow_append(
+                self.path, encoding="utf-8", create_parent=True
+            )
+
+    def open(self):
+        self._ensure_open()
+        return self
 
     def _current_size(self):
         if self._fh is not None and not self._fh.closed:

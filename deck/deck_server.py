@@ -7,6 +7,11 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 LOGGER = logging.getLogger("deck_server")
 
 B = "/sys/class/power_supply/battery"
@@ -422,31 +427,13 @@ def _acks_read_unlocked():
         return {}
 
 def _acks_write_unlocked(data):
-    parent = os.path.dirname(os.path.abspath(ACKS_FILE))
-    os.makedirs(parent, exist_ok=True)
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=parent,
-            prefix=".acks.",
-            suffix=".tmp",
-            delete=False,
-        ) as af:
-            tmp_path = af.name
-            af.write(json.dumps(data))
-            af.flush()
-            os.fsync(af.fileno())
-        os.replace(tmp_path, ACKS_FILE)
-        tmp_path = None
-    except Exception:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
+    safe_io.atomic_write_json_safe(
+        ACKS_FILE,
+        data,
+        prefix=".acks.",
+        suffix=".tmp",
+        create_parent=True,
+    )
 
 def acks_get():
     with _ACKS_LOCK:
@@ -2738,6 +2725,13 @@ class H(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({'ok': False, 'err': 'ack_limit_exceeded'}))
                 else:
                     self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.EINVAL):
+                    LOGGER.warning("POST /api/ack refused unsafe target path: %s", e)
+                    self._send(400, json.dumps({'ok': False, 'err': 'invalid_ack_path'}))
+                else:
+                    LOGGER.exception("POST /api/ack failed")
+                    self._send(500, json.dumps({'ok': False, 'err': 'ack_write_failed'}))
             except Exception:
                 LOGGER.exception("POST /api/ack failed")
                 self._send(500, json.dumps({'ok': False, 'err': 'ack_write_failed'}))
@@ -2764,11 +2758,14 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open(ACTLOG_JSONL, "a") as af:
+                with safe_io.open_nofollow_append(ACTLOG_JSONL) as af:
                     af.write(json.dumps({"ts": time.time(),
                                          "action": p.get("action"),
                                          "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
                                          "result": res}) + "\n")
+            except OSError as log_err:
+                if log_err.errno in (errno.ELOOP, errno.EINVAL):
+                    LOGGER.warning("actlog write refused for %s: %s", ACTLOG_JSONL, log_err)
             except Exception:
                 pass
             self._send(200, json.dumps(res))

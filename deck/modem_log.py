@@ -25,6 +25,11 @@
 # Cadence: 30 s snapshots + event-driven change lines. Single instance: /root/deck lockfile.
 import errno, fcntl, json, os, sqlite3, struct, sys, time
 
+try:
+    from deck import safe_io
+except ImportError:
+    import safe_io
+
 CADENCE_S = 30
 RING_DIRS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
 OUT = "/data/local/modem.jsonl"
@@ -42,7 +47,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
-from state_io import RotatingJsonlWriter, atomic_write_json
+from state_io import RotatingJsonlWriter
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
 BAND_TABLE = [
@@ -241,27 +246,7 @@ def emit(fh, rec):
 
 def acquire_lock(lock_path=None):
     path = LOCK if lock_path is None else lock_path
-    parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        lf = os.fdopen(fd, "r+")
-    except Exception:
-        os.close(fd)
-        raise
-    try:
-        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        lf.close()
-        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-            return None
-        raise
-    lf.seek(0)
-    lf.truncate(0)
-    lf.write(str(os.getpid()))
-    lf.flush()
-    return lf
+    return safe_io.open_nofollow_lock(path, mode=0o600, create_parent=False)
 
 def main():
     try:
@@ -276,7 +261,12 @@ def main():
     print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})
     state.setdefault("cells_seen", {})
-    fh = open_log_writer()
+    try:
+        fh = open_log_writer()
+        fh.open()
+    except OSError as e:
+        print("[modem_log] failed to open output %s: %s" % (OUT, e), file=sys.stderr, flush=True)
+        sys.exit(1)
 
     emit(fh, {"type": "init", "ts": time.time(), "pid": os.getpid(),
               "cadence_s": CADENCE_S,
@@ -400,7 +390,13 @@ def main():
 
         # state save
         try:
-            atomic_write_json(STATE_F, state)
+            safe_io.atomic_write_json_safe(
+                STATE_F,
+                state,
+                prefix=".tmp_modem_state_",
+                suffix=".json",
+                create_parent=True,
+            )
         except Exception:
             pass
 

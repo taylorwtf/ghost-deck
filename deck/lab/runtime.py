@@ -28,9 +28,19 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+
+try:
+    from deck import safe_io
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    import safe_io
 
 DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
@@ -392,26 +402,31 @@ class RotatingJsonlWriter:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
-        line = (
-            json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
-        ).encode("utf-8")
+        line_str = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+        line_bytes = line_str.encode("utf-8")
 
         try:
-            current_size = os.path.getsize(self.path)
-        except OSError:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
             current_size = 0
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlink target", self.path)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "Refusing non-regular target", self.path)
+            current_size = st.st_size
 
-        if current_size > 0 and current_size + len(line) > self.segment_cap:
+        if current_size > 0 and current_size + len(line_bytes) > self.segment_cap:
             self._rotate()
 
-        with open(self.path, "ab") as fh:
-            fh.write(line)
+        with safe_io.open_nofollow_append(self.path, create_parent=True) as fh:
+            fh.write(line_str)
             fh.flush()
 
         if self.total_bytes() > self.max_total_bytes:
             self._enforce_total_cap()
 
-        return len(line)
+        return len(line_bytes)
 
     write = append
 
