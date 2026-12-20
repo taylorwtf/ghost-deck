@@ -301,6 +301,25 @@ class BatteryGuard:
         control: Optional[Dict[str, Any]] = None
         last_capacity: Optional[int] = None
         pmic_mutated = False
+        pmic_restored = False
+
+        def _restore_pmic_once() -> Optional[Dict[str, Any]]:
+            nonlocal pmic_restored
+            if not (
+                should_restore
+                and control is not None
+                and pmic_mutated
+                and not pmic_restored
+            ):
+                return None
+            pmic_restored = True
+            ok, err = self.write_fn(control["path"], control["baseline_value"])
+            return {
+                "ok": ok,
+                "error": err,
+                "path": control["path"],
+                "value": control["baseline_value"],
+            }
 
         try:
             manifest = run_capability_probe(
@@ -440,15 +459,8 @@ class BatteryGuard:
                 else:
                     self._stop_event.wait(timeout=self.interval_seconds)
 
-            restored_pmic = None
-            if should_restore and control is not None and pmic_mutated:
-                ok, err = self.write_fn(control["path"], control["baseline_value"])
-                restored_pmic = {
-                    "ok": ok,
-                    "error": err,
-                    "path": control["path"],
-                    "value": control["baseline_value"],
-                }
+            restored_pmic = _restore_pmic_once()
+            if restored_pmic is not None:
                 write_guard_state(self.guard_state_path, "off", last_capacity)
 
             return {
@@ -471,11 +483,12 @@ class BatteryGuard:
                 should_restore
                 and control is not None
                 and pmic_mutated
-                and self._stop_event.is_set()
+                and not pmic_restored
             ):
-                # Ensure restoration on unexpected exception during signal handling
-                self.write_fn(control["path"], control["baseline_value"])
-                write_guard_state(self.guard_state_path, "off", last_capacity)
+                try:
+                    _restore_pmic_once()
+                except Exception:
+                    pass
             self._unregister_signals()
             lock.release()
 
