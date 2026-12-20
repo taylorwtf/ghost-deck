@@ -34,6 +34,7 @@ from deck.lab.vault_sentinel.gates import evaluate_all_gates
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
+    enforce_out_cap,
     release_exclusive_lock,
     write_json_atomic,
 )
@@ -46,12 +47,17 @@ from deck.lab.vault_sentinel.sentinel import (
     parse_trace_event_counts,
 )
 from deck.lab.vault_sentinel.vault_ledger import (
+    CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
+    compute_chain_hash,
+    compute_entry_signature,
+    discover_ledger_epochs,
     hash_confined_ring_file,
     read_hwrng_bytes,
     seal_ring_manifest,
 )
 from deck.lab.vault_sentinel.verify import (
+    CORE_FIELDS,
     run_tamper_detection_check,
     verify_ledger_and_files,
 )
@@ -495,6 +501,185 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(ver["verified_count"], 2)
         self.assertEqual(ver["errors"], [])
 
+    def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 5)
+        self.assertEqual(res["total_sealed"], 5)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+        self.assertEqual(epochs[-1], ledger_path)
+
+        # Every rolled-over epoch after the first must start with a signed checkpoint
+        for idx in range(1, len(epochs)):
+            first_line = (
+                epochs[idx].read_text(encoding="utf-8").splitlines()[0]
+            )
+            ckpt = json.loads(first_line)
+            self.assertEqual(ckpt["row_type"], CHECKPOINT_ROW_TYPE)
+            self.assertEqual(ckpt["prev_epoch_file"], epochs[idx - 1].name)
+            prev_last = json.loads(
+                epochs[idx - 1].read_text(encoding="utf-8").splitlines()[-1]
+            )
+            self.assertEqual(ckpt["prev_epoch_seq"], prev_last["seq"])
+            self.assertEqual(ckpt["prev_chain_hash"], prev_last["chain_hash"])
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["epochs_verified"], len(epochs))
+        self.assertEqual(ver["verified_checkpoints"], len(epochs) - 1)
+        self.assertEqual(ver["errors"], [])
+
+        # Re-running seal_ring_manifest must produce zero duplicate seals
+        res2 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res2["sealed_new"], 0)
+        self.assertEqual(res2["total_sealed"], 5)
+        self.assertEqual(discover_ledger_epochs(ledger_path), epochs)
+
+        # Tamper self-check must also pass across multi-epoch ledgers
+        tamper = run_tamper_detection_check(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+            out_dir=self.out_dir,
+        )
+        self.assertTrue(tamper["passed"], tamper)
+        self.assertTrue(tamper["file_tamper_detected"])
+        self.assertTrue(tamper["ledger_tamper_detected"])
+
+        # Removing an intermediate archived epoch must break verification
+        epochs[1].unlink()
+        ver_missing = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_missing["passed"])
+        self.assertTrue(len(ver_missing["errors"]) > 0)
+
+    def test_tamper_detection_check_handles_usb_prefixed_segments(self) -> None:
+        usb_ring = self.root / "usb_ring"
+        usb_ring.mkdir()
+        usb_db = self.root / "usb_only_rf.db"
+        conn = sqlite3.connect(str(usb_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx in range(1, 4):
+                raw_name = f"usb_seg_{idx:03d}.dlf"
+                payload = f"USB-RING-SEGMENT-{idx:03d}-PAYLOAD-".encode("ascii") * 32
+                (usb_ring / raw_name).write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (f"usb__{raw_name}", len(payload), digest, 1760000100.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        usb_out = self.root / "usb_out"
+        seal_res = seal_ring_manifest(
+            out_dir=usb_out,
+            rfdb_path=usb_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 3)
+
+        report = run_tamper_detection_check(
+            ledger_path=usb_out / "vault_ledger.jsonl",
+            key_path=usb_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+            out_dir=usb_out,
+        )
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        file_errs = [e["err"] for e in report["file_tamper_errors"]]
+        self.assertIn("file_sha_mismatch", file_errs)
+
+    def test_verify_rejects_extra_json_keys(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        row = json.loads(lines[0])
+        row["unexpected_injected_key"] = "evil"
+        lines[0] = json.dumps(row, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("unexpected_keys", errs)
+
+    def test_verify_rejects_invalid_algorithm(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_meta = json.loads(
+            (self.out_dir / "vault_key.json").read_text(encoding="utf-8")
+        )
+        key_bytes = bytes.fromhex(key_meta["key_hex"])
+
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        # Mutate the last row's algorithm to "NONE" and re-sign it so only
+        # explicit algorithm validation catches the downgrade.
+        last_row = json.loads(lines[-1])
+        last_row["algorithm"] = "NONE"
+        core = {k: last_row[k] for k in CORE_FIELDS}
+        last_row["chain_hash"] = compute_chain_hash(core)
+        last_row["signature"] = compute_entry_signature(
+            key_bytes, core, last_row["chain_hash"]
+        )
+        lines[-1] = json.dumps(last_row, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("invalid_algorithm", errs)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -630,6 +815,39 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             if p.is_file() and p.name != "vault_ledger.jsonl"
         )
         self.assertLessEqual(rot_total, 1200)
+
+    def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        active = self.out_dir / "vault_ledger.jsonl"
+        epoch1 = self.out_dir / "vault_ledger.000001.jsonl"
+        epoch2 = self.out_dir / "vault_ledger.000002.jsonl"
+        active.write_text('{"seq":3}\n' * 20, encoding="utf-8")
+        epoch1.write_text('{"seq":1}\n' * 20, encoding="utf-8")
+        epoch2.write_text('{"seq":2}\n' * 20, encoding="utf-8")
+
+        rot1 = self.out_dir / "anomalies.jsonl.1000.rot"
+        rot2 = self.out_dir / "anomalies.jsonl"
+        rot1.write_text("A" * 500, encoding="utf-8")
+        rot2.write_text("B" * 500, encoding="utf-8")
+
+        removed = enforce_out_cap(self.out_dir, max_bytes=1)
+        self.assertIn("anomalies.jsonl.1000.rot", removed)
+        self.assertIn("anomalies.jsonl", removed)
+        self.assertTrue(active.is_file())
+        self.assertTrue(epoch1.is_file())
+        self.assertTrue(epoch2.is_file())
+        self.assertEqual(active.read_text(encoding="utf-8"), '{"seq":3}\n' * 20)
+        self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
+        self.assertEqual(epoch2.read_text(encoding="utf-8"), '{"seq":2}\n' * 20)
+
+        # Even if passed as keep_file, protected epoch files must not be truncated
+        removed_keep = enforce_out_cap(
+            self.out_dir, max_bytes=1, keep_file=epoch1.name
+        )
+        self.assertEqual(removed_keep, [])
+        self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
 
     def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
         sample = (
