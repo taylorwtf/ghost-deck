@@ -171,6 +171,17 @@ class TestRfWatchdog(unittest.TestCase):
             persisted = json.load(f)
         self.assertEqual(persisted["ssid_bss"]["CorpWiFi"]["aa:bb:cc:dd:ee:01"], 2437)
 
+    def _fetch_events(self, kind=None):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            if kind is None:
+                return conn.execute("SELECT ts, src, kind, data FROM events").fetchall()
+            return conn.execute(
+                "SELECT ts, src, kind, data FROM events WHERE kind = ?", (kind,)
+            ).fetchall()
+        finally:
+            conn.close()
+
     def test_evil_twin_detection(self):
         now_ts = time.time()
         self._insert_wifi([
@@ -182,15 +193,72 @@ class TestRfWatchdog(unittest.TestCase):
             ("cc:00:00:00:00:02", "<hidden>", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
         ])
 
+        expected_key = "EVIL_TWIN:CafeWiFi:aa:00:00:00:00:01:aa:00:00:00:00:02"
         base = {"bssids": {}, "ssid_bss": {}}
         base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
 
         evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
         self.assertEqual(evil_alerts[0]["sev"], "HIGH")
-        self.assertEqual(evil_alerts[0]["key"], "EVIL_TWIN:CafeWiFi:aa:00:00:00:00:02")
+        self.assertEqual(evil_alerts[0]["key"], expected_key)
         self.assertIn("aa:00:00:00:00:02@2437 vs aa:00:00:00:00:01@2412", evil_alerts[0]["data"])
         self.assertNotIn("<hidden>", base["ssid_bss"])
+
+        # Emitted EVIL_TWIN alert must be persisted to SQLite events.
+        evil_events = self._fetch_events("EVIL_TWIN")
+        self.assertEqual(len(evil_events), 1)
+        self.assertEqual(evil_events[0][1], "watchdog")
+        self.assertEqual(evil_events[0][2], "EVIL_TWIN")
+        self.assertEqual(evil_events[0][3], evil_alerts[0]["data"])
+
+        # Cycle 2 evaluates the reversed BSSID pair (01 vs 02) and must not emit a duplicate.
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        evil_alerts_c2 = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts_c2), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # Even if alerts list is cleared within the cooldown window, fresh() must suppress the reversed pair.
+        base, alerts_after_clear, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertEqual([a for a in alerts_after_clear if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+    def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
+        now_ts = time.time()
+        stale_ts = now_ts - (7 * 86400)
+        self._insert_wifi([
+            # Both APs stale (7 days old)
+            ("aa:11:00:00:00:01", "StaleBoth", 1, 2412, -50, "WPA2", "V", stale_ts, stale_ts),
+            ("aa:11:00:00:00:02", "StaleBoth", 6, 2437, -50, "WPA2", "V", stale_ts, stale_ts),
+            # One AP stale, one AP fresh
+            ("aa:22:00:00:00:01", "StaleOne", 1, 2412, -50, "WPA2", "V", stale_ts, stale_ts),
+            ("aa:22:00:00:00:02", "StaleOne", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            # Fresh AP with null-last peer in wifi table
+            ("aa:33:00:00:00:01", "NullLast", 1, 2412, -50, "WPA2", "V", now_ts, None),
+            ("aa:33:00:00:00:02", "NullLast", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            # Fresh AP whose peer exists only in baseline ssid_bss (not in wifi table)
+            ("aa:44:00:00:00:02", "BaselineOnlyPeer", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {
+                "BaselineOnlyPeer": {"aa:44:00:00:00:01": 2412},
+            },
+        }
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        # Baseline ssid_bss tracking must still record seen BSSIDs regardless of recency.
+        self.assertEqual(
+            base["ssid_bss"]["StaleBoth"],
+            {"aa:11:00:00:00:01": 2412, "aa:11:00:00:00:02": 2437},
+        )
+        self.assertEqual(
+            base["ssid_bss"]["BaselineOnlyPeer"],
+            {"aa:44:00:00:00:01": 2412, "aa:44:00:00:00:02": 2437},
+        )
 
     def test_watchlist_cycle1_ts_and_no_per_key_sqlite_queries(self):
         now_ts = time.time()
