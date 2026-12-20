@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, http.client, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, ssl, stat, subprocess, tempfile, threading, time
+import urllib.error, urllib.request
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,238 @@ HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are b
 HA_MAP_PATH = "/map/?kiosk=1"
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
+
+SELFPULL_ALLOWED_FILES = (
+    "lte_decode.py",
+    "deck_server.py",
+    "usb_pull.py",
+    "rf_collector.py",
+    "rf_watchdog.py",
+    "lte_watch.py",
+    "index.html",
+)
+SELFPULL_BASE_URL = os.environ.get("DECK_SELFPULL_URL", "http://127.0.0.1:8099")
+SELFPULL_TARGET_DIR = "/root/deck"
+SELFPULL_MAX_BYTES = 5 * 1024 * 1024
+SELFPULL_MANIFEST_MAX_BYTES = 64 * 1024
+SELFPULL_MANIFEST_FILE = os.environ.get("DECK_SELFPULL_MANIFEST", "")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+OP_IMAGE_ALLOWED_HOSTS = frozenset(("api.x.ai", "imgen.x.ai", "images.x.ai"))
+OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+
+
+class _DownloadTooLargeError(ValueError):
+    """Raised when a streamed HTTP response exceeds its byte budget."""
+
+
+class _DisallowedImageURLError(ValueError):
+    """Raised when a remote image URL fails scheme, host, IP, or redirect checks."""
+
+
+def _parse_valid_pid(raw_pid):
+    """Parse a PID string as a strict positive integer greater than 1."""
+    if not isinstance(raw_pid, str):
+        return None
+    s = raw_pid.strip()
+    if not s or not s.isascii() or not s.isdigit():
+        return None
+    pid_int = int(s)
+    if pid_int <= 1:
+        return None
+    return pid_int
+
+
+def _read_bounded(stream, max_bytes):
+    """Read up to max_bytes from a binary stream, raising _DownloadTooLargeError if exceeded."""
+    chunks = []
+    total = 0
+    while True:
+        chunk = stream.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise _DownloadTooLargeError("download_too_large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _atomic_write_bytes(target_path, data):
+    """Atomically write bytes to target_path via a same-directory temp file and os.replace."""
+    parent = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix="." + os.path.basename(target_path) + ".tmp.",
+            dir=parent,
+        )
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _parse_sha256_manifest(raw_bytes):
+    """Parse a JSON or sha256sum-formatted manifest into {filename: lowercase_sha256}."""
+    text = raw_bytes.decode("utf-8").strip()
+    if not text:
+        raise ValueError("empty manifest")
+    manifest = {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("manifest json must be an object")
+        for name, digest in parsed.items():
+            if not isinstance(name, str) or not isinstance(digest, str):
+                raise ValueError("invalid manifest entry")
+            if not _SHA256_HEX_RE.match(digest.strip()):
+                raise ValueError("invalid sha256 digest")
+            manifest[name] = digest.strip().lower()
+    else:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                raise ValueError("malformed manifest line")
+            digest, fname = parts[0].strip(), parts[1].strip()
+            if fname.startswith("*"):
+                fname = fname[1:]
+            if not _SHA256_HEX_RE.match(digest):
+                raise ValueError("invalid sha256 digest")
+            manifest[fname] = digest.lower()
+    return manifest
+
+
+def _load_verified_selfpull_manifest():
+    """Load and verify the local SHA-256 manifest required before selfpull downloads."""
+    manifest_path = os.environ.get("DECK_SELFPULL_MANIFEST") or SELFPULL_MANIFEST_FILE
+    if not manifest_path:
+        raise ValueError("manifest path not configured")
+    with open(manifest_path, "rb") as fh:
+        raw = fh.read(SELFPULL_MANIFEST_MAX_BYTES + 1)
+    if len(raw) > SELFPULL_MANIFEST_MAX_BYTES:
+        raise ValueError("manifest too large")
+    expected_manifest_sha = os.environ.get("DECK_SELFPULL_MANIFEST_SHA256", "").strip().lower()
+    if expected_manifest_sha:
+        if not _SHA256_HEX_RE.match(expected_manifest_sha):
+            raise ValueError("invalid expected manifest sha256")
+        actual_manifest_sha = hashlib.sha256(raw).hexdigest()
+        if not hmac.compare_digest(actual_manifest_sha, expected_manifest_sha):
+            raise ValueError("manifest sha256 mismatch")
+    manifest = _parse_sha256_manifest(raw)
+    for name in SELFPULL_ALLOWED_FILES:
+        if name not in manifest:
+            raise ValueError(f"manifest missing entry for {name}")
+    return manifest
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects so remote fetches cannot hop to unvalidated hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _DisallowedImageURLError("redirects disallowed")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that connects to a pre-validated IP while preserving TLS SNI/hostname checks."""
+
+    def __init__(self, pinned_ip, context=None):
+        super().__init__(context=context or ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req):
+        pinned_ip = self._pinned_ip
+        ctx = self._context
+
+        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self):
+                sock = socket.create_connection(
+                    (pinned_ip, self.port),
+                    self.timeout,
+                    self.source_address,
+                )
+                if self._tunnel_host:
+                    self.sock = sock
+                    self._tunnel()
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+        return self.do_open(_PinnedHTTPSConnection, req, context=ctx)
+
+
+def _is_public_ip(ip_str):
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return ip.is_global
+
+
+def _validate_remote_image_url(url):
+    """Validate that url is https on an allowlisted host resolving only to public IPs."""
+    if not isinstance(url, str) or not url.strip():
+        raise _DisallowedImageURLError("empty image url")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise _DisallowedImageURLError("only https scheme allowed")
+    if parsed.username is not None or parsed.password is not None:
+        raise _DisallowedImageURLError("url credentials disallowed")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host not in OP_IMAGE_ALLOWED_HOSTS:
+        raise _DisallowedImageURLError("host not allowlisted")
+    port = parsed.port or 443
+    if port != 443:
+        raise _DisallowedImageURLError("non-443 port disallowed")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as e:
+        raise _DisallowedImageURLError("dns resolution failed") from e
+    if not infos:
+        raise _DisallowedImageURLError("dns returned no addresses")
+    validated_ips = []
+    for info in infos:
+        ip_str = info[4][0]
+        if not _is_public_ip(ip_str):
+            raise _DisallowedImageURLError("non-public ip disallowed")
+        if ip_str not in validated_ips:
+            validated_ips.append(ip_str)
+    return parsed, host, port, validated_ips
+
+
+def _fetch_remote_image(url, max_bytes=None):
+    """Fetch a remote operator image from a validated HTTPS host with redirect and size limits."""
+    limit = OP_IMAGE_MAX_BYTES if max_bytes is None else max_bytes
+    _, _, _, validated_ips = _validate_remote_image_url(url)
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        _PinnedHTTPSHandler(validated_ips[0]),
+    )
+    req = urllib.request.Request(url, method="GET")
+    with opener.open(req, timeout=30) as ir:
+        return _read_bounded(ir, limit)
 
 def _is_loopback(addr):
     try:
@@ -1189,9 +1422,11 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     except OSError as e:
         if e.errno == errno.ELOOP:
             return {"ok": False, "err": "not whitelisted"}
-        return {"ok": False, "err": str(e)}
-    except Exception as e:
-        return {"ok": False, "err": str(e)}
+        LOGGER.exception("Failed to read allowed state file %s", requested_file)
+        return {"ok": False, "err": "state file unavailable"}
+    except Exception:
+        LOGGER.exception("Unexpected error reading allowed state file %s", requested_file)
+        return {"ok": False, "err": "state file unavailable"}
     finally:
         if fd is not None:
             try:
@@ -1242,10 +1477,37 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         pidf = f"{SENT}/guard-daemon.pid"
         pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
+        if p.get("value") == "off":
+            if not pid:
+                return {"ok": False, "err": "guard process not running"}
+            pid_int = _parse_valid_pid(pid)
+            if pid_int is None:
+                try:
+                    with open(pidf, "w") as f:
+                        f.write("")
+                except OSError:
+                    LOGGER.exception("guard_toggle: failed clearing invalid pid file")
+                LOGGER.warning("guard_toggle: rejected invalid pid file contents")
+                return {"ok": False, "err": "invalid guard pid"}
+            try:
+                os.kill(pid_int, signal.SIGTERM)
+            except ProcessLookupError:
+                try:
+                    with open(pidf, "w") as f:
+                        f.write("")
+                except OSError:
+                    LOGGER.exception("guard_toggle: failed clearing stale pid file")
+                LOGGER.warning("guard_toggle: stale pid %d not running", pid_int)
+                return {"ok": False, "err": "guard process not running"}
+            except OSError:
+                LOGGER.exception("guard_toggle: failed signaling pid %d", pid_int)
+                return {"ok": False, "err": "failed to stop guard"}
+            with open(pidf, "w") as f:
+                f.write("")
+            with open(f"{SENT}/guard.state", "w") as f:
+                f.write("off 0 now")
+            evt("CTRL", "guard OFF")
+            return {"ok": True}
         subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
                        start_new_session=True)
         evt("CTRL", "guard ON"); return {"ok": True}
@@ -1263,8 +1525,9 @@ def do_action(p, auth_token=None):
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("do_action baseline failed")
+            return {"ok": False, "err": "baseline reset failed"}
     if a == "decode":
         try:
             out = subprocess.run(
@@ -1272,11 +1535,12 @@ def do_action(p, auth_token=None):
                 capture_output=True, text=True, timeout=300)
             evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
             return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("do_action decode failed")
+            return {"ok": False, "err": "decode failed"}
     if a == "export":
         try:
-            import hashlib, csv as _csv
+            import csv as _csv
             os.makedirs(EXPORT_DIR, exist_ok=True)
             base_name = time.strftime("%Y%m%d_%H%M%S")
             d = None
@@ -1307,8 +1571,9 @@ def do_action(p, auth_token=None):
                         with open(fp, "rb") as fh:
                             digest = hashlib.sha256(fh.read()).hexdigest()[:32]
                         man[t] = [len(rows), digest]
-                    except Exception as te:
-                        errors[t] = str(te)
+                    except Exception:
+                        LOGGER.exception("do_action export failed for table %s", t)
+                        errors[t] = "export table failed"
             man_path = os.path.join(d, "manifest.json")
             tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
             try:
@@ -1341,9 +1606,10 @@ def do_action(p, auth_token=None):
             except OSError as pe:
                 evt("EXPORT", ("export prune error: %s" % pe)[:200])
             return {"ok": True, "dir": d, "tables": len(man), "errors": errors, "pruned": pruned}
-        except Exception as e:
-            evt("EXPORT", ("export failed: %s" % e)[:200])
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("do_action export failed")
+            evt("EXPORT", "export failed")
+            return {"ok": False, "err": "export failed"}
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
@@ -1357,29 +1623,50 @@ def do_action(p, auth_token=None):
                 evt("CTRL", "service.sh updated: lte_decode boot-launch added")
                 return {"ok": True, "updated": True}
             return {"ok": True, "updated": False}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        except Exception:
+            LOGGER.exception("do_action persist_decode failed")
+            return {"ok": False, "err": "persist decode failed"}
     if a == "selfpull":
-        import urllib.request
+        if os.environ.get("DECK_ALLOW_SELFPULL", "").strip().lower() not in ("1", "true", "yes"):
+            return {"ok": False, "err": "selfpull disabled"}
+        try:
+            manifest = _load_verified_selfpull_manifest()
+        except Exception:
+            LOGGER.exception("do_action selfpull manifest verification failed")
+            return {"ok": False, "err": "selfpull manifest verification failed"}
+        base_url = (os.environ.get("DECK_SELFPULL_URL") or SELFPULL_BASE_URL).rstrip("/")
         out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
+        all_ok = True
+        for name in SELFPULL_ALLOWED_FILES:
+            expected_sha = manifest[name]
             try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                with urllib.request.urlopen(base_url + "/" + name, timeout=20) as resp:
+                    d = _read_bounded(resp, SELFPULL_MAX_BYTES)
+                actual_sha = hashlib.sha256(d).hexdigest()
+                if not hmac.compare_digest(actual_sha, expected_sha):
+                    LOGGER.warning("do_action selfpull hash mismatch for %s", name)
+                    out.append([name, "hash_mismatch"])
+                    all_ok = False
+                    continue
+                _atomic_write_bytes(os.path.join(SELFPULL_TARGET_DIR, name), d)
                 out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
+            except _DownloadTooLargeError:
+                LOGGER.warning("do_action selfpull download too large for %s", name)
+                out.append([name, "download_too_large"])
+                all_ok = False
+            except Exception:
+                LOGGER.exception("do_action selfpull failed for %s", name)
+                out.append([name, "download_failed"])
+                all_ok = False
         evt("CTRL", "selfpull: " + str(out)[:180])
+        if not all_ok:
+            return {"ok": False, "pulled": out, "err": "selfpull failed"}
         return {"ok": True, "pulled": out}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
-        import urllib.request
         urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
         evt("CTRL", "webhook fired"); return {"ok": True}
     return {"ok": False}
@@ -2436,8 +2723,9 @@ class H(BaseHTTPRequestHandler):
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
             self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
-        except Exception as e:
-            self._send(502, json.dumps({"ok": False, "err": str(e)}))
+        except Exception:
+            LOGGER.exception("HA proxy error on %s", self.path)
+            self._send(502, json.dumps({"ok": False, "err": "upstream request failed"}))
     def log_message(self, *a): pass
     def _ws(self):
         if not self._check_origin_and_host():
@@ -2646,19 +2934,36 @@ class H(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=60) as r:
                 res = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
-            return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
-        except Exception as e:
-            return {'ok': False, 'err': f'xAI request failed: {e}'}
+            LOGGER.warning("xAI image generation HTTP %s", e.code)
+            return {'ok': False, 'err': f'xAI HTTP {e.code}'}
+        except Exception:
+            LOGGER.exception("xAI image generation request failed")
+            return {'ok': False, 'err': 'xAI request failed'}
         data_list = res.get('data') or []
         if not data_list:
             return {'ok': False, 'err': 'empty image response from xAI'}
         item = data_list[0]
         raw = None
         if item.get('b64_json'):
-            raw = base64.b64decode(item['b64_json'])
+            try:
+                raw = base64.b64decode(item['b64_json'])
+            except Exception:
+                LOGGER.exception("Invalid base64 image payload from xAI")
+                return {'ok': False, 'err': 'invalid image data'}
+            if len(raw) > OP_IMAGE_MAX_BYTES:
+                return {'ok': False, 'err': 'image too large'}
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                raw = ir.read()
+            try:
+                raw = _fetch_remote_image(item['url'], max_bytes=OP_IMAGE_MAX_BYTES)
+            except _DisallowedImageURLError:
+                LOGGER.warning("Rejected disallowed operator image URL")
+                return {'ok': False, 'err': 'disallowed image url'}
+            except _DownloadTooLargeError:
+                LOGGER.warning("Rejected oversized operator image download")
+                return {'ok': False, 'err': 'image too large'}
+            except Exception:
+                LOGGER.exception("Operator image download failed")
+                return {'ok': False, 'err': 'image download failed'}
         if not raw:
             return {'ok': False, 'err': 'no image bytes returned'}
         adir = os.path.join(DECK_DIR, 'assets')
@@ -2870,8 +3175,9 @@ class H(BaseHTTPRequestHandler):
                     try:
                         with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
                             self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    except Exception:
+                        LOGGER.exception("Map asset proxy error on %s", path_only)
+                        self._send(502, b"upstream asset unavailable", "text/plain")
             else:
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
@@ -2976,15 +3282,26 @@ class H(BaseHTTPRequestHandler):
                 cur['source'] = src
                 _write_op_active(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid operator selection'}))
+            except Exception:
+                LOGGER.exception("POST %s failed", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_json'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_payload'}))
+                return
+            try:
                 self._send(200, json.dumps(self._op_generate(p)))
-            except Exception as e:
-                self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception:
+                LOGGER.exception("POST %s failed", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         if path_only == '/api/ack':
             if n < 0:
@@ -3037,11 +3354,21 @@ class H(BaseHTTPRequestHandler):
                 else:
                     status = 200
                 self._send(status, json.dumps(res))
-            except Exception as e:
-                self._send(400, json.dumps({'ok': False, 'err': str(e)}))
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid_json'}))
+            except Exception:
+                LOGGER.exception("POST %s failed", path_only)
+                self._send(500, json.dumps({'ok': False, 'err': 'internal server error'}))
             return
         try:
-            p = json.loads(self.rfile.read(n))
+            p = json.loads(self.rfile.read(n) if n else b'{}')
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
+            return
+        if not isinstance(p, dict):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_payload"}))
+            return
+        try:
             res = do_action(p, auth_token=authed_tok)
             try:
                 append_actlog({"ts": time.time(),
@@ -3051,8 +3378,9 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+        except Exception:
+            LOGGER.exception("POST %s failed", path_only)
+            self._send(500, json.dumps({"ok": False, "err": "internal server error"}))
 
 LAST_KIOSK_TS = [0.0]
 
