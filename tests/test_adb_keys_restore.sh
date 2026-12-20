@@ -100,7 +100,13 @@ printf 'restorecon %s\n' "\$*" >> "$MOCK_LOG"
 exit 0
 EOF
 
-chmod 755 "$MOCK_BIN/chown" "$MOCK_BIN/chcon" "$MOCK_BIN/restorecon"
+cat > "$MOCK_BIN/sync" <<EOF
+#!/bin/sh
+printf 'sync\n' >> "$MOCK_LOG"
+exit 0
+EOF
+
+chmod 755 "$MOCK_BIN/chown" "$MOCK_BIN/chcon" "$MOCK_BIN/restorecon" "$MOCK_BIN/sync"
 PATH="$MOCK_BIN:$ORIG_PATH"
 
 # Setup valid source payload
@@ -124,7 +130,7 @@ ADB_DST_1="$ADB_DIR_1/adb_keys"
 assert_pass "restore missing /data/misc/adb and adb_keys succeeds" \
   restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" "$CURRENT_UID" "$CURRENT_UID"
 
-assert_eq "created /data/misc/adb has mode 750" "750" "$(get_mode "$ADB_DIR_1")"
+assert_eq "created /data/misc/adb has mode 2750" "2750" "$(get_mode "$ADB_DIR_1")"
 assert_eq "restored adb_keys has mode 640" "640" "$(get_mode "$ADB_DST_1")"
 
 # Check no leftover sibling temp files
@@ -136,12 +142,13 @@ EXPECTED_1=$(printf '%s\n%s' "$KEY1" "$KEY2")
 ACTUAL_1=$(cat "$ADB_DST_1")
 assert_eq "restored adb_keys has deduplicated keys without CR or comments" "$EXPECTED_1" "$ACTUAL_1"
 
-# Check ownership and SELinux helper invocations
+# Check ownership, SELinux, and sync helper invocations
 CALLS_1=$(cat "$MOCK_LOG")
 assert_contains "chown 1000:2000 invoked on created /data/misc/adb" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1"
-assert_contains "chown 0:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 0:2000 $ADB_DIR_1/.adb_keys.tmp."
+assert_contains "chown 1000:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1/.adb_keys.tmp."
 assert_contains "chcon u:object_r:adb_keys_file:s0 invoked on adb_keys" "$CALLS_1" "chcon u:object_r:adb_keys_file:s0 $ADB_DST_1"
 assert_contains "restorecon invoked on adb_keys" "$CALLS_1" "restorecon $ADB_DST_1"
+assert_contains "sync invoked after atomic adb_keys replacement" "$CALLS_1" "sync"
 
 # --- Test 2: Idempotency on already populated adb_keys (inode unchanged, no duplication) ---
 INODE_BEFORE=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
@@ -282,6 +289,116 @@ DIRECT_ERR=$(ADB_KEYS_SRC="$SYM_SRC" ADB_KEYS_DIR="$DATA_MISC_5A/adb" ADB_KEYS_D
 DIRECT_RC=$?
 assert_eq "direct execution exits 0 even on symlink refusal" "0" "$DIRECT_RC"
 assert_contains "direct execution logs refusal reason to stderr" "$DIRECT_ERR" "REFUSED ADB key restore"
+
+# --- Test 7b: ADB_KEYS_KMSG_PATH logging on success, refusal, and symlink refusal ---
+KMSG_OK_FILE="$TMPDIR_ROOT/kmsg_ok.log"
+: > "$KMSG_OK_FILE"
+DATA_MISC_7B="$TMPDIR_ROOT/case7b/misc"
+mkdir -p "$DATA_MISC_7B"
+chmod 771 "$DATA_MISC_7B"
+KMSG_OK_ERR=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_SRC="$SRC_KEYS" \
+  ADB_KEYS_DIR="$DATA_MISC_7B/adb" \
+  ADB_KEYS_DST="$DATA_MISC_7B/adb/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_KEYS_KMSG_PATH="$KMSG_OK_FILE" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" 2>&1)
+KMSG_OK_RC=$?
+assert_eq "direct execution with kmsg file exits 0 on success" "0" "$KMSG_OK_RC"
+assert_contains "kmsg file records successful ADB key restore" "$(cat "$KMSG_OK_FILE")" "[ADB-KEYS] restored ADB keys from $SRC_KEYS to $DATA_MISC_7B/adb/adb_keys"
+
+KMSG_REFUSE_FILE="$TMPDIR_ROOT/kmsg_refuse.log"
+: > "$KMSG_REFUSE_FILE"
+KMSG_REFUSE_ERR=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_SRC="$SYM_SRC" \
+  ADB_KEYS_DIR="$DATA_MISC_5A/adb" \
+  ADB_KEYS_DST="$DATA_MISC_5A/adb/adb_keys" \
+  ADB_KEYS_KMSG_PATH="$KMSG_REFUSE_FILE" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" 2>&1)
+KMSG_REFUSE_RC=$?
+assert_eq "direct execution with kmsg file exits 0 on refusal" "0" "$KMSG_REFUSE_RC"
+assert_contains "kmsg file records ADB key restore refusal" "$(cat "$KMSG_REFUSE_FILE")" "[ADB-KEYS] REFUSED ADB key restore:"
+
+KMSG_VICTIM="$TMPDIR_ROOT/kmsg_victim.txt"
+printf 'UNTOUCHED_KMSG_VICTIM\n' > "$KMSG_VICTIM"
+KMSG_SYM="$TMPDIR_ROOT/kmsg_symlink"
+ln -s "$KMSG_VICTIM" "$KMSG_SYM"
+DATA_MISC_7C="$TMPDIR_ROOT/case7c/misc"
+mkdir -p "$DATA_MISC_7C"
+chmod 771 "$DATA_MISC_7C"
+KMSG_SYM_ERR=$(PATH="$MOCK_BIN:$ORIG_PATH" \
+  ADB_KEYS_SRC="$SRC_KEYS" \
+  ADB_KEYS_DIR="$DATA_MISC_7C/adb" \
+  ADB_KEYS_DST="$DATA_MISC_7C/adb/adb_keys" \
+  ADB_SRC_EXPECTED_UID="$CURRENT_UID" \
+  ADB_TARGET_EXPECTED_UIDS="$CURRENT_UID" \
+  ADB_KEYS_KMSG_PATH="$KMSG_SYM" \
+  sh "$REPO_ROOT/boot/restore-adb-keys.sh" 2>&1)
+KMSG_SYM_RC=$?
+assert_eq "symlinked ADB_KEYS_KMSG_PATH does not block restore" "0" "$KMSG_SYM_RC"
+assert_eq "symlinked ADB_KEYS_KMSG_PATH leaves victim file untouched" "UNTOUCHED_KMSG_VICTIM" "$(cat "$KMSG_VICTIM")"
+assert_contains "restore still logs to stderr when ADB_KEYS_KMSG_PATH is a symlink" "$KMSG_SYM_ERR" "[ADB-KEYS] restored ADB keys from"
+
+# --- Test 7c: Fast-path ownership repair from 0:2000 to 1000:2000 + sync ---
+FAST_STAT_BIN="$TMPDIR_ROOT/fast_stat_bin"
+mkdir -p "$FAST_STAT_BIN"
+cat > "$FAST_STAT_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  if [ "${3:-}" = "${MOCK_FAST_DST:-}" ]; then
+    printf '%s\n' "${MOCK_FAST_DST_UID:-0}"
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%g" ]; then
+  printf '2000\n'
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_FAST_DST:-}" ]; then
+    printf '640\n'
+  else
+    printf '2750\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$FAST_STAT_BIN/stat"
+
+FAST_INODE_BEFORE=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+: > "$MOCK_LOG"
+MOCK_FAST_DST="$ADB_DST_1"
+MOCK_FAST_DST_UID="0"
+export MOCK_FAST_DST MOCK_FAST_DST_UID
+PATH="$FAST_STAT_BIN:$MOCK_BIN:$ORIG_PATH"
+
+assert_pass "fast-path repairs 0:2000 ownership on existing adb_keys" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" 0 "0 1000"
+
+PATH="$MOCK_BIN:$ORIG_PATH"
+FAST_INODE_AFTER=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+FAST_REPAIR_CALLS=$(cat "$MOCK_LOG")
+assert_eq "fast-path ownership repair keeps inode unchanged" "$FAST_INODE_BEFORE" "$FAST_INODE_AFTER"
+assert_contains "fast-path ownership repair invokes chown 1000:2000" "$FAST_REPAIR_CALLS" "chown 1000:2000 $ADB_DST_1"
+assert_contains "fast-path ownership repair invokes sync" "$FAST_REPAIR_CALLS" "sync"
+
+: > "$MOCK_LOG"
+MOCK_FAST_DST_UID="1000"
+export MOCK_FAST_DST_UID
+PATH="$FAST_STAT_BIN:$MOCK_BIN:$ORIG_PATH"
+
+assert_pass "fast-path with matching 1000:2000 ownership succeeds without rewrite" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" 0 "0 1000"
+
+PATH="$MOCK_BIN:$ORIG_PATH"
+unset MOCK_FAST_DST MOCK_FAST_DST_UID
+FAST_NOOP_CALLS=$(cat "$MOCK_LOG")
+assert_eq "fast-path no-op skips chown when already 1000:2000" "0" "$(printf '%s\n' "$FAST_NOOP_CALLS" | grep -c '^chown ' || true)"
+assert_eq "fast-path no-op skips sync when metadata unchanged" "0" "$(printf '%s\n' "$FAST_NOOP_CALLS" | grep -c '^sync$' || true)"
 
 # --- Test 8: Host packaging script boot/patch-boot-adb-keys.sh with mock magiskboot ---
 PKG_DIR="$TMPDIR_ROOT/pkg_test"
@@ -561,7 +678,7 @@ MOCK_STAT_UID="0"
 MOCK_STAT_DEFAULT_MODE="0700"
 export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
 
-for _m in 0755 0750 0700 0644 0640 0600 2755; do
+for _m in 0755 0750 0700 0644 0640 0600 2750 2755; do
   MOCK_STAT_MODE="$_m"
   export MOCK_STAT_MODE
 

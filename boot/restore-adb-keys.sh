@@ -10,10 +10,11 @@ ADB_KEYS_SRC="${ADB_KEYS_SRC:-/sbin/deck_adb_keys}"
 ADB_KEYS_DIR="${ADB_KEYS_DIR:-/data/misc/adb}"
 ADB_KEYS_DST="${ADB_KEYS_DST:-$ADB_KEYS_DIR/adb_keys}"
 ADB_DIR_OWNER="${ADB_DIR_OWNER:-1000:2000}"
-ADB_KEYS_OWNER="${ADB_KEYS_OWNER:-0:2000}"
+ADB_KEYS_OWNER="${ADB_KEYS_OWNER:-1000:2000}"
 ADB_KEYS_SECONTEXT="${ADB_KEYS_SECONTEXT:-u:object_r:adb_keys_file:s0}"
 ADB_SRC_EXPECTED_UID="${ADB_SRC_EXPECTED_UID:-0}"
 ADB_TARGET_EXPECTED_UIDS="${ADB_TARGET_EXPECTED_UIDS:-0 1000}"
+ADB_KEYS_KMSG_PATH="${ADB_KEYS_KMSG_PATH:-/dev/kmsg}"
 TRUST_ERR=""
 
 log_adb_restore() {
@@ -21,6 +22,11 @@ log_adb_restore() {
   _log_msg="$2"
   if command -v log >/dev/null 2>&1; then
     log -t deck_adb_keys -p "$_log_level" "$_log_msg" 2>/dev/null || true
+  fi
+  if [ -n "${ADB_KEYS_KMSG_PATH:-}" ] && [ ! -L "$ADB_KEYS_KMSG_PATH" ] && [ -w "$ADB_KEYS_KMSG_PATH" ]; then
+    if [ -c "$ADB_KEYS_KMSG_PATH" ] || [ -f "$ADB_KEYS_KMSG_PATH" ]; then
+      printf '[ADB-KEYS] %s\n' "$_log_msg" >> "$ADB_KEYS_KMSG_PATH" 2>/dev/null || true
+    fi
   fi
   printf '[ADB-KEYS] %s\n' "$_log_msg" >&2
 }
@@ -232,12 +238,12 @@ ensure_adb_dir() {
       TRUST_ERR="failed to create directory $_ead_dir"
       return 1
     }
-    chmod 0750 "$_ead_dir" 2>/dev/null || {
-      TRUST_ERR="failed to chmod 0750 on $_ead_dir"
-      return 1
-    }
     chown "$ADB_DIR_OWNER" "$_ead_dir" 2>/dev/null || {
       TRUST_ERR="failed to chown $ADB_DIR_OWNER on $_ead_dir"
+      return 1
+    }
+    chmod 02750 "$_ead_dir" 2>/dev/null || {
+      TRUST_ERR="failed to chmod 02750 on $_ead_dir"
       return 1
     }
     if command -v restorecon >/dev/null 2>&1; then
@@ -326,12 +332,14 @@ restore_adb_keys() {
 
   # Idempotent fast path: all baked keys are already present.
   if [ -e "$_rak_dst" ] && [ "$_rak_missing" -eq 0 ]; then
+    _rak_meta_updated=0
     _rak_cur_mode=$(get_mode "$_rak_dst") || _rak_cur_mode=""
     if [ "$_rak_cur_mode" != "640" ] && [ "$_rak_cur_mode" != "0640" ]; then
       chmod 0640 "$_rak_dst" 2>/dev/null || {
         TRUST_ERR="failed to chmod 0640 on $_rak_dst"
         return 1
       }
+      _rak_meta_updated=1
     fi
     _rak_want_uid="${ADB_KEYS_OWNER%%:*}"
     _rak_want_gid="${ADB_KEYS_OWNER#*:}"
@@ -342,8 +350,12 @@ restore_adb_keys() {
         TRUST_ERR="failed to chown $ADB_KEYS_OWNER on $_rak_dst"
         return 1
       }
+      _rak_meta_updated=1
     fi
     apply_adb_keys_selinux "$_rak_dst"
+    if [ "$_rak_meta_updated" -eq 1 ]; then
+      sync 2>/dev/null || true
+    fi
     return 0
   fi
 
@@ -412,6 +424,7 @@ restore_adb_keys() {
   }
 
   apply_adb_keys_selinux "$_rak_dst"
+  sync 2>/dev/null || true
   return 0
 }
 

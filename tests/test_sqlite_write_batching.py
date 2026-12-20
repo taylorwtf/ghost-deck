@@ -206,8 +206,8 @@ class TestGnssLogBatching(unittest.TestCase):
 
     MULTI_PROVIDER_DUMPSYS = (
         "Last Known Locations:\n"
-        "  gps: Location[provider=gps lat=37.7749 lon=-122.4194 alt=15.0 speed=0.0 accuracy=5.0 time=2026-12-20 11:00:00]\n"
-        "  network: Location[provider=network lat=37.7750 lon=-122.4195 alt=20.0 speed=0.0 accuracy=25.0 time=2026-12-20 11:00:01]\n"
+        "  gps: Location[gps 37.7749,-122.4194 alt=15.0 speed=0.0 accuracy=5.0 time=2026-12-20 11:00:00]\n"
+        "  network: Location[network 37.7750,-122.4195 alt=20.0 speed=0.0 accuracy=25.0 time=2026-12-20 11:00:01]\n"
         "Geofences:\n"
     )
 
@@ -225,7 +225,7 @@ class TestGnssLogBatching(unittest.TestCase):
         out_buf = io.StringIO()
         with mock.patch.object(gnss_log, "dumpsys_location", return_value=self.MULTI_PROVIDER_DUMPSYS), \
              mock.patch.object(gnss_log.sqlite3, "connect", side_effect=spy_connect):
-            _, _, added_fix, added_nofix = gnss_log.run_cycle(out_buf, None, 0.0, now_ts=1700000000.0)
+            added_fix, added_nofix = gnss_log.run_cycle(out_buf, {}, now_ts=1700000000.0)
 
         self.assertEqual(added_fix, 2)
         self.assertEqual(added_nofix, 0)
@@ -263,7 +263,7 @@ class TestGnssLogBatching(unittest.TestCase):
         with mock.patch.object(gnss_log, "dumpsys_location", return_value=self.MULTI_PROVIDER_DUMPSYS), \
              mock.patch.object(gnss_log.sqlite3, "connect", side_effect=failing_connect), \
              redirect_stderr(err_buf):
-            _, _, added_fix, added_nofix = gnss_log.run_cycle(out_buf, None, 0.0, now_ts=1700000000.0)
+            added_fix, added_nofix = gnss_log.run_cycle(out_buf, {}, now_ts=1700000000.0)
 
         self.assertEqual(added_fix, 0)
         self.assertEqual(added_nofix, 0)
@@ -290,7 +290,7 @@ class TestRfCollectorBatchingAndUsbState(unittest.TestCase):
         rf_collector.WIFISCAN_PATHS = (self.scan_path,)
         rf_collector.HIST_T.clear()
         rf_collector.WIFISCAN_LAST.clear()
-        rf_collector._SDR_SEEN.clear()
+        rf_collector.SEEN_SDR.clear()
         self.db = rf_collector.db_init()
         self.oui = {"AABBCC": "LabVendor"}
 
@@ -300,7 +300,7 @@ class TestRfCollectorBatchingAndUsbState(unittest.TestCase):
         rf_collector.WIFISCAN_PATHS = self._orig_paths
         rf_collector.HIST_T.clear()
         rf_collector.WIFISCAN_LAST.clear()
-        rf_collector._SDR_SEEN.clear()
+        rf_collector.SEEN_SDR.clear()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _make_usb_tree(self, devices):

@@ -4,6 +4,8 @@ from struct import pack, unpack, unpack_from, calcsize
 from subprocess import Popen, PIPE, DEVNULL, STDOUT
 from os.path import expandvars, dirname, realpath
 from os import makedirs, getenv, listdir
+from threading import Lock
+from time import monotonic
 from traceback import print_exc
 from shutil import copy2, which
 from logging import warning, debug
@@ -56,6 +58,9 @@ _DPL_LOG_TYPES = {
 
 
 class PcapDumper(DecodedSibsDumper):
+    FLUSH_RECORD_INTERVAL = 16
+    FLUSH_TIME_INTERVAL_S = 1.0
+
     def __init__(
         self,
         diag_input,
@@ -65,6 +70,11 @@ class PcapDumper(DecodedSibsDumper):
         include_ip_traffic,
     ):
 
+        self._file_lock = Lock()
+        self._closed = False
+        self._records_since_flush = 0
+        self._last_flush = 0.0
+
         self.pcap_file = pcap_file
 
         """
@@ -72,17 +82,22 @@ class PcapDumper(DecodedSibsDumper):
         """
 
         if not self.pcap_file.appending_to_file:
-            self.pcap_file.write(
-                pack(
-                    '<IHHi4xII',
-                    0xA1B2C3D4,  # PCAP Magic
-                    2,
-                    4,  # Version
-                    0,  # Timezone
-                    65535,  # Max packet length
-                    101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
+            with self._file_lock:
+                self.pcap_file.write(
+                    pack(
+                        '<IHHi4xII',
+                        0xA1B2C3D4,  # PCAP Magic
+                        2,
+                        4,  # Version
+                        0,  # Timezone
+                        65535,  # Max packet length
+                        101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
+                    )
                 )
-            )
+                self._flush_locked()
+                # Keep _last_flush at 0.0 so the first captured packet also
+                # flushes promptly.
+                self._last_flush = 0.0
 
         self.diag_input = diag_input
 
@@ -155,6 +170,9 @@ class PcapDumper(DecodedSibsDumper):
     """
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
+
+        if self._closed:
+            return
 
         packet = None
 
@@ -616,20 +634,7 @@ class PcapDumper(DecodedSibsDumper):
             packet = build_nr_rrc_log_ip(log_payload)
 
         if packet:
-            try:
-                self.pcap_file.write(
-                    pack(
-                        '<IIII',
-                        int(timestamp),
-                        int((timestamp * 1000000) % 1000000),
-                        len(packet),
-                        len(packet),
-                    )
-                    + packet
-                )
-
-            except BrokenPipeError:
-                self.diag_input.remove_module(self)
+            self._write_pcap_record(timestamp, packet)
 
         # Also write a reassembled 3G SIB if present
 
@@ -705,29 +710,86 @@ class PcapDumper(DecodedSibsDumper):
 
         assert len(packet) <= 65535
 
-        try:
-            self.pcap_file.write(
-                pack(
-                    '<IIII',
-                    int(timestamp),
-                    int((timestamp * 1000000) % 1000000),
-                    len(packet),
-                    len(packet),
-                )
-                + packet
-            )
+        self._write_pcap_record(timestamp, packet)
 
-        except BrokenPipeError:
+    def _flush_locked(self, now=None):
+        pcap_file = getattr(self, 'pcap_file', None)
+        if pcap_file is None or getattr(pcap_file, 'closed', False):
+            return
+        if hasattr(pcap_file, 'flush'):
+            pcap_file.flush()
+        self._records_since_flush = 0
+        self._last_flush = monotonic() if now is None else now
+
+    def _maybe_flush_locked(self):
+        self._records_since_flush += 1
+        now = monotonic()
+        if (
+            self._records_since_flush >= self.FLUSH_RECORD_INTERVAL
+            or (now - self._last_flush) >= self.FLUSH_TIME_INTERVAL_S
+        ):
+            self._flush_locked(now)
+
+    def _write_pcap_record(self, timestamp, packet):
+        record = (
+            pack(
+                '<IIII',
+                int(timestamp),
+                int((timestamp * 1000000) % 1000000),
+                len(packet),
+                len(packet),
+            )
+            + packet
+        )
+        broken_pipe = False
+        with self._file_lock:
+            if self._closed:
+                return
+            try:
+                self.pcap_file.write(record)
+                self._maybe_flush_locked()
+            except BrokenPipeError:
+                broken_pipe = True
+
+        if broken_pipe:
             self.diag_input.remove_module(self)
 
     def on_sib_decoding_error(self, decoding_error):
 
         pass
 
+    def flush(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            try:
+                self._flush_locked()
+            except BrokenPipeError:
+                pass
+
+    def close(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            self._closed = True
+            pcap_file = getattr(self, 'pcap_file', None)
+            if pcap_file is None or getattr(pcap_file, 'closed', False):
+                return
+            try:
+                if hasattr(pcap_file, 'flush'):
+                    pcap_file.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    pcap_file.close()
+                except BrokenPipeError:
+                    pass
+
     def __del__(self):
 
-        if getattr(self, 'pcap_file', None):
-            self.pcap_file.close()
+        if hasattr(self, '_file_lock'):
+            self.close()
 
 
 """
