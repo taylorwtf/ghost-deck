@@ -71,6 +71,22 @@ assert_contains() {
   esac
 }
 
+assert_not_contains() {
+  _name="$1"
+  _haystack="$2"
+  _needle="$3"
+  case "$_haystack" in
+    *"$_needle"*)
+      FAIL=$((FAIL + 1))
+      printf 'FAIL: %s (expected "%s" not to contain "%s")\n' "$_name" "$_haystack" "$_needle" >&2
+      ;;
+    *)
+      PASS=$((PASS + 1))
+      printf 'PASS: %s\n' "$_name"
+      ;;
+  esac
+}
+
 # --- Source boot/restore-adb-keys.sh with LIB_ONLY=1 ---
 LIB_ONLY=1
 # shellcheck source=../boot/restore-adb-keys.sh
@@ -124,7 +140,7 @@ ADB_DST_1="$ADB_DIR_1/adb_keys"
 assert_pass "restore missing /data/misc/adb and adb_keys succeeds" \
   restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1" "$CURRENT_UID" "$CURRENT_UID"
 
-assert_eq "created /data/misc/adb has mode 750" "750" "$(get_mode "$ADB_DIR_1")"
+assert_eq "created /data/misc/adb has mode 2750" "2750" "$(get_mode "$ADB_DIR_1")"
 assert_eq "restored adb_keys has mode 640" "640" "$(get_mode "$ADB_DST_1")"
 
 # Check no leftover sibling temp files
@@ -139,7 +155,7 @@ assert_eq "restored adb_keys has deduplicated keys without CR or comments" "$EXP
 # Check ownership and SELinux helper invocations
 CALLS_1=$(cat "$MOCK_LOG")
 assert_contains "chown 1000:2000 invoked on created /data/misc/adb" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1"
-assert_contains "chown 0:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 0:2000 $ADB_DIR_1/.adb_keys.tmp."
+assert_contains "chown 1000:2000 invoked on temp adb_keys before atomic mv" "$CALLS_1" "chown 1000:2000 $ADB_DIR_1/.adb_keys.tmp."
 assert_contains "chcon u:object_r:adb_keys_file:s0 invoked on adb_keys" "$CALLS_1" "chcon u:object_r:adb_keys_file:s0 $ADB_DST_1"
 assert_contains "restorecon invoked on adb_keys" "$CALLS_1" "restorecon $ADB_DST_1"
 
@@ -153,6 +169,80 @@ assert_pass "re-running restore on populated adb_keys succeeds" \
 INODE_AFTER=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
 assert_eq "idempotent re-run skips file rewrite (inode unchanged)" "$INODE_BEFORE" "$INODE_AFTER"
 assert_eq "idempotent re-run preserves exact content without duplication" "$EXPECTED_1" "$(cat "$ADB_DST_1")"
+
+# --- Test 2b/2c: Fast-path ownership preservation (1000:2000) and legacy repair (0:2000 -> 1000:2000) ---
+FP_STAT_BIN="$TMPDIR_ROOT/fp_stat_bin"
+mkdir -p "$FP_STAT_BIN"
+cat > "$FP_STAT_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  if [ "${3:-}" = "${MOCK_FP_DST:-}" ]; then
+    printf '%s\n' "${MOCK_FP_DST_UID:-1000}"
+  elif [ "${3:-}" = "${MOCK_FP_DIR:-}" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%g" ]; then
+  if [ "${3:-}" = "${MOCK_FP_DST:-}" ]; then
+    printf '%s\n' "${MOCK_FP_DST_GID:-2000}"
+  else
+    printf '2000\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_FP_DST:-}" ]; then
+    printf '640\n'
+  elif [ "${3:-}" = "${MOCK_FP_DIR:-}" ]; then
+    printf '2750\n'
+  elif [ -d "${3:-}" ]; then
+    printf '750\n'
+  else
+    printf '600\n'
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$FP_STAT_BIN/stat"
+
+MOCK_FP_DIR="$ADB_DIR_1"
+MOCK_FP_DST="$ADB_DST_1"
+MOCK_FP_DST_GID="2000"
+export MOCK_FP_DIR MOCK_FP_DST MOCK_FP_DST_GID
+
+# 2b: Existing 1000:2000 ownership stays intact without calling chown
+MOCK_FP_DST_UID="1000"
+export MOCK_FP_DST_UID
+INODE_FP_BEFORE=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+: > "$MOCK_LOG"
+PATH="$FP_STAT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "fast path succeeds when existing adb_keys is owned by 1000:2000" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1"
+PATH="$MOCK_BIN:$ORIG_PATH"
+INODE_FP_AFTER=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+CALLS_2B=$(cat "$MOCK_LOG")
+assert_eq "fast path with 1000:2000 keeps inode unchanged" "$INODE_FP_BEFORE" "$INODE_FP_AFTER"
+assert_not_contains "fast path does not re-chown already 1000:2000 adb_keys" "$CALLS_2B" "chown "
+
+# 2c: Existing legacy 0:2000 ownership is repaired to 1000:2000
+MOCK_FP_DST_UID="0"
+export MOCK_FP_DST_UID
+INODE_FP2_BEFORE=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+: > "$MOCK_LOG"
+PATH="$FP_STAT_BIN:$MOCK_BIN:$ORIG_PATH"
+assert_pass "fast path succeeds when existing adb_keys is owned by legacy 0:2000" \
+  restore_adb_keys "$SRC_KEYS" "$ADB_DIR_1" "$ADB_DST_1"
+PATH="$MOCK_BIN:$ORIG_PATH"
+INODE_FP2_AFTER=$(stat -c '%i' "$ADB_DST_1" 2>/dev/null || stat -f '%i' "$ADB_DST_1")
+CALLS_2C=$(cat "$MOCK_LOG")
+assert_eq "fast path repairing 0:2000 keeps inode unchanged" "$INODE_FP2_BEFORE" "$INODE_FP2_AFTER"
+assert_contains "fast path repairs 0:2000 adb_keys to 1000:2000" "$CALLS_2C" "chown 1000:2000 $ADB_DST_1"
+
+unset MOCK_FP_DIR MOCK_FP_DST MOCK_FP_DST_UID MOCK_FP_DST_GID
 
 # --- Test 3: Key merging preserves extra existing operator keys ---
 DATA_MISC_3="$TMPDIR_ROOT/case3/misc"
@@ -561,7 +651,7 @@ MOCK_STAT_UID="0"
 MOCK_STAT_DEFAULT_MODE="0700"
 export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
 
-for _m in 0755 0750 0700 0644 0640 0600 2755; do
+for _m in 0755 0750 0700 0644 0640 0600 2750 2755; do
   MOCK_STAT_MODE="$_m"
   export MOCK_STAT_MODE
 

@@ -10,7 +10,7 @@ ADB_KEYS_SRC="${ADB_KEYS_SRC:-/sbin/deck_adb_keys}"
 ADB_KEYS_DIR="${ADB_KEYS_DIR:-/data/misc/adb}"
 ADB_KEYS_DST="${ADB_KEYS_DST:-$ADB_KEYS_DIR/adb_keys}"
 ADB_DIR_OWNER="${ADB_DIR_OWNER:-1000:2000}"
-ADB_KEYS_OWNER="${ADB_KEYS_OWNER:-0:2000}"
+ADB_KEYS_OWNER="${ADB_KEYS_OWNER:-1000:2000}"
 ADB_KEYS_SECONTEXT="${ADB_KEYS_SECONTEXT:-u:object_r:adb_keys_file:s0}"
 ADB_SRC_EXPECTED_UID="${ADB_SRC_EXPECTED_UID:-0}"
 ADB_TARGET_EXPECTED_UIDS="${ADB_TARGET_EXPECTED_UIDS:-0 1000}"
@@ -232,12 +232,12 @@ ensure_adb_dir() {
       TRUST_ERR="failed to create directory $_ead_dir"
       return 1
     }
-    chmod 0750 "$_ead_dir" 2>/dev/null || {
-      TRUST_ERR="failed to chmod 0750 on $_ead_dir"
-      return 1
-    }
     chown "$ADB_DIR_OWNER" "$_ead_dir" 2>/dev/null || {
       TRUST_ERR="failed to chown $ADB_DIR_OWNER on $_ead_dir"
+      return 1
+    }
+    chmod 02750 "$_ead_dir" 2>/dev/null || {
+      TRUST_ERR="failed to chmod 02750 on $_ead_dir"
       return 1
     }
     if command -v restorecon >/dev/null 2>&1; then
