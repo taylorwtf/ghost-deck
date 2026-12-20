@@ -62,10 +62,31 @@ resolve_output_path() {
   printf '%s/%s\n' "$_abs_dir" "$_base"
 }
 
+decode_base64_to_file() {
+  _b64_in="$1"
+  _b64_out="$2"
+  if command -v base64 >/dev/null 2>&1; then
+    if printf '%s' "$_b64_in" | base64 -d > "$_b64_out" 2>/dev/null; then
+      return 0
+    fi
+    if printf '%s' "$_b64_in" | base64 -D > "$_b64_out" 2>/dev/null; then
+      return 0
+    fi
+    return 1
+  elif command -v openssl >/dev/null 2>&1; then
+    printf '%s' "$_b64_in" | openssl base64 -d -A > "$_b64_out" 2>/dev/null
+    return $?
+  else
+    die "no base64 decoder found (install base64 or openssl)"
+  fi
+}
+
 validate_public_keys_file() {
   _keys="$1"
   _out_sanitized="$2"
+  _decoded="${_out_sanitized}.decoded"
   _cr=$(printf '\r')
+  _tab=$(printf '\t')
   _count=0
 
   [ ! -L "$_keys" ] || die "keys file must not be a symlink: $_keys"
@@ -80,11 +101,55 @@ validate_public_keys_file() {
       *'-----BEGIN'*'PRIVATE KEY'*)
         die "refusing private key material in $_keys (pass public adbkey.pub only)"
         ;;
+      *'-----BEGIN'*|*'-----END'*)
+        die "refusing PEM-formatted key material in $_keys (pass Android adbkey.pub format only)"
+        ;;
+      ' '*|"$_tab"*)
+        die "invalid ADB public key line (unexpected leading whitespace) in $_keys"
+        ;;
     esac
+
+    _tok="${_line%%[ "$_tab"]*}"
+    case "$_tok" in
+      ssh-*|ecdsa-sha2-*|sk-ssh-*|sk-ecdsa-*)
+        die "refusing OpenSSH public key ($_tok) in $_keys (pass Android adbkey.pub format only)"
+        ;;
+      ''|*[!A-Za-z0-9+/=]*|*'='*[!=]*|*'==='*)
+        die "invalid ADB public key (malformed base64 token) in $_keys"
+        ;;
+    esac
+
+    if [ $(( ${#_tok} % 4 )) -ne 0 ]; then
+      die "invalid ADB public key (base64 token length not a multiple of 4) in $_keys"
+    fi
+
+    if ! decode_base64_to_file "$_tok" "$_decoded"; then
+      die "invalid ADB public key (base64 decode failed) in $_keys"
+    fi
+
+    _byte_len=$(wc -c < "$_decoded" | tr -d ' \n\t')
+    if [ "$_byte_len" != "524" ]; then
+      die "invalid ADB public key (decoded RSAPublicKey is $_byte_len bytes, expected 524) in $_keys"
+    fi
+
+    _mod_words=$(dd if="$_decoded" bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n\t')
+    if [ "$_mod_words" != "40000000" ]; then
+      die "invalid ADB public key (unexpected RSAPublicKey modulus size header: $_mod_words) in $_keys"
+    fi
+
+    _exp_hex=$(dd if="$_decoded" bs=1 skip=520 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n\t')
+    case "$_exp_hex" in
+      01000100|03000000) ;;
+      *)
+        die "invalid ADB public key (unexpected RSAPublicKey exponent: $_exp_hex) in $_keys"
+        ;;
+    esac
+
     printf '%s\n' "$_line" >> "$_out_sanitized"
     _count=$((_count + 1))
   done < "$_keys"
 
+  rm -f "$_decoded"
   [ "$_count" -gt 0 ] || die "keys file contains no valid public key lines: $_keys"
   chmod 0600 "$_out_sanitized"
 }
@@ -154,8 +219,24 @@ fi
 [ -n "$MAGISKBOOT" ] && [ -x "$MAGISKBOOT" ] || die "magiskboot executable not found (pass --magiskboot or --magisk-dir)"
 MAGISKBOOT_ABS=$(resolve_existing_path "$MAGISKBOOT")
 
+WORK_DIR=""
+STAGED_OUT=""
+cleanup() {
+  if [ -n "${WORK_DIR:-}" ]; then
+    rm -rf "$WORK_DIR"
+  fi
+  if [ -n "${STAGED_OUT:-}" ]; then
+    rm -f "$STAGED_OUT"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deck_boot_patch.XXXXXX")
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+OUT_DIR=$(dirname -- "$OUT_IMG_ABS")
+OUT_BASE=$(basename -- "$OUT_IMG_ABS")
+STAGED_OUT=$(mktemp "$OUT_DIR/.${OUT_BASE}.tmp.XXXXXX")
 
 STAGED_KEYS="$WORK_DIR/deck_adb_keys"
 validate_public_keys_file "$KEYS_FILE_ABS" "$STAGED_KEYS"
@@ -216,8 +297,10 @@ mkdir -p "$UNPACK_DIR"
   fi
 
   printf '[PATCH] Repacking boot image to %s...\n' "$OUT_IMG_ABS"
-  "$MAGISKBOOT_ABS" repack "$BASE_IMG" "$OUT_IMG_ABS"
+  "$MAGISKBOOT_ABS" repack "$BASE_IMG" "$STAGED_OUT"
 )
 
-[ -f "$OUT_IMG_ABS" ] || die "magiskboot repack did not produce $OUT_IMG_ABS"
+[ -s "$STAGED_OUT" ] || die "magiskboot repack produced empty or missing output: $OUT_IMG_ABS"
+mv -f "$STAGED_OUT" "$OUT_IMG_ABS"
+STAGED_OUT=""
 printf '[PATCH] Success: wrote %s with overlay.d ADB key restore hook.\n' "$OUT_IMG_ABS"

@@ -108,8 +108,8 @@ SRC_DIR="$TMPDIR_ROOT/overlay_sbin"
 mkdir -p "$SRC_DIR"
 chmod 750 "$SRC_DIR"
 SRC_KEYS="$SRC_DIR/deck_adb_keys"
-KEY1="QAAAAB3NzaC1yc2EAAAADAQABAAABAQTestKeyOne+slash/eq== operator@i9-host"
-KEY2="QAAAAB3NzaC1yc2EAAAADAQABAAABAQTestKeyTwo+slash/eq== backup@workstation"
+KEY1="QAAAAHFWNBIlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkSUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+Dh4uPk5ebn6Onq6+zt7u/w8fLz9PX29/j5+vv8/f7/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSAEAAQA= operator@i9-host"
+KEY2="QAAAAHJWNBJKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkQEAAQA= backup@workstation"
 printf '# operator keys\n%s\r\n\n%s\n%s\n' "$KEY1" "$KEY2" "$KEY1" > "$SRC_KEYS"
 chmod 600 "$SRC_KEYS"
 
@@ -160,7 +160,7 @@ ADB_DIR_3="$DATA_MISC_3/adb"
 ADB_DST_3="$ADB_DIR_3/adb_keys"
 mkdir -p "$ADB_DIR_3"
 chmod 750 "$ADB_DIR_3"
-EXTRA_KEY="QAAAAB3NzaC1yc2EAAAADAQABAAABAQExistingExtraKey== existing@laptop"
+EXTRA_KEY="QAAAAHNWNBJvcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTlJWWl5iZmpucnZ6foKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr/AwcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3+Dh4uPk5ebn6Onq6+zt7u/w8fLz9PX29/j5+vv8/f7/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1u29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2gEAAQA= existing@laptop"
 # Intentionally omit trailing newline on existing file and include KEY1 already
 printf '%s\n%s' "$EXTRA_KEY" "$KEY1" > "$ADB_DST_3"
 chmod 640 "$ADB_DST_3"
@@ -328,7 +328,21 @@ case "$cmd" in
     done
     ;;
   repack)
+    base_img="$1"
     out_img="$2"
+    # Simulate real magiskboot behavior: truncate output before reading base_img.
+    : > "$out_img"
+    if [ ! -s "$base_img" ]; then
+      printf 'mock magiskboot: base_img truncated or empty: %s\n' "$base_img" >&2
+      exit 1
+    fi
+    if [ "${MOCK_REPACK_FAIL:-0}" = "1" ]; then
+      printf 'PARTIAL_CORRUPT_OUTPUT\n' > "$out_img"
+      exit 1
+    fi
+    if [ "${MOCK_REPACK_EMPTY:-0}" = "1" ]; then
+      exit 0
+    fi
     cp ramdisk.cpio "$out_img"
     ;;
   *)
@@ -393,6 +407,122 @@ assert_fail "patch-boot-adb-keys.sh rejects symlinked keys file" \
     --keys "$SYM_PUB_KEY" \
     --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
     --out "$PKG_DIR/should-not-exist2.img"
+
+# Same-path --boot and --out repack without --magisk-dir preserves input during repack
+INPLACE_DIR="$PKG_DIR/inplace_ok"
+mkdir -p "$INPLACE_DIR"
+INPLACE_BOOT="$INPLACE_DIR/boot.img"
+printf 'STOCK_INPLACE_BOOT_IMAGE\n' > "$INPLACE_BOOT"
+assert_pass "patch-boot-adb-keys.sh succeeds on same-path --boot and --out without --magisk-dir" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$INPLACE_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$INPLACE_BOOT"
+
+INPLACE_OUT=$(cat "$INPLACE_BOOT")
+assert_contains "in-place repacked boot.img contains original payload" "$INPLACE_OUT" "STOCK_INPLACE_BOOT_IMAGE"
+assert_contains "in-place repacked boot.img contains overlay.d/sbin/deck_adb_keys" "$INPLACE_OUT" "FILE 0600 overlay.d/sbin/deck_adb_keys"
+INPLACE_FILES=$(ls -A "$INPLACE_DIR" | tr '\n' ' ')
+assert_eq "no leftover temporary staging files after in-place repack" "boot.img " "$INPLACE_FILES"
+
+# Failed repack preserves original in-place boot image and cleans up staging file
+FAIL_REPACK_DIR="$PKG_DIR/inplace_fail"
+mkdir -p "$FAIL_REPACK_DIR"
+FAIL_REPACK_BOOT="$FAIL_REPACK_DIR/boot.img"
+printf 'ORIGINAL_UNTOUCHED_BOOT_IMAGE\n' > "$FAIL_REPACK_BOOT"
+assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack exits non-zero" \
+  env MOCK_REPACK_FAIL=1 sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$FAIL_REPACK_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$FAIL_REPACK_BOOT"
+assert_eq "failed repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+FAIL_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
+assert_eq "no leftover temporary staging files after failed repack" "boot.img " "$FAIL_REPACK_FILES"
+
+# Empty repack output (exit 0, 0-byte output) is rejected and preserves original boot image
+assert_fail "patch-boot-adb-keys.sh fails when magiskboot repack produces empty output" \
+  env MOCK_REPACK_EMPTY=1 sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$FAIL_REPACK_BOOT" \
+    --keys "$PUB_KEY_FILE" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$FAIL_REPACK_BOOT"
+assert_eq "empty repack preserves original boot.img content" "ORIGINAL_UNTOUCHED_BOOT_IMAGE" "$(cat "$FAIL_REPACK_BOOT")"
+EMPTY_REPACK_FILES=$(ls -A "$FAIL_REPACK_DIR" | tr '\n' ' ')
+assert_eq "no leftover temporary staging files after empty repack" "boot.img " "$EMPTY_REPACK_FILES"
+
+# Reject OpenSSH ssh-rsa public key
+SSH_RSA_KEY="$PKG_DIR/id_rsa.pub"
+printf 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDummyOpenSSHKeyData== operator@host\n' > "$SSH_RSA_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects OpenSSH ssh-rsa public key" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$SSH_RSA_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-ssh-rsa.img"
+
+# Reject OpenSSH ssh-ed25519 public key
+SSH_ED25519_KEY="$PKG_DIR/id_ed25519.pub"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDummyEd25519KeyData operator@host\n' > "$SSH_ED25519_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects OpenSSH ssh-ed25519 public key" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$SSH_ED25519_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-ssh-ed25519.img"
+
+# Reject PEM PUBLIC KEY header
+PEM_PUB_KEY="$PKG_DIR/pem_pub.pem"
+printf '%s\n%s\n%s\n' '-----BEGIN PUBLIC KEY-----' 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A' '-----END PUBLIC KEY-----' > "$PEM_PUB_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects PEM PUBLIC KEY format" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$PEM_PUB_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-pem-pub.img"
+
+# Reject malformed / non-base64 key lines
+MALFORMED_KEY="$PKG_DIR/malformed.pub"
+printf 'not-valid-base64!!! operator@host\n' > "$MALFORMED_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects malformed non-base64 key line" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$MALFORMED_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-malformed.img"
+
+# Reject truncated base64 token (valid base64 but not 524-byte Android RSAPublicKey)
+SHORT_KEY="$PKG_DIR/short.pub"
+printf 'QAAAAB3NzaC1yc2EAAAADAQABAAABAQTestKeyOne+slash/eq== operator@host\n' > "$SHORT_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects truncated base64 RSAPublicKey" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$SHORT_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-short.img"
+
+# Reject 524-byte base64 payload with invalid RSAPublicKey header (modulus_size_words != 64)
+BAD_HDR_KEY="$PKG_DIR/bad_hdr.pub"
+printf '%0699d= operator@host\n' 0 | tr '0' 'A' > "$BAD_HDR_KEY"
+assert_fail "patch-boot-adb-keys.sh rejects 524-byte base64 with invalid RSAPublicKey header" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$BAD_HDR_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/should-not-exist-bad-hdr.img"
+assert_eq "rejected key validation does not create output image" "0" "$([ -e "$PKG_DIR/should-not-exist-bad-hdr.img" ] && printf 1 || printf 0)"
+
+# Accept valid Android RSAPublicKey without trailing comment (and exponent 3)
+NO_COMMENT_KEY="$PKG_DIR/nocomment.pub"
+KEY_EXP3="QAAAAHRWNBKUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOEhYaHiImKi4yNjo+QkZKTJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIwMAAAA="
+printf '%s\n' "$KEY_EXP3" > "$NO_COMMENT_KEY"
+assert_pass "patch-boot-adb-keys.sh accepts valid Android RSAPublicKey without comment" \
+  sh "$REPO_ROOT/boot/patch-boot-adb-keys.sh" \
+    --boot "$STOCK_BOOT" \
+    --keys "$NO_COMMENT_KEY" \
+    --magiskboot "$FAKE_MAGISK_DIR/magiskboot" \
+    --out "$PKG_DIR/nocomment-out.img"
 
 PATH="$ORIG_PATH"
 
