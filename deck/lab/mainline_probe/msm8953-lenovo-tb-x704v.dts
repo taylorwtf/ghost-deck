@@ -61,6 +61,24 @@
 			ftrace-size = <0x00020000>;
 			pmsg-size = <0x00020000>;
 		};
+
+		/* UNVERIFIED: confirm GPU zap-shader reserved memory address/size from downstream DTB */
+		gpu_mem: gpu@8f600000 {
+			no-map;
+			reg = <0x0 0x8f600000 0x0 0x00200000>;
+		};
+
+		/* UNVERIFIED: confirm modem MPSS reserved memory address/size from downstream DTB */
+		mpss_mem: mpss@86800000 {
+			no-map;
+			reg = <0x0 0x86800000 0x0 0x06600000>;
+		};
+
+		/* UNVERIFIED: confirm WCNSS reserved memory address/size from downstream DTB */
+		wcnss_mem: wcnss@8f800000 {
+			no-map;
+			reg = <0x0 0x8f800000 0x0 0x00700000>;
+		};
 	};
 
 	gpio-keys {
@@ -77,25 +95,15 @@
 		};
 	};
 
-	/* UNVERIFIED: confirm fixed regulators (panel AVDD/AVEE, touch VDD) from downstream DTB */
-	reg_lcd_vsp: regulator-lcd-vsp {
-		compatible = "regulator-fixed";
-		regulator-name = "lcd_vsp";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		/* UNVERIFIED: placeholder GPIO from kuntao reference */
-		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-	};
-
-	reg_lcd_vsn: regulator-lcd-vsn {
-		compatible = "regulator-fixed";
-		regulator-name = "lcd_vsn";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		/* UNVERIFIED: placeholder GPIO from kuntao reference */
-		gpio = <&tlmm 95 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
+	/*
+	 * USB ID extcon placeholder for OTG/peripheral role detection.
+	 * UNVERIFIED: confirm PMI8950 USB ID vs GPIO extcon wiring from downstream DTB.
+	 */
+	usb_id: usb-id {
+		compatible = "linux,extcon-usb-gpio";
+		id-gpios = <&tlmm 134 GPIO_ACTIVE_HIGH>; /* UNVERIFIED: placeholder USB ID GPIO */
+		pinctrl-0 = <&usb_id_default>;
+		pinctrl-names = "default";
 	};
 };
 
@@ -171,9 +179,10 @@
 		compatible = "lenovo,tb-x704v-nt51021b"; /* UNVERIFIED: draft compatible for generator output */
 		reg = <0>;
 
-		/* UNVERIFIED: confirm panel power rails and reset GPIO on-device */
-		vsp-supply = <&reg_lcd_vsp>;
-		vsn-supply = <&reg_lcd_vsn>;
+		/* UNVERIFIED: confirm panel power rails (PMI8950 LAB +5.5V / IBB -5.5V), backlight, and reset GPIO */
+		vsp-supply = <&pmi8950_lab>;
+		vsn-supply = <&pmi8950_ibb>;
+		backlight = <&pmi8950_wled>;
 		reset-gpios = <&tlmm 61 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder GPIO 61 */
 
 		pinctrl-0 = <&panel_reset_default>;
@@ -199,6 +208,42 @@
 };
 
 /*
+ * PMI8950 LAB (+5.5V AVDD / VSP), IBB (-5.5V inverting AVEE / VSN), and WLED backlight.
+ * UNVERIFIED: confirm whether TB-X704V drives NT51021B via PMI8950 LAB/IBB + WLED
+ *             or an external I2C/PWM bias/backlight IC from the downstream DTB.
+ */
+&pmi8950_lab {
+	status = "okay";
+	regulator-min-microvolt = <5500000>;
+	regulator-max-microvolt = <5500000>;
+};
+
+&pmi8950_ibb {
+	status = "okay";
+	/* Inverting buck-boost negative rail: -5.5V (AVEE / VSN) */
+	regulator-min-microvolt = <5500000>;
+	regulator-max-microvolt = <5500000>;
+	qcom,discharge-resistor-kohms = <300>;
+};
+
+&pmi8950_wled {
+	status = "okay";
+	qcom,current-limit-microamp = <20000>; /* UNVERIFIED: confirm WLED string current limit */
+	qcom,num-strings = <2>; /* UNVERIFIED: confirm WLED string count on TB-X704V */
+};
+
+/*
+ * Modem subsystem (MPSS) remoteproc for mainline QMI / QRTR LTE parity testing.
+ * Required to unblock graduation step 4 (feasibility_matrix.py:L160-L166).
+ * UNVERIFIED: confirm modem/mba firmware paths and QRTR/SMD channels on-device.
+ */
+&mpss {
+	status = "okay";
+	memory-region = <&mpss_mem>;
+	firmware-name = "qcom/msm8953/mba.mbn", "qcom/msm8953/modem.mbn"; /* UNVERIFIED: stage squashed modem PIL outside Git */
+};
+
+/*
  * Internal eMMC storage (read-only / non-destructive test during RAM boot).
  * UNVERIFIED: regulator rails and bus-width from downstream DTB.
  */
@@ -209,15 +254,37 @@
 };
 
 /*
+ * External microSD card slot (mmc1 alias).
+ * UNVERIFIED: confirm SDHC2 rails and card-detect GPIO from downstream DTB.
+ */
+&sdhc_2 {
+	status = "okay";
+	vmmc-supply = <&pm8953_l11>; /* UNVERIFIED: confirm microSD vmmc rail */
+	vqmmc-supply = <&pm8953_l12>; /* UNVERIFIED: confirm microSD vqmmc rail */
+	cd-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder CD GPIO */
+	pinctrl-0 = <&sdc2_cd_default>;
+	pinctrl-names = "default";
+};
+
+/*
  * USB OTG / gadget console for RAM-boot verification.
- * UNVERIFIED: PMI8950 extcon / VBUS detection wiring on TB-X704V.
+ * UNVERIFIED: PMI8950 extcon / VBUS detection and HS PHY supply wiring on TB-X704V.
  */
 &usb3 {
 	status = "okay";
+	extcon = <&usb_id>; /* UNVERIFIED: confirm extcon phandle on TB-X704V */
 };
 
 &usb3_dwc3 {
 	dr_mode = "peripheral";
+	extcon = <&usb_id>;
+};
+
+&usb_hs_phy {
+	status = "okay";
+	vdd-supply = <&pm8953_l3>; /* UNVERIFIED: confirm USB HS PHY 0.925V rail */
+	vdda-pll-supply = <&pm8953_l7>; /* UNVERIFIED: confirm USB HS PHY 1.8V PLL rail */
+	vdda-phy-dpdm-supply = <&pm8953_l13>; /* UNVERIFIED: confirm USB HS PHY 3.075V DPDM rail */
 };
 
 /*
@@ -227,6 +294,7 @@
  */
 &wcnss {
 	status = "okay";
+	memory-region = <&wcnss_mem>;
 	vddpx-supply = <&pm8953_l5>; /* UNVERIFIED: confirm WCNSS rails */
 	vddxo-supply = <&pm8953_l7>;
 	vddrf-supply = <&pm8953_l9>;
@@ -288,6 +356,21 @@
 			regulator-max-microvolt = <3000000>;
 		};
 
+		pm8953_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3125000>;
+		};
+
 		pm8953_l19: l19 {
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1350000>;
@@ -323,5 +406,19 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+	};
+
+	sdc2_cd_default: sdc2-cd-default-state {
+		pins = "gpio133";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	usb_id_default: usb-id-default-state {
+		pins = "gpio134";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
 	};
 };

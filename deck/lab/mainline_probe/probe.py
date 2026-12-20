@@ -35,7 +35,9 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         lab_runtime_dir,
     )
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
+    from deck.lab.mainline_probe.dtb_extractor import extract_from_downstream_dts
     from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
+    from deck.lab.mainline_probe.firmware_staging import check_a506_zap_staging
     from deck.lab.mainline_probe.lte_parity_gate import (
         evaluate_lte_parity,
         load_qmi_observation_file,
@@ -57,7 +59,9 @@ else:
         lab_runtime_dir,
     )
     from .artifacts import validate_all_offline_artifacts
+    from .dtb_extractor import extract_from_downstream_dts
     from .feasibility_matrix import build_feasibility_matrix
+    from .firmware_staging import check_a506_zap_staging
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
 
@@ -100,6 +104,13 @@ def execute_probe(
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
+    downstream_input_path: Optional[str] = None,
+    output_manifest_path: Optional[str] = None,
+    panel_node_filter: Optional[str] = None,
+    split_dir: Optional[str] = None,
+    squashed_dir: Optional[str] = None,
+    dtc_bin: str = "dtc",
+    pil_squasher_bin: str = "pil-squasher",
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
@@ -177,6 +188,49 @@ def execute_probe(
                 "status": parity_res["status"],
                 "reason": parity_res["reason"],
                 "parity": parity_res,
+            }
+        elif action == "extract":
+            if not downstream_input_path:
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": STATUS_FAIL,
+                    "reason": "FAIL_EXTRACTION_ERROR",
+                    "detail": "Missing required --input path to downstream .dts or .dtb file.",
+                }
+            else:
+                ext_res = extract_from_downstream_dts(
+                    downstream_input_path,
+                    output_manifest_path=output_manifest_path,
+                    base_manifest_path=panel_manifest_path,
+                    draft_dts_path=dts_path,
+                    panel_node_filter=panel_node_filter,
+                    dtc_bin=dtc_bin,
+                    runner=runner,
+                )
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": ext_res["status"],
+                    "reason": ext_res["reason"],
+                    "extraction": ext_res,
+                }
+        elif action == "firmware-check":
+            fw_res = check_a506_zap_staging(
+                split_dir=split_dir,
+                squashed_dir=squashed_dir,
+                dts_path=dts_path,
+                pil_squasher_bin=pil_squasher_bin,
+            )
+            payload = {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": ts,
+                "status": fw_res["status"],
+                "reason": fw_res["reason"],
+                "firmware": fw_res,
             }
         elif action == "matrix":
             payload = {
@@ -283,6 +337,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit operator sign-off waiving 0xB0C0/0xB112 /dev/diag gap.",
     )
 
+    p_extract = sub.add_parser(
+        "extract",
+        help="Extract downstream MDSS DSI panel parameters into manifest and DTS gap report.",
+    )
+    p_extract.add_argument("--input", required=True, help="Path to local downstream .dts or .dtb dump.")
+    p_extract.add_argument("--output", default=None, help="Output path for populated panel manifest JSON.")
+    p_extract.add_argument("--dts", default=None, help="Optional draft DTS path for UNVERIFIED marker report.")
+    p_extract.add_argument("--panel-manifest", default=None, help="Optional base panel manifest JSON path.")
+    p_extract.add_argument("--panel-node", default=None, help="Optional panel node name substring filter.")
+    p_extract.add_argument("--dtc-bin", default="dtc", help="Optional dtc binary for .dtb decompilation.")
+
+    p_fw = sub.add_parser(
+        "firmware-check",
+        help="Read-only check of operator-staged a506_zap split PIL segments or squashed .mbn outside Git.",
+    )
+    p_fw.add_argument("--split-dir", default=None, help="Directory holding a506_zap.{mdt,b00,b01,b02}.")
+    p_fw.add_argument("--squashed-dir", default=None, help="Directory holding squashed qcom/msm8953/a506_zap.mbn.")
+    p_fw.add_argument("--dts", default=None, help="Optional draft DTS path to cross-check firmware-name.")
+    p_fw.add_argument("--pil-squasher-bin", default="pil-squasher", help="Optional pil-squasher binary name.")
+
     sub.add_parser("matrix", help="Print structured hardware feasibility matrix and graduation criteria.")
     return parser
 
@@ -309,6 +383,13 @@ def main(
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
         dts_path=getattr(args, "dts", None),
         panel_manifest_path=getattr(args, "panel_manifest", None),
+        downstream_input_path=getattr(args, "input", None),
+        output_manifest_path=getattr(args, "output", None),
+        panel_node_filter=getattr(args, "panel_node", None),
+        split_dir=getattr(args, "split_dir", None),
+        squashed_dir=getattr(args, "squashed_dir", None),
+        dtc_bin=getattr(args, "dtc_bin", "dtc"),
+        pil_squasher_bin=getattr(args, "pil_squasher_bin", "pil-squasher"),
     )
 
     print(json.dumps(result, indent=2, sort_keys=True))

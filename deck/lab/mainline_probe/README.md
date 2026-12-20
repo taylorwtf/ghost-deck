@@ -20,11 +20,13 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 
 - `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
-- `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
+- `artifacts.py`: Offline Python 3 stdlib semantic DTS analyzer (phandle resolution, subsystem checks, negative-rail validation, optional `dtc` warnings) and two-state (`UNVERIFIED`/`VERIFIED`) panel manifest validator.
+- `dtb_extractor.py`: Pure-Python downstream Qualcomm MDSS DSI `.dts`/`.dtb` extractor that populates `nt51021b_panel_manifest.json` with SHA-256 provenance and emits a structured `UNVERIFIED` DTS marker gap report.
+- `firmware_staging.py`: Read-only verifier for operator-staged `a506_zap` split PIL segments (`a506_zap.mdt`, `.b00`, `.b01`, `.b02`) vs squashed `qcom/msm8953/a506_zap.mbn` outside Git, printing exact `pil-squasher` guidance.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `extract`, `firmware-check`, `ram-boot`, `parity`, `matrix`).
 
 ## Usage
 
@@ -34,6 +36,16 @@ python3 -m deck.lab.mainline_probe
 
 # Offline validation of TB-X704V DTS draft and NT51021B manifest
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate
+
+# Extract downstream MDSS DSI panel parameters into a verified manifest + DTS gap report
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe extract \
+  --input /tmp/tb_x704v_downstream.dts \
+  --output /tmp/nt51021b_panel_manifest.verified.json
+
+# Read-only check of operator-staged a506_zap split PIL segments or squashed .mbn outside Git
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe firmware-check \
+  --split-dir /tmp/tb-x704v-pil-split \
+  --squashed-dir /tmp/tb-x704v-firmware
 
 # Dry-run RAM-boot verification (offline SHA-256 + command guard check)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \
