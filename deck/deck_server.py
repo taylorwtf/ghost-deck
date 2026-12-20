@@ -2553,9 +2553,17 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
-            self.contact_api()
+            try:
+                self.contact_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hists"):
-            self.hists_api()
+            try:
+                self.hists_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
@@ -2569,7 +2577,11 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
-            self.meta_api()
+            try:
+                self.meta_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hist"):
             try:
                 self._send(200, json.dumps(hist_bundle()))
@@ -2611,15 +2623,48 @@ class H(BaseHTTPRequestHandler):
         key = (q.get("key") or [""])[0]
         if not key:
             self._send_json_error(400, "key", key="err"); return
-        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False, "active_days_7d": 0}
+        if not os.path.exists(RFDB):
+            self._send(200, json.dumps(out))
+            return
         with contextlib.closing(s2_db()) as c:
+            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                out["hist"].append([round(ts), v])
+            out["hist"].reverse()
             if key.startswith("w:"):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
-            out["hist"].reverse()
+            elif key.startswith("c:"):
+                lte_facts = {}
+                try:
+                    pci = int(key[2:])
+                except ValueError:
+                    pci = None
+                if pci is not None:
+                    try:
+                        for _ts, data in c.execute("SELECT ts, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 10", (pci,)):
+                            try:
+                                j = json.loads(data)
+                            except Exception:
+                                continue
+                            if not isinstance(j, dict):
+                                continue
+                            if any(j.get(fld) is not None for fld in ("cell_id", "tac", "mcc", "mnc")):
+                                for fld in ("cell_id", "tac", "mcc", "mnc"):
+                                    if j.get(fld) is not None:
+                                        lte_facts[fld] = j[fld]
+                                break
+                    except sqlite3.OperationalError:
+                        pass
+                minmax = c.execute("SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?", (key,)).fetchone()
+                if minmax and minmax[0] is not None:
+                    lte_facts["first"] = minmax[0]
+                    lte_facts["last"] = minmax[1]
+                if out["hist"]:
+                    lte_facts["rssi"] = out["hist"][-1][1]
+                if lte_facts:
+                    out["facts"] = lte_facts
             n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
@@ -2636,6 +2681,9 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
+        if not os.path.exists(RFDB):
+            self._send(200, json.dumps({}))
+            return
         t0 = time.time() - mins * 60
         out = {}
         with contextlib.closing(s2_db()) as c:
@@ -2647,6 +2695,9 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps(out))
 
     def meta_api(self):
+        if not os.path.exists(RFDB):
+            self._send(200, json.dumps({"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0}))
+            return
         with contextlib.closing(s2_db()) as c:
             watch = [r[0] for r in c.execute("SELECT key FROM watch")]
             occ = {}
