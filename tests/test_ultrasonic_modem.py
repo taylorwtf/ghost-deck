@@ -626,5 +626,383 @@ class TestStage2UltrasonicModem(unittest.TestCase):
         self.assertLessEqual(writer.total_bytes(), cap_bytes)
 
 
+class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_ultrasonic_hardening_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "ultrasonic_modem.lock")
+        self.report_path = os.path.join(self.tmpdir, "hf_sweep_report.json")
+        self.jsonl_path = os.path.join(self.tmpdir, "ultrasonic_modem.jsonl")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _is_alsa_lock_free(self) -> bool:
+        from deck.lab import acoustic_probe
+
+        fh = acoustic_probe.acquire_alsa_lock_nb(self.alsa_lock)
+        if fh is None:
+            return False
+        acoustic_probe.release_alsa_lock(fh)
+        return True
+
+    def _make_stub_cap_tone(self, name: str = "stub_cap_tone.py") -> str:
+        return _write_executable(
+            os.path.join(self.tmpdir, name),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = 8192\n"
+            "vals = [int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+
+    def test_concurrent_duplex_probe_fails_on_tinyplay_exit_1_and_marks_assumption(self) -> None:
+        from deck.lab.ultrasonic_modem import STANDBY_UNSUPPORTED_RATE
+
+        stub_cap = self._make_stub_cap_tone()
+        fail_play = _write_executable(
+            os.path.join(self.tmpdir, "fail_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n",
+        )
+        res = hf_sweep.run_concurrent_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=stub_cap,
+            tinyplay_bin=fail_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(res["play_returncode"], 1)
+        self.assertIn("tinyplay exited with code 1", res.get("detail", ""))
+
+        assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=[],
+            duplex_matrix={"concurrent_duplex": res},
+            passband={"usable": False},
+        )
+        self.assertEqual(
+            assumptions["concurrent_tinyplay_capture_duplex"],
+            "FAILED_USE_HALF_DUPLEX",
+        )
+
+    def test_concurrent_duplex_probe_allows_expected_sigterm_on_tinyplay(self) -> None:
+        stub_cap = self._make_stub_cap_tone()
+        sleep_play = _write_executable(
+            os.path.join(self.tmpdir, "sleep_play.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        res = hf_sweep.run_concurrent_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=stub_cap,
+            tinyplay_bin=sleep_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["play_returncode"], -15)
+
+    def test_alsa_lock_free_during_wav_and_dsp_in_hf_sweep_and_modem(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        stub_cap = self._make_stub_cap_tone()
+        stub_play_ok = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_ok.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        lock_states: dict[str, list[bool]] = {
+            "generate_stimulus_wav": [],
+            "read_wav_pcm16": [],
+            "analyze_tone_response": [],
+            "modulate_packet": [],
+            "demodulate_wav": [],
+        }
+
+        orig_gen = acoustic_probe.generate_stimulus_wav
+        orig_read = acoustic_probe.read_wav_pcm16
+        orig_tone = hf_sweep.analyze_tone_response
+        orig_mod = modem.modulate_packet
+        orig_demod = modem.demodulate_wav
+
+        def wrap(name, fn):
+            def _inner(*args, **kwargs):
+                lock_states[name].append(self._is_alsa_lock_free())
+                return fn(*args, **kwargs)
+            return _inner
+
+        payload = b"LOCK-SCOPE-CHECK"
+        wav_fixture = os.path.join(self.tmpdir, "pkt_fixture.wav")
+        mod_fix = modem.modulate_packet(
+            payload,
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+        )
+        modem.write_pcm16_wav(wav_fixture, mod_fix["samples"], 48000)
+        stub_cap_pkt = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_pkt.py"),
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            f"shutil.copyfile({wav_fixture!r}, sys.argv[1])\n"
+            "sys.exit(0)\n",
+        )
+
+        with (
+            mock.patch.object(
+                acoustic_probe,
+                "generate_stimulus_wav",
+                side_effect=wrap("generate_stimulus_wav", orig_gen),
+            ),
+            mock.patch.object(
+                acoustic_probe,
+                "read_wav_pcm16",
+                side_effect=wrap("read_wav_pcm16", orig_read),
+            ),
+            mock.patch.object(
+                hf_sweep,
+                "analyze_tone_response",
+                side_effect=wrap("analyze_tone_response", orig_tone),
+            ),
+            mock.patch.object(
+                modem,
+                "modulate_packet",
+                side_effect=wrap("modulate_packet", orig_mod),
+            ),
+            mock.patch.object(
+                modem,
+                "demodulate_wav",
+                side_effect=wrap("demodulate_wav", orig_demod),
+            ),
+        ):
+            seq_res = hf_sweep.run_sequential_half_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=stub_play_ok,
+                alsa_lock=self.alsa_lock,
+            )
+            self.assertEqual(seq_res["status"], "OK")
+
+            conc_res = hf_sweep.run_concurrent_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=stub_play_ok,
+                alsa_lock=self.alsa_lock,
+            )
+            self.assertEqual(conc_res["status"], "OK")
+
+            tx_res = modem.transmit_packet(
+                payload,
+                tinyplay_bin=stub_play_ok,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(tx_res["status"], "OK")
+
+            rx_res = modem.receive_packet(
+                window_s=1.0,
+                tinycap_bin=stub_cap_pkt,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(rx_res["status"], "OK")
+            self.assertTrue(rx_res["decoded"])
+
+        for stage_name, states in lock_states.items():
+            self.assertTrue(states, f"Expected {stage_name} to be invoked")
+            self.assertTrue(
+                all(states),
+                f"ALSA_LOCK was held during {stage_name}: {states}",
+            )
+
+    def test_transmit_packet_rejects_overlong_bursts_before_acquiring_alsa_lock(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+
+        # Case 1: 32-byte BFSK at 500 Hz spacing -> 2.220 s (> 2.0 s)
+        with mock.patch.object(
+            acoustic_probe, "acquire_alsa_lock_nb"
+        ) as mock_acquire:
+            res_500 = modem.transmit_packet(
+                b"A" * 32,
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_HAMMING74,
+                carriers_hz=(19000.0, 19500.0),
+                sample_rate=48000,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_500["status"], "ERROR")
+            self.assertEqual(res_500["reason"], "PAYLOAD_TOO_LONG")
+            self.assertAlmostEqual(res_500["duration_s"], 2.22, places=3)
+            mock_acquire.assert_not_called()
+
+        # Case 2: 255-byte BFSK rep3 at 500 Hz spacing -> 25.148 s (> 2.0 s)
+        with mock.patch.object(
+            acoustic_probe, "acquire_alsa_lock_nb"
+        ) as mock_acquire:
+            res_255 = modem.transmit_packet(
+                b"B" * 255,
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_REP3,
+                carriers_hz=(19000.0, 19500.0),
+                sample_rate=48000,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(res_255["status"], "ERROR")
+            self.assertEqual(res_255["reason"], "PAYLOAD_TOO_LONG")
+            self.assertAlmostEqual(res_255["duration_s"], 25.148, places=3)
+            mock_acquire.assert_not_called()
+
+    def test_find_preamble_candidates_fine_search_has_zero_origin_jumps(self) -> None:
+        from unittest import mock
+
+        carriers = (19000.0, 20000.0)
+        mod = modem.modulate_packet(
+            b"PREAMBLE-TIMING",
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=carriers,
+            sample_rate=48000,
+            lead_silence_s=0.031,  # non-aligned offset
+            tail_silence_s=0.02,
+        )
+        n_sym = mod["samples_per_symbol"]
+        window = modem._hann_window(n_sym)
+        step = max(1, n_sym // 4)
+        fine_radius = max(1, step // 4)
+        coarse_count = len(range(-step, step + 1, fine_radius))
+        fine_count = 2 * fine_radius + 1
+
+        evaluated_positions: list[int] = []
+        orig_score = modem._barker_score_at
+
+        def tracing_score(samples, pos, *args, **kwargs):
+            evaluated_positions.append(pos)
+            return orig_score(samples, pos, *args, **kwargs)
+
+        with mock.patch.object(modem, "_barker_score_at", side_effect=tracing_score):
+            cands = modem._find_preamble_candidates(
+                mod["samples"],
+                n_sym,
+                carriers[0],
+                carriers[1],
+                48000.0,
+                window,
+                max_candidates=1,
+            )
+
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(len(evaluated_positions), coarse_count + fine_count)
+        fine_positions = evaluated_positions[coarse_count:]
+        # Every consecutive position in the fine-search sweep must advance by +1 (zero origin jumps)
+        diffs = [
+            fine_positions[i + 1] - fine_positions[i]
+            for i in range(len(fine_positions) - 1)
+        ]
+        self.assertEqual(diffs, [1] * (fine_count - 1))
+
+    def test_hf_sweep_and_modem_clis_forward_card_capture_dev_and_play_dev(self) -> None:
+        from unittest import mock
+        from deck.lab import acoustic_probe
+
+        # hf_sweep CLI
+        hf_args = hf_sweep.parse_args(
+            ["--card", "1", "--capture-dev", "4", "--play-dev", "2"]
+        )
+        self.assertEqual(hf_args.card, 1)
+        self.assertEqual(hf_args.capture_dev, 4)
+        self.assertEqual(hf_args.play_dev, 2)
+
+        hf_captured = {}
+
+        def fake_hf_sweep(**kwargs):
+            hf_captured.update(kwargs)
+            return {"status": "STANDBY"}
+
+        with (
+            mock.patch.object(hf_sweep, "run_hf_sweep", side_effect=fake_hf_sweep),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc = hf_sweep.main(
+                ["--card", "1", "--capture-dev", "4", "--play-dev", "2"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(hf_captured["card"], 1)
+        self.assertEqual(hf_captured["capture_dev"], 4)
+        self.assertEqual(hf_captured["play_dev"], 2)
+
+        # modem CLI: tx
+        tx_captured = {}
+
+        def fake_tx(payload, **kwargs):
+            tx_captured["payload"] = payload
+            tx_captured.update(kwargs)
+            return {"status": "STANDBY"}
+
+        with (
+            mock.patch.object(modem, "transmit_packet", side_effect=fake_tx),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc_tx = modem.main(
+                ["tx", "--card", "2", "--capture-dev", "7", "--play-dev", "3", "--text", "HI"]
+            )
+        self.assertEqual(rc_tx, 0)
+        self.assertEqual(tx_captured["card"], 2)
+        self.assertEqual(tx_captured["play_dev"], 3)
+
+        # modem CLI: rx
+        rx_captured = {}
+
+        def fake_rx(**kwargs):
+            rx_captured.update(kwargs)
+            return {"status": "STANDBY"}
+
+        with (
+            mock.patch.object(modem, "receive_packet", side_effect=fake_rx),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc_rx = modem.main(
+                ["rx", "--card", "2", "--capture-dev", "7", "--play-dev", "3"]
+            )
+        self.assertEqual(rc_rx, 0)
+        self.assertEqual(rx_captured["card"], 2)
+        self.assertEqual(rx_captured["capture_dev"], 7)
+
+
 if __name__ == "__main__":
     unittest.main()
