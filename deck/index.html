@@ -3335,7 +3335,16 @@ var BOOT_RAF=0;
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
    raw.push({bin:mapBin(wf[i].mhz||2437),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
-  for(i=0;i<lc.length;i++){raw.push({bin:mapBin(1950),amp:68,sig:lc[i].rsrp||-82,lbl:"LTE PCI "+(lc[i].pci!=null?lc[i].pci:"?")});}
+  for(i=0;i<lc.length;i++){
+   var c=lc[i];if(!c)continue;
+   var rsrp=c.rsrp;
+   if(typeof rsrp!=="number"||!isFinite(rsrp)||rsrp<=-110)continue;
+   var earfcn=c.earfcn;
+   if(typeof earfcn!=="number"||!isFinite(earfcn))continue;
+   var fr=bandFreq(bandOf(earfcn),earfcn);
+   var lmhz=fr?parseFloat(fr.dl):NaN;
+   if(!isFinite(lmhz))continue;
+   raw.push({bin:mapBin(lmhz),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
   EMIT=raw;
   if(bootLoaded)return;
