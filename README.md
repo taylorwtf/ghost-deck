@@ -108,8 +108,10 @@ never bare `kill` / `pgrep`.
 
 ## The deck UI
 
-A single-file offline web app served at `http://<tablet>:8400/`. Four tabs, brutalist dark theme,
-JetBrains Mono served from local files — it renders identically with the WAN down.
+A single-file offline web app served over HTTPS on the LAN at `https://<tablet>:8400/` (and over
+loopback HTTP at `http://127.0.0.1:8400/` for the on-device Chrome 56 kiosk WebView). Four tabs,
+brutalist dark theme, JetBrains Mono served from local files — it renders identically with the WAN
+down.
 
 | Tab | Contents |
 |---|---|
@@ -193,11 +195,36 @@ init (restoring `a506_zap` idempotently only if missing or mismatched), and the 
 hook prepares every chroot mount, logs PIL guard status, and relaunches every daemon with no manual
 steps.
 
+### LAN TLS setup (offline)
+
+By default `deck_server.py` binds to loopback (`127.0.0.1:8400`) over HTTP so the on-device Android
+kiosk WebView (`com.local.deckkiosk`) connects automatically without certificate prompts.
+
+When binding to a LAN interface (`DECK_BIND_HOST=0.0.0.0` or the tablet's LAN IP), `deck_server.py`
+**fails closed** unless native TLS is configured via `DECK_TLS_CERT` and `DECK_TLS_KEY`. Provision a
+self-signed certificate and `0600` private key completely offline inside the chroot:
+
+```sh
+# inside the chroot: generate an offline cert with SANs for the tablet IP & hostname
+sh /root/deck/gen_tls_cert.sh --ip <tablet-ip> --host <tablet-hostname> \
+  --cert /root/deck/tls/deck.crt --key /root/deck/tls/deck.key
+
+# export TLS paths when running deck_server.py on a LAN bind
+export DECK_BIND_HOST=0.0.0.0
+export DECK_TLS_CERT=/root/deck/tls/deck.crt
+export DECK_TLS_KEY=/root/deck/tls/deck.key
+```
+
+When TLS is enabled, `deck_server.py` negotiates TLS 1.2+, marks `deck_token` cookies `Secure` and
+`SameSite=Strict`, emits `Strict-Transport-Security`, and streams telemetry over `wss://`. HTML
+responses also enforce a per-request nonce `Content-Security-Policy`. For temporary local debugging
+without TLS on a non-loopback bind, set `DECK_ALLOW_INSECURE_HTTP=1` explicitly.
+
 ### Verify
 
 ```sh
-# from any machine on the LAN
-curl http://<tablet-ip>:8400/api/stage2
+# from any machine on the LAN (trust /root/deck/tls/deck.crt with --cacert)
+curl --cacert deck.crt -H "Authorization: Bearer $(cat deck_token)" https://<tablet-ip>:8400/api/stage2
 
 # shell access into the deck
 ssh -p 2222 root@<tablet-ip>
@@ -240,7 +267,8 @@ ls -la /root/deck/logs/pstore/
 │   └── overlay.d/
 │       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
 └── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
+    ├── deck_server.py         #   telemetry server + API (native TLS + CSP)
+    ├── gen_tls_cert.sh        #   offline self-signed TLS cert/key generator (SANs, 0600 key)
     ├── index.html             #   the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
     ├── rf_collector.py        #   sensor fusion -> rf.db

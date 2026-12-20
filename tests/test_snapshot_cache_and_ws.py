@@ -6,7 +6,9 @@ import json
 import os
 import socket
 import sqlite3
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -598,6 +600,114 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
                 {"name": "usb__c.pcap", "size": 400},
             ],
         )
+
+    def test_wss_tls_streams_snapshots_heartbeats_and_updates(self):
+        cert_path = os.path.join(self.tmpdir, "ws_deck.crt")
+        key_path = os.path.join(self.tmpdir, "ws_deck.key")
+        proc = subprocess.run(
+            [
+                "sh",
+                os.path.join(DECK_DIR, "gen_tls_cert.sh"),
+                "--cert",
+                cert_path,
+                "--key",
+                key_path,
+                "--ip",
+                "127.0.0.1",
+                "--host",
+                "localhost",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        deck_server.S2_CACHE_TTL = 0.05
+        deck_server.WS_POLL_INTERVAL = 0.1
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.35
+
+        tls_ctx = deck_server.build_tls_context(
+            bind_host="127.0.0.1",
+            cert_file=cert_path,
+            key_file=key_path,
+        )
+        httpsd = deck_server.create_deck_server("127.0.0.1", 0, tls_context=tls_ctx)
+        port = httpsd.server_address[1]
+        t = threading.Thread(target=httpsd.serve_forever, daemon=True)
+        t.start()
+
+        client_ctx = ssl.create_default_context(cafile=cert_path)
+        ssock = None
+        try:
+            raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            ssock = client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1")
+            self.assertIn(ssock.version(), ("TLSv1.2", "TLSv1.3"))
+
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: https://127.0.0.1:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            ssock.sendall(req.encode("utf-8"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = ssock.recv(4096)
+                self.assertTrue(chunk, "WSS handshake closed prematurely")
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            self.assertIn(b"101 ", head.split(b"\r\n", 1)[0])
+            frame_buf = bytearray(rest)
+
+            # Frame 1: initial full bundle over wss://
+            _, raw1 = _ws_recv_frame(ssock, frame_buf, timeout=2.0)
+            msg1 = json.loads(raw1.decode("utf-8"))
+            self.assertNotIn("hb", msg1)
+            self.assertEqual(msg1["state"]["lte_diag_bytes"], 102400)
+
+            # Frame 2: heartbeat over wss://
+            _, raw2 = _ws_recv_frame(ssock, frame_buf, timeout=2.0)
+            msg2 = json.loads(raw2.decode("utf-8"))
+            self.assertTrue(msg2.get("hb"))
+
+            # Mutate state -> receive updated snapshot over wss://
+            with open(self.state_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "lte": "DIAG_LIVE_VIA_USB",
+                        "wifi": "LIVE",
+                        "wifi_networks": 3,
+                        "lte_diag_bytes": 307200,
+                        "lte_cells": [{"pci": 101, "earfcn": 2100, "rsrp": -72}],
+                    },
+                    fh,
+                )
+            got_update = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                _, raw_next = _ws_recv_frame(ssock, frame_buf, timeout=1.0)
+                msg_next = json.loads(raw_next.decode("utf-8"))
+                if not msg_next.get("hb"):
+                    self.assertEqual(msg_next["state"]["lte_diag_bytes"], 307200)
+                    got_update = True
+                    break
+            self.assertTrue(got_update, "Expected updated snapshot over wss://")
+
+            # Send masked client close frame (opcode 8) -> server closes cleanly
+            ssock.sendall(b"\x88\x80\x00\x00\x00\x00")
+        finally:
+            if ssock is not None:
+                try:
+                    ssock.close()
+                except Exception:
+                    pass
+            httpsd.shutdown()
+            httpsd.server_close()
 
 
 if __name__ == "__main__":

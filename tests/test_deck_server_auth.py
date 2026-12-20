@@ -7,8 +7,10 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -629,6 +631,199 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def _generate_test_cert(self, cert_path, key_path, extra_args=None):
+        script = os.path.join(DECK_DIR, "gen_tls_cert.sh")
+        cmd = ["sh", script, "--cert", cert_path, "--key", key_path, "--ip", "127.0.0.1", "--host", "localhost"]
+        if extra_args:
+            cmd.extend(extra_args)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"gen_tls_cert.sh failed:\n{proc.stdout}\n{proc.stderr}")
+        return proc
+
+    def test_tls_context_fail_closed_on_non_loopback_and_override(self):
+        orig = {
+            k: os.environ.pop(k, None)
+            for k in ("DECK_TLS_CERT", "DECK_TLS_KEY", "DECK_ALLOW_INSECURE_HTTP")
+        }
+        try:
+            # Loopback without TLS returns None (HTTP allowed for kiosk WebView)
+            self.assertIsNone(deck_server.build_tls_context(bind_host="127.0.0.1"))
+
+            # Non-loopback without TLS fails closed with clear error message
+            with self.assertRaises(RuntimeError) as ctx:
+                deck_server.build_tls_context(bind_host="0.0.0.0")
+            msg = str(ctx.exception)
+            self.assertIn("DECK_TLS_CERT", msg)
+            self.assertIn("DECK_TLS_KEY", msg)
+            self.assertIn("DECK_ALLOW_INSECURE_HTTP=1", msg)
+
+            # Explicit override allows non-loopback HTTP
+            self.assertIsNone(
+                deck_server.build_tls_context(bind_host="0.0.0.0", allow_insecure_http=True)
+            )
+            os.environ["DECK_ALLOW_INSECURE_HTTP"] = "1"
+            self.assertIsNone(deck_server.build_tls_context(bind_host="192.168.0.111"))
+        finally:
+            for k, v in orig.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_tls_context_rejects_partial_config_and_missing_files(self):
+        cert = os.path.join(self.tmpdir, "missing.crt")
+        key = os.path.join(self.tmpdir, "missing.key")
+        with self.assertRaises(RuntimeError):
+            deck_server.build_tls_context(bind_host="127.0.0.1", cert_file=cert, key_file="")
+        with self.assertRaises(RuntimeError):
+            deck_server.build_tls_context(bind_host="127.0.0.1", cert_file="", key_file=key)
+        with self.assertRaises(RuntimeError):
+            deck_server.build_tls_context(bind_host="127.0.0.1", cert_file=cert, key_file=key)
+
+    def test_subprocess_refuses_non_loopback_without_tls_unless_override(self):
+        env = dict(os.environ)
+        env["DECK_AUTH_TOKEN"] = self.token
+        env["DECK_BIND_HOST"] = "0.0.0.0"
+        env["DECK_PORT"] = "0"
+        env.pop("DECK_TLS_CERT", None)
+        env.pop("DECK_TLS_KEY", None)
+        env.pop("DECK_ALLOW_INSECURE_HTTP", None)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(DECK_DIR, "deck_server.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("TLS INIT FAILED", proc.stderr)
+        self.assertIn("DECK_TLS_CERT", proc.stderr)
+        self.assertIn("DECK_TLS_KEY", proc.stderr)
+        self.assertIn("DECK_ALLOW_INSECURE_HTTP=1", proc.stderr)
+
+    def test_gen_tls_cert_helper_permissions_and_sans(self):
+        cert_path = os.path.join(self.tmpdir, "tls", "deck.crt")
+        key_path = os.path.join(self.tmpdir, "tls", "deck.key")
+        self._generate_test_cert(
+            cert_path,
+            key_path,
+            extra_args=["--ip", "192.168.0.111", "--host", "ghost-tablet.local"],
+        )
+        self.assertTrue(os.path.isfile(cert_path))
+        self.assertTrue(os.path.isfile(key_path))
+        self.assertEqual(stat.S_IMODE(os.stat(key_path).st_mode), 0o600)
+
+        inspect = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-noout", "-text"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(inspect.returncode, 0, inspect.stderr)
+        self.assertIn("IP Address:127.0.0.1", inspect.stdout)
+        self.assertIn("IP Address:192.168.0.111", inspect.stdout)
+        self.assertIn("DNS:localhost", inspect.stdout)
+        self.assertIn("DNS:ghost-tablet.local", inspect.stdout)
+
+    def test_loopback_http_omits_secure_cookie_and_hsts_but_enforces_csp(self):
+        nonces = []
+        for path in ("/", "/index.html", "/map/?kiosk=1"):
+            code, body, hdrs = self._request("GET", path)
+            self.assertEqual(code, 200)
+            self.assertNotIn("Strict-Transport-Security", hdrs)
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertNotIn("Secure", cookie)
+
+            csp = hdrs.get("Content-Security-Policy", "")
+            m = re.search(r"'nonce-([^']+)'", csp)
+            self.assertIsNotNone(m, f"Missing nonce in CSP for {path}: {csp}")
+            nonce = m.group(1)
+            nonces.append(nonce)
+            self.assertIn(f'<script nonce="{nonce}">'.encode("utf-8"), body)
+            self.assertIn("blob:", csp)
+            self.assertIn(f"ws://127.0.0.1:{self.port}", csp)
+            self.assertIn("object-src 'none'", csp)
+            self.assertIn("frame-ancestors 'self'", csp)
+
+        # Each HTML response must get a fresh cryptographic nonce
+        self.assertEqual(len(set(nonces)), len(nonces))
+
+    def test_https_tls12_plus_secure_cookies_hsts_and_csp_nonces(self):
+        cert_path = os.path.join(self.tmpdir, "https_deck.crt")
+        key_path = os.path.join(self.tmpdir, "https_deck.key")
+        self._generate_test_cert(cert_path, key_path)
+
+        tls_ctx = deck_server.build_tls_context(
+            bind_host="127.0.0.1",
+            cert_file=cert_path,
+            key_file=key_path,
+        )
+        self.assertIsNotNone(tls_ctx)
+        self.assertEqual(tls_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+        httpsd = deck_server.create_deck_server("127.0.0.1", 0, tls_context=tls_ctx)
+        tls_port = httpsd.server_address[1]
+        t = threading.Thread(target=httpsd.serve_forever, daemon=True)
+        t.start()
+
+        client_ctx = ssl.create_default_context(cafile=cert_path)
+        try:
+            # Verify negotiated protocol is TLS 1.2+
+            with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as ssock:
+                    self.assertIn(ssock.version(), ("TLSv1.2", "TLSv1.3"))
+
+            def https_get(path, headers=None):
+                conn = http.client.HTTPSConnection("127.0.0.1", tls_port, timeout=5, context=client_ctx)
+                try:
+                    conn.request("GET", path, headers=headers or {})
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    return resp.status, data, dict(resp.getheaders())
+                finally:
+                    conn.close()
+
+            # Check /, /index.html, and /map/* HTML responses
+            nonces = []
+            for path in ("/", "/index.html", "/map/?kiosk=1"):
+                status, body, hdrs = https_get(path, headers={"Authorization": f"Bearer {self.token}"})
+                self.assertEqual(status, 200, f"Unexpected status on HTTPS {path}")
+                cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={self.token}", cookie)
+                self.assertIn("SameSite=Strict", cookie)
+                self.assertIn("Secure", cookie)
+                self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+
+                csp = hdrs.get("Content-Security-Policy", "")
+                m = re.search(r"'nonce-([^']+)'", csp)
+                self.assertIsNotNone(m, f"Missing nonce in HTTPS CSP for {path}: {csp}")
+                nonce = m.group(1)
+                nonces.append(nonce)
+                self.assertIn(f'<script nonce="{nonce}">'.encode("utf-8"), body)
+                self.assertIn(f"wss://127.0.0.1:{tls_port}", csp)
+                self.assertIn("blob:", csp)
+
+            self.assertEqual(len(set(nonces)), len(nonces))
+
+            # Check /map 302 redirect also emits Secure cookie and HSTS
+            status, _, hdrs = https_get("/map", headers={"Authorization": f"Bearer {self.token}"})
+            self.assertEqual(status, 302)
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertIn("Secure", cookie)
+            self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+
+            # Check API response also emits HSTS
+            status, body, hdrs = https_get("/api/meta", headers={"Authorization": f"Bearer {self.token}"})
+            self.assertEqual(status, 200)
+            self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+        finally:
+            httpsd.shutdown()
+            httpsd.server_close()
 
 
 if __name__ == "__main__":

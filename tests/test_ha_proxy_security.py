@@ -358,7 +358,7 @@ assert(!/\b(let|const|async|await)\b/.test(scriptSrc), "ES56 script must not use
 assert(!/=>/.test(scriptSrc), "ES56 script must not use arrow functions");
 assert(!/\?\./.test(scriptSrc), "ES56 script must not use optional chaining");
 
-function makeEnv(metaToken, fetchImpl) {
+function makeEnv(metaToken, fetchImpl, protocol) {
   const ss = {};
   const ls = {};
   const elements = {};
@@ -415,7 +415,8 @@ function makeEnv(metaToken, fetchImpl) {
   const sandbox = {
     document,
     location: {
-      origin: "http://192.168.0.111:8400",
+      protocol: (typeof protocol === "string" && protocol) ? protocol : "http:",
+      origin: ((typeof protocol === "string" && protocol) ? protocol : "http:") + "//192.168.0.111:8400",
       search: "?kiosk=1",
       reload: function () { reloads += 1; },
     },
@@ -511,7 +512,19 @@ function makeEnv(metaToken, fetchImpl) {
   assert.strictEqual(env2.getReloads(), 1, "Valid token must reload after server verification");
   assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
   assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
+  assert(!env2.document.cookie.includes("Secure"), "HTTP origin cookie must omit Secure");
   assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+
+  // 3. On HTTPS origin: manual auth must include Secure on document.cookie
+  const env3 = makeEnv("", baseFetch2, "https:");
+  await new Promise((r) => setImmediate(r));
+  env3.elements["deckAuthInput"].value = "good-token-999";
+  env3.elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(env3.getReloads(), 1, "HTTPS valid token must reload");
+  assert(env3.document.cookie.includes("deck_token=good-token-999"), "HTTPS must set deck_token cookie");
+  assert(env3.document.cookie.includes("SameSite=Strict"), "HTTPS cookie must include SameSite=Strict");
+  assert(env3.document.cookie.includes("; Secure"), "HTTPS cookie must include Secure attribute");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

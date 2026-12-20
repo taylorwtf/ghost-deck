@@ -172,7 +172,8 @@ if (!Array.prototype.flatMap) {
       }).then(function (resp) {
         if (resp && resp.ok) {
           try { sessionStorage.setItem("deck_token", v); } catch (e) {}
-          document.cookie = "deck_token=" + encodeURIComponent(v) + "; Path=/; SameSite=Strict";
+          var cookieAttrs = "; Path=/; SameSite=Strict" + (location && location.protocol === "https:" ? "; Secure" : "");
+          document.cookie = "deck_token=" + encodeURIComponent(v) + cookieAttrs;
           location.reload();
           return;
         }
