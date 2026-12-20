@@ -36,6 +36,8 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1126,6 +1128,22 @@ prep() {
     mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
   fi
 
+  # 8. Battery sysfs bind (optional; deck_supervisor.py reads capacity for load shedding)
+  _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+  _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
+  if [ -L "$_bat_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
+  elif ! is_mounted "$_bat_dst"; then
+    _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    else
+      mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+    fi
+  fi
+
   MOUNT_ERR=""
   return 0
 }
@@ -1162,12 +1180,7 @@ main_loop() {
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
-  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
-
-  # --- battery governor (graceful load shedding instead of brownout) ---
-  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
-    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null &
-  fi
+  run_bcb_hygiene_once >/dev/null </dev/null &
 
   sync 2>/dev/null || true
 
