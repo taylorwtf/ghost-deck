@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -192,6 +193,248 @@ class TestEarfcnMhz(unittest.TestCase):
                 deck_server.earfcn_mhz(val),
                 f"Expected None for invalid/out-of-range EARFCN {val!r}",
             )
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class TestFrontendEarfcnParity(unittest.TestCase):
+    """Node-backed parity tests for deck/index.html bandOf, bandFreq, and normContacts."""
+
+    # All 23 3GPP TS 36.101 Table 5.7.3-1 bands in deck/index.html:
+    # (band_name, lo, hi, f_dl_low_mhz, signed_duplex_mhz)
+    ALL_BANDS = (
+        ("B1", 0, 599, 2110.0, -190.0),
+        ("B2", 600, 1199, 1930.0, -80.0),
+        ("B3", 1200, 1949, 1805.0, -95.0),
+        ("B4", 1950, 2399, 2110.0, -400.0),
+        ("B5", 2400, 2649, 869.0, -45.0),
+        ("B7", 2750, 3449, 2620.0, -120.0),
+        ("B8", 3450, 3799, 925.0, -45.0),
+        ("B12", 5010, 5179, 729.0, -30.0),
+        ("B13", 5180, 5279, 746.0, 31.0),
+        ("B14", 5280, 5379, 758.0, 30.0),
+        ("B17", 5730, 5849, 734.0, -30.0),
+        ("B20", 6150, 6449, 791.0, 41.0),
+        ("B25", 8040, 8689, 1930.0, -80.0),
+        ("B26", 8690, 9039, 859.0, -45.0),
+        ("B28", 9210, 9659, 758.0, -55.0),
+        ("B30", 9770, 9869, 2350.0, -45.0),
+        ("B38", 37750, 38249, 2570.0, 0.0),
+        ("B41", 39650, 41589, 2496.0, 0.0),
+        ("B42", 41590, 43589, 3400.0, 0.0),
+        ("B43", 43590, 45589, 3600.0, 0.0),
+        ("B48", 55240, 56739, 3550.0, 0.0),
+        ("B66", 66436, 67335, 2110.0, -400.0),
+        ("B71", 68586, 68935, 617.0, 46.0),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            cls.html = fh.read()
+        start = cls.html.index("var LTE_BANDS=[")
+        end = cls.html.index("var TM_HISTS=null;", start)
+        cls.earfcn_js = cls.html[start:end]
+
+    def _run_node(self, body_js, payload=None):
+        script = (
+            "var M = {state: {lte_cells: []}, wifi: []};\n"
+            "var NOW = 1700000000000;\n"
+            + self.earfcn_js
+            + "\n"
+            + "var INPUT = "
+            + json.dumps(payload)
+            + ";\n"
+            + body_js
+        )
+        proc = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node evaluation failed (rc={proc.returncode}): {proc.stderr}",
+        )
+        return json.loads(proc.stdout)
+
+    def test_backend_14_bands_downlink_parity_at_boundaries_and_midpoints(self):
+        vectors = []
+        for name, lo, hi, _f_low in TestEarfcnMhz.BANDS:
+            mid = (lo + hi) // 2
+            for earfcn in (lo, mid, hi):
+                vectors.append(
+                    {
+                        "band": name,
+                        "earfcn": earfcn,
+                        "backend_mhz": deck_server.earfcn_mhz(earfcn),
+                    }
+                )
+        results = self._run_node(
+            "var out = INPUT.map(function(v) {\n"
+            "  var bd = bandOf(v.earfcn);\n"
+            "  var fr = bandFreq(bd, v.earfcn);\n"
+            "  return {band: bd, fr: fr};\n"
+            "});\n"
+            "process.stdout.write(JSON.stringify(out));\n",
+            vectors,
+        )
+        for vec, res in zip(vectors, results):
+            self.assertEqual(
+                res["band"],
+                vec["band"],
+                f"EARFCN {vec['earfcn']}: expected {vec['band']}, got {res['band']}",
+            )
+            self.assertIsNotNone(res["fr"], f"EARFCN {vec['earfcn']} returned null")
+            self.assertEqual(
+                float(res["fr"]["dl"]),
+                vec["backend_mhz"],
+                f"{vec['band']} EARFCN {vec['earfcn']}: frontend DL {res['fr']['dl']} != backend {vec['backend_mhz']}",
+            )
+
+    def test_all_23_bands_dl_ul_reverse_duplex_and_tdd(self):
+        vectors = []
+        for name, lo, hi, f_low, duplex in self.ALL_BANDS:
+            mid = (lo + hi) // 2
+            for earfcn in (lo, mid, hi):
+                dl = round(f_low + 0.1 * (earfcn - lo), 1)
+                ul = round(dl + duplex, 1)
+                vectors.append(
+                    {
+                        "band": name,
+                        "earfcn": earfcn,
+                        "dl": f"{dl:.1f}",
+                        "ul": f"{ul:.1f}",
+                        "duplex": duplex,
+                    }
+                )
+        results = self._run_node(
+            "var out = INPUT.map(function(v) {\n"
+            "  var bd = bandOf(v.earfcn);\n"
+            "  var fr = bandFreq(bd, v.earfcn);\n"
+            "  return {band: bd, fr: fr};\n"
+            "});\n"
+            "process.stdout.write(JSON.stringify(out));\n",
+            vectors,
+        )
+        for vec, res in zip(vectors, results):
+            self.assertEqual(res["band"], vec["band"])
+            self.assertIsNotNone(res["fr"])
+            self.assertEqual(res["fr"]["dl"], vec["dl"], f"{vec['band']} {vec['earfcn']} DL")
+            self.assertEqual(res["fr"]["ul"], vec["ul"], f"{vec['band']} {vec['earfcn']} UL")
+            if vec["duplex"] > 0:
+                self.assertGreater(float(res["fr"]["ul"]), float(res["fr"]["dl"]))
+            elif vec["duplex"] == 0:
+                self.assertEqual(res["fr"]["ul"], res["fr"]["dl"])
+            else:
+                self.assertLess(float(res["fr"]["ul"]), float(res["fr"]["dl"]))
+
+    def test_invalid_out_of_range_and_mismatched_band_inputs(self):
+        invalid = [
+            -1,
+            2650,
+            2749,
+            3800,
+            5009,
+            5380,
+            5729,
+            5850,
+            6149,
+            6450,
+            8039,
+            9040,
+            9209,
+            9660,
+            9769,
+            9870,
+            37749,
+            38250,
+            39649,
+            45590,
+            55239,
+            56740,
+            66435,
+            67336,
+            68585,
+            68936,
+            999999,
+            None,
+            True,
+            False,
+            "1950",
+            "bad",
+            "",
+            1950.5,
+            [],
+            {},
+        ]
+        res = self._run_node(
+            "var vals = INPUT.concat([undefined, NaN, Infinity, -Infinity]);\n"
+            "var invRes = vals.map(function(v) {\n"
+            "  var bd = bandOf(v);\n"
+            "  return {bd: bd, frSelf: bandFreq(bd, v), frB4: bandFreq('B4', v)};\n"
+            "});\n"
+            "var mismatch = [\n"
+            "  bandFreq('B4', 600),\n"
+            "  bandFreq('B2', 2100),\n"
+            "  bandFreq('B99', 2100),\n"
+            "  bandFreq('?', 2100),\n"
+            "  bandFreq('', 2100),\n"
+            "  bandFreq(null, 2100)\n"
+            "];\n"
+            "process.stdout.write(JSON.stringify({inv: invRes, mismatch: mismatch}));\n",
+            invalid,
+        )
+        for item in res["inv"]:
+            self.assertEqual(item["bd"], "?")
+            self.assertIsNone(item["frSelf"])
+            self.assertIsNone(item["frB4"])
+        for item in res["mismatch"]:
+            self.assertIsNone(item)
+
+    def test_norm_contacts_null_fallback_and_hud_scope_skip(self):
+        cells = [
+            {"pci": 11, "earfcn": 2100, "rsrp": -85},      # B4 -> 2125.0/1725.0 MHz
+            {"pci": 13, "earfcn": 5230, "rsrp": -90},      # B13 -> 751.0/782.0 MHz
+            {"pci": 41, "earfcn": 40620, "rsrp": -78},     # B41 TDD -> 2593.0/2593.0 MHz
+            {"pci": 71, "earfcn": 68636, "rsrp": -92},     # B71 -> 622.0/668.0 MHz
+            {"pci": 99, "earfcn": 99999, "rsrp": -80},     # Unmapped -> mhz: null
+            {"pci": 98, "earfcn": "bad", "rsrp": -82},     # Invalid -> mhz: null
+            {"pci": 97, "earfcn": None, "rsrp": -84},      # Missing -> mhz: null
+        ]
+        contacts = self._run_node(
+            "M.state.lte_cells = INPUT;\n"
+            "process.stdout.write(JSON.stringify(normContacts()));\n",
+            cells,
+        )
+        by_key = {c["key"]: c for c in contacts}
+        self.assertEqual(by_key["L:11:2100"]["mhz"], 2125.0)
+        self.assertEqual(by_key["L:11:2100"]["freq"], "B4 2125.0/1725.0 MHz")
+        self.assertEqual(by_key["L:13:5230"]["mhz"], 751.0)
+        self.assertEqual(by_key["L:13:5230"]["freq"], "B13 751.0/782.0 MHz")
+        self.assertEqual(by_key["L:41:40620"]["mhz"], 2593.0)
+        self.assertEqual(by_key["L:41:40620"]["freq"], "B41 2593.0/2593.0 MHz")
+        self.assertEqual(by_key["L:71:68636"]["mhz"], 622.0)
+        self.assertEqual(by_key["L:71:68636"]["freq"], "B71 622.0/668.0 MHz")
+
+        self.assertIsNone(by_key["L:99:99999"]["mhz"])
+        self.assertEqual(by_key["L:99:99999"]["freq"], "? / 99999")
+        self.assertIsNone(by_key["L:98:bad"]["mhz"])
+        self.assertEqual(by_key["L:98:bad"]["freq"], "? / bad")
+        self.assertIsNone(by_key["L:97:?"]["mhz"])
+        self.assertEqual(by_key["L:97:?"]["freq"], "-")
+
+        # Verify hudScopeLoop skips c0.mhz == null and does not fall back to 2437
+        hud_start = self.html.index("function hudScopeLoop()")
+        hud_end = self.html.index("peaks.sort(", hud_start)
+        hud_snippet = self.html[hud_start:hud_end]
+        self.assertIn("c0.mhz==null", hud_snippet)
+        self.assertNotIn("c0.mhz||2437", hud_snippet)
+
+        # Verify strict ES5 syntax in extracted EARFCN block for Chrome 56 compatibility
+        for pattern in (r"\blet\s+", r"\bconst\s+", r"=>", r"`", r"\?\.", r"\?\?"):
+            self.assertIsNone(re.search(pattern, self.earfcn_js))
 
 
 class TestFieldBundleRssiAndLte(unittest.TestCase):
