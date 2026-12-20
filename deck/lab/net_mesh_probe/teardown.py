@@ -234,6 +234,13 @@ def run_deadman_watchdog_loop(
         remaining = deadline - time.monotonic()
         time.sleep(min(poll_interval_s, max(0.01, remaining)))
 
+    # Re-read plan_path to pick up any atomic sync_plan() updates made after arm().
+    try:
+        with open(plan_path, "r", encoding="utf-8") as fh:
+            plan = TeardownPlan.from_dict(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        pass
+
     result = execute_teardown(plan, run_cmd=run_cmd)
     payload = {
         "triggered": True,
@@ -274,6 +281,41 @@ class DeadmanWatchdog:
     def pid(self) -> Optional[int]:
         return self._proc.pid if self._proc is not None else None
 
+    def _write_plan_atomic(self) -> Optional[str]:
+        """Write ``self.plan.to_dict()`` to a 0600 temp file and atomically replace ``self._plan_path``."""
+        if not self._plan_path:
+            return None
+        parent = os.path.dirname(os.path.abspath(self._plan_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp_path = f"{self._plan_path}.tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd_owned = False
+                json.dump(self.plan.to_dict(), fh, sort_keys=True)
+                fh.flush()
+            os.replace(tmp_path, self._plan_path)
+        except BaseException:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.lexists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return self._plan_path
+
+    def sync_plan(self) -> Optional[str]:
+        """Atomically persist the latest in-memory teardown plan for the armed watchdog."""
+        return self._write_plan_atomic()
+
     def arm(self) -> Optional[int]:
         """Write plan JSON and spawn the detached watchdog subprocess."""
         os.makedirs(self.runtime_dir, mode=0o700, exist_ok=True)
@@ -285,12 +327,7 @@ class DeadmanWatchdog:
                 self.runtime_dir, f"deadman_trigger_{tag}.json"
             )
         self._plan_path = os.path.join(self.runtime_dir, f".teardown_plan_{tag}.json")
-
-        fd = os.open(self._plan_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(self.plan.to_dict(), sort_keys=True).encode("utf-8"))
-        finally:
-            os.close(fd)
+        self._write_plan_atomic()
 
         script_path = os.path.abspath(__file__)
         cmd = [
@@ -397,6 +434,12 @@ class TeardownManager:
                 runtime_dir=self.runtime_dir,
             )
             return self._watchdog.arm()
+        return None
+
+    def sync_plan(self) -> Optional[str]:
+        """Atomically sync updated teardown metadata to the armed watchdog, if active."""
+        if self._watchdog is not None:
+            return self._watchdog.sync_plan()
         return None
 
     def _handle_signal(self, signum: int, _frame: Any) -> None:

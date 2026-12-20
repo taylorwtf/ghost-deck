@@ -56,8 +56,8 @@ python3 /root/deck/lab/net_mesh_probe/probe.py --json
 # Local loopback WireGuard handshake + HTB benchmark on wg-lab0 (60s deadman):
 DECK_LAB_NET_MESH_PROBE=1 python3 -m deck.lab.net_mesh_probe \
   --stage2-active --duration 60 \
-  --control-url http://127.0.0.1:8400/api/meta \
-  --bulk-url http://127.0.0.1:8400/api/export/wifi --json
+  --control-url http://10.99.77.2:8400/api/meta \
+  --bulk-url http://10.99.77.2:8401/bulk --json
 ```
 
 ## Unverified Hardware Assumptions
