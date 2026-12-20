@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -52,7 +56,16 @@
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
+
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
 
 #define QCSUPER_TCP_PORT 43555
 
@@ -75,8 +88,6 @@ typedef int (*D_FUNC)(int, int);
 typedef signed int (*I_FUNC)();
 typedef int (*F_FUNC)(int);
 typedef int (*R_FUNC)(const char *);
-
-#define LIBDIAG_TMPPATH "/data/local/tmp/libdiag.so"
 
 /*
  * MDM VS. MSM
@@ -289,6 +300,7 @@ void error(char* arg) {
 }
 
 void* diag_read_thread(void* arg) {
+    (void)arg;
     char* diag_buffer = malloc(BUFFER_LEN);
 
     while(1) {
@@ -311,7 +323,7 @@ void* diag_read_thread(void* arg) {
         
         char* send_buffer = diag_buffer + 8;
         
-        for(int i = 0; i < nb_msgs; i++) {
+        for(unsigned int i = 0; i < nb_msgs; i++) {
             
             if(send_buffer < diag_buffer || send_buffer + (use_mdm ? 8 : 4) > diag_buffer + bytes_read) {
                 goto wrong_length;
@@ -404,16 +416,115 @@ probe_ioctl_arglen (int req, size_t maxlen)
 int
 pthread_create (pthread_t *thread, const pthread_attr_t *attr,
                 void *(*start_routine)(void *), void *arg) {
+    (void)attr;
+    (void)start_routine;
+    (void)arg;
     *thread = 1;
     return 0;
 }
 
 static int
+copy_fd_all (int src_fd, int dst_fd)
+{
+    char buf[8192];
+    for (;;) {
+        ssize_t nread = read(src_fd, buf, sizeof(buf));
+        if (nread == 0)
+            return 0;
+        if (nread < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        ssize_t written = 0;
+        while (written < nread) {
+            ssize_t nwritten = write(dst_fd, buf + written, (size_t)(nread - written));
+            if (nwritten < 0) {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            written += nwritten;
+        }
+    }
+}
+
+static void *
+dlopen_libdiag_staged (const char *src_path)
+{
+    static const char *STAGE_BASES[] = {
+        "/run",
+        "/tmp",
+        "/data/adb",
+        "/root",
+        ".",
+    };
+
+    int src_fd = open(src_path, O_RDONLY);
+    if (src_fd < 0)
+        return NULL;
+
+    char stage_dir[256];
+    char stage_path[300];
+    int dir_created = 0;
+
+    for (unsigned int i = 0; i < sizeof(STAGE_BASES) / sizeof(STAGE_BASES[0]); ++i) {
+        int n = snprintf(stage_dir, sizeof(stage_dir), "%s/adb_bridge_libdiag.XXXXXX", STAGE_BASES[i]);
+        if (n < 0 || (size_t)n >= sizeof(stage_dir))
+            continue;
+        if (mkdtemp(stage_dir) != NULL) {
+            dir_created = 1;
+            break;
+        }
+    }
+    if (!dir_created) {
+        close(src_fd);
+        return NULL;
+    }
+
+    if (chmod(stage_dir, 0700) != 0) {
+        close(src_fd);
+        rmdir(stage_dir);
+        return NULL;
+    }
+
+    int pn = snprintf(stage_path, sizeof(stage_path), "%s/libdiag.so", stage_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(stage_path)) {
+        close(src_fd);
+        rmdir(stage_dir);
+        return NULL;
+    }
+
+    int dst_fd = open(stage_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0700);
+    if (dst_fd < 0) {
+        close(src_fd);
+        rmdir(stage_dir);
+        return NULL;
+    }
+
+    int copy_rc = copy_fd_all(src_fd, dst_fd);
+    int close_dst_rc = close(dst_fd);
+    close(src_fd);
+
+    if (copy_rc != 0 || close_dst_rc != 0) {
+        unlink(stage_path);
+        rmdir(stage_dir);
+        return NULL;
+    }
+
+    void *handle = dlopen(stage_path, RTLD_NOW);
+    unlink(stage_path);
+    rmdir(stage_dir);
+    return handle;
+}
+
+static int
 __enable_logging_libdiag (int mode)
 {
-    static char libdiag_copycmd[256];
     const char *LIB_DIAG_PATH[] = {
+        "/vendor/lib64/libdiag.so",
         "/system/vendor/lib64/libdiag.so",
+        "/vendor/lib/libdiag.so",
         "/system/vendor/lib/libdiag.so",
     };
 
@@ -425,21 +536,17 @@ __enable_logging_libdiag (int mode)
     int *logging_mode;
 
     /*
-     * "Starting in Android 7.0, the system prevents apps from dynamically linking against
-     * non-NDK libraries, which may cause your app to crash."
-     * Reference: https://developer.android.com/about/versions/nougat/android-7.0-changes#ndk
-     *
-     * Copy it into LIBDIAG_TMPPATH and load it.
+     * Try direct dlopen first. If Android linker namespaces block loading from
+     * /vendor or /system/vendor, copy the library in-process into a 0700
+     * root-only temporary directory and unlink immediately after dlopen.
      */
     handle = NULL;
     for (unsigned int i = 0; i < sizeof(LIB_DIAG_PATH) / sizeof(LIB_DIAG_PATH[0]) && !handle; ++i) {
-        sprintf(libdiag_copycmd, "su -c cp %s " LIBDIAG_TMPPATH "\n", LIB_DIAG_PATH[i]);
-        system(libdiag_copycmd);
-        handle = dlopen(LIBDIAG_TMPPATH, RTLD_NOW);
+        handle = dlopen(LIB_DIAG_PATH[i], RTLD_NOW);
+        if (!handle)
+            handle = dlopen_libdiag_staged(LIB_DIAG_PATH[i]);
         if (!handle)
             LOGE("dlopen %s failed (%s)\n", LIB_DIAG_PATH[i], dlerror());
-        // else
-        //     LOGI("dlopen %s succeeded\n", LIB_DIAG_PATH[i]);
     }
     if (!handle)
         return -1;
@@ -558,29 +665,29 @@ enable_logging (int diag_fd, int mode)
      * for now.
      */
     // Testing: get device info
-    char *board_pf_cmd = "su -c getprop ro.board.platform";
-    char board_name[256];
-    FILE *fp;
-    if ((fp = popen(board_pf_cmd, "r")) != NULL) {
-        while (fgets(board_name, 256, fp) != NULL) {
-            // printf("OUTPUT: %s\n", board_name);
+    char board_name[256] = {0};
+    char system_version[256] = {0};
+    if (access("/system/bin/getprop", X_OK) == 0) {
+        FILE *fp;
+        if ((fp = popen("/system/bin/getprop ro.board.platform", "r")) != NULL) {
+            while (fgets(board_name, sizeof(board_name), fp) != NULL) {
+                // printf("OUTPUT: %s\n", board_name);
+            }
+            pclose(fp);
         }
-        pclose(fp);
-    }
 
-    char *sys_ver_cmd = "su -c getprop ro.build.version.release";
-    char system_version[256];
-    if ((fp = popen(sys_ver_cmd, "r")) != NULL) {
-        while (fgets(system_version, 256, fp) != NULL) {
-            // printf("OUTPUT: %s\n", system_version);
+        if ((fp = popen("/system/bin/getprop ro.build.version.release", "r")) != NULL) {
+            while (fgets(system_version, sizeof(system_version), fp) != NULL) {
+                // printf("OUTPUT: %s\n", system_version);
+            }
+            pclose(fp);
         }
-        pclose(fp);
     }
 
     long arglen = probe_ioctl_arglen(DIAG_IOCTL_SWITCH_LOGGING, sizeof(struct diag_logging_mode_param_t_q));
 
     // Added support for Android 14 since it uses the same DIAG_IOCTL_SWITCH_LOGGING structure as Android 11
-    if (strstr(board_name, "lito") != NULL && strstr(system_version, "11") != NULL || strstr(system_version, "14") != NULL){
+    if ((strstr(board_name, "lito") != NULL && strstr(system_version, "11") != NULL) || strstr(system_version, "14") != NULL){
         // printf("MATCHED.\n");
         /* Android 11.0.0 (RD1A.201105.003.C1)
          * Reference:
@@ -623,6 +730,7 @@ enable_logging (int diag_fd, int mode)
             if(ret >= 0)
                 break;
         }
+        /* fallthrough */
         case sizeof(struct diag_logging_mode_param_t): {
             /* Android 7.0 mode
              * Reference: https://android.googlesource.com/kernel/msm.git/+/android-7.1.0_r0.3/drivers/char/diag/diagchar_core.c
@@ -636,6 +744,7 @@ enable_logging (int diag_fd, int mode)
             if(ret >= 0)
               break;
         }
+        /* fallthrough */
         case sizeof(int):
             /* Android 6.0 mode
              * Reference: https://android.googlesource.com/kernel/msm.git/+/android-6.0.0_r0.9/drivers/char/diag/diagchar_core.c
@@ -651,6 +760,7 @@ enable_logging (int diag_fd, int mode)
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, &mode, 12, 0, 0, 0, 0);
             if (ret >= 0)
                 break;
+            /* fallthrough */
         case 0:
             // Yuanjie: the following works for Samsung S5
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, (long) mode);
@@ -661,6 +771,7 @@ enable_logging (int diag_fd, int mode)
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, (long) mode, 12, 0, 0, 0, 0);
             if (ret >= 0)
                 break;
+            /* fallthrough */
         default:
             LOGW("ioctl DIAG_IOCTL_SWITCH_LOGGING with arglen=%ld is not supported\n", arglen);
             ret = -8080;

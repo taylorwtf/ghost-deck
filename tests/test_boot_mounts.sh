@@ -1840,5 +1840,144 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
+# ==============================================================================
+# 15. boot/99-deck.sh optional /vendor bind mount (for adb_bridge / libdiag.so)
+# ==============================================================================
+assert_not_contains "99-deck.sh does not bind-mount /data/local/tmp" "/data/local/tmp" "$BOOT_99_CONTENT"
+
+# 15a. prep() bind-mounts /vendor after /apex/com.android.runtime and is idempotent
+setup_case "vendor_mount_and_idempotent"
+VENDOR_HOST_SRC="$CASE_DIR/host_vendor"
+VENDOR_CH_DST="$CH/vendor"
+mkdir -p "$VENDOR_HOST_SRC/lib64"
+VENDOR_SRC="$VENDOR_HOST_SRC"
+VENDOR_DST="$VENDOR_CH_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() mounts /vendor into chroot"
+else
+  fail "prep() mounts /vendor into chroot" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() bind-mounts VENDOR_SRC to VENDOR_DST" "-o bind $VENDOR_HOST_SRC $VENDOR_CH_DST" "$MOUNT_LOG_CONTENT"
+
+APEX_LINE=$(grep -n -- "$CH/apex/com.android.runtime" "$STATE_DIR/mount.log" | head -n 1 | cut -d: -f1)
+VENDOR_LINE=$(grep -n -- "$VENDOR_CH_DST" "$STATE_DIR/mount.log" | head -n 1 | cut -d: -f1)
+if [ -n "$APEX_LINE" ] && [ -n "$VENDOR_LINE" ] && [ "$VENDOR_LINE" -gt "$APEX_LINE" ]; then
+  pass "prep() mounts /vendor after /apex/com.android.runtime"
+else
+  fail "prep() mounts /vendor after /apex/com.android.runtime" "apex_line='$APEX_LINE', vendor_line='$VENDOR_LINE'"
+fi
+
+# Second prep() call must be idempotent (0 additional mount calls)
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "prep() is idempotent when /vendor and other mounts are present"
+else
+  fail "prep() is idempotent when /vendor and other mounts are present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with /vendor invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+VENDOR_SRC="/vendor"
+VENDOR_DST=""
+teardown_case
+
+# 15b. Symlink $CH/vendor target is refused without mounting
+setup_case "vendor_symlink_target"
+VENDOR_HOST_SRC="$CASE_DIR/host_vendor"
+VENDOR_REAL_DST="$CASE_DIR/real_vendor_dst"
+VENDOR_CH_DST="$CH/vendor"
+mkdir -p "$VENDOR_HOST_SRC" "$VENDOR_REAL_DST"
+ln -s "$VENDOR_REAL_DST" "$VENDOR_CH_DST"
+VENDOR_SRC="$VENDOR_HOST_SRC"
+VENDOR_DST="$VENDOR_CH_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when /vendor target symlink is refused"
+else
+  fail "prep() stays healthy when /vendor target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount over symlink /vendor target" "$VENDOR_CH_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs /vendor target symlink refusal" "vendor target" "$LOG_CONTENT"
+VENDOR_SRC="/vendor"
+VENDOR_DST=""
+teardown_case
+
+# 15c. Symlink host /vendor source is refused without mounting
+setup_case "vendor_symlink_source"
+VENDOR_REAL_SRC="$CASE_DIR/real_host_vendor"
+VENDOR_SYM_SRC="$CASE_DIR/sym_host_vendor"
+VENDOR_CH_DST="$CH/vendor"
+mkdir -p "$VENDOR_REAL_SRC"
+ln -s "$VENDOR_REAL_SRC" "$VENDOR_SYM_SRC"
+VENDOR_SRC="$VENDOR_SYM_SRC"
+VENDOR_DST="$VENDOR_CH_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when /vendor source symlink is refused"
+else
+  fail "prep() stays healthy when /vendor source symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not bind-mount symlink /vendor source" "$VENDOR_CH_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs /vendor source symlink refusal" "vendor source" "$LOG_CONTENT"
+VENDOR_SRC="/vendor"
+VENDOR_DST=""
+teardown_case
+
+# 15d. Missing host /vendor is skipped cleanly without mounting
+setup_case "vendor_missing_host_source"
+VENDOR_HOST_SRC="$CASE_DIR/missing_host_vendor"
+VENDOR_CH_DST="$CH/vendor"
+VENDOR_SRC="$VENDOR_HOST_SRC"
+VENDOR_DST="$VENDOR_CH_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when host /vendor is missing"
+else
+  fail "prep() stays healthy when host /vendor is missing" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() skips mount when host /vendor does not exist" "$VENDOR_CH_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs missing host /vendor skip warning" "vendor source $VENDOR_HOST_SRC does not exist" "$LOG_CONTENT"
+VENDOR_SRC="/vendor"
+VENDOR_DST=""
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -38,6 +38,8 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+VENDOR_SRC="${VENDOR_SRC:-/vendor}"
+VENDOR_DST="${VENDOR_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1039,6 +1041,26 @@ prep() {
   if ! is_mounted "$CH/apex/com.android.runtime"; then
     mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
     mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
+  fi
+
+  # 6b. /vendor bind (optional; /system/vendor symlink and libdiag.so resolve via /vendor)
+  _vendor_src="${VENDOR_SRC:-/vendor}"
+  _vendor_dst="${VENDOR_DST:-$CH/vendor}"
+  if [ -L "$_vendor_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: vendor source $_vendor_src is a symlink"
+  elif [ ! -d "$_vendor_src" ]; then
+    boot_log "[BOOT] WARN optional mount skipped: vendor source $_vendor_src does not exist"
+  elif [ -L "$_vendor_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: vendor target $_vendor_dst is a symlink"
+  elif ! is_mounted "$_vendor_dst"; then
+    _prep_mkdir_err=$(mkdir -p "$_vendor_dst" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_vendor_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    else
+      mount_with_retry "$_vendor_dst" optional -o bind "$_vendor_src" "$_vendor_dst" || true
+    fi
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
