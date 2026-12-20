@@ -110,8 +110,8 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertTrue(any("/api/field" in msg for msg in cm.output))
 
     def test_exports_missing_dir_returns_500_without_path_disclosure(self):
-        """GET /api/exports returns HTTP 500 and omits internal filesystem path."""
-        with mock.patch("deck_server.os.listdir", side_effect=FileNotFoundError("[Errno 2] No such file or directory: '/data/adb/edge-core/export'")):
+        """GET /api/exports returns HTTP 500 on PermissionError and omits internal filesystem path."""
+        with mock.patch("deck_server.os.listdir", side_effect=PermissionError("[Errno 13] Permission denied: '/data/adb/edge-core/export'")):
             with self.assertLogs("deck_server", level="ERROR") as cm:
                 status, body, headers = self._get("/api/exports")
 

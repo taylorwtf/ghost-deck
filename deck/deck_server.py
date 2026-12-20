@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1327,7 +1327,20 @@ def do_action(p, auth_token=None):
                 evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
             if not man:
                 return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
-            return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
+            pruned = 0
+            try:
+                prune_res = _prune_exports(EXPORT_DIR, keep_dir=d)
+                pruned = prune_res["pruned"]
+                if pruned:
+                    evt("EXPORT", ("pruned %d old export bundle%s (%d bytes)" % (
+                        pruned, "" if pruned == 1 else "s", prune_res["freed_bytes"]
+                    ))[:200])
+                if prune_res["errors"]:
+                    prune_err = ", ".join("%s=%s" % (k, v) for k, v in prune_res["errors"])
+                    evt("EXPORT", ("export prune errors: %s" % prune_err)[:200])
+            except OSError as pe:
+                evt("EXPORT", ("export prune error: %s" % pe)[:200])
+            return {"ok": True, "dir": d, "tables": len(man), "errors": errors, "pruned": pruned}
         except Exception as e:
             evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "err": str(e)}
@@ -1376,6 +1389,120 @@ RFDB = "/root/deck/rf.db"
 RING_DIR = "/root/deck/lte/ring"
 USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
+_DEFAULT_EXPORT_MAX_BUNDLES = 20
+_DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
+_EXPORT_BUNDLE_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(\d+))?$")
+
+
+def _coerce_positive_int(val, default):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _parse_positive_int_env(name, default):
+    return _coerce_positive_int(os.environ.get(name), default)
+
+
+EXPORT_MAX_BUNDLES = _parse_positive_int_env("DECK_EXPORT_MAX_BUNDLES", _DEFAULT_EXPORT_MAX_BUNDLES)
+EXPORT_MAX_BYTES = _parse_positive_int_env("DECK_EXPORT_MAX_BYTES", _DEFAULT_EXPORT_MAX_BYTES)
+
+
+def _dir_size_bytes(path):
+    total = 0
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        total += _dir_size_bytes(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
+    cap_bundles = _coerce_positive_int(
+        EXPORT_MAX_BUNDLES if max_bundles is None else max_bundles,
+        _DEFAULT_EXPORT_MAX_BUNDLES,
+    )
+    cap_bytes = _coerce_positive_int(
+        EXPORT_MAX_BYTES if max_bytes is None else max_bytes,
+        _DEFAULT_EXPORT_MAX_BYTES,
+    )
+
+    keep_abs = None
+    keep_name = None
+    if keep_dir:
+        if os.path.sep in keep_dir or (os.path.altsep and os.path.altsep in keep_dir):
+            keep_abs = os.path.normpath(os.path.abspath(keep_dir))
+        else:
+            keep_name = keep_dir
+
+    bundles = []
+    errors = []
+    try:
+        with os.scandir(base_dir) as it:
+            for entry in it:
+                m = _EXPORT_BUNDLE_RE.match(entry.name)
+                if not m:
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError as exc:
+                    errors.append((entry.name, str(exc)))
+                    continue
+                seq = int(m.group(3)) if m.group(3) is not None else 1
+                sort_key = (m.group(1), m.group(2), seq)
+                entry_path = entry.path
+                is_keep = (
+                    (keep_abs is not None and os.path.normpath(os.path.abspath(entry_path)) == keep_abs)
+                    or (keep_name is not None and entry.name == keep_name)
+                )
+                bundles.append({
+                    "name": entry.name,
+                    "path": entry_path,
+                    "sort_key": sort_key,
+                    "size": _dir_size_bytes(entry_path),
+                    "is_keep": is_keep,
+                })
+    except FileNotFoundError:
+        return {"pruned": 0, "freed_bytes": 0, "errors": []}
+    except OSError as exc:
+        return {"pruned": 0, "freed_bytes": 0, "errors": [(base_dir, str(exc))]}
+
+    bundles.sort(key=lambda b: b["sort_key"])
+    total_count = len(bundles)
+    total_bytes = sum(b["size"] for b in bundles)
+    pruned = 0
+    freed_bytes = 0
+
+    for bundle in bundles:
+        if total_count <= cap_bundles and total_bytes <= cap_bytes:
+            break
+        if bundle["is_keep"]:
+            continue
+        try:
+            shutil.rmtree(bundle["path"])
+            pruned += 1
+            freed_bytes += bundle["size"]
+            total_count -= 1
+            total_bytes -= bundle["size"]
+        except OSError as exc:
+            errors.append((bundle["name"], str(exc)))
+
+    return {"pruned": pruned, "freed_bytes": freed_bytes, "errors": errors}
 
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
@@ -2666,8 +2793,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/exports":
             try:
                 base = EXPORT_DIR
+                try:
+                    entries = os.listdir(base)
+                except FileNotFoundError:
+                    entries = []
                 out = []
-                for d in sorted(os.listdir(base), reverse=True):
+                for d in sorted(entries, reverse=True):
                     if not os.path.isdir(os.path.join(base, d)):
                         continue
                     m = {}
@@ -2677,7 +2808,12 @@ class H(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     out.append({"dir": d, "tables": m})
-                self._send(200, json.dumps({"exports": out[:20]}))
+                shown = out[:20]
+                self._send(200, json.dumps({
+                    "exports": shown,
+                    "total": len(out),
+                    "returned": len(shown),
+                }))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
