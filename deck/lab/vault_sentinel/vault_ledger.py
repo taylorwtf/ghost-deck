@@ -58,6 +58,16 @@ def _is_valid_vault_name(name: Any) -> bool:
     return os.path.basename(name) == name
 
 
+def _is_usb_ring_dir(d: Union[str, Path]) -> bool:
+    d_str = str(d)
+    if not d_str:
+        return False
+    return (
+        os.path.basename(os.path.normpath(d_str)) == "usb_ring"
+        or os.path.normpath(d_str) == os.path.normpath(DEFAULT_USB_RING_DIR)
+    )
+
+
 def hash_confined_ring_file(
     name: Any,
     ring_dirs: Sequence[Union[str, Path]],
@@ -67,16 +77,27 @@ def hash_confined_ring_file(
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
+    if name.startswith("usb__"):
+        target_name = name[5:]
+        if not _is_valid_vault_name(target_name):
+            return {"ok": False, "err": "invalid_name", "name": name}
+        search_dirs: Sequence[Union[str, Path]] = [
+            d for d in ring_dirs if d and _is_usb_ring_dir(d)
+        ]
+    else:
+        target_name = name
+        search_dirs = ring_dirs
+
     fp: Optional[str] = None
     matched_dir: Optional[str] = None
-    for d in ring_dirs:
+    for d in search_dirs:
         if not d:
             continue
         d_str = str(d)
         if not os.path.isdir(d_str):
             continue
         base_real = os.path.realpath(d_str)
-        cand = os.path.join(base_real, name)
+        cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)

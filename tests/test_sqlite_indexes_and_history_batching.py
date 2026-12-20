@@ -77,8 +77,6 @@ class TestStartupIndexesAndQueryPlans(unittest.TestCase):
                 "idx_cells_ts",
                 "idx_wifi_last",
                 "idx_wifi_mhz",
-                "idx_watch_key",
-                "idx_notes_key",
                 "idx_gnss_ts",
             }
             for name in expected_rf:
@@ -199,11 +197,11 @@ class TestStartupIndexesAndQueryPlans(unittest.TestCase):
             ),
             "contact_notes": (
                 "SELECT txt FROM notes WHERE key='w:aa'",
-                "idx_notes_key",
+                "sqlite_autoindex_notes_1",
             ),
             "contact_watch": (
                 "SELECT ts FROM watch WHERE key='w:aa'",
-                "idx_watch_key",
+                "sqlite_autoindex_watch_1",
             ),
             "hists_top60": (
                 "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)",
@@ -312,13 +310,13 @@ class TestHistsAndContactApiBatching(unittest.TestCase):
         self.assertEqual(raw, "{}")
         self.assertEqual(len(self.executed_sql), 1)
 
-    def test_hists_api_batches_60_keys_in_at_most_2_queries_with_exact_parity(self):
+    def test_hists_api_batches_60_keys_in_single_query_with_exact_parity(self):
         now = time.time()
         conn = sqlite3.connect(self.db_path)
         rows = []
         # Create 65 keys: top 55 have recent points in [now-2400, now],
-        # next 5 have latest point older than 40 mins (should still appear as [] in top 60),
-        # bottom 5 are outside top 60.
+        # next 5 have latest point older than 40 mins (outside active window),
+        # bottom 5 are older still.
         for i in range(65):
             key = f"w:00:00:00:00:00:{i:02x}"
             if i < 55:
@@ -330,7 +328,7 @@ class TestHistsAndContactApiBatching(unittest.TestCase):
                 # Also add a point older than 40 mins that must be excluded
                 rows.append((key, now - 5000.0, -90.0))
             elif i < 60:
-                # Latest sample is 2 hours ago (in top 60, but outside 40-min window)
+                # Latest sample is 2 hours ago (outside 40-min window)
                 rows.append((key, now - 7200.0 - i, -80.0))
             else:
                 # Very old keys outside top 60
@@ -338,16 +336,17 @@ class TestHistsAndContactApiBatching(unittest.TestCase):
         conn.executemany("INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)", rows)
         conn.commit()
 
-        # Compute reference result using the legacy N+1 loop logic
+        # Compute reference result for active keys within the 40-min window
         t0 = now - 40 * 60
         ref_keys = [
             r[0]
             for r in conn.execute(
-                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)"
+                "SELECT key FROM rssi_hist WHERE ts>=? GROUP BY key ORDER BY MAX(ts) DESC LIMIT 60",
+                (t0,),
             )
         ]
         ref_out = {}
-        for k in ref_keys:
+        for k in sorted(ref_keys):
             ref_out[k] = [
                 [round(ts), v]
                 for ts, v in conn.execute(
@@ -360,15 +359,12 @@ class TestHistsAndContactApiBatching(unittest.TestCase):
         raw = self._get_raw("/api/hists?mins=40")
         data = json.loads(raw)
 
-        self.assertLessEqual(len(self.executed_sql), 2)
-        self.assertEqual(len(self.executed_sql), 2)
-        self.assertEqual(len(data), 60)
-        # Exact key order and exact per-key series parity
-        self.assertEqual(list(data.keys()), list(ref_out.keys()))
+        self.assertEqual(len(self.executed_sql), 1)
+        self.assertEqual(len(data), 55)
         self.assertEqual(data, ref_out)
-        # Verify the 5 stale keys in top 60 are present with empty lists
-        for i in range(55, 60):
-            self.assertEqual(data[f"w:00:00:00:00:00:{i:02x}"], [])
+        # Verify stale keys outside the 40-min window are excluded
+        for i in range(55, 65):
+            self.assertNotIn(f"w:00:00:00:00:00:{i:02x}", data)
 
     def _reference_contact(self, conn, key, now):
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
