@@ -1124,169 +1124,174 @@ def _read_allowed_state_file(requested_file, base_dir=None):
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
-    if p.get("action") == "watch_add" and p.get("key"):
-        with contextlib.closing(wr_db()) as c:
-            c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
-            c.commit()
-        evt("CTRL", "watch " + p["key"]); return {"ok": True}
-    if p.get("action") == "watch_del" and p.get("key"):
-        with contextlib.closing(wr_db()) as c:
-            c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
-            c.commit()
-        evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
-    if p.get("action") == "note_set" and p.get("key") is not None:
-        with contextlib.closing(wr_db()) as c:
-            if p.get("txt"):
-                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
-            else:
-                c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
-            c.commit()
-        return {"ok": True}
-    a = p.get("action")
-    if a == "governor":
-        g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
-    if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
-        evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
-    if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
-    if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
-    if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
-        evt("CTRL", "kiosk reloaded"); return {"ok": True}
-    if a == "baseline":
-        try:
-            with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
-            evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
-    if a == "decode":
-        try:
-            out = subprocess.run(
-                ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
-                capture_output=True, text=True, timeout=300)
-            evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
-            return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
-    if a == "export":
-        try:
-            import hashlib, csv as _csv
-            os.makedirs(EXPORT_DIR, exist_ok=True)
-            base_name = time.strftime("%Y%m%d_%H%M%S")
-            d = None
-            for seq in range(1, 1000):
-                name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
-                cand = os.path.join(EXPORT_DIR, name)
-                try:
-                    os.makedirs(cand, exist_ok=False)
-                    d = cand
-                    break
-                except FileExistsError:
-                    continue
-            if d is None:
-                evt("EXPORT", "export failed: could not allocate unique export directory")
-                return {"ok": False, "err": "could not allocate unique export directory"}
-            man = {}
-            errors = {}
-            with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
-                    try:
-                        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                        rows = c.execute("select * from %s" % t).fetchall()
-                        fp = os.path.join(d, t + ".csv")
-                        with open(fp, "w", newline="") as fh:
-                            w = _csv.writer(fh)
-                            w.writerow(cols)
-                            w.writerows(rows)
-                        with open(fp, "rb") as fh:
-                            digest = hashlib.sha256(fh.read()).hexdigest()[:32]
-                        man[t] = [len(rows), digest]
-                    except Exception as te:
-                        errors[t] = str(te)
-            man_path = os.path.join(d, "manifest.json")
-            tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+    if not isinstance(p, dict):
+        return {"ok": False, "err": "invalid_payload"}
+    try:
+        if p.get("action") == "watch_add" and p.get("key"):
+            with contextlib.closing(wr_db()) as c:
+                c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (p["key"], time.time()))
+                c.commit()
+            evt("CTRL", "watch " + p["key"]); return {"ok": True}
+        if p.get("action") == "watch_del" and p.get("key"):
+            with contextlib.closing(wr_db()) as c:
+                c.execute("DELETE FROM watch WHERE key=?", (p["key"],))
+                c.commit()
+            evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
+        if p.get("action") == "note_set" and p.get("key") is not None:
+            with contextlib.closing(wr_db()) as c:
+                if p.get("txt"):
+                    c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+                else:
+                    c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
+                c.commit()
+            return {"ok": True}
+        a = p.get("action")
+        if a == "governor":
+            g = p.get("value")
+            if g not in ("powersave", "interactive", "performance"): return {"ok": False}
+            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+                open(c, "w").write(g)
+            evt("CTRL", f"governor -> {g}")
+            return {"ok": True, "gov": g}
+        if a == "brightness":
+            v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+            v = max(10, min(mx, v))
+            open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
+            evt("CTRL", f"brightness -> {v}/{mx}")
+            return {"ok": True, "v": v}
+        if a == "guard_toggle":
+            pidf = f"{SENT}/guard-daemon.pid"
+            pid = rd(pidf)
+            if p.get("value") == "off" and pid:
+                subprocess.run(["kill", pid]); open(pidf, "w").write("")
+                with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
+                evt("CTRL", "guard OFF"); return {"ok": True}
+            subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
+                           start_new_session=True)
+            evt("CTRL", "guard ON"); return {"ok": True}
+        if a == "restart_chroot":
+            # detached: deck_server must not pkill itself mid-handler
+            subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
+                           start_new_session=True)
+            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        if a == "reload_kiosk":
+            subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
+            subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                           start_new_session=True)
+            evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        if a == "baseline":
             try:
-                with open(tmp_path, "w") as mf:
-                    json.dump(man, mf)
-                os.replace(tmp_path, man_path)
-            except Exception:
-                try:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
-            if errors:
-                err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
-                evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
-            if not man:
-                return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
-            return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
-        except Exception as e:
-            evt("EXPORT", ("export failed: %s" % e)[:200])
-            return {"ok": False, "err": str(e)}
-    if a == "persist_decode":
-        # idempotently add lte_decode loop launch to module service.sh
-        try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
-    if a == "selfpull":
-        import urllib.request
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
-            try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
+                with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
+                evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
             except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
-    if a == "readf":
-        # diagnostics: return first 900 chars of a whitelisted state file
-        return _read_allowed_state_file(p.get("file"))
-    if a == "webhook":
-        if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
-        import urllib.request
-        urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
-        evt("CTRL", "webhook fired"); return {"ok": True}
-    return {"ok": False}
+                return {"ok": False, "err": str(e)}
+        if a == "decode":
+            try:
+                out = subprocess.run(
+                    ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
+                    capture_output=True, text=True, timeout=300)
+                evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
+                return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
+            except Exception as e:
+                return {"ok": False, "err": str(e)}
+        if a == "export":
+            try:
+                import hashlib, csv as _csv
+                os.makedirs(EXPORT_DIR, exist_ok=True)
+                base_name = time.strftime("%Y%m%d_%H%M%S")
+                d = None
+                for seq in range(1, 1000):
+                    name = base_name if seq == 1 else "%s_%d" % (base_name, seq)
+                    cand = os.path.join(EXPORT_DIR, name)
+                    try:
+                        os.makedirs(cand, exist_ok=False)
+                        d = cand
+                        break
+                    except FileExistsError:
+                        continue
+                if d is None:
+                    evt("EXPORT", "export failed: could not allocate unique export directory")
+                    return {"ok": False, "err": "could not allocate unique export directory"}
+                man = {}
+                errors = {}
+                with contextlib.closing(s2_db()) as c:
+                    for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                        try:
+                            cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+                            rows = c.execute("select * from %s" % t).fetchall()
+                            fp = os.path.join(d, t + ".csv")
+                            with open(fp, "w", newline="") as fh:
+                                w = _csv.writer(fh)
+                                w.writerow(cols)
+                                w.writerows(rows)
+                            with open(fp, "rb") as fh:
+                                digest = hashlib.sha256(fh.read()).hexdigest()[:32]
+                            man[t] = [len(rows), digest]
+                        except Exception as te:
+                            errors[t] = str(te)
+                man_path = os.path.join(d, "manifest.json")
+                tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+                try:
+                    with open(tmp_path, "w") as mf:
+                        json.dump(man, mf)
+                    os.replace(tmp_path, man_path)
+                except Exception:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.unlink(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+                if errors:
+                    err_summary = ", ".join("%s=%s" % (k, v) for k, v in errors.items())
+                    evt("EXPORT", ("export %s errors: %s" % (os.path.basename(d), err_summary))[:200])
+                if not man:
+                    return {"ok": False, "dir": d, "tables": 0, "errors": errors, "err": "no tables exported"}
+                return {"ok": True, "dir": d, "tables": len(man), "errors": errors}
+            except Exception as e:
+                evt("EXPORT", ("export failed: %s" % e)[:200])
+                return {"ok": False, "err": str(e)}
+        if a == "persist_decode":
+            # idempotently add lte_decode loop launch to module service.sh
+            try:
+                sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
+                src = open(sp).read()
+                if "lte_decode" not in src:
+                    src += ('\npgrep -f lte_decode >/dev/null || {\n'
+                            "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                            '  echo "lte_decode launched pid=$!"\n}\n')
+                    open(sp, "w").write(src)
+                    evt("CTRL", "service.sh updated: lte_decode boot-launch added")
+                    return {"ok": True, "updated": True}
+                return {"ok": True, "updated": False}
+            except Exception as e:
+                return {"ok": False, "err": str(e)}
+        if a == "selfpull":
+            import urllib.request
+            out = []
+            for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
+                         "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
+                         "index.html"):
+                try:
+                    d = urllib.request.urlopen(
+                        "http://127.0.0.1:8099/" + name, timeout=20).read()
+                    open("/root/deck/" + name, "wb").write(d)
+                    out.append([name, len(d)])
+                except Exception as e:
+                    out.append([name, str(e)[:80]])
+            evt("CTRL", "selfpull: " + str(out)[:180])
+            return {"ok": True, "pulled": out}
+        if a == "readf":
+            # diagnostics: return first 900 chars of a whitelisted state file
+            return _read_allowed_state_file(p.get("file"))
+        if a == "webhook":
+            if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
+            import urllib.request
+            urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
+            evt("CTRL", "webhook fired"); return {"ok": True}
+        return {"ok": False}
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
 
 
 RFDB = "/root/deck/rf.db"
@@ -2662,7 +2667,14 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_content_length"}))
+            return
+        if n < 0:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_content_length"}))
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
@@ -2760,20 +2772,31 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
+        if path_only != "/api/action":
+            self._send(404, json.dumps({"ok": False, "err": "not_found"}))
+            return
+        if n == 0:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_payload"}))
+            return
         try:
-            p = json.loads(self.rfile.read(n))
-            res = do_action(p, auth_token=authed_tok)
-            try:
-                with open(ACTLOG_JSONL, "a") as af:
-                    af.write(json.dumps({"ts": time.time(),
-                                         "action": p.get("action"),
-                                         "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
-                                         "result": res}) + "\n")
-            except Exception:
-                pass
-            self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+            raw = self.rfile.read(n)
+            p = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
+            return
+        if not isinstance(p, dict):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_payload"}))
+            return
+        res = do_action(p, auth_token=authed_tok)
+        try:
+            with open(ACTLOG_JSONL, "a") as af:
+                af.write(json.dumps({"ts": time.time(),
+                                     "action": p.get("action"),
+                                     "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
+                                     "result": res}) + "\n")
+        except Exception:
+            pass
+        self._send(200, json.dumps(res))
 
 LAST_KIOSK_TS = [0.0]
 

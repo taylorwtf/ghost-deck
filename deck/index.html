@@ -1889,6 +1889,8 @@ function refreshStaleEndpoints(v){
   if(_isStale("presLedger",60000))drawPresLedger();
  }else if(v==="graph"){
   if(_isStale("fm",30000))fm();
+ }else if(v==="act"){
+  if(_isStale("actLog",15000))drawACTLog();
  }
 }
 function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
@@ -2198,12 +2200,12 @@ function drawSigLab(refill){
 }
 setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
 setInterval(function(){if(!document.hidden&&VIEW==="graph")drawSigLab(false);},30000);
-function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
+function drawACTLog(){_LAST_FETCH.actLog=Date.now();fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
  var el=$("actLog");if(!el)return;
  if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO RECEIPTS YET</div>';
   var m0=$("actLogMeta");if(m0)m0.textContent="every action logged with outcome";return;}
  var h="",i,d;
- for(i=rows.length-1;i>=0&&i>rows.length-20;i--){d=rows[i];
+ for(i=rows.length-1;i>=0;i--){d=rows[i];
   var ok=d.result&&d.result.ok;
   h+='<div style="display:flex;padding:2px 0;border-bottom:1px solid #10151f">'+
    '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+ago(d.ts)+'</span>'+
@@ -2213,7 +2215,7 @@ function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).th
  el.innerHTML=h;
  var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
 }).catch(function(){})}
-setTimeout(function(){if(!document.hidden&&VIEW==="act")drawACTLog();},2500);
+setInterval(function(){if(!document.hidden&&VIEW==="act")drawACTLog();},15000);
 function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").then(function(r){return r.json()}).then(function(d){
  var el=$("fpProv");if(!el)return;
  var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
