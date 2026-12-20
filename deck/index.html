@@ -1372,8 +1372,10 @@ function updateSparkNode(row,skey){
   while(lo<hi){var mid=(lo+hi)>>1;if(pts[mid][0]<=tMax)lo=mid+1;else hi=mid;}
   n=lo;
  }
- var lastTs=n?pts[n-1][0]:-1;
- var lastRaw=n?pts[n-1][1]:null;
+ var rawLastTs=(n&&pts[n-1])?pts[n-1][0]:null;
+ var rawLastVal=(n&&pts[n-1])?pts[n-1][1]:null;
+ var lastTs=(typeof rawLastTs==="number"&&isFinite(rawLastTs))?rawLastTs:null;
+ var lastRaw=(typeof rawLastVal==="number"&&isFinite(rawLastVal))?rawLastVal:null;
  var rev=TM.on?(HISTS_REV+":"+(TM_HISTS?1:0)+":"+Math.floor(TM.t)):HISTS_REV;
  if(row.spRev===rev&&skey===row.spKey&&n===row.spLen&&lastTs===row.spLastTs&&lastRaw===row.spLastRaw)return;
  row.spRev=rev;row.spKey=skey;row.spLen=n;row.spLastTs=lastTs;row.spLastRaw=lastRaw;
@@ -1381,15 +1383,25 @@ function updateSparkNode(row,skey){
   if(!row.spFlat){row.spFlat=true;row.spLine.style.display="";row.spPoly.style.display="none";}
   return;
  }
+ var valid=[],i;
+ for(i=0;i<n;i++){
+  var p=pts[i];
+  if(p&&typeof p[1]==="number"&&isFinite(p[1]))valid.push(p[1]);
+ }
+ var m=valid.length;
+ if(m<2){
+  if(!row.spFlat){row.spFlat=true;row.spLine.style.display="";row.spPoly.style.display="none";}
+  return;
+ }
  if(row.spFlat){row.spFlat=false;row.spLine.style.display="none";row.spPoly.style.display="";}
- var step=Math.max(1,Math.floor(n/20)),coords=[],mn=-105,mx=-35,lastV=-90,i,lastIdx=-1;
- for(i=0;i<n;i+=step){
-  var v=pts[i][1];lastV=v;lastIdx=i;
-  var x=(i/(n-1))*58+1,y=14-Math.max(0,Math.min(1,(v-mn)/(mx-mn)))*12;
+ var step=Math.max(1,Math.floor(m/20)),coords=[],mn=-105,mx=-35,lastV=-90,lastIdx=-1;
+ for(i=0;i<m;i+=step){
+  var v=valid[i];lastV=v;lastIdx=i;
+  var x=(i/(m-1))*58+1,y=14-Math.max(0,Math.min(1,(v-mn)/(mx-mn)))*12;
   coords.push(x.toFixed(1)+","+y.toFixed(1));
  }
- if(lastIdx!==n-1){
-  var lv=pts[n-1][1];lastV=lv;
+ if(step>1&&lastIdx!==m-1){
+  var lv=valid[m-1];lastV=lv;
   var ly=14-Math.max(0,Math.min(1,(lv-mn)/(mx-mn)))*12;
   coords.push("59.0,"+ly.toFixed(1));
  }

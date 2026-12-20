@@ -835,6 +835,213 @@ class TestHudKeyedReconciliation(unittest.TestCase):
 
             browser.close()
 
+    def test_sparkline_rssi_guards_and_memoization(self):
+        def handle_api(route):
+            route.fulfill(status=200, content_type="application/json", body="{}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            ctx = browser.new_context(viewport={"width": 1920, "height": 1200})
+            page = ctx.new_page()
+            page.route("**/api/**", handle_api)
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    if (window.ws) { window.ws.onclose = null; try { window.ws.close(); } catch(e) {} }
+                    window.connect = function(){};
+                    window.poll = function(){};
+                }"""
+            )
+
+            payload = _make_payload(0, wifi_count=2, lte_count=0, alert_count=0)
+            res = page.evaluate(
+                """(data) => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    var skey = 'w:aa:bb:cc:dd:ee:01';
+                    window.M = data.M;
+                    window.OCC = data.OCC;
+                    window.PRES = data.PRES;
+                    window.WATCH = data.WATCH;
+                    window.INS = data.INS;
+                    window.lastMsg = Date.now();
+                    window.IS_CACHED = false;
+                    window.TM.on = false;
+                    window.TM.t = 0;
+                    window.TM_HISTS = null;
+
+                    function readSpark() {
+                        var row = document.querySelector('#cb .row[data-k="' + skey + '"]');
+                        var line = row.querySelector('svg.spkg line');
+                        var poly = row.querySelector('svg.spkg polyline');
+                        var pts = poly.getAttribute('points') || '';
+                        var parts = pts ? pts.split(' ') : [];
+                        return {
+                            flat: line.style.display !== 'none' && poly.style.display === 'none',
+                            stroke: poly.getAttribute('stroke'),
+                            points: pts,
+                            hasNaN: pts.indexOf('NaN') >= 0,
+                            lastCoord: parts.length ? parts[parts.length - 1] : ''
+                        };
+                    }
+
+                    // 1. All null / NaN / Infinity series -> flat baseline, no NaN or false peak
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [nowS - 300, null],
+                        [nowS - 240, NaN],
+                        [nowS - 180, Infinity],
+                        [nowS - 120, -Infinity],
+                        [nowS - 60, null]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var allInvalidSnap = readSpark();
+
+                    // 2. Single valid sample mixed with null / NaN -> still flat baseline
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [nowS - 240, null],
+                        [nowS - 180, -72],
+                        [nowS - 120, NaN],
+                        [nowS - 60, undefined]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var oneValidSnap = readSpark();
+
+                    // 3. Mixed valid + null + trailing NaN -> filters invalid, no NaN, no false cyan peak (#2dccd3)
+                    var mixedPts = [
+                        [nowS - 300, -92],
+                        [nowS - 240, null],
+                        [nowS - 180, -88],
+                        [nowS - 120, -90],
+                        [nowS - 60, NaN]
+                    ];
+                    window.HISTS = {};
+                    window.HISTS[skey] = mixedPts;
+                    window.HISTS_REV++;
+                    window.render();
+                    var mixedSnap = readSpark();
+
+                    // Verify memoization hits on repeated render() when trailing sample is NaN
+                    var elem0Reads = 0;
+                    var firstEntry = mixedPts[0];
+                    Object.defineProperty(mixedPts, 0, {
+                        configurable: true,
+                        enumerable: true,
+                        get: function() { elem0Reads++; return firstEntry; }
+                    });
+                    window.render();
+                    window.render();
+                    var nanMemoReads = elem0Reads;
+
+                    // 4. Trailing null must not coerce to 0 (y=2.0, #2dccd3)
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [nowS - 180, -92],
+                        [nowS - 120, -91],
+                        [nowS - 60, null]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var trailingNullSnap = readSpark();
+
+                    // 5. Dense series with 42 valid samples + interleaved null/NaN (m=42, step=2, (m-1)%step !== 0)
+                    var densePts = [];
+                    for (var i = 0; i < 42; i++) {
+                        densePts.push([nowS - (50 - i) * 30, i === 41 ? -50 : -92]);
+                        if (i === 10) densePts.push([nowS - (50 - i) * 30 + 5, null]);
+                        if (i === 25) densePts.push([nowS - (50 - i) * 30 + 5, NaN]);
+                    }
+                    densePts.push([nowS, null]);
+                    window.HISTS = {};
+                    window.HISTS[skey] = densePts;
+                    window.HISTS_REV++;
+                    window.render();
+                    var denseFilteredSnap = readSpark();
+
+                    // 6. Transition from valid polyline back to all-null/NaN -> flat baseline restored
+                    window.HISTS = {};
+                    window.HISTS[skey] = [
+                        [nowS - 120, null],
+                        [nowS - 60, NaN]
+                    ];
+                    window.HISTS_REV++;
+                    window.render();
+                    var backToFlatSnap = readSpark();
+
+                    // 7. Time Machine replay slice containing null/NaN -> filters safely and falls back to flat if < 2 valid
+                    window.TM_HISTS = {};
+                    window.TM_HISTS[skey] = [
+                        [nowS - 360 * 60, -90],
+                        [nowS - 350 * 60, null],
+                        [nowS - 340 * 60, NaN],
+                        [nowS - 180 * 60, -70],
+                        [nowS - 170 * 60, null]
+                    ];
+                    window.TM.on = true;
+                    window.TM.t = nowS - 340 * 60;
+                    window.render();
+                    var tmOneValidFlat = readSpark();
+
+                    window.TM.t = nowS - 170 * 60;
+                    window.render();
+                    var tmTwoValid = readSpark();
+
+                    window.tmLive();
+
+                    return {
+                        allInvalidSnap: allInvalidSnap,
+                        oneValidSnap: oneValidSnap,
+                        mixedSnap: mixedSnap,
+                        nanMemoReads: nanMemoReads,
+                        trailingNullSnap: trailingNullSnap,
+                        denseFilteredSnap: denseFilteredSnap,
+                        backToFlatSnap: backToFlatSnap,
+                        tmOneValidFlat: tmOneValidFlat,
+                        tmTwoValid: tmTwoValid
+                    };
+                }""",
+                payload,
+            )
+
+            self.assertTrue(res["allInvalidSnap"]["flat"])
+            self.assertFalse(res["allInvalidSnap"]["hasNaN"])
+            self.assertTrue(res["oneValidSnap"]["flat"])
+            self.assertFalse(res["oneValidSnap"]["hasNaN"])
+
+            self.assertFalse(res["mixedSnap"]["flat"])
+            self.assertFalse(res["mixedSnap"]["hasNaN"])
+            self.assertEqual(res["mixedSnap"]["stroke"], "#8b97ad")
+            self.assertEqual(res["mixedSnap"]["lastCoord"], "59.0,11.4")
+            self.assertEqual(res["nanMemoReads"], 0)
+
+            self.assertFalse(res["trailingNullSnap"]["flat"])
+            self.assertFalse(res["trailingNullSnap"]["hasNaN"])
+            self.assertEqual(res["trailingNullSnap"]["stroke"], "#8b97ad")
+            self.assertNotEqual(res["trailingNullSnap"]["lastCoord"], "59.0,2.0")
+
+            self.assertFalse(res["denseFilteredSnap"]["flat"])
+            self.assertFalse(res["denseFilteredSnap"]["hasNaN"])
+            self.assertEqual(res["denseFilteredSnap"]["lastCoord"], "59.0,4.6")
+            self.assertEqual(res["denseFilteredSnap"]["stroke"], "#2dccd3")
+
+            self.assertTrue(res["backToFlatSnap"]["flat"])
+
+            self.assertTrue(res["tmOneValidFlat"]["flat"])
+            self.assertFalse(res["tmTwoValid"]["flat"])
+            self.assertFalse(res["tmTwoValid"]["hasNaN"])
+            self.assertEqual(res["tmTwoValid"]["stroke"], "#009ca6")
+
+            browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
