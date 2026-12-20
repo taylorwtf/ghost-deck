@@ -8,6 +8,7 @@ _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+from bssid_norm import norm_bssid, norm_contact_key, norm_wifi_event_data
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -97,6 +98,155 @@ def _migrate_watch_and_notes_uniqueness(conn):
         raise
 
 
+_WIFI_KEY_PRED = "(trim(key) GLOB 'w:*' OR trim(key) GLOB 'W:*')"
+_WIFI_KEY_CANON = "('w:' || lower(trim(substr(trim(key), 3))))"
+_WIFI_EVENT_WHERE = (
+    "data IS NOT NULL AND ("
+    "src = 'wifi' "
+    "OR kind IN ('NEW_BSSID', 'new_bss', 'WATCHLIST_SEEN', 'EVIL_TWIN') "
+    "OR kind LIKE 'CIPHER_%'"
+    ")"
+)
+
+
+def _needs_bssid_case_migration(conn):
+    if conn.execute(
+        "SELECT 1 FROM wifi WHERE bssid IS NOT NULL AND bssid != lower(trim(bssid)) LIMIT 1"
+    ).fetchone():
+        return True
+    if conn.execute(
+        f"SELECT 1 FROM rssi_hist WHERE key IS NOT NULL AND {_WIFI_KEY_PRED} "
+        f"AND key != {_WIFI_KEY_CANON} LIMIT 1"
+    ).fetchone():
+        return True
+    if conn.execute(
+        f"SELECT 1 FROM watch WHERE key IS NOT NULL AND {_WIFI_KEY_PRED} "
+        f"AND key != {_WIFI_KEY_CANON} LIMIT 1"
+    ).fetchone():
+        return True
+    if conn.execute(
+        f"SELECT 1 FROM notes WHERE key IS NOT NULL AND {_WIFI_KEY_PRED} "
+        f"AND key != {_WIFI_KEY_CANON} LIMIT 1"
+    ).fetchone():
+        return True
+    for src, kind, data in conn.execute(
+        f"SELECT src, kind, data FROM events WHERE {_WIFI_EVENT_WHERE}"
+    ):
+        if norm_wifi_event_data(src, kind, data) != data:
+            return True
+    return False
+
+
+def _migrate_bssid_case(conn):
+    if not _needs_bssid_case_migration(conn):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        wifi_groups = {}
+        for row in conn.execute(
+            "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last FROM wifi"
+        ).fetchall():
+            raw_bssid = row[1]
+            if not isinstance(raw_bssid, str):
+                continue
+            canon = norm_bssid(raw_bssid)
+            wifi_groups.setdefault(canon, []).append(row)
+        for canon, group in wifi_groups.items():
+            if len(group) == 1 and group[0][1] == canon:
+                continue
+            first_vals = [r[8] for r in group if r[8] is not None]
+            merged_first = min(first_vals) if first_vals else None
+            latest = max(
+                group,
+                key=lambda r: (
+                    r[9] is not None,
+                    r[9] if r[9] is not None else 0,
+                    r[1] == canon,
+                    r[0],
+                ),
+            )
+            placeholders = ",".join("?" for _ in group)
+            conn.execute(
+                f"DELETE FROM wifi WHERE rowid IN ({placeholders})",
+                [r[0] for r in group],
+            )
+            conn.execute(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    canon,
+                    latest[2],
+                    latest[3],
+                    latest[4],
+                    latest[5],
+                    latest[6],
+                    latest[7],
+                    merged_first,
+                    latest[9],
+                ),
+            )
+
+        conn.execute(
+            f"UPDATE rssi_hist SET key = {_WIFI_KEY_CANON} "
+            f"WHERE key IS NOT NULL AND {_WIFI_KEY_PRED} AND key != {_WIFI_KEY_CANON}"
+        )
+
+        watch_groups = {}
+        for row in conn.execute(
+            f"SELECT rowid, key, ts FROM watch WHERE key IS NOT NULL AND {_WIFI_KEY_PRED}"
+        ).fetchall():
+            canon = norm_contact_key(row[1])
+            watch_groups.setdefault(canon, []).append(row)
+        for canon, group in watch_groups.items():
+            if len(group) == 1 and group[0][1] == canon:
+                continue
+            winner = max(
+                group,
+                key=lambda r: (r[2] is not None, r[2] if r[2] is not None else 0, r[0]),
+            )
+            placeholders = ",".join("?" for _ in group)
+            conn.execute(
+                f"DELETE FROM watch WHERE rowid IN ({placeholders})",
+                [r[0] for r in group],
+            )
+            conn.execute("INSERT INTO watch(key, ts) VALUES(?,?)", (canon, winner[2]))
+
+        notes_groups = {}
+        for row in conn.execute(
+            f"SELECT rowid, key, txt FROM notes WHERE key IS NOT NULL AND {_WIFI_KEY_PRED}"
+        ).fetchall():
+            canon = norm_contact_key(row[1])
+            notes_groups.setdefault(canon, []).append(row)
+        for canon, group in notes_groups.items():
+            if len(group) == 1 and group[0][1] == canon:
+                continue
+            winner = max(
+                group,
+                key=lambda r: (1 if (r[2] is not None and str(r[2]).strip()) else 0, r[0]),
+            )
+            placeholders = ",".join("?" for _ in group)
+            conn.execute(
+                f"DELETE FROM notes WHERE rowid IN ({placeholders})",
+                [r[0] for r in group],
+            )
+            conn.execute("INSERT INTO notes(key, txt) VALUES(?,?)", (canon, winner[2]))
+
+        event_updates = []
+        for rowid, src, kind, data in conn.execute(
+            f"SELECT rowid, src, kind, data FROM events WHERE {_WIFI_EVENT_WHERE}"
+        ).fetchall():
+            new_data = norm_wifi_event_data(src, kind, data)
+            if new_data != data:
+                event_updates.append((new_data, rowid))
+        if event_updates:
+            conn.executemany("UPDATE events SET data = ? WHERE rowid = ?", event_updates)
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
@@ -115,6 +265,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     _migrate_watch_and_notes_uniqueness(c)
+    _migrate_bssid_case(c)
     c.commit()
     return c
 
@@ -326,7 +477,7 @@ def wifiscan_poll(db, oui, st):
                 caps_raw = r[5] if len(r) > 5 else "?"
                 if not isinstance(bssid_raw, str):
                     continue
-                bssid = bssid_raw.strip().lower()
+                bssid = norm_bssid(bssid_raw)
                 if not bssid or ":" not in bssid:
                     continue
                 if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
@@ -393,7 +544,7 @@ def wifi_poll(db, oui, st):
         now = time.time()
         n = 0
         for bssid, mhz, lvl, ssid in rows:
-            bssid = bssid.strip().lower()
+            bssid = norm_bssid(bssid)
             if mhz < 2500:
                 chan = 14 if mhz == 2484 else (mhz - 2407) // 5
             else:
@@ -428,7 +579,7 @@ def wifi_poll(db, oui, st):
         p = ln.split("\t", 4)
         if len(p) < 4:
             continue
-        bssid = p[0].strip().lower()
+        bssid = norm_bssid(p[0])
         if not bssid or ":" not in bssid:
             continue
         freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
