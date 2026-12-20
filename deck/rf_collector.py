@@ -8,6 +8,7 @@ _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+from rf_keys import normalize_bssid, normalize_contact_key
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -31,6 +32,7 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+MIGRATE_HIST_BATCH = 5000
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -97,6 +99,132 @@ def _migrate_watch_and_notes_uniqueness(conn):
         raise
 
 
+_NON_CANON_WIFI_KEY_PRED = (
+    "key IS NOT NULL "
+    "AND SUBSTR(TRIM(key), 1, 2) = 'w:' "
+    "AND key != ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3))))"
+)
+_CANON_WIFI_KEY_EXPR = "'w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))"
+
+
+def _migrate_lowercase_wifi_keys(conn, hist_batch_size=MIGRATE_HIST_BATCH, hist_max_batches=None):
+    """Idempotently fold legacy uppercase/mixed-case Wi-Fi keys to canonical lowercase."""
+    need_wifi = conn.execute(
+        "SELECT 1 FROM wifi WHERE bssid IS NOT NULL AND bssid != LOWER(TRIM(bssid)) LIMIT 1"
+    ).fetchone() is not None
+    need_watch = conn.execute(
+        f"SELECT 1 FROM watch WHERE {_NON_CANON_WIFI_KEY_PRED} LIMIT 1"
+    ).fetchone() is not None
+    need_notes = conn.execute(
+        f"SELECT 1 FROM notes WHERE {_NON_CANON_WIFI_KEY_PRED} LIMIT 1"
+    ).fetchone() is not None
+    need_hist = conn.execute(
+        f"SELECT 1 FROM rssi_hist WHERE {_NON_CANON_WIFI_KEY_PRED} LIMIT 1"
+    ).fetchone() is not None
+
+    if not (need_wifi or need_watch or need_notes or need_hist):
+        return
+
+    if need_wifi or need_watch or need_notes:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if need_wifi:
+                groups = {}
+                affected = set()
+                for row in conn.execute(
+                    "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last FROM wifi"
+                ).fetchall():
+                    bssid = row[1]
+                    if bssid is None:
+                        continue
+                    b_norm = normalize_bssid(bssid)
+                    groups.setdefault(b_norm, []).append(row)
+                    if bssid != b_norm:
+                        affected.add(b_norm)
+                for b_norm in affected:
+                    rows = groups[b_norm]
+                    firsts = [r[8] for r in rows if r[8] is not None]
+                    min_first = min(firsts) if firsts else None
+                    latest = max(
+                        rows,
+                        key=lambda r: (r[9] is not None, r[9] if r[9] is not None else float("-inf"), r[0]),
+                    )
+                    conn.executemany("DELETE FROM wifi WHERE rowid=?", [(r[0],) for r in rows])
+                    conn.execute(
+                        "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (b_norm, latest[2], latest[3], latest[4], latest[5], latest[6], latest[7], min_first, latest[9]),
+                    )
+
+            if need_watch:
+                groups = {}
+                affected = set()
+                for row in conn.execute("SELECT rowid, key, ts FROM watch").fetchall():
+                    key = row[1]
+                    if key is None:
+                        continue
+                    k_norm = normalize_contact_key(key)
+                    if not (isinstance(k_norm, str) and k_norm.startswith("w:")):
+                        continue
+                    groups.setdefault(k_norm, []).append(row)
+                    if key != k_norm:
+                        affected.add(k_norm)
+                for k_norm in affected:
+                    rows = groups[k_norm]
+                    winner = max(
+                        rows,
+                        key=lambda r: (r[2] is not None, r[2] if r[2] is not None else float("-inf"), r[0]),
+                    )
+                    conn.executemany("DELETE FROM watch WHERE rowid=?", [(r[0],) for r in rows])
+                    conn.execute("INSERT INTO watch (key, ts) VALUES (?, ?)", (k_norm, winner[2]))
+
+            if need_notes:
+                groups = {}
+                affected = set()
+                for row in conn.execute("SELECT rowid, key, txt FROM notes").fetchall():
+                    key = row[1]
+                    if key is None:
+                        continue
+                    k_norm = normalize_contact_key(key)
+                    if not (isinstance(k_norm, str) and k_norm.startswith("w:")):
+                        continue
+                    groups.setdefault(k_norm, []).append(row)
+                    if key != k_norm:
+                        affected.add(k_norm)
+                for k_norm in affected:
+                    rows = groups[k_norm]
+                    winner = max(rows, key=lambda r: r[0])
+                    conn.executemany("DELETE FROM notes WHERE rowid=?", [(r[0],) for r in rows])
+                    conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", (k_norm, winner[2]))
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    if need_hist:
+        batch_size = max(1, int(hist_batch_size))
+        batches = 0
+        while hist_max_batches is None or batches < hist_max_batches:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    f"UPDATE rssi_hist SET key = {_CANON_WIFI_KEY_EXPR} "
+                    "WHERE rowid IN ("
+                    f"SELECT rowid FROM rssi_hist WHERE {_NON_CANON_WIFI_KEY_PRED} LIMIT ?"
+                    ")",
+                    (batch_size,),
+                )
+                updated = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            batches += 1
+            if updated < batch_size:
+                break
+
+
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
@@ -115,6 +243,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     _migrate_watch_and_notes_uniqueness(c)
+    _migrate_lowercase_wifi_keys(c)
     c.commit()
     return c
 
@@ -168,7 +297,7 @@ def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
     """Validate Wi-Fi BSS attributes before inserting into rf.db (ZERO-MOCK)."""
     if not isinstance(bssid, str):
         return False
-    bssid_clean = bssid.strip().lower()
+    bssid_clean = normalize_bssid(bssid)
     if not bssid_clean or ":" not in bssid_clean or bssid_clean == "00:00:00:00:00:00":
         return False
     try:
@@ -252,6 +381,7 @@ def dumpsys_bss():
 
 HIST_T = {}
 def hist_add(db, key, v, now):
+    key = normalize_contact_key(key)
     last = HIST_T.get(key, 0)
     if now - last >= 60:
         HIST_T[key] = now
@@ -326,7 +456,7 @@ def wifiscan_poll(db, oui, st):
                 caps_raw = r[5] if len(r) > 5 else "?"
                 if not isinstance(bssid_raw, str):
                     continue
-                bssid = bssid_raw.strip().lower()
+                bssid = normalize_bssid(bssid_raw)
                 if not bssid or ":" not in bssid:
                     continue
                 if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
@@ -393,7 +523,7 @@ def wifi_poll(db, oui, st):
         now = time.time()
         n = 0
         for bssid, mhz, lvl, ssid in rows:
-            bssid = bssid.strip().lower()
+            bssid = normalize_bssid(bssid)
             if mhz < 2500:
                 chan = 14 if mhz == 2484 else (mhz - 2407) // 5
             else:
@@ -428,7 +558,7 @@ def wifi_poll(db, oui, st):
         p = ln.split("\t", 4)
         if len(p) < 4:
             continue
-        bssid = p[0].strip().lower()
+        bssid = normalize_bssid(p[0])
         if not bssid or ":" not in bssid:
             continue
         freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()

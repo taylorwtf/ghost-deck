@@ -642,6 +642,151 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(sleep_calls, [rf_watchdog.CYCLE, rf_watchdog.CYCLE])
         self.assertIn("database is locked", stderr_buf2.getvalue())
 
+    def test_legacy_uppercase_baseline_folds_and_compacts_once(self):
+        now_ts = time.time()
+        day = int(now_ts // 86400)
+        legacy = {
+            "bssids": {
+                "AA:BB:CC:DD:EE:01": {"ssid": "HomeNet", "first": 100.0},
+                "aa:bb:cc:dd:ee:01": {"ssid": "HomeNetNew", "first": 200.0},
+                "BB:CC:DD:EE:FF:02": {"ssid": "OpenCafe", "first": 150.0},
+            },
+            "ssid_bss": {
+                "HomeNet": {
+                    "AA:BB:CC:DD:EE:01": 2412,
+                    "aa:bb:cc:dd:ee:01": 2437,
+                },
+                "LegacyListNet": [
+                    ["CC:DD:EE:FF:00:03", 5180],
+                ],
+            },
+            "watch_state": {
+                "w:AA:BB:CC:DD:EE:01": {"last": now_ts - 3600},
+                "w:aa:bb:cc:dd:ee:01": {"last": now_ts - 2400},
+                "L:123:5180": {"last": now_ts - 100},
+            },
+            "cipher_evt": {
+                "BB:CC:DD:EE:FF:02|OPEN": day - 1,
+                "bb:cc:dd:ee:ff:02|OPEN": day,
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        self.assertEqual(
+            base["bssids"],
+            {
+                "aa:bb:cc:dd:ee:01": {"ssid": "HomeNetNew", "first": 100.0},
+                "bb:cc:dd:ee:ff:02": {"ssid": "OpenCafe", "first": 150.0},
+            },
+        )
+        self.assertEqual(base["ssid_bss"]["HomeNet"], {"aa:bb:cc:dd:ee:01": 2437})
+        self.assertEqual(base["ssid_bss"]["LegacyListNet"], {"cc:dd:ee:ff:00:03": 5180})
+        self.assertEqual(
+            base["watch_state"],
+            {
+                "w:aa:bb:cc:dd:ee:01": {"last": now_ts - 2400},
+                "L:123:5180": {"last": now_ts - 100},
+            },
+        )
+        self.assertEqual(base["cipher_evt"], {"bb:cc:dd:ee:ff:02|OPEN": day})
+
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["bssids"], base["bssids"])
+        self.assertEqual(persisted["ssid_bss"], base["ssid_bss"])
+        self.assertEqual(persisted["cipher_evt"], {"bb:cc:dd:ee:ff:02|OPEN": day})
+
+        # Reloading compacted file must report dirty=False and not rewrite on next cycle.
+        reloaded, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+        _, _, wrote_again = rf_watchdog.run_cycle(reloaded, [], dirty=dirty_after)
+        self.assertFalse(wrote_again)
+
+    def test_mixed_case_upgrade_repro_no_false_alerts_and_fires_watchlist(self):
+        """Repro: upgraded tablet with legacy uppercase watchdog.json + mixed-case watch + lowercase wifi."""
+        now_ts = time.time()
+        day = int(now_ts // 86400)
+        # Legacy uppercase watchdog.json written before commit 9591643.
+        legacy_base = {
+            "bssids": {
+                "AA:BB:CC:DD:EE:01": {"ssid": "CorpWiFi", "first": now_ts - 7200},
+                "AA:BB:CC:DD:EE:02": {"ssid": "GuestOpen", "first": now_ts - 7200},
+            },
+            "ssid_bss": {
+                "CorpWiFi": {"AA:BB:CC:DD:EE:01": 2412},
+                "GuestOpen": {"AA:BB:CC:DD:EE:02": 2437},
+            },
+            "watch_state": {
+                "w:AA:BB:CC:DD:EE:01": {"last": now_ts - 3600},
+            },
+            "cipher_evt": {
+                "AA:BB:CC:DD:EE:02|OPEN": day,
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy_base, f)
+
+        # New collector writes lowercase wifi rows; legacy watch table still has uppercase key.
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "CorpWiFi", 1, 2412, -52, "WPA2", "V", now_ts - 7200, now_ts - 10),
+            ("aa:bb:cc:dd:ee:02", "GuestOpen", 6, 2437, -58, "OPEN", "V", now_ts - 7200, now_ts - 10),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:AA:BB:CC:DD:EE:01", now_ts - 7200))
+        conn.commit()
+        conn.close()
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+
+        # Zero false EVIL_TWIN, zero duplicate NEW_BSSID, zero duplicate CIPHER_OPEN.
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual([a for a in alerts if a.get("rule") == "NEW_BSSID"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        self.assertEqual(self._fetch_events("NEW_BSSID"), [])
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+
+        # Exact baseline count (2 physical BSSIDs, not 4).
+        self.assertEqual(len(base["bssids"]), 2)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            state_out = json.load(f)
+        self.assertEqual(state_out["baseline_bssids"], 2)
+
+        # Expected HIGH WATCHLIST_SEEN alert fires with canonical lowercase key.
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["sev"], "HIGH")
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:w:aa:bb:cc:dd:ee:01")
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
+        self.assertEqual(self._fetch_events("WATCHLIST_SEEN")[0][3], "w:aa:bb:cc:dd:ee:01")
+
+    def test_run_cycle_defensive_against_unmigrated_duplicate_wifi_rows(self):
+        """Even before SQLite migration finishes, duplicate uppercase+lowercase wifi rows must not trigger false EVIL_TWIN."""
+        now_ts = time.time()
+        self._insert_wifi([
+            ("AA:BB:CC:DD:EE:99", "DualCaseAP", 1, 2412, -60, "OPEN", "V", now_ts - 5000, now_ts - 120),
+            ("aa:bb:cc:dd:ee:99", "DualCaseAP", 1, 2412, -50, "OPEN", "V", now_ts - 100, now_ts - 5),
+        ])
+        base = {
+            "bssids": {"AA:BB:CC:DD:EE:99": {"ssid": "DualCaseAP", "first": now_ts - 5000}},
+            "ssid_bss": {"DualCaseAP": {"AA:BB:CC:DD:EE:99": 2412}},
+            "cipher_evt": {"AA:BB:CC:DD:EE:99|OPEN": int(now_ts // 86400)},
+        }
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual([a for a in alerts if a.get("rule") == "NEW_BSSID"], [])
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+        self.assertEqual(len(base["bssids"]), 1)
+        self.assertIn("aa:bb:cc:dd:ee:99", base["bssids"])
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

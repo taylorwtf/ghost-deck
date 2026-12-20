@@ -5,6 +5,11 @@
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from rf_keys import normalize_bssid, normalize_cipher_evt_key, normalize_contact_key
+
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -151,14 +156,49 @@ def ha_push(entity, state, attrs):
         return False
 
 
+def _is_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
 def normalize_base(base):
-    """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
+    """Normalize baseline structure, fold Wi-Fi keys to lowercase, and migrate legacy ssid_bss lists."""
     dirty = False
     if not isinstance(base, dict):
         return {"bssids": {}, "ssid_bss": {}}, True
-    if not isinstance(base.get("bssids"), dict):
+
+    raw_bssids = base.get("bssids")
+    if not isinstance(raw_bssids, dict):
         base["bssids"] = {}
         dirty = True
+    else:
+        folded_bssids = {}
+        bssid_dirty = False
+        for b, info in raw_bssids.items():
+            b_norm = normalize_bssid(b)
+            if not b_norm:
+                bssid_dirty = True
+                continue
+            if b != b_norm:
+                bssid_dirty = True
+            entry = dict(info) if isinstance(info, dict) else {}
+            if b_norm not in folded_bssids:
+                folded_bssids[b_norm] = entry
+            else:
+                bssid_dirty = True
+                cur = folded_bssids[b_norm]
+                cur_first = cur.get("first")
+                new_first = entry.get("first")
+                if _is_num(new_first) and (not _is_num(cur_first) or new_first < cur_first):
+                    cur["first"] = new_first
+                # Prefer canonical key's ssid or a non-empty ssid from the newer entry.
+                if b == b_norm and entry.get("ssid"):
+                    cur["ssid"] = entry["ssid"]
+                elif not cur.get("ssid") and entry.get("ssid"):
+                    cur["ssid"] = entry["ssid"]
+        if bssid_dirty:
+            base["bssids"] = folded_bssids
+            dirty = True
+
     ssid_bss = base.get("ssid_bss")
     if not isinstance(ssid_bss, dict):
         base["ssid_bss"] = {}
@@ -166,6 +206,27 @@ def normalize_base(base):
     else:
         for ssid, entries in list(ssid_bss.items()):
             if isinstance(entries, dict):
+                folded = {}
+                entry_dirty = False
+                for b, mhz in entries.items():
+                    b_norm = normalize_bssid(b)
+                    if not b_norm:
+                        entry_dirty = True
+                        continue
+                    if b != b_norm:
+                        entry_dirty = True
+                    if b_norm not in folded:
+                        folded[b_norm] = mhz
+                    else:
+                        entry_dirty = True
+                        # Prefer canonical lowercase entry's mhz if present, else non-None numeric.
+                        if b == b_norm and mhz is not None:
+                            folded[b_norm] = mhz
+                        elif folded[b_norm] is None and mhz is not None:
+                            folded[b_norm] = mhz
+                if entry_dirty:
+                    ssid_bss[ssid] = folded
+                    dirty = True
                 continue
             migrated = {}
             if isinstance(entries, list):
@@ -175,12 +236,64 @@ def normalize_base(base):
                         and len(item) == 2
                         and isinstance(item[0], str)
                         and item[0]
-                        and isinstance(item[1], (int, float))
-                        and not isinstance(item[1], bool)
+                        and _is_num(item[1])
                     ):
-                        migrated[item[0]] = item[1]
+                        b_norm = normalize_bssid(item[0])
+                        if b_norm:
+                            migrated[b_norm] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+
+    if "watch_state" in base:
+        raw_wl = base.get("watch_state")
+        if not isinstance(raw_wl, dict):
+            base["watch_state"] = {}
+            dirty = True
+        else:
+            folded_wl = {}
+            wl_dirty = False
+            for k, val in raw_wl.items():
+                k_norm = normalize_contact_key(k)
+                if k != k_norm:
+                    wl_dirty = True
+                entry = dict(val) if isinstance(val, dict) else {}
+                if k_norm not in folded_wl:
+                    folded_wl[k_norm] = entry
+                else:
+                    wl_dirty = True
+                    prev_last = folded_wl[k_norm].get("last")
+                    new_last = entry.get("last")
+                    prev_num = prev_last if _is_num(prev_last) else float("-inf")
+                    new_num = new_last if _is_num(new_last) else float("-inf")
+                    if new_num > prev_num or (new_num == prev_num and k == k_norm):
+                        folded_wl[k_norm] = entry
+            if wl_dirty:
+                base["watch_state"] = folded_wl
+                dirty = True
+
+    if "cipher_evt" in base:
+        raw_ce = base.get("cipher_evt")
+        if not isinstance(raw_ce, dict):
+            base["cipher_evt"] = {}
+            dirty = True
+        else:
+            folded_ce = {}
+            ce_dirty = False
+            for k, day in raw_ce.items():
+                k_norm = normalize_cipher_evt_key(k)
+                if k != k_norm:
+                    ce_dirty = True
+                if k_norm not in folded_ce:
+                    folded_ce[k_norm] = day
+                else:
+                    ce_dirty = True
+                    prev_day = folded_ce[k_norm]
+                    if _is_num(day) and (not _is_num(prev_day) or day > prev_day):
+                        folded_ce[k_norm] = day
+            if ce_dirty:
+                base["cipher_evt"] = folded_ce
+                dirty = True
+
     return base, dirty
 
 
@@ -204,6 +317,9 @@ def run_cycle(base, alerts, dirty=False):
         base = {"bssids": {}, "ssid_bss": {}}
         alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         dirty = True
+    base, norm_dirty = normalize_base(base)
+    if norm_dirty:
+        dirty = True
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -216,12 +332,31 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = sqlite3.connect(DB, timeout=15)
     try:
-        rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        raw_rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
+        wifi_by_bssid = {}
+        for raw_bssid, ssid, mhz, rssi, cipher, last in raw_rows:
+            b_norm = normalize_bssid(raw_bssid)
+            if not b_norm:
+                continue
+            prev_row = wifi_by_bssid.get(b_norm)
+            if prev_row is None:
+                wifi_by_bssid[b_norm] = (b_norm, ssid, mhz, rssi, cipher, last)
+            else:
+                prev_last = prev_row[5]
+                prev_num = prev_last if _is_num(prev_last) else float("-inf")
+                new_num = last if _is_num(last) else float("-inf")
+                if new_num > prev_num or (new_num == prev_num and raw_bssid == b_norm):
+                    wifi_by_bssid[b_norm] = (b_norm, ssid, mhz, rssi, cipher, last)
+        rows = list(wifi_by_bssid.values())
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+            wk = set(
+                normalize_contact_key(r[0])
+                for r in db.execute("SELECT key FROM watch")
+                if isinstance(r[0], str) and normalize_contact_key(r[0]).startswith("w:")
+            )
             wl = base.get("watch_state")
             if not isinstance(wl, dict):
                 wl = {}
