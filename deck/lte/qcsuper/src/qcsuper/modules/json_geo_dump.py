@@ -5,8 +5,9 @@ from ..protocol.log_types import *
 from struct import pack, unpack
 from base64 import b64encode
 from subprocess import run
+from threading import Lock
 from json import dumps
-from time import time
+from time import monotonic, time
 
 from ._enable_log_mixin import EnableLogMixin, TYPES_FOR_RAW_PACKET_LOGGING
 
@@ -27,7 +28,15 @@ DELAY_CHECK_GEOLOCATION = 10  # Check GPS location every 10 seconds
 
 
 class JsonGeoDumper(EnableLogMixin):
+    FLUSH_RECORD_INTERVAL = 16
+    FLUSH_TIME_INTERVAL_S = 1.0
+
     def __init__(self, diag_input, json_geo_file):
+
+        self._file_lock = Lock()
+        self._closed = False
+        self._records_since_flush = 0
+        self._last_flush = 0.0
 
         self.json_geo_file = json_geo_file
 
@@ -37,6 +46,31 @@ class JsonGeoDumper(EnableLogMixin):
 
         self.last_time_geolocation_was_checked = 0
         self.lat, self.lng = None, None
+
+    def _flush_locked(self, now=None):
+        json_geo_file = getattr(self, 'json_geo_file', None)
+        if json_geo_file is None or getattr(json_geo_file, 'closed', False):
+            return
+        if hasattr(json_geo_file, 'flush'):
+            json_geo_file.flush()
+        self._records_since_flush = 0
+        self._last_flush = monotonic() if now is None else now
+
+    def _maybe_flush_locked(self):
+        self._records_since_flush += 1
+        now = monotonic()
+        if (
+            self._records_since_flush >= self.FLUSH_RECORD_INTERVAL
+            or (now - self._last_flush) >= self.FLUSH_TIME_INTERVAL_S
+        ):
+            self._flush_locked(now)
+
+    def _write_record(self, line):
+        with self._file_lock:
+            if self._closed:
+                return
+            self.json_geo_file.write(line)
+            self._maybe_flush_locked()
 
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
@@ -53,7 +87,7 @@ class JsonGeoDumper(EnableLogMixin):
                         sort_keys=True,
                     )
 
-                    self.json_geo_file.write(json_record + '\n')
+                    self._write_record(json_record + '\n')
 
                 self.last_time_geolocation_was_checked = time()
 
@@ -69,8 +103,29 @@ class JsonGeoDumper(EnableLogMixin):
                 sort_keys=True,
             )
 
-            self.json_geo_file.write(json_record + '\n')
+            self._write_record(json_record + '\n')
+
+    def flush(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            self._flush_locked()
+
+    def close(self):
+        with self._file_lock:
+            if self._closed:
+                return
+            self._closed = True
+            json_geo_file = getattr(self, 'json_geo_file', None)
+            if json_geo_file is None or getattr(json_geo_file, 'closed', False):
+                return
+            try:
+                if hasattr(json_geo_file, 'flush'):
+                    json_geo_file.flush()
+            finally:
+                json_geo_file.close()
 
     def __del__(self):
 
-        self.json_geo_file.close()
+        if hasattr(self, '_file_lock'):
+            self.close()
