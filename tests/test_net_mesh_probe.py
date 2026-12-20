@@ -1,0 +1,630 @@
+"""Offline unit tests for deck/lab/net_mesh_probe/ (Stage 1, Stage 2, teardown, non-interference)."""
+
+from __future__ import annotations
+
+import errno
+import http.server
+import json
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from deck.lab import net_mesh_probe, runtime
+from deck.lab.net_mesh_probe import (
+    capabilities,
+    htb_qos,
+    non_interference,
+    probe,
+    teardown,
+    wireguard,
+)
+
+
+def _build_genl_family_reply(family_name: str, family_id: int) -> bytes:
+    """Build a valid Linux Generic Netlink CTRL_CMD_NEWFAMILY reply for parser testing."""
+    name_bytes = family_name.encode("ascii") + b"\x00"
+    nla_id = struct.pack("=HHH", 6, capabilities.CTRL_ATTR_FAMILY_ID, family_id) + b"\x00\x00"
+    nla_name_len = 4 + len(name_bytes)
+    nla_name_pad = ((nla_name_len + 3) & ~3) - nla_name_len
+    nla_name = (
+        struct.pack("=HH", nla_name_len, capabilities.CTRL_ATTR_FAMILY_NAME)
+        + name_bytes
+        + (b"\x00" * nla_name_pad)
+    )
+    genlhdr = struct.pack("=BBH", 1, 1, 0)
+    total = 16 + len(genlhdr) + len(nla_id) + len(nla_name)
+    nlhdr = struct.pack("=IHHII", total, capabilities.GENL_ID_CTRL, 0, 1, 0)
+    return nlhdr + genlhdr + nla_id + nla_name
+
+
+def _build_nlmsg_error(posix_errno: int) -> bytes:
+    payload = struct.pack("=i", -abs(posix_errno)) + (b"\x00" * 16)
+    nlhdr = struct.pack("=IHHII", 16 + len(payload), capabilities.NLMSG_ERROR, 0, 1, 0)
+    return nlhdr + payload
+
+
+class TestStage1Capabilities(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_s1_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_default_runtime_paths_under_data_local_lab(self) -> None:
+        for label, val in (
+            ("DEFAULT_RUNTIME_DIR", net_mesh_probe.DEFAULT_RUNTIME_DIR),
+            ("DEFAULT_LOCKFILE", net_mesh_probe.DEFAULT_LOCKFILE),
+            ("DEFAULT_REPORT_PATH", net_mesh_probe.DEFAULT_REPORT_PATH),
+            ("DEFAULT_JSONL_PATH", net_mesh_probe.DEFAULT_JSONL_PATH),
+            ("DEFAULT_KEY_DIR", net_mesh_probe.DEFAULT_KEY_DIR),
+        ):
+            self.assertTrue(
+                val.startswith("/data/local/lab/net_mesh_probe"),
+                f"{label} should live under /data/local/lab/net_mesh_probe, got {val!r}",
+            )
+
+    def test_tun_probe_absent_regular_file_and_symlink_report_standby(self) -> None:
+        missing = os.path.join(self.tmpdir, "missing_tun")
+        res_missing = capabilities.probe_tun_device(missing)
+        self.assertFalse(res_missing["available"])
+        self.assertEqual(res_missing["status"], "STANDBY")
+        self.assertEqual(res_missing["reason"], net_mesh_probe.STANDBY_TUN_ABSENT)
+
+        reg = os.path.join(self.tmpdir, "fake_tun")
+        with open(reg, "w", encoding="utf-8") as fh:
+            fh.write("not a char dev")
+        res_reg = capabilities.probe_tun_device(reg)
+        self.assertFalse(res_reg["available"])
+        self.assertEqual(res_reg["status"], "STANDBY")
+        self.assertEqual(res_reg["reason"], net_mesh_probe.STANDBY_TUN_INVALID_NODE)
+
+        sym = os.path.join(self.tmpdir, "sym_tun")
+        os.symlink(reg, sym)
+        res_sym = capabilities.probe_tun_device(sym)
+        self.assertFalse(res_sym["available"])
+        self.assertEqual(res_sym["reason"], net_mesh_probe.STANDBY_TUN_INVALID_NODE)
+
+    def test_wireguard_netlink_request_and_response_parsing(self) -> None:
+        req = capabilities.build_genl_getfamily_request("wireguard", seq=7, pid=0)
+        self.assertGreaterEqual(len(req), 20)
+        nl_len, nl_type, _, nl_seq, _ = struct.unpack_from("=IHHII", req, 0)
+        self.assertEqual(nl_len, len(req))
+        self.assertEqual(nl_type, capabilities.GENL_ID_CTRL)
+        self.assertEqual(nl_seq, 7)
+
+        ok_reply = _build_genl_family_reply("wireguard", 29)
+        parsed_ok = capabilities.parse_genl_getfamily_response(ok_reply)
+        self.assertTrue(parsed_ok["available"])
+        self.assertEqual(parsed_ok["status"], "OK")
+        self.assertEqual(parsed_ok["family_id"], 29)
+        self.assertEqual(parsed_ok["family_name"], "wireguard")
+
+        enoent_reply = _build_nlmsg_error(errno.ENOENT)
+        parsed_absent = capabilities.parse_genl_getfamily_response(enoent_reply)
+        self.assertFalse(parsed_absent["available"])
+        self.assertEqual(parsed_absent["status"], "STANDBY")
+        self.assertEqual(parsed_absent["reason"], net_mesh_probe.STANDBY_WG_NETLINK_ABSENT)
+
+        eperm_reply = _build_nlmsg_error(errno.EPERM)
+        parsed_perm = capabilities.parse_genl_getfamily_response(eperm_reply)
+        self.assertFalse(parsed_perm["available"])
+        self.assertEqual(parsed_perm["reason"], net_mesh_probe.STANDBY_PERMISSION_DENIED)
+
+    def test_parse_ip_rules_routes_and_tc_qdiscs(self) -> None:
+        rules_out = (
+            "0:\tfrom all lookup local\n"
+            "10000:\tfrom all fwmark 0xc0000/0xd0000 lookup legacy_system\n"
+            "15000:\tfrom all fwmark 0x0/0x10000 lookup wlan0\n"
+        )
+        rules = capabilities.parse_ip_rules(rules_out)
+        self.assertEqual(len(rules), 3)
+        self.assertEqual(rules[0]["priority"], 0)
+        self.assertEqual(rules[0]["table"], "local")
+        self.assertEqual(rules[2]["table"], "wlan0")
+
+        routes_out = (
+            "default via 192.168.1.1 dev wlan0 table wlan0 proto static\n"
+            "10.77.77.0/24 dev rndis0 proto kernel scope link src 10.77.77.2\n"
+        )
+        routes = capabilities.parse_ip_routes(routes_out)
+        self.assertEqual(len(routes), 2)
+        self.assertEqual(routes[0]["dev"], "wlan0")
+        self.assertEqual(routes[0]["table"], "wlan0")
+        self.assertEqual(routes[1]["dev"], "rndis0")
+        self.assertEqual(routes[1]["table"], "main")
+
+        qdisc_out = (
+            "qdisc noqueue 0: dev lo root refcnt 2\n"
+            "qdisc mq 0: dev wlan0 root\n"
+            "qdisc pfifo_fast 0: dev rndis0 root refcnt 2 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1\n"
+            "qdisc htb 1: dev wg-lab0 root refcnt 2 r2q 10 default 0x20\n"
+        )
+        qdiscs = capabilities.parse_tc_qdiscs(qdisc_out)
+        self.assertEqual(len(qdiscs), 4)
+        self.assertEqual(qdiscs[2]["kind"], "pfifo_fast")
+        self.assertEqual(qdiscs[2]["dev"], "rndis0")
+        self.assertTrue(qdiscs[2]["root"])
+        self.assertEqual(qdiscs[3]["kind"], "htb")
+        self.assertEqual(qdiscs[3]["handle"], "1:")
+
+    def test_stage1_standby_when_binaries_or_tun_missing(self) -> None:
+        def fake_which(name: str) -> Optional[str]:
+            return "/sbin/ip" if name == "ip" else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility, iproute2-5.15.0", ""
+            if cmd[1:] == ["rule", "show"]:
+                return 0, "0:\tfrom all lookup local\n", ""
+            if cmd[1:3] == ["route", "show"]:
+                return 0, "10.77.77.0/24 dev rndis0\n", ""
+            if cmd[1:] == ["link", "show", "type", "bridge"]:
+                return 0, "", ""
+            return 1, "", "unexpected"
+
+        res = capabilities.run_stage1_capabilities(
+            tun_path=os.path.join(self.tmpdir, "no_tun"),
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": False,
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_WG_NETLINK_ABSENT,
+                "family_id": None,
+                "family_name": None,
+                "detail": "absent",
+            },
+            sys_bridge_path=os.path.join(self.tmpdir, "no_sys_bridge"),
+        )
+        self.assertEqual(res["status"], "STANDBY")
+        self.assertTrue(res["read_only"])
+        self.assertIn(net_mesh_probe.STANDBY_TUN_ABSENT, res["standby_reasons"])
+        self.assertIn(net_mesh_probe.STANDBY_WG_NETLINK_ABSENT, res["standby_reasons"])
+        self.assertTrue(
+            any(r.startswith(net_mesh_probe.STANDBY_BINARY_MISSING) for r in res["standby_reasons"])
+        )
+        self.assertEqual(res["binaries"]["missing"], ["tc", "wg", "bridge"])
+
+
+class TestStage2GatingAndLockContention(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_s2_")
+        self.env_base = {runtime.ENV_RUNTIME_ROOT: self.tmpdir}
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_stage2_requires_both_env_var_and_cli_flag_and_valid_duration(self) -> None:
+        wg_called = False
+
+        def fail_wg(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal wg_called
+            wg_called = True
+            return {}
+
+        # Case 1: --stage2-active without env var -> STANDBY_OPT_IN_REQUIRED
+        cfg1 = probe.ProbeConfig(stage2_active=True, duration_s=30, enable_watchdog=False)
+        res1 = probe.run_probe(
+            cfg1,
+            env=self.env_base,
+            which_fn=lambda _: None,
+            netlink_probe_fn=lambda: {
+                "available": False,
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_WG_NETLINK_ABSENT,
+                "family_id": None,
+                "family_name": None,
+                "detail": "absent",
+            },
+            wg_runner=fail_wg,
+        )
+        self.assertFalse(wg_called)
+        self.assertEqual(res1["status"], "STANDBY")
+        self.assertEqual(res1["reason"], net_mesh_probe.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(res1["stage2"]["executed"])
+
+        # Case 2: env var set without --stage2-active -> Stage 2 skipped
+        env_with_opt = dict(self.env_base)
+        env_with_opt[net_mesh_probe.ENV_OPT_IN] = "1"
+        cfg2 = probe.ProbeConfig(stage2_active=False, duration_s=30, enable_watchdog=False)
+        res2 = probe.run_probe(
+            cfg2,
+            env=env_with_opt,
+            which_fn=lambda _: None,
+            netlink_probe_fn=lambda: {
+                "available": False,
+                "status": "STANDBY",
+                "reason": net_mesh_probe.STANDBY_WG_NETLINK_ABSENT,
+                "family_id": None,
+                "family_name": None,
+                "detail": "absent",
+            },
+            wg_runner=fail_wg,
+        )
+        self.assertFalse(wg_called)
+        self.assertFalse(res2["stage2"]["executed"])
+        self.assertEqual(res2["stage2"]["reason"], net_mesh_probe.STANDBY_STAGE2_FLAG_REQUIRED)
+
+        # Case 3: duration > 300 rejected
+        cfg3 = probe.ProbeConfig(stage2_active=True, duration_s=301, enable_watchdog=False)
+        res3 = probe.run_probe(cfg3, env=env_with_opt, wg_runner=fail_wg)
+        self.assertFalse(wg_called)
+        self.assertEqual(res3["status"], "STANDBY")
+        self.assertTrue(res3["reason"].startswith(net_mesh_probe.STANDBY_INVALID_DURATION))
+
+        # Case 4: duration <= 0 rejected
+        cfg4 = probe.ProbeConfig(stage2_active=True, duration_s=0, enable_watchdog=False)
+        res4 = probe.run_probe(cfg4, env=env_with_opt, wg_runner=fail_wg)
+        self.assertFalse(wg_called)
+        self.assertTrue(res4["reason"].startswith(net_mesh_probe.STANDBY_INVALID_DURATION))
+
+    def test_lock_contention_skips_stage2_and_logs_standby_jsonl(self) -> None:
+        lockfile = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.lock")
+        jsonl_path = os.path.join(self.tmpdir, "net_mesh_probe", "net_mesh_probe.jsonl")
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        mutated = False
+
+        def fail_wg(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal mutated
+            mutated = True
+            return {}
+
+        with runtime.LabInstanceLock(lockfile):
+            cfg = probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=30,
+                lockfile=lockfile,
+                jsonl_path=jsonl_path,
+                enable_watchdog=False,
+            )
+            res = probe.run_probe(cfg, env=env_with_opt, wg_runner=fail_wg)
+
+        self.assertFalse(mutated)
+        self.assertEqual(res["status"], "STANDBY")
+        self.assertEqual(res["reason"], runtime.STANDBY_LOCK_CONTENDED)
+        self.assertFalse(res["stage2"]["executed"])
+        self.assertTrue(os.path.exists(jsonl_path))
+        with open(jsonl_path, "r", encoding="utf-8") as fh:
+            logged = json.loads(fh.readline())
+        self.assertEqual(logged["status"], "STANDBY")
+        self.assertEqual(logged["reason"], runtime.STANDBY_LOCK_CONTENDED)
+
+
+class TestWireGuardAndHtbLogic(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_wgh_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_parse_wg_dump(self) -> None:
+        sample = (
+            "privkey\tlocalpub=\t51820\toff\n"
+            "peerpub=\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t296\t412\toff\n"
+        )
+        parsed = wireguard.parse_wg_dump(sample)
+        self.assertEqual(parsed["interface"]["listen_port"], 51820)
+        self.assertEqual(len(parsed["peers"]), 1)
+        peer = parsed["peers"][0]
+        self.assertEqual(peer["endpoint"], "127.0.0.1:51821")
+        self.assertEqual(peer["latest_handshake_epoch"], 1734567890)
+        self.assertEqual(peer["rx_bytes"], 296)
+        self.assertEqual(peer["tx_bytes"], 412)
+
+    def test_wireguard_stage2_key_permissions_and_verified_handshake(self) -> None:
+        seen_cmds: List[List[str]] = []
+        key_dir = os.path.join(self.tmpdir, "keys")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t148\t220\toff\n",
+                    "",
+                )
+            return 0, "", ""
+
+        def fake_pubkey(_wg: str, _priv: str) -> Tuple[int, str, str]:
+            return 0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""
+
+        res = wireguard.run_wireguard_stage2(
+            key_dir=key_dir,
+            handshake_timeout_s=1.0,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            pubkey_runner=fake_pubkey,
+            udp_probe_fn=lambda _ip, _port, _payload: None,
+        )
+        self.assertEqual(res["status"], "VERIFIED")
+        self.assertTrue(res["handshake_verified"])
+        self.assertEqual(res["rx_bytes"], 148)
+        self.assertEqual(res["tx_bytes"], 220)
+        self.assertEqual(res["created_interfaces"], ["wg-lab0", "wg-lab1"])
+
+        # Verify 0600 permissions on ephemeral private key files.
+        for key_path in res["key_files"]:
+            self.assertTrue(os.path.exists(key_path))
+            mode = stat.S_IMODE(os.lstat(key_path).st_mode)
+            self.assertEqual(mode, 0o600)
+
+        # Ensure zero forbidden kernel features (veth, vxlan, nft, modprobe).
+        flat = " ".join(" ".join(c) for c in seen_cmds).lower()
+        for forbidden in ("veth", "vxlan", "nft", "modprobe", "insmod"):
+            self.assertNotIn(forbidden, flat)
+
+    def test_htb_interface_guardrails_and_command_generation(self) -> None:
+        self.assertEqual(htb_qos.validate_htb_target_interface("wg-lab0")[0], True)
+        self.assertEqual(htb_qos.validate_htb_target_interface("wlan0")[0], False)
+        self.assertEqual(htb_qos.validate_htb_target_interface("rmnet_data0")[0], False)
+        self.assertEqual(htb_qos.validate_htb_target_interface("rndis0", allow_rndis_qdisc=False)[0], False)
+        self.assertEqual(htb_qos.validate_htb_target_interface("rndis0", allow_rndis_qdisc=True)[0], True)
+
+        cmds = htb_qos.build_htb_setup_commands("wg-lab0", tc_path="/sbin/tc")
+        self.assertGreaterEqual(len(cmds), 8)
+        self.assertEqual(cmds[0][:6], ["/sbin/tc", "qdisc", "replace", "dev", "wg-lab0", "root"])
+        flat = " ".join(" ".join(c) for c in cmds).lower()
+        self.assertIn("htb", flat)
+        self.assertIn("u32", flat)
+        self.assertIn("8400", flat)
+        self.assertIn("2222", flat)
+        for forbidden in ("veth", "vxlan", "nft", "modprobe"):
+            self.assertNotIn(forbidden, flat)
+
+    def test_parse_tc_class_stats(self) -> None:
+        sample = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 12800 bytes 64 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 524288 bytes 400 pkt (dropped 3, overlimits 12 requeues 1)\n"
+        )
+        parsed = htb_qos.parse_tc_class_stats(sample)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["classid"], "1:10")
+        self.assertEqual(parsed[0]["sent_bytes"], 12800)
+        self.assertEqual(parsed[0]["dropped"], 0)
+        self.assertEqual(parsed[1]["classid"], "1:20")
+        self.assertEqual(parsed[1]["dropped"], 3)
+        self.assertEqual(parsed[1]["overlimits"], 12)
+
+
+class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_td_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_teardown_command_sequencing_and_idempotency(self) -> None:
+        key_file = os.path.join(self.tmpdir, "wg-lab0.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("secret\n")
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[key_file],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+        )
+        cmds = teardown.build_teardown_commands(plan)
+        # HTB qdisc del -> restore pfifo_fast -> delete wg-lab0 -> delete wg-lab1
+        self.assertEqual(
+            cmds,
+            [
+                ["/sbin/tc", "qdisc", "del", "dev", "rndis0", "root"],
+                ["/sbin/tc", "qdisc", "replace", "dev", "rndis0", "root", "pfifo_fast"],
+                ["/sbin/ip", "link", "del", "dev", "wg-lab0"],
+                ["/sbin/ip", "link", "del", "dev", "wg-lab1"],
+            ],
+        )
+
+        executed: List[List[str]] = []
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            executed.append(list(cmd))
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=10,
+            runtime_dir=self.tmpdir,
+            run_cmd=fake_run,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        res1 = mgr.teardown()
+        count_after_first = len(executed)
+        res2 = mgr.teardown()  # idempotent second call
+        self.assertEqual(len(executed), count_after_first)
+        self.assertEqual(res1, res2)
+        self.assertTrue(res1["verification"]["clean"])
+        self.assertFalse(os.path.exists(key_file))
+
+    def test_deadman_watchdog_triggers_on_timeout_in_detached_subprocess(self) -> None:
+        # Use harmless shims for ip and tc that log invocations to a file.
+        shim_log = os.path.join(self.tmpdir, "shim_cmds.log")
+        shim_bin = os.path.join(self.tmpdir, "fake_net_bin.sh")
+        with open(shim_bin, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$@\" >> {shim_log}\nexit 0\n")
+        os.chmod(shim_bin, 0o755)
+
+        key_file = os.path.join(self.tmpdir, "wg-lab0.key")
+        with open(key_file, "w", encoding="utf-8") as fh:
+            fh.write("ephemeral\n")
+
+        trigger_log = os.path.join(self.tmpdir, "deadman_triggered.json")
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="wg-lab0",
+            ephemeral_files=[key_file],
+            ip_path=shim_bin,
+            tc_path=shim_bin,
+            trigger_log_path=trigger_log,
+        )
+        wd = teardown.DeadmanWatchdog(
+            plan,
+            duration_s=0.3,
+            runtime_dir=self.tmpdir,
+            poll_interval_s=0.05,
+        )
+        pid = wd.arm()
+        self.assertIsNotNone(pid)
+
+        # Wait for the deadman timeout to fire without disarming.
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(trigger_log) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(trigger_log), "deadman watchdog did not fire on timeout")
+        with open(trigger_log, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertTrue(payload["triggered"])
+        self.assertEqual(payload["reason"], "deadman_timeout")
+        self.assertFalse(os.path.exists(key_file))
+        with open(shim_log, "r", encoding="utf-8") as fh:
+            logged_lines = [ln.strip() for ln in fh.readlines()]
+        self.assertEqual(
+            logged_lines,
+            [
+                "qdisc del dev wg-lab0 root",
+                "link del dev wg-lab0",
+            ],
+        )
+        wd.disarm()
+
+
+class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_ni_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_non_interference_healthy_and_regression_detection(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"x" * 8192 if self.path.startswith("/ring/") else b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            def run_ip_ok(_cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                return (
+                    0,
+                    "4: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+                    "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                    "",
+                )
+
+            def run_ip_lost(_cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                return 0, "4: rndis0: <BROADCAST,MULTICAST,UP> mtu 1500\n", ""
+
+            pre = non_interference.capture_non_interference_snapshot(
+                deck_host="127.0.0.1",
+                deck_port=port,
+                diag_path=fake_diag,
+                ip_path="/sbin/ip",
+                run_cmd=run_ip_ok,
+            )
+            self.assertTrue(pre["rndis0"]["has_expected_addr"])
+            self.assertTrue(pre["deck_server"]["healthy"])
+            self.assertTrue(pre["dev_diag"]["untouched"])
+
+            post_ok = non_interference.capture_non_interference_snapshot(
+                deck_host="127.0.0.1",
+                deck_port=port,
+                diag_path=fake_diag,
+                ip_path="/sbin/ip",
+                run_cmd=run_ip_ok,
+            )
+            cmp_ok = non_interference.compare_non_interference(pre, post_ok)
+            self.assertFalse(cmp_ok["interference_detected"])
+            self.assertEqual(cmp_ok["regressions"], [])
+
+            # Simulate rndis0 losing 10.77.77.2/24 -> interference detected
+            post_bad = non_interference.capture_non_interference_snapshot(
+                deck_host="127.0.0.1",
+                deck_port=port,
+                diag_path=fake_diag,
+                ip_path="/sbin/ip",
+                run_cmd=run_ip_lost,
+            )
+            cmp_bad = non_interference.compare_non_interference(pre, post_bad)
+            self.assertTrue(cmp_bad["interference_detected"])
+            self.assertIn("rndis0_lost_expected_addr", cmp_bad["regressions"])
+
+            # Also verify real local HTTP benchmark phase against loopback server.
+            phase = htb_qos.measure_control_and_bulk_phase(
+                control_url=f"http://127.0.0.1:{port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{port}/ring/sample.pcap",
+                samples=4,
+            )
+            self.assertEqual(phase["status"], "OK")
+            self.assertEqual(phase["samples_ok"], 4)
+            self.assertIsNotNone(phase["rtt_ms"]["p95"])
+            self.assertGreater(phase["bulk"]["bytes_transferred"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_direct_chroot_style_cli_execution(self) -> None:
+        script = REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "probe.py"
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, str(script), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Direct CLI --help failed: {proc.stderr}")
+        self.assertIn("--stage2-active", proc.stdout)
+        self.assertIn("--allow-rndis-qdisc", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
