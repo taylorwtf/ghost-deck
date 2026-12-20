@@ -1,0 +1,642 @@
+"""Security and resource-bounding tests for deck/usb_pull.py."""
+
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+
+import usb_pull
+
+
+def _make_valid_pcap(total_size=64, magic=b"\xd4\xc3\xb2\xa1"):
+    hdr = magic + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
+    assert len(hdr) == 24
+    if total_size <= len(hdr):
+        return hdr
+    return hdr + (b"\x00" * (total_size - len(hdr)))
+
+
+def _make_valid_pcapng(total_size=64):
+    hdr = b"\x0a\x0d\x0d\x0a" + (b"\x1c\x00\x00\x00" * 6)
+    assert len(hdr) == 28
+    if total_size <= len(hdr):
+        return hdr
+    return hdr + (b"\x00" * (total_size - len(hdr)))
+
+
+def _make_valid_dlf(total_size=64, log_code=0xB0C0):
+    assert total_size >= 12
+    rec_len = min(total_size, 65535)
+    body_len = rec_len - 12
+    rec = struct.pack("<HHQ", rec_len, log_code, 0x1000000000) + (b"\xaa" * body_len)
+    if total_size > len(rec):
+        rec += b"\x00" * (total_size - len(rec))
+    return rec
+
+
+def _compute_hmac(token, direction, path, nonce):
+    msg = f"{direction}:{path}:{nonce}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+class _ObservingResponse:
+    """Wraps a urllib response to record read(amt) calls and total bytes read."""
+
+    def __init__(self, inner, records):
+        self._inner = inner
+        self._records = records
+
+    def read(self, amt=None):
+        data = self._inner.read(amt)
+        self._records.append((amt, len(data)))
+        return data
+
+    def close(self):
+        return self._inner.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _MockCaptureServer:
+    """Configurable local HTTP server for testing usb_pull.py auth and bounds."""
+
+    def __init__(
+        self,
+        routes,
+        auth_mode="hmac",
+        token=None,
+        omit_content_length=False,
+        file_auth_mode=None,
+    ):
+        self.routes = dict(routes)
+        self.auth_mode = auth_mode
+        self.file_auth_mode = file_auth_mode
+        self.token = token
+        self.omit_content_length = omit_content_length
+        self.requests_seen = []
+
+        server_ref = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                req_headers = {k.lower(): v for k, v in self.headers.items()}
+                server_ref.requests_seen.append((self.path, req_headers))
+
+                if self.path not in server_ref.routes:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                payload = server_ref.routes[self.path]
+                mode = (
+                    server_ref.file_auth_mode
+                    if (server_ref.file_auth_mode is not None and self.path != "/")
+                    else server_ref.auth_mode
+                )
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                nonce = self.headers.get(usb_pull.HEADER_NONCE, "")
+                client_auth = self.headers.get(usb_pull.HEADER_AUTH, "")
+
+                if mode == "hmac" and server_ref.token:
+                    resp_mac = _compute_hmac(
+                        server_ref.token, "RESP", self.path, nonce
+                    )
+                    self.send_header(usb_pull.HEADER_AUTH, resp_mac)
+                elif mode == "token" and server_ref.token:
+                    self.send_header(usb_pull.HEADER_TOKEN, server_ref.token)
+                elif mode == "bad_hmac":
+                    self.send_header(usb_pull.HEADER_AUTH, "0" * 64)
+                elif mode == "reflect":
+                    self.send_header(usb_pull.HEADER_AUTH, client_auth)
+                elif mode == "none":
+                    pass
+
+                if server_ref.omit_content_length:
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        chunk_sz = 1024
+                        for off in range(0, len(payload), chunk_sz):
+                            self.wfile.write(payload[off : off + chunk_sz])
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                else:
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}/"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2)
+
+
+class TestUsbPullSecurity(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="usb_pull_sec_")
+        os.chmod(self.tmpdir, 0o700)
+        self.out_dir = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(self.out_dir, exist_ok=True)
+        self.state_file = os.path.join(self.tmpdir, "usb_pull_state.json")
+        self.token_dir = os.path.join(self.tmpdir, "edge_core")
+        os.makedirs(self.token_dir, exist_ok=True)
+        os.chmod(self.token_dir, 0o700)
+        self.token_file = os.path.join(self.token_dir, "usb_pull_token")
+        self.token = "test-usb-pull-secret-token-0123456789abcdef"
+
+        self._orig = {
+            "BASE": usb_pull.BASE,
+            "OUT": usb_pull.OUT,
+            "STATE_FILE": usb_pull.STATE_FILE,
+            "TOKEN_FILE": usb_pull.TOKEN_FILE,
+            "CAP": usb_pull.CAP,
+            "MAX_LISTING_BYTES": usb_pull.MAX_LISTING_BYTES,
+            "MAX_FILE_BYTES": usb_pull.MAX_FILE_BYTES,
+            "CHUNK_SIZE": usb_pull.CHUNK_SIZE,
+            "MAX_FILES_PER_SYNC": usb_pull.MAX_FILES_PER_SYNC,
+        }
+        self._orig_env_tok = os.environ.pop("USB_PULL_TOKEN", None)
+
+        usb_pull.OUT = self.out_dir
+        usb_pull.STATE_FILE = self.state_file
+        usb_pull.TOKEN_FILE = self.token_file
+
+    def tearDown(self):
+        for k, v in self._orig.items():
+            setattr(usb_pull, k, v)
+        if self._orig_env_tok is not None:
+            os.environ["USB_PULL_TOKEN"] = self._orig_env_tok
+        else:
+            os.environ.pop("USB_PULL_TOKEN", None)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_token(self, value=None, mode=0o600):
+        with open(self.token_file, "w", encoding="utf-8") as fh:
+            fh.write((self.token if value is None else value) + "\n")
+        os.chmod(self.token_file, mode)
+
+    # ------------------------------------------------------------------
+    # 1. Token loading & fail-closed behavior
+    # ------------------------------------------------------------------
+    def test_missing_token_fails_closed_without_network(self):
+        srv = _MockCaptureServer(
+            {"/": b'<a href="inert_test.pcap">inert_test.pcap</a>'},
+            auth_mode="none",
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            self.assertIsNone(usb_pull.load_token())
+            self.assertIsNone(usb_pull.listing())
+            self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(srv.requests_seen, [])
+            self.assertEqual(os.listdir(self.out_dir), [])
+        finally:
+            srv.close()
+
+    def test_token_file_rejects_symlink_and_permissive_modes(self):
+        real_tok = os.path.join(self.token_dir, "real_token")
+        with open(real_tok, "w", encoding="utf-8") as fh:
+            fh.write(self.token + "\n")
+        os.chmod(real_tok, 0o600)
+        os.symlink(real_tok, self.token_file)
+        self.assertIsNone(usb_pull.load_token())
+        os.unlink(self.token_file)
+
+        for bad_mode in (0o640, 0o644, 0o660, 0o666):
+            self._write_token(mode=bad_mode)
+            self.assertIsNone(
+                usb_pull.load_token(),
+                f"Token file with mode {oct(bad_mode)} must be rejected",
+            )
+
+        self._write_token(mode=0o600)
+        self.assertEqual(usb_pull.load_token(), self.token)
+
+    def test_token_file_rejects_non_root_owner_when_required(self):
+        self._write_token(mode=0o600)
+        real_lstat = os.lstat
+        real_fstat = os.fstat
+
+        def _fake_stat_result(st, uid):
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    uid,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        with mock.patch(
+            "usb_pull.os.lstat",
+            side_effect=lambda p: _fake_stat_result(real_lstat(p), 0),
+        ), mock.patch(
+            "usb_pull.os.fstat",
+            side_effect=lambda fd: _fake_stat_result(real_fstat(fd), 1000),
+        ):
+            self.assertIsNone(usb_pull.load_token(require_root_owner=True))
+
+    def test_token_loaded_from_env_var(self):
+        os.environ["USB_PULL_TOKEN"] = self.token
+        self.assertEqual(usb_pull.load_token(), self.token)
+
+    # ------------------------------------------------------------------
+    # 2. Mutual auth & spoofing / reflection defense
+    # ------------------------------------------------------------------
+    def test_unauthenticated_and_forged_servers_rejected(self):
+        self._write_token()
+        pcap_bytes = _make_valid_pcap(64)
+        for mode in ("none", "bad_hmac", "reflect"):
+            srv = _MockCaptureServer(
+                {
+                    "/": b'<a href="inert_test.pcap">inert_test.pcap</a>',
+                    "/inert_test.pcap": pcap_bytes,
+                },
+                auth_mode=mode,
+                token=self.token,
+            )
+            try:
+                usb_pull.BASE = srv.base_url
+                self.assertEqual(usb_pull.sync(), "channel_down", f"mode={mode}")
+                self.assertFalse(
+                    os.path.exists(os.path.join(self.out_dir, "inert_test.pcap")),
+                    f"inert_test.pcap must not be written for auth_mode={mode}",
+                )
+                # Raw token must NEVER be sent in request headers
+                for _path, hdrs in srv.requests_seen:
+                    for val in hdrs.values():
+                        self.assertNotIn(self.token, val)
+            finally:
+                srv.close()
+
+    def test_authenticated_hmac_and_token_servers_succeed(self):
+        self._write_token()
+        pcap_bytes = _make_valid_pcap(128)
+        pcapng_bytes = _make_valid_pcapng(128)
+        dlf_bytes = _make_valid_dlf(128)
+
+        srv = _MockCaptureServer(
+            {
+                "/": (
+                    b'<a href="a.pcap">a.pcap</a>'
+                    b'<a href="b.pcap">b.pcap</a>'
+                    b'<a href="c.dlf">c.dlf</a>'
+                ),
+                "/a.pcap": pcap_bytes,
+                "/b.pcap": pcapng_bytes,
+                "/c.dlf": dlf_bytes,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            got = usb_pull.sync()
+            self.assertEqual(got, 3)
+            self.assertEqual(
+                sorted(os.listdir(self.out_dir)), ["a.pcap", "b.pcap", "c.dlf"]
+            )
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                state = json.load(fh)
+            self.assertEqual(state["pulled"], 3)
+            self.assertEqual(state["files"], 3)
+        finally:
+            srv.close()
+
+        # Also verify direct server token header mode works
+        srv_tok = _MockCaptureServer(
+            {
+                "/": b'<a href="d.pcap">d.pcap</a>',
+                "/d.pcap": pcap_bytes,
+            },
+            auth_mode="token",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv_tok.base_url
+            self.assertEqual(usb_pull.sync(), 1)
+            self.assertTrue(os.path.exists(os.path.join(self.out_dir, "d.pcap")))
+        finally:
+            srv_tok.close()
+
+    def test_unauthenticated_file_download_after_auth_listing_rejected(self):
+        self._write_token()
+        srv = _MockCaptureServer(
+            {
+                "/": b'<a href="spoofed.pcap">spoofed.pcap</a>',
+                "/spoofed.pcap": _make_valid_pcap(64),
+            },
+            auth_mode="hmac",
+            file_auth_mode="none",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            self.assertEqual(usb_pull.sync(), 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+        finally:
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # 3. Local proof verification pattern (ObservingResponse)
+    # ------------------------------------------------------------------
+    def test_observing_response_no_unbounded_reads_and_cap_enforcement(self):
+        self._write_token()
+        usb_pull.CAP = 1024
+        usb_pull.CHUNK_SIZE = 256
+
+        inert_pcap = _make_valid_pcap(128)
+        oversized_dlf = _make_valid_dlf(4096)
+        listing_html = (
+            b'<a href="inert_test.pcap">inert_test.pcap</a>'
+            b'<a href="oversized_inert.dlf">oversized_inert.dlf</a>'
+        )
+
+        # Phase A: unauthenticated local server must be rejected
+        unauth_srv = _MockCaptureServer(
+            {
+                "/": listing_html,
+                "/inert_test.pcap": inert_pcap,
+                "/oversized_inert.dlf": oversized_dlf,
+            },
+            auth_mode="none",
+        )
+        unauth_reads = []
+        real_urlopen = urllib.request.urlopen
+        try:
+            usb_pull.BASE = unauth_srv.base_url
+            with mock.patch(
+                "usb_pull.urllib.request.urlopen",
+                side_effect=lambda req, timeout=None: _ObservingResponse(
+                    real_urlopen(req, timeout=timeout), unauth_reads
+                ),
+            ):
+                res = usb_pull.sync()
+            self.assertEqual(res, "channel_down")
+            self.assertFalse(
+                os.path.exists(os.path.join(self.out_dir, "inert_test.pcap"))
+            )
+            self.assertEqual(unauth_reads, [])
+        finally:
+            unauth_srv.close()
+
+        # Phase B: authenticated server with chunked (missing Content-Length) 4096B DLF
+        auth_srv = _MockCaptureServer(
+            {
+                "/": listing_html,
+                "/inert_test.pcap": inert_pcap,
+                "/oversized_inert.dlf": oversized_dlf,
+            },
+            auth_mode="hmac",
+            token=self.token,
+            omit_content_length=True,
+        )
+        auth_reads = []
+        try:
+            usb_pull.BASE = auth_srv.base_url
+            with mock.patch(
+                "usb_pull.urllib.request.urlopen",
+                side_effect=lambda req, timeout=None: _ObservingResponse(
+                    real_urlopen(req, timeout=timeout), auth_reads
+                ),
+            ):
+                got = usb_pull.sync()
+            self.assertEqual(got, 1)
+            self.assertTrue(
+                os.path.exists(os.path.join(self.out_dir, "inert_test.pcap"))
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(self.out_dir, "oversized_inert.dlf"))
+            )
+            self.assertFalse(
+                os.path.exists(os.path.join(self.out_dir, "oversized_inert.dlf.part"))
+            )
+            # No urlopen().read() call may use amt=None
+            self.assertTrue(len(auth_reads) > 0)
+            for amt, _nbytes in auth_reads:
+                self.assertIsNotNone(amt, "Found unbounded read(amt=None)")
+                self.assertGreater(amt, 0)
+            # Total bytes read across listing + 128B pcap + aborted DLF must be well under 4096
+            total_read = sum(n for _amt, n in auth_reads)
+            self.assertLess(total_read, 4096)
+        finally:
+            auth_srv.close()
+
+    # ------------------------------------------------------------------
+    # 4. Oversized listing, oversized file, and filename safety
+    # ------------------------------------------------------------------
+    def test_oversized_listing_rejected_with_and_without_content_length(self):
+        self._write_token()
+        usb_pull.MAX_LISTING_BYTES = 512
+        usb_pull.CHUNK_SIZE = 128
+        big_html = b'<a href="ok.pcap">ok.pcap</a>' + (b"A" * 2048)
+
+        for omit_cl in (False, True):
+            srv = _MockCaptureServer(
+                {"/": big_html},
+                auth_mode="hmac",
+                token=self.token,
+                omit_content_length=omit_cl,
+            )
+            try:
+                usb_pull.BASE = srv.base_url
+                self.assertIsNone(usb_pull.listing())
+            finally:
+                srv.close()
+
+    def test_oversized_file_exceeding_max_file_bytes_aborted_and_unlinked(self):
+        self._write_token()
+        usb_pull.MAX_FILE_BYTES = 512
+        usb_pull.CAP = 100 * 1024
+        usb_pull.CHUNK_SIZE = 128
+        big_pcap = _make_valid_pcap(2048)
+
+        for omit_cl in (False, True):
+            srv = _MockCaptureServer(
+                {
+                    "/": b'<a href="huge.pcap">huge.pcap</a>',
+                    "/huge.pcap": big_pcap,
+                },
+                auth_mode="hmac",
+                token=self.token,
+                omit_content_length=omit_cl,
+            )
+            try:
+                usb_pull.BASE = srv.base_url
+                self.assertEqual(usb_pull.sync(), 0)
+                self.assertEqual(os.listdir(self.out_dir), [])
+            finally:
+                srv.close()
+
+    def test_max_files_per_sync_and_path_traversal_filtering(self):
+        self._write_token()
+        usb_pull.MAX_FILES_PER_SYNC = 2
+        pcap = _make_valid_pcap(64)
+        html = (
+            b'<a href="../escape.pcap">bad1</a>'
+            b'<a href=".hidden.pcap">bad2</a>'
+            b'<a href="evil.sh">bad3</a>'
+            b'<a href="f1.pcap">f1.pcap</a>'
+            b'<a href="f2.pcap">f2.pcap</a>'
+            b'<a href="f3.pcap">f3.pcap</a>'
+        )
+        srv = _MockCaptureServer(
+            {
+                "/": html,
+                "/f1.pcap": pcap,
+                "/f2.pcap": pcap,
+                "/f3.pcap": pcap,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            got = usb_pull.sync()
+            self.assertEqual(got, 2)
+            self.assertEqual(sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap"])
+        finally:
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # 5. Capture header validation
+    # ------------------------------------------------------------------
+    def test_invalid_capture_headers_rejected_and_part_unlinked(self):
+        self._write_token()
+        bad_dlf_zero_code = struct.pack("<HHQ", 16, 0, 1) + b"\x00\x00\x00\x00"
+        bad_dlf_truncated = struct.pack("<HHQ", 100, 0xB0C0, 1) + b"\x00\x00\x00\x00"
+        srv = _MockCaptureServer(
+            {
+                "/": (
+                    b'<a href="forged.pcap">forged.pcap</a>'
+                    b'<a href="short.pcap">short.pcap</a>'
+                    b'<a href="zero.dlf">zero.dlf</a>'
+                    b'<a href="trunc.dlf">trunc.dlf</a>'
+                ),
+                "/forged.pcap": b"<html>not a real pcap capture file!</html>",
+                "/short.pcap": b"\xd4\xc3\xb2\xa1" + b"\x00" * 10,
+                "/zero.dlf": bad_dlf_zero_code,
+                "/trunc.dlf": bad_dlf_truncated,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            self.assertEqual(usb_pull.sync(), 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+        finally:
+            srv.close()
+
+    # ------------------------------------------------------------------
+    # 6. Ring-buffer cap accounting & pre-commit eviction
+    # ------------------------------------------------------------------
+    def test_cap_eviction_does_not_count_unlinked_file_sizes(self):
+        # Newest -> oldest: f4 (300B), f3 (300B), f2 (800B), f1 (200B), CAP = 1000B.
+        # f4 (300) + f3 (300) = 600 kept.
+        # f2 (800): 600 + 800 > 1000 -> unlinked (must NOT inflate kept total!).
+        # f1 (200): 600 + 200 = 800 <= 1000 -> MUST BE KEPT!
+        specs = [
+            ("f1.pcap", 200, 1000.0),
+            ("f2.pcap", 800, 2000.0),
+            ("f3.pcap", 300, 3000.0),
+            ("f4.pcap", 300, 4000.0),
+        ]
+        for name, size, mtime in specs:
+            p = os.path.join(self.out_dir, name)
+            with open(p, "wb") as fh:
+                fh.write(_make_valid_pcap(size))
+            os.utime(p, (mtime, mtime))
+
+        kept, ok = usb_pull.enforce_cap(self.out_dir, cap=1000, reserve=0)
+        self.assertTrue(ok)
+        self.assertEqual(kept, 800)
+        self.assertEqual(
+            sorted(os.listdir(self.out_dir)), ["f1.pcap", "f3.pcap", "f4.pcap"]
+        )
+
+    def test_cap_enforced_before_committing_new_download(self):
+        self._write_token()
+        usb_pull.CAP = 500
+
+        # Seed existing 400-byte older capture
+        old_path = os.path.join(self.out_dir, "old.pcap")
+        with open(old_path, "wb") as fh:
+            fh.write(_make_valid_pcap(400))
+        os.utime(old_path, (1000.0, 1000.0))
+
+        new_pcap = _make_valid_pcap(300)
+        srv = _MockCaptureServer(
+            {
+                "/": b'<a href="new.pcap">new.pcap</a>',
+                "/new.pcap": new_pcap,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            got = usb_pull.sync()
+            self.assertEqual(got, 1)
+            self.assertEqual(os.listdir(self.out_dir), ["new.pcap"])
+            total_bytes = sum(
+                os.path.getsize(os.path.join(self.out_dir, x))
+                for x in os.listdir(self.out_dir)
+            )
+            self.assertLessEqual(total_bytes, usb_pull.CAP)
+        finally:
+            srv.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

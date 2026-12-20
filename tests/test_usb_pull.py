@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Unit tests for deck/usb_pull.py streaming downloads, eviction tracking, and channel_down reporting."""
 
+import hashlib
+import hmac
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import threading
-import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,24 @@ if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
 import usb_pull  # noqa: E402
+
+
+def _make_valid_pcap(total_size, fill_byte=b"\x00"):
+    hdr = b"\xd4\xc3\xb2\xa1" + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
+    return hdr + (fill_byte * max(0, total_size - len(hdr)))
+
+
+def _make_valid_dlf(total_size, fill_byte=None):
+    rec_len = min(total_size, 65535)
+    hdr = struct.pack("<HHQ", rec_len, 0xB0C0, 1)
+    rem = max(0, total_size - len(hdr))
+    body = os.urandom(rem) if fill_byte is None else (fill_byte * rem)
+    return hdr + body
+
+
+def _resp_hmac(token, path, nonce):
+    msg = f"RESP:{path}:{nonce}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
 class _RecordingResponse:
@@ -31,6 +51,9 @@ class _RecordingResponse:
         self._read_sizes.append(amt)
         return self._inner.read(amt)
 
+    def close(self):
+        return self._inner.close()
+
     def __enter__(self):
         self._inner.__enter__()
         return self
@@ -38,12 +61,16 @@ class _RecordingResponse:
     def __exit__(self, *args):
         return self._inner.__exit__(*args)
 
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
 
 class TestUsbPull(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_usb_pull_test_")
         self.out_dir = os.path.join(self.tmpdir, "usb_ring")
         self.state_file = os.path.join(self.tmpdir, "usb_pull_state.json")
+        self.test_token = "test-usb-pull-token-for-unit-tests"
 
         self.remote_files = {}
         self.download_counts = {}
@@ -54,6 +81,13 @@ class TestUsbPull(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
                 pass
+
+            def _send_auth_header(self):
+                nonce = self.headers.get(usb_pull.HEADER_NONCE, "")
+                self.send_header(
+                    usb_pull.HEADER_AUTH,
+                    _resp_hmac(test_case.test_token, self.path, nonce),
+                )
 
             def do_GET(self):
                 if not test_case.server_enabled:
@@ -67,6 +101,7 @@ class TestUsbPull(unittest.TestCase):
                     )
                     body = f"<html><body>{links}</body></html>".encode("utf-8")
                     self.send_response(200)
+                    self._send_auth_header()
                     self.send_header("Content-Type", "text/html")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -77,6 +112,7 @@ class TestUsbPull(unittest.TestCase):
                     test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
                     data = test_case.remote_files[name]
                     self.send_response(200)
+                    self._send_auth_header()
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
@@ -95,7 +131,9 @@ class TestUsbPull(unittest.TestCase):
         self._orig_state = usb_pull.STATE
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
+        self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
+        os.environ["USB_PULL_TOKEN"] = self.test_token
         usb_pull.BASE = f"http://127.0.0.1:{self.port}/"
         usb_pull.OUT = self.out_dir
         usb_pull.STATE = self.state_file
@@ -110,10 +148,14 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.STATE = self._orig_state
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
+        if self._orig_env_token is None:
+            os.environ.pop("USB_PULL_TOKEN", None)
+        else:
+            os.environ["USB_PULL_TOKEN"] = self._orig_env_token
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_streaming_chunked_download_uses_64kib_chunks(self):
-        payload = os.urandom(200 * 1024)  # > 3x 64 KiB
+        payload = _make_valid_dlf(200 * 1024)  # > 3x 64 KiB
         self.remote_files["cap_001.dlf"] = payload
         self.remote_files["ignore.txt"] = b"not a capture"
 
@@ -122,7 +164,8 @@ class TestUsbPull(unittest.TestCase):
 
         def spy_urlopen(url, *args, **kwargs):
             resp = orig_urlopen(url, *args, **kwargs)
-            if isinstance(url, str) and url.endswith("cap_001.dlf"):
+            target = getattr(url, "full_url", url)
+            if isinstance(target, str) and target.endswith("cap_001.dlf"):
                 return _RecordingResponse(resp, download_read_sizes)
             return resp
 
@@ -151,8 +194,8 @@ class TestUsbPull(unittest.TestCase):
 
     def test_evicted_files_not_redownloaded_when_still_listed(self):
         usb_pull.CAP = 180 * 1024
-        self.remote_files["a_old.dlf"] = b"A" * (120 * 1024)
-        self.remote_files["b_new.dlf"] = b"B" * (120 * 1024)
+        self.remote_files["a_old.dlf"] = _make_valid_dlf(120 * 1024, b"A")
+        self.remote_files["b_new.dlf"] = _make_valid_dlf(120 * 1024, b"B")
 
         # First sync pulls both, then cap evicts oldest (a_old.dlf)
         got1 = usb_pull.sync()
@@ -177,7 +220,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.CAP = 50 * 1024
         usb_pull.MAX_EVICTED = 3
         for idx in range(6):
-            self.remote_files[f"cap_{idx:02d}.dlf"] = bytes([idx]) * (40 * 1024)
+            self.remote_files[f"cap_{idx:02d}.dlf"] = _make_valid_dlf(40 * 1024, bytes([idx]))
 
         usb_pull.sync()
         with open(self.state_file, "r", encoding="utf-8") as fh:
@@ -187,8 +230,8 @@ class TestUsbPull(unittest.TestCase):
     def test_channel_down_writes_atomic_state_and_preserves_evicted(self):
         # First do a successful sync with an eviction
         usb_pull.CAP = 100 * 1024
-        self.remote_files["a_old.pcap"] = b"1" * (80 * 1024)
-        self.remote_files["b_new.pcap"] = b"2" * (80 * 1024)
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
         usb_pull.sync()
 
         # Simulate USB disconnect / HTTP endpoint failure
