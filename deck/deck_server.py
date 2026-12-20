@@ -704,12 +704,20 @@ def _is_valid_vault_name(name):
 def vault_verify(name, expect):
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
+    if name.startswith("usb__"):
+        target_name = name[5:]
+        if not _is_valid_vault_name(target_name):
+            return {"ok": False, "err": "invalid_name", "name": name}
+        search_dirs = (USB_RING,)
+    else:
+        target_name = name
+        search_dirs = (RING_DIR, USB_RING)
     fp = None
-    for d in (RING_DIR, USB_RING):
+    for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
         base_real = os.path.realpath(d)
-        cand = os.path.join(base_real, name)
+        cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
