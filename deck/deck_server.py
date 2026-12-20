@@ -2469,7 +2469,7 @@ class H(BaseHTTPRequestHandler):
                     msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
                     last_sent_at = now_mono
             except Exception:
-                msg = b"{}"
+                msg = json.dumps({"hb": True, "err": True, "ts": time.time()}).encode("utf-8")
                 last_sent_at = now_mono
             if msg is not None:
                 n = len(msg)

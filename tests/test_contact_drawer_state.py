@@ -29,11 +29,13 @@ def _extract_block(html, start_marker, end_marker):
 def _extract_drawer_sources():
     html = _read_index_html()
     field_err_src = _extract_block(html, "function _resolveEl(", "\n(function(){")
+    fetch_guard_src = _extract_block(html, "var _IN_FLIGHT={};", "\nvar _HUD_SVG_NS=")
     globals_line = _extract_block(html, "var WATCH={},", "\nvar INS=")
     fm_src = _extract_block(html, "function fm(){", "\nsetTimeout(function(){if(!document.hidden")
     drawer_src = _extract_block(html, "function openDrawer(", "\nvar PCMD=")
     return {
         "field_err": field_err_src,
+        "fetch_guard": fetch_guard_src,
         "globals": globals_line,
         "fm": fm_src,
         "drawer": drawer_src,
@@ -47,6 +49,7 @@ def _run_node_harness(scenario_js):
             sources["field_err"],
             sources["globals"],
             "var INS=null,M=null,VIEW='hud',_LAST_FETCH={};",
+            sources["fetch_guard"],
             sources["fm"],
             sources["drawer"],
         ]
