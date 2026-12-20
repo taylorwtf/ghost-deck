@@ -363,6 +363,10 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(phy_json2["last_rssi"], over_pairs[-1][1])
         self.assertEqual(phy_json2["vals"], exp_tail2)
 
+    def _make_quiescent(self, path, extra_s=10.0):
+        old_ts = os.path.getmtime(path) - (lte_decode.MANIFEST_QUIESCE_S + extra_s)
+        os.utime(path, (old_ts, old_ts))
+
     def test_chunked_sha256_matches_full_file_hash_and_ring_manifest(self):
         for size in (0, 123, 65536, 65536 * 3 + 777):
             p = os.path.join(self.tmpdir, f"blob_{size}.bin")
@@ -372,7 +376,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             expected = hashlib.sha256(data).hexdigest()[:32]
             self.assertEqual(lte_decode._sha256_file(p), expected)
 
-        # Verify decode_once writes the exact same chunked SHA-256 into ring_manifest
+        # Verify decode_once defers ring_manifest while active and writes exact SHA-256 once quiescent
         dlf_name = "multi_chunk.dlf"
         dlf_path = os.path.join(self.ring_dir, dlf_name)
         # Write > 128 KiB of valid PHY records so multiple 65,536-byte chunks are read
@@ -382,6 +386,18 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             fh.write(blob)
 
         lte_decode._rspec = False
+        lte_decode.decode_once()
+
+        # Still active: decoded PHY rows, but zero ring_manifest rows yet
+        conn = sqlite3.connect(self.rfdb)
+        row_active = conn.execute(
+            "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+        ).fetchone()
+        conn.close()
+        self.assertIsNone(row_active)
+
+        # Once quiescent, even with off == sz from Pass 1, seals with exact SHA-256
+        self._make_quiescent(dlf_path)
         lte_decode.decode_once()
 
         expected_sha = hashlib.sha256(blob).hexdigest()[:32]
@@ -407,14 +423,29 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 full_data.extend(chunk)
                 lte_decode.decode_once()
 
-                expected_sha = hashlib.sha256(full_data).hexdigest()[:32]
+                # Active growing file must not receive ring_manifest rows yet
                 conn = sqlite3.connect(self.rfdb)
                 row = conn.execute(
                     "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
                 ).fetchone()
                 conn.close()
-                self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
+                self.assertIsNone(row)
+                self.assertEqual(
+                    lte_decode._sha_cache[self.ring_dir + ":" + dlf_name][1],
+                    len(full_data),
+                )
 
+            # Once quiescent, seals from incremental _sha_cache with zero full-file re-reads
+            self._make_quiescent(dlf_path)
+            lte_decode.decode_once()
+
+            expected_sha = hashlib.sha256(full_data).hexdigest()[:32]
+            conn = sqlite3.connect(self.rfdb)
+            row = conn.execute(
+                "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
             self.assertEqual(spy_sha.call_count, 0)
             self.assertIn(self.ring_dir + ":" + dlf_name, lte_decode._sha_cache)
 
@@ -431,16 +462,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
         lte_decode._rspec = False
         with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
-            # Cycle 1: initial write, streamed without _sha256_file
+            # Cycle 1: initial write, streamed without _sha256_file (active, not sealed)
             with open(dlf_path, "wb") as fh:
                 fh.write(rec1)
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 0)
 
-            # Simulate mid-file daemon restart: clear in-memory _sha_cache, append more data
+            # Simulate mid-file daemon restart: clear in-memory _sha_cache, append more data, then quiesce
             lte_decode._sha_cache.clear()
             with open(dlf_path, "ab") as fh:
                 fh.write(rec2)
+            self._make_quiescent(dlf_path)
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 1)
 
@@ -452,7 +484,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             conn.close()
             self.assertEqual(row, (len(rec1 + rec2), expected_after_restart))
 
-            # Seed cache with current state, then replace file with a new inode that is larger
+            # Seed cache with current state, then replace file with a new inode that is larger and quiescent
             rec3 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-92)) * 15
             # Prime cache for current inode/offset first so mismatch is strictly due to inode change
             st_now = os.stat(dlf_path)
@@ -462,6 +494,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             with open(tmp_new, "wb") as fh:
                 fh.write(rec3)
             os.replace(tmp_new, dlf_path)
+            self._make_quiescent(dlf_path)
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 2)
 
@@ -514,7 +547,8 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             # Cached offset must remain at chunk1 length (uncorrupted)
             self.assertEqual(lte_decode._sha_cache[self.ring_dir + ":" + dlf_name][1], len(chunk1))
 
-            # Cycle 3 replays cleanly without calling _sha256_file
+            # Cycle 3 replays cleanly and seals once quiescent without calling _sha256_file
+            self._make_quiescent(dlf_path)
             with mock.patch(
                 "lte_decode.dl_sch_facts",
                 return_value={"cell_id": 1, "tac": 2, "mcc": [3, 1, 0], "mnc": [4, 1, 0]},
@@ -542,6 +576,30 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
         lte_decode._rspec = False
         with mock.patch("lte_decode._sha256_file", wraps=lte_decode._sha256_file) as spy_sha:
+            # Pass 1 (active): stops before truncated tail, does not seal
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 0)
+            with open(self.state_f) as sf:
+                st1 = json.load(sf)
+            self.assertEqual(st1["offsets"][self.ring_dir + ":" + dlf_name], len(good_rec))
+            conn = sqlite3.connect(self.rfdb)
+            self.assertIsNone(
+                conn.execute("SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)).fetchone()
+            )
+            conn.close()
+
+            # Pass 2 (rotated by newer sibling): hashes full file via fallback, seals, advances off to sz
+            sibling_path = os.path.join(self.ring_dir, "truncated_next.dlf")
+            with open(sibling_path, "wb") as fh:
+                fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-82)))
+            lte_decode.decode_once()
+            self.assertEqual(spy_sha.call_count, 1)
+
+            with open(self.state_f) as sf:
+                st2 = json.load(sf)
+            self.assertEqual(st2["offsets"][self.ring_dir + ":" + dlf_name], len(blob))
+
+            # Pass 3: already sealed and off == sz, must not re-read or re-hash
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 1)
 
@@ -842,6 +900,357 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
             self.assertEqual(stats["n"], len(qs))
             expected_last = lte_decode.QC_EPOCH + (qs[-1] >> 16) * 1.25e-3
             self.assertAlmostEqual(stats["t_last"], expected_last, delta=1e-6)
+
+
+class TestShortReadGuardAndDeferredSealing(unittest.TestCase):
+    """Tests short-read guarding and deferred ring_manifest sealing for both lte_decode and ld_test."""
+
+    def _run_for_module(self, mod, fn):
+        with tempfile.TemporaryDirectory(prefix=f"dlf_guard_{mod.__name__}_") as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            paths = {
+                "RING": ring_dir,
+                "RFDB": os.path.join(td, "rf.db"),
+                "LTE_STATE": os.path.join(td, "lte_state.json"),
+                "STATE_F": os.path.join(td, "decode_state.json"),
+                "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                "MIB_F": os.path.join(td, "mib_obs.json"),
+                "PAGE_F": os.path.join(td, "paging_obs.json"),
+                "PHY_F": os.path.join(td, "phy_rssi.json"),
+            }
+            if hasattr(mod, "RINGS"):
+                paths["RINGS"] = [ring_dir]
+            orig_rspec = mod._rspec
+            orig_rrc_cache = dict(mod._rrc_cache)
+            orig_sha_cache = dict(mod._sha_cache)
+            mod._rrc_cache.clear()
+            mod._sha_cache.clear()
+            try:
+                with mock.patch.multiple(mod, **paths):
+                    fn(mod, td, ring_dir, paths)
+            finally:
+                mod._rspec = orig_rspec
+                mod._rrc_cache.clear()
+                mod._rrc_cache.update(orig_rrc_cache)
+                mod._sha_cache.clear()
+                mod._sha_cache.update(orig_sha_cache)
+
+    def _offset_key(self, mod, ring_dir, fname):
+        return f"{ring_dir}:{fname}" if hasattr(mod, "RINGS") else fname
+
+    def _make_quiescent(self, path, extra_s=10.0):
+        old_ts = os.path.getmtime(path) - (lte_decode.MANIFEST_QUIESCE_S + extra_s)
+        os.utime(path, (old_ts, old_ts))
+
+    def test_split_42_byte_rrc_ota_record_preserves_offset_and_decodes_on_next_pass(self):
+        # 12B DLF header + 30B body (6B ext prefix + 7B ext hdr + 17B msg) = 42 bytes total
+        msg = b"SIB1_SPLIT_17BYTE"
+        self.assertEqual(len(msg), 17)
+        body = _pack_rrc_ota_ext(321, 5110, 42, lte_decode.CH_BCCH_DLSCH, msg, ev=1)
+        pkt = _pack_dlf_record(lte_decode.LOG_RRC_OTA, body)
+        self.assertEqual(len(pkt), 42)
+
+        def _check(mod, td, ring_dir, paths):
+            dlf_name = "split_rrc.dlf"
+            dlf_path = os.path.join(ring_dir, dlf_name)
+            key = self._offset_key(mod, ring_dir, dlf_name)
+            sib1_val = {"cell_id": 9999, "tac": 123, "mcc": [3, 1, 0], "mnc": [4, 1, 0]}
+
+            mod._rspec = False
+            with mock.patch.object(mod, "dl_sch_facts", return_value=sib1_val) as spy_dlsch, \
+                 mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as spy_sha:
+                # Pass 1: write first 22 bytes of the 42-byte 0xB0C0 record
+                with open(dlf_path, "wb") as fh:
+                    fh.write(pkt[:22])
+                mod.decode_once()
+
+                with open(paths["STATE_F"]) as sf:
+                    st1 = json.load(sf)
+                self.assertEqual(st1["offsets"].get(key, 0), 0)
+                self.assertEqual(spy_dlsch.call_count, 0)
+                with open(paths["CELLS_F"]) as cf:
+                    self.assertEqual(json.load(cf), [])
+                self.assertFalse(os.path.exists(paths["RFDB"]))
+
+                # Pass 2: append remaining 20 bytes -> decodes cell and advances offset to 42
+                with open(dlf_path, "ab") as fh:
+                    fh.write(pkt[22:])
+                mod.decode_once()
+
+                with open(paths["STATE_F"]) as sf:
+                    st2 = json.load(sf)
+                self.assertEqual(st2["offsets"][key], 42)
+                self.assertEqual(spy_dlsch.call_count, 1)
+                with open(paths["CELLS_F"]) as cf:
+                    cells = json.load(cf)
+                self.assertEqual(len(cells), 1)
+                self.assertEqual(cells[0]["pci"], 321)
+                self.assertEqual(cells[0]["earfcn"], 5110)
+                self.assertEqual(cells[0]["cell_id"], 9999)
+
+                # Still active: zero ring_manifest rows yet
+                conn = sqlite3.connect(paths["RFDB"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM sib1").fetchone()[0], 1)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 0)
+                conn.close()
+
+                # Pass 3: quiesce -> seals from incremental _sha_cache without re-hashing disk
+                self._make_quiescent(dlf_path)
+                mod.decode_once()
+                self.assertEqual(spy_sha.call_count, 0)
+                conn = sqlite3.connect(paths["RFDB"])
+                row = conn.execute(
+                    "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row, (dlf_name, 42, hashlib.sha256(pkt).hexdigest()[:32]))
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                self._run_for_module(mod, _check)
+
+    def test_split_phy_record_holds_offset_and_decodes_on_completion(self):
+        pkt = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-83))
+
+        def _check(mod, td, ring_dir, paths):
+            dlf_name = "split_phy.dlf"
+            dlf_path = os.path.join(ring_dir, dlf_name)
+            key = self._offset_key(mod, ring_dir, dlf_name)
+            mod._rspec = False
+
+            # Write header + partial body (more than PHY_RSSI_OFF bytes, but still short of ln - 12)
+            split_at = len(pkt) - 2
+            with open(dlf_path, "wb") as fh:
+                fh.write(pkt[:split_at])
+            mod.decode_once()
+
+            with open(paths["STATE_F"]) as sf:
+                st1 = json.load(sf)
+            self.assertEqual(st1["offsets"].get(key, 0), 0)
+            self.assertFalse(os.path.exists(paths["PHY_F"]))
+            self.assertFalse(os.path.exists(paths["RFDB"]))
+
+            # Append remaining 2 bytes -> decodes PHY sample once and advances offset
+            with open(dlf_path, "ab") as fh:
+                fh.write(pkt[split_at:])
+            mod.decode_once()
+
+            with open(paths["STATE_F"]) as sf:
+                st2 = json.load(sf)
+            self.assertEqual(st2["offsets"][key], len(pkt))
+            conn = sqlite3.connect(paths["RFDB"])
+            rows = conn.execute("SELECT rssi FROM phy").fetchall()
+            conn.close()
+            self.assertEqual(rows, [(-83,)])
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                self._run_for_module(mod, _check)
+
+    def test_deferred_sealing_on_rotation_and_quiescence_when_off_equals_sz(self):
+        pkt1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-80))
+        pkt2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84))
+
+        def _check(mod, td, ring_dir, paths):
+            mod._rspec = False
+            f1_name = "cap_20261220_100000.pcap.dlf"
+            f2_name = "cap_20261220_101000.pcap.dlf"
+            f1 = os.path.join(ring_dir, f1_name)
+            f2 = os.path.join(ring_dir, f2_name)
+
+            with mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as spy_sha:
+                # Pass 1: f1 is active -> decoded, off == sz, zero ring_manifest rows
+                with open(f1, "wb") as fh:
+                    fh.write(pkt1)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 0)
+                conn.close()
+
+                # Pass 2: newer sibling f2 appears -> f1 seals (off == sz from Pass 1), f2 stays active
+                with open(f2, "wb") as fh:
+                    fh.write(pkt2)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                rows = conn.execute("SELECT path, size, sha FROM ring_manifest ORDER BY path").fetchall()
+                conn.close()
+                self.assertEqual(rows, [(f1_name, len(pkt1), hashlib.sha256(pkt1).hexdigest()[:32])])
+
+                # Pass 3: f2 becomes quiescent -> f2 seals (off == sz from Pass 2)
+                self._make_quiescent(f2)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                rows2 = conn.execute("SELECT path, size, sha FROM ring_manifest ORDER BY path").fetchall()
+                conn.close()
+                self.assertEqual(
+                    rows2,
+                    [
+                        (f1_name, len(pkt1), hashlib.sha256(pkt1).hexdigest()[:32]),
+                        (f2_name, len(pkt2), hashlib.sha256(pkt2).hexdigest()[:32]),
+                    ],
+                )
+                # Both files sealed purely from incremental _sha_cache
+                self.assertEqual(spy_sha.call_count, 0)
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                self._run_for_module(mod, _check)
+
+    def test_rotated_file_with_truncated_tail_seals_and_advances_offset(self):
+        good_rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-87))
+        trunc_body = struct.pack("<HHQ", 48, lte_decode.LOG_PHY_SERING, 0x1000000000) + b"\xaa" * 6
+        trunc_hdr = b"\x11\x22\x33\x44"
+
+        for label, tail in (("truncated_body", trunc_body), ("truncated_header", trunc_hdr)):
+            blob = good_rec + tail
+
+            def _check(mod, td, ring_dir, paths):
+                mod._rspec = False
+                dlf_name = "0001.dlf"
+                dlf_path = os.path.join(ring_dir, dlf_name)
+                key = self._offset_key(mod, ring_dir, dlf_name)
+
+                with open(dlf_path, "wb") as fh:
+                    fh.write(blob)
+
+                with mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as spy_sha:
+                    # Active: stops at len(good_rec), no manifest
+                    mod.decode_once()
+                    with open(paths["STATE_F"]) as sf:
+                        st1 = json.load(sf)
+                    self.assertEqual(st1["offsets"][key], len(good_rec))
+                    self.assertEqual(spy_sha.call_count, 0)
+
+                    # Rotate by creating newer sibling -> hashes full file, seals, advances off to len(blob)
+                    with open(os.path.join(ring_dir, "0002.dlf"), "wb") as fh:
+                        fh.write(good_rec)
+                    mod.decode_once()
+                    self.assertEqual(spy_sha.call_count, 1)
+
+                    with open(paths["STATE_F"]) as sf:
+                        st2 = json.load(sf)
+                    self.assertEqual(st2["offsets"][key], len(blob))
+                    conn = sqlite3.connect(paths["RFDB"])
+                    row = conn.execute(
+                        "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                    ).fetchone()
+                    conn.close()
+                    self.assertEqual(row, (dlf_name, len(blob), hashlib.sha256(blob).hexdigest()[:32]))
+
+                    # Subsequent pass skips dead tail without re-hashing
+                    mod.decode_once()
+                    self.assertEqual(spy_sha.call_count, 1)
+
+            for mod in (lte_decode, ld_test):
+                with self.subTest(module=mod.__name__, case=label):
+                    self._run_for_module(mod, _check)
+
+    def test_quiescent_file_refreshes_manifest_when_later_appended(self):
+        pkt1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-81))
+        pkt2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-79))
+
+        def _check(mod, td, ring_dir, paths):
+            mod._rspec = False
+            dlf_name = "paused.dlf"
+            dlf_path = os.path.join(ring_dir, dlf_name)
+
+            with mock.patch.object(mod, "_sha256_file", wraps=mod._sha256_file) as spy_sha:
+                # Write pkt1 and quiesce -> seals with pkt1 hash
+                with open(dlf_path, "wb") as fh:
+                    fh.write(pkt1)
+                self._make_quiescent(dlf_path)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                row1 = conn.execute(
+                    "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row1, (len(pkt1), hashlib.sha256(pkt1).hexdigest()[:32]))
+
+                # Append pkt2 (fresh mtime -> active again; manifest stays at pkt1 until re-sealed)
+                with open(dlf_path, "ab") as fh:
+                    fh.write(pkt2)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                row_mid = conn.execute(
+                    "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(row_mid, (len(pkt1), hashlib.sha256(pkt1).hexdigest()[:32]))
+
+                # Quiesce again -> INSERT OR REPLACE refreshes manifest row using incremental _sha_cache
+                self._make_quiescent(dlf_path)
+                mod.decode_once()
+                conn = sqlite3.connect(paths["RFDB"])
+                row2 = conn.execute(
+                    "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                ).fetchone()
+                conn.close()
+                self.assertEqual(
+                    row2,
+                    (len(pkt1) + len(pkt2), hashlib.sha256(pkt1 + pkt2).hexdigest()[:32]),
+                )
+                self.assertEqual(spy_sha.call_count, 0)
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                self._run_for_module(mod, _check)
+
+    def test_multi_ring_sealing_is_scoped_per_ring_directory(self):
+        pkt_usb = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88))
+        pkt_live = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-82))
+
+        with tempfile.TemporaryDirectory(prefix="dlf_multiring_") as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            live_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(live_ring, exist_ok=True)
+            rfdb = os.path.join(td, "rf.db")
+            paths = {
+                "RING": live_ring,
+                "RINGS": [usb_ring, live_ring],
+                "RFDB": rfdb,
+                "LTE_STATE": os.path.join(td, "lte_state.json"),
+                "STATE_F": os.path.join(td, "decode_state.json"),
+                "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                "MIB_F": os.path.join(td, "mib_obs.json"),
+                "PAGE_F": os.path.join(td, "paging_obs.json"),
+                "PHY_F": os.path.join(td, "phy_rssi.json"),
+            }
+            orig_rspec = lte_decode._rspec
+            orig_sha_cache = dict(lte_decode._sha_cache)
+            lte_decode._sha_cache.clear()
+            lte_decode._rspec = False
+            try:
+                with mock.patch.multiple(lte_decode, **paths):
+                    usb_file = os.path.join(usb_ring, "0001_usb.dlf")
+                    live_file = os.path.join(live_ring, "9999_live.dlf")
+                    with open(usb_file, "wb") as fh:
+                        fh.write(pkt_usb)
+                    with open(live_file, "wb") as fh:
+                        fh.write(pkt_live)
+
+                    # Newer filename in live_ring must NOT prematurely seal usb_file in usb_ring
+                    lte_decode.decode_once()
+                    conn = sqlite3.connect(rfdb)
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 0)
+                    conn.close()
+
+                    # Once usb_file becomes quiescent, only usb_file seals
+                    self._make_quiescent(usb_file)
+                    lte_decode.decode_once()
+                    conn = sqlite3.connect(rfdb)
+                    rows = conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+                    conn.close()
+                    self.assertEqual(
+                        rows,
+                        [("0001_usb.dlf", len(pkt_usb), hashlib.sha256(pkt_usb).hexdigest()[:32])],
+                    )
+            finally:
+                lte_decode._rspec = orig_rspec
+                lte_decode._sha_cache.clear()
+                lte_decode._sha_cache.update(orig_sha_cache)
 
 
 if __name__ == "__main__":

@@ -130,7 +130,11 @@ class TestLteDecodeBatching(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _write_multi_file_dlfs(self):
+    def _make_quiescent(self, path, extra_s=10.0):
+        old_ts = os.path.getmtime(path) - (lte_decode.MANIFEST_QUIESCE_S + extra_s)
+        os.utime(path, (old_ts, old_ts))
+
+    def _write_multi_file_dlfs(self, quiescent=True):
         file1 = os.path.join(self.ring_dir, "0001.dlf")
         file2 = os.path.join(self.ring_dir, "0002.dlf")
         base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
@@ -176,6 +180,9 @@ class TestLteDecodeBatching(unittest.TestCase):
             f.write(p1)
         with open(file2, "wb") as f:
             f.write(p2)
+        if quiescent:
+            self._make_quiescent(file1, extra_s=20.0)
+            self._make_quiescent(file2, extra_s=10.0)
         return {"0001.dlf": len(p1), "0002.dlf": len(p2)}
 
     def _run_decode_with_spy(self, mod, fail_on_commit=False):
@@ -461,20 +468,90 @@ class TestLteDecodeBatching(unittest.TestCase):
             st2 = json.load(sf)
         self.assertEqual(st2["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1))
 
-        # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
+        # Pass 3 succeeds and writes only chunk2 without duplicating chunk1 (still active -> not sealed)
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st3 = json.load(sf)
         self.assertEqual(st3["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1) + len(chunk2))
-        self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3.get("sha", {}), {})
+
+        # Pass 4: once quiescent, seals into ring_manifest even with off == sz
+        self._make_quiescent(dlf_path)
+        _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
+        self.assertEqual(err, "")
+        with open(self.paths["STATE_F"]) as sf:
+            st4 = json.load(sf)
+        self.assertEqual(st4["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
 
         conn = sqlite3.connect(self.db_path)
         try:
             rssi_vals = [r[0] for r in conn.execute("SELECT rssi FROM phy").fetchall()]
             self.assertEqual(rssi_vals, [-85, -77])
+            self.assertEqual(
+                conn.execute("SELECT size FROM ring_manifest WHERE path='0001.dlf'").fetchone(),
+                (len(chunk1) + len(chunk2),),
+            )
         finally:
             conn.close()
+
+    def test_commit_failure_on_truncated_sealed_tail_preserves_offset_until_retry(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                with tempfile.TemporaryDirectory() as td:
+                    ring_dir = os.path.join(td, "ring")
+                    os.makedirs(ring_dir, exist_ok=True)
+                    orig_ring, orig_db, orig_paths = self.ring_dir, self.db_path, self.paths
+                    self.ring_dir = ring_dir
+                    self.db_path = os.path.join(td, "rf.db")
+                    self.paths = {
+                        "RING": ring_dir,
+                        "RFDB": self.db_path,
+                        "PHY_F": os.path.join(td, "phy_rssi.json"),
+                        "LTE_STATE": os.path.join(td, "lte_state.json"),
+                        "STATE_F": os.path.join(td, "decode_state.json"),
+                        "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                        "MIB_F": os.path.join(td, "mib_obs.json"),
+                        "PAGE_F": os.path.join(td, "paging_obs.json"),
+                    }
+                    try:
+                        mod._sha_cache.clear()
+                        good_pkt = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-86))
+                        trunc_pkt = struct.pack("<HHQ", 64, lte_decode.LOG_PHY_SERING, 0x1000000000) + b"\x00" * 10
+                        blob = good_pkt + trunc_pkt
+                        dlf_path = os.path.join(ring_dir, "0001.dlf")
+                        with open(dlf_path, "wb") as f:
+                            f.write(blob)
+                        key = f"{ring_dir}:0001.dlf" if hasattr(mod, "RINGS") else "0001.dlf"
+
+                        # Pass 1 (active): decodes good_pkt, holds offset before trunc_pkt, no manifest
+                        _, _, _, err = self._run_decode_with_spy(mod, fail_on_commit=False)
+                        self.assertEqual(err, "")
+                        with open(self.paths["STATE_F"]) as sf:
+                            st1 = json.load(sf)
+                        self.assertEqual(st1["offsets"][key], len(good_pkt))
+                        self.assertEqual(st1.get("sha", {}), {})
+
+                        # Quiesce file, then fail SQLite commit -> offset must stay at len(good_pkt)
+                        self._make_quiescent(dlf_path)
+                        _, spies, _, err = self._run_decode_with_spy(mod, fail_on_commit=True)
+                        self.assertIn("db_err", err)
+                        self.assertIn("ROLLBACK", spies[0].executed)
+                        with open(self.paths["STATE_F"]) as sf:
+                            st2 = json.load(sf)
+                        self.assertEqual(st2["offsets"][key], len(good_pkt))
+                        self.assertEqual(st2.get("sha", {}), {})
+
+                        # Healthy retry -> seals full file and advances offset to len(blob)
+                        _, _, _, err = self._run_decode_with_spy(mod, fail_on_commit=False)
+                        self.assertEqual(err, "")
+                        with open(self.paths["STATE_F"]) as sf:
+                            st3 = json.load(sf)
+                        self.assertEqual(st3["offsets"][key], len(blob))
+                        self.assertEqual(st3["sha"]["0001.dlf"], len(blob))
+                    finally:
+                        mod._sha_cache.clear()
+                        self.ring_dir, self.db_path, self.paths = orig_ring, orig_db, orig_paths
 
     def test_zero_row_pass_advances_offsets_without_opening_sqlite(self):
         # Unrecognized packet type + incomplete trailing header (< 12 bytes)
