@@ -17,6 +17,8 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 KMSG="${KMSG:-/dev/kmsg}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+PROC_NET_TCP="${PROC_NET_TCP:-/proc/net/tcp}"
+PROC_NET_TCP6="${PROC_NET_TCP6:-/proc/net/tcp6}"
 DECK_BOOT_LIB="${DECK_BOOT_LIB:-/data/adb/service.d/99-deck.sh}"
 WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
 WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
@@ -495,6 +497,48 @@ _s2_write_health() {
   return 0
 }
 
+_s2_port_8400_listening() {
+  S2_PORT_PROBE_BACKEND_RAN=0
+  for _p8400_file in "${PROC_NET_TCP:-/proc/net/tcp}" "${PROC_NET_TCP6:-/proc/net/tcp6}"; do
+    if [ -n "$_p8400_file" ] && [ -r "$_p8400_file" ] && [ ! -d "$_p8400_file" ]; then
+      S2_PORT_PROBE_BACKEND_RAN=1
+      _p8400_local=""
+      _p8400_st=""
+      while IFS=' 	' read -r _p8400_sl _p8400_local _p8400_rem _p8400_st _p8400_rest || [ -n "${_p8400_local:-}" ]; do
+        case "${_p8400_local:-}" in
+          *:20[Dd]0)
+            case "${_p8400_st:-}" in
+              0[Aa]) return 0 ;;
+            esac
+            ;;
+        esac
+        _p8400_local=""
+        _p8400_st=""
+      done < "$_p8400_file"
+    fi
+  done
+
+  if command -v ss >/dev/null 2>&1; then
+    if _p8400_out=$(ss -tln 2>/dev/null); then
+      S2_PORT_PROBE_BACKEND_RAN=1
+      if printf '%s\n' "$_p8400_out" | grep -Eq ':8400([[:space:]]|$)'; then
+        return 0
+      fi
+    fi
+  fi
+
+  if command -v netstat >/dev/null 2>&1; then
+    if _p8400_out=$(netstat -tln 2>/dev/null); then
+      S2_PORT_PROBE_BACKEND_RAN=1
+      if printf '%s\n' "$_p8400_out" | grep -Eq ':8400([[:space:]]|$)'; then
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
@@ -668,6 +712,7 @@ stage2_main() {
   fi
 
   _s2_ready=0
+  _s2_probe_warned=0
   _s2_cycle=1
   _s2_backoff="$STAGE2_RETRY_BACKOFF_INITIAL"
   if [ "$_s2_backoff" -gt "$STAGE2_RETRY_BACKOFF_MAX" ]; then
@@ -677,15 +722,24 @@ stage2_main() {
   while [ "$_s2_cycle" -le "$STAGE2_WAIT_MAX_CYCLES" ]; do
     _s2_i=0
     while [ "$_s2_i" -lt "$STAGE2_WAIT_MAX_ATTEMPTS" ]; do
-      if netstat -tln 2>/dev/null | grep -q ':8400 '; then
+      if _s2_port_8400_listening; then
         _s2_ready=1
         break
+      fi
+      if [ "${S2_PORT_PROBE_BACKEND_RAN:-0}" -eq 0 ] && [ "$_s2_probe_warned" -eq 0 ]; then
+        _s2_log "[STAGE2] WARN: no port 8400 probe backend available or all probe commands failed ($PROC_NET_TCP, $PROC_NET_TCP6, ss, netstat)"
+        _s2_probe_warned=1
       fi
       sleep "$STAGE2_WAIT_INTERVAL"
       _s2_i=$((_s2_i + 1))
     done
-    if [ "$_s2_ready" -ne 1 ] && netstat -tln 2>/dev/null | grep -q ':8400 '; then
-      _s2_ready=1
+    if [ "$_s2_ready" -ne 1 ]; then
+      if _s2_port_8400_listening; then
+        _s2_ready=1
+      elif [ "${S2_PORT_PROBE_BACKEND_RAN:-0}" -eq 0 ] && [ "$_s2_probe_warned" -eq 0 ]; then
+        _s2_log "[STAGE2] WARN: no port 8400 probe backend available or all probe commands failed ($PROC_NET_TCP, $PROC_NET_TCP6, ss, netstat)"
+        _s2_probe_warned=1
+      fi
     fi
     if [ "$_s2_ready" -eq 1 ]; then
       break
