@@ -984,21 +984,10 @@ class MapCore {
   }
   async _svc(svc, data) {
     const dom = data.entity_id.split(".")[0];
-    if (!this.ha || this.ha.sim) {
-      const s = this.states[data.entity_id] || (this.states[data.entity_id] = { entity_id: data.entity_id, state: "off", attributes: {} });
-      if (svc === "turn_on") {
-        s.state = "on";
-        s.attributes.brightness = Number.isFinite(data.brightness) ? data.brightness : s.attributes.brightness || 200;
-      }
-      if (svc === "turn_on" && data.hs_color) s.attributes.hs_color = data.hs_color;
-      if (svc === "turn_off") {
-        s.state = "off";
-        delete s.attributes.brightness;
-      }
-      this.paintEntity(data.entity_id);
-      this.paintTray();
-      this.paintChips();
-      return true;
+    if (!this.ha || !this.ha.connected) {
+      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      this.toast(this.nameFor(data.entity_id) + ": " + reason, true);
+      return false;
     }
     try {
       await this.ha.callService(dom, svc, data);
@@ -1067,6 +1056,10 @@ class MapCore {
   async roomAction(roomId, what, pct) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
+    if (!this.ha || !this.ha.connected) {
+      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      return this.toast(r.name + ": " + reason, true);
+    }
     const all = this.roomLights(roomId).map((l) => l.e);
     const list = all.filter((e) => this.live(e) && !this.unreachable(e));
     const skipped = all.length - list.length;
@@ -2121,6 +2114,10 @@ class MapCore {
     this.toast(on ? "edit mode" : "editing done");
   }
   async allOff(requireConfirm) {
+    if (!this.ha || !this.ha.connected) {
+      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      return this.toast("all off: " + reason, true);
+    }
     const onList = this.L.lights.filter((l) => this.isOn(l.e) && !this.unreachable(l.e));
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
     if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
@@ -2364,7 +2361,10 @@ class RestBridge {
   constructor(core) {
     this.core = core;
     this.canSettings = true;
-    this.sim = true;
+    this.connected = false;
+    this.failCount = 0;
+    this.lastErrorStatus = null;
+    this.lastError = null;
     this.label = "offline";
     this.ws = null;
     this.wsRetry = 0;
@@ -2374,7 +2374,10 @@ class RestBridge {
     this._wsid = 100;
     this._etag = null;
     this._polling = false;
+    this._pollTimer = null;
     this._visBound = false;
+    this._layoutPulled = false;
+    this._pullingLayout = false;
     this.init();
   }
   static tokenFromSession() {
@@ -2396,8 +2399,80 @@ class RestBridge {
     }
     this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
+    if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
+      this._visBound = true;
+      this._onVis = () => {
+        if (typeof document !== "undefined" && document.hidden) {
+          this.clearPollTimer();
+        } else {
+          this.poll();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVis);
+    }
     if (this.isProxyBase() || this.token) this.connect();
     else this.autoAuth();
+  }
+  clearPollTimer() {
+    if (this._pollTimer) {
+      clearTimeout(this._pollTimer);
+      this._pollTimer = null;
+    }
+  }
+  schedulePoll(delay) {
+    this.clearPollTimer();
+    if (typeof document !== "undefined" && document.hidden) return;
+    this._pollTimer = setTimeout(() => {
+      this._pollTimer = null;
+      this.poll();
+    }, delay);
+  }
+  backoffDelay() {
+    const exp = Math.min(Math.max(0, (this.failCount || 1) - 1), 6);
+    return Math.min(30000, 2000 * Math.pow(2, exp));
+  }
+  classifyError(err) {
+    const status = err && typeof err.status === "number" ? err.status : 0;
+    if (status === 401 || status === 403) {
+      return { status, label: "auth failed (HTTP " + status + ")" };
+    }
+    if (status === 503) {
+      return { status, label: "HA token unavailable (HTTP 503)" };
+    }
+    if (status === 502) {
+      return { status, label: "Home Assistant offline (HTTP 502)" };
+    }
+    if (status > 0) {
+      return { status, label: "Home Assistant offline (HTTP " + status + ")" };
+    }
+    return { status: 0, label: "Home Assistant offline" };
+  }
+  _onStatesSuccess(st, recovered) {
+    this.failCount = 0;
+    this.lastErrorStatus = null;
+    this.lastError = null;
+    this.connected = true;
+    if (recovered) {
+      this.core.setConn("live", false);
+    }
+    if (st !== null) {
+      const map = {};
+      st.forEach((s) => map[s.entity_id] = s);
+      this.core.setStates(map);
+    }
+    this.schedulePoll(20000);
+    if (!this.ws || this.ws.readyState > 1) this.wsConnect();
+    if (recovered && !this._layoutPulled) this.pullLayout();
+  }
+  _onPollFailure(err) {
+    this.connected = false;
+    this._etag = null;
+    this.failCount = (this.failCount || 0) + 1;
+    const info = this.classifyError(err);
+    this.lastErrorStatus = info.status;
+    this.lastError = info.label;
+    this.core.setConn(info.label, true);
+    this.schedulePoll(this.backoffDelay());
   }
   /* No token in this browser and no HA login: pull the shared dashboard credential from the
      same origin instead of asking a human to paste one. Relative path follows the server when
@@ -2405,7 +2480,11 @@ class RestBridge {
   autoAuth() {
     this.core.setConn("connecting\u2026");
     fetch("amap.session", { cache: "no-store" }).then((r) => {
-      if (!r.ok) throw new Error("credential HTTP " + r.status);
+      if (!r.ok) {
+        const err = new Error("credential HTTP " + r.status);
+        err.status = r.status;
+        throw err;
+      }
       return r.text();
     }).then((t) => {
       const tok = (t || "").trim();
@@ -2414,8 +2493,11 @@ class RestBridge {
       localStorage.setItem("amap_token", tok);
       return this.connect();
     }).catch((e) => {
-      this.sim = true;
-      this.core.setConn("not connected (" + e.message + ")", true);
+      this.connected = false;
+      this.failCount = (this.failCount || 0) + 1;
+      this.lastErrorStatus = e && typeof e.status === "number" ? e.status : 0;
+      this.lastError = "not connected (" + (e && e.message ? e.message : e) + ")";
+      this.core.setConn(this.lastError, true);
     });
   }
   async api(path, opts) {
@@ -2427,7 +2509,11 @@ class RestBridge {
       { headers },
       opts || {}
     ));
-    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (!r.ok) {
+      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+      err.status = r.status;
+      throw err;
+    }
     return r.json();
   }
   statesPath() {
@@ -2450,7 +2536,11 @@ class RestBridge {
       }
       return null;
     }
-    if (!r.ok) throw new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+    if (!r.ok) {
+      const err = new Error(path.split("/").slice(-1)[0] + " HTTP " + r.status);
+      err.status = r.status;
+      throw err;
+    }
     if (r.headers && typeof r.headers.get === "function") {
       const et = r.headers.get("ETag") || r.headers.get("etag");
       if (et) this._etag = et;
@@ -2458,35 +2548,21 @@ class RestBridge {
     return r.json();
   }
   async connect() {
+    this.clearPollTimer();
     this.core.setConn("connecting\u2026");
     this._etag = null;
+    this._polling = true;
     try {
       const st = await this.fetchStates(false);
-      const map = {};
-      if (st) st.forEach((s) => map[s.entity_id] = s);
-      this.sim = false;
-      this.core.setConn("live");
-      this.core.setStates(map);
-      clearInterval(this._poll);
-      this._poll = setInterval(() => this.poll(), 2e4);
-      if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
-        this._visBound = true;
-        this._onVis = () => {
-          if (typeof document !== "undefined" && !document.hidden) {
-            this.poll();
-          }
-        };
-        document.addEventListener("visibilitychange", this._onVis);
-      }
-      this.wsConnect();
-      this.pullLayout();
+      this._polling = false;
+      this._onStatesSuccess(st, true);
     } catch (e) {
+      this._polling = false;
       if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
         return this.autoAuth();
       }
-      this.sim = true;
-      this.core.setConn(this.token || this.isProxyBase() ? "auth failed (" + e.message + ")" : "not connected", true);
+      this._onPollFailure(e);
     }
   }
   wsConnect() {
@@ -2534,21 +2610,18 @@ class RestBridge {
     }
   }
   async poll() {
-    if (this.sim) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (this._polling) return;
+    this.clearPollTimer();
     this._polling = true;
+    const wasConnected = this.connected;
     try {
-      const st = await this.fetchStates(true);
-      if (st !== null) {
-        const map = {};
-        st.forEach((s) => map[s.entity_id] = s);
-        this.core.setStates(map);
-      }
-      if (!this.ws || this.ws.readyState > 1) this.wsConnect();
-    } catch (e) {
-    } finally {
+      const st = await this.fetchStates(wasConnected);
       this._polling = false;
+      this._onStatesSuccess(st, !wasConnected);
+    } catch (e) {
+      this._polling = false;
+      this._onPollFailure(e);
     }
   }
   async refresh(eid) {
@@ -2614,15 +2687,19 @@ class RestBridge {
     localStorage.setItem("amap_layout_at", String(Date.now()));
   }
   async pullLayout() {
-    if (this.sim || this._pullTried) return;
-    this._pullTried = true;
+    if (!this.connected || this._layoutPulled || this._pullingLayout) return;
+    if (this.isProxyBase() || !this.token) return;
+    this._pullingLayout = true;
     let cfg;
     try {
       cfg = await this.callWS("lovelace/config", { url_path: RestBridge.LAYOUT_PATH });
     } catch (e) {
       this._layoutErr = e.message;
+      this._pullingLayout = false;
       return;
     }
+    this._layoutPulled = true;
+    this._pullingLayout = false;
     const j = RestBridge.unpack(cfg);
     const core = this.core;
     if (!j) {
@@ -2680,7 +2757,7 @@ class RestBridge {
       token: localStorage.getItem("amap_token") || "",
       origin: localStorage.getItem("amap_origin") || "",
       bmode: localStorage.getItem("amap_bmode") || "instant",
-      status: `${this.base} \xB7 ${!this.sim ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
+      status: `${this.base} \xB7 ${this.connected ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
     };
   }
   applySettings(s) {
@@ -2698,7 +2775,7 @@ class HassBridge {
   constructor(core, card) {
     this.core = core;
     this.card = card;
-    this.sim = false;
+    this.connected = true;
     this.canSettings = false;
     this.label = "live";
   }
