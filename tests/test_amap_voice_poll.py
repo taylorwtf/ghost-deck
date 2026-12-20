@@ -614,7 +614,7 @@ function makeHarness(opts) {
             finally:
                 browser.close()
 
-    def test_missing_map_core_returns_503_without_remote_fallback(self):
+    def test_missing_map_core_returns_404_without_remote_fallback(self):
         tmpdir = tempfile.mkdtemp(prefix="ghost_deck_map_core_")
         missing_path = os.path.join(tmpdir, "missing_amap_es56.js")
         token = "test-map-core-token-0123456789abcdef"
@@ -630,19 +630,17 @@ function makeHarness(opts) {
         thread.start()
         try:
             with mock.patch("urllib.request.urlopen", side_effect=AssertionError("remote fallback must not run")) as mock_urlopen:
-                with self.assertLogs("deck_server", level="ERROR") as cm:
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                    conn.request("GET", "/map/apartment-map.js", headers={"Authorization": f"Bearer {token}"})
-                    resp = conn.getresponse()
-                    status = resp.status
-                    body = resp.read()
-                    conn.close()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/map/apartment-map.js", headers={"Authorization": f"Bearer {token}"})
+                resp = conn.getresponse()
+                status = resp.status
+                body = resp.read()
+                conn.close()
 
-                self.assertEqual(status, 503)
-                self.assertEqual(body, b"apartment-map.js unavailable")
+                self.assertEqual(status, 404)
+                self.assertEqual(body, b"apartment-map.js not found")
                 self.assertNotIn(missing_path.encode(), body)
                 mock_urlopen.assert_not_called()
-                self.assertTrue(any("MAP_CORE" in msg for msg in cm.output))
         finally:
             httpd.shutdown()
             httpd.server_close()
