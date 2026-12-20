@@ -20,6 +20,7 @@ READF_ALLOWED_FILENAMES = (
     "decoded_cells.json",
     "decode_state.json",
     "watchdog_state.json",
+    "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
