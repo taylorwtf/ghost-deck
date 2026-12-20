@@ -3,7 +3,8 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+from datetime import datetime
+import hashlib, json, os, queue, sqlite3, threading, time, urllib.request, uuid
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -31,15 +32,23 @@ _HA_STOP = object()
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
-    import hashlib
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
-    t = time.time()
-    if t - ALERT_T.get(k, 0) < cool:
+    t = time.monotonic()
+    for ek in [ek for ek, exp in ALERT_T.items() if exp <= t]:
+        del ALERT_T[ek]
+    if k in ALERT_T:
         return False
-    ALERT_T[k] = t
+    if cool > 0:
+        ALERT_T[k] = t + cool
     return True
 
-def now(): return time.strftime("%FT%T%z")
+def now():
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+def _make_alert(sev, rule, **fields):
+    alert = {"id": str(uuid.uuid4()), "ts": now(), "sev": sev, "rule": rule}
+    alert.update(fields)
+    return alert
 
 def _read_ha_token():
     try:
@@ -201,8 +210,9 @@ def load_base(path=None):
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
+        ALERT_T.clear()
         base = {"bssids": {}, "ssid_bss": {}}
-        alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
+        alerts = [_make_alert("INFO", "BASELINE", data="cleared by operator")]
         dirty = True
     try:
         with open(STATE) as f:
@@ -231,8 +241,8 @@ def run_cycle(base, alerts, dirty=False):
                     continue
                 prev = wl.get(k, {}).get("last", 0)
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "msg": k + " back after %dm offline" % int((last_seen - prev) / 60)}
+                    _d = _make_alert("HIGH", "WATCHLIST_SEEN",
+                                     msg=k + " back after %dm offline" % int((last_seen - prev) / 60))
                     if fresh("WATCHLIST_SEEN", _d.get("msg", "")):
                         alerts.append(_d)
                     db.execute("INSERT INTO events VALUES(?,?,?,?)",
@@ -257,8 +267,8 @@ def run_cycle(base, alerts, dirty=False):
                 # flood control: cap NEW_BSSID alerts, DB event always logged
                 n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
                 if n_nb < 10:
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                   "data": f"{ssid} {bssid} ch{mhz}"})
+                    alerts.append(_make_alert("INFO", "NEW_BSSID",
+                                              data=f"{ssid} {bssid} ch{mhz}"))
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
             if ssid and ssid != "<hidden>":
@@ -277,8 +287,8 @@ def run_cycle(base, alerts, dirty=False):
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
                         if not any(a.get("key") == key for a in alerts):
-                            _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                  "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                            _d = _make_alert("HIGH", "EVIL_TWIN",
+                                             key=key, data=f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}")
                             if fresh("EVIL_TWIN", key):
                                 alerts.append(_d)
                                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
@@ -305,10 +315,10 @@ def run_cycle(base, alerts, dirty=False):
                 if key_id not in base.get("cells", {}):
                     base.setdefault("cells", {})[key_id] = c.get("t", ts)
                     dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
-                                   "key": "CELL:" + key_id,
-                                   "data": "PCI %s TAC %s EARFCN %s" % (
-                                       pci, tac or "unknown", c.get("earfcn"))})
+                    alerts.append(_make_alert("INFO", "NEW_CELL",
+                                              key="CELL:" + key_id,
+                                              data="PCI %s TAC %s EARFCN %s" % (
+                                                  pci, tac or "unknown", c.get("earfcn"))))
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
@@ -321,18 +331,18 @@ def run_cycle(base, alerts, dirty=False):
                 if prev is None:
                     base["mib"] = fp
                     dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
+                    alerts.append(_make_alert("INFO", "MIB_BASELINE",
+                                              key="MIB",
+                                              data="dl_bw %s phich %s partEARFCN %s" % (
+                                                  fp.get("dl_bw"), fp.get("phich"),
+                                                  fp.get("part_earfcn"))))
                 elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
+                    _d = _make_alert("HIGH", "CELL_RECONFIG",
+                                     key="MIB",
+                                     data="MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                                         prev.get("dl_bw"), fp.get("dl_bw"),
+                                         prev.get("phich"), fp.get("phich"),
+                                         prev.get("part_earfcn"), fp.get("part_earfcn")))
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
                     db2 = sqlite3.connect(DB, timeout=10)
@@ -349,10 +359,10 @@ def run_cycle(base, alerts, dirty=False):
                 pob = json.load(f)
             if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
                     pob["recs"] > 5 * base.get("paging_recs", 0):
-                alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                               "key": "PAGING",
-                               "data": "paging records %s vs baseline %s" % (
-                                   pob["recs"], base.get("paging_recs"))})
+                alerts.append(_make_alert("INFO", "PAGING_SPIKE",
+                                          key="PAGING",
+                                          data="paging records %s vs baseline %s" % (
+                                              pob["recs"], base.get("paging_recs"))))
             new_paging_recs = pob.get("recs", base.get("paging_recs", 0))
             if "paging_recs" not in base or base.get("paging_recs") != new_paging_recs:
                 base["paging_recs"] = new_paging_recs

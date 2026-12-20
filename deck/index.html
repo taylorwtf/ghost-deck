@@ -1537,6 +1537,7 @@ function reconcileCb(cons,nowS){
   else cursor=cursor.nextSibling;
  }
 }
+function alertKey(a){return a.id||(a.ts+"|"+a.rule+(a.key?"|"+a.key:""));}
 function createAlrRow(aid){
  var el=document.createElement("div");el.className="alr";
  var at=document.createElement("div");at.className="at";var atNode=document.createTextNode("");at.appendChild(atNode);
@@ -1588,7 +1589,7 @@ function reconcileAlrBox(alerts){
  var wanted={},ordered=[],i;
  for(i=alerts.length-1;i>=0&&i>alerts.length-40;i--){
   var a=alerts[i];
-  var aid=a.ts+"|"+a.rule;
+  var aid=alertKey(a);
   var pk=aid;
   if(wanted[pk]){var dup=1;while(wanted[pk+"#"+dup])dup++;pk=pk+"#"+dup;}
   wanted[pk]=true;
@@ -2547,7 +2548,7 @@ function sfx(kind){if(!SND)return;try{var AC=window.AudioContext||window.webkitA
  }catch(e){}}
 function alertSound(alerts){var nowS=NOW/1000;
  for(var i=0;i<alerts.length;i++){var a=alerts[i],ats=Date.parse(a.ts)/1000;
-  if(isNaN(ats)||nowS-ats>150)continue;var k=a.ts+"|"+a.rule;if(ALKNOWN[k])continue;ALKNOWN[k]=1;
+  if(isNaN(ats)||nowS-ats>150)continue;var k=alertKey(a);if(ALKNOWN[k])continue;ALKNOWN[k]=1;
   if(window._opPulse)window._opPulse(1.0);
   var rt=RTONE[a.rule];if(rt)chirp(rt[0],rt[1],0.13);else if(a.sev==="HIGH")chirp(3,1180,0.13);else sfx("alert");}}
 function openDrawer(skey,opts){if(!skey)return;

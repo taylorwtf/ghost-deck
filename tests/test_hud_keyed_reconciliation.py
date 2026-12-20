@@ -835,6 +835,197 @@ class TestHudKeyedReconciliation(unittest.TestCase):
 
             browser.close()
 
+    def test_alert_id_isolation_rfc3339_legacy_fallback_and_sound_dedup(self):
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S.123+00:00", time.gmtime())
+        legacy_ts = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 30))
+        acks_store = {
+            f"{legacy_ts}|NEW_BSSID": "ACK",
+            f"{legacy_ts}|CELL_RECONFIG|MIB": "DIS",
+        }
+        ack_requests = []
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/ack" in url and route.request.method == "POST":
+                data = json.loads(route.request.post_data or "{}")
+                ack_requests.append(data)
+                acks_store[data["id"]] = data["state"]
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "acks": acks_store}),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            ctx = browser.new_context(viewport={"width": 1920, "height": 1200})
+            page = ctx.new_page()
+            page.route("**/api/**", handle_api)
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    if (window.ws) { window.ws.onclose = null; try { window.ws.close(); } catch(e) {} }
+                    window.connect = function(){};
+                    window.poll = function(){};
+                }"""
+            )
+
+            payload = _make_payload(0, wifi_count=4, lte_count=1, alert_count=0)
+            payload["M"]["watchdog"]["alerts"] = [
+                {
+                    "ts": legacy_ts,
+                    "rule": "NEW_BSSID",
+                    "sev": "INFO",
+                    "data": "LegacyNoKey aa:00:00:00:00:01 ch2412",
+                },
+                {
+                    "ts": legacy_ts,
+                    "rule": "CELL_RECONFIG",
+                    "sev": "HIGH",
+                    "key": "MIB",
+                    "data": "LegacyWithKey MIB change",
+                },
+                {
+                    "id": "uuid-burst-001",
+                    "ts": now_iso,
+                    "rule": "NEW_BSSID",
+                    "sev": "INFO",
+                    "data": "BurstAP1 aa:bb:cc:00:00:01 ch2412",
+                },
+                {
+                    "id": "uuid-burst-002",
+                    "ts": now_iso,
+                    "rule": "NEW_BSSID",
+                    "sev": "INFO",
+                    "data": "BurstAP2 aa:bb:cc:00:00:02 ch2437",
+                },
+                {
+                    "id": "uuid-burst-003",
+                    "ts": now_iso,
+                    "rule": "NEW_BSSID",
+                    "sev": "INFO",
+                    "data": "BurstAP3 aa:bb:cc:00:00:03 ch2462",
+                },
+            ]
+
+            res = page.evaluate(
+                """(args) => {
+                    var data = args.data;
+                    var legacyTs = args.legacyTs;
+                    var nowIso = args.nowIso;
+                    // Pre-seed legacy ACKs without id
+                    window.ACKS = {};
+                    window.ACKS[legacyTs + '|NEW_BSSID'] = 'ACK';
+                    window.ACKS[legacyTs + '|CELL_RECONFIG|MIB'] = 'DIS';
+                    window.ALKNOWN = {};
+                    var soundCount = 0;
+                    window.sfx = function() { soundCount++; };
+                    window.chirp = function() { soundCount++; };
+
+                    window.M = data.M;
+                    window.HISTS = data.HISTS;
+                    window.OCC = data.OCC;
+                    window.PRES = data.PRES;
+                    window.WATCH = data.WATCH;
+                    window.INS = data.INS;
+                    window.lastMsg = Date.now();
+                    window.IS_CACHED = false;
+                    window.render();
+                    var soundAfterFirst = soundCount;
+
+                    // Second render with identical alerts must not replay sounds
+                    window.render();
+                    var soundAfterSecond = soundCount;
+
+                    var ackBtns = Array.prototype.slice.call(document.querySelectorAll('#alrBox .alr-act[data-st="ACK"]'));
+                    var dataIds = ackBtns.map(function(b) { return b.getAttribute('data-id'); });
+                    var rows = Array.prototype.slice.call(document.querySelectorAll('#alrBox .alr'));
+                    var states = rows.map(function(r) {
+                        var st = r.querySelector('.alr-state');
+                        return {
+                            id: r.querySelector('.alr-act[data-st="ACK"]').getAttribute('data-id'),
+                            acked: r.classList.contains('alr-acked'),
+                            stateText: st ? st.textContent : '',
+                            atText: r.querySelector('.at').textContent
+                        };
+                    });
+                    return {
+                        parsedMs: Date.parse(nowIso),
+                        soundAfterFirst: soundAfterFirst,
+                        soundAfterSecond: soundAfterSecond,
+                        dataIds: dataIds,
+                        states: states,
+                        alknownKeys: Object.keys(window.ALKNOWN)
+                    };
+                }""",
+                {"data": payload, "legacyTs": legacy_ts, "nowIso": now_iso},
+            )
+
+            # RFC 3339 millisecond timestamp parses to a valid epoch number
+            self.assertFalse(res["parsedMs"] != res["parsedMs"])  # not NaN
+            self.assertGreater(res["parsedMs"], 1700000000000)
+
+            # All 3 same-millisecond NEW_BSSID alerts have distinct data-id values
+            burst_ids = [d for d in res["dataIds"] if d.startswith("uuid-burst-")]
+            self.assertEqual(len(burst_ids), 3)
+            self.assertEqual(len(set(burst_ids)), 3)
+
+            # alertSound fired for all 5 distinct alerts (including all 3 same-ms burst alerts), then deduplicated
+            self.assertEqual(res["soundAfterFirst"], 5)
+            self.assertEqual(res["soundAfterSecond"], 5)
+            for bid in ("uuid-burst-001", "uuid-burst-002", "uuid-burst-003"):
+                self.assertIn(bid, res["alknownKeys"])
+
+            # Legacy ACKs matched via fallback keys
+            by_id = {s["id"]: s for s in res["states"]}
+            self.assertTrue(by_id[f"{legacy_ts}|NEW_BSSID"]["acked"])
+            self.assertEqual(by_id[f"{legacy_ts}|NEW_BSSID"]["stateText"], "ACK")
+            self.assertTrue(by_id[f"{legacy_ts}|CELL_RECONFIG|MIB"]["acked"])
+            self.assertEqual(by_id[f"{legacy_ts}|CELL_RECONFIG|MIB"]["stateText"], "DIS")
+
+            # Click ACK on only uuid-burst-002; siblings uuid-burst-001 and uuid-burst-003 must remain unacknowledged
+            page.locator('#alrBox .alr-act[data-id="uuid-burst-002"][data-st="ACK"]').click()
+            page.wait_for_function(
+                "window.ACKS && window.ACKS['uuid-burst-002'] === 'ACK'"
+            )
+
+            after_ack = page.evaluate(
+                """() => {
+                    var rows = Array.prototype.slice.call(document.querySelectorAll('#alrBox .alr'));
+                    var out = {};
+                    for (var i = 0; i < rows.length; i++) {
+                        var id = rows[i].querySelector('.alr-act[data-st="ACK"]').getAttribute('data-id');
+                        out[id] = {
+                            acked: rows[i].classList.contains('alr-acked'),
+                            stateText: rows[i].querySelector('.alr-state').textContent
+                        };
+                    }
+                    return {rows: out, acks: window.ACKS};
+                }"""
+            )
+            self.assertTrue(after_ack["rows"]["uuid-burst-002"]["acked"])
+            self.assertEqual(after_ack["rows"]["uuid-burst-002"]["stateText"], "ACK")
+            self.assertFalse(after_ack["rows"]["uuid-burst-001"]["acked"])
+            self.assertFalse(after_ack["rows"]["uuid-burst-003"]["acked"])
+            self.assertNotIn("uuid-burst-001", after_ack["acks"])
+            self.assertNotIn("uuid-burst-003", after_ack["acks"])
+            self.assertEqual(ack_requests, [{"id": "uuid-burst-002", "state": "ACK"}])
+
+            if os.environ.get("CAPTURE_ALERT_ACK_SCREENSHOT"):
+                page.wait_for_timeout(150)
+                page.screenshot(path=os.environ["CAPTURE_ALERT_ACK_SCREENSHOT"])
+
+            browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

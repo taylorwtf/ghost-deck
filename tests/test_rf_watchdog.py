@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for deck/rf_watchdog.py deduplication, migration, watchlist fix, and dirty-gated writes."""
 
+from datetime import datetime
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -381,6 +383,108 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertTrue(wrote)
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+
+    def test_monotonic_cooldown_immune_to_wall_clock_steps(self):
+        clock = {"mono": 10.0, "wall": 1700000000.0}
+        with mock.patch("rf_watchdog.time.monotonic", side_effect=lambda: clock["mono"]), \
+             mock.patch("rf_watchdog.time.time", side_effect=lambda: clock["wall"]):
+            # Cold-start monotonic value (< 900s) must still allow initial alert.
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "pair-1", cool=900))
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "pair-1", cool=900))
+
+            # Simulate -3600s SNTP backward wall-clock step.
+            clock["wall"] -= 3600.0
+            clock["mono"] = 909.9
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "pair-1", cool=900))
+
+            # At 900s monotonic elapsed, cooldown expires regardless of -3600s wall step.
+            clock["mono"] = 910.0
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "pair-1", cool=900))
+
+            # Simulate +3600s forward wall-clock step: must not prematurely expire cooldown.
+            clock["wall"] += 7200.0
+            clock["mono"] = 950.0
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "pair-1", cool=900))
+
+    def test_fresh_evicts_expired_entries(self):
+        clock = {"mono": 100.0}
+        with mock.patch("rf_watchdog.time.monotonic", side_effect=lambda: clock["mono"]):
+            for i in range(100):
+                self.assertTrue(rf_watchdog.fresh("NEW_BSSID", f"key-{i}", cool=900))
+            self.assertEqual(len(rf_watchdog.ALERT_T), 100)
+
+            # Advance monotonic time past the 900s cooldown window.
+            clock["mono"] = 1001.0
+            self.assertTrue(rf_watchdog.fresh("NEW_BSSID", "after-expiry", cool=900))
+            self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+            expired_remaining = [k for k, exp in rf_watchdog.ALERT_T.items() if exp <= clock["mono"]]
+            self.assertEqual(expired_remaining, [])
+
+    def test_wd_reset_clears_alert_cooldowns_for_evil_twin_and_cell_reconfig(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "ResetTwin", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
+            ("aa:00:00:00:00:02", "ResetTwin", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+        ])
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Cycle 1: emits EVIL_TWIN and sets MIB baseline.
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+
+        # Cycle 2: MIB changes 50 -> 100 -> emits CELL_RECONFIG.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 1, "part_earfcn": 1950}}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "CELL_RECONFIG"]), 1)
+        self.assertGreaterEqual(len(rf_watchdog.ALERT_T), 2)
+
+        # Trigger WD_RESET and restore MIB to 50 so next cycle re-establishes baseline and re-emits EVIL_TWIN.
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+
+        # Next cycle: same 50 -> 100 MIB change must fire CELL_RECONFIG immediately (not suppressed).
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 1, "part_earfcn": 1950}}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "CELL_RECONFIG"]), 1)
+
+    def test_now_rfc3339_milliseconds_and_unique_alert_ids(self):
+        rfc3339_ms_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2}$")
+        ts_val = rf_watchdog.now()
+        self.assertRegex(ts_val, rfc3339_ms_re)
+        parsed = datetime.fromisoformat(ts_val)
+        self.assertIsNotNone(parsed.tzinfo)
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:00:00:01", "BurstAP1", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:bb:cc:00:00:02", "BurstAP2", 6, 2437, -52, "WPA2", "V", now_ts, now_ts),
+            ("aa:bb:cc:00:00:03", "BurstAP3", 11, 2462, -55, "WPA2", "V", now_ts, now_ts),
+        ])
+        base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        new_bssid_alerts = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(new_bssid_alerts), 3)
+
+        ids = [a.get("id") for a in new_bssid_alerts]
+        self.assertTrue(all(isinstance(aid, str) and 0 < len(aid) <= 128 for aid in ids))
+        self.assertEqual(len(set(ids)), 3)
+        for a in new_bssid_alerts:
+            self.assertRegex(a["ts"], rfc3339_ms_re)
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            state_out = json.load(f)
+        self.assertRegex(state_out["ts"], rfc3339_ms_re)
+        self.assertEqual(len({a["id"] for a in state_out["alerts"]}), 3)
 
 
 class TestRfWatchdogHaPush(unittest.TestCase):
