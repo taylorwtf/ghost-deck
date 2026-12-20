@@ -1092,7 +1092,17 @@ function loadCache(){try{var raw=localStorage.getItem("deck_swr_v1");if(!raw)ret
  IS_CACHED=true;CACHE_TS=c.ts||Date.now();lastMsg=CACHE_TS;return true;}catch(e){return false;}}
 var NOW=Date.now();
 function $(id){return document.getElementById(id);}
-function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+function esc(s){return String(s==null?"-":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");}
+function safeImageUrl(u){
+ if(typeof u!=="string")return null;
+ var s=u.trim();
+ if(!s||/[\x00-\x1f\x7f]/.test(s))return null;
+ if(/^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=+-]+)*,/i.test(s))return s;
+ if(/^https?:\/\//i.test(s))return s;
+ if(/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(s))return s;
+ if(!/^[a-z][a-z0-9+.-]*:/i.test(s)&&s.indexOf("//")!==0)return s;
+ return null;
+}
 /* Shared ES5 A11Y helpers: redundant status badges, legend keys, discrete intensity tiers & cached canvas patterns */
 var A11Y=(function(){
  var DASH_WATCH=[5,3];
@@ -1781,11 +1791,11 @@ function renderLte(){var s=M.state||{},i;
  for(i=0;i<cells.length;i++){var c=cells[i];
   var bd=bandOf(c.earfcn),fr=bandFreq(bd,c.earfcn);
   var mib=c.mib||{};
-  html+='<div class="card" style="margin-bottom:14px"><div class="h2">PCI '+(c.pci!=null?c.pci:"?")+
-   ' - EARFCN '+(c.earfcn!=null?c.earfcn:"?")+' ('+bd+(fr?" "+fr.dl+"/"+fr.ul+" MHz":"")+')</div>'+
-   '<div class="kv"><div class="k">RSRP</div><div class="v">'+(c.rsrp!=null?c.rsrp+" dBm":"not decoded (SIM-less)")+'</div>'+
+  html+='<div class="card" style="margin-bottom:14px"><div class="h2">PCI '+esc(c.pci!=null?c.pci:"?")+
+   ' - EARFCN '+esc(c.earfcn!=null?c.earfcn:"?")+' ('+esc(bd)+(fr?" "+esc(fr.dl)+"/"+esc(fr.ul)+" MHz":"")+')</div>'+
+   '<div class="kv"><div class="k">RSRP</div><div class="v">'+(c.rsrp!=null?esc(c.rsrp)+" dBm":"not decoded (SIM-less)")+'</div>'+
    '<div class="k">TAC</div><div class="v">'+esc(c.tac!=null?c.tac:"not decoded")+'</div>'+
-   '<div class="k">MIB fingerprint</div><div class="v">'+(mib.dl_bw?("dl-BW "+mib.dl_bw+" / PHICH "+mib.phich+" / schedBR "+mib.sched_br+" / partEARFCN "+mib.part_earfcn):"no MIB yet")+'</div>'+
+   '<div class="k">MIB fingerprint</div><div class="v">'+(mib.dl_bw?("dl-BW "+esc(mib.dl_bw)+" / PHICH "+esc(mib.phich)+" / schedBR "+esc(mib.sched_br)+" / partEARFCN "+esc(mib.part_earfcn)):"no MIB yet")+'</div>'+
    '<div class="k">SOURCE</div><div class="v">'+esc(c.src||"diag")+'</div></div></div>';}
  if(!html)html='<div class="quiet">NO CELLS DECODED</div>';
  $("lteCells").innerHTML=html;
@@ -1820,7 +1830,7 @@ function renderAlerts(){var w=M.watchdog||{},i;
  var ah="";
  for(i=alerts.length-1;i>=0;i--){var a=alerts[i];
   var sc=(a.sev==="HIGH")?"HIGH":((a.sev==="INFO")?"INFO":"OTHER");
-  ah+='<div class="alr sev-'+a.sev+'"><div class="at">'+esc(a.ts||"")+'</div>'+
+  ah+='<div class="alr sev-'+sc+'"><div class="at">'+esc(a.ts||"")+'</div>'+
    '<div class="ar"><span class="sevchip sev-'+sc+'chip">'+sc+'</span>'+esc(a.rule)+'</div>'+
    '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
  if(!ah)ah='<div class="quiet">NO ALERTS</div>';
@@ -1838,8 +1848,9 @@ function renderFx(){var s=M.state||{},i;
   var links="";
   var _dt=window.deckToken?window.deckToken():"";
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
-   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+t.toUpperCase()+
-    ' ('+tabs[t][0]+')</a>';}}
+   var tCount=(tabs[t]&&tabs[t][0]!=null)?tabs[t][0]:0;
+   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+esc(t.toUpperCase())+
+    ' ('+esc(tCount)+')</a>';}}
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
  $("exportsList").innerHTML=html;}
@@ -2206,7 +2217,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
    var pctB=Math.round((actB/nb)*100);
    var fTxt=cRow.first?new Date(cRow.first*1000).toISOString().slice(5,16).replace("T"," "):"--";
    var lTxt=cRow.last?new Date(cRow.last*1000).toISOString().slice(5,16).replace("T"," "):"--";
-   h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>"+cRow.n+"</b> BUCKETS <b>"+actB+"/"+nb+" ("+pctB+"%)</b> FIRST "+fTxt+" LAST "+lTxt+"</div>";
+   h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>"+esc(cRow.n)+"</b> BUCKETS <b>"+actB+"/"+nb+" ("+pctB+"%)</b> FIRST "+fTxt+" LAST "+lTxt+"</div>";
   }
   kv.innerHTML=h;}
 }).catch(function(){})}
@@ -2221,11 +2232,12 @@ function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then
  if(!rows||!rows.length){el.innerHTML='<div class="quiet">NO MANIFEST ENTRIES</div>';return;}
  var h="",i,d;
  for(i=0;i<rows.length&&i<40;i++){d=rows[i];
+  var shaStr=(d.sha==null?"":String(d.sha));
   h+='<div style="display:flex;align-items:center;padding:2px 0;border-bottom:1px solid #10151f">'+
    '<span style="flex:1;color:#98a2b6">'+esc(d.name)+'</span>'+
-   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+Math.round(d.size/1024)+'KB</span>'+
-   '<span style="width:110px;color:#8b97ad;color:var(--ink-muted)">'+d.sha.slice(0,12)+'…</span>'+
-   '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</span>'+
+   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">'+Math.round((d.size||0)/1024)+'KB</span>'+
+   '<span style="width:110px;color:#8b97ad;color:var(--ink-muted)">'+esc(shaStr.slice(0,12))+'…</span>'+
+   '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+esc(shaStr)+'">VERIFY</span>'+
    '<span class="alr-state" id="vv_'+i+'"></span></div>';}
  el.innerHTML=h;
  var vm=$("vaultMeta");if(vm)vm.textContent=rows.length+" entries · sha256 re-verify";
@@ -2273,11 +2285,17 @@ function drawSigLab(refill){
  var k0=sel.value;
  var stale=(refill||sel.options.length!==ks.length||(k0&&!window.HISTS[k0]));
  if(stale){
-  var h='<option value="">-- select contact --</option>';
+  while(sel.firstChild)sel.removeChild(sel.firstChild);
+  var opt0=document.createElement("option");
+  opt0.value="";
+  opt0.textContent="-- select contact --";
+  sel.appendChild(opt0);
   for(var i=0;i<ks.length;i++){
    var lb=(window.INS&&window.INS.contacts&&window.INS.contacts[ks[i]]&&window.INS.contacts[ks[i]].label)||ks[i].slice(2,16);
-   h+='<option value="'+ks[i]+'">'+esc(lb)+'</option>';}
-  sel.innerHTML=h;
+   var opt=document.createElement("option");
+   opt.value=ks[i];
+   opt.textContent=lb;
+   sel.appendChild(opt);}
   sel.onchange=function(){drawSigLab(false);};
   if(sel.selectedIndex<1&&ks.length)sel.selectedIndex=1;
  }
@@ -2660,7 +2678,7 @@ function palList(q){var cons=normContacts(),out=[],i;
  for(i=0;i<cons.length&&out.length<10;i++){var c=cons[i];
   var s=(c.id+" "+(c.id2||"")+" "+c.freq).toLowerCase();
   if(!q||s.indexOf(q)!==-1)
-   out.push('<div class="pr" data-k="'+(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></div>');}
+   out.push('<div class="pr" data-k="'+esc(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></div>');}
  var nc=out.length;
  for(i=0;i<PCMD.length;i++){if(!q||PCMD[i][0].toLowerCase().indexOf(q)!==-1)
    out.push('<div class="pr" data-c="'+PCMD[i][1]+'"><b>'+PCMD[i][0]+'</b></div>');}
@@ -3385,7 +3403,7 @@ function loadPres(){if(!INS){fetchINS();}
   if(d.last_ago<=120)here.push([k,d]);}
  here.sort(function(a,b){return a[1].close-b[1].close;});
  var hh="";for(i=0;i<here.length&&i<20;i++){
-  hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
+  hh+='<span class="chip hot" data-k="'+esc(here[i][0])+'">'+esc(here[i][1].label)+' '+esc(here[i][1].close)+' dBm</span>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
  keys.sort(function(a,b){return cs[a].last_ago-cs[b].last_ago;});
  A11Y.renderPresLegend();
@@ -3406,9 +3424,9 @@ function loadPres(){if(!INS){fetchINS();}
     cells+='<i class="ph-hit'+hiCls+'" title="'+esc(tip)+'" aria-label="'+esc(tip)+'" style="background:rgba(45,204,211,'+alpha.toFixed(2)+')"><b class="ph-bar" style="height:'+barPct+'%"></b><span class="ph-n">'+disp+'</span></i>';
    }}
   var tr=trMark(k2);
-  rh+='<div class="prow" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
-   '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
-   '<div class="pw">'+d2.dwell_h+'h · '+d2.slope+' dB/h</div></div>';}
+  rh+='<div class="prow" data-k="'+esc(k2)+'"><div class="pl">'+esc(d2.label)+'</div>'+
+   '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":esc(d2.last_ago)+"s")+' '+tr+'</div>'+
+   '<div class="pw">'+esc(d2.dwell_h)+'h · '+esc(d2.slope)+' dB/h</div></div>';}
  $("presGrid").innerHTML=rh;
  $("presCount").textContent=here.length+" here now · 24h rhythm →";
  $("presGrid").onclick=function(ev){var t=ev.target;
@@ -3600,8 +3618,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var h="";
   for(var i=0;i<items.length;i++){
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
+   var safeSrc=safeImageUrl(it.portrait);
    h+='<div class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
-    +'<img src="'+esc(it.portrait)+'" alt="'+esc(it.name)+'"/>'
+    +(safeSrc?'<img src="'+esc(safeSrc)+'" alt="'+esc(it.name)+'"/>':'')
     +'<div class="op-cn">'+esc(it.name)+'</div></div>';
   }
   box.innerHTML=h;
