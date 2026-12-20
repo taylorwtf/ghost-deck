@@ -1590,6 +1590,21 @@ def hist_bundle():
     return out
 
 
+def fx_heat_bundle():
+    now = time.time()
+    t0 = now - 8 * 86400
+    hours = []
+    with contextlib.closing(s2_db()) as c:
+        for hb, cnt in c.execute(
+            "SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS hb, COUNT(*) "
+            "FROM rssi_hist WHERE ts >= ? GROUP BY hb ORDER BY hb",
+            (t0,),
+        ):
+            if hb is not None:
+                hours.append([int(hb), int(cnt)])
+    return {"ts": now, "hours": hours}
+
+
 def s2_bundle():
     b = {"ts": time.time()}
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
@@ -2836,6 +2851,12 @@ class H(BaseHTTPRequestHandler):
             self.contact_api()
         elif path_only.startswith("/api/hists"):
             self.hists_api()
+        elif path_only == "/api/fx_heat":
+            try:
+                self._send(200, json.dumps(fx_heat_bundle()))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
                 self._send(200, json.dumps(field_bundle()))
