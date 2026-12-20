@@ -569,6 +569,272 @@ class TestHudKeyedReconciliation(unittest.TestCase):
 
             browser.close()
 
+    def test_timemachine_sparklines_terminal_sample_and_field_dimming(self):
+        def handle_api(route):
+            route.fulfill(status=200, content_type="application/json", body="{}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+            ctx = browser.new_context(viewport={"width": 1920, "height": 1200})
+            page = ctx.new_page()
+            page.route("**/api/**", handle_api)
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    if (window.ws) { window.ws.onclose = null; try { window.ws.close(); } catch(e) {} }
+                    window.connect = function(){};
+                    window.poll = function(){};
+                }"""
+            )
+
+            # 1. Terminal sample inclusion for n = 42 (step = 2) and n = 60 (step = 3)
+            payload = _make_payload(0, wifi_count=2, lte_count=0, alert_count=0)
+            res_term = page.evaluate(
+                """(data) => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    var skey = 'w:aa:bb:cc:dd:ee:01';
+                    function makePts(n, bodyV, lastV) {
+                        var out = [];
+                        for (var i = 0; i < n; i++) {
+                            out.push([nowS - (n - 1 - i) * 30, i === n - 1 ? lastV : bodyV]);
+                        }
+                        return out;
+                    }
+                    window.M = data.M;
+                    window.OCC = data.OCC;
+                    window.PRES = data.PRES;
+                    window.WATCH = data.WATCH;
+                    window.INS = data.INS;
+                    window.lastMsg = Date.now();
+                    window.IS_CACHED = false;
+
+                    // n = 42: step = 2 visits 0,2,...,40; index 41 must still be appended at x=59.0
+                    window.HISTS = {};
+                    window.HISTS[skey] = makePts(42, -90, -50);
+                    window.HISTS_REV++;
+                    window.render();
+                    var poly42 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg polyline');
+                    var pts42 = poly42.getAttribute('points').split(' ');
+                    var col42 = poly42.getAttribute('stroke');
+
+                    // n = 60: step = 3 visits 0,3,...,57; index 59 must still be appended at x=59.0
+                    window.HISTS = {};
+                    window.HISTS[skey] = makePts(60, -50, -95);
+                    window.HISTS_REV++;
+                    window.render();
+                    var poly60 = document.querySelector('#cb .row[data-k="' + skey + '"] svg.spkg polyline');
+                    var pts60 = poly60.getAttribute('points').split(' ');
+                    var col60 = poly60.getAttribute('stroke');
+
+                    return {
+                        last42: pts42[pts42.length - 1],
+                        col42: col42,
+                        last60: pts60[pts60.length - 1],
+                        col60: col60
+                    };
+                }""",
+                payload,
+            )
+            self.assertEqual(res_term["last42"], "59.0,4.6")
+            self.assertEqual(res_term["col42"], "#2dccd3")
+            self.assertEqual(res_term["last60"], "59.0,12.3")
+            self.assertEqual(res_term["col60"], "#8b97ad")
+
+            # 2. Time Machine replay sparkline slicing, loading fallback, flat placeholder, and tmLive() exit
+            res_tm = page.evaluate(
+                """() => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    var skey = 'w:aa:bb:cc:dd:ee:01';
+                    // Live 40m HISTS: -40m..0m at -50 dBm (#2dccd3)
+                    var livePts = [];
+                    for (var m = 40; m >= 0; m -= 2) {
+                        livePts.push([nowS - m * 60, m > 20 ? -88 : -50]);
+                    }
+                    // 24h TM_HISTS: -600m..-300m at -92 dBm (#8b97ad), -298m..-120m at -70 dBm (#009ca6), -118m..0m at -48 dBm (#2dccd3)
+                    var tmPts = [];
+                    for (var m2 = 600; m2 >= 0; m2 -= 2) {
+                        var v = m2 >= 300 ? -92 : (m2 >= 120 ? -70 : -48);
+                        tmPts.push([nowS - m2 * 60, v]);
+                    }
+                    window.HISTS = {};
+                    window.HISTS[skey] = livePts;
+                    window.TM_HISTS = null;
+                    window.TM.on = false;
+                    window.TM.t = 0;
+                    window.HISTS_REV++;
+                    window.render();
+
+                    function readSpark() {
+                        var row = document.querySelector('#cb .row[data-k="' + skey + '"]');
+                        var line = row.querySelector('svg.spkg line');
+                        var poly = row.querySelector('svg.spkg polyline');
+                        var pts = poly.getAttribute('points') || '';
+                        var parts = pts ? pts.split(' ') : [];
+                        return {
+                            flat: line.style.display !== 'none' && poly.style.display === 'none',
+                            stroke: poly.getAttribute('stroke'),
+                            points: pts,
+                            lastCoord: parts.length ? parts[parts.length - 1] : ''
+                        };
+                    }
+
+                    var liveSnap = readSpark();
+
+                    // Replay while TM_HISTS is still null (loading): falls back to HISTS sliced to TM.t (-24m -> -88 dBm)
+                    window.TM.on = true;
+                    window.TM.t = nowS - 24 * 60;
+                    window.TM_HISTS = null;
+                    window.render();
+                    var fallbackSnap = readSpark();
+
+                    // Replay while TM_HISTS is null and only 1 HISTS sample is <= TM.t (-40m): flat placeholder
+                    window.TM.t = nowS - 40 * 60;
+                    window.render();
+                    var fallbackFlatSnap = readSpark();
+
+                    // TM_HISTS loaded: scrub to -360m (-92 dBm -> #8b97ad)
+                    window.TM_HISTS = {};
+                    window.TM_HISTS[skey] = tmPts;
+                    window.TM.t = nowS - 360 * 60;
+                    window.render();
+                    var replay6h = readSpark();
+
+                    // Scrub to -180m (-70 dBm -> #009ca6)
+                    window.TM.t = nowS - 180 * 60;
+                    window.render();
+                    var replay3h = readSpark();
+
+                    // Scrub to -600m (only 1 sample <= TM.t): flat placeholder
+                    window.TM.t = nowS - 600 * 60;
+                    window.render();
+                    var replay1ptFlat = readSpark();
+
+                    // Exit replay via tmLive() (does not increment HISTS_REV): must invalidate cache & restore live sparkline
+                    var revBeforeLive = window.HISTS_REV;
+                    window.tmLive();
+                    var revAfterLive = window.HISTS_REV;
+                    var afterLive = readSpark();
+
+                    return {
+                        liveSnap: liveSnap,
+                        fallbackSnap: fallbackSnap,
+                        fallbackFlatSnap: fallbackFlatSnap,
+                        replay6h: replay6h,
+                        replay3h: replay3h,
+                        replay1ptFlat: replay1ptFlat,
+                        revBeforeLive: revBeforeLive,
+                        revAfterLive: revAfterLive,
+                        afterLive: afterLive
+                    };
+                }"""
+            )
+            self.assertFalse(res_tm["liveSnap"]["flat"])
+            self.assertEqual(res_tm["liveSnap"]["stroke"], "#2dccd3")
+            self.assertFalse(res_tm["fallbackSnap"]["flat"])
+            self.assertEqual(res_tm["fallbackSnap"]["stroke"], "#8b97ad")
+            self.assertTrue(res_tm["fallbackFlatSnap"]["flat"])
+            self.assertFalse(res_tm["replay6h"]["flat"])
+            self.assertEqual(res_tm["replay6h"]["stroke"], "#8b97ad")
+            self.assertTrue(res_tm["replay6h"]["lastCoord"].startswith("59.0,"))
+            self.assertFalse(res_tm["replay3h"]["flat"])
+            self.assertEqual(res_tm["replay3h"]["stroke"], "#009ca6")
+            self.assertNotEqual(res_tm["replay3h"]["points"], res_tm["replay6h"]["points"])
+            self.assertTrue(res_tm["replay1ptFlat"]["flat"])
+            self.assertEqual(res_tm["revBeforeLive"], res_tm["revAfterLive"])
+            self.assertFalse(res_tm["afterLive"]["flat"])
+            self.assertEqual(res_tm["afterLive"]["stroke"], "#2dccd3")
+            self.assertEqual(res_tm["afterLive"]["points"], res_tm["liveSnap"]["points"])
+
+            # 3. Spectrum Field future-region dimming in fieldLoop
+            res_field = page.evaluate(
+                """() => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    window.VIEW = 'field';
+                    window.F = {
+                        t0: nowS - 1440 * 60,
+                        t1: nowS,
+                        mins: 1440,
+                        keys: [{k: 'w:aa:bb:cc:dd:ee:01', kind: 'wifi', mhz: 2437, label: 'AP1', row: 'S'.repeat(1440)}],
+                        evts: [],
+                        watch: []
+                    };
+                    var c = document.getElementById('field');
+                    window.FW = 800;
+                    window.FH = 400;
+                    c.width = 800;
+                    c.height = 400;
+                    window.buildField();
+                    var origRaf = window.requestAnimationFrame;
+                    window.requestAnimationFrame = function() { return 0; };
+
+                    var ctx = c.getContext('2d');
+                    var rects = [];
+                    var origFillRect = ctx.fillRect;
+                    ctx.fillRect = function(x, y, w, h) {
+                        rects.push({fillStyle: this.fillStyle, x: x, y: y, w: w, h: h});
+                        return origFillRect.call(this, x, y, w, h);
+                    };
+
+                    // Replay at -12H (midpoint of canvas): dim must cover 0..ty-2 (future above cursor)
+                    window.TM.on = true;
+                    window.TM.t = nowS - 720 * 60;
+                    rects = [];
+                    window.fieldLoop();
+                    var midTy = window.fY(Math.max(0, Math.min(window.F.mins, window.F.mins - (window.F.t1 - window.TM.t) / 60)));
+                    var midRects = rects.slice();
+
+                    // Replay near NOW where 0 <= ty < 2: dim height must clamp to 0 (non-negative)
+                    window.TM.t = nowS - 60;
+                    rects = [];
+                    window.fieldLoop();
+                    var nearNowTy = window.fY(Math.max(0, Math.min(window.F.mins, window.F.mins - (window.F.t1 - window.TM.t) / 60)));
+                    var nearNowRects = rects.slice();
+
+                    // Live mode: no dim rect drawn
+                    window.TM.on = false;
+                    rects = [];
+                    window.fieldLoop();
+                    var liveRects = rects.slice();
+
+                    ctx.fillRect = origFillRect;
+                    window.requestAnimationFrame = origRaf;
+                    return {
+                        midTy: midTy,
+                        midRects: midRects,
+                        nearNowTy: nearNowTy,
+                        nearNowRects: nearNowRects,
+                        liveRects: liveRects
+                    };
+                }"""
+            )
+            dim_mid = [r for r in res_field["midRects"] if "0.72" in r["fillStyle"]]
+            cursor_mid = [r for r in res_field["midRects"] if "0.9" in r["fillStyle"]]
+            self.assertEqual(len(dim_mid), 1)
+            self.assertEqual(len(cursor_mid), 1)
+            self.assertEqual(dim_mid[0]["x"], 0)
+            self.assertEqual(dim_mid[0]["y"], 0)
+            self.assertEqual(dim_mid[0]["w"], 800)
+            self.assertAlmostEqual(dim_mid[0]["h"], res_field["midTy"] - 2, places=3)
+            self.assertAlmostEqual(cursor_mid[0]["y"], res_field["midTy"], places=3)
+
+            dim_near = [r for r in res_field["nearNowRects"] if "0.72" in r["fillStyle"]]
+            self.assertEqual(len(dim_near), 1)
+            self.assertLess(res_field["nearNowTy"], 2.0)
+            self.assertEqual(dim_near[0]["y"], 0)
+            self.assertEqual(dim_near[0]["h"], 0)
+
+            dim_live = [r for r in res_field["liveRects"] if "0.72" in r["fillStyle"]]
+            self.assertEqual(len(dim_live), 0)
+
+            browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
