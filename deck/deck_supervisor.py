@@ -35,7 +35,7 @@ def _parse_sntp_port(raw, default=SNTP_DEFAULT_PORT):
     return default
 
 
-def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+def _parse_positive_timeout(raw, default):
     if raw is None:
         return default
     try:
@@ -45,6 +45,10 @@ def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
     if math.isfinite(timeout) and timeout > 0:
         return timeout
     return default
+
+
+def _parse_sntp_timeout(raw, default=SNTP_DEFAULT_TIMEOUT):
+    return _parse_positive_timeout(raw, default=default)
 
 
 SNTP_HOST = os.environ.get("DECK_SNTP_HOST", SNTP_DEFAULT_HOST).strip()
@@ -57,6 +61,12 @@ PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 INPUT_BIN = "/system/bin/input"
+KEYCODE_SLEEP = "223"
+ANDROID_CMD_DEFAULT_TIMEOUT = 10.0
+ANDROID_CMD_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_ANDROID_CMD_TIMEOUT"),
+    default=ANDROID_CMD_DEFAULT_TIMEOUT,
+)
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
@@ -702,7 +712,7 @@ def _evaluate_battery_shedding(
         shed_state["shed_ui"] = True
         log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
         for cmd in (
-            [INPUT_BIN, "keyevent", "26"],
+            [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
             [AM_BIN, "force-stop", KIOSK_PKG],
         ):
             try:
@@ -711,8 +721,9 @@ def _evaluate_battery_shedding(
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
+                    timeout=ANDROID_CMD_TIMEOUT,
                 )
-            except OSError as exc:
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
@@ -867,8 +878,9 @@ def run_cycle(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                timeout=ANDROID_CMD_TIMEOUT,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
         else:
             _clear_refusal("kiosk", state)
