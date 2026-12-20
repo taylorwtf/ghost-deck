@@ -2171,7 +2171,8 @@ class H(BaseHTTPRequestHandler):
     def _ws(self):
         if not self._check_origin_and_host():
             return
-        if not self._require_auth(allow_query_token=True):
+        ws_token = self._require_auth(allow_query_token=True)
+        if not ws_token:
             return
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
@@ -2186,6 +2187,13 @@ class H(BaseHTTPRequestHandler):
         last_hash = None
         last_sent_at = 0.0
         while True:
+            if not verify_auth_token(ws_token):
+                try:
+                    sock.sendall(b"\x88\x02" + (4401).to_bytes(2, "big"))
+                except Exception:
+                    pass
+                self.close_connection = True
+                return
             now_mono = time.monotonic()
             msg = None
             try:
