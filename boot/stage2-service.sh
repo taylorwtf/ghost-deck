@@ -144,8 +144,13 @@ rotate_log() {
 
   _acquired=0
   _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  case "$_start_ts" in
+    ''|*[!0-9]*) _start_ts=0 ;;
+  esac
   _deadline=$((_start_ts + _wait_secs))
   _attempt=0
+  _polls=0
+  _max_polls=$((_wait_secs * 20 + 1))
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
@@ -153,7 +158,10 @@ rotate_log() {
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
       _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+      case "$_now_ts" in
+        ''|*[!0-9]*) _now_ts=0 ;;
+      esac
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -163,7 +171,10 @@ rotate_log() {
     fi
 
     _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    case "$_now_ts" in
+      ''|*[!0-9]*) _now_ts=0 ;;
+    esac
+    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -172,7 +183,11 @@ rotate_log() {
       fi
     fi
 
-    if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+    _polls=$((_polls + 1))
+    if [ "$_wait_secs" -eq 0 ] || [ "$_polls" -ge "$_max_polls" ]; then
+      return 0
+    fi
+    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
       return 0
     fi
     sleep 0.05 2>/dev/null || sleep 1
@@ -182,29 +197,52 @@ rotate_log() {
     return 0
   fi
 
+  _rot_rc=0
   if [ ! -L "$_log" ] && [ -f "$_log" ]; then
     _size=$(get_size "$_log") || _size=0
     if [ "$_size" -ge "$_max_bytes" ]; then
+      _rot_ok=1
       if [ "$_max_backups" -gt 0 ]; then
-        rm -f "${_log}.${_max_backups}" 2>/dev/null
-        _i=$((_max_backups - 1))
-        while [ "$_i" -ge 1 ]; do
-          _next=$((_i + 1))
-          if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-            mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+        if [ -L "${_log}.1" ]; then
+          _rot_ok=0
+        else
+          _tmp="${_log}.1.tmp.$$"
+          if [ -L "$_tmp" ]; then
+            _rot_ok=0
+          else
+            rm -f "$_tmp" 2>/dev/null || true
+            if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+              rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+              _i=$((_max_backups - 1))
+              while [ "$_i" -ge 1 ]; do
+                _next=$((_i + 1))
+                if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                  mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                fi
+                _i=$((_i - 1))
+              done
+              if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              _rot_ok=0
+            fi
           fi
-          _i=$((_i - 1))
-        done
-        rm -f "${_log}.1" 2>/dev/null
-        cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+        fi
       fi
-      : > "${_log}" 2>/dev/null || true
+      if [ "$_rot_ok" -eq 1 ]; then
+        : > "${_log}" 2>/dev/null || true
+      else
+        _rot_rc=1
+      fi
     fi
   fi
 
   rm -f "$_lock_dir/owner" 2>/dev/null || true
   rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-  return 0
+  return "$_rot_rc"
 }
 
 stage2_log() {
@@ -538,9 +576,27 @@ stage2_main() {
     TRUST_ERR="wifi sockets source $WIFI_SOCKETS_SRC is a symlink"
   fi
 
-  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
-    _s2_ch_trusted=0
-    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  if [ "$_s2_ch_trusted" -eq 1 ]; then
+    if [ -L "$WIFI_SOCKETS_DST" ]; then
+      _s2_ch_trusted=0
+      TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+    else
+      case "$WIFI_SOCKETS_DST" in
+        "$CH"/*)
+          _s2_cur=$(dirname "$WIFI_SOCKETS_DST")
+          while [ "$_s2_cur" != "$CH" ] && [ "$_s2_cur" != "/" ] && [ "$_s2_cur" != "." ]; do
+            if [ -L "$_s2_cur" ]; then
+              _s2_ch_trusted=0
+              TRUST_ERR="wifi sockets target parent $_s2_cur is a symlink"
+              break
+            fi
+            _s2_next=$(dirname "$_s2_cur")
+            [ "$_s2_next" != "$_s2_cur" ] || break
+            _s2_cur="$_s2_next"
+          done
+          ;;
+      esac
+    fi
   fi
 
   if [ "$_s2_ch_trusted" -ne 1 ]; then

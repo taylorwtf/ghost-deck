@@ -316,6 +316,48 @@ def _release_rotate_lock(lock_dir):
         shutil.rmtree(lock_dir, ignore_errors=True)
 
 
+def _copy_file_nofollow_0600(src_path, dst_path):
+    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW; clean up dst_path on error."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(src_path, os.O_RDONLY | nofollow)
+    dst_fd = -1
+    try:
+        dst_fd = os.open(
+            dst_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+            0o600,
+        )
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                n = os.write(dst_fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write copying %s to %s" % (src_path, dst_path))
+                written += n
+        os.fchmod(dst_fd, 0o600)
+    except OSError:
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = -1
+        try:
+            if not os.path.islink(dst_path) and os.path.lexists(dst_path):
+                os.unlink(dst_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        os.close(src_fd)
+
+
 def rotate_log(
     log_path=None,
     max_bytes=None,
@@ -359,24 +401,39 @@ def rotate_log(
             return False
 
         if backups > 0:
-            oldest = "%s.%d" % (path, backups)
-            if os.path.lexists(oldest):
-                os.unlink(oldest)
-            for i in range(backups - 1, 0, -1):
-                src = "%s.%d" % (path, i)
-                dst = "%s.%d" % (path, i + 1)
-                if os.path.isfile(src) and not os.path.islink(src):
-                    if os.path.lexists(dst):
-                        os.unlink(dst)
-                    os.replace(src, dst)
             first = "%s.1" % path
-            if os.path.lexists(first):
-                os.unlink(first)
-            shutil.copyfile(path, first)
+            if os.path.islink(first):
+                return False
+
+            tmp_path = "%s.1.tmp.%d.%d" % (path, os.getpid(), time.monotonic_ns())
             try:
-                os.chmod(first, 0o600)
+                _copy_file_nofollow_0600(path, tmp_path)
             except OSError:
-                pass
+                return False
+
+            try:
+                if os.path.islink(first):
+                    os.unlink(tmp_path)
+                    return False
+
+                oldest = "%s.%d" % (path, backups)
+                if os.path.lexists(oldest) and not os.path.islink(oldest):
+                    os.unlink(oldest)
+                for i in range(backups - 1, 0, -1):
+                    src = "%s.%d" % (path, i)
+                    dst = "%s.%d" % (path, i + 1)
+                    if os.path.isfile(src) and not os.path.islink(src):
+                        if os.path.islink(dst):
+                            continue
+                        os.replace(src, dst)
+                os.replace(tmp_path, first)
+            except OSError:
+                try:
+                    if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                return False
 
         os.truncate(path, 0)
         return True
