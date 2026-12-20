@@ -236,6 +236,10 @@ class ModemCtrlProbe:
                             "protocol": "SKIPPED",
                             "status": STANDBY_NODE_BUSY,
                             "holders": holders,
+                            "contention_reason": node.get("contention_reason"),
+                            "visibility_warnings": list(
+                                node.get("visibility_warnings", [])  # type: ignore[arg-type]
+                            ),
                             "raw_excerpts": {},
                             "parsed_telemetry": {"verified": False},
                             "client_ids_released": [],

@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -214,6 +215,23 @@ class TestModemCtrlProbe(unittest.TestCase):
             fh.write(b"\0".join(arg.encode("utf-8") for arg in cmdline) + b"\0")
         for idx, target in enumerate(fd_targets, start=3):
             os.symlink(target, os.path.join(fd_dir, str(idx)))
+
+    def _write_fake_proc_net_unix(self, entries: list) -> str:
+        """Write a Linux /proc/net/unix table into ``self.proc_root/net/unix``.
+
+        Each item in ``entries`` is ``(inode, path)``.
+        """
+        net_dir = os.path.join(self.proc_root, "net")
+        os.makedirs(net_dir, exist_ok=True)
+        unix_path = os.path.join(net_dir, "unix")
+        lines = ["Num       RefCount Protocol Flags    Type St Inode Path\n"]
+        for inode, path in entries:
+            lines.append(
+                f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode:>6d} {path}\n"
+            )
+        with open(unix_path, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+        return unix_path
 
     def _base_config(self, **overrides) -> probe.ProbeConfig:
         kwargs = dict(
@@ -517,6 +535,7 @@ class TestModemCtrlProbe(unittest.TestCase):
     # 7. End-to-end QMI probe over AF_UNIX socket + CID release guarantee
     def test_qmi_unix_socket_end_to_end_and_cid_release_on_success_and_timeout(self):
         sock_path = os.path.join(self.qmux_dir, "qmux_client_socket")
+        self._write_fake_proc_net_unix([])
         srv_thread, stop_flag, state = _start_mock_qmux_server(
             sock_path, send_unsolicited_indication=True
         )
@@ -607,6 +626,241 @@ class TestModemCtrlProbe(unittest.TestCase):
             )
         self.assertEqual(qmi_denied["status"], pkg.STANDBY_PERMISSION_DENIED)
         self.assertFalse(qmi_denied["parsed_telemetry"]["verified"])
+
+    # 9. Real bound Linux AF_UNIX socket holder detection via /proc/net/unix
+    def test_real_bound_af_unix_socket_holder_detection_and_stage2_skip(self):
+        if not os.path.isfile("/proc/net/unix"):
+            self.skipTest("/proc/net/unix is not available on this platform")
+
+        sock_path = os.path.join(self.qmux_dir, "live_bound_qmux_sock")
+        child_script = (
+            "import socket, sys\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.bind(sys.argv[1])\n"
+            "s.listen(1)\n"
+            "print('READY', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_script, sock_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = proc.stdout.readline().strip() if proc.stdout else ""
+            self.assertEqual(ready, "READY")
+
+            holders_by_path = inventory.find_node_holders([sock_path], proc_root="/proc")
+            holders = holders_by_path[sock_path]
+            self.assertTrue(holders, "Expected find_node_holders to resolve bound AF_UNIX owner")
+            holder_pids = [int(h["pid"]) for h in holders]
+            self.assertIn(proc.pid, holder_pids)
+            matched = [h for h in holders if int(h["pid"]) == proc.pid][0]
+            self.assertTrue(matched["comm"])
+            self.assertIn(sock_path, matched["cmdline"])
+
+            # Stage 2 against real /proc must skip the live bound socket with zero connect() calls.
+            cfg = self._base_config(proc_root="/proc")
+            with mock.patch.object(
+                socket.socket,
+                "connect",
+                side_effect=AssertionError("Stage 2 must not connect to held Unix socket"),
+            ):
+                runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+                code, report = runner.run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(len(report["stage2_results"]), 1)
+            res = report["stage2_results"][0]
+            self.assertEqual(res["path"], sock_path)
+            self.assertEqual(res["status"], pkg.STANDBY_NODE_BUSY)
+            self.assertIn(proc.pid, [int(h["pid"]) for h in res["holders"]])
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3.0)
+
+    # 10. Fake /proc/net/unix with socket:[<inode>] symlinks for qmuxd & rild (including realpath)
+    def test_fake_proc_net_unix_socket_inode_resolution_for_qmuxd_and_rild(self):
+        real_sock_dir = os.path.join(self.tmpdir, "real_sockets")
+        os.makedirs(real_sock_dir, exist_ok=True)
+        qmux_sock = os.path.join(self.qmux_dir, "qmux_rild_socket")
+        real_target_sock = os.path.join(real_sock_dir, "qmux_client_real")
+        symlink_sock = os.path.join(self.qmux_dir, "qmux_client_link")
+
+        s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s1.bind(qmux_sock)
+            s2.bind(real_target_sock)
+            os.symlink(real_target_sock, symlink_sock)
+
+            self._write_fake_proc_net_unix(
+                [
+                    (19775, qmux_sock),
+                    (19776, real_target_sock),
+                ]
+            )
+            self._add_fake_proc(3001, "qmuxd", ["/vendor/bin/qmuxd"], ["socket:[19775]"])
+            self._add_fake_proc(3002, "rild", ["/vendor/bin/hw/rild"], ["socket:[19776]"])
+
+            cfg = self._base_config()
+            # Stage 1 must perform zero os.open calls while resolving socket:[<inode>] holders.
+            with mock.patch(
+                "os.open", side_effect=AssertionError("Stage 1 must never call os.open")
+            ):
+                stage1_code, stage1_report = probe.ModemCtrlProbe(cfg, env={}).run()
+
+            self.assertEqual(stage1_code, 0)
+            self.assertEqual(stage1_report["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+            inv_by_path = {entry["path"]: entry for entry in stage1_report["inventory"]}
+            self.assertTrue(inv_by_path[qmux_sock]["busy"])
+            self.assertEqual(inv_by_path[qmux_sock]["socket_inodes"], [19775])
+            self.assertEqual(inv_by_path[qmux_sock]["holders"][0]["comm"], "qmuxd")
+            self.assertTrue(inv_by_path[qmux_sock]["holders"][0]["protected"])
+            self.assertEqual(inv_by_path[qmux_sock]["holders"][0]["matched_protected"], "qmuxd")
+
+            self.assertTrue(inv_by_path[symlink_sock]["busy"])
+            self.assertEqual(inv_by_path[symlink_sock]["socket_inodes"], [19776])
+            self.assertEqual(inv_by_path[symlink_sock]["holders"][0]["comm"], "rild")
+            self.assertTrue(inv_by_path[symlink_sock]["holders"][0]["protected"])
+            self.assertEqual(inv_by_path[symlink_sock]["holders"][0]["matched_protected"], "rild")
+
+            # Stage 2 must skip both sockets with STANDBY_NODE_BUSY and zero connect() calls.
+            with mock.patch.object(
+                socket.socket,
+                "connect",
+                side_effect=AssertionError("Stage 2 must not connect to qmuxd/rild sockets"),
+            ):
+                code, report = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"}).run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(len(report["stage2_results"]), 2)
+            for res in report["stage2_results"]:
+                self.assertEqual(res["status"], pkg.STANDBY_NODE_BUSY)
+                self.assertTrue(res["holders"])
+                self.assertTrue(res["holders"][0]["protected"])
+        finally:
+            s1.close()
+            s2.close()
+
+    # 11. Fail-closed gating when /proc/net/unix is missing or unreadable
+    def test_fail_closed_when_proc_net_unix_missing_or_unreadable(self):
+        sock_path = os.path.join(self.qmux_dir, "qmux_unverifiable_socket")
+        smd7 = os.path.join(self.dev_dir, "smd7")
+        with open(smd7, "wb") as fh:
+            fh.write(b"")
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sock_path)
+            cfg = self._base_config()
+
+            # Case A: <proc_root>/net/unix is missing.
+            with mock.patch.object(
+                socket.socket,
+                "connect",
+                side_effect=AssertionError("Stage 2 must fail closed without connect()"),
+            ):
+                code, report = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"}).run()
+
+            self.assertEqual(code, 0)
+            inv_by_path = {entry["path"]: entry for entry in report["inventory"]}
+            self.assertTrue(inv_by_path[sock_path]["busy"])
+            self.assertEqual(inv_by_path[sock_path]["holders"], [])
+            self.assertIn("proc_net_unix_unreadable", str(inv_by_path[sock_path]["contention_reason"]))
+            self.assertTrue(inv_by_path[sock_path]["visibility_warnings"])
+            # Non-socket character/serial node must NOT be falsely marked busy.
+            self.assertFalse(inv_by_path[smd7]["busy"])
+
+            res_by_path = {r["path"]: r for r in report["stage2_results"]}
+            self.assertEqual(res_by_path[sock_path]["status"], pkg.STANDBY_NODE_BUSY)
+            self.assertEqual(res_by_path[sock_path]["holders"], [])
+
+            # Case B: <proc_root>/net/unix exists but is unreadable (0o000).
+            unix_path = self._write_fake_proc_net_unix([(20001, sock_path)])
+            os.chmod(unix_path, 0o000)
+            try:
+                with mock.patch.object(
+                    socket.socket,
+                    "connect",
+                    side_effect=AssertionError("Stage 2 must fail closed when /proc/net/unix is unreadable"),
+                ):
+                    code2, report2 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"}).run()
+            finally:
+                os.chmod(unix_path, 0o600)
+
+            self.assertEqual(code2, 0)
+            inv2 = {entry["path"]: entry for entry in report2["inventory"]}
+            self.assertTrue(inv2[sock_path]["busy"])
+            self.assertEqual(inv2[sock_path]["holders"], [])
+            self.assertIn("proc_net_unix_unreadable", str(inv2[sock_path]["contention_reason"]))
+            res2 = {r["path"]: r for r in report2["stage2_results"]}
+            self.assertEqual(res2[sock_path]["status"], pkg.STANDBY_NODE_BUSY)
+        finally:
+            srv.close()
+
+    # 12. Fail-closed gating for unresolved active socket inode (hidepid) and /proc/<pid>/fd denials
+    def test_fail_closed_on_unresolved_socket_inode_and_proc_fd_permission_denied(self):
+        sock_path = os.path.join(self.qmux_dir, "qmux_hidden_owner_socket")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sock_path)
+            cfg = self._base_config()
+
+            # Case A: Active socket inode in /proc/net/unix, but no PID owns it (hidepid).
+            self._write_fake_proc_net_unix([(24680, sock_path)])
+            with mock.patch.object(
+                socket.socket,
+                "connect",
+                side_effect=AssertionError("Stage 2 must fail closed on unresolved active inode"),
+            ):
+                code, report = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"}).run()
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+            inv = report["inventory"][0]
+            self.assertTrue(inv["busy"])
+            self.assertEqual(inv["holders"], [])
+            self.assertEqual(inv["socket_inodes"], [24680])
+            self.assertIn("unix_socket_inode_owner_unresolved", str(inv["contention_reason"]))
+            self.assertEqual(report["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+
+            # Case B: Readable /proc/net/unix (no active inode listed), but /proc/<pid>/fd raises PermissionError.
+            self._write_fake_proc_net_unix([])
+            hidden_fd_dir = os.path.join(self.proc_root, "9999", "fd")
+            os.makedirs(hidden_fd_dir, exist_ok=True)
+            os.chmod(hidden_fd_dir, 0o000)
+            try:
+                with mock.patch.object(
+                    socket.socket,
+                    "connect",
+                    side_effect=AssertionError("Stage 2 must fail closed on /proc/<pid>/fd denial"),
+                ):
+                    code2, report2 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"}).run()
+            finally:
+                os.chmod(hidden_fd_dir, 0o700)
+
+            self.assertEqual(code2, 0)
+            self.assertEqual(report2["status"], pkg.STANDBY_NODE_BUSY)
+            inv2 = report2["inventory"][0]
+            self.assertTrue(inv2["busy"])
+            self.assertEqual(inv2["holders"], [])
+            self.assertIn("proc_fd_permission_denied", str(inv2["contention_reason"]))
+            self.assertEqual(report2["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":
