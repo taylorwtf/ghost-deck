@@ -5,7 +5,7 @@ from struct import pack, unpack, unpack_from, calcsize
 from logging import debug, info, warning, error
 from threading import Condition, Lock
 from traceback import format_exc
-from time import sleep, time
+from time import monotonic, sleep, time
 from subprocess import run
 from shutil import which
 from struct import pack
@@ -26,6 +26,37 @@ LOG_CONFIG_DISABLE_OP = 0
 MSG_EXT_SUBCMD_SET_ALL_RT_MASKS = 5
 MSG_LVL_NONE = 0
 
+OPCODE_ERRORS = (
+    DIAG_BAD_CMD_F,
+    DIAG_BAD_PARM_F,
+    DIAG_BAD_LEN_F,
+    DIAG_BAD_MODE_F,
+    DIAG_BAD_SPC_MODE_F,
+    DIAG_BAD_SEC_MODE_F,
+    DIAG_BAD_TRANS_F,
+)
+
+DIAG_MESSAGE_OPCODES = (
+    DIAG_MSG_F,
+    DIAG_EXT_MSG_F,
+    DIAG_EXT_MSG_TERSE_F,
+    DIAG_QSR_EXT_MSG_TERSE_F,
+    DIAG_QSR4_EXT_MSG_TERSE_F,
+    DIAG_MSG_SMALL_F,
+)
+
+DIAG_ASYNC_EVENT_OPCODES = (
+    DIAG_EVENT_REPORT_F,
+    DIAG_TRACE_EVENT_REPORT_F,
+    DIAG_QSH_TRACE_PAYLOAD_F,
+)
+
+DIAG_LOG_OUTER_HEADER_SIZE = calcsize('<BH')
+DIAG_LOG_INNER_HEADER_SIZE = calcsize('<HHQ')
+DIAG_LOG_MIN_PAYLOAD_SIZE = (
+    DIAG_LOG_OUTER_HEADER_SIZE + DIAG_LOG_INNER_HEADER_SIZE
+)
+
 """
     With QCSuper, one or more modules can read/write to a Diag device or
     read from dump files. They do so through exactly one input (USB modem,
@@ -37,6 +68,8 @@ MSG_LVL_NONE = 0
 
 
 class BaseInput:
+    MAX_MULTI_RADIO_DEPTH = 4
+
     def __init__(self):
 
         self.modules = []  # Instances for running modules
@@ -53,6 +86,7 @@ class BaseInput:
         self.event_diag_response_received = Condition()
 
         self.raw_diag_response = None
+        self._pending_req_opcode = None
 
         self.DIAG_TIMEOUT = 5
         self.DIAG_MAX_RETRANSMITS = 3
@@ -430,45 +464,48 @@ class BaseInput:
 
         with self.input_send_lock:
             with self.event_diag_response_received:
-                for nb_tries in range(self.DIAG_MAX_RETRANSMITS + 1):
-                    self.send_request(
-                        req_opcode, req_payload
-                    )  # Dispatched to the underlying input
+                self.raw_diag_response = None
+                self._pending_req_opcode = req_opcode
+                try:
+                    response_received = False
+                    for nb_tries in range(self.DIAG_MAX_RETRANSMITS + 1):
+                        self.send_request(
+                            req_opcode, req_payload
+                        )  # Dispatched to the underlying input
 
-                    OPCODE_ERRORS = [
-                        DIAG_BAD_CMD_F,
-                        DIAG_BAD_PARM_F,
-                        DIAG_BAD_LEN_F,
-                        DIAG_BAD_MODE_F,
-                        DIAG_BAD_SPC_MODE_F,
-                        DIAG_BAD_SEC_MODE_F,
-                        DIAG_BAD_TRANS_F,
-                    ]
+                        deadline = monotonic() + self.DIAG_TIMEOUT
+                        while self.raw_diag_response is None:
+                            remaining = deadline - monotonic()
+                            if remaining <= 0:
+                                break
+                            self.event_diag_response_received.wait(remaining)
 
-                    response_received = self.event_diag_response_received.wait(
-                        self.DIAG_TIMEOUT
-                    )
+                        if self.raw_diag_response is not None:
+                            response_received = True
+                            break
 
-                    if response_received:
-                        break
-
-                if not response_received:
-                    error(
-                        'Error: Diag request %s with payload %s timed out'
-                        % (
-                            message_id_to_name.get(req_opcode, req_opcode),
-                            repr(req_payload),
+                    if not response_received:
+                        error(
+                            'Error: Diag request %s with payload %s timed out'
+                            % (
+                                message_id_to_name.get(req_opcode, req_opcode),
+                                repr(req_payload),
+                            )
                         )
-                    )
 
-                    with self.shutdown_event:
-                        self.shutdown_event.notify()
+                        with self.shutdown_event:
+                            self.shutdown_event.notify()
 
-                    exit()
+                        exit()
+
+                    raw_response = self.raw_diag_response
+                    self.raw_diag_response = None
+                finally:
+                    self._pending_req_opcode = None
 
                 resp_opcode, resp_payload = (
-                    self.raw_diag_response[0],
-                    self.raw_diag_response[1:],
+                    raw_response[0],
+                    raw_response[1:],
                 )
 
                 if resp_opcode not in [req_opcode, *OPCODE_ERRORS]:
@@ -520,6 +557,13 @@ class BaseInput:
     """
 
     def dispatch_received_diag_packet(self, unframed_diag_packet):
+        self._dispatch_received_diag_packet(unframed_diag_packet, depth=0)
+
+    def _dispatch_received_diag_packet(self, unframed_diag_packet, depth=0):
+
+        if not unframed_diag_packet:
+            warning('Ignoring empty Diag packet')
+            return
 
         opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
 
@@ -528,14 +572,21 @@ class BaseInput:
             # saved using the DLF format, generated by QXDM, only the inner
             # header is saved.
 
+            if len(payload) < DIAG_LOG_MIN_PAYLOAD_SIZE:
+                warning(
+                    'Ignoring truncated DIAG_LOG_F packet (payload length %d < %d)'
+                    % (len(payload), DIAG_LOG_MIN_PAYLOAD_SIZE)
+                )
+                return
+
             (pending_msgs, log_outer_length), inner_log_packet = (
                 unpack_from('<BH', payload),
-                payload[calcsize('<BH') :],
+                payload[DIAG_LOG_OUTER_HEADER_SIZE:],
             )
 
             (log_inner_length, log_type, log_time), log_payload = (
                 unpack_from('<HHQ', inner_log_packet),
-                inner_log_packet[calcsize('<HHQ') :],
+                inner_log_packet[DIAG_LOG_INNER_HEADER_SIZE:],
             )
 
             # Call the function that will dispatch the log packet, along with
@@ -549,44 +600,88 @@ class BaseInput:
             self.dispatch_diag_log(
                 log_type,  # 16-bit log code
                 log_payload,  # Inner log payload
-                inner_log_packet[: calcsize('<HHQ')],  # Inner log header
+                inner_log_packet[:DIAG_LOG_INNER_HEADER_SIZE],  # Inner log header
                 time(),  # Timestamp
             )
 
         elif opcode == DIAG_MULTI_RADIO_CMD_F:
             # See https://github.com/fgsect/scat/blob/f1538b3/parsers/qualcomm/qualcommparser.py#L331
 
-            self.dispatch_received_diag_packet(payload[7:])
+            if depth >= self.MAX_MULTI_RADIO_DEPTH:
+                warning(
+                    'Ignoring deeply nested DIAG_MULTI_RADIO_CMD_F packet (depth %d)'
+                    % depth
+                )
+                return
 
-        elif opcode in (
-            DIAG_MSG_F,
-            DIAG_EXT_MSG_F,
-            DIAG_EXT_MSG_TERSE_F,
-            DIAG_QSR_EXT_MSG_TERSE_F,
-            DIAG_QSR4_EXT_MSG_TERSE_F,
-        ):  # This is a "message" string
+            if len(payload) <= 7:
+                warning(
+                    'Ignoring truncated DIAG_MULTI_RADIO_CMD_F packet (payload length %d <= 7)'
+                    % len(payload)
+                )
+                return
+
+            self._dispatch_received_diag_packet(payload[7:], depth + 1)
+
+        elif opcode in DIAG_MESSAGE_OPCODES:  # This is a "message" string
             self.dispatch_diag_message(opcode, payload)
+
+        elif opcode in DIAG_ASYNC_EVENT_OPCODES:  # Asynchronous modem event
+            debug(
+                '[<] Ignoring asynchronous event %s of length %d'
+                % (
+                    message_id_to_name.get(opcode, opcode),
+                    len(payload),
+                )
+            )
 
         else:  # This is a "response"
             self.dispatch_diag_response(unframed_diag_packet)
 
     def dispatch_diag_response(self, unframed_diag_packet):
 
+        if not unframed_diag_packet:
+            warning('Ignoring empty Diag response packet')
+            return
+
         opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
 
-        debug(
-            '[<] Received response %s of length %d: %s'
-            % (
-                message_id_to_name.get(opcode, opcode),
-                len(payload),
-                repr(payload),
-            )
-        )
-
         with self.event_diag_response_received:
+            pending_opcode = self._pending_req_opcode
+
+            if pending_opcode is None:
+                warning(
+                    'Ignoring unsolicited Diag packet %s of length %d (no pending request)'
+                    % (
+                        message_id_to_name.get(opcode, opcode),
+                        len(payload),
+                    )
+                )
+                return
+
+            if opcode != pending_opcode and opcode not in OPCODE_ERRORS:
+                warning(
+                    'Ignoring mismatched Diag packet %s of length %d while awaiting %s'
+                    % (
+                        message_id_to_name.get(opcode, opcode),
+                        len(payload),
+                        message_id_to_name.get(pending_opcode, pending_opcode),
+                    )
+                )
+                return
+
+            debug(
+                '[<] Received response %s of length %d: %s'
+                % (
+                    message_id_to_name.get(opcode, opcode),
+                    len(payload),
+                    repr(payload),
+                )
+            )
+
             self.raw_diag_response = unframed_diag_packet
 
-            self.event_diag_response_received.notifyAll()
+            self.event_diag_response_received.notify_all()
 
     def dispatch_diag_log(self, log_type, log_payload, log_header, timestamp):
 

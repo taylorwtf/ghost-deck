@@ -466,7 +466,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             bytes([packet_type]) + packet_payload
         )
 
-        self.socket.send(raw_payload)
+        self.socket.sendall(raw_payload)
 
     def get_gps_location(self):
 

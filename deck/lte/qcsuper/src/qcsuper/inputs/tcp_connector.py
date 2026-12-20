@@ -48,7 +48,7 @@ class TcpConnector(HdlcMixin, BaseInput):
             bytes([packet_type]) + packet_payload
         )
 
-        self.socket.send(raw_payload)
+        self.socket.sendall(raw_payload)
 
     def read_loop(self):
         while True:
@@ -81,10 +81,19 @@ class TcpConnector(HdlcMixin, BaseInput):
 
                     continue
 
+                except Exception as exc:
+                    warning('Ignoring malformed HDLC frame: %s' % exc)
+
+                    continue
+
                 finally:
                     self.received_first_packet = True
 
-                self.dispatch_received_diag_packet(unframed_message)
+                try:
+                    self.dispatch_received_diag_packet(unframed_message)
+
+                except Exception as exc:
+                    warning('Ignoring malformed Diag packet: %s' % exc)
 
     def __del__(self):
         sock = getattr(self, 'socket', None)
