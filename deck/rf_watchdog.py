@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, os, queue, re, sqlite3, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -40,6 +40,41 @@ def fresh(rule, key, cool=900):
     return True
 
 def now(): return time.strftime("%FT%T%z")
+
+
+_MODERN_CIPHER_TOKENS = ("WPA2", "WPA3", "RSN", "OWE", "SAE")
+_MODERN_CIPHER_PREFIXES = ("WPA2-", "WPA3-", "RSN-", "OWE-", "SAE-")
+
+
+def classify_weak_cipher(cipher):
+    """Classify a wifi.cipher value as a weak cipher ('OPEN', 'WEP', 'WPA-PSK') or None."""
+    if not isinstance(cipher, str):
+        return None
+    raw = cipher.strip()
+    if not raw or raw == "?":
+        return None
+    upper = raw.upper()
+    tokens = [t.strip() for t in re.findall(r"\[([^\]]+)\]", upper) if t.strip()]
+    if tokens:
+        if any(t == "WEP" or t.startswith("WEP-") for t in tokens):
+            return "WEP"
+        has_modern = any(
+            t in _MODERN_CIPHER_TOKENS or t.startswith(_MODERN_CIPHER_PREFIXES)
+            for t in tokens
+        )
+        has_wpa = any(t == "WPA" or t.startswith("WPA-") for t in tokens)
+        if has_modern:
+            return None
+        if has_wpa:
+            return "WPA-PSK"
+        return "OPEN"
+    if upper in ("OPEN", "NONE"):
+        return "OPEN"
+    if upper == "WEP":
+        return "WEP"
+    if upper in ("WPA", "WPA-PSK"):
+        return "WPA-PSK"
+    return None
 
 def _read_ha_token():
     try:
@@ -286,14 +321,28 @@ def run_cycle(base, alerts, dirty=False):
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
+            weak_cipher = classify_weak_cipher(cipher)
+            if weak_cipher and ssid and ssid != "<hidden>":
                 _day = int(ts // 86400)
                 _ce = base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                _ckey = bssid + "|" + weak_cipher
+                if not isinstance(_ce, dict) or _ce.get(_ckey) != _day:
+                    if not isinstance(_ce, dict):
+                        _ce = {}
+                        base["cipher_evt"] = _ce
+                    _ce[_ckey] = _day
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+                               (ts, "watchdog", "CIPHER_" + weak_cipher, f"{ssid} {bssid}"))
+                    _akey = f"OPEN_CIPHER:{bssid}:{weak_cipher}"
+                    if fresh("OPEN_CIPHER", _akey):
+                        alerts.append({
+                            "ts": now(),
+                            "sev": "INFO",
+                            "rule": "OPEN_CIPHER",
+                            "key": _akey,
+                            "data": f"{ssid} {bssid} {weak_cipher} ({cipher})",
+                        })
         cells = st.get("cells") or []
         if cells:
             for c in cells:
