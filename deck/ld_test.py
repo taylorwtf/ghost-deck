@@ -330,8 +330,9 @@ def decode_once():
                     manifest_shas[path] = sz
                 except Exception:
                     pass
+        fresh_cells = cells
         if n_parsed > 0:
-            known.update(cells)
+            known.update(fresh_cells)
         cells = known
         if phy_samples:
             samples = list(phy_samples)
@@ -374,16 +375,19 @@ def decode_once():
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
-        try:
-            tmp = CELLS_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump(list(known.values())[-200:], out_f)
-            os.replace(tmp, CELLS_F)
-        except Exception:
-            pass
+        if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
+            try:
+                tmp = CELLS_F + ".tmp"
+                with open(tmp, "w") as out_f:
+                    json.dump(list(known.values())[-200:], out_f)
+                os.replace(tmp, CELLS_F)
+            except Exception:
+                pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
+        if n_parsed > 0 and fresh_cells:
+            fresh_latest = sorted(fresh_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
+            cells_rows = [(time.time(), "ABSENT", json.dumps(fresh_latest))]
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
