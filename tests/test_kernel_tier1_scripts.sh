@@ -76,12 +76,43 @@ mkdir -p "$MOCK_BIN"
 
 cat > "$MOCK_BIN/mock_git" <<'EOF'
 #!/bin/sh
-# Returns pinned commit unless MOCK_GIT_HEAD is overridden
-printf '%s\n' "${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}"
+# Supports rev-parse, merge-base, and status --porcelain via MOCK_GIT_* env vars
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    rev-parse|merge-base|status)
+      subcmd="$arg"
+      break
+      ;;
+  esac
+done
+case "$subcmd" in
+  rev-parse)
+    printf '%s\n' "${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}"
+    ;;
+  merge-base)
+    printf '%s\n' "${MOCK_GIT_MERGE_BASE:-${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}}"
+    ;;
+  status)
+    if [ -n "${MOCK_GIT_STATUS:-}" ]; then
+      printf '%s\n' "$MOCK_GIT_STATUS"
+    fi
+    ;;
+  *)
+    printf '%s\n' "${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}"
+    ;;
+esac
 EOF
 
 cat > "$MOCK_BIN/mock_make" <<EOF
 #!/bin/sh
+# Optional argv recorder for quoting/forwarding assertions
+if [ -n "\${MOCK_MAKE_ARGV_LOG:-}" ]; then
+  printf '===CALL===\n' >> "\$MOCK_MAKE_ARGV_LOG"
+  for arg in "\$@"; do
+    printf 'ARG:%s\n' "\$arg" >> "\$MOCK_MAKE_ARGV_LOG"
+  done
+fi
 # Parse O=<dir> and target arguments
 OUT_B=""
 TARGET=""
@@ -106,10 +137,11 @@ case "\$TARGET" in
       printf 'drivers/net/wireless/prima/CORE/HDD/src/wlan_hdd_main.c:42:1: error: simulated gcc-14 wall\n' >&2
       exit "\${MOCK_MAKE_RC}"
     fi
-    mkdir -p "\$OUT_B/arch/arm64/boot/dts/qcom" "\$OUT_B/drivers/usb/serial"
+    mkdir -p "\$OUT_B/arch/arm64/boot/dts/qcom" "\$OUT_B/drivers/usb/serial" "\$OUT_B/include/config"
     cp "$VALID_IMG" "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
     cp "$VALID_DTB" "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
     printf 'ELF_KO_SYNTHETIC' > "\$OUT_B/drivers/usb/serial/ftdi_sio.ko"
+    printf '%s\n' "\${MOCK_KERNEL_RELEASE:-3.18.140-lineageos-gf21bb40e154a}" > "\$OUT_B/include/config/kernel.release"
     exit 0
     ;;
 esac
@@ -193,6 +225,176 @@ assert_eq "build_tier1 valid build exits 0" "0" "$RC"
 assert_contains "build_tier1 valid build status PASS" "$OUT" '"status":"PASS"'
 assert_contains "build_tier1 valid build lists .ko artifact" "$OUT" 'ftdi_sio.ko'
 assert_eq "build_tier1 writes build_manifest.json" "1" "$([ -f "$TMPDIR_ROOT/bout_ok/build_manifest.json" ] && echo 1 || echo 0)"
+assert_contains "build_tier1 manifest records kernel_release" "$OUT" '"kernel_release":"3.18.140-lineageos-gf21bb40e154a"'
+assert_contains "build_tier1 manifest records base_commit" "$OUT" '"base_commit":"f21bb40e154a1111222233334444555566667777"'
+assert_contains "build_tier1 manifest records git_dirty false" "$OUT" '"git_dirty":false'
+
+# Quoted multi-flag KCFLAGS and HOSTCFLAGS via --extra-make-args delivered intact to all 3 make stages
+MAKE_ARGV_LOG="$TMPDIR_ROOT/make_argv_extra.log"
+: > "$MAKE_ARGV_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG" sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_extra_args" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --extra-make-args 'KCFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=int-conversion" HOSTCFLAGS="-std=gnu11 -O2"')
+RC=$?
+assert_eq "build_tier1 quoted --extra-make-args exits 0" "0" "$RC"
+ARG_CHECK=$(python3 - "$MAKE_ARGV_LOG" <<'PYEOF'
+import sys
+from pathlib import Path
+
+calls = []
+cur = []
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    if line == "===CALL===":
+        if cur:
+            calls.append(cur)
+        cur = []
+    elif line.startswith("ARG:"):
+        cur.append(line[4:])
+if cur:
+    calls.append(cur)
+
+expected_kc = "KCFLAGS=-Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+expected_hc = "HOSTCFLAGS=-std=gnu11 -O2"
+ok = (
+    len(calls) == 3
+    and "lineageos_tbx704_defconfig" in calls[0]
+    and "olddefconfig" in calls[1]
+    and "Image.gz-dtb" in calls[2]
+    and "modules" in calls[2]
+    and all(expected_kc in c and expected_hc in c for c in calls)
+)
+print("OK" if ok else f"MISMATCH:{calls}")
+PYEOF
+)
+assert_eq "build_tier1 --extra-make-args delivered intact to defconfig, olddefconfig, and build" "OK" "$ARG_CHECK"
+
+# Repeatable --make-arg delivered intact to all 3 make stages
+MAKE_ARGV_LOG2="$TMPDIR_ROOT/make_argv_repeatable.log"
+: > "$MAKE_ARGV_LOG2"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG2" sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_make_arg" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --make-arg 'KCFLAGS=-Wno-error=incompatible-pointer-types -Wno-error=int-conversion' \
+  --make-arg 'HOSTCFLAGS=-std=gnu11 -O2')
+RC=$?
+assert_eq "build_tier1 repeatable --make-arg exits 0" "0" "$RC"
+ARG_CHECK2=$(python3 - "$MAKE_ARGV_LOG2" <<'PYEOF'
+import sys
+from pathlib import Path
+
+calls = []
+cur = []
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    if line == "===CALL===":
+        if cur:
+            calls.append(cur)
+        cur = []
+    elif line.startswith("ARG:"):
+        cur.append(line[4:])
+if cur:
+    calls.append(cur)
+
+expected_kc = "KCFLAGS=-Wno-error=incompatible-pointer-types -Wno-error=int-conversion"
+expected_hc = "HOSTCFLAGS=-std=gnu11 -O2"
+ok = (
+    len(calls) == 3
+    and all(expected_kc in c and expected_hc in c for c in calls)
+)
+print("OK" if ok else f"MISMATCH:{calls}")
+PYEOF
+)
+assert_eq "build_tier1 repeatable --make-arg delivered intact to all 3 make stages" "OK" "$ARG_CHECK2"
+
+# Unmatched quotes in --extra-make-args fail closed before running make
+MAKE_ARGV_LOG3="$TMPDIR_ROOT/make_argv_badquote.log"
+: > "$MAKE_ARGV_LOG3"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG3" sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_badquote" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --extra-make-args 'KCFLAGS="-Wno-error=int-conversion' 2>&1)
+RC=$?
+assert_eq "build_tier1 unmatched quotes fail closed" "1" "$RC"
+assert_contains "build_tier1 unmatched quotes error mentions quoting" "$OUT" "invalid --extra-make-args quoting"
+assert_eq "build_tier1 unmatched quotes do not invoke make" "" "$(cat "$MAKE_ARGV_LOG3")"
+
+# Descendant commit on top of pinned commit succeeds and records commit, base_commit, and kernel_release
+OUT=$(DECK_LAB_KERNEL_TIER1=1 \
+  MOCK_GIT_HEAD="1234abcd56789000111122223333444455556666" \
+  MOCK_GIT_MERGE_BASE="f21bb40e154a1111222233334444555566667777" \
+  MOCK_KERNEL_RELEASE="3.18.140-lineageos-g1234abcd5678" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_descendant" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make")
+RC=$?
+assert_eq "build_tier1 descendant commit exits 0" "0" "$RC"
+assert_contains "build_tier1 descendant commit records HEAD commit" "$OUT" '"commit":"1234abcd56789000111122223333444455556666"'
+assert_contains "build_tier1 descendant commit records base_commit" "$OUT" '"base_commit":"f21bb40e154a1111222233334444555566667777"'
+assert_contains "build_tier1 descendant commit records descendant kernel_release" "$OUT" '"kernel_release":"3.18.140-lineageos-g1234abcd5678"'
+
+# Dirty working tree fails closed by default and passes with --allow-dirty
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS=" M drivers/net/wireless/prima/foo.c" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dirty_fail" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+RC=$?
+assert_eq "build_tier1 dirty tree fails closed without --allow-dirty" "1" "$RC"
+assert_contains "build_tier1 dirty tree error mentions --allow-dirty" "$OUT" "--allow-dirty"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS=" M drivers/net/wireless/prima/foo.c" \
+  MOCK_KERNEL_RELEASE="3.18.140-lineageos-gf21bb40e154a-dirty" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dirty_ok" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" --allow-dirty)
+RC=$?
+assert_eq "build_tier1 dirty tree with --allow-dirty exits 0" "0" "$RC"
+assert_contains "build_tier1 --allow-dirty records git_dirty true" "$OUT" '"git_dirty":true'
+assert_contains "build_tier1 --allow-dirty records dirty kernel_release" "$OUT" '"kernel_release":"3.18.140-lineageos-gf21bb40e154a-dirty"'
+
+# Real local git repo ancestry + dirty check end-to-end
+REAL_GIT_SRC="$TMPDIR_ROOT/real_git_ksrc"
+mkdir -p "$REAL_GIT_SRC"
+git -C "$REAL_GIT_SRC" init -q
+git -C "$REAL_GIT_SRC" config user.email "test@example.com"
+git -C "$REAL_GIT_SRC" config user.name "Test"
+printf 'base\n' > "$REAL_GIT_SRC/Makefile"
+git -C "$REAL_GIT_SRC" add Makefile
+git -C "$REAL_GIT_SRC" commit -q -m "base"
+BASE_SHA=$(git -C "$REAL_GIT_SRC" rev-parse HEAD)
+BASE_PREFIX=$(printf '%s' "$BASE_SHA" | cut -c1-12)
+printf 'gcc14 fix\n' >> "$REAL_GIT_SRC/Makefile"
+git -C "$REAL_GIT_SRC" add Makefile
+git -C "$REAL_GIT_SRC" commit -q -m "gcc14 fix"
+HEAD_SHA=$(git -C "$REAL_GIT_SRC" rev-parse HEAD)
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_KERNEL_RELEASE="3.18.140-lineageos-g$(printf '%s' "$HEAD_SHA" | cut -c1-12)" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$REAL_GIT_SRC" --out-dir "$TMPDIR_ROOT/bout_realgit_clean" \
+  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make")
+RC=$?
+assert_eq "build_tier1 real git descendant commit exits 0" "0" "$RC"
+assert_contains "build_tier1 real git records base_commit" "$OUT" "\"base_commit\":\"$BASE_SHA\""
+assert_contains "build_tier1 real git records HEAD commit" "$OUT" "\"commit\":\"$HEAD_SHA\""
+assert_contains "build_tier1 real git clean records git_dirty false" "$OUT" '"git_dirty":false'
+
+printf 'uncommitted\n' >> "$REAL_GIT_SRC/Makefile"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$REAL_GIT_SRC" --out-dir "$TMPDIR_ROOT/bout_realgit_dirty" \
+  --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+RC=$?
+assert_eq "build_tier1 real git dirty tree fails closed" "1" "$RC"
+
+# Minimal hash-only mock git compatibility check
+cat > "$MOCK_BIN/mock_git_hash_only" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}"
+EOF
+chmod 755 "$MOCK_BIN/mock_git_hash_only"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_hashonly" \
+  --git-bin "$MOCK_BIN/mock_git_hash_only" --make-bin "$MOCK_BIN/mock_make" --allow-dirty)
+RC=$?
+assert_eq "build_tier1 hash-only mock_git merge-base prefix check passes" "0" "$RC"
 
 # ==============================================================================
 # 2. swap_boot_kernel.sh tests
