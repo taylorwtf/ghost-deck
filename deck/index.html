@@ -326,8 +326,9 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 #opPresets{display:flex;flex-wrap:wrap;margin-bottom:2px}
 .op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid var(--ui-border-default);border-radius:2px;color:#c2cce0;font-size:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
 .op-chip:hover{border-color:var(--ui-border-active);color:#ffffff}
-.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0}
+.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0;font-family:inherit}
 .btn.op-go:hover{background:#f57eb6;color:#05080f;color:var(--ink-on-hot-hover);border-color:#ffffff}
+.btn.op-go:disabled,.btn.op-go:disabled:hover{opacity:.55;cursor:not-allowed;background:#7a1345;border-color:#9e4e76;color:#d6dce8}
 #palI{width:100%;margin-bottom:10px}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:13px;cursor:pointer}
 .pr:hover{background:#121828}
@@ -876,7 +877,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   </div>
   <div class="dwrow" style="justify-content:space-between">
    <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
-   <span class="btn op-go" id="opGoBtn">GENERATE WITH GROK</span>
+   <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
  <div id="foot">
@@ -3624,15 +3625,19 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   .catch(function(){});
  }
 
- function loadOperators(){
+ var opGenerating=false;
+
+ function loadOperators(opts){
   fetch("/api/operator/list").then(function(r){return r.json();}).then(function(d){
    if(!d)return;
    OP_STATE.items=d.items||[];
    OP_STATE.grok_ready=!!d.grok_ready;
    if(d.active)applyOperator(d.active);
    renderRoster();
-   var gs=$("opGenStat");
-   if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+   if(!opGenerating&&!(opts&&opts.preserveStatus)){
+    var gs=$("opGenStat");
+    if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+   }
   }).catch(function(){});
  }
  loadOperators();
@@ -3668,10 +3673,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  var go=$("opGoBtn");
  if(go)go.onclick=function(){
+  if(opGenerating)return;
   var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat"),errEl=$("opPromptErr");
   var prompt=(pr&&pr.value||"").trim();
   if(!prompt){setFieldError(pr,errEl,"Operator prompt is required.");if(st)st.textContent="PROMPT REQUIRED";return;}
   clearFieldError(pr,errEl);
+  opGenerating=true;
+  go.disabled=true;
+  go.setAttribute("aria-busy","true");
   sfx("lock");
   go.textContent="SYNTHESIZING...";
   if(st)st.textContent="CALLING XAI GROK IMAGINE...";
@@ -3681,12 +3690,15 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
   })
   .then(function(res){
+   opGenerating=false;
+   go.disabled=false;
+   go.removeAttribute("aria-busy");
    go.textContent="GENERATE WITH GROK";
    var d=res.data;
    if(res.ok&&d&&d.ok&&d.active){
     clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
-    applyOperator(d.active);loadOperators();sfx("lock");toast("operator "+d.active.name+" live");
+    applyOperator(d.active);loadOperators({preserveStatus:true});sfx("lock");toast("operator "+d.active.name+" live");
    }else{
     var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));
     setFieldError(pr,errEl,msg);
@@ -3694,6 +3706,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     sfx("alert");
    }
   }).catch(function(){
+   opGenerating=false;
+   go.disabled=false;
+   go.removeAttribute("aria-busy");
    go.textContent="GENERATE WITH GROK";
    setFieldError(pr,errEl,"Network error calling operator generator.");
    if(st)st.textContent="NETWORK ERROR";

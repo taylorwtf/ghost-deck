@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time, uuid
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -402,6 +402,7 @@ _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
+_OP_GEN_LOCK = threading.Lock()
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -2664,11 +2665,12 @@ class H(BaseHTTPRequestHandler):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         ts = int(time.time())
-        fn = f'grok_{ts}.png'
+        tok = uuid.uuid4().hex[:6]
+        fn = f'grok_{ts}_{tok}.png'
         fp = os.path.join(adir, fn)
         with open(fp, 'wb') as out:
             out.write(raw)
-        active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
+        active = {'id': f'grok_{ts}_{tok}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
         _write_op_active(adir, active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
@@ -2980,11 +2982,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
         if path_only == '/api/operator/generate':
+            if not _OP_GEN_LOCK.acquire(blocking=False):
+                self._send(409, json.dumps({'ok': False, 'err': 'operator generation already in progress'}))
+                return
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
                 self._send(200, json.dumps(self._op_generate(p)))
             except Exception as e:
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            finally:
+                _OP_GEN_LOCK.release()
             return
         if path_only == '/api/ack':
             if n < 0:
