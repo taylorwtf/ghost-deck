@@ -85,18 +85,62 @@ def parse_fixes(text):
         })
     return fixes
 
-def db_insert_fix(ts, f):
+def _open_rfdb():
+    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        c.close()
+        raise
+    return c
+
+def ensure_gnss_table():
+    c = None
+    try:
+        c = _open_rfdb()
+        c.execute("BEGIN IMMEDIATE")
         c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
                   "sats INTEGER,cn0 REAL)")
-        c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                  (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
-        c.commit()
-        c.close()
+        c.execute("COMMIT")
         return True
-    except Exception:
+    except Exception as e:
+        if c is not None and c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        print("[gnss_log] db init error: %r" % e, file=sys.stderr, flush=True)
         return False
+    finally:
+        if c is not None:
+            c.close()
+
+def db_insert_fixes(rows):
+    if not rows:
+        return True
+    c = None
+    try:
+        c = _open_rfdb()
+        c.execute("BEGIN IMMEDIATE")
+        c.executemany("INSERT INTO gnss VALUES(?,?,?,?,?,?)", rows)
+        c.execute("COMMIT")
+        return True
+    except Exception as e:
+        if c is not None and c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        print("[gnss_log] db write error: %r" % e, file=sys.stderr, flush=True)
+        return False
+    finally:
+        if c is not None:
+            c.close()
+
+def db_insert_fix(ts, f):
+    return db_insert_fixes([(ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None)])
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(
@@ -137,6 +181,41 @@ def acquire_lock(lock_path=None):
     lf.flush()
     return lf
 
+def run_cycle(fh, last_fix_key, last_fix_emit, now_ts=None):
+    t0 = time.time() if now_ts is None else now_ts
+    added_fix = 0
+    added_nofix = 0
+    fixes = parse_fixes(dumpsys_location())
+    if fixes:
+        # pick the freshest entry per provider; emit on change or >=60 s keepalive
+        best = {}
+        for f in fixes:
+            p = f.get("provider") or "?"
+            best[p] = f
+        pending_fixes = []
+        for p, f in best.items():
+            key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
+                   f.get("speed_mps"), f.get("reported_time"))
+            if key != last_fix_key or t0 - last_fix_emit >= 60:
+                rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
+                       "provider": p, "reported_time": f.get("reported_time"),
+                       "lat": f.get("lat"), "lon": f.get("lon"),
+                       "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
+                       "accuracy_m": f.get("accuracy_m"),
+                       "sats": None, "cn0": None}
+                emit(fh, rec)
+                pending_fixes.append(
+                    (t0, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None)
+                )
+                last_fix_key = key
+                last_fix_emit = t0
+        if pending_fixes and db_insert_fixes(pending_fixes):
+            added_fix += len(pending_fixes)
+    else:
+        emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
+        added_nofix += 1
+    return last_fix_key, last_fix_emit, added_fix, added_nofix
+
 def main():
     try:
         lf = acquire_lock(LOCK)
@@ -148,6 +227,7 @@ def main():
         sys.exit(0)
 
     print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    ensure_gnss_table()
     fh = open_log_writer()
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
@@ -164,31 +244,11 @@ def main():
     while True:
         t0 = time.time()
         try:
-            fixes = parse_fixes(dumpsys_location())
-            if fixes:
-                # pick the freshest entry per provider; emit on change or >=60 s keepalive
-                best = {}
-                for f in fixes:
-                    p = f.get("provider") or "?"
-                    best[p] = f
-                for p, f in best.items():
-                    key = (p, f.get("lat"), f.get("lon"), f.get("alt_m"),
-                           f.get("speed_mps"), f.get("reported_time"))
-                    if key != last_fix_key or t0 - last_fix_emit >= 60:
-                        rec = {"type": "fix", "fix": 1, "src": "dumpsys_location",
-                               "provider": p, "reported_time": f.get("reported_time"),
-                               "lat": f.get("lat"), "lon": f.get("lon"),
-                               "alt_m": f.get("alt_m"), "speed_mps": f.get("speed_mps"),
-                               "accuracy_m": f.get("accuracy_m"),
-                               "sats": None, "cn0": None}
-                        emit(fh, rec)
-                        if db_insert_fix(t0, f):
-                            n_fix += 1
-                        last_fix_key = key
-                        last_fix_emit = t0
-            else:
-                emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
-                n_nofix += 1
+            last_fix_key, last_fix_emit, added_fix, added_nofix = run_cycle(
+                fh, last_fix_key, last_fix_emit, now_ts=t0
+            )
+            n_fix += added_fix
+            n_nofix += added_nofix
         except Exception as e:
             print("[gnss_log] cycle error: %r" % e, flush=True)
 

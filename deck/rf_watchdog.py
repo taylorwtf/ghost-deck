@@ -214,7 +214,7 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    db = sqlite3.connect(DB, timeout=15)
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
@@ -237,7 +237,6 @@ def run_cycle(base, alerts, dirty=False):
                         alerts.append(_d)
                     db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                (ts, "watch", "WATCHLIST_SEEN", k))
-                    db.commit()
                 new_entry = {"last": last_seen}
                 if wl.get(k) != new_entry:
                     wl[k] = new_entry
@@ -335,10 +334,8 @@ def run_cycle(base, alerts, dirty=False):
                               prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     base["mib"] = fp
                     dirty = True
         except Exception:
@@ -360,6 +357,12 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
         db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         db.close()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
