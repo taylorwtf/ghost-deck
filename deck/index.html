@@ -2072,26 +2072,49 @@ setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},60000);setT
 function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){
  var cv=$("lteC");if(!cv)return;var g=cv.getContext("2d");var W=cv.width,H=cv.height;
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
- var cells=d.cells||[];var nb=144;
+ var cells=d.cells||[];var nb=(d.bucket_count&&d.bucket_count>0)?d.bucket_count:144;
  g.font="9px Menlo,monospace";
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
   var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b></div>";return;}
  var labW=110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4),colW=Math.max(2,Math.floor((W-labW-10)/nb));
- var winS=(d.hours?d.hours*3600:86400)||1;
- var absNow=Math.max(Date.now()/1000,d.mib_ts||0);
- for(var ci0=0;ci0<cells.length;ci0++){if(cells[ci0]&&cells[ci0].last>absNow)absNow=cells[ci0].last;}
- var winStart=absNow-winS,plotX=labW+4,plotW=nb*colW;
+ var winStart,absNow,winS;
+ if(typeof d.window_start==="number"&&typeof d.window_end==="number"&&d.window_end>d.window_start){
+  winStart=d.window_start;absNow=d.window_end;winS=absNow-winStart;
+ }else{
+  winS=(d.hours?d.hours*3600:86400)||1;
+  absNow=Math.max(Date.now()/1000,d.mib_ts||0);
+  for(var ci0=0;ci0<cells.length;ci0++){if(cells[ci0]&&cells[ci0].last>absNow)absNow=cells[ci0].last;}
+  winStart=absNow-winS;
+ }
+ var plotX=labW+4,plotW=nb*colW;
  for(var ci=0;ci<cells.length;ci++){
   var y=4+ci*rowH;
   if(y+rowH>plotBottom)break;
-  g.fillStyle="#98a2b6";g.fillText("PCI "+cells[ci].pci+" E"+cells[ci].earfcn,2,y+Math.floor((rowH+6)/2));
-  var f=cells[ci].first,l=cells[ci].last;
-  var startB=Math.floor((f-winStart)/winS*nb);
-  var endB=Math.floor((l-winStart)/winS*nb);
-  if(startB<0)startB=0;if(startB>nb-1)startB=nb-1;
-  if(endB<0)endB=0;if(endB>nb-1)endB=nb-1;
+  var cell=cells[ci];
+  var pciLbl=(cell.pci==null?"?":String(cell.pci));
+  var earLbl=(cell.earfcn==null?"?":String(cell.earfcn));
+  g.fillStyle="#98a2b6";g.fillText("PCI "+pciLbl+" E"+earLbl,2,y+Math.floor((rowH+6)/2));
   g.fillStyle= ci===0 ? "#2dccd3" : "#009CA6";
-  g.fillRect(plotX+Math.min(startB,endB)*colW,y+2,Math.max(colW,Math.abs(endB-startB)*colW),barH);
+  if(Array.isArray(cell.bucket_runs)){
+   for(var ri=0;ri<cell.bucket_runs.length;ri++){
+    var run=cell.bucket_runs[ri];
+    if(!run||run.length<2)continue;
+    var rb0=run[0],rb1=run[1];
+    if(rb0<0)rb0=0;if(rb0>nb-1)rb0=nb-1;
+    if(rb1<0)rb1=0;if(rb1>nb-1)rb1=nb-1;
+    if(rb1<rb0){var tmp=rb0;rb0=rb1;rb1=tmp;}
+    g.fillRect(plotX+rb0*colW,y+2,(rb1-rb0+1)*colW,barH);
+   }
+  }else if(cell.first!=null){
+   var fb=Math.floor((cell.first-winStart)/winS*nb);
+   if(fb<0)fb=0;if(fb>nb-1)fb=nb-1;
+   g.fillRect(plotX+fb*colW,y+2,colW,barH);
+   if(cell.last!=null&&cell.last!==cell.first){
+    var lb=Math.floor((cell.last-winStart)/winS*nb);
+    if(lb<0)lb=0;if(lb>nb-1)lb=nb-1;
+    g.fillRect(plotX+lb*colW,y+2,colW,barH);
+   }
+  }
  }
  var axisY=plotBottom+4;
  g.strokeStyle="#1e273a";g.lineWidth=1;
@@ -2107,11 +2130,22 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
   g.fillText(tk.lbl,tk.x,H-5);
  }
  g.textAlign="left";
- var m1=$("lteTruthMeta");if(m1)m1.textContent="24H · "+cells.length+" PCI TRACED · SIM "+(d.sim||"ABSENT");
+ var totalCarriers=(typeof d.total_cells==="number"&&d.total_cells>cells.length)?d.total_cells:cells.length;
+ var carrierLbl=(totalCarriers>cells.length)?(cells.length+"/"+totalCarriers+" CARRIERS"):(cells.length+" CARRIER"+(cells.length===1?"":"S"));
+ var m1=$("lteTruthMeta");if(m1)m1.textContent=hrs+"H · "+carrierLbl+" · "+nb+"×10M · SIM "+(d.sim||"ABSENT");
  var kv=$("lteTruthKv");
  if(kv){var h="";var m=d.mib||{};
   h+="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b> · MIB: <b>"+esc(m.dl_bw||"?")+" / phich "+esc(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
-  for(var i=0;i<cells.length;i++)h+="<div>PCI <b>"+cells[i].pci+"</b> EARFCN <b>"+cells[i].earfcn+"</b> HITS <b>"+cells[i].n+"</b> FIRST "+new Date(cells[i].first*1000).toISOString().slice(5,16).replace("T"," ")+" LAST "+new Date(cells[i].last*1000).toISOString().slice(5,16).replace("T"," ")+"</div>";
+  for(var i=0;i<cells.length;i++){
+   var cRow=cells[i];
+   var pTxt=esc(cRow.pci==null?"?":String(cRow.pci));
+   var eTxt=esc(cRow.earfcn==null?"?":String(cRow.earfcn));
+   var actB=(typeof cRow.active_buckets==="number")?cRow.active_buckets:0;
+   var pctB=Math.round((actB/nb)*100);
+   var fTxt=cRow.first?new Date(cRow.first*1000).toISOString().slice(5,16).replace("T"," "):"--";
+   var lTxt=cRow.last?new Date(cRow.last*1000).toISOString().slice(5,16).replace("T"," "):"--";
+   h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>"+cRow.n+"</b> BUCKETS <b>"+actB+"/"+nb+" ("+pctB+"%)</b> FIRST "+fTxt+" LAST "+lTxt+"</div>";
+  }
   kv.innerHTML=h;}
 }).catch(function(){})}
 setInterval(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},3500);
