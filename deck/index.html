@@ -690,7 +690,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
       <div id="opBio">
-       <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
+       <div class="op-row"><span class="op-k">STATUS</span><span class="op-v" id="opState">STANDBY</span></div>
        <div class="op-row"><span class="op-k">PEAK RX</span><span class="op-v" id="opPeak">-- dBm</span></div>
        <div class="op-row"><span class="op-k">FOCUS</span><span class="op-v" id="opFocus">WIDEBAND SCAN</span></div>
        <div class="op-row"><span class="op-k">BANDS</span><span class="op-v" id="opBands">LTE / 2.4G / 5G</span></div>
@@ -1075,6 +1075,51 @@ function clearFieldError(inputEl,errEl){
 })();
 
 var M=null,ws=null,lastMsg=0,t0=null,hist=[],seen={},HIST=null,VIEW="hud",IS_CACHED=false,CACHE_TS=0,_lastSave=0,_savePend=false;
+var TRANSPORT="DISCONNECTED",STALE_MSG_SEC=20,STALE_COLLECTOR_SEC=60,_lastLinkKey="",_wsReconTimer=0,_pollTimer=0;
+var LIVE_SENSOR_STATES={"LIVE":true,"DIAG_LIVE_VIA_USB":true,"DIAG_SIB_LIVE":true,"MOUNTED":true,"WS LIVE":true,"HTTP POLL":true};
+function isSensorLive(state){
+ if(state==null)return false;
+ var key=String(state).replace(/^\s+|\s+$/g,"").toUpperCase();
+ return !!LIVE_SENSOR_STATES[key];
+}
+function isValidSnapshot(d){
+ return !!(d&&typeof d==="object"&&!Array.isArray(d)&&d.state&&typeof d.state==="object"&&!Array.isArray(d.state));
+}
+function getCollectorAgeSec(s,nowS){
+ if(!s||s.ts==null||s.ts==="")return null;
+ var tsMs;
+ if(typeof s.ts==="number"){tsMs=(s.ts>1e12)?s.ts:(s.ts*1000);}
+ else{tsMs=Date.parse(String(s.ts));}
+ if(isNaN(tsMs))return null;
+ return nowS-(tsMs/1000);
+}
+function getLinkInfo(nowS){
+ var nS=(nowS!=null)?nowS:(Date.now()/1000);
+ var staleSec=lastMsg?(nS-lastMsg/1000):999;
+ var s=(M&&M.state)?M.state:{};
+ var collectorAge=getCollectorAgeSec(s,nS);
+ var collectorStale=(collectorAge!==null&&collectorAge>STALE_COLLECTOR_SEC);
+ var transportLive=(!IS_CACHED&&(TRANSPORT==="WS_LIVE"||TRANSPORT==="HTTP_POLL")&&lastMsg>0&&staleSec<STALE_MSG_SEC);
+ var feedLive=(transportLive&&!collectorStale);
+ var ribbonLabel="WS DOWN";
+ if(IS_CACHED){ribbonLabel="CACHED";}
+ else if(!transportLive){ribbonLabel="WS DOWN";}
+ else if(collectorStale){ribbonLabel="STALE";}
+ else if(TRANSPORT==="HTTP_POLL"){ribbonLabel="HTTP POLL";}
+ else{ribbonLabel="WS LIVE";}
+ return {staleSec:staleSec,collectorAge:collectorAge,collectorStale:collectorStale,transportLive:transportLive,feedLive:feedLive,ribbonLabel:ribbonLabel};
+}
+function isFeedLive(nowS){return getLinkInfo(nowS).feedLive;}
+function updateOpState(liveN){
+ var st=$("opState");if(!st)return;
+ var n=(liveN!=null)?liveN:((typeof HUD_CONS!=="undefined"&&HUD_CONS)?HUD_CONS.length:0);
+ if(IS_CACHED){st.textContent="CACHED";st.style.color="#8b97ad";st.className="op-v";return;}
+ if(!isFeedLive()){st.textContent="LINK DOWN";st.style.color="#e21b79";st.className="op-v";return;}
+ if(typeof OP_STATE!=="undefined"&&OP_STATE.alertPulse>0.15){st.textContent="ANOMALY LOCK";st.style.color="#ff4d9e";st.className="op-v live";}
+ else if((typeof HUD_HOVER!=="undefined"&&HUD_HOVER)||(typeof DRAWK!=="undefined"&&DRAWK)){st.textContent="TARGET LOCK";st.style.color="#2dccd3";st.className="op-v live";}
+ else if(n>0){st.textContent="TRACKING "+n;st.style.color="#2dccd3";st.className="op-v live";}
+ else{st.textContent="STANDBY";st.style.color="#8b97ad";st.className="op-v";}
+}
 function _writeCache(now){
  try{localStorage.setItem("deck_swr_v1",JSON.stringify({ts:now,M:M,OCC:OCC||{},PRES:PRES||0,WATCH:WATCH||{}}));}catch(e){}}
 function saveCache(force){if(!M||IS_CACHED)return;var now=Date.now();
@@ -1310,8 +1355,7 @@ function updateHudRibbon(items){
  }
  for(i=0;i<items.length;i++){
   it=items[i];slot=_hudRibbonSlots[i];
-  var stU=String(it[1]||"").toUpperCase();
-  live=stU.indexOf("STANDBY")<0&&stU.indexOf("DOWN")<0;
+  live=isSensorLive(it[1]);
   cls=live?"rb-item st-live":"rb-item st-sb";
   if(cls!==slot.cls){slot.cls=cls;slot.el.className=cls;}
   val=shortSt(it[1]);
@@ -1654,21 +1698,22 @@ function render(){
  var alerts=w.alerts||[];
  var freshAl=0;for(i=0;i<alerts.length;i++){var ats=Date.parse(alerts[i].ts)/1000;if(!isNaN(ats)&&nowS-ats<3600)freshAl++;}
  var word="MONITORING",light=$("light");
- var staleSec=lastMsg?(nowS-lastMsg/1000):999;
+ var link=getLinkInfo(nowS);
  if(IS_CACHED){word="CACHED "+ago(CACHE_TS/1000)+" · SYNC";light.className="";}
- else if(staleSec>20){word="LINK DOWN";light.className="alert";}
+ else if(!link.transportLive){word="LINK DOWN";light.className="alert";}
+ else if(link.collectorStale){word="FEED STALE";light.className="alert";}
  else if(freshAl>0){word="ALERT ACTIVE";light.className="alert";}
  else if(cons.length>0){word="CONTACTS LIVE";light.className="";}
  else{light.className="";}
+ _lastLinkKey=TRANSPORT+"|"+(IS_CACHED?1:0)+"|"+(link.transportLive?1:0)+"|"+(link.collectorStale?1:0)+"|"+link.ribbonLabel;
  $("sub").textContent=word+" · TB-X704V · "+shortSt(s.lte);
- var ageS=s.ts?Date.parse(s.ts)/1000:null;
  updateHudRibbon([
   ["LTE",s.lte,((s.lte_diag_bytes||0)/1024).toFixed(0)+"K"],
   ["WI-FI",s.wifi,(s.wifi_networks!=null?s.wifi_networks+" BSS":"")],
   ["BLE",s.ble,""],
   ["GNSS",s.gnss,""],
   ["SDR",s.rtl_sdr,""],
-  ["LINK",staleSec<20?"WS LIVE":"WS DOWN",M.ha_ts?("HA "+ago(M.ha_ts)):""]
+  ["LINK",link.ribbonLabel,M.ha_ts?("HA "+ago(M.ha_ts)):""]
  ]);
  _renderCons=cons;_renderAlerts=alerts;_renderFreshAl=freshAl;
  alertSound(alerts);
@@ -1677,6 +1722,7 @@ function render(){
  renderFoot(s);
  DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=true;
  renderActiveView();
+ updateOpState(cons.length);
 }
 function shortSt(x){x=String(x==null?"-":x);
  if(x.indexOf("STANDBY")===0)return "STANDBY";
@@ -1684,7 +1730,7 @@ function shortSt(x){x=String(x==null?"-":x);
  if(x==="CAPTURE_STANDBY_NO_SIM")return "STANDBY";
  return x.length>18?x.slice(0,17)+"…":x;}
 function stTile(name,state,age,sub){
- var cls=(state||"").indexOf("STANDBY")>=0?"standby":"live";
+ var cls=isSensorLive(state)?"live":"standby";
  return '<div class="tile st-'+cls+'"><div class="tile-hd"><span class="l">'+name+'</span><span class="led '+cls+'"></span></div><div class="n '+cls+'">'+esc(shortSt(state))+'</div><div class="a">'+(age?("data "+ago(age)+" old"):"no data yet")+'</div><div class="a">'+esc(sub||"")+'</div></div>';}
 function spark(){var c=$("spk"),x=c.getContext("2d"),W=c.width,H=c.height;
  x.fillStyle="#020409";x.fillRect(0,0,W,H);
@@ -1922,26 +1968,76 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  if(v==="graph"){loadGraph();drawSigLab(true);}
  refreshStaleEndpoints(v);}
 function connect(){
+ if(_wsReconTimer){clearTimeout(_wsReconTimer);_wsReconTimer=0;}
+ TRANSPORT="WS_CONNECTING";
  var _dt=window.deckToken?window.deckToken():"";
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
- try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""))}catch(e){poll();return}
- ws.onmessage=function(ev){lastMsg=Date.now();try{var d=JSON.parse(ev.data);
-   if(d&&d.hb){return;}
-   IS_CACHED=false;M=d;
+ var sock;
+ try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));ws=sock;}
+ catch(e){TRANSPORT="DISCONNECTED";lastMsg=0;if(M)render();poll();return;}
+ sock.onopen=function(){
+  if(sock!==ws)return;
+  window.WCL=0;
+  TRANSPORT="WS_LIVE";
+  if(!lastMsg)lastMsg=Date.now();
+  if(M)render();
+ };
+ sock.onmessage=function(ev){
+  if(sock!==ws)return;
+  try{
+   var d=JSON.parse(ev.data);
+   if(d&&typeof d==="object"&&d.hb){
+    var wasLive=isFeedLive();
+    lastMsg=Date.now();
+    TRANSPORT="WS_LIVE";
+    if(!wasLive&&M)render();
+    return;
+   }
+   if(!isValidSnapshot(d))return;
+   lastMsg=Date.now();
+   TRANSPORT="WS_LIVE";
+   IS_CACHED=false;
+   M=d;
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;saveCache();render();});
-   saveCache();render();}catch(e){}};
- ws.onclose=function(){lastMsg=0;window.WCL=(window.WCL||0)+1;
-  if(window.WCL>=2){window.WCL=0;poll();return;}setTimeout(connect,2000)};}
-function poll(){window.pollOn=1;
+   saveCache();render();
+  }catch(e){}
+ };
+ sock.onerror=function(){
+  if(sock!==ws)return;
+  TRANSPORT="DISCONNECTED";
+  lastMsg=0;
+  render();
+ };
+ sock.onclose=function(){
+  if(sock!==ws)return;
+  ws=null;
+  TRANSPORT="DISCONNECTED";
+  lastMsg=0;
+  window.WCL=(window.WCL||0)+1;
+  render();
+  if(window.WCL>=2){window.WCL=0;poll();return;}
+  _wsReconTimer=setTimeout(connect,2000);
+ };
+}
+function poll(){if(_pollTimer){clearTimeout(_pollTimer);_pollTimer=0;}window.pollOn=1;
  fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(d){
+  if(!isValidSnapshot(d))throw new Error("invalid snapshot");
+  TRANSPORT="HTTP_POLL";
   IS_CACHED=false;
   M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ring:d.ring||[],mib:d.mib||null,
      paging:d.paging||null,phy:d.phy||null,ha_ts:d.ha_ts||null,
      cells_n:d.cells_n||0,gnss_n:d.gnss_n||0};
   lastMsg=Date.now();saveCache();render();
   if(!d.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;saveCache();render();}).catch(function(){});
-  setTimeout(poll,3000);
- }).catch(function(){setTimeout(poll,3000)});}
+  _pollTimer=setTimeout(poll,3000);
+ }).catch(function(){TRANSPORT="DISCONNECTED";lastMsg=0;render();_pollTimer=setTimeout(poll,3000);});}
+function checkStaleness(){
+ if(!M)return;
+ var link=getLinkInfo(Date.now()/1000);
+ var key=TRANSPORT+"|"+(IS_CACHED?1:0)+"|"+(link.transportLive?1:0)+"|"+(link.collectorStale?1:0)+"|"+link.ribbonLabel;
+ if(key!==_lastLinkKey){render();}
+}
+setInterval(checkStaleness,2000);
 function fetchHist(){_LAST_FETCH.hist=Date.now();fetch("/api/hist").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){HIST=h;if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte")&&_isStale("hist",60000))fetchHist();},1600);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte"))fetchHist();},60000);
@@ -3729,12 +3825,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   if(OP_STATE.frame%15===0){
    var pk=$("opPeak");if(pk)pk.textContent=(peakDbm>-109?(peakDbm+" dBm"):"-- dBm");
    var fc=$("opFocus");if(fc)fc.textContent=focusLbl;
-   var st=$("opState");
-   if(st){
-    if(OP_STATE.alertPulse>0.15){st.textContent="ANOMALY LOCK";st.style.color="#ff4d9e";}
-    else if(HUD_HOVER||DRAWK){st.textContent="TARGET LOCK";st.style.color="#2dccd3";}
-    else{st.textContent=liveN>0?("TRACKING "+liveN):"STANDBY";st.style.color="#2dccd3";}
-   }
+   updateOpState(liveN);
   }
 
   // Subtle tactical backplane grid (pure flat hairlines, zero gradients)

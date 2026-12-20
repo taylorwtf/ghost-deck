@@ -2456,6 +2456,19 @@ class H(BaseHTTPRequestHandler):
         sock = self.connection
         last_hash = None
         last_sent_at = 0.0
+        rx_buf = bytearray()
+
+        def _send_frame(opcode, payload):
+            n = len(payload)
+            b0 = 0x80 | (opcode & 0x0F)
+            if n < 126:
+                hdr = bytes([b0, n])
+            elif n < 65536:
+                hdr = bytes([b0, 0x7E]) + n.to_bytes(2, "big")
+            else:
+                hdr = bytes([b0, 0x7F]) + n.to_bytes(8, "big")
+            sock.sendall(hdr + payload)
+
         while True:
             now_mono = time.monotonic()
             msg = None
@@ -2469,25 +2482,70 @@ class H(BaseHTTPRequestHandler):
                     msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
                     last_sent_at = now_mono
             except Exception:
-                msg = b"{}"
-                last_sent_at = now_mono
+                # Do not send empty JSON on transient snapshot errors; preserve client cache.
+                msg = None
             if msg is not None:
-                n = len(msg)
-                if n < 126: hdr = b"\x81" + bytes([n])
-                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
                 try:
-                    sock.sendall(hdr + msg)
+                    _send_frame(0x1, msg)
                 except Exception:
                     return
             r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
             if r:
                 try:
-                    data = sock.recv(1024)
+                    chunk = sock.recv(4096)
                 except Exception:
                     return
-                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
+                if not chunk:
                     return
+                rx_buf.extend(chunk)
+                while len(rx_buf) >= 2:
+                    b0, b1 = rx_buf[0], rx_buf[1]
+                    opcode = b0 & 0x0F
+                    masked = bool(b1 & 0x80)
+                    length = b1 & 0x7F
+                    offset = 2
+                    if length == 126:
+                        if len(rx_buf) < 4:
+                            break
+                        length = int.from_bytes(rx_buf[2:4], "big")
+                        offset = 4
+                    elif length == 127:
+                        if len(rx_buf) < 10:
+                            break
+                        length = int.from_bytes(rx_buf[2:10], "big")
+                        offset = 10
+                    if length > 65536:
+                        try:
+                            _send_frame(0x8, b"\x03\xf1")  # 1009 Message Too Big
+                        except Exception:
+                            pass
+                        return
+                    mask_len = 4 if masked else 0
+                    frame_end = offset + mask_len + length
+                    if len(rx_buf) < frame_end:
+                        break
+                    if masked:
+                        mask_key = rx_buf[offset:offset + 4]
+                        raw_payload = rx_buf[offset + 4:frame_end]
+                        payload = bytes(
+                            raw_payload[i] ^ mask_key[i & 3] for i in range(length)
+                        )
+                    else:
+                        payload = bytes(rx_buf[offset:frame_end])
+                    del rx_buf[:frame_end]
+                    if opcode == 0x8:  # Close
+                        try:
+                            _send_frame(0x8, payload[:2] if len(payload) >= 2 else b"")
+                        except Exception:
+                            pass
+                        return
+                    elif opcode == 0x9:  # Ping -> reply with unmasked Pong
+                        try:
+                            _send_frame(0xA, payload[:125])
+                        except Exception:
+                            return
+                    elif opcode == 0xA:  # Pong
+                        pass
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)

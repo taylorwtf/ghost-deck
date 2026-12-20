@@ -70,6 +70,20 @@ def _ws_connect(port, token):
     return sock, bytearray(rest)
 
 
+def _ws_send_masked_frame(sock, opcode, payload=b""):
+    mask_key = os.urandom(4)
+    n = len(payload)
+    b0 = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        hdr = bytes([b0, 0x80 | n])
+    elif n < 65536:
+        hdr = bytes([b0, 0x80 | 126]) + struct.pack("!H", n)
+    else:
+        hdr = bytes([b0, 0x80 | 127]) + struct.pack("!Q", n)
+    masked = bytes(payload[i] ^ mask_key[i & 3] for i in range(n))
+    sock.sendall(hdr + mask_key + masked)
+
+
 def _ws_recv_frame(sock, buf, timeout=3.0):
     sock.settimeout(timeout)
 
@@ -598,6 +612,96 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
                 {"name": "usb__c.pcap", "size": 400},
             ],
         )
+
+    def test_ws_snapshot_error_does_not_emit_empty_json(self):
+        deck_server.S2_CACHE_TTL = 0.02
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+
+        orig_get_s2_snapshot = deck_server.get_s2_snapshot
+        fail_state = {"fail": True, "calls": 0}
+
+        def flaky_snapshot():
+            fail_state["calls"] += 1
+            if fail_state["fail"]:
+                raise RuntimeError("transient sqlite failure")
+            return orig_get_s2_snapshot()
+
+        deck_server.get_s2_snapshot = flaky_snapshot
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            # While snapshot fails, server must NOT emit b"{}" or close the socket
+            with self.assertRaises(socket.timeout):
+                _ws_recv_frame(sock, buf, timeout=0.25)
+            self.assertGreaterEqual(fail_state["calls"], 2)
+
+            # Once snapshot recovers, client receives the valid full snapshot
+            fail_state["fail"] = False
+            opcode, raw = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(opcode, 0x1)
+            msg = json.loads(raw.decode("utf-8"))
+            self.assertIn("state", msg)
+            self.assertEqual(msg["state"]["lte_diag_bytes"], 102400)
+        finally:
+            deck_server.get_s2_snapshot = orig_get_s2_snapshot
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_rfc6455_ping_pong_length_nibble_8_and_close(self):
+        deck_server.S2_CACHE_TTL = 0.05
+        deck_server.WS_POLL_INTERVAL = 0.2
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            # Read initial snapshot frame
+            opcode0, raw0 = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(opcode0, 0x1)
+            self.assertIn("state", json.loads(raw0.decode("utf-8")))
+
+            # Send masked text frame with 8-byte payload (b1 = 0x88 -> low nibble 8).
+            # Server must NOT mistake b1 & 0x0f == 8 for a Close frame.
+            _ws_send_masked_frame(sock, 0x1, b"12345678")
+
+            # Send masked Ping frame -> server must reply with unmasked Pong with exact payload.
+            ping_payload = b"ghost-ping-42"
+            _ws_send_masked_frame(sock, 0x9, ping_payload)
+            opcode_pong, pong_payload = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(opcode_pong, 0xA)
+            self.assertEqual(pong_payload, ping_payload)
+
+            # Send masked Close frame (1000 Normal Closure) -> server replies Close and closes socket.
+            _ws_send_masked_frame(sock, 0x8, b"\x03\xe8")
+            opcode_close, close_payload = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(opcode_close, 0x8)
+            self.assertEqual(close_payload, b"\x03\xe8")
+            with self.assertRaises(EOFError):
+                _ws_recv_frame(sock, buf, timeout=2.0)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
