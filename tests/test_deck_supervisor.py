@@ -1,4 +1,6 @@
 import os
+import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -392,6 +394,169 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertNotIn("setsid /usr/bin/python3", boot_99)
         self.assertNotIn("setsid python3", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+
+
+class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
+    NTP_EPOCH_OFFSET = 2208988800
+
+    def _build_ntp_packet(self, unix_ts=1765000000, raw_tx=None, stratum=1):
+        if raw_tx is None:
+            raw_tx = int(unix_ts) + self.NTP_EPOCH_OFFSET
+        pkt = bytearray(48)
+        pkt[0] = 0x1C  # LI=0, VN=3, Mode=4 (server)
+        pkt[1] = stratum
+        struct.pack_into("!I", pkt, 40, raw_tx)
+        return bytes(pkt)
+
+    def _make_mock_socket(self, reply=None, recv_side_effect=None):
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.__exit__.return_value = False
+        if recv_side_effect is not None:
+            sock.recv.side_effect = recv_side_effect
+        else:
+            sock.recv.return_value = reply
+        return sock
+
+    def test_log_passes_expected_uid_to_write_log(self):
+        with mock.patch.object(deck_supervisor, "write_log") as m_write:
+            deck_supervisor._log("hello")
+        m_write.assert_called_once_with(
+            "[SUP] hello", expected_uid=deck_supervisor.EXPECTED_UID
+        )
+
+    def test_sntp_steps_clock_when_drift_exceeds_2s_and_closes_socket(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 10), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertTrue(ok)
+        m_call.assert_called_once_with(["/bin/date", "-u", "-s", "@%d" % target_ts])
+        sock.__exit__.assert_called_once()
+        self.assertEqual(logs, ["[SUP] NTP step to %d" % target_ts])
+
+    def test_sntp_skips_clock_step_for_small_offset(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 1.0), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertTrue(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(logs, [])
+
+    def test_sntp_rejects_truncated_packet_and_closes_socket(self):
+        sock = self._make_mock_socket(reply=b"\x1c\x01" + b"\x00" * 30)
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error: truncated packet", logs[0])
+
+    def test_sntp_rejects_zero_stratum_kiss_of_death_and_closes_socket(self):
+        sock = self._make_mock_socket(
+            reply=self._build_ntp_packet(unix_ts=1765000000, stratum=0)
+        )
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error: invalid stratum 0", logs[0])
+
+    def test_sntp_logs_socket_timeout_and_closes_socket(self):
+        sock = self._make_mock_socket(recv_side_effect=socket.timeout("timed out"))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        m_call.assert_not_called()
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP sync error:", logs[0])
+        self.assertIn("timed out", logs[0])
+
+    def test_sntp_logs_nonzero_date_exit_without_step_log(self):
+        target_ts = 1765000000
+        sock = self._make_mock_socket(reply=self._build_ntp_packet(unix_ts=target_ts))
+        logs = []
+
+        with mock.patch.object(deck_supervisor.socket, "socket", return_value=sock), \
+             mock.patch.object(deck_supervisor.time, "time", return_value=target_ts - 60), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=2):
+            ok = deck_supervisor.sntp(log_fn=logs.append)
+
+        self.assertFalse(ok)
+        sock.__exit__.assert_called_once()
+        self.assertEqual(len(logs), 1)
+        self.assertIn("[SUP] NTP step failed", logs[0])
+        self.assertIn("2", logs[0])
+        self.assertNotIn("NTP step to", logs[0])
+
+    def test_run_cycle_routes_sntp_logs_through_cycle_logger(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        uid = os.getuid()
+        deck = os.path.join(tmpdir.name, "deck")
+        log_dir = os.path.join(deck, "logs")
+        log_path = os.path.join(log_dir, "deck.log")
+        kmsg_path = os.path.join(tmpdir.name, "kmsg")
+        proc_root = os.path.join(tmpdir.name, "proc")
+        os.makedirs(log_dir, mode=0o700)
+        os.chmod(deck, 0o700)
+        os.chmod(log_dir, 0o700)
+        os.makedirs(proc_root, mode=0o700)
+
+        procs = {"500": [deck_supervisor.KIOSK_PKG]}
+        _make_fake_proc(proc_root, procs)
+
+        sock = self._make_mock_socket(recv_side_effect=socket.timeout("sntp timeout"))
+
+        with mock.patch.object(deck_supervisor, "last_sntp", 0.0), \
+             mock.patch.object(deck_supervisor, "maybe_daily_export"), \
+             mock.patch.object(deck_supervisor.socket, "socket", return_value=sock):
+            deck_supervisor.run_cycle(
+                deck_dir=deck,
+                daemons=[],
+                log_path=log_path,
+                kmsg_path=kmsg_path,
+                proc_root=proc_root,
+                expected_uid=uid,
+                legacy_ble=os.path.join(tmpdir.name, "no_legacy_ble.sh"),
+                refusal_state={},
+                now=2000.0,
+                run_periodic=True,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+
+        with open(log_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("[SUP] NTP sync error: sntp timeout", content)
 
 
 if __name__ == "__main__":
