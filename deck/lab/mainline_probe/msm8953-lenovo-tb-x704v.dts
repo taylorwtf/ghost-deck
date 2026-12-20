@@ -61,6 +61,16 @@
 			ftrace-size = <0x00020000>;
 			pmsg-size = <0x00020000>;
 		};
+
+		/*
+		 * UNVERIFIED: placeholder mpss_mem reserved-memory region for MSM8953
+		 * modem remoteproc; exact base address and size must be audited from
+		 * the live TB-X704V downstream DTB before enabling &mpss on mainline.
+		 */
+		mpss_mem: mpss@86800000 {
+			reg = <0x0 0x86800000 0x0 0x05a00000>; /* UNVERIFIED: confirm TB-X704V modem region */
+			no-map;
+		};
 	};
 
 	gpio-keys {
@@ -235,6 +245,19 @@
 
 &wcnss_iris {
 	compatible = "qcom,wcn3680"; /* UNVERIFIED: confirm WCN3680B vs WCN3660B on TB-X704V */
+};
+
+/*
+ * Modem subsystem (MPSS) remoteproc placeholder.
+ * UNVERIFIED: Kept disabled until downstream DTB audit confirms mpss_mem
+ *             base/size, regulator supplies, and on-device RAM-boot testing
+ *             verifies RPMSG IPCRTR / AF_QIPCRTR QMI bringup on Linux 7.3.0.
+ * NO PROPRIETARY BLOBS: References on-device /firmware/image paths only.
+ */
+&mpss {
+	status = "disabled"; /* UNVERIFIED: enable only after downstream DTB audit & RAM-boot verification */
+	memory-region = <&mpss_mem>; /* UNVERIFIED: placeholder modem reserved-memory phandle */
+	firmware-name = "qcom/msm8953/mba.mbn", "qcom/msm8953/modem.mdt"; /* UNVERIFIED: on-device firmware paths only */
 };
 
 /*

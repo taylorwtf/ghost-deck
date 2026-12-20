@@ -26,6 +26,8 @@ REQUIRED_DTS_BINDINGS = (
     "nt51021b",
     "wcn3680",
     "lenovo,tb-x704v",
+    "&mpss",
+    "mpss_mem",
 )
 
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -100,6 +102,16 @@ def validate_dts_draft(
         errors.append(
             f"Expected explicit UNVERIFIED hardware markers (>=3), found {unverified_count}"
         )
+
+    # Ensure &mpss and mpss_mem placeholders carry explicit UNVERIFIED markers nearby
+    for modem_token in ("&mpss", "mpss_mem"):
+        idx = raw_text.lower().find(modem_token)
+        if idx != -1:
+            window = raw_text[max(0, idx - 400) : min(len(raw_text), idx + 400)]
+            if not re.search(r"\bUNVERIFIED\b", window):
+                errors.append(
+                    f"Modem placeholder '{modem_token}' must include an explicit UNVERIFIED marker"
+                )
 
     verified_count = len(re.findall(r"\bVERIFIED\b", raw_text))
     if verified_count < 2:

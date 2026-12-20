@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import glob
 import json
+import socket
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import (
     STANDBY_NO_LIVE_QMI_OBSERVATION,
@@ -49,26 +50,57 @@ REQUIRED_DIAG_LOG_CODES: Dict[str, str] = {
     "0xB112": "LTE PHY RSSI frames (valid dBm range -140..-20)",
 }
 
+DEFAULT_RPMSG_IPCRTR_GLOB = "/sys/bus/rpmsg/devices/*IPCRTR*"
 DEFAULT_MAINLINE_QMI_GLOBS: Tuple[str, ...] = (
     "/dev/cdc-wdm*",
     "/dev/wwan*qmi*",
     "/sys/bus/rpmsg/devices/*qmi*",
+    DEFAULT_RPMSG_IPCRTR_GLOB,
 )
 DEFAULT_DIAG_DEVICE = "/dev/diag"
+AF_QIPCRTR_FAMILY: int = getattr(socket, "AF_QIPCRTR", 42)
+
+
+def check_af_qipcrtr_available(
+    socket_factory: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Return True if the running kernel supports ``AF_QIPCRTR`` datagram sockets."""
+    factory = socket.socket if socket_factory is None else socket_factory
+    sock = None
+    try:
+        sock = factory(AF_QIPCRTR_FAMILY, socket.SOCK_DGRAM)
+        return True
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def scan_local_lte_endpoints(
     *,
     qmi_globs: Sequence[str] = DEFAULT_MAINLINE_QMI_GLOBS,
     diag_path: str = DEFAULT_DIAG_DEVICE,
+    socket_factory: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
-    """Passively inspect local filesystem for mainline QMI and ``/dev/diag`` nodes."""
-    qmi_nodes: List[str] = []
+    """Passively inspect local filesystem and kernel sockets for mainline QMI/QRTR and ``/dev/diag``."""
+    qmi_nodes_set = set()
     for pattern in qmi_globs:
-        qmi_nodes.extend(sorted(glob.glob(pattern)))
+        for match in glob.glob(pattern):
+            qmi_nodes_set.add(match)
+    qmi_nodes: List[str] = sorted(qmi_nodes_set)
+    rpmsg_ipcrtr_nodes: List[str] = [
+        p for p in qmi_nodes if "ipcrtr" in Path(p).name.lower()
+    ]
+    af_qipcrtr_available = check_af_qipcrtr_available(socket_factory=socket_factory)
     diag_present = Path(diag_path).exists()
     return {
         "qmi_endpoints": qmi_nodes,
+        "rpmsg_ipcrtr_endpoints": rpmsg_ipcrtr_nodes,
+        "af_qipcrtr_available": af_qipcrtr_available,
         "diag_present": diag_present,
         "diag_path": diag_path,
     }
