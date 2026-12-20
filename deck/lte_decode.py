@@ -364,6 +364,7 @@ def decode_once():
         mibs = []
         pages = 0
         page_recs = 0
+        cell_pages = {}
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
@@ -372,6 +373,7 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
+        sim_val = "ABSENT"
         ring_files = [(ring, path) for ring in RINGS if os.path.isdir(ring)
                      for path in sorted(os.listdir(ring))]
         ring_set = {ring + ":" + path for ring, path in ring_files}
@@ -432,9 +434,14 @@ def decode_once():
                         if pr:
                             phy, freq, sfn, chtype, msg = pr
                             ev = body[0]
-                            rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                                   "ch": CH_NAMES.get(chtype, hex(chtype)),
-                                   "t": time.time()}
+                            key = (phy, freq)
+                            existing = cells.get(key)
+                            if existing is None:
+                                existing = known.get(key)
+                            rec = dict(existing) if isinstance(existing, dict) else {}
+                            rec.update({"pci": phy, "earfcn": freq, "src": "diag",
+                                        "ch": CH_NAMES.get(chtype, hex(chtype)),
+                                        "t": time.time()})
                             if msg:
                                 if ev > 0 and chtype in CH_NAMES:
                                     if chtype == CH_BCCH_BCH:
@@ -442,16 +449,23 @@ def decode_once():
                                         if v:
                                             mfp = mib_facts(v)
                                             if mfp:
-                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                                mib_ts = qc_ts(struct.unpack("<Q", h[4:12])[0])
+                                                mibs.append((mib_ts, mfp, phy, freq))
+                                                rec["mib"] = mfp
+                                                rec["mib_t"] = mib_ts
                                     elif chtype == CH_PCCH:
                                         v = _adec("PCCH_Message", msg, 2)
                                         if v:
+                                            pc = page_count(v)
                                             pages += 1
-                                            page_recs += page_count(v)
+                                            page_recs += pc
+                                            cp = cell_pages.setdefault(key, [0, 0])
+                                            cp[0] += 1
+                                            cp[1] += pc
                                     elif chtype == CH_BCCH_DLSCH:
                                         f2 = dl_sch_facts(msg)
                                         if f2:
-                                            rec.update(f2)
+                                            rec.update({k: v for k, v in f2.items() if v is not None})
                                             if f2.get("cell_id") is not None:
                                                 sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                                 else:
@@ -460,19 +474,26 @@ def decode_once():
                                     if v:
                                         mfp = mib_facts(v)
                                         if mfp:
-                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                            mib_ts = qc_ts(struct.unpack("<Q", h[4:12])[0])
+                                            mibs.append((mib_ts, mfp, phy, freq))
+                                            rec["mib"] = mfp
+                                            rec["mib_t"] = mib_ts
                                     else:
                                         v = _adec("PCCH_Message", msg, 2)
                                         if v:
+                                            pc = page_count(v)
                                             pages += 1
-                                            page_recs += page_count(v)
+                                            page_recs += pc
+                                            cp = cell_pages.setdefault(key, [0, 0])
+                                            cp[0] += 1
+                                            cp[1] += pc
                                         else:
                                             f2 = dl_sch_facts(msg)
                                             if f2:
-                                                rec.update(f2)
+                                                rec.update({k: v for k, v in f2.items() if v is not None})
                                                 if f2.get("cell_id") is not None:
                                                     sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                            cells[(phy, freq)] = rec
+                            cells[key] = rec
                             n_parsed += 1
             if hasher is not None:
                 _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
@@ -491,6 +512,10 @@ def decode_once():
                     pass
         if n_parsed > 0:
             known.update(cells)
+        for k, (cpages, crecs) in cell_pages.items():
+            if k in known:
+                known[k]["paging_win"] = cpages
+                known[k]["paging_recs"] = crecs
         cells = known
         if phy_samples:
             samples = list(phy_samples)
@@ -510,26 +535,38 @@ def decode_once():
             except Exception:
                 pass
         if mibs:
-            mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
+            mib_rows = [(t, json.dumps(f)) for t, f, _, _ in mibs[-40:]]
             fp = mibs[-1][1]
+            by_cell = {}
+            try:
+                with open(MIB_F, "r", encoding="utf-8") as fh:
+                    prev_mib = json.load(fh)
+                if isinstance(prev_mib, dict) and isinstance(prev_mib.get("by_cell"), dict):
+                    by_cell.update(prev_mib["by_cell"])
+            except Exception:
+                pass
+            for _, f, phy, freq in mibs:
+                by_cell[f"{phy}:{freq}"] = f
             atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+                                      "fps": [f for _, f, _, _ in mibs][-20:],
+                                      "by_cell": by_cell})
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
             atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
-            for r in known.values():
-                r["paging_win"] = pages
-                r["paging_recs"] = page_recs
         try:
             atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
+        try:
+            with open(LTE_STATE, "r", encoding="utf-8") as fh:
+                prev_ls = json.load(fh)
+            if isinstance(prev_ls, dict) and isinstance(prev_ls.get("sim"), str) and prev_ls.get("sim"):
+                sim_val = prev_ls["sim"]
+        except Exception:
+            pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
+            cells_rows = [(time.time(), sim_val, json.dumps(latest))]
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
@@ -547,9 +584,10 @@ def decode_once():
         n_parsed = -1
         mibs = []
         pages = 0
+        sim_val = "ABSENT"
         print("decode_err", e, file=sys.stderr)
     if cells:
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        upd = {"state": "DIAG_SIB_LIVE", "sim": sim_val, "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
                "diag_decode_ts": time.time()}
@@ -563,7 +601,10 @@ def decode_once():
             ls = {}
         if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
             return ls  # nothing new decoded; keep prior decoded fields
+        cur_sim = ls.get("sim")
         ls.update(upd)
+        if isinstance(cur_sim, str) and cur_sim:
+            ls["sim"] = cur_sim
         return ls
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),

@@ -244,10 +244,14 @@ class TestLteDecodeBatching(unittest.TestCase):
             self.assertEqual(cells_rows[0][0], "ABSENT")
             stored_cells = json.loads(cells_rows[0][1])
             self.assertEqual(len(stored_cells), 2)
+            by_pci = {cell["pci"]: cell for cell in stored_cells}
+            self.assertEqual(set(by_pci.keys()), {101, 102})
             for cell in stored_cells:
                 self.assertIn("mib", cell)
-                self.assertEqual(cell["paging_win"], 2)
-                self.assertEqual(cell["paging_recs"], 4)
+            self.assertNotIn("paging_win", by_pci[101])
+            self.assertNotIn("paging_recs", by_pci[101])
+            self.assertEqual(by_pci[102]["paging_win"], 1)
+            self.assertEqual(by_pci[102]["paging_recs"], 2)
         finally:
             conn.close()
 

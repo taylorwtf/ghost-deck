@@ -315,32 +315,65 @@ def run_cycle(base, alerts, dirty=False):
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
-                    dirty = True
+            by_cell = mob.get("by_cell") if isinstance(mob, dict) else None
+            if isinstance(by_cell, dict) and by_cell:
+                mibs_base = base.get("mibs")
+                if not isinstance(mibs_base, dict):
+                    mibs_base = {}
+                for cell_key, fp in sorted(by_cell.items()):
+                    if not isinstance(fp, dict) or not fp:
+                        continue
+                    prev = mibs_base.get(cell_key)
+                    if prev is None:
+                        mibs_base[cell_key] = fp
+                        base["mibs"] = mibs_base
+                        dirty = True
+                        alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                       "key": "MIB:" + str(cell_key),
+                                       "data": "cell %s dl_bw %s phich %s partEARFCN %s" % (
+                                           cell_key, fp.get("dl_bw"), fp.get("phich"),
+                                           fp.get("part_earfcn"))})
+                    elif prev != fp:
+                        _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                              "key": "MIB:" + str(cell_key),
+                              "data": "cell %s MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                                  cell_key,
+                                  prev.get("dl_bw"), fp.get("dl_bw"),
+                                  prev.get("phich"), fp.get("phich"),
+                                  prev.get("part_earfcn"), fp.get("part_earfcn"))}
+                        if fresh("CELL_RECONFIG", str(cell_key) + "|" + _d.get("data", "")):
+                            alerts.append(_d)
+                        db.execute("insert into events values(?,?,?,?)",
+                                   (ts, "watchdog", "CELL_RECONFIG",
+                                    json.dumps({"cell": cell_key, **fp})))
+                        mibs_base[cell_key] = fp
+                        base["mibs"] = mibs_base
+                        dirty = True
+            else:
+                fp = mob.get("last") if isinstance(mob, dict) else None
+                if fp:
+                    prev = base.get("mib")
+                    if prev is None:
+                        base["mib"] = fp
+                        dirty = True
+                        alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                       "key": "MIB",
+                                       "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                           fp.get("dl_bw"), fp.get("phich"),
+                                           fp.get("part_earfcn"))})
+                    elif prev != fp:
+                        _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                              "key": "MIB",
+                              "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                                  prev.get("dl_bw"), fp.get("dl_bw"),
+                                  prev.get("phich"), fp.get("phich"),
+                                  prev.get("part_earfcn"), fp.get("part_earfcn"))}
+                        if fresh("CELL_RECONFIG", _d.get("data", "")):
+                            alerts.append(_d)
+                        db.execute("insert into events values(?,?,?,?)",
+                                   (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                        base["mib"] = fp
+                        dirty = True
         except Exception:
             pass
         # --- paging volume: attach/paging traffic evidence per window

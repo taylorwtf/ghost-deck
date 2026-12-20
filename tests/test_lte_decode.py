@@ -681,6 +681,272 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         conn.close()
         self.assertEqual(sib1_pcis, [203, 206])
 
+    def test_sib1_identity_retained_across_non_sib1_packets_and_passes(self):
+        # Pass 1: decode SIB1 for (101, 2100), then a non-SIB1 CCCH and SI-only DL-SCH on the same cell
+        dlf1 = os.path.join(self.ring_dir, "0001.dlf")
+        with open(dlf1, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_FULL", ev=2),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 2, lte_decode.CH_CCCH, b"CCCH_PKT", ev=2),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 3, lte_decode.CH_BCCH_DLSCH, b"SI_ONLY", ev=2),
+            ))
+
+        def dec_dlsch(obj, raw):
+            if raw == b"SIB1_FULL":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (9991, 28),
+                                    "trackingAreaCode": (314, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {
+                                                "mcc": [3, 1, 0],
+                                                "mnc": [4, 1, 0],
+                                            }
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            elif raw == b"SI_ONLY":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformation",
+                            {
+                                "criticalExtensions": (
+                                    "systemInformation-r8",
+                                    {"sib-TypeAndInfo": [("sib2", {})]},
+                                )
+                            },
+                        ),
+                    )
+                }
+            elif raw == b"SIB1_PARTIAL":
+                # Has cellIdentity only; tac/mcc/mnc are None and must not overwrite prior values
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (9992, 28),
+                                }
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not dlsch")
+
+        def fail_dec(obj, raw):
+            raise ValueError("not this channel")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", fail_dec),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", fail_dec),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_dlsch),
+        })
+
+        lte_decode.decode_once()
+
+        with open(self.cells_f) as fh:
+            cells1 = {(c["pci"], c["earfcn"]): c for c in json.load(fh)}
+        c1 = cells1[(101, 2100)]
+        self.assertEqual(c1["cell_id"], 9991)
+        self.assertEqual(c1["tac"], 314)
+        self.assertEqual(c1["mcc"], [3, 1, 0])
+        self.assertEqual(c1["mnc"], [4, 1, 0])
+        self.assertEqual(c1["si_types"], ["sib2"])
+
+        # Pass 2: DL_DCCH and partial SIB1 on the same cell must preserve tac/mcc/mnc from decoded_cells.json
+        dlf2 = os.path.join(self.ring_dir, "0002.dlf")
+        with open(dlf2, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 4, lte_decode.CH_DL_DCCH, b"DCCH_PKT", ev=2),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 5, lte_decode.CH_BCCH_DLSCH, b"SIB1_PARTIAL", ev=2),
+            ))
+
+        lte_decode.decode_once()
+
+        with open(self.cells_f) as fh:
+            cells2 = {(c["pci"], c["earfcn"]): c for c in json.load(fh)}
+        c2 = cells2[(101, 2100)]
+        self.assertEqual(c2["cell_id"], 9992)
+        self.assertEqual(c2["tac"], 314)
+        self.assertEqual(c2["mcc"], [3, 1, 0])
+        self.assertEqual(c2["mnc"], [4, 1, 0])
+
+    def test_mib_and_paging_scoped_per_cell_and_v9_pcch_not_stamped(self):
+        dlf_path = os.path.join(self.ring_dir, "scoped.dlf")
+        q1 = 1000 << 20
+        q2 = 2000 << 20
+        with open(dlf_path, "wb") as fh:
+            # Cell A (101, 2100): MIB (n50) + 2 PCCH packets (1 + 2 = 3 recs)
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_BCH, b"MIB_A", ev=2),
+                qc_time=q1,
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 2, lte_decode.CH_PCCH, b"PCCH_1", ev=2),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 2100, 3, lte_decode.CH_PCCH, b"PCCH_2", ev=2),
+            ))
+            # Cell B (202, 2300): MIB (n100), no PCCH
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(202, 2300, 4, lte_decode.CH_BCCH_BCH, b"MIB_B", ev=2),
+                qc_time=q2,
+            ))
+            # Cell C (303, 2500): CCCH only (neither MIB nor PCCH)
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(303, 2500, 5, lte_decode.CH_CCCH, b"CCCH_C", ev=2),
+            ))
+            # Standalone LOG_PCCH_V9 (0xB0CB) with 4 paging records (no phy/freq metadata)
+            fh.write(_pack_dlf_record(lte_decode.LOG_PCCH_V9, b"PCCH_4"))
+
+        def dec_bch(obj, raw):
+            if raw == b"MIB_A":
+                bw = "n50"
+            elif raw == b"MIB_B":
+                bw = "n100"
+            else:
+                raise ValueError("not mib")
+            obj._val = {
+                "message": {
+                    "dl-Bandwidth": bw,
+                    "phich-Config": {"phich-Resource": "one"},
+                    "schedulingInfoSIB1-BR-r13": 0,
+                    "systemInfoUnchanged-BR-r15": False,
+                    "partEARFCN-r17": ("n0", 0),
+                }
+            }
+
+        def dec_pcch(obj, raw):
+            if raw.startswith(b"PCCH_"):
+                n = int(raw.split(b"_")[1])
+                obj._val = {"message": {"c1": ("paging", {"paging-RecordList": [{"ue": i} for i in range(n)]})}}
+            else:
+                raise ValueError("not pcch")
+
+        def fail_dec(obj, raw):
+            raise ValueError("not dlsch")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", fail_dec),
+        })
+
+        lte_decode.decode_once()
+
+        with open(self.cells_f) as fh:
+            by_key = {(c["pci"], c["earfcn"]): c for c in json.load(fh)}
+
+        # Per-cell MIB isolation
+        self.assertEqual(by_key[(101, 2100)]["mib"]["dl_bw"], "n50")
+        self.assertAlmostEqual(by_key[(101, 2100)]["mib_t"], lte_decode.qc_ts(q1), places=6)
+        self.assertEqual(by_key[(202, 2300)]["mib"]["dl_bw"], "n100")
+        self.assertAlmostEqual(by_key[(202, 2300)]["mib_t"], lte_decode.qc_ts(q2), places=6)
+        self.assertNotIn("mib", by_key[(303, 2500)])
+        self.assertNotIn("mib_t", by_key[(303, 2500)])
+
+        # Per-cell PCCH isolation (standalone 0xB0CB counted globally only)
+        self.assertEqual(by_key[(101, 2100)]["paging_win"], 2)
+        self.assertEqual(by_key[(101, 2100)]["paging_recs"], 3)
+        self.assertNotIn("paging_win", by_key[(202, 2300)])
+        self.assertNotIn("paging_recs", by_key[(202, 2300)])
+        self.assertNotIn("paging_win", by_key[(303, 2500)])
+        self.assertNotIn("paging_recs", by_key[(303, 2500)])
+
+        # mib_obs.json retains last/fps and adds by_cell
+        with open(self.mib_f) as fh:
+            mib_obs = json.load(fh)
+        self.assertEqual(mib_obs["last"]["dl_bw"], "n100")
+        self.assertEqual(len(mib_obs["fps"]), 2)
+        self.assertEqual(mib_obs["by_cell"]["101:2100"]["dl_bw"], "n50")
+        self.assertEqual(mib_obs["by_cell"]["202:2300"]["dl_bw"], "n100")
+
+        # paging_obs.json and lte_state.json include both 0xB0C0 and 0xB0CB totals
+        with open(self.page_f) as fh:
+            page_obs = json.load(fh)
+        self.assertEqual(page_obs["pages"], 3)
+        self.assertEqual(page_obs["recs"], 7)
+
+        with open(self.lte_state) as fh:
+            ls = json.load(fh)
+        self.assertEqual(ls["paging_win"], 3)
+
+    def test_decode_once_preserves_live_sim_and_defaults_to_absent(self):
+        # Case 1: lte_state.json has live sim="READY" -> preserved in rf.db cells and lte_state.json
+        with open(self.lte_state, "w", encoding="utf-8") as fh:
+            json.dump({"sim": "READY", "status": "CAPTURE_ARMED", "diag_open": True}, fh)
+
+        dlf1 = os.path.join(self.ring_dir, "0001.dlf")
+        with open(dlf1, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(111, 2100, 1, lte_decode.CH_CCCH, b"CCCH_1", ev=2),
+            ))
+
+        lte_decode._rspec = False
+        lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            ls1 = json.load(fh)
+        self.assertEqual(ls1["sim"], "READY")
+        self.assertEqual(ls1["state"], "DIAG_SIB_LIVE")
+
+        conn = sqlite3.connect(self.rfdb)
+        sims1 = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims1, ["READY"])
+
+        # Case 2: lte_state.json missing sim -> falls back to "ABSENT"
+        os.unlink(self.lte_state)
+        dlf2 = os.path.join(self.ring_dir, "0002.dlf")
+        with open(dlf2, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(112, 2100, 2, lte_decode.CH_CCCH, b"CCCH_2", ev=2),
+            ))
+
+        lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            ls2 = json.load(fh)
+        self.assertEqual(ls2["sim"], "ABSENT")
+
+        conn = sqlite3.connect(self.rfdb)
+        sims2 = [r[0] for r in conn.execute("SELECT sim FROM cells ORDER BY rowid").fetchall()]
+        conn.close()
+        self.assertEqual(sims2, ["READY", "ABSENT"])
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):

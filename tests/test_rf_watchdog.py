@@ -382,6 +382,52 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_per_cell_mib_baselines_avoid_false_reconfig_and_alert_per_cell(self):
+        fp_a = {"dl_bw": "n50", "phich": "one", "part_earfcn": "0"}
+        fp_b = {"dl_bw": "n100", "phich": "half", "part_earfcn": "0"}
+        fp_a_reconfig = {"dl_bw": "n75", "phich": "one", "part_earfcn": "0"}
+
+        # Cycle 1: two neighboring cells with different MIBs -> separate MIB_BASELINE alerts, no CELL_RECONFIG
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp_b, "by_cell": {"101:2100": fp_a, "202:2300": fp_b}}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["mibs"], {"101:2100": fp_a, "202:2300": fp_b})
+        mib_baselines = [a for a in alerts if a.get("rule") == "MIB_BASELINE"]
+        self.assertEqual([a["key"] for a in mib_baselines], ["MIB:101:2100", "MIB:202:2300"])
+        self.assertTrue(all("101:2100" in a["data"] or "202:2300" in a["data"] for a in mib_baselines))
+        self.assertEqual([a for a in alerts if a.get("rule") == "CELL_RECONFIG"], [])
+
+        # Cycle 2: global `last` flips back to cell A's MIB while per-cell MIBs are unchanged -> no alert, not dirty
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp_a, "by_cell": {"101:2100": fp_a, "202:2300": fp_b}}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "CELL_RECONFIG"], [])
+
+        # Cycle 3: cell A changes dl_bw -> CELL_RECONFIG emitted for 101:2100 only, cell B untouched
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp_a_reconfig, "by_cell": {"101:2100": fp_a_reconfig, "202:2300": fp_b}}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        reconfigs = [a for a in alerts if a.get("rule") == "CELL_RECONFIG"]
+        self.assertEqual(len(reconfigs), 1)
+        self.assertEqual(reconfigs[0]["sev"], "HIGH")
+        self.assertEqual(reconfigs[0]["key"], "MIB:101:2100")
+        self.assertIn("101:2100", reconfigs[0]["data"])
+        self.assertIn("n50->n75", reconfigs[0]["data"])
+        self.assertEqual(base["mibs"]["101:2100"], fp_a_reconfig)
+        self.assertEqual(base["mibs"]["202:2300"], fp_b)
+
+        reconfig_events = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(reconfig_events), 1)
+        evt_payload = json.loads(reconfig_events[0][3])
+        self.assertEqual(evt_payload["cell"], "101:2100")
+        self.assertEqual(evt_payload["dl_bw"], "n75")
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
