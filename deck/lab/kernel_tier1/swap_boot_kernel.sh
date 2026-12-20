@@ -218,15 +218,37 @@ STOCK_SHA256=$(sha256_file "$BOOT_IMG_ABS")
 KERNEL_SHA256=$(sha256_file "$KERNEL_IMG_ABS")
 STOCK_SIZE=$(wc -c < "$BOOT_IMG_ABS" | tr -d ' ')
 
-# Step 2: Unpack boot.img in an isolated temporary directory and verify ramdisk entries
+# Step 2: Unpack boot.img in isolated temporary directories:
+# - UNPACK_DIR uses `unpack -n` so kernel and ramdisk.cpio stay raw (no decompression)
+# - INSPECT_DIR uses plain `unpack` so `magiskboot cpio` can inspect decompressed ramdisk.cpio
+WORK_DIR=""
+STAGED_OUT=""
+cleanup() {
+  if [ -n "${WORK_DIR:-}" ]; then
+    rm -rf "$WORK_DIR"
+  fi
+  if [ -n "${STAGED_OUT:-}" ]; then
+    rm -f "$STAGED_OUT"
+  fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deck_tier1_swap.XXXXXX")
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 
 UNPACK_DIR="$WORK_DIR/unpack"
-mkdir -p "$UNPACK_DIR"
+INSPECT_DIR="$WORK_DIR/inspect"
+mkdir -p "$UNPACK_DIR" "$INSPECT_DIR"
 
 (
   cd "$UNPACK_DIR"
+  "$MAGISKBOOT_ABS" unpack -n "$BOOT_IMG_ABS" >/dev/null
+  [ -f ramdisk.cpio ] || die "magiskboot unpack -n did not produce ramdisk.cpio"
+)
+
+(
+  cd "$INSPECT_DIR"
   "$MAGISKBOOT_ABS" unpack "$BOOT_IMG_ABS" >/dev/null
   [ -f ramdisk.cpio ] || die "magiskboot unpack did not produce ramdisk.cpio"
 
@@ -253,7 +275,8 @@ mkdir -p "$UNPACK_DIR"
 
 RAMDISK_SHA_BEFORE=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
 
-# Swap ONLY the kernel payload
+# Swap ONLY the raw kernel payload and remove any stale split kernel_dtb
+rm -f "$UNPACK_DIR/kernel_dtb"
 cp "$KERNEL_IMG_ABS" "$UNPACK_DIR/kernel"
 
 RAMDISK_SHA_AFTER=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
@@ -299,13 +322,55 @@ ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_STOCK")
 
 printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST"
 
-# Step 4: Repack boot image with swapped kernel and untouched ramdisk.cpio
+# Step 4: Stage, repack without recompression, verify round-trip, and promote atomically
+OUT_DIR=$(dirname -- "$OUT_IMG_ABS")
+OUT_BASE=$(basename -- "$OUT_IMG_ABS")
+STAGED_OUT=$(mktemp "$OUT_DIR/.${OUT_BASE}.tmp.XXXXXX")
+
 (
   cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" repack "$BOOT_IMG_ABS" "$OUT_IMG_ABS" >/dev/null
+  "$MAGISKBOOT_ABS" repack -n "$BOOT_IMG_ABS" "$STAGED_OUT" >/dev/null
 )
 
-[ -f "$OUT_IMG_ABS" ] || die "magiskboot repack did not produce $OUT_IMG_ABS"
+[ -s "$STAGED_OUT" ] || die "magiskboot repack -n produced empty or missing output: $STAGED_OUT"
+
+# Post-repack verification: re-unpack staged image with -n and confirm exact kernel, DTB, and ramdisk
+VERIFY_DIR="$WORK_DIR/verify"
+mkdir -p "$VERIFY_DIR"
+(
+  cd "$VERIFY_DIR"
+  "$MAGISKBOOT_ABS" unpack -n "$STAGED_OUT" >/dev/null
+)
+
+[ -f "$VERIFY_DIR/kernel" ] || die "post-repack verification failed: magiskboot unpack -n did not produce kernel"
+[ -f "$VERIFY_DIR/ramdisk.cpio" ] || die "post-repack verification failed: magiskboot unpack -n did not produce ramdisk.cpio"
+
+if [ -f "$VERIFY_DIR/kernel_dtb" ]; then
+  VERIFY_KERNEL="$VERIFY_DIR/reconstructed_kernel"
+  cat "$VERIFY_DIR/kernel" "$VERIFY_DIR/kernel_dtb" > "$VERIFY_KERNEL"
+else
+  VERIFY_KERNEL="$VERIFY_DIR/kernel"
+fi
+
+REPACKED_KERNEL_SHA256=$(sha256_file "$VERIFY_KERNEL")
+[ "$REPACKED_KERNEL_SHA256" = "$KERNEL_SHA256" ] || \
+  die "post-repack verification failed: kernel SHA-256 mismatch ($REPACKED_KERNEL_SHA256 != $KERNEL_SHA256)"
+
+if [ -n "$STANDALONE_DTB" ]; then
+  "$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$VERIFY_KERNEL" --dtb "$STANDALONE_DTB" --compact >/dev/null || \
+    die "post-repack verification failed: DTB verification failed for repacked kernel payload"
+else
+  "$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$VERIFY_KERNEL" --compact >/dev/null || \
+    die "post-repack verification failed: DTB verification failed for repacked kernel payload"
+fi
+
+RAMDISK_SHA_REPACKED=$(sha256_file "$VERIFY_DIR/ramdisk.cpio")
+[ "$RAMDISK_SHA_REPACKED" = "$RAMDISK_SHA_BEFORE" ] || \
+  die "post-repack verification failed: ramdisk.cpio SHA-256 mismatch ($RAMDISK_SHA_REPACKED != $RAMDISK_SHA_BEFORE)"
+
+mv -f "$STAGED_OUT" "$OUT_IMG_ABS"
+STAGED_OUT=""
+
 OUT_SHA256=$(sha256_file "$OUT_IMG_ABS")
 TS_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
 

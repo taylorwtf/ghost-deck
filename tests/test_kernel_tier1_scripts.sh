@@ -118,25 +118,104 @@ EOF
 
 cat > "$MOCK_BIN/mock_magiskboot" <<'EOF'
 #!/bin/sh
+set -eu
 cmd="$1"
 shift
 case "$cmd" in
   unpack)
-    printf 'MOCK_KERNEL_OLD' > kernel
-    printf 'MOCK_RAMDISK_CPIO_CONTENT_V27' > ramdisk.cpio
+    no_comp=0
+    if [ "${1:-}" = "-n" ]; then
+      no_comp=1
+      shift
+    fi
+    img="$1"
+    python3 - "$img" "$no_comp" <<'PYEOF'
+import gzip, os, struct, sys
+from pathlib import Path
+
+img_path = Path(sys.argv[1])
+no_comp = sys.argv[2] == "1"
+data = img_path.read_bytes()
+
+MAGIC = b"MOCKBOOT"
+if data.startswith(MAGIC) and len(data) >= 24:
+    k_len, r_len = struct.unpack(">QQ", data[8:24])
+    kernel = data[24 : 24 + k_len]
+    ramdisk = data[24 + k_len : 24 + k_len + r_len]
+    split_dtb = os.environ.get("MOCK_SPLIT_KERNEL_DTB", "0") == "1"
+    if split_dtb and len(kernel) > 252059 and kernel[-252059 : -252055] == b"\xd0\x0d\xfe\xed":
+        Path("kernel").write_bytes(kernel[:-252059])
+        Path("kernel_dtb").write_bytes(kernel[-252059:])
+    else:
+        Path("kernel").write_bytes(kernel)
+    Path("ramdisk.cpio").write_bytes(ramdisk)
+else:
+    raw_ramdisk = b"MOCK_RAMDISK_CPIO_CONTENT_V27"
+    if no_comp:
+        Path("kernel").write_bytes(gzip.compress(b"MOCK_KERNEL_OLD"))
+        Path("ramdisk.cpio").write_bytes(gzip.compress(raw_ramdisk))
+    else:
+        Path("kernel").write_bytes(b"MOCK_KERNEL_OLD")
+        Path("ramdisk.cpio").write_bytes(raw_ramdisk)
+    # Emit stale kernel_dtb on stock unpack to verify swap_boot_kernel removes it
+    Path("kernel_dtb").write_bytes(b"MOCK_STALE_KERNEL_DTB")
+PYEOF
     exit 0
     ;;
   cpio)
     # $1 is ramdisk.cpio, $2 is "exists <entry>"
+    ramdisk_file="$1"
     entry="${2#exists }"
+    # Reject compressed ramdisk.cpio (gzip magic 1f 8b) to enforce non-`-n` inspection
+    python3 - "$ramdisk_file" <<'PYEOF'
+import sys
+from pathlib import Path
+head = Path(sys.argv[1]).read_bytes()[:2]
+if head == b"\x1f\x8b":
+    sys.stderr.write("mock_magiskboot cpio: refusing compressed ramdisk.cpio\n")
+    sys.exit(1)
+PYEOF
     if [ -n "${MOCK_MISSING_ENTRY:-}" ] && [ "$entry" = "$MOCK_MISSING_ENTRY" ]; then
       exit 1
     fi
     exit 0
     ;;
   repack)
-    # $1 is orig boot.img, $2 is output boot.img
-    cat kernel ramdisk.cpio > "$2"
+    no_comp=0
+    if [ "${1:-}" = "-n" ]; then
+      no_comp=1
+      shift
+    fi
+    orig_boot="$1"
+    out_boot="$2"
+    python3 - "$orig_boot" "$out_boot" "$no_comp" <<'PYEOF'
+import gzip, os, struct, sys
+from pathlib import Path
+
+out_path = Path(sys.argv[2])
+no_comp = sys.argv[3] == "1"
+
+kernel = Path("kernel").read_bytes()
+if not no_comp:
+    # Simulate magiskboot recompressing kernel when -n is omitted
+    kernel = gzip.compress(kernel)
+
+if Path("kernel_dtb").is_file():
+    # Simulate magiskboot appending stale kernel_dtb if still present
+    kernel += Path("kernel_dtb").read_bytes()
+
+ramdisk = Path("ramdisk.cpio").read_bytes()
+
+corrupt_mode = os.environ.get("MOCK_CORRUPT_REPACK", "")
+if corrupt_mode == "kernel":
+    kernel += b"CORRUPT_KERNEL_TAIL"
+elif corrupt_mode == "ramdisk":
+    ramdisk += b"CORRUPT_RAMDISK_TAIL"
+elif corrupt_mode == "compress":
+    kernel = gzip.compress(kernel)
+
+out_path.write_bytes(b"MOCKBOOT" + struct.pack(">QQ", len(kernel), len(ramdisk)) + kernel + ramdisk)
+PYEOF
     exit 0
     ;;
 esac
@@ -251,6 +330,76 @@ assert_eq "swap_boot_kernel creates swapped image" "1" "$([ -f "$SWAPPED_IMG" ] 
 assert_eq "swap_boot_kernel archives stock_boot.img" "1" "$([ -f "$BACKUP_DIR/stock_boot.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel writes stock_boot.sha256" "1" "$([ -f "$BACKUP_DIR/stock_boot.sha256" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel writes rollback_manifest.json" "1" "$([ -f "$BACKUP_DIR/rollback_manifest.json" ] && echo 1 || echo 0)"
+
+# Verify raw -n round-trip preserved exact Image.gz-dtb without double compression or stale kernel_dtb
+ROUNDTRIP_DIR="$TMPDIR_ROOT/roundtrip_check"
+mkdir -p "$ROUNDTRIP_DIR"
+(
+  cd "$ROUNDTRIP_DIR"
+  "$MOCK_BIN/mock_magiskboot" unpack -n "$SWAPPED_IMG"
+)
+RC=$?
+assert_eq "swap_boot_kernel repacked image unpacks cleanly with -n" "0" "$RC"
+cmp -s "$VALID_IMG" "$ROUNDTRIP_DIR/kernel"
+RC=$?
+assert_eq "swap_boot_kernel repacked kernel is byte-identical to Image.gz-dtb (no double-gzip or stale kernel_dtb)" "0" "$RC"
+python3 "$LAB_DIR/dtb_verify.py" --image "$ROUNDTRIP_DIR/kernel" --dtb "$VALID_DTB" --compact >/dev/null
+RC=$?
+assert_eq "swap_boot_kernel repacked kernel passes dtb_verify.py" "0" "$RC"
+
+# Split kernel_dtb during post-repack unpack -n still reconstructs and passes verification
+BACKUP_SPLIT="$TMPDIR_ROOT/backup_split"
+SWAPPED_SPLIT="$TMPDIR_ROOT/tier1-boot-split.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_SPLIT_KERNEL_DTB=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$BACKUP_SPLIT" --out "$SWAPPED_SPLIT" --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel handles split kernel_dtb during post-repack unpack -n" "0" "$RC"
+assert_contains "swap_boot_kernel split kernel_dtb status PASS" "$OUT" '"status":"PASS"'
+assert_eq "swap_boot_kernel split kernel_dtb creates swapped image" "1" "$([ -f "$SWAPPED_SPLIT" ] && echo 1 || echo 0)"
+
+# Simulated repack kernel corruption fails closed and leaves no --out or staged tmp file
+CORRUPT_OUT_DIR="$TMPDIR_ROOT/corrupt_out_kernel"
+mkdir -p "$CORRUPT_OUT_DIR"
+CORRUPT_OUT="$CORRUPT_OUT_DIR/bad-kernel.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK=kernel sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_corrupt_kernel" --out "$CORRUPT_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects corrupted repacked kernel" "1" "$RC"
+assert_contains "swap_boot_kernel reports kernel SHA-256 mismatch" "$OUT" "kernel SHA-256 mismatch"
+assert_eq "swap_boot_kernel corrupted kernel creates no --out file" "0" "$([ -e "$CORRUPT_OUT" ] && echo 1 || echo 0)"
+STAGED_LEFTOVERS=$(ls -A "$CORRUPT_OUT_DIR" | wc -l | tr -d ' ')
+assert_eq "swap_boot_kernel cleans up staged temp file on kernel corruption" "0" "$STAGED_LEFTOVERS"
+
+# Simulated repack double-compression fails closed with no --out file
+CORRUPT_COMP_DIR="$TMPDIR_ROOT/corrupt_out_comp"
+mkdir -p "$CORRUPT_COMP_DIR"
+CORRUPT_COMP_OUT="$CORRUPT_COMP_DIR/bad-comp.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK=compress sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" \
+  --backup-dir "$TMPDIR_ROOT/bak_corrupt_comp" --out "$CORRUPT_COMP_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects double-compressed repacked kernel" "1" "$RC"
+assert_eq "swap_boot_kernel double-compressed kernel creates no --out file" "0" "$([ -e "$CORRUPT_COMP_OUT" ] && echo 1 || echo 0)"
+
+# Simulated repack ramdisk corruption fails closed and preserves any pre-existing --out file
+CORRUPT_RAMDISK_DIR="$TMPDIR_ROOT/corrupt_out_ramdisk"
+mkdir -p "$CORRUPT_RAMDISK_DIR"
+CORRUPT_RAMDISK_OUT="$CORRUPT_RAMDISK_DIR/existing-out.img"
+printf 'PRE_EXISTING_SENTINEL' > "$CORRUPT_RAMDISK_OUT"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK=ramdisk sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" \
+  --backup-dir "$TMPDIR_ROOT/bak_corrupt_ramdisk" --out "$CORRUPT_RAMDISK_OUT" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects corrupted repacked ramdisk" "1" "$RC"
+assert_contains "swap_boot_kernel reports ramdisk.cpio SHA-256 mismatch" "$OUT" "ramdisk.cpio SHA-256 mismatch"
+assert_eq "swap_boot_kernel preserves pre-existing --out on failure" "PRE_EXISTING_SENTINEL" "$(cat "$CORRUPT_RAMDISK_OUT")"
+STAGED_RAMDISK_COUNT=$(ls -A "$CORRUPT_RAMDISK_DIR" | wc -l | tr -d ' ')
+assert_eq "swap_boot_kernel leaves no staged temp file on ramdisk corruption" "1" "$STAGED_RAMDISK_COUNT"
 
 # Symlinked input boot.img refused
 SYM_BOOT="$TMPDIR_ROOT/sym_boot.img"
