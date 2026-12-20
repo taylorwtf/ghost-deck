@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import collections, json, os, queue, sqlite3, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -15,8 +15,9 @@ MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 HA_URL = os.environ.get("HA_URL", "http://192.168.137.1:8123")  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_TOKEN_FILE = "/root/deck/ha_token"
+HA_OK = "/data/adb/edge-core/ha_ok"
 HA_TIMEOUT = 2
-HA_QUEUE_MAX = 64
+HA_QUEUE_MAX = 200
 HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
@@ -25,9 +26,13 @@ _hb = 0
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
+_ha_retry = collections.deque()
 _ha_consec_fails = 0
 _ha_cooldown_until = 0.0
 _HA_STOP = object()
+_HA_RESET = object()
+_alert_seq = 0
+_tracked_alerts = {}
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
@@ -49,17 +54,37 @@ def _read_ha_token():
         return ""
 
 
-def _ha_deliver(entity, state, attrs):
-    global _ha_consec_fails, _ha_cooldown_until
-    now_mono = time.monotonic()
-    if now_mono < _ha_cooldown_until:
+def _touch_ha_ok():
+    path = HA_OK
+    if not path:
         return
+    try:
+        with open(path, "a", encoding="utf-8"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _extract_http_status(resp):
+    status = getattr(resp, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    getcode = getattr(resp, "getcode", None)
+    if callable(getcode):
+        code = getcode()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return 200
+
+
+def _ha_send(entity, state, attrs):
     base_url = (HA_URL or "").strip().rstrip("/")
     if not base_url:
-        return
+        return False
     tok = _read_ha_token()
     if not tok:
-        return
+        return False
     try:
         req = urllib.request.Request(
             f"{base_url}/api/states/{entity}",
@@ -68,24 +93,123 @@ def _ha_deliver(entity, state, attrs):
                      "Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=HA_TIMEOUT) as resp:
             resp.read()
+            status = _extract_http_status(resp)
+        if 200 <= status < 300:
+            _touch_ha_ok()
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _ha_deliver(entity, state, attrs):
+    global _ha_consec_fails, _ha_cooldown_until
+    now_mono = time.monotonic()
+    if now_mono < _ha_cooldown_until:
+        return False
+    base_url = (HA_URL or "").strip().rstrip("/")
+    if not base_url:
+        return False
+    tok = _read_ha_token()
+    if not tok:
+        return False
+    if _ha_send(entity, state, attrs):
         _ha_consec_fails = 0
         _ha_cooldown_until = 0.0
-    except Exception:
-        _ha_consec_fails += 1
-        delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
-        _ha_cooldown_until = time.monotonic() + delay
+        return True
+    _ha_consec_fails += 1
+    delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
+    _ha_cooldown_until = time.monotonic() + delay
+    return False
+
+
+def _ha_is_retryable(entity):
+    return entity != "sensor.rfdeck_link"
+
+
+def _ha_enqueue_retry(item):
+    if not _ha_is_retryable(item[0]):
+        return
+    cap = max(1, int(HA_QUEUE_MAX))
+    with _ha_lock:
+        while len(_ha_retry) >= cap:
+            _ha_retry.popleft()
+        _ha_retry.append(item)
+
+
+def _ha_flush_retries():
+    while True:
+        if time.monotonic() < _ha_cooldown_until:
+            return False
+        with _ha_lock:
+            if not _ha_retry:
+                return True
+            item = _ha_retry.popleft()
+        entity, state, attrs = item
+        if not _ha_deliver(entity, state, attrs):
+            if time.monotonic() < _ha_cooldown_until:
+                with _ha_lock:
+                    cap = max(1, int(HA_QUEUE_MAX))
+                    if len(_ha_retry) < cap:
+                        _ha_retry.appendleft(item)
+            return False
 
 
 def _ha_worker_loop(q):
     while True:
-        item = q.get()
+        with _ha_lock:
+            has_retry = bool(_ha_retry)
+        if has_retry:
+            wait_s = _ha_cooldown_until - time.monotonic()
+            if wait_s <= 0:
+                _ha_flush_retries()
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    continue
+            else:
+                try:
+                    item = q.get(timeout=wait_s)
+                except queue.Empty:
+                    _ha_flush_retries()
+                    continue
+        else:
+            item = q.get()
         try:
             if item is _HA_STOP:
                 return
+            if item is _HA_RESET:
+                with _ha_lock:
+                    _ha_retry.clear()
+                continue
             entity, state, attrs = item
-            _ha_deliver(entity, state, attrs)
+            if time.monotonic() < _ha_cooldown_until:
+                _ha_enqueue_retry(item)
+                continue
+            if not _ha_flush_retries():
+                _ha_enqueue_retry(item)
+                continue
+            if not _ha_deliver(entity, state, attrs) and time.monotonic() < _ha_cooldown_until:
+                _ha_enqueue_retry(item)
         finally:
             q.task_done()
+
+
+def _reset_ha_worker_pending():
+    with _ha_lock:
+        _ha_retry.clear()
+        q = _ha_queue
+    if q is not None:
+        while True:
+            try:
+                q.get_nowait()
+                q.task_done()
+            except queue.Empty:
+                break
+        try:
+            q.put_nowait(_HA_RESET)
+        except queue.Full:
+            pass
 
 
 def _ensure_ha_worker():
@@ -113,6 +237,8 @@ def stop_ha_worker(timeout=5.0, drain=True):
         t = _ha_worker
         _ha_queue = None
         _ha_worker = None
+        if not drain:
+            _ha_retry.clear()
     if q is not None:
         if not drain:
             while True:
@@ -133,6 +259,7 @@ def stop_ha_worker(timeout=5.0, drain=True):
     if t is not None and t.is_alive():
         t.join(timeout=timeout)
     with _ha_lock:
+        _ha_retry.clear()
         _ha_consec_fails = 0
         _ha_cooldown_until = 0.0
 
@@ -204,6 +331,8 @@ def run_cycle(base, alerts, dirty=False):
         base = {"bssids": {}, "ssid_bss": {}}
         alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         dirty = True
+        _tracked_alerts.clear()
+        _reset_ha_worker_pending()
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -363,21 +492,28 @@ def run_cycle(base, alerts, dirty=False):
     finally:
         db.close()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
+    global _hb, _alert_seq
+    alerts = alerts[-200:]
     pending_pushes = []
     for a in alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
+        aid = id(a)
+        entry = _tracked_alerts.get(aid)
+        if entry is None or entry[0] is not a:
+            _alert_seq += 1
+            _tracked_alerts[aid] = (a, _alert_seq)
             pending_pushes.append((
                 "sensor.rfdeck_alert",
                 a.get("rule"),
                 {"sev": a.get("sev"), "data": a.get("data"),
                  "key": a.get("key", ""), "ts": a.get("ts")},
             ))
-    global _hb
+    live_ids = {id(a) for a in alerts}
+    for aid in list(_tracked_alerts):
+        if aid not in live_ids:
+            del _tracked_alerts[aid]
     _hb += 1
     if _hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
-    alerts = alerts[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
