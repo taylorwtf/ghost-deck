@@ -9,6 +9,7 @@ for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import db_helper
 import lte_decode as _lte_decode
 
 RING = "/root/deck/ld_test_ring"
@@ -134,26 +135,6 @@ def save_state(st):
 _sha_cache = {}
 _sha256_file = _lte_decode._sha256_file
 
-_RFDB_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
-    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
-    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
-    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
-    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
-)
-
-def _open_rfdb():
-    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
-    try:
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-    except Exception:
-        c.close()
-        raise
-    return c
-
 def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
                 mib_rows=(), paging_rows=(), cells_rows=()):
     batches = (
@@ -166,25 +147,14 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     )
     if not any(rows for _, rows in batches):
         return False
-    c = _open_rfdb()
-    try:
+    with db_helper.connect_rw(RFDB, isolation_level=None) as c:
         c.execute("BEGIN IMMEDIATE")
-        for ddl in _RFDB_SCHEMA:
-            c.execute(ddl)
+        db_helper.ensure_schema(c)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
         c.execute("COMMIT")
         return True
-    except Exception:
-        if c.in_transaction:
-            try:
-                c.execute("ROLLBACK")
-            except Exception:
-                pass
-        raise
-    finally:
-        c.close()
 
 def db_upsert_obs(ts, sim, data):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])

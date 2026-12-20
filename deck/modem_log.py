@@ -41,6 +41,7 @@ GONE_AFTER_S = 900          # a cell not re-observed for this long => cell_gone
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
+import db_helper
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 from state_io import RotatingJsonlWriter, atomic_write_json
 
@@ -189,38 +190,36 @@ def ring_feed_status():
 def db_latest():
     out = {}
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True, timeout=10)
-        try:
-            r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
-            if r:
-                out["phy_last"] = {"ts": r[0], "rssi": r[1]}
-        except Exception:
-            pass
-        try:
-            r = c.execute("select ts,pci,earfcn,data from sib1 order by ts desc limit 1").fetchone()
-            if r:
-                out["sib1_last"] = {"ts": r[0], "pci": r[1], "earfcn": r[2], "data": r[3]}
-        except Exception:
-            pass
-        try:
-            r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
-            if r:
-                out["mib_last"] = {"ts": r[0], "facts": r[1]}
-        except Exception:
-            pass
-        c.close()
+        with db_helper.connect_ro(RFDB) as c:
+            try:
+                r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
+                if r:
+                    out["phy_last"] = {"ts": r[0], "rssi": r[1]}
+            except Exception:
+                pass
+            try:
+                r = c.execute("select ts,pci,earfcn,data from sib1 order by ts desc limit 1").fetchone()
+                if r:
+                    out["sib1_last"] = {"ts": r[0], "pci": r[1], "earfcn": r[2], "data": r[3]}
+            except Exception:
+                pass
+            try:
+                r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
+                if r:
+                    out["mib_last"] = {"ts": r[0], "facts": r[1]}
+            except Exception:
+                pass
     except Exception:
         pass
     return out
 
 def evts_insert(kind, data):
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)")
-        c.execute("INSERT INTO events VALUES(?,?,?,?)",
-                  (time.time(), "modem_log", kind, json.dumps(data)))
-        c.commit()
-        c.close()
+        with db_helper.connect_rw(RFDB) as c:
+            db_helper.ensure_schema(c)
+            c.execute("INSERT INTO events VALUES(?,?,?,?)",
+                      (time.time(), "modem_log", kind, json.dumps(data)))
+            c.commit()
     except Exception:
         pass
 

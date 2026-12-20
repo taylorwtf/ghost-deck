@@ -7,6 +7,7 @@ import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threa
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+import db_helper
 import trusted_io
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
@@ -45,23 +46,13 @@ LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 def log(*a): print("[collector]", *a, flush=True)
 
 def db_init():
-    c = sqlite3.connect(DB, timeout=15)
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
-    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
-    """)
-    c.commit()
+    c = db_helper.open_rw(DB)
+    try:
+        db_helper.ensure_schema(c)
+        c.commit()
+    except Exception:
+        c.close()
+        raise
     return c
 
 def load_oui():

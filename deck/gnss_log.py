@@ -32,6 +32,7 @@ HEARTBEAT_S = 600
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
+import db_helper
 from state_io import RotatingJsonlWriter
 
 def dumpsys_location():
@@ -87,13 +88,11 @@ def parse_fixes(text):
 
 def db_insert_fix(ts, f):
     try:
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-                  "sats INTEGER,cn0 REAL)")
-        c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                  (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
-        c.commit()
-        c.close()
+        with db_helper.connect_rw(RFDB) as c:
+            db_helper.ensure_schema(c)
+            c.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)",
+                      (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None))
+            c.commit()
         return True
     except Exception:
         return False

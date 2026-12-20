@@ -20,9 +20,15 @@ import os
 import select
 import sqlite3
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+_DECK_DIR = str(Path(__file__).resolve().parents[2])
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import db_helper
 
 from . import (
     DEFAULT_HWRNG_PATH,
@@ -328,21 +334,17 @@ def probe_ring_manifest(
     err: Optional[str] = None
 
     if db_readable:
-        conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
-            )
-            table_exists = cur.fetchone() is not None
-            if table_exists:
-                row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
-                row_count = int(row[0]) if row else 0
+            with db_helper.connect_ro(db_str) as conn:
+                cur = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
+                )
+                table_exists = cur.fetchone() is not None
+                if table_exists:
+                    row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
+                    row_count = int(row[0]) if row else 0
         except sqlite3.Error as exc:
             err = str(exc)
-        finally:
-            if conn is not None:
-                conn.close()
     elif not db_exists:
         err = "rfdb_missing"
     else:
@@ -378,8 +380,7 @@ def read_ring_manifest_rows(
     db_str = str(rfdb_path)
     if not os.path.isfile(db_str):
         return []
-    conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
-    try:
+    with db_helper.connect_ro(db_str) as conn:
         cur = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
         )
@@ -388,8 +389,6 @@ def read_ring_manifest_rows(
         rows = conn.execute(
             "SELECT path, size, sha, ts FROM ring_manifest ORDER BY ts ASC, path ASC"
         ).fetchall()
-    finally:
-        conn.close()
 
     out: List[Dict[str, Any]] = []
     for path, size, sha, ts in rows:

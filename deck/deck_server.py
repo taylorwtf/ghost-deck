@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +22,9 @@ READF_ALLOWED_FILENAMES = (
     "watchdog_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+import db_helper
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -1505,10 +1508,10 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
     return {"pruned": pruned, "freed_bytes": freed_bytes, "errors": errors}
 
 def s2_db():
-    return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
+    return db_helper.open_ro(RFDB)
 
 def wr_db():
-    return sqlite3.connect(RFDB)
+    return db_helper.open_rw(RFDB)
 
 def wifi_rows(n=24, conn=None):
     own = conn is None

@@ -132,11 +132,13 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
+        for table in ("phy", "sib1", "mib", "paging"):
+            self.db.execute(f"DROP TABLE IF EXISTS {table}")
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
-        # None of phy, sib1, mib, paging exist yet
+        # None of phy, sib1, mib, paging exist in this legacy DB state
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
