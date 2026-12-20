@@ -2243,6 +2243,7 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
+        cur_h = int(now // 3600)
         arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
@@ -2256,7 +2257,14 @@ def insights_bundle():
             m60 = 0
             first60 = None
             last60 = None
+            hours = [0] * 24
             for ts, v in pts:
+                idx = 23 - (cur_h - int(ts // 3600))
+                if idx < 0:
+                    idx = 0
+                elif idx > 23:
+                    idx = 23
+                hours[idx] += 1
                 if ts >= now - 3600:
                     if first60 is None:
                         first60 = ts
@@ -2281,6 +2289,7 @@ def insights_bundle():
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
                 "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "hours": hours,
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
                 "note": note,
                 "labeled": bool(note),
