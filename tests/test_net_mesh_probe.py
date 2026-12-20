@@ -350,6 +350,11 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         def fake_pubkey(_wg: str, _priv: str) -> Tuple[int, str, str]:
             return 0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""
 
+        registered_ifaces: List[str] = []
+        registered_netns: List[str] = []
+        registered_files: List[str] = []
+        expected_ns = wireguard.default_peer_netns_name()
+
         res = wireguard.run_wireguard_stage2(
             key_dir=key_dir,
             handshake_timeout_s=1.0,
@@ -357,12 +362,84 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             run_cmd=fake_run,
             pubkey_runner=fake_pubkey,
             udp_probe_fn=lambda _ip, _port, _payload: None,
+            registered_interfaces=registered_ifaces,
+            registered_netns=registered_netns,
+            registered_files=registered_files,
         )
         self.assertEqual(res["status"], "VERIFIED")
         self.assertTrue(res["handshake_verified"])
         self.assertEqual(res["rx_bytes"], 148)
         self.assertEqual(res["tx_bytes"], 220)
         self.assertEqual(res["created_interfaces"], ["wg-lab0", "wg-lab1"])
+        self.assertEqual(res["created_netns"], [expected_ns])
+        self.assertEqual(res["peer_netns"], expected_ns)
+        self.assertEqual(registered_netns, [expected_ns])
+
+        # Verify loopback peer netns isolation command sequence.
+        self.assertIn(["/usr/bin/ip", "netns", "add", expected_ns], seen_cmds)
+        create_wg1_idx = seen_cmds.index(
+            ["/usr/bin/ip", "link", "add", "dev", "wg-lab1", "type", "wireguard"]
+        )
+        move_wg1_idx = seen_cmds.index(
+            ["/usr/bin/ip", "link", "set", "wg-lab1", "netns", expected_ns]
+        )
+        addr_wg1_idx = seen_cmds.index(
+            [
+                "/usr/bin/ip",
+                "netns",
+                "exec",
+                expected_ns,
+                "/usr/bin/ip",
+                "addr",
+                "add",
+                "10.99.77.2/30",
+                "dev",
+                "wg-lab1",
+            ]
+        )
+        cfg_wg1_cmds = [
+            c
+            for c in seen_cmds
+            if c[:6] == ["/usr/bin/ip", "netns", "exec", expected_ns, "/usr/bin/wg", "set"]
+            and c[6] == "wg-lab1"
+        ]
+        self.assertEqual(len(cfg_wg1_cmds), 1)
+        cfg_wg1_idx = seen_cmds.index(cfg_wg1_cmds[0])
+        up_wg1_idx = seen_cmds.index(
+            [
+                "/usr/bin/ip",
+                "netns",
+                "exec",
+                expected_ns,
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "up",
+                "dev",
+                "wg-lab1",
+            ]
+        )
+        self.assertLess(create_wg1_idx, move_wg1_idx)
+        self.assertLess(move_wg1_idx, addr_wg1_idx)
+        self.assertLess(addr_wg1_idx, cfg_wg1_idx)
+        self.assertLess(cfg_wg1_idx, up_wg1_idx)
+
+        # Verify teardown deletes the peer namespace before residual interfaces.
+        td_plan = teardown.TeardownPlan(
+            wg_interfaces=list(registered_ifaces),
+            wg_netns=list(registered_netns),
+            ephemeral_files=list(registered_files),
+            ip_path="/usr/bin/ip",
+        )
+        td_cmds = teardown.build_teardown_commands(td_plan)
+        self.assertEqual(
+            td_cmds,
+            [
+                ["/usr/bin/ip", "netns", "del", expected_ns],
+                ["/usr/bin/ip", "link", "del", "dev", "wg-lab0"],
+                ["/usr/bin/ip", "link", "del", "dev", "wg-lab1"],
+            ],
+        )
 
         # Verify 0600 permissions on ephemeral private key files.
         for key_path in res["key_files"]:
@@ -374,6 +451,127 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         flat = " ".join(" ".join(c) for c in seen_cmds).lower()
         for forbidden in ("veth", "vxlan", "nft", "modprobe", "insmod"):
             self.assertNotIn(forbidden, flat)
+
+    def test_wireguard_stage2_netns_unavailable_returns_standby(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys_no_netns")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_pubkey(_wg: str, _priv: str) -> Tuple[int, str, str]:
+            return 0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""
+
+        for err_msg in (
+            "Operation not permitted",
+            "unshare failed: Function not implemented",
+        ):
+            seen_cmds: List[List[str]] = []
+
+            def fake_run(
+                cmd: Sequence[str], _timeout: float, _err: str = err_msg
+            ) -> Tuple[int, str, str]:
+                seen_cmds.append(list(cmd))
+                if cmd[1:] == ["genkey"]:
+                    return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+                if cmd[1:3] == ["netns", "add"]:
+                    return 1, "", _err
+                return 0, "", ""
+
+            res = wireguard.run_wireguard_stage2(
+                key_dir=key_dir,
+                handshake_timeout_s=1.0,
+                which_fn=fake_which,
+                run_cmd=fake_run,
+                pubkey_runner=fake_pubkey,
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertEqual(res["reason"], net_mesh_probe.STANDBY_NETNS_UNAVAILABLE)
+            self.assertIn("--peer-endpoint", res["detail"])
+            self.assertIn("--peer-public-key", res["detail"])
+            self.assertEqual(res["created_interfaces"], [])
+            self.assertEqual(res["created_netns"], [])
+            # Should not attempt to create wg interfaces after netns creation fails.
+            self.assertFalse(any(c[1:3] == ["link", "add"] for c in seen_cmds))
+
+    def test_run_probe_stage2_local_loopback_netns_and_teardown(self) -> None:
+        seen_cmds: List[List[str]] = []
+        expected_ns = wireguard.default_peer_netns_name()
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t148\t220\toff\n",
+                    "",
+                )
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            return wireguard.run_wireguard_stage2(
+                **kwargs,
+                pubkey_runner=lambda _wg, _priv: (
+                    0,
+                    "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n",
+                    "",
+                ),
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        self.assertIn(["/usr/bin/ip", "netns", "add", expected_ns], seen_cmds)
+        self.assertIn(["/usr/bin/ip", "link", "set", "wg-lab1", "netns", expected_ns], seen_cmds)
+        self.assertIn(["/usr/bin/ip", "netns", "del", expected_ns], seen_cmds)
+        del_ns_idx = seen_cmds.index(["/usr/bin/ip", "netns", "del", expected_ns])
+        del_wg0_idx = seen_cmds.index(["/usr/bin/ip", "link", "del", "dev", "wg-lab0"])
+        self.assertLess(del_ns_idx, del_wg0_idx)
 
     def test_htb_interface_guardrails_and_command_generation(self) -> None:
         self.assertEqual(htb_qos.validate_htb_target_interface("wg-lab0")[0], True)
@@ -424,6 +622,7 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
 
         plan = teardown.TeardownPlan(
             wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-1234"],
             htb_interface="rndis0",
             htb_restore_kind="pfifo_fast",
             ephemeral_files=[key_file],
@@ -431,12 +630,13 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             tc_path="/sbin/tc",
         )
         cmds = teardown.build_teardown_commands(plan)
-        # HTB qdisc del -> restore pfifo_fast -> delete wg-lab0 -> delete wg-lab1
+        # HTB qdisc del -> restore pfifo_fast -> delete netns -> delete wg-lab0 -> delete wg-lab1
         self.assertEqual(
             cmds,
             [
                 ["/sbin/tc", "qdisc", "del", "dev", "rndis0", "root"],
                 ["/sbin/tc", "qdisc", "replace", "dev", "rndis0", "root", "pfifo_fast"],
+                ["/sbin/ip", "netns", "del", "wg-lab-peer-1234"],
                 ["/sbin/ip", "link", "del", "dev", "wg-lab0"],
                 ["/sbin/ip", "link", "del", "dev", "wg-lab1"],
             ],
@@ -448,6 +648,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             executed.append(list(cmd))
             if cmd[1:3] == ["link", "show"]:
                 return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
             if cmd[1:3] == ["qdisc", "show"]:
                 return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
             return 0, "", ""
@@ -466,7 +668,22 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
         self.assertEqual(len(executed), count_after_first)
         self.assertEqual(res1, res2)
         self.assertTrue(res1["verification"]["clean"])
+        self.assertEqual(res1["verification"]["stale_netns"], [])
         self.assertFalse(os.path.exists(key_file))
+
+        # Verify stale netns detection when ip netns list still contains the namespace.
+        def fake_run_stale_ns(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "wg-lab-peer-1234 (id: 0)\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        dirty = teardown.verify_clean_teardown(plan, run_cmd=fake_run_stale_ns)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(dirty["stale_netns"], ["wg-lab-peer-1234"])
 
     def test_deadman_watchdog_triggers_on_timeout_in_detached_subprocess(self) -> None:
         # Use harmless shims for ip and tc that log invocations to a file.
@@ -482,7 +699,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
 
         trigger_log = os.path.join(self.tmpdir, "deadman_triggered.json")
         plan = teardown.TeardownPlan(
-            wg_interfaces=["wg-lab0"],
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-9999"],
             htb_interface="wg-lab0",
             ephemeral_files=[key_file],
             ip_path=shim_bin,
@@ -515,7 +733,9 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             logged_lines,
             [
                 "qdisc del dev wg-lab0 root",
+                "netns del wg-lab-peer-9999",
                 "link del dev wg-lab0",
+                "link del dev wg-lab1",
             ],
         )
         wd.disarm()

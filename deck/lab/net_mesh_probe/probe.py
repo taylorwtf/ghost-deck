@@ -94,7 +94,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         snapshot_deck_server,
     )
     from deck.lab.net_mesh_probe.teardown import TeardownManager, TeardownPlan
-    from deck.lab.net_mesh_probe.wireguard import run_wireguard_stage2
+    from deck.lab.net_mesh_probe.wireguard import default_peer_netns_name, run_wireguard_stage2
 else:
     from . import (
         DEFAULT_DURATION_S,
@@ -146,7 +146,7 @@ else:
         snapshot_deck_server,
     )
     from .teardown import TeardownManager, TeardownPlan
-    from .wireguard import run_wireguard_stage2
+    from .wireguard import default_peer_netns_name, run_wireguard_stage2
 
 
 def _utc_iso() -> str:
@@ -379,8 +379,12 @@ def run_probe(
         # Build pre-armed teardown plan so even crash/SIGKILL cleans up everything.
         loopback_mode = not (config.peer_endpoint and config.peer_public_key)
         planned_ifaces: List[str] = [config.wg_iface]
+        planned_netns: List[str] = []
+        planned_peer_netns: Optional[str] = None
         planned_files: List[str] = [os.path.join(paths["key_dir"], f"{config.wg_iface}.key")]
         if loopback_mode:
+            planned_peer_netns = default_peer_netns_name()
+            planned_netns.append(planned_peer_netns)
             planned_ifaces.append(config.wg_peer_iface)
             planned_files.append(os.path.join(paths["key_dir"], f"{config.wg_peer_iface}.key"))
 
@@ -390,6 +394,7 @@ def run_probe(
         )
         teardown_plan = TeardownPlan(
             wg_interfaces=planned_ifaces,
+            wg_netns=planned_netns,
             htb_interface=htb_target if htb_allowed else None,
             htb_restore_kind=None,
             ephemeral_files=planned_files,
@@ -422,11 +427,13 @@ def run_probe(
                 peer_port=config.wg_peer_port,
                 peer_endpoint=config.peer_endpoint,
                 peer_public_key=config.peer_public_key,
+                peer_netns=planned_peer_netns,
                 key_dir=paths["key_dir"],
                 handshake_timeout_s=min(8.0, float(config.duration_s)),
                 which_fn=which_fn,
                 run_cmd=run_cmd,
                 registered_interfaces=teardown_plan.wg_interfaces,
+                registered_netns=teardown_plan.wg_netns,
                 registered_files=teardown_plan.ephemeral_files,
             )
 
