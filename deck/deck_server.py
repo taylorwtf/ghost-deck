@@ -1890,6 +1890,23 @@ def mib_fp(mib):
         return ""
     return ",".join(str(mib.get(k, "")) for k in ("dl_bw", "phich", "sched_br", "part_earfcn"))
 
+INSIGHTS_MIN_SAMPLES = 5
+INSIGHTS_MIN_SPAN_S = 300.0
+INSIGHTS_MAX_SLOPE = 20.0
+_FIRST_SEEN_LOCK = threading.Lock()
+_FIRST_SEEN_DB_ID = None
+_FIRST_SEEN_CACHE = {}
+_FIRST_SEEN_MAX_ENTRIES = 4096
+
+
+def _rfdb_identity():
+    try:
+        st = os.stat(RFDB)
+        return (RFDB, st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
 def insights_bundle():
     now = time.time()
     t24 = now - 86400
@@ -1911,25 +1928,42 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
+        arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
-            if n < 5:
+            if n < INSIGHTS_MIN_SAMPLES:
                 continue
             pts.sort()
+            first24 = pts[0][0]
             last = pts[-1][0]
+            last_rssi = pts[-1][1]
             sx = sy = sxx = sxy = 0.0
             m60 = 0
+            first60 = None
+            last60 = None
             for ts, v in pts:
                 if ts >= now - 3600:
+                    if first60 is None:
+                        first60 = ts
+                    last60 = ts
                     x = (ts - now) / 3600.0
                     sx += x; sy += v; sxx += x * x; sxy += x * v; m60 += 1
             slope = 0.0
-            if m60 >= 5 and (m60 * sxx - sx * sx) != 0:
-                slope = (m60 * sxy - sx * sy) / (m60 * sxx - sx * sx)
+            denom = m60 * sxx - sx * sx
+            if (
+                m60 >= INSIGHTS_MIN_SAMPLES
+                and first60 is not None
+                and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
+                and denom != 0
+            ):
+                raw_slope = (m60 * sxy - sx * sy) / denom
+                if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
+                    slope = raw_slope
             ci = max(range(n), key=lambda i: pts[i][1])
             note = notes.get(key, "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),
+                "last_rssi": last_rssi,
                 "slope": round(slope, 2),
                 "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
@@ -1937,11 +1971,37 @@ def insights_bundle():
                 "labeled": bool(note),
                 "label": note or names.get(key, key[:16]),
             }
+            if first24 and now - first24 < 900:
+                arrival_candidates.append((key, first24))
         arr = []
-        for key, mn in c.execute("SELECT key,MIN(ts) FROM rssi_hist GROUP BY key"):
-            if mn and now - mn < 900 and key in out["contacts"]:
-                arr.append(key)
-        out["arrivals"] = arr[:50]
+        if arrival_candidates:
+            db_id = _rfdb_identity()
+            global _FIRST_SEEN_DB_ID
+            for key, first24 in arrival_candidates:
+                cached_mn = None
+                if db_id is not None:
+                    with _FIRST_SEEN_LOCK:
+                        if _FIRST_SEEN_DB_ID != db_id:
+                            _FIRST_SEEN_CACHE.clear()
+                            _FIRST_SEEN_DB_ID = db_id
+                        cached_mn = _FIRST_SEEN_CACHE.get(key)
+                if cached_mn is None:
+                    has_older = c.execute(
+                        "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
+                        (key, t24),
+                    ).fetchone()
+                    cached_mn = (t24 - 1.0) if has_older is not None else first24
+                    if db_id is not None:
+                        with _FIRST_SEEN_LOCK:
+                            if _FIRST_SEEN_DB_ID == db_id:
+                                if len(_FIRST_SEEN_CACHE) >= _FIRST_SEEN_MAX_ENTRIES:
+                                    _FIRST_SEEN_CACHE.clear()
+                                _FIRST_SEEN_CACHE[key] = cached_mn
+                if cached_mn and now - cached_mn < 900:
+                    arr.append(key)
+                    if len(arr) >= 50:
+                        break
+        out["arrivals"] = arr
         out["approaching"] = sorted(
             [k for k, d in out["contacts"].items() if d["slope"] >= 0.4],
             key=lambda k: -out["contacts"][k]["slope"])[:50]

@@ -1482,11 +1482,8 @@ function updateCbRow(row,c,nowS){
  if(sigTxt!==row.sigTxt){row.sigTxt=sigTxt;row.svTxt.nodeValue=sigTxt;}
  updateSparkNode(row,c.skey);
  var tk=c.skey||c.key,td=(INS&&INS.contacts)?INS.contacts[tk]:null;
- var trShow=false,trCls="tr",trTxt="";
- if(td){
-  if(td.slope>=0.4){trShow=true;trCls="tr tru";trTxt="\u25B2"+td.slope;}
-  else if(td.slope<=-0.4){trShow=true;trCls="tr trd";trTxt="\u25BC"+td.slope;}
- }
+ var tb=td?trendBadge(td.slope):null;
+ var trShow=!!tb,trCls=tb?tb.cls:"tr",trTxt=tb?tb.txt:"";
  if(trShow!==row.trShow){row.trShow=trShow;row.tr.style.display=trShow?"":"none";}
  if(trShow){
   if(trCls!==row.trCls){row.trCls=trCls;row.tr.className=trCls;}
@@ -2032,23 +2029,40 @@ var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,SND=true,EYE=false,NIGHT=false,D
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){return r.json()}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
-function narr(){if(!INS)return;var cs=INS.contacts,sent=[];
- var i,k;
- for(i=0;i<INS.arrivals.length&&i<4;i++){k=INS.arrivals[i];
+var TREND_SLOPE_MIN=0.4,TREND_SLOPE_MAX=20;
+function trendBadge(slope){
+ if(typeof slope!=="number"||!isFinite(slope))return null;
+ var a=Math.abs(slope);
+ if(a<TREND_SLOPE_MIN||a>TREND_SLOPE_MAX)return null;
+ if(slope>0)return {dir:1,cls:"tr tru",txt:"\u25B2"+slope,html:'<span class="tr tru">&#9650;'+slope+'</span>'};
+ return {dir:-1,cls:"tr trd",txt:"\u25BC"+slope,html:'<span class="tr trd">&#9660;'+slope+'</span>'};
+}
+function narr(){if(!INS)return;var cs=INS.contacts||{},sent=[];
+ var arr=INS.arrivals||[],ap=INS.approaching||[],rc=INS.receding||[];
+ var i,k,c,tb,apN=0,rcN=0,lvlTxt;
+ for(i=0;i<arr.length&&i<4;i++){k=arr[i];
   sent.push('<span class="nw">NEW</span> <b>'+esc(cs[k]?cs[k].label:k.slice(0,14))+'</b> appeared in the last 15 min');}
- for(i=0;i<INS.approaching.length&&i<4;i++){k=INS.approaching[i];
-  if(Math.abs(cs[k].slope)<=20)sent.push('<span class="up">&#9650; APPROACHING</span> <b>'+esc(cs[k].label)+'</b> +'+cs[k].slope+' dB/h now '+cs[k].close+' dBm');}
- for(i=0;i<INS.receding.length&&i<3;i++){k=INS.receding[i];
-  if(Math.abs(cs[k].slope)<=20)sent.push('<span class="dn">&#9660; RECEDING</span> <b>'+esc(cs[k].label)+'</b> '+cs[k].slope+' dB/h');}
+ for(i=0;i<ap.length&&apN<4;i++){k=ap[i];c=cs[k];
+  if(!c)continue;
+  tb=trendBadge(c.slope);
+  if(!tb||tb.dir<=0)continue;
+  lvlTxt=(typeof c.last_rssi==="number"&&isFinite(c.last_rssi))?(" now "+c.last_rssi+" dBm"):((typeof c.close==="number"&&isFinite(c.close))?(" peak "+c.close+" dBm"):"");
+  sent.push('<span class="up">&#9650; APPROACHING</span> <b>'+esc(c.label)+'</b> +'+c.slope+' dB/h'+lvlTxt);
+  apN++;}
+ for(i=0;i<rc.length&&rcN<3;i++){k=rc[i];c=cs[k];
+  if(!c)continue;
+  tb=trendBadge(c.slope);
+  if(!tb||tb.dir>=0)continue;
+  sent.push('<span class="dn">&#9660; RECEDING</span> <b>'+esc(c.label)+'</b> '+c.slope+' dB/h');
+  rcN++;}
  var q=0;for(k in cs){if(cs[k].last_ago>900&&cs[k].last_ago<5400)q++;}
  if(q)sent.push('<b>'+q+'</b> contact(s) went silent in the last hour');
  $("narr").innerHTML='<span class="ni-tag">INTEL</span>'+(sent.length?sent.join(' &nbsp;&middot;&nbsp; '):"AIRSPACE FLAT &middot; NO ARRIVALS, NO TRENDS");
  fetchINS.t=Date.now();}
 function fXlbl(k){return k;}
-function trMark(k){if(!INS||!INS.contacts[k])return "";var d=INS.contacts[k];
- if(d.slope>=0.4)return '<span class="tr tru">&#9650;'+d.slope+'</span>';
- if(d.slope<=-0.4)return '<span class="tr trd">&#9660;'+d.slope+'</span>';
- return '';}
+function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
+ var tb=trendBadge(INS.contacts[k].slope);
+ return tb?tb.html:'';}
 function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){return r.json()}).then(function(d){
  WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
  OCC=d.occ||{};PRES=d.presence_1h||0;
@@ -2545,7 +2559,10 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   if(f.last)rows.push(["LAST SEEN",ago(f.last)+" ago"]);
   rows.push(["ACTIVE DAYS 7d",(d.active_days_7d||0)+" / 7"]);
   var ik=(INS&&INS.contacts)?INS.contacts[d.key]:null;
-  if(ik){rows.push(["TREND 1h",ik.slope+" dB/h"+(ik.slope>=0.4?" (approaching)":ik.slope<=-0.4?" (receding)":" (steady)")]);
+  if(ik){
+   var ikTb=trendBadge(ik.slope);
+   var ikSlope=(typeof ik.slope==="number"&&isFinite(ik.slope)&&Math.abs(ik.slope)<=TREND_SLOPE_MAX)?ik.slope:0;
+   rows.push(["TREND 1h",ikSlope+" dB/h"+(ikTb?(ikTb.dir>0?" (approaching)":" (receding)"):" (steady)")]);
    rows.push(["DWELL 24h",ik.dwell_h+" h active"]);
    rows.push(["CLOSEST",ik.close+" dBm ("+ago(Date.now()/1000-ik.close_ago)+" ago)"]);}
   var h="";for(var i=0;i<rows.length;i++)h+='<div class="k">'+esc(rows[i][0])+'</div><div class="v">'+esc(rows[i][1])+'</div>';
