@@ -326,8 +326,9 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 #opPresets{display:flex;flex-wrap:wrap;margin-bottom:2px}
 .op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid var(--ui-border-default);border-radius:2px;color:#c2cce0;font-size:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
 .op-chip:hover{border-color:var(--ui-border-active);color:#ffffff}
-.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0}
+.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0;font-family:inherit}
 .btn.op-go:hover{background:#f57eb6;color:#05080f;color:var(--ink-on-hot-hover);border-color:#ffffff}
+.btn.op-go:disabled{opacity:.55;cursor:not-allowed;background:#e21b79;border-color:#f57eb6;color:#ffffff}
 #palI{width:100%;margin-bottom:10px}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:13px;cursor:pointer}
 .pr:hover{background:#121828}
@@ -876,7 +877,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   </div>
   <div class="dwrow" style="justify-content:space-between">
    <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
-   <span class="btn op-go" id="opGoBtn">GENERATE WITH GROK</span>
+   <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
  <div id="foot">
@@ -3551,7 +3552,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
  window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
 
  function applyOperator(op){
@@ -3586,10 +3587,28 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     }
    }
   }
+  var seq=(OP_STATE.imgSeq||0)+1;
+  OP_STATE.imgSeq=seq;
+  OP_STATE.imgReady=false;
+  OP_STATE.imgError=false;
   if(op.portrait){
    var im=new Image();
-   im.onload=function(){OP_STATE.img=im;OP_STATE.imgReady=true;};
-   im.src=op.portrait+"?t="+Date.now();
+   im.onload=function(){
+    if(OP_STATE.imgSeq!==seq)return;
+    OP_STATE.img=im;
+    OP_STATE.imgReady=true;
+    OP_STATE.imgError=false;
+   };
+   im.onerror=function(){
+    if(OP_STATE.imgSeq!==seq)return;
+    OP_STATE.img=null;
+    OP_STATE.imgReady=false;
+    OP_STATE.imgError=true;
+   };
+   im.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+  }else{
+   OP_STATE.img=null;
+   OP_STATE.imgError=true;
   }
  }
 
@@ -3619,21 +3638,49 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  function selectOperator(it){
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
    body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
-  .then(function(r){return r.json();})
-  .then(function(d){if(d&&d.ok&&d.active){applyOperator(d.active);renderRoster();toast("operator "+d.active.name);}})
-  .catch(function(){});
+  .then(function(r){
+   return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+  })
+  .then(function(res){
+   var d=res.data;
+   if(res.ok&&d&&d.ok&&d.active){
+    applyOperator(d.active);
+    renderRoster();
+    toast("operator "+d.active.name);
+   }else{
+    var msg=(d&&d.err)?String(d.err):("operator switch failed"+(res.status?" (HTTP "+res.status+")":""));
+    toast(msg);
+    sfx("alert");
+   }
+  })
+  .catch(function(){
+   toast("operator switch failed (network error)");
+   sfx("alert");
+  });
  }
 
- function loadOperators(){
-  fetch("/api/operator/list").then(function(r){return r.json();}).then(function(d){
-   if(!d)return;
-   OP_STATE.items=d.items||[];
+ function loadOperators(preserveStatus){
+  fetch("/api/operator/list").then(function(r){
+   if(!r||!r.ok){
+    var err=new Error("HTTP "+(r?r.status:"ERR"));
+    err.status=r?r.status:0;
+    throw err;
+   }
+   return r.json();
+  }).then(function(d){
+   if(!d||!Array.isArray(d.items))return;
+   OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
    if(d.active)applyOperator(d.active);
    renderRoster();
    var gs=$("opGenStat");
-   if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
-  }).catch(function(){});
+   if(gs&&!preserveStatus)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+  }).catch(function(err){
+   var gs=$("opGenStat");
+   var msg=(err&&err.status)?"OPERATOR ROSTER UNAVAILABLE (HTTP "+err.status+")":"OPERATOR ROSTER UNAVAILABLE";
+   if(gs&&!preserveStatus)gs.textContent=msg;
+   if(typeof toast==="function")toast(msg);
+  });
  }
  loadOperators();
 
@@ -3668,10 +3715,13 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  var go=$("opGoBtn");
  if(go)go.onclick=function(){
+  if(OP_STATE.generating||go.disabled)return;
   var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat"),errEl=$("opPromptErr");
   var prompt=(pr&&pr.value||"").trim();
   if(!prompt){setFieldError(pr,errEl,"Operator prompt is required.");if(st)st.textContent="PROMPT REQUIRED";return;}
   clearFieldError(pr,errEl);
+  OP_STATE.generating=true;
+  go.disabled=true;
   sfx("lock");
   go.textContent="SYNTHESIZING...";
   if(st)st.textContent="CALLING XAI GROK IMAGINE...";
@@ -3681,12 +3731,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
   })
   .then(function(res){
+   OP_STATE.generating=false;
+   go.disabled=false;
    go.textContent="GENERATE WITH GROK";
    var d=res.data;
    if(res.ok&&d&&d.ok&&d.active){
     clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
-    applyOperator(d.active);loadOperators();sfx("lock");toast("operator "+d.active.name+" live");
+    applyOperator(d.active);loadOperators(true);sfx("lock");toast("operator "+d.active.name+" live");
    }else{
     var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));
     setFieldError(pr,errEl,msg);
@@ -3694,6 +3746,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     sfx("alert");
    }
   }).catch(function(){
+   OP_STATE.generating=false;
+   go.disabled=false;
    go.textContent="GENERATE WITH GROK";
    setFieldError(pr,errEl,"Network error calling operator generator.");
    if(st)st.textContent="NETWORK ERROR";
@@ -3752,6 +3806,12 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    var dw=iw*fit,dh=ih*fit;
    var dx=(W-dw)/2,dy0=(H-dh)/2+dy+4;
    x.drawImage(OP_STATE.img,dx,dy0,dw,dh);
+  }else if(OP_STATE.imgError){
+   x.save();
+   x.fillStyle="#ff4d9e";x.font="700 11px 'JetBrains Mono',monospace";
+   x.textAlign="center";
+   x.fillText("PORTRAIT UNAVAILABLE",W/2,H/2);
+   x.restore();
   }else{
    x.fillStyle="#2dccd3";x.font="700 11px 'JetBrains Mono',monospace";
    x.fillText("LOADING OPERATOR...",64,H/2);
