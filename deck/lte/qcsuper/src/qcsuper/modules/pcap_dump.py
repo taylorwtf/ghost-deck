@@ -177,16 +177,18 @@ class PcapDumper(DecodedSibsDumper):
         packet = None
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
+            if len(log_payload) < 4:
+                warning(
+                    'Truncated WCDMA_SIGNALLING_MESSAGE header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '3g'
 
             (channel_type, radio_bearer, length), signalling_message = (
                 unpack('<BBH', log_payload[:4]),
                 log_payload[4:],
-            )
-
-            is_uplink = channel_type in (
-                RRCLOG_SIG_UL_CCCH,
-                RRCLOG_SIG_UL_DCCH,
             )
 
             # GSMTAP definition:
@@ -209,8 +211,25 @@ class PcapDumper(DecodedSibsDumper):
             if (
                 channel_type >= 0x80
             ):  # We are in presence of an explicit ARFCN/PSC
+                if len(signalling_message) < 4:
+                    warning(
+                        'Truncated WCDMA_SIGNALLING_MESSAGE ARFCN/PSC header (%d bytes)'
+                        % len(log_payload)
+                    )
+                    return
                 channel_type -= 0x80
                 signalling_message = signalling_message[4:]
+
+            if channel_type in (
+                RRCLOG_EXTENSION_SIB,
+                RRCLOG_SIB_CONTAINER,
+            ):
+                return
+
+            is_uplink = channel_type in (
+                RRCLOG_SIG_UL_CCCH,
+                RRCLOG_SIG_UL_DCCH,
+            )
 
             packet = signalling_message[:length]
 
@@ -238,6 +257,13 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_GSM_RR_SIGNALING_MESSAGE_C:  # 0x512f
+            if len(log_payload) < 3:
+                warning(
+                    'Truncated LOG_GSM_RR_SIGNALING_MESSAGE_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '2g'
 
             (channel_type, message_type, length), signalling_message = (
@@ -292,6 +318,15 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_GPRS_MAC_SIGNALLING_MESSAGE_C:  # 0x5226
+            if len(log_payload) < 3:
+                warning(
+                    'Truncated LOG_GPRS_MAC_SIGNALLING_MESSAGE_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
+            self.current_rat = '2g'
+
             (channel_type, message_type, length), signalling_message = (
                 unpack('<BBB', log_payload[:3]),
                 log_payload[3:],
@@ -335,6 +370,13 @@ class PcapDumper(DecodedSibsDumper):
             )
 
         elif log_type == LOG_LTE_RRC_OTA_MSG_LOG_C:  # 0xb0c0
+            if len(log_payload) < 6:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             self.current_rat = '4g'
 
             # Interesting structures are defined:
@@ -352,6 +394,13 @@ class PcapDumper(DecodedSibsDumper):
             )
 
             if ext_header_ver >= 25:  # Handle post-NR releases
+                if len(log_payload) < 8:
+                    warning(
+                        'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C v%d header (%d bytes)'
+                        % (ext_header_ver, len(log_payload))
+                    )
+                    return
+
                 (
                     (
                         ext_header_ver,
@@ -368,19 +417,45 @@ class PcapDumper(DecodedSibsDumper):
 
             freq_type = 'H' if ext_header_ver < 8 else 'I'
 
-            header_spec = '<' + freq_type + 'HBH'
+            base_header_spec = '<' + freq_type + 'HBH'
+            base_header_size = calcsize(base_header_spec)
+            if len(ext_header) < base_header_size:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C extended header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
 
-            if unpack_from('<H', ext_header, calcsize(header_spec) - 2)[
-                0
-            ] != len(ext_header) - calcsize(
-                header_spec
-            ):  # SIB mask is present
-                header_spec = '<' + freq_type + 'HB4xH'
+            sib_header_spec = '<' + freq_type + 'HB4xH'
+            sib_header_size = calcsize(sib_header_spec)
 
+            base_len = unpack_from('<H', ext_header, base_header_size - 2)[0]
+            avail_base = len(ext_header) - base_header_size
+
+            header_spec = base_header_spec
+            if base_len != avail_base and len(ext_header) >= sib_header_size:
+                sib_len = unpack_from('<H', ext_header, sib_header_size - 2)[0]
+                avail_sib = len(ext_header) - sib_header_size
+                if sib_len == avail_sib or (
+                    (base_len == 0 or base_len > avail_base)
+                    and sib_len <= avail_sib
+                ):
+                    header_spec = sib_header_spec
+
+            header_size = calcsize(header_spec)
             (freq, sfn, channel_type, length), packet = (
                 unpack_from(header_spec, ext_header),
-                ext_header[calcsize(header_spec) :],
+                ext_header[header_size:],
             )
+
+            if len(packet) < length:
+                warning(
+                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C payload (declared %d bytes, got %d)'
+                    % (length, len(packet))
+                )
+                return
+
+            packet = packet[:length]
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
@@ -491,6 +566,13 @@ class PcapDumper(DecodedSibsDumper):
             LOG_LTE_NAS_EMM_OTA_IN_MSG_LOG_C,
             LOG_LTE_NAS_EMM_OTA_OUT_MSG_LOG_C,
         ):  # 4G unencrypted NAS
+            if len(log_payload) < 4:
+                warning(
+                    'Truncated LTE NAS payload for log 0x%04x (%d bytes)'
+                    % (log_type, len(log_payload))
+                )
+                return
+
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
             (
@@ -606,6 +688,13 @@ class PcapDumper(DecodedSibsDumper):
             ):  # Not needed in 3G, where this is already embedded in RRC
                 return
 
+            if len(log_payload) < 5:
+                warning(
+                    'Truncated LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C header (%d bytes)'
+                    % len(log_payload)
+                )
+                return
+
             # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
 
             (is_uplink, length), signalling_message = (
@@ -620,7 +709,7 @@ class PcapDumper(DecodedSibsDumper):
             packet = build_gsmtap_ip(
                 GSMTAP_TYPE_ABIS,
                 GSMTAP_CHANNEL_SDCCH,
-                signalling_message,
+                packet,
                 is_uplink,
             )
 
