@@ -178,11 +178,13 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_1),
             mock.patch.object(rf_collector.time, "time", return_value=t1),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
         with (
             mock.patch.object(rf_collector, "wpa", return_value=scan_2),
             mock.patch.object(rf_collector.time, "time", return_value=t1 + 60.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=160.0),
         ):
             rf_collector.wifi_poll(self.db, self.oui, st)
 
@@ -464,7 +466,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["NewAP", "aa:bb:cc:dd:ee:10", -55, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=100.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
 
         # Older timestamp within 120s should not overwrite DB
@@ -475,7 +480,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
             }
         )
         st_old = {}
-        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 15.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 15.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=114.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_old))
         self.assertEqual(st_old["wifi_networks"], 1)
         row = self.db.execute("SELECT ssid, rssi, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:10",)).fetchone()
@@ -489,7 +497,10 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 "rows": [["NewAP", "aa:bb:cc:dd:ee:10", -48, 6, 2437, "[ESS]"]],
             }
         )
-        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0):
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0),
+            mock.patch.object(rf_collector.time, "monotonic", return_value=165.0),
+        ):
             self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         row = self.db.execute("SELECT ssid, rssi, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:10",)).fetchone()
         self.assertEqual(row, ("NewAP", -48, t1))

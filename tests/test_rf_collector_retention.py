@@ -27,7 +27,9 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_collector_retention_")
         self.db_path = os.path.join(self.tmpdir, "rf.db")
         self._orig_db = rf_collector.DB
+        self._orig_hist_t = dict(rf_collector.HIST_T)
         rf_collector.DB = self.db_path
+        rf_collector.HIST_T.clear()
         self.db = rf_collector.db_init()
 
     def tearDown(self):
@@ -36,6 +38,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         except Exception:
             pass
         rf_collector.DB = self._orig_db
+        rf_collector.HIST_T.clear()
+        rf_collector.HIST_T.update(self._orig_hist_t)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _index_names(self):
@@ -263,6 +267,133 @@ class TestRfCollectorRetention(unittest.TestCase):
                 rf_collector.main()
 
         self.assertEqual(prune_calls, [1_700_010_000.0, 1_700_013_600.0])
+
+    def test_prune_db_deletes_multiple_tables_in_batches_and_drains_backlog(self):
+        self._create_lazy_lte_tables()
+        now = 1_700_000_000.0
+        old_7d = now - 8 * DAY
+        fresh_7d = now - 1 * DAY
+        old_30d = now - 31 * DAY
+
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [(f"w:{i}", old_7d - i, -65.0) for i in range(12)]
+            + [(f"w:fresh:{i}", fresh_7d + i, -55.0) for i in range(2)],
+        )
+        self.db.executemany(
+            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            [(old_30d - i, "wifi", "old", f"e{i}") for i in range(9)]
+            + [(fresh_7d + i, "wifi", "new", f"n{i}") for i in range(2)],
+        )
+        self.db.executemany(
+            "INSERT INTO phy VALUES(?, ?)",
+            [(old_7d - i, -80) for i in range(7)]
+            + [(fresh_7d + i, -70) for i in range(1)],
+        )
+        self.db.commit()
+
+        # Pass 1: batch_size=3, max_batches=2 -> at most 6 rows deleted per table
+        ok1 = rf_collector.prune_db(self.db, now, batch_size=3, max_batches=2)
+        self.assertTrue(ok1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 8)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 5)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 2)
+
+        # Pass 2: drains remaining expired backlog across all tables
+        ok2 = rf_collector.prune_db(self.db, now, batch_size=3, max_batches=2)
+        self.assertTrue(ok2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 1)
+
+    def test_prune_db_preserves_committed_batches_when_later_batch_locks(self):
+        now = 1_700_000_000.0
+        old_ts = now - 8 * DAY
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [(f"w:{i}", old_ts - i, -70.0) for i in range(10)],
+        )
+        self.db.commit()
+
+        class _FlakyBatchDB:
+            def __init__(self, conn):
+                self._conn = conn
+                self.delete_calls = 0
+                self.commits = 0
+                self.rollbacks = 0
+
+            def execute(self, sql, *args):
+                if sql.startswith("DELETE FROM "):
+                    self.delete_calls += 1
+                    if self.delete_calls == 3:
+                        raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, *args)
+
+            def commit(self):
+                self.commits += 1
+                return self._conn.commit()
+
+            def rollback(self):
+                self.rollbacks += 1
+                return self._conn.rollback()
+
+        flaky = _FlakyBatchDB(self.db)
+        with mock.patch.object(rf_collector, "log") as mock_log:
+            ok = rf_collector.prune_db(flaky, now, batch_size=3, max_batches=5)
+
+        self.assertFalse(ok)
+        self.assertEqual(flaky.rollbacks, 1)
+        mock_log.assert_called_once()
+        self.assertIn("prune_db error:", mock_log.call_args[0][0])
+        # First two batches (6 rows) were committed and must remain deleted
+        remaining = self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+        self.assertEqual(remaining, 4)
+
+    def test_prune_db_preserves_committed_deletes_on_checkpoint_lock(self):
+        now = 1_700_000_000.0
+        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:old", now - 8 * DAY, -70.0))
+        self.db.commit()
+
+        class _BusyCheckpointDB:
+            def __init__(self, conn):
+                self._conn = conn
+                self.rollbacks = 0
+
+            def execute(self, sql, *args):
+                if "wal_checkpoint" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, *args)
+
+            def commit(self):
+                return self._conn.commit()
+
+            def rollback(self):
+                self.rollbacks += 1
+                return self._conn.rollback()
+
+        busy = _BusyCheckpointDB(self.db)
+        with mock.patch.object(rf_collector, "log") as mock_log:
+            ok = rf_collector.prune_db(busy, now, batch_size=10, max_batches=2)
+
+        self.assertFalse(ok)
+        mock_log.assert_called_once()
+        self.assertIn("prune_db error:", mock_log.call_args[0][0])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0)
+
+    def test_prune_db_evicts_stale_hist_t_keys_and_keeps_recent(self):
+        now = 1_700_000_000.0
+        mono_now = 10_000.0
+        rf_collector.HIST_T["w:stale"] = mono_now - rf_collector.HIST_T_TTL_S - 1.0
+        rf_collector.HIST_T["w:exact"] = mono_now - rf_collector.HIST_T_TTL_S
+        rf_collector.HIST_T["w:recent"] = mono_now - 30.0
+
+        with mock.patch.object(rf_collector.time, "monotonic", return_value=mono_now):
+            ok = rf_collector.prune_db(self.db, now)
+
+        self.assertTrue(ok)
+        self.assertNotIn("w:stale", rf_collector.HIST_T)
+        self.assertNotIn("w:exact", rf_collector.HIST_T)
+        self.assertIn("w:recent", rf_collector.HIST_T)
 
 
 if __name__ == "__main__":

@@ -207,12 +207,12 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.commit()
 
         scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t0\t-58\t[WPA2] CorpWiFi\n"
-        # Cycle 1: monotonic=4000 (>= 3600) triggers prune, sets last_prune=4001.
-        # Cycle 2: monotonic=4016 (diff 15 < 3600) skips prune.
+        # Cycle 1: wifi_poll(4000.0), prune check(4000.0 >= 3600), HIST_T evict(4000.5), last_prune(4001.0).
+        # Cycle 2: wifi_poll(4016.0), prune check(4016.0 - 4001.0 = 15 < 3600 -> skips prune).
         state = self._run_main_cycles(
             wpa_return=scan_output,
             dumpsys_return=[],
-            monotonic_values=[4000.0, 4001.0, 4016.0],
+            monotonic_values=[4000.0, 4000.0, 4000.5, 4001.0, 4016.0, 4016.0],
             now=now,
         )
 
@@ -245,7 +245,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         state = self._run_main_cycles(
             wpa_return="ERR no socket",
             dumpsys_return=[("aa:bb:cc:44:55:66", 5180, -63, "FallbackWiFi")],
-            monotonic_values=[4000.0, 4001.0, 4016.0],
+            monotonic_values=[4000.0, 4000.0, 4000.5, 4001.0, 4016.0, 4016.0],
             now=now,
         )
 
@@ -263,6 +263,67 @@ class TestRfCollectorPruning(unittest.TestCase):
         )
         self.assertEqual(state["wifi_src"], "dumpsys")
         self.assertNotIn("cycles", state)
+
+    def test_hist_add_boot_time_monotonic_under_60_writes_immediately_and_throttles(self):
+        wall_t0 = 1_750_000_000.0
+        # Right after boot: time.monotonic() < 60 must still accept first sighting
+        rf_collector.hist_add(self.db, "w:boot", -62.0, wall_t0, mono=5.0)
+        # Within 60s monotonic window -> throttled
+        rf_collector.hist_add(self.db, "w:boot", -58.0, wall_t0 + 30.0, mono=35.0)
+        # At >= 60s monotonic delta -> accepted
+        rf_collector.hist_add(self.db, "w:boot", -55.0, wall_t0 + 60.0, mono=65.0)
+        self.db.commit()
+
+        rows = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist WHERE key='w:boot' ORDER BY rowid"
+        ).fetchall()
+        self.assertEqual(
+            rows,
+            [
+                ("w:boot", wall_t0, -62.0),
+                ("w:boot", wall_t0 + 60.0, -55.0),
+            ],
+        )
+        self.assertEqual(rf_collector.HIST_T["w:boot"], 65.0)
+
+    def test_hist_add_survives_backward_wall_clock_jump(self):
+        wall_before_ntp = 1_750_000_000.0
+        wall_after_backward_jump = 1_749_990_000.0
+
+        rf_collector.hist_add(self.db, "w:ntp", -64.0, wall_before_ntp, mono=100.0)
+        # Wall clock jumped backward by 10,000s, but monotonic advanced by 60s
+        rf_collector.hist_add(self.db, "w:ntp", -59.0, wall_after_backward_jump, mono=160.0)
+        self.db.commit()
+
+        rows = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist WHERE key='w:ntp' ORDER BY rowid"
+        ).fetchall()
+        self.assertEqual(
+            rows,
+            [
+                ("w:ntp", wall_before_ntp, -64.0),
+                ("w:ntp", wall_after_backward_jump, -59.0),
+            ],
+        )
+
+    def test_hist_add_caps_hist_t_size_by_evicting_stale_and_oldest_keys(self):
+        now = 1_750_000_000.0
+        with mock.patch.object(rf_collector, "HIST_T_MAX_KEYS", 3):
+            rf_collector.hist_add(self.db, "w:k1", -70.0, now, mono=10.0)
+            rf_collector.hist_add(self.db, "w:k2", -71.0, now, mono=20.0)
+            rf_collector.hist_add(self.db, "w:k3", -72.0, now, mono=30.0)
+            self.assertEqual(set(rf_collector.HIST_T.keys()), {"w:k1", "w:k2", "w:k3"})
+
+            # Adding a 4th key exceeds cap=3 -> oldest (w:k1) is evicted
+            rf_collector.hist_add(self.db, "w:k4", -73.0, now, mono=40.0)
+            self.assertEqual(len(rf_collector.HIST_T), 3)
+            self.assertNotIn("w:k1", rf_collector.HIST_T)
+            self.assertEqual(set(rf_collector.HIST_T.keys()), {"w:k2", "w:k3", "w:k4"})
+
+            # Later, after TTL passes for k2/k3/k4, adding k5 evicts all stale keys
+            later = 40.0 + rf_collector.HIST_T_TTL_S + 1.0
+            rf_collector.hist_add(self.db, "w:k5", -60.0, now + 4000.0, mono=later)
+            self.assertEqual(set(rf_collector.HIST_T.keys()), {"w:k5"})
 
 
 if __name__ == "__main__":

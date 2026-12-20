@@ -31,6 +31,9 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+HIST_THROTTLE_S = 60
+HIST_T_TTL_S = PRUNE_INTERVAL_S
+HIST_T_MAX_KEYS = 4096
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -197,22 +200,46 @@ def dumpsys_bss():
     return rows
 
 HIST_T = {}
-def hist_add(db, key, v, now):
-    last = HIST_T.get(key, 0)
-    if now - last >= 60:
-        HIST_T[key] = now
+
+
+def _evict_hist_t(mono=None, ttl_s=HIST_T_TTL_S, max_keys=None):
+    if not HIST_T:
+        return 0
+    if mono is None:
+        mono = time.monotonic()
+    removed = 0
+    expired = [k for k, ts in HIST_T.items() if mono - ts >= ttl_s]
+    for k in expired:
+        HIST_T.pop(k, None)
+        removed += 1
+    if max_keys is not None and max_keys >= 0 and len(HIST_T) > max_keys:
+        excess = len(HIST_T) - max_keys
+        for k in sorted(HIST_T, key=HIST_T.get)[:excess]:
+            HIST_T.pop(k, None)
+            removed += 1
+    return removed
+
+
+def hist_add(db, key, v, now, mono=None):
+    if mono is None:
+        mono = time.monotonic()
+    last = HIST_T.get(key)
+    if last is None or mono - last >= HIST_THROTTLE_S:
+        HIST_T[key] = mono
+        if len(HIST_T) > HIST_T_MAX_KEYS:
+            _evict_hist_t(mono, ttl_s=HIST_T_TTL_S, max_keys=HIST_T_MAX_KEYS)
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
 
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
-    if now < RETENTION_S:
+
+def _prune_table_batched(db, table, cutoff, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if batch_size <= 0 or max_batches <= 0:
         return 0
-    cutoff = now - RETENTION_S
     total_deleted = 0
     for _ in range(max_batches):
         cur = db.execute(
-            "DELETE FROM rssi_hist WHERE rowid IN ("
-            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
-            ")",
+            f"DELETE FROM {table} WHERE rowid IN ("
+            f"SELECT rowid FROM {table} WHERE ts < ? LIMIT ?"
+            f")",
             (cutoff, batch_size),
         )
         deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
@@ -220,6 +247,15 @@ def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCH
         total_deleted += deleted
         if deleted < batch_size:
             break
+    return total_deleted
+
+
+def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
+    if now < RETENTION_S:
+        return 0
+    total_deleted = _prune_table_batched(
+        db, "rssi_hist", now - RETENTION_S, batch_size=batch_size, max_batches=max_batches
+    )
     if total_deleted > 0:
         try:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -263,6 +299,7 @@ def wifiscan_poll(db, oui, st):
             st["wifi_src"] = "wifiscan"
             return True
         sample_ts = min(ts, now)
+        mono = time.monotonic()
         n = 0
         for r in rows:
             try:
@@ -300,13 +337,13 @@ def wifiscan_poll(db, oui, st):
             if row:
                 db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
                            (ssid, chan, mhz, lvl, caps, vend, sample_ts, bssid))
-                hist_add(db, "w:" + bssid, lvl, sample_ts)
+                hist_add(db, "w:" + bssid, lvl, sample_ts, mono=mono)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
                            (bssid, ssid, chan, mhz, lvl, caps, vend, sample_ts, sample_ts))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (sample_ts, "wifi", "new_bss", bssid + " " + ssid))
-                hist_add(db, "w:" + bssid, lvl, sample_ts)
+                hist_add(db, "w:" + bssid, lvl, sample_ts, mono=mono)
             n += 1
         if n:
             db.commit()
@@ -337,6 +374,7 @@ def wifi_poll(db, oui, st):
                 st["wifi"] = "STANDBY_CTRL_" + r[:20]
             return
         now = time.time()
+        mono = time.monotonic()
         n = 0
         for bssid, mhz, lvl, ssid in rows:
             if mhz < 2500:
@@ -349,13 +387,13 @@ def wifi_poll(db, oui, st):
             if row:
                 db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
                            (ssid, chan, mhz, lvl, now, bssid))
-                hist_add(db, "w:" + bssid, lvl, now)
+                hist_add(db, "w:" + bssid, lvl, now, mono=mono)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
                            (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
-                hist_add(db, "w:" + bssid, lvl, now)
+                hist_add(db, "w:" + bssid, lvl, now, mono=mono)
             n += 1
         db.commit()
         st["wifi"] = "LIVE"
@@ -366,6 +404,7 @@ def wifi_poll(db, oui, st):
     if lines and lines[0].lower().startswith("bssid"):
         lines = lines[1:]
     now = time.time()
+    mono = time.monotonic()
     n = 0
     for ln in lines:
         if not ln.strip():
@@ -395,12 +434,12 @@ def wifi_poll(db, oui, st):
         if row:
             db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
                        (ssid, chan, mhz, rssi, enc, vend, now, bssid))
-            hist_add(db, "w:" + bssid, rssi, now)
+            hist_add(db, "w:" + bssid, rssi, now, mono=mono)
         else:
             db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
                        (bssid, ssid, chan, mhz, rssi, enc, vend, now, now))
             db.execute("INSERT INTO events VALUES(?,?,?,?)", (now, "wifi", "new_bss", bssid + " " + ssid))
-            hist_add(db, "w:" + bssid, rssi, now)
+            hist_add(db, "w:" + bssid, rssi, now, mono=mono)
         n += 1
     db.commit()
     band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
@@ -473,9 +512,11 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def prune_db(db, now=None):
+def prune_db(db, now=None, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
     if now is None:
         now = time.time()
+    if HIST_T:
+        _evict_hist_t()
     try:
         existing = {
             row[0]
@@ -486,10 +527,16 @@ def prune_db(db, now=None):
         for table in LAZY_LTE_TABLES:
             if table in existing:
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
+        db.commit()
         for table, window_s in TABLE_RETENTION_S.items():
             if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
-        db.commit()
+                _prune_table_batched(
+                    db,
+                    table,
+                    now - window_s,
+                    batch_size=batch_size,
+                    max_batches=max_batches,
+                )
         db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         return True
     except sqlite3.OperationalError as e:
