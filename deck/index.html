@@ -1901,6 +1901,7 @@ function refreshStaleEndpoints(v){
   if(_isStale("fm",30000))fm();
  }else if(v==="field"){
   if(_isStale("fpProv",60000))drawFPProv();
+  if(!F||Date.now()-FNEXT>=60000)loadField();
  }else if(v==="pres"){
   if(_isStale("ins",60000))fetchINS();
   if(_isStale("presLedger",60000))drawPresLedger();
@@ -2322,14 +2323,26 @@ function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).th
  var m1=$("actLogMeta");if(m1)m1.textContent=rows.length+" receipts · newest first";
 }).catch(function(){})}
 setTimeout(function(){if(!document.hidden&&VIEW==="act")drawACTLog();},2500);
-function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").then(function(r){return r.json()}).then(function(d){
+function _fpProvErr(status){
+ _LAST_FETCH.fpProv=0;
+ var el=$("fpProv");
+ if(el&&!el.textContent.replace(/\s+/g,"")){el.textContent="PROVENANCE TEMPORARILY UNAVAILABLE";}
+ var m=$("fpProvMeta");
+ if(m)m.textContent=status?("PROVENANCE ERROR (HTTP "+status+") — RETRYING"):"PROVENANCE TEMPORARILY UNAVAILABLE";
+ if(typeof syncFieldSize==="function")syncFieldSize();
+}
+function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").then(function(r){
+ if(!r.ok){_fpProvErr(r.status);return null;}
+ return r.json().then(function(d){return d;},function(){return null;});
+}).then(function(d){
+ if(!d||typeof d.fix_n!=="number"){if(_LAST_FETCH.fpProv!==0)_fpProvErr(0);return;}
  var el=$("fpProv");if(!el)return;
  var h='<div>FIXES <b>'+d.fix_n+'</b> · NOFIX STREAK <b>'+d.streak+'</b> ('+d.nofix_n+' total) · LAST FIX '+(d.last_fix_ts?new Date(d.last_fix_ts*1000).toISOString().slice(0,19).replace("T"," ")+"Z":"NEVER")+'</div>';
  h+='<div>EVIDENCE: RINGS <b>'+d.ring_n+'</b> · TALKS <b>'+d.talk_n+'</b> · ALERTS <b>'+d.alerts_n+'</b> · vault re-verify on FX tab</div>';
  el.innerHTML=h;
  var m=$("fpProvMeta");if(m)m.textContent=d.fix_n?"GPS FIXES PROVEN":"NO GPS FIX EVER — HONEST NOFIX RECORD";
  if(typeof syncFieldSize==="function")syncFieldSize();
-}).catch(function(){})}
+}).catch(function(){_fpProvErr(0);})}
 setInterval(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},3000);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},60000);
 var HUD_CONS=[],HUD_HOVER=null,HUD_PEAKS=[],HUD_WF=null,HUD_WF_TS=Date.now(),HUD_RAF=0;
@@ -2814,7 +2827,7 @@ if(document.fonts&&document.fonts.ready){
 }
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
-var F=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0;
+var F=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0,FRETRY_T=0,FLOAD_INFLIGHT=false,FRETRY_N=0;
 var FCOL_R=null,FCOL_G=null,FCOL_B=null,FCOL_IA=null,FX_CUT=null,FX_S=null,FSTR_X=null,FSTR_C=null,FSTR_BG=null,FH_GRID=null,FG_COLS=null,FG_S0=null,FG_S1=null;
 var F0=600,F1=6000,FW=1864,FH=1010;
 var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,5900,0.66,1.0]];
@@ -2983,7 +2996,7 @@ function buildField(){if(!F||FW<1||FH<1)return;
    var lm=0,vr=vke.row;
    for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
    x.fillText(String(vke.label).slice(0,18),fX(vke.mhz)+vw/2+4,Math.max(12,fY(lm)-3));}}}
-function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}
+function fieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="field"||!FIMG||document.hidden){stopFieldLoop();return;}
  var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
  x.clearRect(0,0,FW,FH);x.drawImage(FIMG,0,0);
  var nowT=Date.now()/1000,i;
@@ -3011,16 +3024,41 @@ function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){
  var sa=0.40+0.20*Math.sin(nowT*2);
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
  FRAF=requestAnimationFrame(fieldLoop);}
-function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}
+function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}}
 function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
+function scheduleFieldRetry(){
+ if(VIEW!=="field"||document.hidden||FRETRY_T)return;
+ var delay=Math.min(30000,3000*Math.pow(2,Math.min(FRETRY_N,4)));
+ FRETRY_N++;
+ FRETRY_T=setTimeout(function(){
+  FRETRY_T=0;
+  if(VIEW==="field"&&!document.hidden)loadField();
+ },delay);
+}
 function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoop();return;}
- FNEXT=Date.now();
- fetch("/api/field").then(function(r){return r.json()}).then(function(d){
-  if(!d.keys){if($("fstat"))$("fstat").textContent="FIELD ERR: "+(d.error||"?");return;}
+ if(FLOAD_INFLIGHT)return;
+ if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
+ FLOAD_INFLIGHT=true;
+ fetch("/api/field").then(function(r){
+  return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+ }).then(function(res){
+  FLOAD_INFLIGHT=false;
+  var d=res.data;
+  if(!res.ok||!d||!Array.isArray(d.keys)){
+   FNEXT=0;
+   var msg=(d&&d.error)?d.error:(!res.ok?("HTTP "+res.status):"?");
+   if($("fstat"))$("fstat").textContent="FIELD ERR: "+msg;
+   scheduleFieldRetry();
+   return;
+  }
+  FRETRY_N=0;
+  if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
+  FNEXT=Date.now();
   F=d;if(!syncFieldSize())buildField();
-  if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+F.evts.length+" EVENTS - 24H DEEP";
+  if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+(F.evts?F.evts.length:0)+" EVENTS - 24H DEEP";
   startFieldLoop();
- }).catch(function(){if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;});}
+ }).catch(function(){FLOAD_INFLIGHT=false;if($("fstat"))$("fstat").textContent="FIELD: RELAY RETRY";FNEXT=0;scheduleFieldRetry();});}
+setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
