@@ -790,7 +790,10 @@ class StandaloneDiagProbe:
             return verify_dms_info_output("")
         return verify_dms_info_output(out_bytes.decode("utf-8", "replace"))
 
-    def _run_capture_window(self) -> Tuple[str, str, int]:
+    def _run_capture_window(
+        self,
+        bridge_proc: Optional[subprocess.Popen] = None,
+    ) -> Tuple[str, str, int]:
         os.makedirs(self.config.ring_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         pcap_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}.pcap")
@@ -816,6 +819,8 @@ class StandaloneDiagProbe:
         deadline = time.monotonic() + self.config.capture_seconds
         while time.monotonic() < deadline:
             if self._stop_event.is_set():
+                break
+            if bridge_proc is not None and bridge_proc.poll() is not None:
                 break
             if proc.poll() is not None:
                 break
@@ -857,6 +862,47 @@ class StandaloneDiagProbe:
             "commands": validated,
             "output_excerpt": text.strip()[:512],
         }
+
+    def _ring_report(self, trimmed: int) -> Dict[str, object]:
+        ring_files = (
+            [
+                name
+                for name in os.listdir(self.config.ring_dir)
+                if os.path.isfile(os.path.join(self.config.ring_dir, name))
+            ]
+            if os.path.isdir(self.config.ring_dir)
+            else []
+        )
+        return {
+            "dir": self.config.ring_dir,
+            "cap_bytes": self.config.ring_cap_bytes,
+            "bytes": ring_size_bytes(self.config.ring_dir),
+            "files": len(ring_files),
+            "trimmed": trimmed,
+        }
+
+    def _abort_bridge_exited(
+        self,
+        bridge_exit_code: int,
+        guard_active: bool,
+        dms_info: Optional[Dict[str, object]] = None,
+        frames: Optional[Dict[str, object]] = None,
+        efs_result: Optional[Dict[str, object]] = None,
+        trimmed: Optional[int] = None,
+    ) -> Tuple[int, Dict[str, object]]:
+        report = _base_report("FAIL", "BRIDGE_EXITED", self.config)
+        report["bridge_exit_code"] = bridge_exit_code
+        if dms_info is not None:
+            report["dms_info"] = dms_info
+        if frames is not None:
+            report["frames"] = frames
+        if efs_result is not None:
+            report["efs_probe"] = efs_result
+        if trimmed is not None:
+            report["ring"] = self._ring_report(trimmed)
+        report["exposure_guard"]["iptables_guard_active"] = guard_active
+        write_report(report, self.config.report_path)
+        return 1, report
 
     def run(self) -> Tuple[int, Dict[str, object]]:
         """Execute the gated standalone DIAG probe and return ``(exit_code, report)``."""
@@ -952,10 +998,34 @@ class StandaloneDiagProbe:
                 report["exposure_guard"]["iptables_guard_active"] = guard_active
                 write_report(report, self.config.report_path)
                 return 0, report
+            bridge_rc = bridge_proc.poll()
+            if bridge_rc is not None and not self._stop_event.is_set():
+                return self._abort_bridge_exited(
+                    bridge_exit_code=bridge_rc,
+                    guard_active=guard_active,
+                    dms_info=dms_info,
+                )
 
             # 8. Capture DLF + PCAP into size-capped lab ring.
-            _, _, trimmed = self._run_capture_window()
+            _, _, trimmed = self._run_capture_window(bridge_proc=bridge_proc)
             frames = inspect_ring_dlfs(self.config.ring_dir)
+            if self._stop_event.is_set():
+                report = _base_report("STOPPED", "TERMINATED", self.config)
+                report["dms_info"] = dms_info
+                report["frames"] = frames
+                report["ring"] = self._ring_report(trimmed)
+                report["exposure_guard"]["iptables_guard_active"] = guard_active
+                write_report(report, self.config.report_path)
+                return 0, report
+            bridge_rc = bridge_proc.poll()
+            if bridge_rc is not None and not self._stop_event.is_set():
+                return self._abort_bridge_exited(
+                    bridge_exit_code=bridge_rc,
+                    guard_active=guard_active,
+                    dms_info=dms_info,
+                    frames=frames,
+                    trimmed=trimmed,
+                )
 
             # 9. Optional read-only EFS2 probe.
             efs_result: Dict[str, object] = {
@@ -966,6 +1036,25 @@ class StandaloneDiagProbe:
             }
             if self.config.efs_probe and not self._stop_event.is_set():
                 efs_result = self._run_readonly_efs_probe()
+                if self._stop_event.is_set():
+                    report = _base_report("STOPPED", "TERMINATED", self.config)
+                    report["dms_info"] = dms_info
+                    report["frames"] = frames
+                    report["efs_probe"] = efs_result
+                    report["ring"] = self._ring_report(trimmed)
+                    report["exposure_guard"]["iptables_guard_active"] = guard_active
+                    write_report(report, self.config.report_path)
+                    return 0, report
+                bridge_rc = bridge_proc.poll()
+                if bridge_rc is not None and not self._stop_event.is_set():
+                    return self._abort_bridge_exited(
+                        bridge_exit_code=bridge_rc,
+                        guard_active=guard_active,
+                        dms_info=dms_info,
+                        frames=frames,
+                        efs_result=efs_result,
+                        trimmed=trimmed,
+                    )
 
             if self._stop_event.is_set():
                 status = "STOPPED"
@@ -986,22 +1075,7 @@ class StandaloneDiagProbe:
             report["frames"] = frames
             report["efs_probe"] = efs_result
             report["exposure_guard"]["iptables_guard_active"] = guard_active
-            ring_files = (
-                [
-                    name
-                    for name in os.listdir(self.config.ring_dir)
-                    if os.path.isfile(os.path.join(self.config.ring_dir, name))
-                ]
-                if os.path.isdir(self.config.ring_dir)
-                else []
-            )
-            report["ring"] = {
-                "dir": self.config.ring_dir,
-                "cap_bytes": self.config.ring_cap_bytes,
-                "bytes": ring_size_bytes(self.config.ring_dir),
-                "files": len(ring_files),
-                "trimmed": trimmed,
-            }
+            report["ring"] = self._ring_report(trimmed)
             write_report(report, self.config.report_path)
             return exit_code, report
         finally:

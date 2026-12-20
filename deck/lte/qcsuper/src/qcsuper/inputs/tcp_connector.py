@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
 from socket import socket, AF_INET, AF_UNIX, SOCK_STREAM
+import sys
 from logging import debug, error, info, warning
 from ._hdlc_mixin import HdlcMixin
 from ._base_input import BaseInput
@@ -19,13 +20,13 @@ class TcpConnector(HdlcMixin, BaseInput):
             unix_path = args[len('unix:'):]
             if not unix_path:
                 error('Invalid Unix socket target: path is empty')
-                exit()
+                sys.exit(1)
             self.socket = socket(AF_UNIX, SOCK_STREAM)
             try:
                 self.socket.connect(unix_path)
             except Exception:
                 error('Could not communicate with the DIAG device through Unix socket')
-                exit()
+                sys.exit(1)
         else:
             address, port = args.split(':')
             self.socket = socket(AF_INET, SOCK_STREAM)
@@ -35,7 +36,7 @@ class TcpConnector(HdlcMixin, BaseInput):
 
             except Exception:
                 error('Could not communicate with the DIAG device through TCP')
-                exit()
+                sys.exit(1)
 
         self.received_first_packet = False
 

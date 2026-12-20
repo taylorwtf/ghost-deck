@@ -329,7 +329,7 @@ void* diag_read_thread(void* arg) {
             }
             
             for(int j = 1; j < number_fds; j++) {
-                write(fds[j].fd, send_buffer, msg_length);
+                send(fds[j].fd, send_buffer, msg_length, MSG_NOSIGNAL);
             }
             
             send_buffer += msg_length;
@@ -401,12 +401,14 @@ probe_ioctl_arglen (int req, size_t maxlen)
  *   Xiaomi Redmi Note 8     Android 10.0.0
  *   Samsung Galaxy A90 5G   Android 10.0.0
  */
+#ifndef ADB_BRIDGE_NO_MAIN
 int
 pthread_create (pthread_t *thread, const pthread_attr_t *attr,
                 void *(*start_routine)(void *), void *arg) {
     *thread = 1;
     return 0;
 }
+#endif
 
 static int
 __enable_logging_libdiag (int mode)
@@ -723,11 +725,127 @@ next:
     return ret;
 }
 
+static int adb_bridge_poll_step(int server, char *diag_buffer, int timeout_ms)
+{
+    int return_value = poll(fds, number_fds, timeout_ms);
+    if (return_value < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        error("poll");
+    }
+    if (return_value == 0) {
+        return 0;
+    }
+
+    for (int i = 0; i < number_fds; i++) {
+        struct pollfd some_fd = fds[i];
+
+        if (!(some_fd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            continue;
+        }
+
+        if (some_fd.fd == server) {
+            if (!(some_fd.revents & POLLIN)) {
+                continue;
+            }
+
+            struct sockaddr_in client_info = { 0 };
+
+            socklen_t client_info_size = sizeof(client_info);
+            int client = accept(server, (struct sockaddr *) &client_info, &client_info_size);
+
+            if (client < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
+                error("accept");
+            }
+
+            pthread_mutex_lock(&fdset_mutex);
+
+            if (number_fds >= FDS_LEN) {
+                pthread_mutex_unlock(&fdset_mutex);
+                fprintf(stderr, "Error: too much clients\n");
+                close(client);
+                continue;
+            }
+
+            fds[number_fds].fd = client;
+            fds[number_fds].events = POLLIN;
+            fds[number_fds].revents = 0;
+            number_fds++;
+
+            pthread_mutex_unlock(&fdset_mutex);
+        }
+        else {
+            if ((some_fd.revents & (POLLERR | POLLNVAL)) ||
+                ((some_fd.revents & POLLHUP) && !(some_fd.revents & POLLIN))) {
+                goto remove_fd;
+            }
+
+            int bytes_read = read(some_fd.fd, diag_buffer + (use_mdm ? 8 : 4), BUFFER_LEN - (use_mdm ? 8 : 4));
+            if (bytes_read < 1) {
+                goto remove_fd;
+            }
+
+            return_value = write(diag_fd, diag_buffer, bytes_read + (use_mdm ? 8 : 4));
+            if (return_value < 0) {
+                if (errno != EFAULT) {
+                    error("write");
+                }
+                else {
+                    #ifdef DEBUG
+                        printf("Note: EFAULT was encountered while writing message\n");
+                    #endif
+
+                    // EFAULT was received, simulate a DIAG_BAD_CMD_F
+
+                    char bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
+
+                    pthread_mutex_lock(&fdset_mutex);
+
+                    for (int j = 1; j < number_fds; j++) {
+                        send(fds[j].fd, bad_cmd, sizeof(bad_cmd), MSG_NOSIGNAL);
+                    }
+
+                    pthread_mutex_unlock(&fdset_mutex);
+                }
+            }
+
+            #ifdef DEBUG
+                printf("Debug: transmitting message of size %d\n", bytes_read + (use_mdm ? 8 : 4));
+            #endif
+
+            continue;
+
+remove_fd:
+            pthread_mutex_lock(&fdset_mutex);
+
+            close(fds[i].fd);
+            if (i < number_fds - 1) {
+                memmove(&fds[i], &fds[i + 1], sizeof(fds[0]) * (size_t)(number_fds - i - 1));
+            }
+            number_fds--;
+            memset(&fds[number_fds], 0, sizeof(fds[0]));
+            i--;
+
+            pthread_mutex_unlock(&fdset_mutex);
+        }
+    }
+
+    return return_value;
+}
+
+#ifndef ADB_BRIDGE_NO_MAIN
 int main(void)
 {
     /* Set the standard output to unbuffered */
     
     setvbuf(stdout, NULL, _IONBF, 0);
+
+    /* Ignore SIGPIPE so disconnecting clients never terminate the bridge */
+    signal(SIGPIPE, SIG_IGN);
     
     char* diag_buffer = malloc(BUFFER_LEN);
     
@@ -787,81 +905,7 @@ int main(void)
     real_pthread_create(&diag_thread, NULL, &diag_read_thread, NULL);
 
     while(1) {
-        return_value = poll(fds, number_fds, -1);
-        if (return_value < 0) error("poll");
-        
-        for(int i = 0; i < number_fds; i++) {
-            struct pollfd some_fd = fds[i];
-            
-            if(!(some_fd.revents & POLLIN)) {
-                continue;
-            }
-            
-            if(some_fd.fd == server) {
-                struct sockaddr_in client_info = { 0 };
-                
-                socklen_t client_info_size = sizeof(client_info);
-                int client = accept(server, (struct sockaddr *) &client_info, &client_info_size);
-                
-                if (client < 0) error("read");
-                
-                if(number_fds > FDS_LEN) {
-                    fprintf(stderr, "Error: too much clients\n");
-                    exit(1);
-                }
-        
-                pthread_mutex_lock(&fdset_mutex);
-        
-                fds[number_fds].fd = client;
-                fds[number_fds].events = POLLIN;
-                number_fds++;
-        
-                pthread_mutex_unlock(&fdset_mutex);
-            }
-            else {
-                int bytes_read = read(some_fd.fd, diag_buffer + (use_mdm ? 8 : 4), BUFFER_LEN - (use_mdm ? 8 : 4));
-                if(bytes_read < 1) {
-                    goto remove_fd;
-                }
-                
-                return_value = write(diag_fd, diag_buffer, bytes_read + (use_mdm ? 8 : 4));
-                if (return_value < 0) {
-                    if(errno != EFAULT) {
-                        error("write");
-                    }
-                    else {
-                        #ifdef DEBUG
-                            printf("Note: EFAULT was encountered while writing message\n");
-                        #endif
-                        
-                        // EFAULT was received, simulate a DIAG_BAD_CMD_F
-                        
-                        char bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
-        
-                        pthread_mutex_lock(&fdset_mutex);
-                        
-                        for(int j = 1; j < number_fds; j++) {
-                            write(fds[j].fd, bad_cmd, sizeof(bad_cmd));
-                        }
-        
-                        pthread_mutex_unlock(&fdset_mutex);
-                    }
-                }
-                
-                #ifdef DEBUG
-                    printf("Debug: transmitting message of size %d\n", bytes_read + (use_mdm ? 8 : 4));
-                #endif
-                
-                continue;
-
-remove_fd:
-                pthread_mutex_lock(&fdset_mutex);
-                
-                memcpy(&fds[i], &fds[i + 1], sizeof(fds[0]) * (FDS_LEN - number_fds));
-                number_fds--;
-        
-                pthread_mutex_unlock(&fdset_mutex);
-            }
-        }
+        adb_bridge_poll_step(server, diag_buffer, -1);
     }
 }
+#endif

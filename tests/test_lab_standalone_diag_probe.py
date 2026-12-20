@@ -2,16 +2,19 @@
 """Unit and integration tests for deck/lab/standalone_diag_probe.py."""
 
 import fcntl
+import importlib
 import json
 import os
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -805,6 +808,457 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[0].startswith("-I INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
         self.assertTrue(lines[1].startswith("-D INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
+
+    def test_bridge_exited_after_dms_info_aborts_with_fail_and_exit_code(self):
+        trigger = os.path.join(self.tmpdir, "info_done")
+        capture_canary = os.path.join(self.tmpdir, "capture_should_not_run")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_die_after_info.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "print('Connection to Diag established', flush=True)\n"
+                f"while not os.path.exists({trigger!r}):\n"
+                "    time.sleep(0.02)\n"
+                "sys.exit(42)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_die_after_info.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                f"    open({trigger!r}, 'w').write('1')\n"
+                "    time.sleep(0.2)\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                f"open({capture_canary!r}, 'w').write('ran')\n"
+                "sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=5.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BRIDGE_EXITED")
+        self.assertEqual(report["bridge_exit_code"], 42)
+        self.assertFalse(
+            os.path.exists(capture_canary),
+            "Capture window must not run after bridge exits during --info",
+        )
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["reason"], "BRIDGE_EXITED")
+        self.assertEqual(persisted["bridge_exit_code"], 42)
+
+    def test_bridge_exited_during_capture_window_aborts_early_with_exit_code(self):
+        capture_started = os.path.join(self.tmpdir, "capture_started")
+        efs_canary = os.path.join(self.tmpdir, "efs_should_not_run")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_die_during_capture.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "print('Connection to Diag established', flush=True)\n"
+                f"while not os.path.exists({capture_started!r}):\n"
+                "    time.sleep(0.02)\n"
+                "sys.exit(17)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_die_during_capture.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                f"    open({capture_started!r}, 'w').write('1')\n"
+                "    time.sleep(30)\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                f"    open({efs_canary!r}, 'w').write('ran')\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=10.0,
+            efs_probe=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        t0 = time.monotonic()
+        code, report = runner.run()
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(
+            elapsed,
+            5.0,
+            f"Capture window should abort promptly when bridge exits (took {elapsed:.2f}s)",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BRIDGE_EXITED")
+        self.assertEqual(report["bridge_exit_code"], 17)
+        self.assertFalse(
+            os.path.exists(efs_canary),
+            "EFS probe must not run after bridge exits during capture window",
+        )
+
+    def test_bridge_exited_after_efs_probe_aborts_with_fail_and_exit_code(self):
+        efs_started = os.path.join(self.tmpdir, "efs_started")
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_bridge_die_during_efs.py")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "print('Connection to Diag established', flush=True)\n"
+                f"while not os.path.exists({efs_started!r}):\n"
+                "    time.sleep(0.02)\n"
+                "sys.exit(23)\n"
+            )
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_die_during_efs.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    dlf = args[args.index('--dlf-dump') + 1]\n"
+                "    pcap = args[args.index('--pcap-dump') + 1]\n"
+                "    open(pcap, 'wb').write(b'PCAP')\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-90) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                f"    open({efs_started!r}, 'w').write('1')\n"
+                "    time.sleep(0.2)\n"
+                "    print('EFS2 device_info OK')\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=1.0,
+            efs_probe=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "BRIDGE_EXITED")
+        self.assertEqual(report["bridge_exit_code"], 23)
+
+    def test_tcp_connector_exits_nonzero_on_connection_errors(self):
+        qcsuper_src_dir = os.path.join(REPO_ROOT, "deck", "lte", "qcsuper", "src")
+        saved_qcsuper = {
+            name: mod
+            for name, mod in list(sys.modules.items())
+            if name == "qcsuper" or name.startswith("qcsuper.")
+        }
+        for name in saved_qcsuper:
+            sys.modules.pop(name, None)
+
+        stubs = {}
+        for dep in ("crcmod", "serial", "serial.tools", "serial.tools.list_ports", "usb", "usb.core", "usb.util"):
+            if dep not in sys.modules:
+                stubs[dep] = types.ModuleType(dep)
+        if "crcmod" in stubs:
+            stubs["crcmod"].mkCrcFun = lambda *a, **kw: (lambda data: 0)
+
+        added_path = qcsuper_src_dir not in sys.path
+        if added_path:
+            sys.path.insert(0, qcsuper_src_dir)
+        try:
+            with mock.patch.dict(sys.modules, stubs):
+                tcp_mod = importlib.import_module("qcsuper.inputs.tcp_connector")
+                TcpConnector = tcp_mod.TcpConnector
+
+                # 1. Refused TCP port must exit with non-zero status 1.
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    closed_port = s.getsockname()[1]
+                with self.assertRaises(SystemExit) as ctx_tcp:
+                    TcpConnector(f"127.0.0.1:{closed_port}")
+                self.assertEqual(ctx_tcp.exception.code, 1)
+
+                # 2. Empty Unix socket path must exit with non-zero status 1.
+                with self.assertRaises(SystemExit) as ctx_empty_unix:
+                    TcpConnector("unix:")
+                self.assertEqual(ctx_empty_unix.exception.code, 1)
+
+                # 3. Missing Unix socket target must exit with non-zero status 1.
+                missing_sock = os.path.join(self.tmpdir, "nonexistent_diag.sock")
+                with self.assertRaises(SystemExit) as ctx_missing_unix:
+                    TcpConnector(f"unix:{missing_sock}")
+                self.assertEqual(ctx_missing_unix.exception.code, 1)
+        finally:
+            for name in list(sys.modules):
+                if name == "qcsuper" or name.startswith("qcsuper."):
+                    sys.modules.pop(name, None)
+            sys.modules.update(saved_qcsuper)
+            if added_path and qcsuper_src_dir in sys.path:
+                sys.path.remove(qcsuper_src_dir)
+
+    def test_adb_bridge_c_socket_loop_sanitizer_repeated_connect_disconnect(self):
+        candidates = [c for c in (shutil.which("gcc"), shutil.which("clang")) if c]
+        if not candidates:
+            self.skipTest("No host C compiler (gcc/clang) available for sanitizer test")
+
+        adb_bridge_c = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lte",
+            "qcsuper",
+            "src",
+            "qcsuper",
+            "inputs",
+            "adb_bridge",
+            "adb_bridge.c",
+        )
+        self.assertTrue(os.path.isfile(adb_bridge_c))
+
+        harness_c = os.path.join(self.tmpdir, "adb_bridge_sanitizer_test.c")
+        harness_bin = os.path.join(self.tmpdir, "adb_bridge_sanitizer_test")
+
+        harness_src = f"""
+#define _GNU_SOURCE
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
+#define ADB_BRIDGE_NO_MAIN
+#include "{adb_bridge_c}"
+#include <dirent.h>
+
+static int count_open_fds(void) {{
+    DIR *dir = opendir("/proc/self/fd");
+    assert(dir != NULL);
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {{
+        if (ent->d_name[0] != '.') {{
+            count++;
+        }}
+    }}
+    closedir(dir);
+    return count;
+}}
+
+static int connect_loopback(uint16_t port) {{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    assert(rc == 0);
+    return fd;
+}}
+
+static void send_diag_broadcast(int diag_peer_fd, const char *payload, uint32_t len) {{
+    unsigned char frame[64];
+    assert(12 + len <= sizeof(frame));
+    uint32_t dtype = USER_SPACE_DATA_TYPE;
+    uint32_t nb_msgs = 1;
+    memcpy(frame, &dtype, 4);
+    memcpy(frame + 4, &nb_msgs, 4);
+    memcpy(frame + 8, &len, 4);
+    memcpy(frame + 12, payload, len);
+    ssize_t wr = write(diag_peer_fd, frame, 12 + len);
+    assert(wr == (ssize_t)(12 + len));
+}}
+
+int main(void) {{
+    signal(SIGPIPE, SIG_IGN);
+
+    int diag_pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, diag_pair) == 0);
+    diag_fd = diag_pair[0];
+
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    assert(server >= 0);
+    int one = 1;
+    assert(setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = 0;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(server, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    assert(listen(server, 32) == 0);
+
+    socklen_t sin_len = sizeof(sin);
+    assert(getsockname(server, (struct sockaddr *)&sin, &sin_len) == 0);
+    uint16_t port = ntohs(sin.sin_port);
+
+    fds[0].fd = server;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    number_fds = 1;
+
+    pthread_t reader_tid;
+    assert(pthread_create(&reader_tid, NULL, diag_read_thread, NULL) == 0);
+
+    char *diag_buffer = malloc(BUFFER_LEN);
+    assert(diag_buffer != NULL);
+    *(unsigned int *)diag_buffer = USER_SPACE_DATA_TYPE;
+
+    int baseline_fds = count_open_fds();
+
+    for (int cycle = 0; cycle < 30; cycle++) {{
+        int c1 = connect_loopback(port);
+        int c2 = connect_loopback(port);
+        int c3 = connect_loopback(port);
+
+        for (int spin = 0; spin < 20 && number_fds < 4; spin++) {{
+            adb_bridge_poll_step(server, diag_buffer, 50);
+        }}
+        assert(number_fds == 4);
+
+        /* Close c1 (index 1, middle) and c3 (index 3, tail) abruptly, then broadcast
+         * from diag_read_thread to exercise MSG_NOSIGNAL / SIGPIPE resilience. */
+        struct linger lg = {{ 1, 0 }};
+        setsockopt(c1, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        close(c1);
+        close(c3);
+
+        send_diag_broadcast(diag_pair[1], "DIAG_PKT", 8);
+
+        /* Verify surviving client c2 still receives the broadcast cleanly. */
+        char recv_buf[16];
+        ssize_t n = recv(c2, recv_buf, sizeof(recv_buf), 0);
+        assert(n == 8);
+        assert(memcmp(recv_buf, "DIAG_PKT", 8) == 0);
+
+        /* Drain disconnects for c1 and c3, exercising memmove + tail removal + i--. */
+        for (int spin = 0; spin < 20 && number_fds > 2; spin++) {{
+            adb_bridge_poll_step(server, diag_buffer, 50);
+        }}
+        assert(number_fds == 2);
+
+        /* Close last remaining client c2 and verify full compaction back to server only. */
+        close(c2);
+        for (int spin = 0; spin < 20 && number_fds > 1; spin++) {{
+            adb_bridge_poll_step(server, diag_buffer, 50);
+        }}
+        assert(number_fds == 1);
+    }}
+
+    /* Verify number_fds >= FDS_LEN guard rejects overflow without OOB write or FD leak. */
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {{
+        if (rl.rlim_cur < FDS_LEN && rl.rlim_max >= FDS_LEN) {{
+            rl.rlim_cur = FDS_LEN;
+            setrlimit(RLIMIT_NOFILE, &rl);
+        }}
+        if (rl.rlim_cur >= FDS_LEN) {{
+            pthread_mutex_lock(&fdset_mutex);
+            number_fds = FDS_LEN;
+            for (int k = 1; k < FDS_LEN; k++) {{
+                fds[k].fd = -1;
+                fds[k].events = 0;
+                fds[k].revents = 0;
+            }}
+            pthread_mutex_unlock(&fdset_mutex);
+
+            int overflow_client = connect_loopback(port);
+            adb_bridge_poll_step(server, diag_buffer, 100);
+            assert(number_fds == FDS_LEN);
+            char eof_buf[4];
+            ssize_t eof_n = recv(overflow_client, eof_buf, sizeof(eof_buf), 0);
+            assert(eof_n <= 0);
+            close(overflow_client);
+
+            pthread_mutex_lock(&fdset_mutex);
+            number_fds = 1;
+            pthread_mutex_unlock(&fdset_mutex);
+        }}
+    }}
+
+    int final_fds = count_open_fds();
+    assert(final_fds == baseline_fds);
+
+    free(diag_buffer);
+    close(server);
+    return 0;
+}}
+"""
+        with open(harness_c, "w", encoding="utf-8") as fh:
+            fh.write(harness_src)
+
+        comp = None
+        for compiler in candidates:
+            compile_cmd = [
+                compiler,
+                "-std=c99",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-g",
+                "-Werror",
+                harness_c,
+                "-o",
+                harness_bin,
+                "-lpthread",
+                "-ldl",
+            ]
+            comp = subprocess.run(
+                compile_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30.0,
+            )
+            if comp.returncode == 0:
+                break
+        self.assertIsNotNone(comp)
+        self.assertEqual(
+            comp.returncode,
+            0,
+            f"Sanitizer compile failed:\nstdout={comp.stdout}\nstderr={comp.stderr}",
+        )
+
+        run_env = os.environ.copy()
+        run_env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+        run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        res = subprocess.run(
+            [harness_bin],
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30.0,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"Sanitizer harness failed (rc={res.returncode}):\nstdout={res.stdout}\nstderr={res.stderr}",
+        )
 
 
 if __name__ == "__main__":
