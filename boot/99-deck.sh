@@ -36,6 +36,11 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+PACKAGES_LIST="${PACKAGES_LIST:-/data/system/packages.list}"
+WIFISCAN_PKG="${WIFISCAN_PKG:-com.local.wifiscan}"
+WIFISCAN_APP_DIR="${WIFISCAN_APP_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-}"
+WIFISCAN_DST="${WIFISCAN_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -98,6 +103,44 @@ verify_trusted_dir() {
   esac
 
   return 0
+}
+
+# Resolve an Android package's numeric UID (> 0) from packages.list,
+# falling back to get_uid on the app data directory if packages.list is absent or lacks the entry.
+resolve_package_uid() {
+  _rpu_pkg="$1"
+  _rpu_app_dir="$2"
+  _rpu_pkg_list="${3:-${PACKAGES_LIST:-/data/system/packages.list}}"
+
+  if [ -n "$_rpu_pkg" ] && [ -r "$_rpu_pkg_list" ] && [ ! -L "$_rpu_pkg_list" ]; then
+    while IFS=' 	' read -r _rpu_name _rpu_uid _rpu_rest || [ -n "${_rpu_name:-}" ]; do
+      if [ "${_rpu_name:-}" = "$_rpu_pkg" ]; then
+        case "${_rpu_uid:-}" in
+          ''|*[!0-9]*)
+            return 1
+            ;;
+        esac
+        if [ "$_rpu_uid" -gt 0 ] 2>/dev/null; then
+          printf '%s\n' "$_rpu_uid"
+          return 0
+        fi
+        return 1
+      fi
+    done < "$_rpu_pkg_list"
+  fi
+
+  if [ -n "$_rpu_app_dir" ] && [ -d "$_rpu_app_dir" ] && [ ! -L "$_rpu_app_dir" ]; then
+    _rpu_uid=$(get_uid "$_rpu_app_dir") || return 1
+    case "$_rpu_uid" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$_rpu_uid" -gt 0 ] 2>/dev/null; then
+      printf '%s\n' "$_rpu_uid"
+      return 0
+    fi
+  fi
+
+  return 1
 }
 
 verify_trusted_script() {
@@ -1039,13 +1082,47 @@ prep() {
     mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
   fi
 
-  # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via ro bind)
+  _wifiscan_app_dir="${WIFISCAN_APP_DIR:-/data/data/com.local.wifiscan}"
+  _wifiscan_src="${WIFISCAN_SRC:-$_wifiscan_app_dir/files}"
+  _wifiscan_dst="${WIFISCAN_DST:-$CH/data/adb/edge-core/wifiscan}"
+  if ! is_mounted "$_wifiscan_dst"; then
+    _wifiscan_uid=$(resolve_package_uid "${WIFISCAN_PKG:-com.local.wifiscan}" "$_wifiscan_app_dir" "${PACKAGES_LIST:-/data/system/packages.list}")
+    if [ -z "$_wifiscan_uid" ]; then
+      boot_log "[BOOT] WARN optional wifiscan mount skipped: package ${WIFISCAN_PKG:-com.local.wifiscan} absent or invalid UID"
+    elif ! verify_trusted_dir "$_wifiscan_app_dir" "$_wifiscan_uid"; then
+      boot_log "[BOOT] WARN optional wifiscan mount refused: $TRUST_ERR"
+    else
+      if [ ! -e "$_wifiscan_src" ] && [ ! -L "$_wifiscan_src" ]; then
+        mkdir -p "$_wifiscan_src" 2>/dev/null
+        chown "$_wifiscan_uid:$_wifiscan_uid" "$_wifiscan_src" 2>/dev/null
+        chmod 755 "$_wifiscan_src" 2>/dev/null
+      fi
+      if ! verify_trusted_dir "$_wifiscan_src" "$_wifiscan_uid"; then
+        boot_log "[BOOT] WARN optional wifiscan mount refused: $TRUST_ERR"
+      else
+        _wifiscan_dst_parent=$(dirname "$_wifiscan_dst")
+        if [ -L "$_wifiscan_dst_parent" ]; then
+          boot_log "[BOOT] WARN optional wifiscan mount refused: destination parent $_wifiscan_dst_parent is a symlink"
+        else
+          if [ ! -e "$_wifiscan_dst" ] && [ ! -L "$_wifiscan_dst" ]; then
+            mkdir -p "$_wifiscan_dst" 2>/dev/null
+            chmod 755 "$_wifiscan_dst" 2>/dev/null
+          fi
+          if ! verify_trusted_dir "$_wifiscan_dst" 0; then
+            boot_log "[BOOT] WARN optional wifiscan mount refused: $TRUST_ERR"
+          elif mount_with_retry "$_wifiscan_dst" optional -o bind "$_wifiscan_src" "$_wifiscan_dst"; then
+            _wf_ro_err=$(mount -o remount,ro,bind "$_wifiscan_dst" 2>&1)
+            _wf_ro_rc=$?
+            if [ "$_wf_ro_rc" -ne 0 ]; then
+              _wf_ro_err=$(printf '%s' "$_wf_ro_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional wifiscan ro remount failed target=$_wifiscan_dst rc=$_wf_ro_rc err=${_wf_ro_err:-<no stderr>}"
+              umount "$_wifiscan_dst" 2>/dev/null || true
+            fi
+          fi
+        fi
+      fi
+    fi
   fi
 
   MOUNT_ERR=""

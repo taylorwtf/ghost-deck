@@ -41,9 +41,15 @@ def _validate_parent_dir(path, require_root_owner):
             "Refusing sidecar in non-root-owned directory: %s (uid %d)"
             % (parent_dir, parent_st.st_uid)
         )
+    return parent_st
 
 
-def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
+def read_trusted_json(
+    path,
+    max_bytes=DEFAULT_MAX_BYTES,
+    require_root_owner=None,
+    match_parent_owner=False,
+):
     """Open and parse a trusted local JSON file without following symlinks.
 
     Validates parent directory (via lstat) and opened file descriptor (via fstat):
@@ -51,7 +57,8 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
       and owned by root when require_root_owner is enabled.
     - Target file is opened with O_RDONLY | O_NOFOLLOW (and O_NONBLOCK/O_CLOEXEC),
       must be a regular file, must not be group/world-writable, must be owned by root
-      when require_root_owner is enabled, and must not exceed max_bytes.
+      when require_root_owner is enabled, must match parent directory owner when
+      match_parent_owner is enabled, and must not exceed max_bytes.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -62,7 +69,7 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
     if require_root_owner is None:
         require_root_owner = os.geteuid() == 0
 
-    _validate_parent_dir(path_str, require_root_owner)
+    parent_st = _validate_parent_dir(path_str, require_root_owner)
 
     flags = os.O_RDONLY | os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
@@ -78,6 +85,11 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
         if require_root_owner and st.st_uid != 0:
             raise PermissionError(
                 "Refusing non-root-owned file: %s (uid %d)" % (path_str, st.st_uid)
+            )
+        if match_parent_owner and st.st_uid != parent_st.st_uid:
+            raise PermissionError(
+                "Refusing file with owner mismatch against parent dir: %s (uid %d != %d)"
+                % (path_str, st.st_uid, parent_st.st_uid)
             )
         if (st.st_mode & 0o022) != 0:
             raise PermissionError(
@@ -173,3 +185,73 @@ def read_rf_state(
         raise ValueError("Invalid or non-allowlisted SIM state: %r" % (sim,))
     cells = validate_cells(data.get("cells"))
     return sim, cells
+
+
+def validate_wifi_scan_rows(raw_rows):
+    """Validate and normalize wifi_scan.json rows into (ssid, bssid, lvl, chan, mhz, caps) tuples."""
+    if not isinstance(raw_rows, list):
+        raise ValueError("Wi-Fi scan rows must be a list")
+    validated = []
+    for entry in raw_rows:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 5:
+            continue
+        ssid_raw, bssid_raw, lvl_raw, chan_raw, mhz_raw = (
+            entry[0],
+            entry[1],
+            entry[2],
+            entry[3],
+            entry[4],
+        )
+        caps_raw = entry[5] if len(entry) > 5 else "?"
+        if not isinstance(bssid_raw, str):
+            continue
+        bssid = bssid_raw.strip()
+        if not bssid or ":" not in bssid:
+            continue
+        if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
+            continue
+        try:
+            lvl = int(lvl_raw)
+            chan = int(chan_raw)
+            mhz = int(mhz_raw)
+        except (TypeError, ValueError):
+            continue
+        if ssid_raw is None:
+            ssid = "<hidden>"
+        elif isinstance(ssid_raw, str):
+            ssid = ssid_raw.strip() or "<hidden>"
+        else:
+            continue
+        if caps_raw is None:
+            caps = "?"
+        elif isinstance(caps_raw, str):
+            caps = caps_raw.strip() or "?"
+        else:
+            continue
+        validated.append((ssid, bssid, lvl, chan, mhz, caps))
+    return validated
+
+
+def read_wifi_scan(
+    path,
+    max_bytes=DEFAULT_MAX_BYTES,
+    require_root_owner=False,
+    match_parent_owner=True,
+):
+    """Read and validate (ts, rows) from a trusted wifi_scan.json payload."""
+    data = read_trusted_json(
+        path,
+        max_bytes=max_bytes,
+        require_root_owner=require_root_owner,
+        match_parent_owner=match_parent_owner,
+    )
+    if not isinstance(data, dict):
+        raise ValueError("Wi-Fi scan JSON root must be an object")
+    ts_raw = data.get("ts")
+    if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float)):
+        raise ValueError("Wi-Fi scan timestamp must be a number")
+    ts = float(ts_raw)
+    if ts != ts or ts == float("inf") or ts == float("-inf"):
+        raise ValueError("Wi-Fi scan timestamp must be finite")
+    rows = validate_wifi_scan_rows(data.get("rows"))
+    return ts, rows

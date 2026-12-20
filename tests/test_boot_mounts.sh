@@ -1427,5 +1427,369 @@ assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 teardown_case
 
+# ==============================================================================
+# 14. boot/99-deck.sh section 7: hardened wifiscan dynamic UID & ro bind mount
+# ==============================================================================
+
+# 14a. No hardcoded 10154 UID remains in boot/99-deck.sh
+if grep -q '10154' "$REPO_ROOT/boot/99-deck.sh"; then
+  fail "boot/99-deck.sh contains no hardcoded 10154 UID" "found 10154 in boot/99-deck.sh"
+else
+  pass "boot/99-deck.sh contains no hardcoded 10154 UID"
+fi
+
+# Helper to reset wifiscan test overrides
+reset_wifiscan_env() {
+  PACKAGES_LIST="/data/system/packages.list"
+  WIFISCAN_PKG="com.local.wifiscan"
+  WIFISCAN_APP_DIR="/data/data/com.local.wifiscan"
+  WIFISCAN_SRC=""
+  WIFISCAN_DST=""
+}
+
+# 14b. Dynamic UID lookup from packages.list + verify_trusted_dir + ro bind remount
+setup_case "wifiscan_packages_list_ro_bind"
+WF_APP="$CASE_DIR/data_data/com.local.wifiscan"
+WF_FILES="$WF_APP/files"
+WF_DST="$CH/data/adb/edge-core/wifiscan"
+WF_PKG_LIST="$CASE_DIR/packages.list"
+mkdir -p "$WF_APP"
+chmod 755 "$WF_APP"
+cat > "$WF_PKG_LIST" <<'EOF'
+com.android.shell 2000 0 /data/user/0/com.android.shell default:targetSdkVersion=28 none 0 1
+com.local.wifiscan 10247 0 /data/user/0/com.local.wifiscan default:targetSdkVersion=28 none 0 1
+EOF
+
+PACKAGES_LIST="$WF_PKG_LIST"
+WIFISCAN_PKG="com.local.wifiscan"
+WIFISCAN_APP_DIR="$WF_APP"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$WF_APP"|"$WF_FILES") printf '10247\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$*" in
+  *remount,ro,bind*) ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "wifiscan packages.list lookup: prep() succeeds"
+else
+  fail "wifiscan packages.list lookup: prep() succeeds" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+CHOWN_LOG_CONTENT=$(cat "$STATE_DIR/chown.log")
+assert_contains "wifiscan creates and chowns files dir to resolved UID 10247" "10247:10247 $WF_FILES" "$CHOWN_LOG_CONTENT"
+assert_contains "wifiscan bind-mounts app files dir into chroot" "-o bind $WF_FILES $WF_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "wifiscan remounts bind target read-only" "-o remount,ro,bind $WF_DST" "$MOUNT_LOG_CONTENT"
+reset_wifiscan_env
+teardown_case
+
+# 14c. Fallback UID lookup via stat (get_uid) when packages.list is absent
+setup_case "wifiscan_stat_uid_fallback"
+WF_APP="$CASE_DIR/data_data/com.local.wifiscan"
+WF_FILES="$WF_APP/files"
+WF_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WF_FILES"
+chmod 755 "$WF_APP" "$WF_FILES"
+
+PACKAGES_LIST="$CASE_DIR/missing_packages.list"
+WIFISCAN_PKG="com.local.wifiscan"
+WIFISCAN_APP_DIR="$WF_APP"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$WF_APP"|"$WF_FILES") printf '10311\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$*" in
+  *remount,ro,bind*) ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+RESOLVED_UID=$(resolve_package_uid "com.local.wifiscan" "$WF_APP" "$PACKAGES_LIST")
+assert_eq "resolve_package_uid falls back to stat get_uid when packages.list missing" "10311" "$RESOLVED_UID"
+
+if prep; then
+  pass "wifiscan stat fallback: prep() succeeds"
+else
+  fail "wifiscan stat fallback: prep() succeeds" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "wifiscan stat fallback bind-mounts files dir" "-o bind $WF_FILES $WF_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "wifiscan stat fallback remounts target read-only" "-o remount,ro,bind $WF_DST" "$MOUNT_LOG_CONTENT"
+reset_wifiscan_env
+teardown_case
+
+# 14d. Missing package or invalid UID skips cleanly without creating dirs or failing prep()
+setup_case "wifiscan_missing_pkg_skip"
+WF_APP="$CASE_DIR/absent_app"
+WF_DST="$CH/data/adb/edge-core/wifiscan"
+WF_PKG_LIST="$CASE_DIR/packages.list"
+cat > "$WF_PKG_LIST" <<'EOF'
+com.other.app 10199 0 /data/user/0/com.other.app default:targetSdkVersion=28 none 0 1
+EOF
+
+PACKAGES_LIST="$WF_PKG_LIST"
+WIFISCAN_PKG="com.local.wifiscan"
+WIFISCAN_APP_DIR="$WF_APP"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "wifiscan missing package: prep() returns 0"
+else
+  fail "wifiscan missing package: prep() returns 0" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "wifiscan missing package invokes 0 wifiscan mounts" "$WF_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "wifiscan missing package logs skip warning" "WARN optional wifiscan mount skipped" "$LOG_CONTENT"
+if [ ! -e "$WF_APP" ] && [ ! -e "$WF_DST" ]; then
+  pass "wifiscan missing package creates no orphaned directories"
+else
+  fail "wifiscan missing package creates no orphaned directories" "orphaned directory was created"
+fi
+
+# Invalid UIDs in packages.list (0 and non-numeric) are rejected
+for _bad_uid in 0 notanumber; do
+  printf 'com.local.wifiscan %s 0 /data/user/0/com.local.wifiscan default 0 1\n' "$_bad_uid" > "$WF_PKG_LIST"
+  if resolve_package_uid "com.local.wifiscan" "$WF_APP" "$WF_PKG_LIST" >/dev/null 2>&1; then
+    fail "resolve_package_uid rejects invalid UID '$_bad_uid'" "returned 0"
+  else
+    pass "resolve_package_uid rejects invalid UID '$_bad_uid'"
+  fi
+done
+reset_wifiscan_env
+teardown_case
+
+# 14e. Symlink rejection on app dir, files dir, and destination dir
+setup_case "wifiscan_symlink_rejection"
+REAL_APP="$CASE_DIR/real_app"
+REAL_FILES="$REAL_APP/files"
+SYM_APP="$CASE_DIR/sym_app"
+WF_DST="$CH/data/adb/edge-core/wifiscan"
+WF_PKG_LIST="$CASE_DIR/packages.list"
+mkdir -p "$REAL_FILES"
+chmod 755 "$REAL_APP" "$REAL_FILES"
+ln -s "$REAL_APP" "$SYM_APP"
+cat > "$WF_PKG_LIST" <<'EOF'
+com.local.wifiscan 10247 0 /data/user/0/com.local.wifiscan default:targetSdkVersion=28 none 0 1
+EOF
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$REAL_APP"|"$REAL_FILES"|"$SYM_APP"|"$CASE_DIR"/app_sym_files|"$CASE_DIR"/app_sym_files/files) printf '10247\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+# Case 1: symlinked app dir
+PACKAGES_LIST="$WF_PKG_LIST"
+WIFISCAN_PKG="com.local.wifiscan"
+WIFISCAN_APP_DIR="$SYM_APP"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+if prep; then
+  pass "wifiscan symlinked app dir: prep() returns 0"
+else
+  fail "wifiscan symlinked app dir: prep() returns 0" "returned non-zero"
+fi
+assert_not_contains "wifiscan symlinked app dir invokes 0 wifiscan mounts" "$WF_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "wifiscan symlinked app dir logs symlink refusal" "is a symlink" "$(cat "$HOST_LOG")"
+
+# Case 2: symlinked files dir
+: > "$STATE_DIR/mount.log"
+: > "$HOST_LOG"
+APP_SYM_FILES="$CASE_DIR/app_sym_files"
+mkdir -p "$APP_SYM_FILES"
+chmod 755 "$APP_SYM_FILES"
+ln -s "$REAL_FILES" "$APP_SYM_FILES/files"
+WIFISCAN_APP_DIR="$APP_SYM_FILES"
+if prep; then
+  pass "wifiscan symlinked files dir: prep() returns 0"
+else
+  fail "wifiscan symlinked files dir: prep() returns 0" "returned non-zero"
+fi
+assert_not_contains "wifiscan symlinked files dir invokes 0 wifiscan mounts" "$WF_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "wifiscan symlinked files dir logs symlink refusal" "is a symlink" "$(cat "$HOST_LOG")"
+
+# Case 3: symlinked destination dir
+: > "$STATE_DIR/mount.log"
+: > "$HOST_LOG"
+mkdir -p "$CH/data/adb/edge-core"
+ln -s "$REAL_FILES" "$WF_DST"
+WIFISCAN_APP_DIR="$REAL_APP"
+if prep; then
+  pass "wifiscan symlinked destination dir: prep() returns 0"
+else
+  fail "wifiscan symlinked destination dir: prep() returns 0" "returned non-zero"
+fi
+assert_not_contains "wifiscan symlinked destination dir invokes 0 wifiscan mounts" "$WF_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "wifiscan symlinked destination dir logs symlink refusal" "is a symlink" "$(cat "$HOST_LOG")"
+
+# Case 4: group-writable files dir rejected by verify_trusted_dir
+: > "$STATE_DIR/mount.log"
+: > "$HOST_LOG"
+rm -f "$WF_DST"
+chmod 775 "$REAL_FILES"
+WIFISCAN_APP_DIR="$REAL_APP"
+if prep; then
+  pass "wifiscan group-writable files dir: prep() returns 0"
+else
+  fail "wifiscan group-writable files dir: prep() returns 0" "returned non-zero"
+fi
+assert_not_contains "wifiscan group-writable files dir invokes 0 wifiscan mounts" "$WF_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "wifiscan group-writable files dir logs unsafe mode refusal" "group/world-writable" "$(cat "$HOST_LOG")"
+chmod 755 "$REAL_FILES"
+reset_wifiscan_env
+teardown_case
+
+# 14f. Failed ro bind remount logs warning, unmounts, and still returns 0
+setup_case "wifiscan_ro_remount_fail_degrades"
+WF_APP="$CASE_DIR/data_data/com.local.wifiscan"
+WF_FILES="$WF_APP/files"
+WF_DST="$CH/data/adb/edge-core/wifiscan"
+WF_PKG_LIST="$CASE_DIR/packages.list"
+mkdir -p "$WF_FILES"
+chmod 755 "$WF_APP" "$WF_FILES"
+cat > "$WF_PKG_LIST" <<'EOF'
+com.local.wifiscan 10247 0 /data/user/0/com.local.wifiscan default:targetSdkVersion=28 none 0 1
+EOF
+
+PACKAGES_LIST="$WF_PKG_LIST"
+WIFISCAN_PKG="com.local.wifiscan"
+WIFISCAN_APP_DIR="$WF_APP"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$WF_APP"|"$WF_FILES") printf '10247\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+: > "$STATE_DIR/umount.log"
+cat > "$MOCK_BIN/umount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/umount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/umount"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$*" in
+  *remount,ro,bind*)
+    printf 'remount ro unsupported\n' >&2
+    exit 32
+    ;;
+  *)
+    printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+    exit 0
+    ;;
+esac
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "wifiscan failed ro remount degrades gracefully (prep returns 0)"
+else
+  fail "wifiscan failed ro remount degrades gracefully (prep returns 0)" "returned non-zero"
+fi
+assert_contains "wifiscan failed ro remount logs warning" "WARN optional wifiscan ro remount failed" "$(cat "$HOST_LOG")"
+assert_contains "wifiscan failed ro remount unmounts rw bind" "$WF_DST" "$(cat "$STATE_DIR/umount.log")"
+reset_wifiscan_env
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

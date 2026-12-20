@@ -227,31 +227,28 @@ def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCH
             pass
     return total_deleted
 
+WIFISCAN_BIND_PATH = "/data/adb/edge-core/wifiscan/wifi_scan.json"
+WIFISCAN_FALLBACK_PATH = "/data/adb/edge-core/wifi_scan.json"
 WIFISCAN_PATHS = (
-    "/data/adb/edge-core/wifiscan/wifi_scan.json",
-    "/data/adb/edge-core/wifi_scan.json",
+    WIFISCAN_BIND_PATH,
+    WIFISCAN_FALLBACK_PATH,
 )
+WIFISCAN_ROOT_PATHS = frozenset((WIFISCAN_FALLBACK_PATH,))
 WIFISCAN_LAST = {}
 
 def wifiscan_poll(db, oui, st):
-    # Native helper writes scan rows to its private dir; boot hook binds it at
+    # Native helper writes scan rows to its private dir; boot hook binds it ro at
     # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
     for path in WIFISCAN_PATHS:
         try:
-            with open(path) as fh:
-                doc = json.load(fh)
+            ts, rows = trusted_io.read_wifi_scan(
+                path,
+                require_root_owner=(path in WIFISCAN_ROOT_PATHS),
+                match_parent_owner=True,
+            )
         except Exception:
             continue
-        if not isinstance(doc, dict):
-            continue
-        ts_raw = doc.get("ts")
-        if isinstance(ts_raw, bool) or not isinstance(ts_raw, (int, float)):
-            continue
-        ts = float(ts_raw)
-        if not math.isfinite(ts):
-            continue
-        rows = doc.get("rows")
-        if not isinstance(rows, list) or not rows:
+        if not rows:
             continue
         now = time.time()
         if ts < now - 120:
@@ -264,36 +261,7 @@ def wifiscan_poll(db, oui, st):
             return True
         sample_ts = min(ts, now)
         n = 0
-        for r in rows:
-            try:
-                if not isinstance(r, (list, tuple)) or len(r) < 5:
-                    continue
-                ssid_raw, bssid_raw, lvl_raw, chan_raw, mhz_raw = r[0], r[1], r[2], r[3], r[4]
-                caps_raw = r[5] if len(r) > 5 else "?"
-                if not isinstance(bssid_raw, str):
-                    continue
-                bssid = bssid_raw.strip()
-                if not bssid or ":" not in bssid:
-                    continue
-                if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
-                    continue
-                lvl = int(lvl_raw)
-                chan = int(chan_raw)
-                mhz = int(mhz_raw)
-                if ssid_raw is None:
-                    ssid = "<hidden>"
-                elif isinstance(ssid_raw, str):
-                    ssid = ssid_raw.strip() or "<hidden>"
-                else:
-                    continue
-                if caps_raw is None:
-                    caps = "?"
-                elif isinstance(caps_raw, str):
-                    caps = caps_raw.strip() or "?"
-                else:
-                    continue
-            except Exception:
-                continue
+        for ssid, bssid, lvl, chan, mhz, caps in rows:
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
