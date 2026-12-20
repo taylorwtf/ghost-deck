@@ -2477,7 +2477,40 @@ class H(BaseHTTPRequestHandler):
             or path_only == "/map"
             or path_only.startswith("/map/")
             or path_only.startswith("/ham/")
+            or path_only.startswith("/assets/")
         )
+
+    @staticmethod
+    def _resolve_asset_file(path_only):
+        if not path_only.startswith("/assets/"):
+            return None
+        rel = path_only[len("/assets/"):]
+        if (
+            not rel
+            or "/" in rel
+            or "\\" in rel
+            or "\x00" in rel
+            or rel in (".", "..")
+            or rel.startswith(".")
+        ):
+            return None
+        allowed_exts = ALLOWED_OP_IMAGE_EXTS + ALLOWED_OP_VIDEO_EXTS
+        if os.path.splitext(rel)[1].lower() not in allowed_exts:
+            return None
+        adir = os.path.realpath(os.path.join(DECK_DIR, "assets"))
+        candidate = os.path.realpath(os.path.join(adir, rel))
+        try:
+            if os.path.commonpath([adir, candidate]) != adir or candidate == adir:
+                return None
+        except ValueError:
+            return None
+        if os.path.basename(candidate).startswith("."):
+            return None
+        if os.path.splitext(candidate)[1].lower() not in allowed_exts:
+            return None
+        if not os.path.isfile(candidate):
+            return None
+        return candidate
     def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
         import urllib.request, urllib.error
@@ -2574,7 +2607,7 @@ class H(BaseHTTPRequestHandler):
                     return
                 if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
                     return
-    def _send(self, code, body, ctype="application/json", extra_headers=None):
+    def _send(self, code, body, ctype="application/json", extra_headers=None, head_only=False):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         if code != 304:
@@ -2591,20 +2624,22 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         self.send_header("Content-Length", str(len(b)))
-        self.end_headers(); self.wfile.write(b)
+        self.end_headers()
+        if not (head_only or getattr(self, "command", None) == "HEAD"):
+            self.wfile.write(b)
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
-    def _send_file_range(self, fp):
+    def _send_file_range(self, fp, head_only=False):
         import mimetypes
         if not os.path.isfile(fp):
-            self._send(404, b'not found', 'text/plain'); return
+            self._send(404, b'not found', 'text/plain', head_only=head_only); return
         st = os.stat(fp)
         sz = st.st_size
         ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
+        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
+        if not rng and _etag_matches(self.headers.get('If-None-Match'), etag):
             self.send_response(304)
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
@@ -2613,19 +2648,44 @@ class H(BaseHTTPRequestHandler):
             return
         start, end = 0, sz - 1
         status = 200
-        if rng and rng.startswith('bytes='):
-            try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
+        if rng:
+            rng_val = rng.strip()
+            if rng_val.lower().startswith('bytes='):
+                spec = rng_val.split('=', 1)[1].split(',', 1)[0].strip()
+                if '-' in spec:
+                    a, b = spec.split('-', 1)
+                    a = a.strip()
+                    b = b.strip()
+                    a_valid = (not a) or (a.isascii() and a.isdigit())
+                    b_valid = (not b) or (b.isascii() and b.isdigit())
+                    if (a or b) and a_valid and b_valid:
+                        unsatisfiable = False
+                        if not a:
+                            suffix_len = int(b)
+                            if suffix_len <= 0 or sz == 0:
+                                unsatisfiable = True
+                            else:
+                                start = max(0, sz - suffix_len)
+                                end = sz - 1
+                                status = 206
+                        else:
+                            start = int(a)
+                            end = int(b) if b else sz - 1
+                            if sz == 0 or start >= sz or start > end:
+                                unsatisfiable = True
+                            else:
+                                if end >= sz:
+                                    end = sz - 1
+                                status = 206
+                        if unsatisfiable:
+                            self.send_response(416)
+                            self.send_header('Content-Range', f'bytes */{sz}')
+                            self.send_header('Accept-Ranges', 'bytes')
+                            self.send_header('X-Content-Type-Options', 'nosniff')
+                            self.send_header('Content-Length', '0')
+                            self.end_headers()
+                            return
+        length = 0 if sz == 0 else max(0, end - start + 1)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -2636,6 +2696,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
         self.send_header('Content-Length', str(length))
         self.end_headers()
+        if head_only:
+            return
         with open(fp, 'rb') as f:
             f.seek(start)
             rem = length
@@ -2800,6 +2862,25 @@ class H(BaseHTTPRequestHandler):
             return {'ok': True, 'active': active, 'grok_ready': True}
         finally:
             _OP_GEN_LOCK.release()
+    def do_HEAD(self):
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
+            if not self._check_origin_and_host():
+                return
+        elif not self._check_host():
+            return
+        if self._is_protected_path(path_only):
+            authed_tok = self._require_auth(allow_query_token=False)
+            if not authed_tok:
+                return
+        if path_only.startswith('/assets/'):
+            fp = self._resolve_asset_file(path_only)
+            if not fp:
+                self._send(404, b'not found', 'text/plain', head_only=True)
+                return
+            self._send_file_range(fp, head_only=True)
+        else:
+            self._send(405, b'', 'text/plain', extra_headers={'Allow': 'GET, POST'}, head_only=True)
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
         if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
@@ -2847,8 +2928,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
         elif path_only.startswith('/assets/'):
-            name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            fp = self._resolve_asset_file(path_only)
+            if not fp:
+                self._send(404, b'not found', 'text/plain')
+                return
+            self._send_file_range(fp)
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
