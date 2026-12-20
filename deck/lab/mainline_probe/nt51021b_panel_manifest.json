@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "generator": "linux-mdss-dsi-panel-driver-generator",
+  "panel": {
+    "name": "Novatek NT51021B WUXGA DSI Panel",
+    "controller": "NT51021B",
+    "vendor": "lenovo",
+    "model": "tb-x704v-nt51021b",
+    "compatible": "lenovo,tb-x704v-nt51021b",
+    "device": "Lenovo Tab 4 10 Plus (TB-X704V)",
+    "soc": "qcom,msm8953",
+    "verification_status": "UNVERIFIED_REQUIRES_DOWNSTREAM_DTB_EXTRACTION"
+  },
+  "physical": {
+    "width_mm": 217,
+    "height_mm": 136,
+    "verified": false,
+    "note": "UNVERIFIED: Approximate 10.1-inch 16:10 active area; confirm qcom,mdss-pan-physical-width-dimension and height-dimension in downstream DTB."
+  },
+  "dsi": {
+    "lanes": 4,
+    "format": "MIPI_DSI_FMT_RGB888",
+    "mode_flags": [
+      "MIPI_DSI_MODE_VIDEO",
+      "MIPI_DSI_MODE_VIDEO_BURST",
+      "MIPI_DSI_MODE_VIDEO_HSE",
+      "MIPI_DSI_MODE_NO_EOT_PACKET"
+    ],
+    "verified": false,
+    "note": "UNVERIFIED: Confirm lane count, burst mode, and EoT flags from downstream qcom,mdss-dsi-* properties."
+  },
+  "timings": {
+    "hactive": 1920,
+    "vactive": 1200,
+    "hfront_porch": null,
+    "hsync_len": null,
+    "hback_porch": null,
+    "vfront_porch": null,
+    "vsync_len": null,
+    "vback_porch": null,
+    "clock_khz": null,
+    "refresh_hz": 60,
+    "verified": false,
+    "note": "UNVERIFIED: Resolution 1920x1200 is observed in Ghost Deck UI layout (deck/STAGE2_REPORT.md:L14), but exact porches, sync pulses, and pixel clock MUST be extracted from live downstream /sys/firmware/devicetree/base/soc/qcom,mdss_dsi_panel* before generating a C panel driver."
+  },
+  "regulators": [
+    {
+      "name": "vsp",
+      "supply_hint": "reg_lcd_vsp (+5.5V)",
+      "verified": false
+    },
+    {
+      "name": "vsn",
+      "supply_hint": "reg_lcd_vsn (-5.5V)",
+      "verified": false
+    },
+    {
+      "name": "vddio",
+      "supply_hint": "pm8953_l6 (1.8V)",
+      "verified": false
+    }
+  ],
+  "gpios": {
+    "reset": {
+      "property": "reset-gpios",
+      "placeholder": "tlmm 61 GPIO_ACTIVE_LOW",
+      "verified": false
+    },
+    "backlight_enable": {
+      "property": "enable-gpios",
+      "placeholder": null,
+      "verified": false
+    },
+    "vsp_enable": {
+      "property": "gpio",
+      "placeholder": "tlmm 94 GPIO_ACTIVE_HIGH",
+      "verified": false
+    },
+    "vsn_enable": {
+      "property": "gpio",
+      "placeholder": "tlmm 95 GPIO_ACTIVE_HIGH",
+      "verified": false
+    }
+  },
+  "init_sequence_placeholders": {
+    "on_command_source": "qcom,mdss-dsi-on-command",
+    "off_command_source": "qcom,mdss-dsi-off-command",
+    "reset_sequence_source": "qcom,mdss-dsi-reset-sequence",
+    "on_commands": [],
+    "off_commands": [],
+    "reset_sequence": [],
+    "verified": false,
+    "note": "UNVERIFIED (ZERO-MOCK): Init/off DCS command arrays are intentionally empty placeholders until extracted from the live TB-X704V downstream DTB. Never fabricate NT51021B register writes."
+  },
+  "downstream_dtb_extraction": {
+    "source_sysfs_glob": "/sys/firmware/devicetree/base/soc/qcom,mdss_dsi_*",
+    "read_only_host_commands": [
+      "adb shell \"su -c 'ls -la /sys/firmware/devicetree/base/soc/ | grep -i mdss'\"",
+      "adb shell \"su -c 'dtc -I fs -O dts /sys/firmware/devicetree/base > /data/local/tmp/tb_x704v_downstream.dts'\"",
+      "adb pull /data/local/tmp/tb_x704v_downstream.dts ./tb_x704v_downstream.dts",
+      "lmdpdg ./tb_x704v_downstream.dts"
+    ],
+    "note": "Run extraction read-only during a maintenance window; never commit extracted proprietary blobs to Git."
+  },
+  "unverified_hardware_assumptions": [
+    "Exact NT51021B horizontal/vertical porch timings and pixel clock on TB-X704V require live downstream DTB extraction.",
+    "Exact MIPI DSI on-command and off-command DCS sequences for NT51021B require live downstream DTB extraction.",
+    "Reset GPIO, backlight controller (PMIC WLED vs external I2C/PWM), and AVDD/AVEE regulator enable GPIOs require on-device verification.",
+    "Mainline msm DRM panel probe and framebuffer bringup under Linux 7.3.0 require on-device RAM-boot dmesg capture."
+  ]
+}

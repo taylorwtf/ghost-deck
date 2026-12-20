@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Draft mainline Device Tree Source for Lenovo Tab 4 10 Plus (TB-X704V).
+ *
+ * Derived from upstream msm8953-mainline/linux (branch barni2000/7.3/develop)
+ * sibling board: arch/arm64/boot/dts/qcom/msm8953-lenovo-kuntao.dts.
+ *
+ * HARDWARE FEASIBILITY STATUS:
+ *   - VERIFIED: SoC MSM8953, PMIC family pm8953 + pmi8950, Adreno 506
+ *     a506_zap PIL firmware segments (a506_zap.mdt, .b00, .b01, .b02) in
+ *     /firmware/image (see boot/10-a506-zap-pil.sh:L1-L27).
+ *   - VERIFIED: Goodix touchscreen controller (goodix-ts on /dev/input/event1,
+ *     see deck/talk_ptt.py:L4-L28).
+ *   - UNVERIFIED: All board-specific TLMM GPIOs, PMIC regulator rails/voltages,
+ *     I2C bus numbers/addresses, NT51021B DSI panel wiring/timings, and wcn36xx
+ *     Wi-Fi/BT firmware bringup require live downstream DTB extraction and
+ *     on-device RAM-boot verification before any upstream submission.
+ *
+ * NO PROPRIETARY BLOBS: Firmware paths reference on-device /firmware/image or
+ * operator-staged linux-firmware paths only; never commit blobs to Git.
+ */
+
+/dts-v1/;
+
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+
+/ {
+	model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+	compatible = "lenovo,tb-x704v", "qcom,msm8953";
+	chassis-type = "tablet";
+
+	aliases {
+		serial0 = &blsp1_uart0;
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
+	};
+
+	chosen {
+		/* UNVERIFIED: confirm earlycon/console UART or simplefb after lk2nd RAM boot */
+		stdout-path = "serial0:115200n8";
+	};
+
+	/* UNVERIFIED: verify actual physical RAM size and reserved-memory regions from downstream DTB */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* UNVERIFIED: confirm ramoops/pstore address on TB-X704V */
+		ramoops@9ff00000 {
+			compatible = "ramoops";
+			reg = <0x0 0x9ff00000 0x0 0x00100000>;
+			record-size = <0x00020000>;
+			console-size = <0x00040000>;
+			ftrace-size = <0x00020000>;
+			pmsg-size = <0x00020000>;
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&gpio_keys_default>;
+		pinctrl-names = "default";
+
+		/* UNVERIFIED: probe volume-up GPIO number from downstream TB-X704V DTB */
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&tlmm 85 GPIO_ACTIVE_LOW>; /* UNVERIFIED: kuntao placeholder GPIO 85 */
+			linux,code = <KEY_VOLUMEUP>;
+			debounce-interval = <15>;
+		};
+	};
+
+	/* UNVERIFIED: confirm fixed regulators (panel AVDD/AVEE, touch VDD) from downstream DTB */
+	reg_lcd_vsp: regulator-lcd-vsp {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd_vsp";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		/* UNVERIFIED: placeholder GPIO from kuntao reference */
+		gpio = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	reg_lcd_vsn: regulator-lcd-vsn {
+		compatible = "regulator-fixed";
+		regulator-name = "lcd_vsn";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		/* UNVERIFIED: placeholder GPIO from kuntao reference */
+		gpio = <&tlmm 95 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&blsp1_uart0 {
+	status = "okay";
+};
+
+/*
+ * Touchscreen: Goodix controller (goodix-ts).
+ * VERIFIED: /dev/input/event1 binds goodix-ts with ABS_MT_TRACKING_ID (0x39)
+ *           confirmed in deck/talk_ptt.py:L4-L28.
+ * UNVERIFIED: Exact I2C bus (blsp_i2c3 vs other), I2C address (0x14 vs 0x5d),
+ *             IRQ/reset TLMM GPIOs, and VDDIO/AVDD regulator wiring require
+ *             downstream DTB extraction and on-device mainline probe.
+ */
+&blsp_i2c3 {
+	status = "okay";
+
+	touchscreen@5d {
+		compatible = "goodix,gt911"; /* VERIFIED family: goodix-ts; UNVERIFIED exact IC revision */
+		reg = <0x5d>; /* UNVERIFIED: confirm 0x5d vs 0x14 in downstream DTB */
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <65 IRQ_TYPE_EDGE_FALLING>; /* UNVERIFIED: placeholder GPIO 65 */
+		irq-gpios = <&tlmm 65 GPIO_ACTIVE_HIGH>; /* UNVERIFIED: probe on-device */
+		reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>; /* UNVERIFIED: probe on-device */
+
+		touchscreen-size-x = <1920>;
+		touchscreen-size-y = <1200>;
+
+		/* UNVERIFIED: confirm PM8953 LDO rails powering goodix-ts */
+		AVDD28-supply = <&pm8953_l10>;
+		VDDIO-supply = <&pm8953_l6>;
+
+		pinctrl-0 = <&ts_int_active &ts_reset_active>;
+		pinctrl-names = "default";
+	};
+};
+
+/*
+ * Adreno 506 GPU + ZAP shader PIL firmware.
+ * VERIFIED: a506_zap.mdt, a506_zap.b00, a506_zap.b01, a506_zap.b02 exist in
+ *           /firmware/image and are integrity-checked by boot/10-a506-zap-pil.sh:L1-L27.
+ * UNVERIFIED: Mainline msm DRM + Adreno 506 zap-shader loading on Linux 7.3.0
+ *             requires on-device RAM-boot dmesg verification.
+ */
+&gpu {
+	status = "okay";
+
+	zap-shader {
+		memory-region = <&gpu_mem>;
+		firmware-name = "qcom/msm8953/a506_zap.mbn"; /* VERIFIED source: /firmware/image/a506_zap.{mdt,b00,b01,b02} */
+	};
+};
+
+/*
+ * Display subsystem: Novatek NT51021B WUXGA (1920x1200) DSI panel.
+ * UNVERIFIED: Panel init sequence, DSI lane count, clock/porch timings, reset
+ *             GPIO, and backlight PWM/I2C driver must be extracted from the
+ *             live downstream TB-X704V DTB using nt51021b_panel_manifest.json
+ *             and linux-mdss-dsi-panel-driver-generator.
+ */
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	status = "okay";
+	vdda-supply = <&pm8953_s3>; /* UNVERIFIED: confirm PM8953 supply rail */
+	vddio-supply = <&pm8953_l6>; /* UNVERIFIED: confirm PM8953 supply rail */
+
+	panel@0 {
+		compatible = "lenovo,tb-x704v-nt51021b"; /* UNVERIFIED: draft compatible for generator output */
+		reg = <0>;
+
+		/* UNVERIFIED: confirm panel power rails and reset GPIO on-device */
+		vsp-supply = <&reg_lcd_vsp>;
+		vsn-supply = <&reg_lcd_vsn>;
+		reset-gpios = <&tlmm 61 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder GPIO 61 */
+
+		pinctrl-0 = <&panel_reset_default>;
+		pinctrl-names = "default";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>; /* UNVERIFIED: confirm 4-lane DSI in downstream DTB */
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	vddio-supply = <&pm8953_l6>; /* UNVERIFIED: confirm rail */
+	vcca-supply = <&pm8953_l3>; /* UNVERIFIED: confirm rail */
+};
+
+/*
+ * Internal eMMC storage (read-only / non-destructive test during RAM boot).
+ * UNVERIFIED: regulator rails and bus-width from downstream DTB.
+ */
+&sdhc_1 {
+	status = "okay";
+	vmmc-supply = <&pm8953_l8>; /* UNVERIFIED: confirm eMMC vmmc rail */
+	vqmmc-supply = <&pm8953_l5>; /* UNVERIFIED: confirm eMMC vqmmc rail */
+};
+
+/*
+ * USB OTG / gadget console for RAM-boot verification.
+ * UNVERIFIED: PMI8950 extcon / VBUS detection wiring on TB-X704V.
+ */
+&usb3 {
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	dr_mode = "peripheral";
+};
+
+/*
+ * WCNSS / wcn36xx Wi-Fi & Bluetooth subsystem.
+ * UNVERIFIED: Whether wcn3680/wcn36xx enumerates and supports monitor mode on
+ *             TB-X704V under Linux 7.3.0 requires on-device RAM-boot dmesg.
+ */
+&wcnss {
+	status = "okay";
+	vddpx-supply = <&pm8953_l5>; /* UNVERIFIED: confirm WCNSS rails */
+	vddxo-supply = <&pm8953_l7>;
+	vddrf-supply = <&pm8953_l9>;
+	vddpa-supply = <&pm8953_l19>;
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3680"; /* UNVERIFIED: confirm WCN3680B vs WCN3660B on TB-X704V */
+};
+
+/*
+ * PMIC regulator placeholders (pm8953 + pmi8950).
+ * UNVERIFIED: All regulator min/max bounds below are copied from sibling
+ *             msm8953-lenovo-kuntao.dts and must be cross-checked against
+ *             the live TB-X704V downstream DTB before enabling power-critical
+ *             peripherals.
+ */
+&rpm_requests {
+	regulators-0 {
+		compatible = "qcom,rpm-pm8953-regulators";
+
+		pm8953_s3: s3 {
+			regulator-min-microvolt = <1224000>;
+			regulator-max-microvolt = <1224000>;
+		};
+
+		pm8953_l3: l3 {
+			regulator-min-microvolt = <925000>;
+			regulator-max-microvolt = <925000>;
+		};
+
+		pm8953_l5: l5 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l6: l6 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8953_l7: l7 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+		};
+
+		pm8953_l8: l8 {
+			regulator-min-microvolt = <2900000>;
+			regulator-max-microvolt = <2900000>;
+		};
+
+		pm8953_l9: l9 {
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3312000>;
+		};
+
+		pm8953_l10: l10 {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l19: l19 {
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1350000>;
+		};
+	};
+};
+
+&tlmm {
+	/* UNVERIFIED: all TLMM pin assignments below require downstream DTB audit */
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio85";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	ts_int_active: ts-int-active-state {
+		pins = "gpio65";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	ts_reset_active: ts-reset-active-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	panel_reset_default: panel-reset-default-state {
+		pins = "gpio61";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
