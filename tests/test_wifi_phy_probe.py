@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,8 @@ class _FakeWpaServer:
     def __init__(self, sock_path, responses):
         self.sock_path = sock_path
         self.responses = responses
+        self.client_addrs = []
+        self.commands = []
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.sock.bind(sock_path)
@@ -45,8 +48,15 @@ class _FakeWpaServer:
             except OSError:
                 break
             cmd = data.decode("utf-8", "replace").strip()
+            self.commands.append(cmd)
+            self.client_addrs.append(addr)
             reply = self.responses.get(cmd, "FAIL\n")
-            if reply is not None:
+            if reply is None:
+                continue
+            if isinstance(reply, (list, tuple)):
+                for item in reply:
+                    self.sock.sendto(item.encode("utf-8"), addr)
+            else:
                 self.sock.sendto(reply.encode("utf-8"), addr)
 
     def stop(self):
@@ -316,6 +326,129 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             self.assertEqual(cycle_to["sock_path"], silent_sock)
         finally:
             silent_srv.stop()
+
+    def test_large_scan_results_55_aps_reads_full_datagram_without_timeout(self):
+        sock_path = os.path.join(self.tmpdir, "dense_wlan0")
+        lines = ["bssid / frequency / signal level / flags / ssid"]
+        for idx in range(55):
+            bssid = f"aa:bb:cc:dd:ee:{idx:02x}"
+            freq = 5180 if idx % 2 == 0 else 2437
+            rssi = -40 - (idx % 45)
+            lines.append(
+                f"{bssid}\t{freq}\t{rssi}\t[WPA2-PSK-CCMP][WPA2-PSK-TKIP][ESS]\tDenseLabAP_{idx:02d}_Network"
+            )
+        scan_payload = "\n".join(lines) + "\n"
+        self.assertGreater(len(scan_payload.encode("utf-8")), 4096)
+
+        server = _FakeWpaServer(sock_path, {"SCAN_RESULTS": scan_payload})
+        server.start()
+        try:
+            timeout = 0.6
+            t0 = time.monotonic()
+            status, raw = wifi_phy_probe.wpa_cmd("SCAN_RESULTS", sock_path=sock_path, timeout=timeout)
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(status, "OK")
+            self.assertEqual(raw, scan_payload)
+            self.assertLess(elapsed, timeout * 0.5)
+
+            rows = wifi_phy_probe.parse_scan_results(raw)
+            self.assertEqual(len(rows), 55)
+            self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:00")
+            self.assertEqual(rows[-1]["bssid"], f"aa:bb:cc:dd:ee:{54:02x}")
+            self.assertEqual(rows[-1]["ssid"], "DenseLabAP_54_Network")
+        finally:
+            server.stop()
+
+    def test_probe_once_reuses_single_client_socket_and_cleans_up(self):
+        sock_path = os.path.join(self.tmpdir, "reuse_wlan0")
+        bssids = [f"10:20:30:40:50:{i:02x}" for i in range(5)]
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"]
+        responses = {
+            "SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n",
+        }
+        for i, bssid in enumerate(bssids):
+            scan_lines.append(f"{bssid}\t5180\t{-50 - i}\t[WPA2-PSK-CCMP][ESS]\tReuseAP_{i}")
+            responses[f"BSS {bssid}"] = (
+                f"bssid={bssid}\nfreq=5180\nlevel={-50 - i}\nssid=ReuseAP_{i}\n"
+            )
+        responses["SCAN_RESULTS"] = "\n".join(scan_lines) + "\n"
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, timeout=0.5)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["bss_count"], 5)
+            # SIGNAL_POLL + SCAN_RESULTS + 5 BSS queries = 7 commands over 1 client socket
+            self.assertEqual(len(server.commands), 7)
+            self.assertEqual(len(set(server.client_addrs)), 1)
+            # Client socket path must be unlinked after probe_once completes
+            leftover = [f for f in os.listdir(self.tmpdir) if f.startswith("wpc_lab_")]
+            self.assertEqual(leftover, [])
+        finally:
+            server.stop()
+
+    def test_ignores_unsolicited_ctrl_event_datagrams(self):
+        sock_path = os.path.join(self.tmpdir, "events_wlan0")
+        server = _FakeWpaServer(
+            sock_path,
+            {
+                "SIGNAL_POLL": [
+                    "<3>CTRL-EVENT-SCAN-RESULTS \n",
+                    "CTRL-EVENT-BSS-ADDED 1 aa:bb:cc:dd:ee:ff\n",
+                    "RSSI=-55\nFREQUENCY=5200\n",
+                ],
+                "SCAN_RESULTS": [
+                    "<3>CTRL-EVENT-SCAN-STARTED \n",
+                ],
+            },
+        )
+        server.start()
+        try:
+            st, payload = wifi_phy_probe.wpa_cmd("SIGNAL_POLL", sock_path=sock_path, timeout=0.5)
+            self.assertEqual(st, "OK")
+            self.assertEqual(wifi_phy_probe.parse_signal_poll(payload)["rssi"], -55)
+
+            # Only unsolicited event and no actual reply -> times out cleanly
+            st_to, payload_to = wifi_phy_probe.wpa_cmd(
+                "SCAN_RESULTS", sock_path=sock_path, timeout=0.15
+            )
+            self.assertEqual(st_to, "STANDBY")
+            self.assertEqual(payload_to, "ERR wpa_ctrl_timeout")
+        finally:
+            server.stop()
+
+    def test_session_reconnects_on_oserror_after_server_restart(self):
+        sock_path = os.path.join(self.tmpdir, "restart_wlan0")
+        srv1 = _FakeWpaServer(sock_path, {"SIGNAL_POLL": "RSSI=-48\nFREQUENCY=5180\n"})
+        srv1.start()
+        srv2 = None
+        try:
+            with wifi_phy_probe.WpaCtrlSession(sock_path=sock_path, timeout=0.5) as session:
+                st1, raw1 = wifi_phy_probe.wpa_cmd(
+                    "SIGNAL_POLL", sock_path=sock_path, timeout=0.5, session=session
+                )
+                self.assertEqual(st1, "OK")
+                self.assertEqual(wifi_phy_probe.parse_signal_poll(raw1)["rssi"], -48)
+
+                # Simulate wpa_supplicant restarting and recreating the server socket
+                srv1.stop()
+                srv2 = _FakeWpaServer(sock_path, {"SIGNAL_POLL": "RSSI=-61\nFREQUENCY=2437\n"})
+                srv2.start()
+
+                st2, raw2 = wifi_phy_probe.wpa_cmd(
+                    "SIGNAL_POLL", sock_path=sock_path, timeout=0.5, session=session
+                )
+                self.assertEqual(st2, "OK")
+                self.assertEqual(wifi_phy_probe.parse_signal_poll(raw2)["rssi"], -61)
+
+            leftover = [f for f in os.listdir(self.tmpdir) if f.startswith("wpc_lab_")]
+            self.assertEqual(leftover, [])
+        finally:
+            srv1.stop()
+            if srv2 is not None:
+                srv2.stop()
 
 
 if __name__ == "__main__":

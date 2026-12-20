@@ -67,6 +67,7 @@ DEFAULT_SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DEFAULT_DB = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock"))
 DEFAULT_TIMEOUT = 1.5
+DEFAULT_WPA_BUFSIZE = 65535
 DEFAULT_INTERVAL = 15.0
 DEFAULT_MAX_BSS = 64
 DEFAULT_RETENTION_S = DEFAULT_SQLITE_RETENTION_S
@@ -101,11 +102,155 @@ def _safe_int(val):
         return None
 
 
+def _is_unsolicited_ctrl_event(text):
+    """Return True if a wpa_supplicant datagram is an unsolicited CTRL-EVENT-* notice."""
+    stripped = text.lstrip()
+    if stripped.startswith("CTRL-EVENT-"):
+        return True
+    if stripped.startswith("<"):
+        end = stripped.find(">", 1, 6)
+        if end != -1 and stripped[end + 1 :].startswith("CTRL-EVENT-"):
+            return True
+    return False
+
+
+class WpaCtrlSession:
+    """Reusable AF_UNIX SOCK_DGRAM client session for wpa_supplicant commands.
+
+    Shares one bound client socket across multiple commands (e.g. SIGNAL_POLL,
+    SCAN_RESULTS, and BSS <bssid> queries in a probe cycle), reads full replies
+    in a single 65535-byte datagram recv(), ignores unsolicited async
+    CTRL-EVENT-* datagrams, reconnects once on OSError if wpa_supplicant
+    restarts mid-cycle, and always unlinks the client socket on close/__exit__.
+    """
+
+    def __init__(
+        self,
+        sock_path=None,
+        timeout=DEFAULT_TIMEOUT,
+        bufsize=DEFAULT_WPA_BUFSIZE,
+        candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    ):
+        self.sock_path = sock_path
+        self.timeout = timeout
+        self.bufsize = bufsize
+        self.candidates = candidates
+        self.resolved_sock = None
+        self._sock = None
+        self._client_path = None
+        self._seq = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._client_path is not None:
+            try:
+                os.unlink(self._client_path)
+            except OSError:
+                pass
+            self._client_path = None
+
+    def _connect(self, resolved_sock, timeout):
+        self.close()
+        sock_dir = os.path.dirname(resolved_sock) or "/tmp"
+        self._seq += 1
+        client_path = os.path.join(
+            sock_dir,
+            f"wpc_lab_{os.getpid()}_{threading.get_ident()}_{self._seq}",
+        )
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            try:
+                os.unlink(client_path)
+            except OSError:
+                pass
+            s.settimeout(timeout)
+            s.bind(client_path)
+            try:
+                os.chmod(client_path, 0o666)
+            except OSError:
+                pass
+            s.connect(resolved_sock)
+            self._sock = s
+            self._client_path = client_path
+            self.resolved_sock = resolved_sock
+        except Exception:
+            try:
+                s.close()
+            except OSError:
+                pass
+            try:
+                os.unlink(client_path)
+            except OSError:
+                pass
+            raise
+
+    def command(self, cmd, timeout=None, bufsize=None):
+        """Send a single wpa_supplicant command over this session."""
+        cmd_timeout = self.timeout if timeout is None else timeout
+        cmd_bufsize = self.bufsize if bufsize is None else bufsize
+        payload = cmd.encode("utf-8")
+
+        for attempt in range(2):
+            reused = self._sock is not None
+            if not reused:
+                resolved = resolve_wpa_socket(self.sock_path, candidates=self.candidates)
+                if not resolved:
+                    self.resolved_sock = None
+                    return "STANDBY", "ERR socket_absent"
+                try:
+                    self._connect(resolved, cmd_timeout)
+                except OSError as exc:
+                    self.close()
+                    return "STANDBY", "ERR " + str(exc)
+
+            try:
+                self._sock.sendall(payload)
+                deadline = time.monotonic() + cmd_timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        self.close()
+                        return "STANDBY", "ERR wpa_ctrl_timeout"
+                    self._sock.settimeout(rem)
+                    data = self._sock.recv(cmd_bufsize)
+                    if not data:
+                        self.close()
+                        return "STANDBY", "ERR empty_reply"
+                    text = data.decode("utf-8", "replace")
+                    if _is_unsolicited_ctrl_event(text):
+                        continue
+                    if not text.strip():
+                        return "STANDBY", "ERR empty_reply"
+                    return "OK", text
+            except socket.timeout:
+                self.close()
+                return "STANDBY", "ERR wpa_ctrl_timeout"
+            except OSError as exc:
+                self.close()
+                if reused and attempt == 0:
+                    continue
+                return "STANDBY", "ERR " + str(exc)
+
+
 def wpa_cmd(
     cmd,
     sock_path=None,
     timeout=DEFAULT_TIMEOUT,
     candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    bufsize=DEFAULT_WPA_BUFSIZE,
+    session=None,
 ):
     """Send a single wpa_supplicant control command with a bounded timeout.
 
@@ -113,65 +258,16 @@ def wpa_cmd(
     Returns (status, payload) where status is 'OK' or 'STANDBY', distinguishing
     'ERR socket_absent' from 'ERR wpa_ctrl_timeout'.
     """
-    resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
-    if not resolved_sock:
-        return "STANDBY", "ERR socket_absent"
+    if session is not None:
+        return session.command(cmd, timeout=timeout, bufsize=bufsize)
 
-    sock_dir = os.path.dirname(resolved_sock) or "/tmp"
-    client_path = os.path.join(
-        sock_dir,
-        f"wpc_lab_{os.getpid()}_{threading.get_ident()}",
-    )
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    try:
-        try:
-            os.unlink(client_path)
-        except OSError:
-            pass
-        s.settimeout(timeout)
-        s.bind(client_path)
-        try:
-            os.chmod(client_path, 0o666)
-        except OSError:
-            pass
-        s.connect(resolved_sock)
-        s.sendall(cmd.encode("utf-8"))
-        chunks = []
-        timed_out = False
-        deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                timed_out = True
-                break
-            s.settimeout(rem)
-            try:
-                data = s.recv(4096)
-            except socket.timeout:
-                timed_out = True
-                break
-            if not data:
-                break
-            chunks.append(data.decode("utf-8", "replace"))
-            if len(data) < 4096:
-                break
-        text = "".join(chunks)
-        if not text.strip():
-            if timed_out:
-                return "STANDBY", "ERR wpa_ctrl_timeout"
-            return "STANDBY", "ERR empty_reply"
-        return "OK", text
-    except OSError as exc:
-        return "STANDBY", "ERR " + str(exc)
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-        try:
-            os.unlink(client_path)
-        except OSError:
-            pass
+    with WpaCtrlSession(
+        sock_path=sock_path,
+        timeout=timeout,
+        bufsize=bufsize,
+        candidates=candidates,
+    ) as ctrl:
+        return ctrl.command(cmd)
 
 
 def parse_scan_results(raw):
@@ -443,21 +539,41 @@ def probe_once(
         status = "STANDBY"
         reason = "WPA_SOCKET_MOUNT_MISSING"
     else:
-        sig_status, sig_raw = wpa_cmd("SIGNAL_POLL", sock_path=resolved_sock, timeout=timeout)
-        signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
+        with WpaCtrlSession(
+            sock_path=resolved_sock,
+            timeout=timeout,
+            candidates=candidates,
+        ) as session:
+            sig_status, sig_raw = wpa_cmd(
+                "SIGNAL_POLL",
+                sock_path=resolved_sock,
+                timeout=timeout,
+                session=session,
+            )
+            signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
 
-        scan_status, scan_raw = wpa_cmd("SCAN_RESULTS", sock_path=resolved_sock, timeout=timeout)
-        scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
+            scan_status, scan_raw = wpa_cmd(
+                "SCAN_RESULTS",
+                sock_path=resolved_sock,
+                timeout=timeout,
+                session=session,
+            )
+            scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
 
-        bss_records = []
-        for row in scan_rows[:max_bss]:
-            bssid = row["bssid"]
-            b_status, b_raw = wpa_cmd("BSS " + bssid, sock_path=resolved_sock, timeout=timeout)
-            if b_status != "OK":
-                continue
-            parsed = parse_bss(b_raw, fallback_bssid=bssid)
-            if parsed is not None:
-                bss_records.append(parsed)
+            bss_records = []
+            for row in scan_rows[:max_bss]:
+                bssid = row["bssid"]
+                b_status, b_raw = wpa_cmd(
+                    "BSS " + bssid,
+                    sock_path=resolved_sock,
+                    timeout=timeout,
+                    session=session,
+                )
+                if b_status != "OK":
+                    continue
+                parsed = parse_bss(b_raw, fallback_bssid=bssid)
+                if parsed is not None:
+                    bss_records.append(parsed)
 
         if sig_status == "STANDBY" and scan_status == "STANDBY":
             status = "STANDBY"
