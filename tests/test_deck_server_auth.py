@@ -294,9 +294,10 @@ class TestDeckServerAuth(unittest.TestCase):
     def test_mismatched_origin_on_ws_returns_403(self):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
         raw = (
-            f"GET /ws?token={self.token} HTTP/1.1\r\n"
+            f"GET /ws HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{self.port}\r\n"
             f"Origin: http://evil.example\r\n"
+            f"Cookie: deck_token={self.token}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -333,17 +334,60 @@ class TestDeckServerAuth(unittest.TestCase):
 
     def test_authenticated_ws_upgrade_succeeds(self):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
-        raw = (
-            f"GET /ws?token={self.token} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{self.port}\r\n"
-            f"Origin: http://127.0.0.1:{self.port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {ws_key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        resp = self._raw_http(raw)
-        self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+        for auth_hdr in (
+            f"Cookie: deck_token={self.token}",
+            f"Authorization: Bearer {self.token}",
+            f"X-Deck-Token: {self.token}",
+        ):
+            raw = (
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"{auth_hdr}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"),
+                f"Expected 101 for {auth_hdr}, got {resp[:120]!r}",
+            )
+
+    def test_ws_rejects_query_string_tokens_with_401(self):
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        for path in (f"/ws?token={self.token}", f"/ws?deck_token={self.token}"):
+            raw = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 401") or resp.startswith(b"HTTP/1.1 401"),
+                f"Expected 401 for {path}, got {resp[:120]!r}",
+            )
+
+    def test_query_deck_token_bootstrap_preserved_on_root_and_map(self):
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.H._client_is_loopback = lambda self: False
+            code, body, hdrs = self._request("GET", f"/?deck_token={self.token}")
+            self.assertEqual(code, 200)
+            self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+            self.assertIn(f"deck_token={self.token}", hdrs.get("Set-Cookie", ""))
+
+            code, body, hdrs = self._request("GET", f"/map/?deck_token={self.token}")
+            self.assertEqual(code, 200)
+            self.assertIn(f'<meta name="deck-token" content="{self.token}">'.encode("utf-8"), body)
+            self.assertIn(f"deck_token={self.token}", hdrs.get("Set-Cookie", ""))
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
 
     def test_do_action_direct_call_requires_token(self):
         res = deck_server.do_action({"action": "watch_add", "key": "direct-unauth"})

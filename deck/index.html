@@ -980,10 +980,14 @@ function clearFieldError(inputEl,errEl){
   }catch(e){}
   return tok;
  }
+ function _setDeckTokenCookie(tok){
+  if(!tok)return;
+  try{document.cookie="deck_token="+encodeURIComponent(tok)+"; Path=/; SameSite=Strict";}catch(e){}
+ }
  window.deckToken=function(){
   var t=_readMetaToken()||_readQueryToken();
-  if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}return t;}
-  try{return sessionStorage.getItem("deck_token")||"";}catch(e){return "";}
+  if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}_setDeckTokenCookie(t);return t;}
+  try{var s=sessionStorage.getItem("deck_token")||"";if(s)_setDeckTokenCookie(s);return s;}catch(e){return "";}
  };
  var _authPromptOpen=false;
  window.showDeckAuthPrompt=function(reasonMsg){
@@ -1013,6 +1017,7 @@ function clearFieldError(inputEl,errEl){
    clearFieldError(inp,errEl);
    if(!_origFetch){
     try{sessionStorage.setItem("deck_token",v);}catch(e){}
+    _setDeckTokenCookie(v);
     location.reload();
     return;
    }
@@ -1026,6 +1031,7 @@ function clearFieldError(inputEl,errEl){
      btn.textContent="AUTHENTICATE";
      if(resp&&resp.ok){
       try{sessionStorage.setItem("deck_token",v);}catch(e){}
+      _setDeckTokenCookie(v);
       location.reload();
      }else if(resp&&resp.status===401){
       setFieldError(inp,errEl,"Invalid bearer token (HTTP 401). Check /root/deck/deck_token.");
@@ -1922,9 +1928,9 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  if(v==="graph"){loadGraph();drawSigLab(true);}
  refreshStaleEndpoints(v);}
 function connect(){
- var _dt=window.deckToken?window.deckToken():"";
+ if(window.deckToken)window.deckToken();
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
- try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""))}catch(e){poll();return}
+ try{ws=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws")}catch(e){poll();return}
  ws.onmessage=function(ev){lastMsg=Date.now();try{var d=JSON.parse(ev.data);
    if(d&&d.hb){return;}
    IS_CACHED=false;M=d;

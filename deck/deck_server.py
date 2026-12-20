@@ -1700,7 +1700,107 @@ def s2_bundle():
 S2_CACHE_TTL = 2.0
 WS_POLL_INTERVAL = 2.0
 WS_HEARTBEAT_INTERVAL = 10.0
+WS_MAX_CONNECTIONS = 16
+WS_WRITE_TIMEOUT = 5.0
+WS_MAX_FRAME_PAYLOAD = 65536
+_WS_CONN_LOCK = threading.Lock()
+_WS_ACTIVE_CONNS = 0
 _S2_CACHE_LOCK = threading.Lock()
+
+
+def _is_valid_ws_key(key):
+    if not key or not isinstance(key, str):
+        return False
+    try:
+        raw = base64.b64decode(key.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    return len(raw) == 16 and base64.b64encode(raw).decode("ascii") == key
+
+
+def _ws_encode_frame(opcode, payload=b""):
+    n = len(payload)
+    b0 = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        hdr = bytes([b0, n])
+    elif n < 65536:
+        hdr = bytes([b0, 126]) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes([b0, 127]) + n.to_bytes(8, "big")
+    return hdr + payload
+
+
+def _ws_recv_exact(sock, rx_buf, n):
+    while len(rx_buf) < n:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None
+        rx_buf.extend(chunk)
+    out = bytes(rx_buf[:n])
+    del rx_buf[:n]
+    return out
+
+
+def _ws_read_frame(sock, rx_buf, max_payload=None):
+    """Read and validate one RFC 6455 client-to-server WebSocket frame.
+
+    Returns (opcode, payload, err_code), or None on EOF / socket error / timeout.
+    When err_code is not None, the caller should send a CLOSE frame with that
+    status code and terminate the connection.
+    """
+    if max_payload is None:
+        max_payload = WS_MAX_FRAME_PAYLOAD
+    try:
+        hdr = _ws_recv_exact(sock, rx_buf, 2)
+    except Exception:
+        return None
+    if hdr is None:
+        return None
+    b0, b1 = hdr[0], hdr[1]
+    fin = (b0 & 0x80) != 0
+    rsv = b0 & 0x70
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    length = b1 & 0x7F
+    if rsv != 0 or not masked:
+        return (opcode, b"", 1002)
+    if length == 126:
+        try:
+            ext = _ws_recv_exact(sock, rx_buf, 2)
+        except Exception:
+            return None
+        if ext is None:
+            return None
+        length = int.from_bytes(ext, "big")
+    elif length == 127:
+        try:
+            ext = _ws_recv_exact(sock, rx_buf, 8)
+        except Exception:
+            return None
+        if ext is None:
+            return None
+        length = int.from_bytes(ext, "big")
+    if opcode >= 0x8 and (not fin or length > 125):
+        return (opcode, b"", 1002)
+    if length > max_payload:
+        return (opcode, b"", 1009)
+    try:
+        mask_key = _ws_recv_exact(sock, rx_buf, 4)
+    except Exception:
+        return None
+    if mask_key is None:
+        return None
+    if length:
+        try:
+            raw_payload = _ws_recv_exact(sock, rx_buf, length)
+        except Exception:
+            return None
+        if raw_payload is None:
+            return None
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw_payload))
+    else:
+        payload = b""
+    return (opcode, payload, None)
 _S2_CACHE = {
     "built_at": 0.0,
     "key": None,
@@ -2345,7 +2445,7 @@ class H(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _extract_auth_token(self, allow_query_token=False):
+    def _extract_auth_token(self, allow_query_token=False, allow_query_deck_token=True):
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             tok = auth[7:].strip()
@@ -2364,15 +2464,20 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
-        q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
-            vals = q.get(qk)
-            if vals and verify_auth_token(vals[0].strip()):
-                return vals[0].strip()
+        if allow_query_token or allow_query_deck_token:
+            q = parse_qs(urlparse(self.path).query)
+            qkeys = ("deck_token", "token") if allow_query_token else ("deck_token",)
+            for qk in qkeys:
+                vals = q.get(qk)
+                if vals and verify_auth_token(vals[0].strip()):
+                    return vals[0].strip()
         return None
 
-    def _require_auth(self, allow_query_token=False):
-        tok = self._extract_auth_token(allow_query_token=allow_query_token)
+    def _require_auth(self, allow_query_token=False, allow_query_deck_token=True):
+        tok = self._extract_auth_token(
+            allow_query_token=allow_query_token,
+            allow_query_deck_token=allow_query_deck_token,
+        )
         if tok:
             return tok
         self._send(
@@ -2440,54 +2545,121 @@ class H(BaseHTTPRequestHandler):
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
     def _ws(self):
+        global _WS_ACTIVE_CONNS
         if not self._check_origin_and_host():
             return
-        if not self._require_auth(allow_query_token=True):
+        if not self._require_auth(allow_query_token=False, allow_query_deck_token=False):
             return
-        key = self.headers.get("Sec-WebSocket-Key")
-        if not key:
-            self._send(400, "{}"); return
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
-        self.wfile.flush()
-        sock = self.connection
-        last_hash = None
-        last_sent_at = 0.0
-        while True:
-            now_mono = time.monotonic()
-            msg = None
-            try:
-                payload_bytes, content_hash = get_s2_snapshot()
-                if content_hash != last_hash:
-                    msg = payload_bytes
-                    last_hash = content_hash
-                    last_sent_at = now_mono
-                elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
-                    msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
-                    last_sent_at = now_mono
-            except Exception:
-                msg = b"{}"
-                last_sent_at = now_mono
-            if msg is not None:
-                n = len(msg)
-                if n < 126: hdr = b"\x81" + bytes([n])
-                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+        upgrade_hdr = self.headers.get("Upgrade") or ""
+        upgrade_tokens = {t.strip().lower() for t in upgrade_hdr.split(",") if t.strip()}
+        if "websocket" not in upgrade_tokens:
+            self._send(400, json.dumps({"ok": False, "err": "bad websocket upgrade"}))
+            return
+        conn_hdr = self.headers.get("Connection") or ""
+        conn_tokens = {t.strip().lower() for t in conn_hdr.split(",") if t.strip()}
+        if "upgrade" not in conn_tokens:
+            self._send(400, json.dumps({"ok": False, "err": "bad websocket connection"}))
+            return
+        ws_ver = (self.headers.get("Sec-WebSocket-Version") or "").strip()
+        if not ws_ver:
+            self._send(400, json.dumps({"ok": False, "err": "missing websocket version"}))
+            return
+        if ws_ver != "13":
+            self._send(
+                426,
+                json.dumps({"ok": False, "err": "unsupported websocket version"}),
+                extra_headers={"Sec-WebSocket-Version": "13"},
+            )
+            return
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not _is_valid_ws_key(key):
+            self._send(400, json.dumps({"ok": False, "err": "invalid websocket key"}))
+            return
+        with _WS_CONN_LOCK:
+            if _WS_ACTIVE_CONNS >= WS_MAX_CONNECTIONS:
+                slot_acquired = False
+            else:
+                _WS_ACTIVE_CONNS += 1
+                slot_acquired = True
+        if not slot_acquired:
+            self._send(503, json.dumps({"ok": False, "err": "too many websocket connections"}))
+            return
+        try:
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+            self.close_connection = True
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+            sock = self.connection
+            sock.settimeout(WS_WRITE_TIMEOUT)
+            rx_buf = bytearray()
+            last_hash = None
+            last_sent_at = 0.0
+            while True:
+                now_mono = time.monotonic()
+                msg = None
                 try:
-                    sock.sendall(hdr + msg)
+                    payload_bytes, content_hash = get_s2_snapshot()
+                    if content_hash != last_hash:
+                        msg = payload_bytes
+                        last_hash = content_hash
+                        last_sent_at = now_mono
+                    elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
+                        msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
+                        last_sent_at = now_mono
                 except Exception:
-                    return
-            r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
-            if r:
-                try:
-                    data = sock.recv(1024)
-                except Exception:
-                    return
-                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
-                    return
+                    msg = b"{}"
+                    last_sent_at = now_mono
+                if msg is not None:
+                    try:
+                        sock.sendall(_ws_encode_frame(0x1, msg))
+                    except Exception:
+                        return
+                if not rx_buf:
+                    try:
+                        r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
+                    except Exception:
+                        return
+                    if not r:
+                        continue
+                while True:
+                    frame = _ws_read_frame(sock, rx_buf, max_payload=WS_MAX_FRAME_PAYLOAD)
+                    if frame is None:
+                        return
+                    opcode, payload, err_code = frame
+                    if err_code is not None:
+                        try:
+                            sock.sendall(_ws_encode_frame(0x8, err_code.to_bytes(2, "big")))
+                        except Exception:
+                            pass
+                        return
+                    if opcode == 0x8:
+                        try:
+                            close_body = payload[:2] if len(payload) >= 2 else b""
+                            sock.sendall(_ws_encode_frame(0x8, close_body))
+                        except Exception:
+                            pass
+                        return
+                    if opcode == 0x9:
+                        try:
+                            sock.sendall(_ws_encode_frame(0xA, payload))
+                        except Exception:
+                            return
+                    elif opcode not in (0x0, 0x1, 0x2, 0xA):
+                        try:
+                            sock.sendall(_ws_encode_frame(0x8, (1002).to_bytes(2, "big")))
+                        except Exception:
+                            pass
+                        return
+                    if not rx_buf:
+                        break
+        finally:
+            with _WS_CONN_LOCK:
+                _WS_ACTIVE_CONNS = max(0, _WS_ACTIVE_CONNS - 1)
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)

@@ -45,17 +45,20 @@ def _init_test_db(db_path):
     conn.close()
 
 
-def _ws_connect(port, token):
+def _ws_connect(port, token, extra_headers=None):
     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
+    extra = "".join(f"{k}: {v}\r\n" for k, v in (extra_headers or {}).items())
     req = (
-        f"GET /ws?token={token} HTTP/1.1\r\n"
+        f"GET /ws HTTP/1.1\r\n"
         f"Host: 127.0.0.1:{port}\r\n"
         f"Origin: http://127.0.0.1:{port}\r\n"
+        f"Cookie: deck_token={token}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
-        f"Sec-WebSocket-Version: 13\r\n\r\n"
+        f"Sec-WebSocket-Version: 13\r\n"
+        f"{extra}\r\n"
     )
     sock.sendall(req.encode("utf-8"))
     buf = b""
@@ -66,8 +69,38 @@ def _ws_connect(port, token):
         buf += chunk
     head, rest = buf.split(b"\r\n\r\n", 1)
     if b"101 " not in head.split(b"\r\n", 1)[0]:
+        sock.close()
         raise RuntimeError(f"WS upgrade failed: {head!r}")
     return sock, bytearray(rest)
+
+
+def _ws_raw_handshake(port, raw_req):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(raw_req.encode("utf-8"))
+        sock.settimeout(2.0)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+
+def _ws_encode_client_frame(opcode, payload=b"", masked=True, mask_key=b"\x12\x34\x56\x78", fin=True):
+    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    mask_bit = 0x80 if masked else 0x00
+    n = len(payload)
+    if n < 126:
+        hdr = bytes([b0, mask_bit | n])
+    elif n < 65536:
+        hdr = bytes([b0, mask_bit | 126]) + struct.pack("!H", n)
+    else:
+        hdr = bytes([b0, mask_bit | 127]) + struct.pack("!Q", n)
+    if masked:
+        masked_payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        return hdr + mask_key + masked_payload
+    return hdr + payload
 
 
 def _ws_recv_frame(sock, buf, timeout=3.0):
@@ -133,6 +166,9 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
             "S2_CACHE_TTL": deck_server.S2_CACHE_TTL,
             "WS_POLL_INTERVAL": deck_server.WS_POLL_INTERVAL,
             "WS_HEARTBEAT_INTERVAL": deck_server.WS_HEARTBEAT_INTERVAL,
+            "WS_MAX_CONNECTIONS": deck_server.WS_MAX_CONNECTIONS,
+            "WS_WRITE_TIMEOUT": deck_server.WS_WRITE_TIMEOUT,
+            "WS_MAX_FRAME_PAYLOAD": deck_server.WS_MAX_FRAME_PAYLOAD,
             "s2_db": deck_server.s2_db,
             "s2_bundle": deck_server.s2_bundle,
         }
@@ -598,6 +634,301 @@ class TestSnapshotCacheAndWS(unittest.TestCase):
                 {"name": "usb__c.pcap", "size": 400},
             ],
         )
+
+    def _wait_for_active_conns(self, expected, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if deck_server._WS_ACTIVE_CONNS == expected:
+                return
+            time.sleep(0.02)
+        self.assertEqual(deck_server._WS_ACTIVE_CONNS, expected)
+
+    def test_ws_max_connections_returns_503_and_releases_slots(self):
+        deck_server.WS_MAX_CONNECTIONS = 2
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        socks = []
+        try:
+            s1, b1 = _ws_connect(port, self.token)
+            socks.append(s1)
+            _ws_recv_frame(s1, b1, timeout=2.0)
+
+            s2, b2 = _ws_connect(port, self.token)
+            socks.append(s2)
+            _ws_recv_frame(s2, b2, timeout=2.0)
+
+            self.assertEqual(deck_server._WS_ACTIVE_CONNS, 2)
+
+            # 3rd connection must be rejected with 503
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            resp = _ws_raw_handshake(
+                port,
+                f"GET /ws HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\n"
+                f"Cookie: deck_token={self.token}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            status_line = resp.split(b"\r\n", 1)[0]
+            self.assertIn(b"503", status_line, resp[:120])
+
+            # Closing one client releases its slot so another client can connect
+            s1.close()
+            socks.remove(s1)
+            self._wait_for_active_conns(1)
+
+            s3, b3 = _ws_connect(port, self.token)
+            socks.append(s3)
+            _ws_recv_frame(s3, b3, timeout=2.0)
+            self.assertEqual(deck_server._WS_ACTIVE_CONNS, 2)
+        finally:
+            for s in socks:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+            self._wait_for_active_conns(0)
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_handshake_validation_returns_400_and_426(self):
+        deck_server.WS_POLL_INTERVAL = 0.05
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        valid_key = base64.b64encode(os.urandom(16)).decode("ascii")
+
+        def make_req(upgrade="websocket", conn="Upgrade", ver="13", key=valid_key):
+            lines = [
+                "GET /ws HTTP/1.1",
+                f"Host: 127.0.0.1:{port}",
+                f"Origin: http://127.0.0.1:{port}",
+                f"Cookie: deck_token={self.token}",
+            ]
+            if upgrade is not None:
+                lines.append(f"Upgrade: {upgrade}")
+            if conn is not None:
+                lines.append(f"Connection: {conn}")
+            if ver is not None:
+                lines.append(f"Sec-WebSocket-Version: {ver}")
+            if key is not None:
+                lines.append(f"Sec-WebSocket-Key: {key}")
+            return "\r\n".join(lines) + "\r\n\r\n"
+
+        try:
+            # 400 cases: missing/invalid Upgrade, Connection, Version, Key
+            bad_400_cases = [
+                ("missing Upgrade", make_req(upgrade=None)),
+                ("bad Upgrade", make_req(upgrade="h2c")),
+                ("missing Connection", make_req(conn=None)),
+                ("bad Connection", make_req(conn="keep-alive")),
+                ("missing Version", make_req(ver=None)),
+                ("missing Key", make_req(key=None)),
+                ("short Key", make_req(key="AAAA")),
+                ("non-base64 Key", make_req(key="not-valid-base64!!!!")),
+                ("wrong-length base64 Key", make_req(key=base64.b64encode(b"short").decode("ascii"))),
+            ]
+            for label, raw_req in bad_400_cases:
+                resp = _ws_raw_handshake(port, raw_req)
+                status_line = resp.split(b"\r\n", 1)[0]
+                self.assertIn(b"400", status_line, f"{label}: got {resp[:120]!r}")
+
+            # 426 case: unsupported Sec-WebSocket-Version must include Sec-WebSocket-Version: 13
+            resp_426 = _ws_raw_handshake(port, make_req(ver="8"))
+            head_426 = resp_426.split(b"\r\n\r\n", 1)[0]
+            self.assertIn(b"426", head_426.split(b"\r\n", 1)[0], head_426)
+            self.assertIn(b"Sec-WebSocket-Version: 13", head_426, head_426)
+
+            # Multi-token Connection header (e.g. Firefox "keep-alive, Upgrade") must succeed
+            resp_101 = _ws_raw_handshake(port, make_req(conn="keep-alive, Upgrade"))
+            self.assertIn(b"101", resp_101.split(b"\r\n", 1)[0], resp_101[:120])
+            self._wait_for_active_conns(0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_masked_frames_len_8_and_24_stay_open_and_ping_pong_close(self):
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        sock = None
+        try:
+            sock, buf = _ws_connect(port, self.token)
+            op0, raw0 = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(op0, 0x1)
+            self.assertNotIn("hb", json.loads(raw0.decode("utf-8")))
+
+            # Masked client frames of length 8 and 24 (both have payload_len & 0x0f == 8)
+            sock.sendall(_ws_encode_client_frame(0x1, b"12345678", masked=True))
+            sock.sendall(_ws_encode_client_frame(0x1, b"x" * 24, masked=True))
+
+            # Send a masked PING split across two TCP chunks and verify unmasked PONG echo
+            ping_payload = b"ghost-ping-42"
+            ping_frame = _ws_encode_client_frame(0x9, ping_payload, masked=True)
+            sock.sendall(ping_frame[:3])
+            time.sleep(0.03)
+            sock.sendall(ping_frame[3:])
+
+            op_pong, pong_payload = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(op_pong, 0xA)
+            self.assertEqual(pong_payload, ping_payload)
+
+            # Send a masked CLOSE frame and verify server replies with CLOSE and disconnects
+            close_payload = struct.pack("!H", 1000)
+            sock.sendall(_ws_encode_client_frame(0x8, close_payload, masked=True))
+            op_close, resp_close = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(op_close, 0x8)
+            self.assertEqual(resp_close, close_payload)
+
+            # Next read should hit EOF cleanly
+            with self.assertRaises(EOFError):
+                _ws_recv_frame(sock, buf, timeout=2.0)
+            self._wait_for_active_conns(0)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_rejects_unmasked_and_oversized_client_frames(self):
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 10.0
+        deck_server.WS_MAX_FRAME_PAYLOAD = 64
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            # 1. Unmasked client frame -> CLOSE with 1002
+            s1, b1 = _ws_connect(port, self.token)
+            try:
+                _ws_recv_frame(s1, b1, timeout=2.0)
+                s1.sendall(_ws_encode_client_frame(0x1, b"hello", masked=False))
+                op, payload = _ws_recv_frame(s1, b1, timeout=2.0)
+                self.assertEqual(op, 0x8)
+                self.assertEqual(struct.unpack("!H", payload)[0], 1002)
+            finally:
+                s1.close()
+            self._wait_for_active_conns(0)
+
+            # 2. Oversized client frame -> CLOSE with 1009
+            s2, b2 = _ws_connect(port, self.token)
+            try:
+                _ws_recv_frame(s2, b2, timeout=2.0)
+                s2.sendall(_ws_encode_client_frame(0x1, b"A" * 65, masked=True))
+                op, payload = _ws_recv_frame(s2, b2, timeout=2.0)
+                self.assertEqual(op, 0x8)
+                self.assertEqual(struct.unpack("!H", payload)[0], 1009)
+            finally:
+                s2.close()
+            self._wait_for_active_conns(0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_ws_stalled_client_write_and_partial_frame_timeouts_release_slot(self):
+        deck_server.WS_WRITE_TIMEOUT = 0.2
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.05
+        deck_server.S2_CACHE_TTL = 0.01
+
+        # Test 1: stalled write via blocked sendall raises timeout and releases slot
+        stalled_hit = threading.Event()
+
+        class StalledWriteHandler(deck_server.H):
+            def _ws(self):
+                orig_conn = self.connection
+
+                class SlowSendSocket:
+                    def __init__(self, inner):
+                        self._inner = inner
+                        self._writes = 0
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                    def fileno(self):
+                        return self._inner.fileno()
+
+                    def settimeout(self, t):
+                        self._timeout = t
+                        return self._inner.settimeout(t)
+
+                    def sendall(self, data):
+                        self._writes += 1
+                        if self._writes >= 2:
+                            stalled_hit.set()
+                            time.sleep(self._timeout)
+                            raise socket.timeout("timed out")
+                        return self._inner.sendall(data)
+
+                self.connection = SlowSendSocket(orig_conn)
+                try:
+                    return super()._ws()
+                finally:
+                    self.connection = orig_conn
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), StalledWriteHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        s1 = None
+        s2 = None
+        try:
+            s1, b1 = _ws_connect(port, self.token)
+            _ws_recv_frame(s1, b1, timeout=2.0)
+            self.assertTrue(stalled_hit.wait(timeout=2.0), "Expected second WS write to trigger timeout")
+            self._wait_for_active_conns(0, timeout=2.0)
+        finally:
+            if s1 is not None:
+                try:
+                    s1.close()
+                except Exception:
+                    pass
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Test 2: stalled partial client frame times out after WS_WRITE_TIMEOUT and releases slot
+        httpd2 = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port2 = httpd2.server_address[1]
+        t2 = threading.Thread(target=httpd2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            s2, b2 = _ws_connect(port2, self.token)
+            _ws_recv_frame(s2, b2, timeout=2.0)
+            # Send only the first byte of a PING frame and stall
+            s2.sendall(b"\x89")
+            self._wait_for_active_conns(0, timeout=2.0)
+        finally:
+            if s2 is not None:
+                try:
+                    s2.close()
+                except Exception:
+                    pass
+            httpd2.shutdown()
+            httpd2.server_close()
 
 
 if __name__ == "__main__":
