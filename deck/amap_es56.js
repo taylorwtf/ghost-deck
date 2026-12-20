@@ -607,6 +607,7 @@ class MapCore {
     this.states = {};
     this._prevSigs = null;
     this._roomEls = {};
+    this._lampEls = {};
     this.L = JSON.parse(JSON.stringify(DEFAULT));
     this.ha = null;
     this.anims = /* @__PURE__ */ new Map();
@@ -1457,63 +1458,126 @@ class MapCore {
     });
   }
   paintLamps() {
-    const gh = this.gHalo, gl = this.gLamps;
-    gh.innerHTML = "";
-    gl.innerHTML = "";
-    const defs = this.gDefs;
-    Array.from(defs.childNodes).forEach((n) => {
-      if (n.id.startsWith("glow-")) defs.removeChild(n);
-    });
+    const gh = this.gHalo, gl = this.gLamps, defs = this.gDefs;
     if (!this._onPrev) this._onPrev = {};
+    if (!this._lampEls) this._lampEls = {};
+    const setAttr = (el, name, val) => {
+      const s = String(val);
+      if (el.getAttribute(name) !== s) el.setAttribute(name, s);
+    };
+    const setOptAttr = (el, name, val) => {
+      if (val == null || val === "") {
+        if (el.getAttribute(name) !== null) el.removeAttribute(name);
+      } else {
+        const s = String(val);
+        if (el.getAttribute(name) !== s) el.setAttribute(name, s);
+      }
+    };
+    const detach = (el) => {
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    };
+    const makeHalos = (kind, gid) => {
+      const tag = kind === "linear" ? "ellipse" : "circle";
+      const haloOuter = this.el0(tag, { class: "halo", fill: "url(#" + gid + ")", display: "none" });
+      const haloInner = this.el0(tag, { class: "halo", display: "none" });
+      gh.appendChild(haloOuter);
+      gh.appendChild(haloInner);
+      return { haloOuter, haloInner };
+    };
+    const seen = {};
     this.L.lights.forEach((l) => {
+      seen[l.e] = true;
       const on = this.isOn(l.e), b = this.brightness(l.e) / 100;
       const ur = this.unreachable(l.e);
       const c = on ? this.lampHex(l.e) : null;
       const col = c || P.lamp;
       const room = this.roomAt(l.x, l.y);
-      const clip = room ? { "clip-path": "url(#clip-" + room.id + ")" } : {};
-      if (on && !ur) {
-        const gid = "glow-" + l.e;
+      const clipVal = room ? "url(#clip-" + room.id + ")" : null;
+      const kind = l.kind === "linear" ? "linear" : "spot";
+      const gid = "glow-" + l.e;
+      let entry = this._lampEls[l.e];
+      if (entry && (entry.g.parentNode !== gl || entry.haloOuter.parentNode !== gh || entry.haloInner.parentNode !== gh || entry.grad.parentNode !== defs)) {
+        detach(entry.g);
+        detach(entry.haloOuter);
+        detach(entry.haloInner);
+        detach(entry.grad);
+        entry = null;
+      }
+      if (!entry) {
         const grad = this.el0("radialGradient", { id: gid });
-        grad.appendChild(this.el0("stop", { offset: "0%", "stop-color": col, "stop-opacity": (0.26 + 0.3 * b).toFixed(3) }));
-        grad.appendChild(this.el0("stop", { offset: "55%", "stop-color": col, "stop-opacity": (0.1 + 0.13 * b).toFixed(3) }));
-        grad.appendChild(this.el0("stop", { offset: "100%", "stop-color": col, "stop-opacity": "0" }));
+        const s0 = this.el0("stop", { offset: "0%", "stop-color": col, "stop-opacity": (0.26 + 0.3 * b).toFixed(3) });
+        const s1 = this.el0("stop", { offset: "55%", "stop-color": col, "stop-opacity": (0.1 + 0.13 * b).toFixed(3) });
+        const s2 = this.el0("stop", { offset: "100%", "stop-color": col, "stop-opacity": "0" });
+        grad.appendChild(s0);
+        grad.appendChild(s1);
+        grad.appendChild(s2);
         defs.appendChild(grad);
-        if (l.kind === "linear") {
-          gh.appendChild(this.el0("ellipse", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            rx: (120 + 200 * b).toFixed(1),
-            ry: (45 + 70 * b).toFixed(1),
-            class: "halo",
-            fill: "url(#" + gid + ")"
-          }, clip)));
-          gh.appendChild(this.el0("ellipse", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            rx: (34 + 34 * b).toFixed(1),
-            ry: (13 + 8 * b).toFixed(1),
-            class: "halo",
-            fill: col,
-            opacity: (0.14 + 0.14 * b).toFixed(3)
-          }, clip)));
+        const halos = makeHalos(kind, gid);
+        const g = this.el0("g", { class: "lamp", "data-light": l.e });
+        const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
+        const ring = this.el0("circle", { cx: l.x, cy: l.y, r: 13, class: "ring" });
+        const arc = this.el0("circle", { cx: l.x, cy: l.y, r: 19, class: "arc", display: "none" });
+        const core = this.el0("circle", { cx: l.x, cy: l.y, r: 3.5, class: "core" });
+        const lbl = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl", "text-anchor": "middle" });
+        g.appendChild(hit);
+        g.appendChild(ring);
+        g.appendChild(arc);
+        g.appendChild(core);
+        g.appendChild(lbl);
+        gl.appendChild(g);
+        entry = {
+          kind,
+          grad,
+          s0,
+          s1,
+          s2,
+          haloOuter: halos.haloOuter,
+          haloInner: halos.haloInner,
+          g,
+          hit,
+          ring,
+          arc,
+          core,
+          lbl
+        };
+        this._lampEls[l.e] = entry;
+      } else if (entry.kind !== kind) {
+        detach(entry.haloOuter);
+        detach(entry.haloInner);
+        const halos = makeHalos(kind, gid);
+        entry.haloOuter = halos.haloOuter;
+        entry.haloInner = halos.haloInner;
+        entry.kind = kind;
+      }
+      if (on && !ur) {
+        setAttr(entry.s0, "stop-color", col);
+        setAttr(entry.s0, "stop-opacity", (0.26 + 0.3 * b).toFixed(3));
+        setAttr(entry.s1, "stop-color", col);
+        setAttr(entry.s1, "stop-opacity", (0.1 + 0.13 * b).toFixed(3));
+        setAttr(entry.s2, "stop-color", col);
+        setAttr(entry.haloOuter, "cx", l.x);
+        setAttr(entry.haloOuter, "cy", l.y);
+        setAttr(entry.haloInner, "cx", l.x);
+        setAttr(entry.haloInner, "cy", l.y);
+        setAttr(entry.haloInner, "fill", col);
+        setOptAttr(entry.haloOuter, "clip-path", clipVal);
+        setOptAttr(entry.haloInner, "clip-path", clipVal);
+        if (kind === "linear") {
+          setAttr(entry.haloOuter, "rx", (120 + 200 * b).toFixed(1));
+          setAttr(entry.haloOuter, "ry", (45 + 70 * b).toFixed(1));
+          setAttr(entry.haloInner, "rx", (34 + 34 * b).toFixed(1));
+          setAttr(entry.haloInner, "ry", (13 + 8 * b).toFixed(1));
+          setAttr(entry.haloInner, "opacity", (0.14 + 0.14 * b).toFixed(3));
         } else {
-          gh.appendChild(this.el0("circle", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            r: (60 + 190 * b).toFixed(1),
-            class: "halo",
-            fill: "url(#" + gid + ")"
-          }, clip)));
-          gh.appendChild(this.el0("circle", __spreadValues({
-            cx: l.x,
-            cy: l.y,
-            r: (15 + 11 * b).toFixed(1),
-            class: "halo",
-            fill: col,
-            opacity: (0.16 + 0.16 * b).toFixed(3)
-          }, clip)));
+          setAttr(entry.haloOuter, "r", (60 + 190 * b).toFixed(1));
+          setAttr(entry.haloInner, "r", (15 + 11 * b).toFixed(1));
+          setAttr(entry.haloInner, "opacity", (0.16 + 0.16 * b).toFixed(3));
         }
+        setOptAttr(entry.haloOuter, "display", null);
+        setOptAttr(entry.haloInner, "display", null);
+      } else {
+        setAttr(entry.haloOuter, "display", "none");
+        setAttr(entry.haloInner, "display", "none");
       }
       if (!!this._onPrev[l.e] !== !!on && !ur) {
         this._onPrev[l.e] = on;
@@ -1544,29 +1608,53 @@ class MapCore {
           ao.beginElement();
         } catch (e) {
         }
+        setTimeout(() => {
+          if (pc.parentNode) pc.parentNode.removeChild(pc);
+        }, 600);
       } else if (ur) {
         this._onPrev[l.e] = false;
       }
-      const g = this.el0("g", { class: "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : ""), "data-light": l.e });
-      g.appendChild(this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" }));
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: 13, class: "ring" }, c && !ur ? { style: "stroke:" + c } : {})));
+      const cls = "lamp" + (on && !ur ? " lit" : "") + (c ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
+      setAttr(entry.g, "class", cls);
+      setAttr(entry.hit, "cx", l.x);
+      setAttr(entry.hit, "cy", l.y);
+      setAttr(entry.ring, "cx", l.x);
+      setAttr(entry.ring, "cy", l.y);
+      setOptAttr(entry.ring, "style", c && !ur ? "stroke:" + c : null);
       if (on && !ur) {
         const C = 2 * Math.PI * 19, dash = (b * C).toFixed(1);
-        g.appendChild(this.el0("circle", __spreadValues({
-          cx: l.x,
-          cy: l.y,
-          r: 19,
-          class: "arc",
-          transform: `rotate(-90 ${l.x} ${l.y})`,
-          "stroke-dasharray": dash + " " + C.toFixed(1)
-        }, c ? { style: "stroke:" + c } : {})));
+        setAttr(entry.arc, "cx", l.x);
+        setAttr(entry.arc, "cy", l.y);
+        setAttr(entry.arc, "transform", `rotate(-90 ${l.x} ${l.y})`);
+        setAttr(entry.arc, "stroke-dasharray", dash + " " + C.toFixed(1));
+        setOptAttr(entry.arc, "style", c ? "stroke:" + c : null);
+        setOptAttr(entry.arc, "display", null);
+      } else {
+        setAttr(entry.arc, "display", "none");
       }
-      g.appendChild(this.el0("circle", __spreadValues({ cx: l.x, cy: l.y, r: on && !ur ? 5 : 3.5, class: "core" }, c && !ur ? { style: "fill:" + c } : {})));
-      const t = this.el0("text", { x: l.x, y: l.y + 36, class: "lbl" + (ur ? " off-marks" : ""), "text-anchor": "middle" });
-      t.textContent = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
-      g.appendChild(t);
-      gl.appendChild(g);
+      setAttr(entry.core, "cx", l.x);
+      setAttr(entry.core, "cy", l.y);
+      setAttr(entry.core, "r", on && !ur ? 5 : 3.5);
+      setOptAttr(entry.core, "style", c && !ur ? "fill:" + c : null);
+      setAttr(entry.lbl, "x", l.x);
+      setAttr(entry.lbl, "y", l.y + 36);
+      setAttr(entry.lbl, "class", "lbl" + (ur ? " off-marks" : ""));
+      const txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
+      if (entry.lbl.textContent !== txt) entry.lbl.textContent = txt;
     });
+    const cachedKeys = Object.keys(this._lampEls);
+    for (let i = 0; i < cachedKeys.length; i++) {
+      const id = cachedKeys[i];
+      if (!seen[id]) {
+        const stale = this._lampEls[id];
+        detach(stale.g);
+        detach(stale.haloOuter);
+        detach(stale.haloInner);
+        detach(stale.grad);
+        delete this._lampEls[id];
+        delete this._onPrev[id];
+      }
+    }
   }
   paintEntity(e) {
     this._syncStateSig(e);
@@ -1977,6 +2065,10 @@ class MapCore {
     const pct = this.ringPct;
     this.ringOn = false;
     this.ringPct = null;
+    const dragArcs = this.gLamps.querySelectorAll(".dragarc");
+    for (let i = 0; i < dragArcs.length; i++) {
+      if (dragArcs[i].parentNode) dragArcs[i].parentNode.removeChild(dragArcs[i]);
+    }
     this.paintLamps();
     this.el("#hint").textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
     if (pct == null) return;
