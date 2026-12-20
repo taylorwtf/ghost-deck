@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import sys
@@ -406,10 +407,13 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
         self.proc_root = os.path.join(self.tmpdir.name, "proc")
         self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        self.status_path = os.path.join(self.tmpdir.name, "battery_status")
+        self.shed_state_path = os.path.join(self.deck, "battery_shed_state.json")
         os.makedirs(self.log_dir, mode=0o700)
         os.chmod(self.deck, 0o700)
         os.chmod(self.log_dir, 0o700)
         os.makedirs(self.proc_root, mode=0o700)
+        self._set_status("Discharging\n")
 
         self.core_paths = [
             os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
@@ -419,6 +423,10 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
     def _set_capacity(self, value):
         with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write(str(value))
+
+    def _set_status(self, value):
+        with open(self.status_path, "w", encoding="utf-8") as fh:
             fh.write(str(value))
 
     def _populate_procs(self, exclude_rels=(), include_kiosk=True):
@@ -441,7 +449,16 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         _make_fake_proc(self.proc_root, procs)
         return pid_by_rel
 
-    def _run_once(self, refusal_state, shed_state, cap_path=None, log_path=None):
+    def _run_once(
+        self,
+        refusal_state,
+        shed_state,
+        cap_path=None,
+        status_path=None,
+        shed_state_path=None,
+        log_path=None,
+        now=None,
+    ):
         deck_supervisor.run_cycle(
             deck_dir=self.deck,
             log_path=self.log_path if log_path is None else log_path,
@@ -450,10 +467,13 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             expected_uid=self.uid,
             legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
             refusal_state=refusal_state,
+            now=now,
             run_periodic=False,
             kiosk_wait=0,
             enable_wifi_motion_lab=False,
             battery_capacity_path=self.cap_path if cap_path is None else cap_path,
+            battery_status_path=self.status_path if status_path is None else status_path,
+            battery_shed_state_path=self.shed_state_path if shed_state_path is None else shed_state_path,
             shed_state=shed_state,
         )
 
@@ -512,7 +532,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ["/system/bin/input", "keyevent", "26"],
+                ["/system/bin/input", "keyevent", "223"],
                 ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
             ],
         )
@@ -637,7 +657,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(spawned, expected_spawned)
         self.assertEqual(
             calls,
-            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
+            [
+                ["/system/bin/input", "keyevent", "224"],
+                ["/system/bin/wm", "dismiss-keyguard"],
+                ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+            ],
         )
         with open(self.log_path, "r", encoding="utf-8") as fh:
             self.assertIn("battery cap=22% restore", fh.read())
@@ -752,6 +776,204 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         with open(self.kmsg_path, "r", encoding="utf-8") as fh:
             kmsg_text = fh.read()
         self.assertIn("[ghost-deck] [SUP] battery cap=14% shed_ui", kmsg_text)
+
+    def test_charging_and_full_skip_shedding_at_14_and_7(self):
+        for status_val in ("Charging\n", "Full\n"):
+            for cap_val in (14, 7):
+                self._populate_procs(include_kiosk=True)
+                self._set_status(status_val)
+                self._set_capacity("%d\n" % cap_val)
+                refusal_state = {}
+                shed_state = {}
+
+                with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                     mock.patch.object(deck_supervisor.subprocess, "call") as m_call, \
+                     mock.patch.object(deck_supervisor.os, "kill") as m_kill:
+                    self._run_once(refusal_state, shed_state, now=1000.0)
+
+                self.assertFalse(shed_state["shed_ui"])
+                self.assertFalse(shed_state["shed_daemons"])
+                self.assertEqual(m_popen.call_count, 0)
+                self.assertEqual(m_call.call_count, 0)
+                self.assertEqual(m_kill.call_count, 0)
+
+                with open(self.shed_state_path, "r", encoding="utf-8") as fh:
+                    state_doc = json.load(fh)
+                self.assertFalse(state_doc["shed_ui"])
+                self.assertFalse(state_doc["shed_daemons"])
+                self.assertEqual(state_doc["capacity"], cap_val)
+                self.assertTrue(state_doc["charging"])
+                self.assertEqual(state_doc["pid"], os.getpid())
+                self.assertEqual(state_doc["ts"], 1000.0)
+
+    def test_charging_clears_active_shed_state_and_wakes_display(self):
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        self._set_capacity("10\n")
+        self._set_status("Charging\n")
+        refusal_state = {}
+        shed_state = {"shed_ui": True, "shed_daemons": True}
+        spawned = []
+        calls = []
+        timeouts = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 8100 + len(spawned)
+            return m
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state, now=2000.0)
+
+        self.assertFalse(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertEqual(len(spawned), len(deck_supervisor.SHED_DAEMON_REL))
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "224"],
+                ["/system/bin/wm", "dismiss-keyguard"],
+                ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+            ],
+        )
+        self.assertTrue(all(t == deck_supervisor.ANDROID_CMD_TIMEOUT for t in timeouts))
+
+        with open(self.shed_state_path, "r", encoding="utf-8") as fh:
+            state_doc = json.load(fh)
+        self.assertFalse(state_doc["shed_ui"])
+        self.assertFalse(state_doc["shed_daemons"])
+        self.assertTrue(state_doc["charging"])
+        self.assertEqual(state_doc["capacity"], 10)
+
+    def test_missing_battery_status_logs_deduped_warning_and_falls_back(self):
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("14\n")
+        missing_status = os.path.join(self.tmpdir.name, "missing_status")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state, status_path=missing_status)
+            self._populate_procs(include_kiosk=False)
+            self._run_once(refusal_state, shed_state, status_path=missing_status)
+            self._run_once(refusal_state, shed_state, status_path=missing_status)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "223"],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            ],
+        )
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            warn_lines = [ln for ln in fh if "WARN battery status" in ln]
+        self.assertEqual(len(warn_lines), 1)
+
+    def test_active_shed_ui_reenforces_when_kiosk_reappears_in_proc(self):
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("14\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertEqual(len(calls), 2)
+
+        # Kiosk reappears in /proc on a subsequent cycle at 12%: must re-enforce sleep + force-stop
+        calls.clear()
+        timeouts.clear()
+        self._set_capacity("12\n")
+        self._populate_procs(include_kiosk=True)
+        with mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "223"],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            ],
+        )
+        self.assertTrue(all(t == deck_supervisor.ANDROID_CMD_TIMEOUT for t in timeouts))
+
+        # Once kiosk is absent again, no further calls occur
+        calls.clear()
+        self._populate_procs(include_kiosk=False)
+        with mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+        self.assertEqual(calls, [])
+
+    def test_startup_overwrites_stale_shed_state_and_refuses_untrusted_dir(self):
+        # Pre-seed a stale shed-state file from before reboot
+        with open(self.shed_state_path, "w", encoding="utf-8") as fh:
+            json.dump({"shed_ui": True, "shed_daemons": True, "ts": 1.0}, fh)
+
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("18\n")
+        self._set_status("Discharging\n")
+        fresh_shed_state = {}
+        self._run_once({}, fresh_shed_state, now=5000.0)
+
+        with open(self.shed_state_path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual(
+            doc,
+            {
+                "shed_ui": False,
+                "shed_daemons": False,
+                "capacity": 18,
+                "charging": False,
+                "pid": os.getpid(),
+                "ts": 5000.0,
+            },
+        )
+
+        # Untrusted (group-writable) parent directory must fail closed
+        unsafe_dir = os.path.join(self.tmpdir.name, "unsafe_dir")
+        os.makedirs(unsafe_dir, mode=0o770)
+        os.chmod(unsafe_dir, 0o770)
+        unsafe_state_path = os.path.join(unsafe_dir, "battery_shed_state.json")
+        refusal_state = {}
+        self._run_once(refusal_state, fresh_shed_state, shed_state_path=unsafe_state_path, now=5020.0)
+        self.assertFalse(os.path.exists(unsafe_state_path))
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("REFUSED %s" % unsafe_state_path, content)
+
+        # Symlinked parent directory must also fail closed
+        real_dir = os.path.join(self.tmpdir.name, "real_dir")
+        os.makedirs(real_dir, mode=0o700)
+        os.chmod(real_dir, 0o700)
+        sym_dir = os.path.join(self.tmpdir.name, "sym_dir")
+        os.symlink(real_dir, sym_dir)
+        sym_state_path = os.path.join(sym_dir, "battery_shed_state.json")
+        ok, err = deck_supervisor.write_battery_shed_state(
+            sym_state_path, fresh_shed_state, 18, False, expected_uid=self.uid, now=5040.0
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        self.assertFalse(os.path.exists(os.path.join(real_dir, "battery_shed_state.json")))
 
 
 if __name__ == "__main__":

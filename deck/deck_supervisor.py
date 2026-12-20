@@ -57,6 +57,12 @@ PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 INPUT_BIN = "/system/bin/input"
+WM_BIN = "/system/bin/wm"
+KEYCODE_SLEEP = "223"
+KEYCODE_WAKEUP = "224"
+ANDROID_CMD_TIMEOUT = _parse_sntp_timeout(
+    os.environ.get("DECK_ANDROID_CMD_TIMEOUT"), default=10.0
+)
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
@@ -64,6 +70,13 @@ LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
 BATTERY_CAPACITY_PATH = os.environ.get(
     "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
 )
+BATTERY_STATUS_PATH = os.environ.get(
+    "DECK_BATTERY_STATUS_PATH", "/sys/class/power_supply/battery/status"
+)
+BATTERY_SHED_STATE_PATH = os.environ.get(
+    "DECK_BATTERY_SHED_STATE_PATH", os.path.join(DECK, "battery_shed_state.json")
+)
+BATTERY_CHARGING_STATUSES = frozenset(("charging", "full"))
 BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
@@ -566,6 +579,74 @@ def read_battery_capacity(path=None):
     return cap, ""
 
 
+def read_battery_status(path=None):
+    """Read battery charging status from sysfs; return (status_str, '') or (None, err)."""
+    target = BATTERY_STATUS_PATH if path is None else path
+    if not target:
+        return None, "empty battery status path"
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError as exc:
+        return None, "failed to read %s: %s" % (target, exc)
+    if not raw:
+        return None, "empty battery status in %s" % target
+    return raw, ""
+
+
+def write_battery_shed_state(
+    path,
+    shed_state,
+    capacity,
+    charging,
+    expected_uid=0,
+    now=None,
+):
+    """Atomically write shared battery shed-state JSON into a trusted directory."""
+    if not path:
+        return False, "empty battery shed state path"
+    parent = os.path.dirname(path)
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "shed state parent %s" % err
+    if os.path.islink(path):
+        return False, "shed state file %s is a symlink" % path
+
+    payload = {
+        "shed_ui": bool(shed_state.get("shed_ui", False)),
+        "shed_daemons": bool(shed_state.get("shed_daemons", False)),
+        "capacity": capacity,
+        "charging": bool(charging),
+        "pid": os.getpid(),
+        "ts": float(time.time() if now is None else now),
+    }
+    encoded = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    tmp_name = ".%s.%d.%d.tmp" % (os.path.basename(path), os.getpid(), time.time_ns())
+    tmp_path = os.path.join(parent, tmp_name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = None
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(encoded)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False, "failed to write %s: %s" % (path, exc)
+    return True, ""
+
+
 def snapshot_proc(proc_root="/proc"):
     """Read /proc once and return a list of (pid_str, argv_list) tuples."""
     entries = []
@@ -678,6 +759,32 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _run_android_cmd(cmd, log_line, context, timeout=None):
+    """Execute an Android am/input/wm command with a bounded timeout."""
+    cmd_timeout = ANDROID_CMD_TIMEOUT if timeout is None else timeout
+    try:
+        subprocess.call(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=cmd_timeout,
+        )
+        return True
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log_line("[SUP] %s command failed (%s): %s" % (context, " ".join(cmd), exc))
+        return False
+
+
+def _enforce_shed_ui(log_line, context="battery shed_ui"):
+    """Sleep the display with KEYCODE_SLEEP (223) and force-stop the kiosk app."""
+    for cmd in (
+        [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
+        [AM_BIN, "force-stop", KIOSK_PKG],
+    ):
+        _run_android_cmd(cmd, log_line, context)
+
+
 def _evaluate_battery_shedding(
     base_deck,
     snapshot,
@@ -685,53 +792,98 @@ def _evaluate_battery_shedding(
     shed_state,
     log_line,
     battery_capacity_path=None,
+    battery_status_path=None,
+    shed_state_path=None,
+    expected_uid=0,
+    now=None,
 ):
-    """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    """Evaluate tiered battery load shedding with charging awareness and atomic shared state."""
     shed_state.setdefault("shed_ui", False)
     shed_state.setdefault("shed_daemons", False)
 
+    status_path = BATTERY_STATUS_PATH if battery_status_path is None else battery_status_path
+    status, status_err = read_battery_status(status_path)
+    if status is None:
+        if refusal_state.get("battery_status") != status_err:
+            refusal_state["battery_status"] = status_err
+            log_line(
+                "[SUP] WARN battery status %s: %s (falling back to capacity-only)"
+                % (status_path or "<battery_status>", status_err)
+            )
+        is_charging = False
+    else:
+        _clear_refusal("battery_status", refusal_state)
+        is_charging = status.lower() in BATTERY_CHARGING_STATUSES
+
     cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
-    cap, err = read_battery_capacity(cap_path)
+    cap, cap_err = read_battery_capacity(cap_path)
     if cap is None:
-        _record_refusal("battery_capacity", cap_path or "<battery>", err, refusal_state, log_line)
-        return
+        _record_refusal("battery_capacity", cap_path or "<battery>", cap_err, refusal_state, log_line)
+    else:
+        _clear_refusal("battery_capacity", refusal_state)
 
-    _clear_refusal("battery_capacity", refusal_state)
+    just_entered_shed_ui = False
+    restored_from_shed_ui = False
 
-    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
-        shed_state["shed_ui"] = True
-        log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
-        for cmd in (
-            [INPUT_BIN, "keyevent", "26"],
-            [AM_BIN, "force-stop", KIOSK_PKG],
-        ):
-            try:
-                subprocess.call(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                )
-            except OSError as exc:
-                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
+    if is_charging:
+        if shed_state["shed_ui"] or shed_state["shed_daemons"]:
+            restored_from_shed_ui = bool(shed_state["shed_ui"])
+            shed_state["shed_ui"] = False
+            shed_state["shed_daemons"] = False
+            cap_label = "%d%%" % cap if cap is not None else "unknown"
+            log_line(
+                "[SUP] battery status=%s cap=%s restore: resuming kiosk and non-critical daemons"
+                % (status, cap_label)
+            )
+    elif cap is not None:
+        if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
+            shed_state["shed_ui"] = True
+            just_entered_shed_ui = True
+            log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
+            _enforce_shed_ui(log_line, context="battery shed_ui")
 
-    if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
-        shed_state["shed_daemons"] = True
-        log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
-        for rel in SHED_DAEMON_REL:
-            daemon_path = os.path.join(base_deck, rel)
-            for pid in find_python_daemon_pids(daemon_path, snapshot):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+        if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
+            shed_state["shed_daemons"] = True
+            log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+            for rel in SHED_DAEMON_REL:
+                daemon_path = os.path.join(base_deck, rel)
+                for pid in find_python_daemon_pids(daemon_path, snapshot):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
 
-    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
-        shed_state["shed_ui"] = False
-        shed_state["shed_daemons"] = False
-        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+        if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
+            restored_from_shed_ui = bool(shed_state["shed_ui"])
+            shed_state["shed_ui"] = False
+            shed_state["shed_daemons"] = False
+            log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+
+    if shed_state["shed_ui"] and not just_entered_shed_ui and is_kiosk_alive(KIOSK_PKG, snapshot):
+        cap_label = "%d%%" % cap if cap is not None else "unknown"
+        log_line(
+            "[SUP] battery cap=%s shed_ui re-enforce: sleep screen + force-stop %s"
+            % (cap_label, KIOSK_PKG)
+        )
+        _enforce_shed_ui(log_line, context="battery shed_ui re-enforce")
+
+    if shed_state_path:
+        ok_write, write_err = write_battery_shed_state(
+            shed_state_path,
+            shed_state=shed_state,
+            capacity=cap,
+            charging=is_charging,
+            expected_uid=expected_uid,
+            now=now,
+        )
+        if not ok_write:
+            _record_refusal("battery_shed_state", shed_state_path, write_err, refusal_state, log_line)
+        else:
+            _clear_refusal("battery_shed_state", refusal_state)
+
+    return restored_from_shed_ui
 
 
 def run_cycle(
@@ -748,6 +900,8 @@ def run_cycle(
     kiosk_wait=2.0,
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
+    battery_status_path=None,
+    battery_shed_state_path=None,
     shed_state=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
@@ -758,6 +912,13 @@ def run_cycle(
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
     bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
+
+    if battery_shed_state_path is not None:
+        target_shed_state_path = battery_shed_state_path
+    elif deck_dir is None:
+        target_shed_state_path = BATTERY_SHED_STATE_PATH
+    else:
+        target_shed_state_path = os.path.join(base_deck, "battery_shed_state.json")
 
     if daemons is None:
         daemon_list = (
@@ -780,14 +941,18 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
-    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
-    _evaluate_battery_shedding(
+    # 0. Tiered battery load shedding (live battery state + atomic shared runtime file)
+    restored_from_shed_ui = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
         refusal_state=state,
         shed_state=bstate,
         log_line=log_line,
         battery_capacity_path=battery_capacity_path,
+        battery_status_path=battery_status_path,
+        shed_state_path=target_shed_state_path,
+        expected_uid=uid,
+        now=now,
     )
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
@@ -859,16 +1024,29 @@ def run_cycle(
     if bstate.get("shed_ui"):
         _clear_refusal("kiosk", state)
     elif is_kiosk_alive(KIOSK_PKG, snapshot):
+        if restored_from_shed_ui:
+            for wake_cmd in (
+                [INPUT_BIN, "keyevent", KEYCODE_WAKEUP],
+                [WM_BIN, "dismiss-keyguard"],
+            ):
+                _run_android_cmd(wake_cmd, log_line, "kiosk restore wake")
         _clear_refusal("kiosk", state)
     else:
+        if restored_from_shed_ui:
+            for wake_cmd in (
+                [INPUT_BIN, "keyevent", KEYCODE_WAKEUP],
+                [WM_BIN, "dismiss-keyguard"],
+            ):
+                _run_android_cmd(wake_cmd, log_line, "kiosk restore wake")
         try:
             subprocess.call(
                 [AM_BIN, "start", "-n", KIOSK_ACTIVITY],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                timeout=ANDROID_CMD_TIMEOUT,
             )
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
         else:
             _clear_refusal("kiosk", state)

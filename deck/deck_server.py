@@ -22,6 +22,11 @@ READF_ALLOWED_FILENAMES = (
     "watchdog_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+BATTERY_SHED_STATE_PATH = os.environ.get(
+    "DECK_BATTERY_SHED_STATE_PATH",
+    os.path.join(DECK_DIR, "battery_shed_state.json"),
+)
+BATTERY_SHED_STATE_MAX_AGE_SECS = 90.0
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -3195,35 +3200,88 @@ class H(BaseHTTPRequestHandler):
 
 LAST_KIOSK_TS = [0.0]
 
-def kiosk_watch_loop():
+
+def is_battery_shed_ui_active(
+    state_path=None,
+    now=None,
+    max_age=BATTERY_SHED_STATE_MAX_AGE_SECS,
+):
+    """Return True if a fresh supervisor shed-state file indicates shed_ui is active.
+
+    Fails open (returns False) when the file is missing, unreadable, malformed,
+    or older than max_age seconds so a crashed supervisor cannot disable recovery.
+    """
+    path = BATTERY_SHED_STATE_PATH if state_path is None else state_path
+    if not path:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get("shed_ui") is not True:
+        return False
+    ts = data.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return False
+    if not math.isfinite(ts):
+        return False
+    cur = time.time() if now is None else float(now)
+    if (cur - float(ts)) > float(max_age):
+        return False
+    return True
+
+
+def kiosk_watch_loop(
+    max_iterations=None,
+    sleep_fn=time.sleep,
+    state_path=None,
+    idx_path=None,
+    now_fn=time.time,
+):
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
     env = dict(os.environ)
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
-    idx = f"{DECK_DIR}/index.html"
+    idx = f"{DECK_DIR}/index.html" if idx_path is None else idx_path
     last = None
+    was_shed_ui = False
+    iterations = 0
     while True:
+        now = now_fn()
         try:
             m = os.path.getmtime(idx)
-            need = False
-            if last is not None and m != last:
-                need = True
-                evt("KIOSK", "hot-reload (index changed)")
-            if LAST_KIOSK_TS[0] and time.time() - LAST_KIOSK_TS[0] > 300:
-                need = True
-                evt("KIOSK", "auto-restart (silent 5m)")
-            if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
-                LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
+            shed_ui = is_battery_shed_ui_active(state_path=state_path, now=now)
+            if shed_ui:
+                was_shed_ui = True
+                last = m
+            else:
+                if was_shed_ui:
+                    was_shed_ui = False
+                    LAST_KIOSK_TS[0] = now
+                need = False
+                if last is not None and m != last:
+                    need = True
+                    evt("KIOSK", "hot-reload (index changed)")
+                if LAST_KIOSK_TS[0] and now - LAST_KIOSK_TS[0] > 300:
+                    need = True
+                    evt("KIOSK", "auto-restart (silent 5m)")
+                if need:
+                    subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
+                    LAST_KIOSK_TS[0] = now_fn()
+                    sleep_fn(2)
+                    subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
+                    subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
+                    subprocess.run(["/system/bin/am", "start", "-n",
+                                    "com.local.deckkiosk/.MainActivity"], env=env)
+                last = m
         except Exception as e:
             evt("KIOSK", f"watch err: {e}")
-        last = m
-        time.sleep(20)
+        iterations += 1
+        if max_iterations is not None and iterations >= max_iterations:
+            break
+        sleep_fn(20)
 
 if __name__ == "__main__":
     import sys
