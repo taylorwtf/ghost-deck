@@ -658,9 +658,14 @@ class PosixSerialReader:
 
     @staticmethod
     def _configure_termios(fd: int, baud: int) -> None:
+        if baud not in BAUD_MAP:
+            supported = ", ".join(str(b) for b in sorted(BAUD_MAP))
+            raise ValueError(
+                f"Unsupported serial baud rate {baud!r}; supported rates: {supported}"
+            )
         if not os.isatty(fd):
             return
-        baud_const = BAUD_MAP.get(baud, termios.B9600)
+        baud_const = BAUD_MAP[baud]
         attrs = termios.tcgetattr(fd)
         # Raw 8N1, no flow control, no echo, local receiver enabled
         attrs[0] &= ~(
@@ -672,9 +677,14 @@ class PosixSerialReader:
             | termios.IGNCR
             | termios.ICRNL
             | termios.IXON
+            | termios.IXOFF
+            | termios.IXANY
         )
         attrs[1] &= ~termios.OPOST
-        attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+        cflag_clear = termios.CSIZE | termios.PARENB | termios.CSTOPB
+        if hasattr(termios, "CRTSCTS"):
+            cflag_clear |= termios.CRTSCTS
+        attrs[2] &= ~cflag_clear
         attrs[2] |= termios.CS8 | termios.CREAD | termios.CLOCAL
         attrs[3] &= ~(
             termios.ECHO

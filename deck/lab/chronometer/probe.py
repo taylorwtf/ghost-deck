@@ -73,6 +73,7 @@ from deck.lab.chronometer.io_utils import (
 )
 from deck.lab.chronometer.ntp_server import LanNtpServer
 from deck.lab.chronometer.sources import ChronometerFusion
+from deck.lab.runtime import lab_runtime_dir
 
 
 def _resolve_ntp_config(
@@ -143,9 +144,9 @@ def _build_cycle_status(
 
 def run_chronometer(
     *,
-    out_dir: Path = DEFAULT_OUT_DIR,
-    gnss_status_path: Path = DEFAULT_GNSS_STATUS_PATH,
-    gnss_jsonl_path: Path = DEFAULT_GNSS_JSONL_PATH,
+    out_dir: Optional[Path] = None,
+    gnss_status_path: Optional[Path] = None,
+    gnss_jsonl_path: Optional[Path] = None,
     decode_state_path: Path = DEFAULT_DECODE_STATE_PATH,
     rtc_path: Path = DEFAULT_RTC_PATH,
     max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
@@ -162,7 +163,22 @@ def run_chronometer(
 ) -> Dict[str, Any]:
     """Run the isolated chronometer probe (single pass or continuous loop)."""
     env_map = os.environ if env is None else env
-    out_path = Path(out_dir)
+    out_path = (
+        Path(out_dir)
+        if out_dir is not None
+        else lab_runtime_dir("chronometer", env=env_map)
+    )
+    gnss_dir = lab_runtime_dir("gnss_probe", env=env_map)
+    effective_gnss_status = (
+        Path(gnss_status_path)
+        if gnss_status_path is not None
+        else gnss_dir / DEFAULT_GNSS_STATUS_PATH.name
+    )
+    effective_gnss_jsonl = (
+        Path(gnss_jsonl_path)
+        if gnss_jsonl_path is not None
+        else gnss_dir / DEFAULT_GNSS_JSONL_PATH.name
+    )
     status_path = out_path / DEFAULT_STATUS_PATH.name
     jsonl_path = out_path / DEFAULT_JSONL_PATH.name
     caps_path = out_path / DEFAULT_CAPABILITIES_PATH.name
@@ -198,8 +214,8 @@ def run_chronometer(
 
         # 4. Initialize fusion & discipline
         fusion = ChronometerFusion(
-            gnss_status_path=gnss_status_path,
-            gnss_jsonl_path=gnss_jsonl_path,
+            gnss_status_path=effective_gnss_status,
+            gnss_jsonl_path=effective_gnss_jsonl,
             decode_state_path=decode_state_path,
             rtc_path=rtc_path,
             max_gnss_age_s=max_gnss_age_s,
@@ -289,13 +305,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--gnss-status",
         type=Path,
         default=DEFAULT_GNSS_STATUS_PATH,
-        help="Path to gnss_probe out/status.json.",
+        help="Path to gnss_probe status.json (default under /data/local/lab/gnss_probe/).",
     )
     parser.add_argument(
         "--gnss-jsonl",
         type=Path,
         default=DEFAULT_GNSS_JSONL_PATH,
-        help="Path to gnss_probe out/gnss_lab.jsonl.",
+        help="Path to gnss_probe gnss_lab.jsonl (default under /data/local/lab/gnss_probe/).",
     )
     parser.add_argument(
         "--decode-state",

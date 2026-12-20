@@ -67,7 +67,7 @@ def scan_serial_devices(
     dev_root: str = "/dev",
     access_fn: Callable[[str, int], bool] = os.access,
 ) -> Dict[str, Any]:
-    """Scan ``/dev/ttyACM*`` and ``/dev/ttyUSB*`` and check R/W permissions."""
+    """Scan ``/dev/ttyACM*`` and ``/dev/ttyUSB*`` for readable capture nodes (recording writable metadata)."""
     patterns = (
         os.path.join(dev_root, "ttyACM*"),
         os.path.join(dev_root, "ttyUSB*"),
@@ -86,8 +86,8 @@ def scan_serial_devices(
                 }
             )
 
-    usable = [d["path"] for d in devices if d["rw_ok"]]
-    denied = [d["path"] for d in devices if not d["rw_ok"]]
+    usable = [d["path"] for d in devices if d["readable"]]
+    denied = [d["path"] for d in devices if not d["readable"]]
     if usable:
         state = "USB_SERIAL_READY"
     elif denied:
@@ -370,10 +370,7 @@ def run_probe(
             if device_override:
                 if not os.path.exists(device_override):
                     return None, STATE_STANDBY_NO_USB_SERIAL
-                if not (
-                    access_fn(device_override, os.R_OK)
-                    and access_fn(device_override, os.W_OK)
-                ):
+                if not access_fn(device_override, os.R_OK):
                     return None, STATE_STANDBY_USB_PERM_DENIED
                 return device_override, "USB_SERIAL_READY"
             scan = scan_serial_devices(dev_root=dev_root, access_fn=access_fn)
@@ -394,15 +391,21 @@ def run_probe(
                     else "USB_SERIAL_READY"
                 )
             )
-            reason = (
-                "no_usb_serial_device_detected"
-                if final_state == STATE_STANDBY_NO_USB_SERIAL
-                else (
-                    "usb_serial_permission_denied"
-                    if final_state == STATE_STANDBY_USB_PERM_DENIED
-                    else "preflight_only_complete"
+            any_serial_driver_present = bool(
+                (preflight.get("kernel_serial_drivers") or {}).get(
+                    "any_serial_driver_present", False
                 )
             )
+            if final_state == STATE_STANDBY_NO_USB_SERIAL:
+                reason = (
+                    "no_usb_serial_device_detected"
+                    if any_serial_driver_present
+                    else "no_usb_serial_kernel_driver_detected"
+                )
+            elif final_state == STATE_STANDBY_USB_PERM_DENIED:
+                reason = "usb_serial_permission_denied"
+            else:
+                reason = "preflight_only_complete"
             snap = build_status_snapshot(
                 state=final_state,
                 reason=reason,

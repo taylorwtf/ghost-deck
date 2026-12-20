@@ -4,7 +4,7 @@ Source priority (strictly ZERO-MOCK):
 1. Primary: Checksum-verified GNSS UTC timestamps from:
    - Direct NMEA ``$xxRMC`` frames via ``deck.lab.gnss_probe.nmea_capture.parse_rmc()``
    - Direct UBX ``NAV-PVT`` frames via ``deck.lab.gnss_probe.nmea_capture.parse_ubx_nav_pvt()``
-   - ``deck/lab/gnss_probe/out/status.json`` and ``out/gnss_lab.jsonl``
+   - ``/data/local/lab/gnss_probe/status.json`` and ``gnss_lab.jsonl`` (via ``lab_runtime_dir("gnss_probe")``)
 2. Secondary: Modem ``qc_offset`` from ``/data/adb/edge-core/decode_state.json``
    (``deck/lte_decode.py:L386-L393``) when GNSS is absent or unlocked.
 3. Holdover telemetry: ``/dev/rtc0`` offset and drift rate monitoring.
@@ -240,7 +240,7 @@ def read_gnss_status_file(
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
 ) -> Optional[TimeSample]:
-    """Read a live GNSS UTC reference from ``gnss_probe/out/status.json``."""
+    """Read a live GNSS UTC reference from ``/data/local/lab/gnss_probe/status.json``."""
     path = Path(status_path)
     if not path.is_file():
         return None
@@ -258,7 +258,7 @@ def read_gnss_jsonl_tail(
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
     tail_bytes: int = 16384,
 ) -> Optional[TimeSample]:
-    """Read the newest valid GNSS UTC reference from ``gnss_probe/out/gnss_lab.jsonl``."""
+    """Read the newest valid GNSS UTC reference from ``/data/local/lab/gnss_probe/gnss_lab.jsonl``."""
     path = Path(jsonl_path)
     if not path.is_file():
         return None

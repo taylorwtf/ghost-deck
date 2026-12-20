@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline verification script for the isolated dual-path GNSS lab probe.
 
-Validates recorded artifacts under ``deck/lab/gnss_probe/out/``:
+Validates recorded artifacts under ``/data/local/lab/gnss_probe/`` (via ``lab_runtime_dir("gnss_probe")``):
 1. Gate 1 real-signal outdoor fixes: >= 10 consecutive valid 3D fixes with
    non-null ``lat``, ``lon``, ``alt``, ``sats >= 4``, and ``cn0 > 0``.
 2. Unplug-replug recovery: ``LIVE_USB_NMEA`` (or ``LIVE_USB_UBX``) ->
@@ -11,7 +11,7 @@ Validates recorded artifacts under ``deck/lab/gnss_probe/out/``:
 4. Read-only modem audit integrity: ``diag_opened == False``, QMI LOC + DIAG GNSS
    log codes (``0x1476``–``0x1478``) recorded cleanly.
 5. In-memory SQLite ``gnss(ts,lat,lon,alt,sats,cn0)`` -> GeoJSON ``Point``
-   ``FeatureCollection`` dry-run (matching ``deck/deck_server.py:L1310-L1318``).
+   ``FeatureCollection`` dry-run (matching ``deck/deck_server.py::geojson_export``).
 6. Clean shutdown: ``flock`` lockfile is not held.
 """
 
@@ -195,7 +195,7 @@ def verify_modem_audit_artifact(audit: Optional[Dict[str, Any]]) -> Dict[str, An
 def verify_geojson_projection(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Project verified lab rows into in-memory ``gnss(ts,lat,lon,alt,sats,cn0)`` and validate GeoJSON.
 
-    Mirrors ``deck/rf_collector.py:L43`` and ``deck/deck_server.py:L1310-L1318`` without
+    Mirrors ``deck/rf_collector.py::db_init`` and ``deck/deck_server.py::geojson_export`` without
     touching production ``rf.db``.
     """
     valid_rows = [r for r in records if is_valid_3d_fix(r)]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Graduation gate evaluator for promoting the GNSS lab probe into production.
 
-Evaluates recorded on-device artifacts in ``deck/lab/gnss_probe/out/`` against:
+Evaluates recorded on-device artifacts in ``/data/local/lab/gnss_probe/`` (via ``lab_runtime_dir("gnss_probe")``) against:
 - Gate 1: Outdoor real-signal USB-C OTG capture (>= 10 consecutive valid 3D fixes
           with non-null lat/lon/alt, sats >= 4, cn0 > 0) + unplug-replug recovery
           (LIVE_USB_NMEA -> STANDBY_NO_USB_SERIAL -> LIVE_USB_NMEA)
@@ -150,9 +150,9 @@ def evaluate_all_gates(out_dir: Path = DEFAULT_OUT_DIR) -> Dict[str, Any]:
             "rf.db table gnss, and /api/export/geojson"
         ),
         targets=[
-            'deck/rf_collector.py:L282 (st["gnss"])',
-            "rf.db table gnss(ts,lat,lon,alt,sats,cn0)",
-            "deck/deck_server.py:L1310-L1320 (/api/export/geojson)",
+            'deck/rf_collector.py::main (st["gnss"])',
+            "deck/rf_collector.py::db_init (rf.db table gnss(ts,lat,lon,alt,sats,cn0))",
+            "deck/deck_server.py::geojson_export (/api/export/geojson)",
         ],
     )
 

@@ -6,10 +6,12 @@ import errno
 import json
 import os
 import pty
+import re
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,7 +58,11 @@ from deck.lab.gnss_probe.nmea_capture import (
     parse_ubx_nav_pvt,
     verify_nmea_checksum,
 )
-from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
+from deck.lab.gnss_probe.probe import (
+    run_hardware_preflight,
+    run_probe,
+    scan_serial_devices,
+)
 from deck.lab.gnss_probe.verify import verify_run
 
 
@@ -298,6 +304,122 @@ class TestOptInLockAndPreflight(unittest.TestCase):
             )
             self.assertEqual(code2, 0)
             self.assertEqual(report2["state"], STATE_STANDBY_USB_PERM_DENIED)
+
+    def test_readonly_tty_node_is_usable_and_records_writable_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            dev_root.mkdir(parents=True)
+            proc_root.mkdir(parents=True)
+            sys_root.mkdir(parents=True)
+            tty_dev = dev_root / "ttyACM0"
+            tty_dev.write_bytes(b"")
+
+            def _ro_access(path: str, mode: int) -> bool:
+                if path == str(tty_dev):
+                    if mode == os.R_OK:
+                        return True
+                    if mode == os.W_OK:
+                        return False
+                    return False
+                return os.access(path, mode)
+
+            scan = scan_serial_devices(dev_root=str(dev_root), access_fn=_ro_access)
+            self.assertEqual(scan["state"], "USB_SERIAL_READY")
+            self.assertEqual(scan["usable_devices"], [str(tty_dev)])
+            self.assertEqual(scan["permission_denied_devices"], [])
+            self.assertEqual(len(scan["devices"]), 1)
+            self.assertTrue(scan["devices"][0]["readable"])
+            self.assertFalse(scan["devices"][0]["writable"])
+            self.assertFalse(scan["devices"][0]["rw_ok"])
+
+            # Auto-scan preflight yields USB_SERIAL_READY (not STANDBY_USB_PERM_DENIED)
+            code, report = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "missing_usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                preflight_only=True,
+                access_fn=_ro_access,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], "USB_SERIAL_READY")
+            self.assertEqual(report["reason"], "preflight_only_complete")
+
+            # Explicit device_override with R_OK=True, W_OK=False also yields USB_SERIAL_READY
+            code_ov, report_ov = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "missing_usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                device_override=str(tty_dev),
+                preflight_only=True,
+                access_fn=_ro_access,
+            )
+            self.assertEqual(code_ov, 0)
+            self.assertEqual(report_ov["state"], "USB_SERIAL_READY")
+
+    def test_missing_kernel_serial_driver_reports_specific_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            dev_root.mkdir(parents=True)
+            proc_root.mkdir(parents=True)
+            sys_root.mkdir(parents=True)
+            (proc_root / "modules").write_text("", encoding="utf-8")
+
+            code, report = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "missing_usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], STATE_STANDBY_NO_USB_SERIAL)
+            self.assertFalse(
+                report["preflight"]["kernel_serial_drivers"]["any_serial_driver_present"]
+            )
+            self.assertEqual(report["reason"], "no_usb_serial_kernel_driver_detected")
+            self.assertEqual(
+                report["status"]["reason"], "no_usb_serial_kernel_driver_detected"
+            )
+
+            # Once a serial driver is present, missing tty reports no_usb_serial_device_detected
+            (sys_root / "bus" / "usb" / "drivers" / "cdc_acm").mkdir(parents=True)
+            code2, report2 = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "missing_usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+            )
+            self.assertEqual(code2, 0)
+            self.assertEqual(report2["state"], STATE_STANDBY_NO_USB_SERIAL)
+            self.assertTrue(
+                report2["preflight"]["kernel_serial_drivers"]["any_serial_driver_present"]
+            )
+            self.assertEqual(report2["reason"], "no_usb_serial_device_detected")
 
     def test_lockfile_contention_returns_standby_lock_contention(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -554,6 +676,68 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     os.close(fd)
                 except OSError:
                     pass
+
+    def test_configure_termios_rejects_unsupported_baud_and_clears_flow_and_stop_bits(
+        self,
+    ) -> None:
+        master_fd, slave_fd = pty.openpty()
+        try:
+            # Unsupported baud rate must raise ValueError instead of falling back to B9600
+            with self.assertRaises(ValueError):
+                PosixSerialReader._configure_termios(slave_fd, 12345)
+
+            # Pre-set IXOFF, IXANY, CSTOPB, and CRTSCTS (when defined) and verify all are cleared
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[0] |= termios.IXON | termios.IXOFF | termios.IXANY
+            attrs[2] |= termios.CSTOPB | termios.PARENB
+            if hasattr(termios, "CRTSCTS"):
+                attrs[2] |= termios.CRTSCTS
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+
+            PosixSerialReader._configure_termios(slave_fd, 115200)
+            after = termios.tcgetattr(slave_fd)
+            self.assertEqual(after[0] & termios.IXON, 0)
+            self.assertEqual(after[0] & termios.IXOFF, 0)
+            self.assertEqual(after[0] & termios.IXANY, 0)
+            self.assertEqual(after[2] & termios.CSTOPB, 0)
+            self.assertEqual(after[2] & termios.PARENB, 0)
+            if hasattr(termios, "CRTSCTS"):
+                self.assertEqual(after[2] & termios.CRTSCTS, 0)
+            self.assertEqual(after[2] & termios.CSIZE, termios.CS8)
+            self.assertEqual(after[4], termios.B115200)
+            self.assertEqual(after[5], termios.B115200)
+        finally:
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_graduation_and_verify_docs_use_runtime_paths_and_symbol_targets(self) -> None:
+        gnss_dir = REPO_ROOT / "deck" / "lab" / "gnss_probe"
+        for filename in ("gates.py", "GRADUATION.md", "verify.py"):
+            text = (gnss_dir / filename).read_text(encoding="utf-8")
+            self.assertNotIn(
+                "deck/lab/gnss_probe/out/",
+                text,
+                msg=f"{filename} still references legacy deck/lab/gnss_probe/out/",
+            )
+            self.assertIsNone(
+                re.search(r"deck/(rf_collector|deck_server)\.py:L\d+", text),
+                msg=f"{filename} still cites drifted line numbers",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            report = evaluate_all_gates(Path(tmp))
+            targets = report["gates"][3]["targets"]
+            self.assertTrue(
+                any("deck/rf_collector.py::main" in t for t in targets),
+                msg=f"Expected symbol-based rf_collector target, got {targets}",
+            )
+            self.assertTrue(
+                any("deck/deck_server.py::geojson_export" in t for t in targets),
+                msg=f"Expected symbol-based deck_server target, got {targets}",
+            )
 
 
 if __name__ == "__main__":

@@ -24,6 +24,10 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab.chronometer import (
     CAP_NET_BIND_SERVICE,
     CAP_SYS_TIME,
+    DEFAULT_GNSS_JSONL_PATH,
+    DEFAULT_GNSS_OUT_DIR,
+    DEFAULT_GNSS_STATUS_PATH,
+    DEFAULT_OUT_DIR,
     ENV_OPT_IN,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
@@ -31,6 +35,7 @@ from deck.lab.chronometer import (
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_OPT_IN_DISABLED,
 )
+from deck.lab.runtime import ENV_RUNTIME_ROOT, lab_runtime_dir
 from deck.lab.chronometer.capabilities import (
     RTC_TIME_STRUCT_FMT,
     decode_rtc_time_bytes,
@@ -587,6 +592,93 @@ class TestChronometerLab(unittest.TestCase):
             self.assertTrue((out_dir / "status.json").is_file())
             self.assertTrue((out_dir / "capabilities.json").is_file())
             self.assertTrue((out_dir / "chronometer_lab.jsonl").is_file())
+
+    def test_default_runtime_dir_and_gnss_handoff_via_env_override(self) -> None:
+        # Module-level defaults align with lab_runtime_dir("chronometer") and lab_runtime_dir("gnss_probe")
+        self.assertEqual(DEFAULT_OUT_DIR, lab_runtime_dir("chronometer"))
+        self.assertEqual(DEFAULT_GNSS_OUT_DIR, lab_runtime_dir("gnss_probe"))
+        self.assertEqual(
+            DEFAULT_GNSS_STATUS_PATH, lab_runtime_dir("gnss_probe") / "status.json"
+        )
+        self.assertEqual(
+            DEFAULT_GNSS_JSONL_PATH, lab_runtime_dir("gnss_probe") / "gnss_lab.jsonl"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_root = Path(tmp) / "lab_root"
+            gnss_dir = runtime_root / "gnss_probe"
+            gnss_dir.mkdir(parents=True, exist_ok=True)
+
+            now = time.time()
+            utc_str = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+            # 1. Live GNSS status.json under <DECK_LAB_RUNTIME_ROOT>/gnss_probe/
+            write_json_atomic(
+                gnss_dir / "status.json",
+                {
+                    "ts": round(now, 3),
+                    "utc_time": utc_str,
+                    "state": STATE_LIVE_USB_NMEA,
+                    "sats": 9,
+                },
+            )
+
+            # Programmatic run_chronometer with default paths honors env[DECK_LAB_RUNTIME_ROOT]
+            res = run_chronometer(
+                decode_state_path=Path(tmp) / "missing_decode.json",
+                rtc_path=Path(tmp) / "missing_rtc0",
+                env={
+                    ENV_OPT_IN: "1",
+                    ENV_RUNTIME_ROOT: str(runtime_root),
+                },
+                max_iterations=1,
+            )
+            self.assertEqual(res["state"], STATE_LIVE_GNSS)
+            self.assertEqual(res["active_source"], "gnss_status")
+            self.assertEqual(res["stratum"], 1)
+            self.assertTrue((runtime_root / "chronometer" / "status.json").is_file())
+
+            # 2. CLI with default path flags discovers gnss_lab.jsonl when status.json is absent
+            (gnss_dir / "status.json").unlink()
+            (gnss_dir / "gnss_lab.jsonl").write_text(
+                json.dumps(
+                    {
+                        "ts": round(now, 3),
+                        "utc_time": utc_str,
+                        "state": STATE_LIVE_USB_NMEA,
+                        "fix_valid": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            env[ENV_RUNTIME_ROOT] = str(runtime_root)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "chronometer" / "probe.py"),
+                    "--decode-state",
+                    str(Path(tmp) / "missing_decode.json"),
+                    "--rtc",
+                    str(Path(tmp) / "missing_rtc0"),
+                    "--once",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["state"], STATE_LIVE_GNSS)
+            self.assertEqual(payload["active_source"], "gnss_jsonl")
+            self.assertEqual(payload["stratum"], 1)
+            self.assertTrue(
+                (runtime_root / "chronometer" / "chronometer_lab.jsonl").is_file()
+            )
 
 
 if __name__ == "__main__":
