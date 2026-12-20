@@ -7,7 +7,7 @@ LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
-FILES="deck_server rf_collector lte_watch lte_decode usb_pull talk_ptt"
+FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
@@ -266,6 +266,12 @@ check_ble_poll_target() {
   verify_trusted_script "$_ble_script" "$_expected_uid"
 }
 
+resolve_daemon_script() {
+  _entry="$1"
+  _base="${2:-$DECK}"
+  printf '%s/%s.py\n' "$_base" "$_entry"
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -277,8 +283,8 @@ main_loop() {
       rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     fi
     for f in $FILES; do
-      if ! pgrep -f "$f.py" >/dev/null 2>&1; then
-        _script="$DECK/$f.py"
+      _script=$(resolve_daemon_script "$f" "$DECK")
+      if ! pgrep -f "$_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_script" 0; then
           if prepare_log_dir && verify_trusted_log "$LOG" 0; then
             setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null &

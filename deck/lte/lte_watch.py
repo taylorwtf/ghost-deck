@@ -7,12 +7,18 @@
 # No simulated data: state reflects reality.
 import collections, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
+_DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from state_io import atomic_update_json
+import trusted_io
+
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
 BASE = "/root/deck/lte"
 RING = BASE + "/ring"
 STATE = "/data/adb/edge-core/lte_state.json"
-SIDE = "/data/local/tmp/rf_state.json"   # telephony sidecar (rfprobe phase; absent => unknown)
+SIDE = "/data/adb/edge-core/rf_state.json"   # root-only telephony sidecar (absent => ABSENT)
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
@@ -63,30 +69,23 @@ def parse_ctrl_queue_max(val=None):
     return max(1, n)
 
 def sim_state():
-    try:
-        d = json.load(open(SIDE))
-        return d.get("sim", "UNKNOWN")
-    except Exception:
-        return "ABSENT"          # verified by audit 2026-11-27 (gsm.sim.state=ABSENT); re-arms when sidecar appears
+    return trusted_io.read_sim_state(SIDE, default="ABSENT")
 
 def write_state(st):
     snap = dict(st)
     # preserve diag-decoded fields from lte_decode if fresh
-    try:
-        old = json.load(open(STATE))
-        if time.time() - old.get("diag_decode_ts", 0) < 900:
-            if old.get("cells") and not snap.get("cells"):
-                snap["cells"] = old["cells"]
+    def _merge(old):
+        merged = dict(snap)
+        if isinstance(old, dict) and time.time() - old.get("diag_decode_ts", 0) < 900:
+            if old.get("cells") and not merged.get("cells"):
+                merged["cells"] = old["cells"]
                 if old.get("state") == "DIAG_SIB_LIVE":
-                    snap["state"] = old["state"]
-            snap["diag_decode_ts"] = old.get("diag_decode_ts")
-            snap["rrc_logs_total"] = old.get("rrc_logs_total")
-    except Exception:
-        pass
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(snap, f)
-    os.replace(tmp, STATE)
+                    merged["state"] = old["state"]
+            for k in ("diag_decode_ts", "rrc_logs_total", "mib_obs", "paging_win"):
+                if k in old:
+                    merged[k] = old[k]
+        return merged
+    return atomic_update_json(STATE, _merge, default=dict)
 
 def open_diag():
     for attempt in range(1, 40):

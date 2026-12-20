@@ -3,7 +3,8 @@
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
-BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-$EDGE_CORE_DIR/boot-health.state}"
+STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
+BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
@@ -112,14 +113,245 @@ _s2_log() {
   fi
 }
 
-_s2_write_health() {
-  _s2h_phase="$1"
-  _s2h_status="$2"
-  _s2h_failures="$3"
-  _s2h_reason="$4"
-  if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
-    write_boot_health "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" || true
+TRUST_ERR="${TRUST_ERR:-}"
+
+_s2_get_uid() {
+  _path="$1"
+  _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_s2_get_mode() {
+  _path="$1"
+  _out=$(stat -c '%a' "$_path" 2>/dev/null) || _out=$(stat -f '%Lp' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-7]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_s2_verify_trusted_dir() {
+  _dir="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_dir" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
   fi
+  if [ -L "$_dir" ]; then
+    TRUST_ERR="directory $_dir is a symlink"
+    return 1
+  fi
+  if [ ! -d "$_dir" ]; then
+    TRUST_ERR="directory $_dir does not exist"
+    return 1
+  fi
+
+  _uid=$(_s2_get_uid "$_dir") || {
+    TRUST_ERR="failed to stat uid for directory $_dir"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="directory $_dir owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_s2_get_mode "$_dir") || {
+    TRUST_ERR="failed to stat mode for directory $_dir"
+    return 1
+  }
+  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_verify_trusted_file() {
+  _file="$1"
+  _expected_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_file" ]; then
+    TRUST_ERR="empty file path"
+    return 1
+  fi
+
+  _parent=$(dirname "$_file")
+  if ! _s2_verify_trusted_dir "$_parent" "$_expected_uid"; then
+    TRUST_ERR="parent $TRUST_ERR"
+    return 1
+  fi
+
+  if [ -L "$_file" ]; then
+    TRUST_ERR="file $_file is a symlink"
+    return 1
+  fi
+  if [ ! -f "$_file" ]; then
+    TRUST_ERR="file $_file is not a regular file"
+    return 1
+  fi
+
+  _uid=$(_s2_get_uid "$_file") || {
+    TRUST_ERR="failed to stat uid for file $_file"
+    return 1
+  }
+  if [ "$_uid" != "$_expected_uid" ]; then
+    TRUST_ERR="file $_file owned by uid $_uid (expected $_expected_uid)"
+    return 1
+  fi
+
+  _mode=$(_s2_get_mode "$_file") || {
+    TRUST_ERR="failed to stat mode for file $_file"
+    return 1
+  }
+  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
+    TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+    return 1
+  fi
+
+  return 0
+}
+
+_s2_prepare_deck_log() {
+  TRUST_ERR=""
+  if [ -z "$DECK_LOG_DIR" ]; then
+    TRUST_ERR="empty log directory path"
+    return 1
+  fi
+  if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
+    _s2_log_parent=$(dirname "$DECK_LOG_DIR")
+    if ! verify_trusted_dir "$_s2_log_parent" 0; then
+      TRUST_ERR="log dir parent $TRUST_ERR"
+      return 1
+    fi
+    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+  fi
+  verify_trusted_dir "$DECK_LOG_DIR" 0 || return 1
+  verify_trusted_log "$STAGE2_DECK_LOG" 0 || return 1
+  return 0
+}
+
+_s2_write_health() {
+  _s2h_phase="${1:-unknown}"
+  _s2h_status="${2:-UNKNOWN}"
+  _s2h_failures="${3:-0}"
+  _s2h_reason="${4:-none}"
+  _s2h_uid="${5:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _s2h_file="${STAGE2_HEALTH_FILE:-}"
+
+  if [ "${_s2_lib_loaded:-0}" -eq 1 ]; then
+    write_boot_health "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" "$_s2h_uid" "$_s2h_file"
+    return $?
+  fi
+
+  case "$_s2h_failures" in
+    ''|*[!0-9]*) _s2h_failures=0 ;;
+  esac
+
+  if [ -z "$_s2h_file" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health: empty stage2 health path"
+    return 1
+  fi
+
+  _s2h_dir=$(dirname "$_s2h_file")
+  if [ ! -e "$_s2h_dir" ] && [ ! -L "$_s2h_dir" ]; then
+    mkdir -p "$_s2h_dir" 2>/dev/null && chmod 700 "$_s2h_dir" 2>/dev/null || true
+  fi
+
+  if [ -L "$_s2h_dir" ] || [ ! -d "$_s2h_dir" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): untrusted parent directory $_s2h_dir"
+    return 1
+  fi
+
+  _s2h_duid=$(stat -c '%u' "$_s2h_dir" 2>/dev/null) || _s2h_duid=$(stat -f '%u' "$_s2h_dir" 2>/dev/null) || {
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent uid"
+    return 1
+  }
+  case "$_s2h_duid" in
+    ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent uid"; return 1 ;;
+  esac
+  if [ "$_s2h_duid" != "$_s2h_uid" ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): parent uid $_s2h_duid != $_s2h_uid"
+    return 1
+  fi
+
+  _s2h_dmode=$(stat -c '%a' "$_s2h_dir" 2>/dev/null) || _s2h_dmode=$(stat -f '%Lp' "$_s2h_dir" 2>/dev/null) || {
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): failed to stat parent mode"
+    return 1
+  }
+  case "$_s2h_dmode" in
+    ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent mode"; return 1 ;;
+  esac
+  if [ $(( (0$_s2h_dmode) & 0022 )) -ne 0 ]; then
+    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
+    return 1
+  fi
+
+  _s2h_tmp="${_s2h_file}.tmp.$$"
+  for _s2h_f in "$_s2h_file" "$_s2h_tmp"; do
+    if [ -L "$_s2h_f" ]; then
+      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): symlink"
+      return 1
+    fi
+    if [ -e "$_s2h_f" ]; then
+      if [ ! -f "$_s2h_f" ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): not a regular file"
+        return 1
+      fi
+      _s2h_fuid=$(stat -c '%u' "$_s2h_f" 2>/dev/null) || _s2h_fuid=$(stat -f '%u' "$_s2h_f" 2>/dev/null) || {
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat uid"
+        return 1
+      }
+      case "$_s2h_fuid" in
+        ''|*[!0-9]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid uid"; return 1 ;;
+      esac
+      if [ "$_s2h_fuid" != "$_s2h_uid" ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): uid $_s2h_fuid != $_s2h_uid"
+        return 1
+      fi
+      _s2h_fmode=$(stat -c '%a' "$_s2h_f" 2>/dev/null) || _s2h_fmode=$(stat -f '%Lp' "$_s2h_f" 2>/dev/null) || {
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): failed to stat mode"
+        return 1
+      }
+      case "$_s2h_fmode" in
+        ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid mode"; return 1 ;;
+      esac
+      if [ $(( (0$_s2h_fmode) & 0022 )) -ne 0 ]; then
+        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): unsafe mode $_s2h_fmode"
+        return 1
+      fi
+    fi
+  done
+
+  _s2h_reason=$(printf '%s' "$_s2h_reason" | tr '\r\n' '  ')
+  [ -n "$_s2h_reason" ] || _s2h_reason="none"
+  _s2h_ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
+
+  if ! (
+    umask 077
+    printf 'phase=%s\nstatus=%s\nconsecutive_failures=%s\nlast_error=%s\nupdated_utc=%s\n' \
+      "$_s2h_phase" "$_s2h_status" "$_s2h_failures" "$_s2h_reason" "$_s2h_ts" > "$_s2h_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_s2h_tmp" 2>/dev/null || true
+    stage2_kmsg_log "[STAGE2] ERROR failed to write stage2_health temp $_s2h_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_s2h_tmp" 2>/dev/null || true
+  if ! mv -f "$_s2h_tmp" "$_s2h_file" 2>/dev/null; then
+    rm -f "$_s2h_tmp" 2>/dev/null || true
+    stage2_kmsg_log "[STAGE2] ERROR failed to rename stage2_health temp $_s2h_tmp -> $_s2h_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  return 0
 }
 
 _s2_launch_py() {
@@ -130,7 +362,13 @@ _s2_launch_py() {
     _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
     return 1
   fi
-  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$STAGE2_DECK_LOG" </dev/null >/dev/null 2>&1 &
+  if _s2_prepare_deck_log; then
+    _lp_log="$STAGE2_DECK_LOG"
+  else
+    _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
+    _lp_log="/dev/null"
+  fi
+  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
   if [ "$_lp_echo_pid" = "1" ]; then
     stage2_log "$_lp_name launched pid=$!"
   fi
@@ -155,61 +393,91 @@ stage2_main() {
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0
-  if [ -r "$DECK_BOOT_LIB" ]; then
-    DECK_BOOT_LIB_ONLY=1
-    # shellcheck source=./99-deck.sh
-    . "$DECK_BOOT_LIB"
-    _s2_lib_loaded=1
+  if [ -e "$DECK_BOOT_LIB" ] || [ -L "$DECK_BOOT_LIB" ]; then
+    if _s2_verify_trusted_file "$DECK_BOOT_LIB" 0 && [ -r "$DECK_BOOT_LIB" ]; then
+      DECK_BOOT_LIB_ONLY=1
+      # shellcheck source=./99-deck.sh
+      . "$DECK_BOOT_LIB"
+      _s2_lib_loaded=1
+    else
+      if [ -z "$TRUST_ERR" ]; then
+        TRUST_ERR="file $DECK_BOOT_LIB is not readable"
+      fi
+      stage2_log "[STAGE2] ERROR: REFUSED boot library ($DECK_BOOT_LIB): TRUST_ERR=${TRUST_ERR}"
+    fi
   fi
 
-  _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
-  _s2_mkdir_rc=$?
-  if [ "$_s2_mkdir_rc" -ne 0 ]; then
-    _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
-    stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
-  elif [ "$_s2_lib_loaded" -eq 1 ]; then
-    if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
-      stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+  _s2_ch_trusted=0
+  if [ "$_s2_lib_loaded" -eq 1 ]; then
+    if verify_chroot_paths "$CH" 0; then
+      _s2_ch_trusted=1
     fi
   else
-    _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
-    _s2_mounted=0
-    if [ -r "$_s2_mounts" ]; then
-      _s2_mnt=""
-      while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
-        if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
-          _s2_mounted=1
-          break
-        fi
-        _s2_mnt=""
-      done < "$_s2_mounts"
+    if _s2_verify_trusted_dir "$CH" 0; then
+      _s2_ch_trusted=1
     fi
-    if [ "$_s2_mounted" -eq 0 ]; then
-      _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
-      _s2_rc=$?
-      if [ "$_s2_rc" -ne 0 ]; then
-        _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
-        stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
-      else
-        _s2_mounted=0
-        if [ -r "$_s2_mounts" ]; then
+  fi
+
+  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
+    _s2_ch_trusted=0
+    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  fi
+
+  if [ "$_s2_ch_trusted" -ne 1 ]; then
+    stage2_log "[STAGE2] ERROR: REFUSED wifi sockets mount: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
+  else
+    _s2_mkdir_err=$(mkdir -p "$WIFI_SOCKETS_DST" 2>&1)
+    _s2_mkdir_rc=$?
+    if [ "$_s2_mkdir_rc" -ne 0 ]; then
+      _s2_mkdir_err=$(printf '%s' "$_s2_mkdir_err" | tr '\r\n' '  ')
+      stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_DST (rc=$_s2_mkdir_rc: ${_s2_mkdir_err:-no stderr})"
+    elif [ "$_s2_lib_loaded" -eq 1 ]; then
+      if ! mount_with_retry "$WIFI_SOCKETS_DST" optional -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST"; then
+        stage2_log "[STAGE2] WARN: wifi sockets bind mount degraded: ${MOUNT_ERR:-unknown error}"
+      fi
+    else
+      _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
+      _s2_mounted=0
+      if [ -r "$_s2_mounts" ]; then
+        _s2_mnt=""
+        while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+          if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+            _s2_mounted=1
+            break
+          fi
           _s2_mnt=""
-          while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
-            if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
-              _s2_mounted=1
-              break
-            fi
+        done < "$_s2_mounts"
+      fi
+      if [ "$_s2_mounted" -eq 0 ]; then
+        _s2_err=$(mount -o bind "$WIFI_SOCKETS_SRC" "$WIFI_SOCKETS_DST" 2>&1)
+        _s2_rc=$?
+        if [ "$_s2_rc" -ne 0 ]; then
+          _s2_err=$(printf '%s' "$_s2_err" | tr '\r\n' '  ')
+          stage2_log "[STAGE2] WARN: wifi sockets bind mount failed (rc=$_s2_rc: ${_s2_err:-no stderr})"
+        else
+          _s2_mounted=0
+          if [ -r "$_s2_mounts" ]; then
             _s2_mnt=""
-          done < "$_s2_mounts"
-        fi
-        if [ "$_s2_mounted" -eq 0 ]; then
-          stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+            while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+              if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_DST" ]; then
+                _s2_mounted=1
+                break
+              fi
+              _s2_mnt=""
+            done < "$_s2_mounts"
+          fi
+          if [ "$_s2_mounted" -eq 0 ]; then
+            stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+          fi
         fi
       fi
     fi
   fi
 
   if [ "${STAGE2_MOUNT_ONLY:-0}" = "1" ]; then
+    if [ "$_s2_ch_trusted" -ne 1 ]; then
+      return 1
+    fi
     return 0
   fi
 
@@ -239,7 +507,7 @@ stage2_main() {
 
     if [ "$_s2_cycle" -lt "$STAGE2_WAIT_MAX_CYCLES" ]; then
       _s2_log "[STAGE2] WARN: timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES, $STAGE2_WAIT_MAX_ATTEMPTS attempts); retrying in ${_s2_backoff}s"
-      _s2_write_health "stage2_wait_8400" "RETRYING" "$_s2_cycle" "timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES)"
+      _s2_write_health "stage2_wait_8400" "RETRYING" "$_s2_cycle" "timed out waiting for :8400 (cycle $_s2_cycle/$STAGE2_WAIT_MAX_CYCLES)" || true
       sleep "$_s2_backoff"
       _s2_backoff=$((_s2_backoff * 2))
       if [ "$_s2_backoff" -gt "$STAGE2_RETRY_BACKOFF_MAX" ]; then
@@ -252,44 +520,72 @@ stage2_main() {
   if [ "$_s2_ready" -ne 1 ]; then
     _s2_timeout_err="timed out waiting for :8400 after $STAGE2_WAIT_MAX_CYCLES cycle(s) x $STAGE2_WAIT_MAX_ATTEMPTS attempts (${STAGE2_WAIT_INTERVAL}s interval)"
     _s2_log "[STAGE2] ERROR: $_s2_timeout_err; refusing chroot launches"
-    _s2_write_health "stage2_wait_8400" "DEGRADED" "$STAGE2_WAIT_MAX_CYCLES" "$_s2_timeout_err"
+    _s2_write_health "stage2_wait_8400" "DEGRADED" "$STAGE2_WAIT_MAX_CYCLES" "$_s2_timeout_err" || true
     return 1
   fi
 
   if [ "$_s2_lib_loaded" -ne 1 ]; then
     _s2_log "[STAGE2] ERROR: boot library unavailable ($DECK_BOOT_LIB); refusing chroot launches"
+    _s2_write_health "stage2_lib" "DEGRADED" 1 "boot library unavailable ($DECK_BOOT_LIB)" || true
     return 1
   fi
 
   if ! verify_chroot_paths "$CH" 0; then
     _s2_log "[STAGE2] ERROR: REFUSED chroot launch: TRUST_ERR=${TRUST_ERR:-untrusted chroot}"
-    _s2_write_health "stage2_trust" "DEGRADED" 1 "REFUSED chroot launch: ${TRUST_ERR:-untrusted chroot}"
+    _s2_write_health "stage2_trust" "DEGRADED" 1 "REFUSED chroot launch: ${TRUST_ERR:-untrusted chroot}" || true
     return 1
   fi
 
   for _s2_req_mnt in "$CH/proc" "$CH/dev" "$CH/dev/pts"; do
     if ! is_mounted "$_s2_req_mnt"; then
       _s2_log "[STAGE2] ERROR: REFUSED chroot launch: required mount missing: $_s2_req_mnt"
-      _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt"
+      _s2_write_health "stage2_mounts" "DEGRADED" 1 "required mount missing: $_s2_req_mnt" || true
       return 1
     fi
   done
 
-  if [ ! -e "$DECK_LOG_DIR" ] && [ ! -L "$DECK_LOG_DIR" ]; then
-    mkdir -p "$DECK_LOG_DIR" 2>/dev/null && chmod 700 "$DECK_LOG_DIR" 2>/dev/null || true
+  if _s2_prepare_deck_log; then
+    rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+  else
+    _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); skipping rotation"
   fi
-  rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+
+  _s2_refused_count=0
+  _s2_refused_targets=""
 
   pkill -f hq_ftm 2>/dev/null
   if ! pgrep -f lte_watch.py >/dev/null; then
-    _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1
+    if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
+    fi
   else
     stage2_log "lte_watch already up"
   fi
-  pgrep -f rf_collector >/dev/null || _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1
-  pgrep -f rf_watchdog >/dev/null || _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1
-  pgrep -f usb_pull >/dev/null || _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1
-  pgrep -f lte_decode >/dev/null || _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1
+  if ! pgrep -f rf_collector >/dev/null; then
+    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
+    fi
+  fi
+  if ! pgrep -f rf_watchdog >/dev/null; then
+    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
+    fi
+  fi
+  if ! pgrep -f usb_pull >/dev/null; then
+    if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
+    fi
+  fi
+  if ! pgrep -f lte_decode >/dev/null; then
+    if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
+    fi
+  fi
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
@@ -297,10 +593,17 @@ stage2_main() {
     chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
   else
     _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
-  _s2_write_health "stage2_complete" "HEALTHY" 0 "none"
-  stage2_log "stage2 service complete"
+  if [ "$_s2_refused_count" -gt 0 ]; then
+    _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
+    stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"
+  else
+    _s2_write_health "stage2_complete" "HEALTHY" 0 "none" || true
+    stage2_log "stage2 service complete"
+  fi
   sync 2>/dev/null || true
 }
 
