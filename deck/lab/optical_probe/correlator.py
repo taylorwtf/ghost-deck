@@ -1,0 +1,267 @@
+"""Read-only tailer for ``watchdog_state.json`` and RF-to-optical correlator.
+
+Tails ``/data/adb/edge-core/watchdog_state.json`` in read-only mode (never
+modifies production files), filters for ``deck/rf_watchdog.py`` target alert
+rules (``WATCHLIST_SEEN``, ``NEW_BSSID``, ``EVIL_TWIN``, ``NEW_CELL``,
+``CELL_RECONFIG``, ``PAGING_SPIKE``), deduplicates seen alerts with bounded
+memory, and correlates each new alert with the matching optical witness window.
+"""
+
+from __future__ import annotations
+
+import collections
+import datetime
+import hashlib
+import json
+import os
+import time
+from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from deck.lab.optical_probe import (
+    DEFAULT_WATCHDOG_STATE,
+    STATUS_LIVE,
+    STATUS_STANDBY,
+    TARGET_ALERT_RULES,
+)
+
+DEFAULT_CORRELATION_WINDOW_SEC = 15.0
+DEFAULT_SAMPLE_BUFFER_MAX = 600
+DEFAULT_SEEN_ALERTS_MAX = 1024
+
+
+def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
+    """Parse ``rf_watchdog.py`` ISO-8601 timestamp or numeric Unix epoch."""
+    if isinstance(raw_ts, bool) or raw_ts is None:
+        return None
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        return val if val >= 0.0 else None
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    # Handle trailing 'Z' as UTC for Python <3.11 compatibility too
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        dt = datetime.datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return time.mktime(dt.timetuple()) + dt.microsecond / 1_000_000.0
+    return dt.timestamp()
+
+
+def alert_fingerprint(alert: Dict[str, Any]) -> str:
+    """Stable deduplication key for a ``rf_watchdog.py`` alert dictionary."""
+    parts = [
+        str(alert.get("rule") or ""),
+        str(alert.get("ts") or ""),
+        str(alert.get("key") or ""),
+        str(alert.get("data") or ""),
+        str(alert.get("msg") or ""),
+    ]
+    raw = "|".join(parts).encode("utf-8", "replace")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+class WatchdogAlertTailer:
+    """Read-only tailer for ``/data/adb/edge-core/watchdog_state.json``."""
+
+    def __init__(
+        self,
+        path: str = DEFAULT_WATCHDOG_STATE,
+        *,
+        target_rules: Sequence[str] = TARGET_ALERT_RULES,
+        max_seen: int = DEFAULT_SEEN_ALERTS_MAX,
+    ) -> None:
+        self.path = path
+        self.target_rules: Set[str] = set(target_rules)
+        self.max_seen = max(64, int(max_seen))
+        self._seen_order: Deque[str] = collections.deque()
+        self._seen_set: Set[str] = set()
+        self.last_status: str = "UNPOLLED"
+        self.last_error: Optional[str] = None
+
+    def _remember(self, fp: str) -> None:
+        if fp in self._seen_set:
+            return
+        self._seen_set.add(fp)
+        self._seen_order.append(fp)
+        while len(self._seen_order) > self.max_seen:
+            evicted = self._seen_order.popleft()
+            self._seen_set.discard(evicted)
+
+    def poll_new_alerts(self) -> List[Dict[str, Any]]:
+        """Read ``watchdog_state.json`` read-only and return unseen target alerts."""
+        if not os.path.isfile(self.path):
+            self.last_status = "MISSING"
+            self.last_error = "watchdog_state_missing"
+            return []
+
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self.last_status = "READ_ERROR"
+            self.last_error = str(exc)[:160]
+            return []
+
+        if not isinstance(doc, dict):
+            self.last_status = "INVALID"
+            self.last_error = "watchdog_state_not_object"
+            return []
+
+        raw_alerts = doc.get("alerts")
+        if not isinstance(raw_alerts, list):
+            self.last_status = "OK"
+            self.last_error = None
+            return []
+
+        self.last_status = "OK"
+        self.last_error = None
+        fresh_alerts: List[Dict[str, Any]] = []
+        for item in raw_alerts:
+            if not isinstance(item, dict):
+                continue
+            rule = str(item.get("rule") or "")
+            if rule not in self.target_rules:
+                continue
+            fp = alert_fingerprint(item)
+            if fp in self._seen_set:
+                continue
+            self._remember(fp)
+            enriched = dict(item)
+            enriched["_fingerprint"] = fp
+            enriched["_epoch_ts"] = parse_alert_timestamp(item.get("ts"))
+            fresh_alerts.append(enriched)
+        return fresh_alerts
+
+
+class OpticalWitnessCorrelator:
+    """Maintains a bounded optical sample buffer and correlates RF alerts."""
+
+    def __init__(
+        self,
+        *,
+        window_sec: float = DEFAULT_CORRELATION_WINDOW_SEC,
+        max_samples: int = DEFAULT_SAMPLE_BUFFER_MAX,
+    ) -> None:
+        self.window_sec = max(1.0, float(window_sec))
+        self._samples: Deque[Dict[str, Any]] = collections.deque(
+            maxlen=max(16, int(max_samples))
+        )
+
+    def add_sample(self, sample: Dict[str, Any]) -> None:
+        """Record a compact optical sample dict into the sliding buffer."""
+        self._samples.append(sample)
+
+    def sample_count(self) -> int:
+        return len(self._samples)
+
+    def correlate_alert(
+        self,
+        alert: Dict[str, Any],
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Link an RF alert to matching live optical samples within ``window_sec``."""
+        ts_now = time.time() if now is None else float(now)
+        alert_ts = alert.get("_epoch_ts")
+        if alert_ts is None:
+            alert_ts = parse_alert_timestamp(alert.get("ts"))
+
+        matched_live: List[Tuple[float, Dict[str, Any]]] = []
+        if alert_ts is not None:
+            for s in self._samples:
+                if s.get("status") != STATUS_LIVE:
+                    continue
+                s_ts = s.get("ts")
+                if not isinstance(s_ts, (int, float)):
+                    continue
+                delta = float(s_ts) - float(alert_ts)
+                if abs(delta) <= self.window_sec:
+                    matched_live.append((delta, s))
+
+        lumas: List[float] = [
+            float(s["mean_luma"])
+            for _, s in matched_live
+            if isinstance(s.get("mean_luma"), (int, float))
+        ]
+        motions: List[float] = [
+            float(s["motion_energy"])
+            for _, s in matched_live
+            if isinstance(s.get("motion_energy"), (int, float))
+        ]
+
+        if matched_live and lumas:
+            nearest_delta, nearest_sample = min(
+                matched_live, key=lambda pair: abs(pair[0])
+            )
+            optical_window: Dict[str, Any] = {
+                "correlated": True,
+                "optical_status": STATUS_LIVE,
+                "backend": nearest_sample.get("backend"),
+                "window_sec": self.window_sec,
+                "sample_count": len(matched_live),
+                "nearest_sample_ts": nearest_sample.get("ts"),
+                "nearest_sample_delta_s": round(nearest_delta, 3),
+                "mean_luma": round(sum(lumas) / len(lumas), 4),
+                "min_luma": round(min(lumas), 4),
+                "max_luma": round(max(lumas), 4),
+                "mean_motion_energy": (
+                    round(sum(motions) / len(motions), 4) if motions else None
+                ),
+                "peak_motion_energy": (
+                    round(max(motions), 4) if motions else None
+                ),
+            }
+        else:
+            last_sample = self._samples[-1] if self._samples else None
+            optical_window = {
+                "correlated": False,
+                "optical_status": (
+                    last_sample.get("reason")
+                    if last_sample and last_sample.get("status") == STATUS_STANDBY
+                    else "STANDBY_NO_SAMPLES_IN_WINDOW"
+                ),
+                "backend": last_sample.get("backend") if last_sample else None,
+                "window_sec": self.window_sec,
+                "sample_count": 0,
+                "nearest_sample_ts": None,
+                "nearest_sample_delta_s": None,
+                "mean_luma": None,
+                "min_luma": None,
+                "max_luma": None,
+                "mean_motion_energy": None,
+                "peak_motion_energy": None,
+            }
+
+        return {
+            "record_type": "rf_optical_witness",
+            "recorded_ts": round(ts_now, 3),
+            "alert": {
+                "rule": alert.get("rule"),
+                "sev": alert.get("sev"),
+                "ts_raw": alert.get("ts"),
+                "ts_epoch": round(alert_ts, 3) if alert_ts is not None else None,
+                "key": alert.get("key"),
+                "data": alert.get("data"),
+                "msg": alert.get("msg"),
+                "fingerprint": alert.get("_fingerprint") or alert_fingerprint(alert),
+            },
+            "optical_window": optical_window,
+        }
+
+
+def correlate_batch(
+    alerts: Iterable[Dict[str, Any]],
+    correlator: OpticalWitnessCorrelator,
+    *,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    return [correlator.correlate_alert(a, now=now) for a in alerts]
