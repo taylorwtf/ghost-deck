@@ -29,11 +29,13 @@ def _extract_block(html, start_marker, end_marker):
 def _extract_drawer_sources():
     html = _read_index_html()
     field_err_src = _extract_block(html, "function _resolveEl(", "\n(function(){")
+    etag_src = _extract_block(html, "var _JSON_ETAGS={};", "\nvar M=null,")
     globals_line = _extract_block(html, "var WATCH={},", "\nvar INS=")
     fm_src = _extract_block(html, "function fm(){", "\nsetTimeout(function(){if(!document.hidden")
     drawer_src = _extract_block(html, "function openDrawer(", "\nvar PCMD=")
     return {
         "field_err": field_err_src,
+        "etag": etag_src,
         "globals": globals_line,
         "fm": fm_src,
         "drawer": drawer_src,
@@ -45,6 +47,7 @@ def _run_node_harness(scenario_js):
     combined_src = "\n".join(
         [
             sources["field_err"],
+            sources["etag"],
             sources["globals"],
             "var INS=null,M=null,VIEW='hud',_LAST_FETCH={};",
             sources["fm"],

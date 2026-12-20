@@ -2241,6 +2241,29 @@ def field_bundle():
             "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
             "watch": watch}
 
+def _insights_etag_view(bundle):
+    if not isinstance(bundle, dict):
+        return bundle
+    stable = {k: v for k, v in bundle.items() if k != "now"}
+    contacts = bundle.get("contacts")
+    if isinstance(contacts, dict):
+        stable["contacts"] = {
+            ck: (
+                {fk: fv for fk, fv in cv.items() if fk not in ("last_ago", "close_ago")}
+                if isinstance(cv, dict)
+                else cv
+            )
+            for ck, cv in contacts.items()
+        }
+    return stable
+
+
+def _field_etag_view(bundle):
+    if not isinstance(bundle, dict):
+        return bundle
+    return {k: v for k, v in bundle.items() if k not in ("t0", "t1")}
+
+
 class H(BaseHTTPRequestHandler):
     def _is_ha_authorized(self, authed_tok=None):
         if self._client_is_loopback():
@@ -2427,11 +2450,7 @@ class H(BaseHTTPRequestHandler):
                     if isinstance(data, list):
                         projected = project_map_states(data)
                         payload, etag = serialize_map_states(projected)
-                        inm = self.headers.get("If-None-Match")
-                        if _etag_matches(inm, etag):
-                            self._send(304, b"", ctype, extra_headers={"ETag": etag})
-                            return
-                        self._send(200, payload, "application/json", extra_headers={"ETag": etag})
+                        self._send_json_etag(payload, content_hash=etag)
                         return
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
@@ -2506,6 +2525,31 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_json_etag(self, data, content_hash=None, hash_data=None):
+        if isinstance(data, (bytes, bytearray)):
+            payload_bytes = bytes(data)
+        else:
+            payload_bytes = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if content_hash:
+            etag = (
+                content_hash
+                if (content_hash.startswith('"') and content_hash.endswith('"'))
+                else f'"{content_hash}"'
+            )
+        elif hash_data is not None:
+            hash_bytes = json.dumps(hash_data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            etag = f'"{hashlib.sha256(hash_bytes).hexdigest()}"'
+        else:
+            etag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+        extra = {
+            "ETag": etag,
+            "Cache-Control": "private, no-cache",
+        }
+        inm = self.headers.get("If-None-Match")
+        if _etag_matches(inm, etag):
+            self._send(304, b"", "application/json", extra_headers=extra)
+            return
+        self._send(200, payload_bytes, "application/json", extra_headers=extra)
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
@@ -2518,7 +2562,7 @@ class H(BaseHTTPRequestHandler):
         ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
+        if not rng and _etag_matches(self.headers.get('If-None-Match'), etag):
             self.send_response(304)
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
@@ -2785,8 +2829,8 @@ class H(BaseHTTPRequestHandler):
                 self._send(404, b"")
         elif path_only == "/api/stage2":
             try:
-                payload_bytes, _ = get_s2_snapshot()
-                self._send(200, payload_bytes)
+                payload_bytes, content_hash = get_s2_snapshot()
+                self._send_json_etag(payload_bytes, content_hash=content_hash)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -2838,13 +2882,15 @@ class H(BaseHTTPRequestHandler):
             self.hists_api()
         elif path_only == "/api/field":
             try:
-                self._send(200, json.dumps(field_bundle()))
+                data = field_bundle()
+                self._send_json_etag(data, hash_data=_field_etag_view(data))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
             try:
-                self._send(200, json.dumps(insights_bundle()))
+                data = insights_bundle()
+                self._send_json_etag(data, hash_data=_insights_etag_view(data))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -2852,7 +2898,7 @@ class H(BaseHTTPRequestHandler):
             self.meta_api()
         elif path_only.startswith("/api/hist"):
             try:
-                self._send(200, json.dumps(hist_bundle()))
+                self._send_json_etag(hist_bundle())
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -2907,7 +2953,7 @@ class H(BaseHTTPRequestHandler):
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
                 days.add(time.strftime("%Y%m%d", time.localtime(ts)))
             out["active_days_7d"] = len(days)
-        self._send(200, json.dumps(out))
+        self._send_json_etag(out)
 
     def hists_api(self, mins=40):
         import urllib.parse
@@ -2924,7 +2970,7 @@ class H(BaseHTTPRequestHandler):
             for k in keys:
                 out[k] = [[round(ts), v] for ts, v in c.execute(
                     "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
-        self._send(200, json.dumps(out))
+        self._send_json_etag(out)
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
@@ -2934,7 +2980,7 @@ class H(BaseHTTPRequestHandler):
                 occ[b] = nn
             pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
             hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
-        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+        self._send_json_etag({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n})
 
     def do_POST(self):
         if not self._check_origin_and_host():

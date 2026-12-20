@@ -26,7 +26,8 @@ def _extract_js_block(html, start_marker, end_marker):
 
 def _extract_blocks():
     html = _read_index_html()
-    tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+    etag_block = _extract_js_block(html, "var _JSON_ETAGS={};", "var M=null,")
+    tm_block = _extract_js_block(html, "var TM_HISTS=null", "var _renderCons=null")
     keydown_block = _extract_js_block(
         html,
         'document.addEventListener("keydown",function(ev){',
@@ -37,7 +38,7 @@ def _extract_blocks():
         "function runCmd(c){",
         "// ================= W6 SHIFT REPORT =================",
     )
-    return tm_block, keydown_block, runcmd_block
+    return etag_block, tm_block, keydown_block, runcmd_block
 
 
 def _run_node(script_body):
@@ -58,7 +59,7 @@ def _run_node(script_body):
 
 
 def _build_harness():
-    tm_block, keydown_block, runcmd_block = _extract_blocks()
+    etag_block, tm_block, keydown_block, runcmd_block = _extract_blocks()
     return f"""
 var NOW_MS = 1766000000000;
 Date.now = function() {{ return NOW_MS; }};
@@ -149,6 +150,7 @@ function activeIntervalCount() {{
   return Object.keys(activeIntervals).length;
 }}
 
+{etag_block}
 {tm_block}
 {keydown_block}
 {runcmd_block}
@@ -157,7 +159,7 @@ function activeIntervalCount() {{
 
 class TestTimeMachinePlayLive(unittest.TestCase):
     def test_es5_syntax_chrome56(self):
-        tm_block, _, _ = _extract_blocks()
+        _, tm_block, _, _ = _extract_blocks()
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),

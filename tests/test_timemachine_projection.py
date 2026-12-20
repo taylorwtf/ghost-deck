@@ -26,7 +26,7 @@ def _extract_js_block(html, start_marker, end_marker):
 
 def _extract_tm_and_timeline_snippets():
     html = _read_index_html()
-    tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+    tm_block = _extract_js_block(html, "var TM_HISTS=null", "var _renderCons=null")
     timeline_block = _extract_js_block(html, "function timeline(cons,alerts){", "function renderWifi()")
     fm_block = _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
     return tm_block, timeline_block, fm_block
@@ -48,6 +48,8 @@ def _run_node(script_body):
 
 
 def _build_harness_prefix():
+    html = _read_index_html()
+    etag_block = _extract_js_block(html, "var _JSON_ETAGS={};", "var M=null,")
     tm_block, timeline_block, fm_block = _extract_tm_and_timeline_snippets()
     return f"""
 var FIXED_NOW_MS = 1766000000000;
@@ -154,6 +156,7 @@ for (var si = 0; si < sampleContacts.length; si++) {{
   seen[sampleContacts[si].key] = sampleContacts[si].first;
 }}
 
+{etag_block}
 {tm_block}
 {timeline_block}
 {fm_block}
