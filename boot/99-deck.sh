@@ -18,6 +18,7 @@ LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
+PROC_FILESYSTEMS="${PROC_FILESYSTEMS:-/proc/filesystems}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
 LOOP_INTERVAL="${LOOP_INTERVAL:-20}"
@@ -38,6 +39,17 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+SYSFS_SRC="${SYSFS_SRC:-/sys}"
+SYSFS_DST="${SYSFS_DST:-}"
+PSTORE_CHROOT_DST="${PSTORE_CHROOT_DST:-}"
+DEBUGFS_DST="${DEBUGFS_DST:-}"
+TRACEFS_DST="${TRACEFS_DST:-}"
+CONFIGFS_DST="${CONFIGFS_DST:-}"
+DECK_MOUNT_DEBUGFS_RW="${DECK_MOUNT_DEBUGFS_RW:-0}"
+DECK_MOUNT_TRACEFS_RW="${DECK_MOUNT_TRACEFS_RW:-0}"
+DECK_MOUNT_CONFIGFS_RW="${DECK_MOUNT_CONFIGFS_RW:-0}"
+MODULES_SRC="${MODULES_SRC:-/lib/modules}"
+MODULES_DST="${MODULES_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -871,6 +883,113 @@ is_mounted() {
   return 1
 }
 
+# Check whether a virtual filesystem type is listed in /proc/filesystems.
+# Returns 0 if supported or if /proc/filesystems is unreadable (fail-open to mount_with_retry).
+is_fs_supported() {
+  _ifs_type="${1:-}"
+  _ifs_file="${2:-${PROC_FILESYSTEMS:-/proc/filesystems}}"
+  [ -n "$_ifs_type" ] || return 1
+  [ -r "$_ifs_file" ] || return 0
+
+  while IFS=' 	' read -r _ifs_col1 _ifs_col2 _ifs_rest || [ -n "${_ifs_col1:-}" ]; do
+    if [ "${_ifs_col1:-}" = "$_ifs_type" ] || [ "${_ifs_col2:-}" = "$_ifs_type" ]; then
+      return 0
+    fi
+    _ifs_col1=""
+    _ifs_col2=""
+  done < "$_ifs_file"
+  return 1
+}
+
+# Idempotent, symlink-safe read-only bind mount (optional/non-fatal).
+# Usage: mount_optional_bind_ro <label> <src> <dst>
+mount_optional_bind_ro() {
+  _mob_label="$1"
+  _mob_src="$2"
+  _mob_dst="$3"
+  _mob_parent=$(dirname "$_mob_dst")
+
+  if [ -L "$_mob_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mob_label source $_mob_src is a symlink"
+    return 0
+  fi
+  if [ -L "$_mob_parent" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mob_label parent $_mob_parent is a symlink"
+    return 0
+  fi
+  if [ -L "$_mob_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mob_label target $_mob_dst is a symlink"
+    return 0
+  fi
+  if [ ! -d "$_mob_src" ]; then
+    boot_log "[BOOT] WARN optional mount skipped: $_mob_label source $_mob_src does not exist"
+    return 0
+  fi
+  if is_mounted "$_mob_dst"; then
+    return 0
+  fi
+
+  if [ ! -d "$_mob_dst" ]; then
+    _mob_mkdir_err=$(mkdir -p "$_mob_dst" 2>&1)
+    _mob_mkdir_rc=$?
+    if [ "$_mob_mkdir_rc" -ne 0 ]; then
+      _mob_mkdir_err=$(printf '%s' "$_mob_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_mob_dst (rc=$_mob_mkdir_rc: ${_mob_mkdir_err:-no stderr})"
+      return 0
+    fi
+  fi
+
+  if mount_with_retry "$_mob_dst" optional -o bind,ro "$_mob_src" "$_mob_dst"; then
+    # Enforce read-only on Linux 3.18 / Toybox / BusyBox where single-step bind,ro may remain rw.
+    mount -o remount,ro,bind "$_mob_dst" 2>/dev/null || true
+  fi
+  return 0
+}
+
+# Idempotent, symlink-safe virtual kernel filesystem mount (optional/non-fatal).
+# Mounts read-only by default unless rw_opt_in is explicitly "1".
+# Usage: mount_optional_kernfs <label> <fstype> <dst> <rw_opt_in>
+mount_optional_kernfs() {
+  _mok_label="$1"
+  _mok_fstype="$2"
+  _mok_dst="$3"
+  _mok_rw="${4:-0}"
+  _mok_parent=$(dirname "$_mok_dst")
+
+  if [ -L "$_mok_parent" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mok_label parent $_mok_parent is a symlink"
+    return 0
+  fi
+  if [ -L "$_mok_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mok_label target $_mok_dst is a symlink"
+    return 0
+  fi
+  if is_mounted "$_mok_dst"; then
+    return 0
+  fi
+  if ! is_fs_supported "$_mok_fstype"; then
+    boot_log "[BOOT] WARN optional mount skipped: $_mok_label filesystem $_mok_fstype not supported by kernel"
+    return 0
+  fi
+
+  if [ ! -d "$_mok_dst" ]; then
+    _mok_mkdir_err=$(mkdir -p "$_mok_dst" 2>&1)
+    _mok_mkdir_rc=$?
+    if [ "$_mok_mkdir_rc" -ne 0 ]; then
+      _mok_mkdir_err=$(printf '%s' "$_mok_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $_mok_dst (rc=$_mok_mkdir_rc: ${_mok_mkdir_err:-no stderr})"
+      return 0
+    fi
+  fi
+
+  _mok_opts="ro"
+  if [ "$_mok_rw" = "1" ]; then
+    _mok_opts="rw"
+  fi
+  mount_with_retry "$_mok_dst" optional -t "$_mok_fstype" -o "$_mok_opts" "$_mok_fstype" "$_mok_dst" || true
+  return 0
+}
+
 # Mount with bounded exponential backoff, stderr capture, boot_log diagnostics,
 # and post-mount /proc/mounts verification.
 # Usage: mount_with_retry <target> <required|optional> <mount-args...>
@@ -1050,17 +1169,54 @@ prep() {
     mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
   fi
 
-  # 8. Battery sysfs bind (optional; deck_supervisor.py reads capacity for load shedding)
+  # 8. /sys read-only bind mount (optional; exposes USB, block, module, and power sysfs interfaces)
+  _sys_src="${SYSFS_SRC:-/sys}"
+  _sys_dst="${SYSFS_DST:-$CH/sys}"
+  mount_optional_bind_ro "sysfs" "$_sys_src" "$_sys_dst"
+
+  # 9. /sys/fs/pstore read-only bind mount (optional; only when host pstore is mounted)
+  _pstore_src="${PSTORE_DIR:-/sys/fs/pstore}"
+  _pstore_dst="${PSTORE_CHROOT_DST:-$CH/sys/fs/pstore}"
+  if [ -L "$_pstore_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: pstore source $_pstore_src is a symlink"
+  elif [ -L "$_pstore_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: pstore target $_pstore_dst is a symlink"
+  elif ! is_mounted "$_pstore_src"; then
+    boot_log "[BOOT] WARN optional mount skipped: host pstore $_pstore_src is not mounted"
+  else
+    mount_optional_bind_ro "pstore" "$_pstore_src" "$_pstore_dst"
+  fi
+
+  # 10. debugfs, tracefs, and configfs mounts (optional; read-only by default unless explicitly opted in)
+  _debugfs_dst="${DEBUGFS_DST:-$CH/sys/kernel/debug}"
+  _tracefs_dst="${TRACEFS_DST:-$CH/sys/kernel/tracing}"
+  _configfs_dst="${CONFIGFS_DST:-$CH/sys/kernel/config}"
+  mount_optional_kernfs "debugfs" "debugfs" "$_debugfs_dst" "${DECK_MOUNT_DEBUGFS_RW:-0}"
+  mount_optional_kernfs "tracefs" "tracefs" "$_tracefs_dst" "${DECK_MOUNT_TRACEFS_RW:-0}"
+  mount_optional_kernfs "configfs" "configfs" "$_configfs_dst" "${DECK_MOUNT_CONFIGFS_RW:-0}"
+
+  # 11. /lib/modules read-only bind mount (optional; when present on host)
+  _mod_src="${MODULES_SRC:-/lib/modules}"
+  _mod_dst="${MODULES_DST:-$CH/lib/modules}"
+  mount_optional_bind_ro "kernel modules" "$_mod_src" "$_mod_dst"
+
+  # 12. Battery sysfs bind (optional; deck_supervisor.py reads capacity for load shedding)
   _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
   _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-  if [ -L "$_bat_dst" ]; then
+  if [ -L "$_bat_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: battery sysfs source $_bat_src is a symlink"
+  elif [ -L "$_bat_dst" ]; then
     boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
   elif ! is_mounted "$_bat_dst"; then
-    _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    if [ ! -d "$_bat_dst" ]; then
+      _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      fi
     else
       mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
     fi

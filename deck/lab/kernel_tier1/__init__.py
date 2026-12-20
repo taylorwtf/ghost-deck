@@ -61,7 +61,20 @@ DEFAULT_HISTORY_PATH = lab_runtime_path(LAB_MODULE_NAME, "audit_history.jsonl")
 DEFAULT_PROC_CONFIG_GZ = "/proc/config.gz"
 DEFAULT_PROC_MODULES = "/proc/modules"
 DEFAULT_PROC_VERSION = "/proc/version"
+DEFAULT_PROC_MOUNTS = "/proc/mounts"
 DEFAULT_PSTORE_DIR = "/sys/fs/pstore"
+DEFAULT_PSTORE_ARCHIVE_DIR = "/root/deck/logs/pstore"
+DEFAULT_PIL_STATUS_FILE = "/data/adb/a506_zap/pil_status"
+DEFAULT_BCB_MISC_PATH = "/dev/block/bootdevice/by-name/misc"
+DEFAULT_PROC_ROOT = "/proc"
+DEFAULT_DEV_DIAG_PATH = "/dev/diag"
+DEFAULT_DECK_HTTP_HOST = "127.0.0.1"
+DEFAULT_DECK_HTTP_PORT = 8400
+DEFAULT_TRACEFS_DIR = "/sys/kernel/tracing"
+DEFAULT_DEBUGFS_TRACING_DIR = "/sys/kernel/debug/tracing"
+DEFAULT_CONFIGFS_DIR = "/sys/kernel/config"
+DEFAULT_SYS_MODULE_NF_TABLES = "/sys/module/nf_tables"
+DEFAULT_PROC_NET_NETFILTER = "/proc/net/netfilter"
 
 # Standardized ZERO-MOCK lab states
 STATE_PASS = "PASS"
@@ -71,6 +84,7 @@ REASON_OPT_IN_DISABLED = "STANDBY_OPT_IN_DISABLED"
 REASON_CONFIG_GZ_MISSING = "STANDBY_CONFIG_GZ_MISSING"
 REASON_PROC_MODULES_MISSING = "STANDBY_PROC_MODULES_MISSING"
 REASON_UNSAFE_SYMLINK = "STANDBY_UNSAFE_SYMLINK"
+REASON_PSTORE_UNMOUNTED = "PSTORE_UNMOUNTED"
 
 # Six zero-risk Tier-1 Kconfig feature groups and their required flags
 TIER1_FEATURE_GROUPS = {

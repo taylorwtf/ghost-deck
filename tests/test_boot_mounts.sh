@@ -1840,5 +1840,186 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
+# ==============================================================================
+# 15. boot/99-deck.sh chroot kernel mounts (/sys, pstore, debugfs, tracefs, configfs, /lib/modules)
+# ==============================================================================
+# 15a. All kernel mounts succeed read-only by default and are idempotent on 2nd prep()
+setup_case "kernel_mounts_ro_and_idempotent"
+K_SYS_SRC="$CASE_DIR/host_sys"
+K_PSTORE_SRC="$CASE_DIR/host_pstore"
+K_MOD_SRC="$CASE_DIR/host_modules"
+K_FS_LIST="$CASE_DIR/proc_filesystems"
+mkdir -p "$K_SYS_SRC" "$K_PSTORE_SRC" "$K_MOD_SRC"
+cat > "$K_FS_LIST" <<'EOF'
+nodev	sysfs
+nodev	pstore
+nodev	debugfs
+nodev	tracefs
+nodev	configfs
+EOF
+printf 'pstore %s pstore ro,relatime 0 0\n' "$K_PSTORE_SRC" > "$PROC_MOUNTS"
+
+PROC_FILESYSTEMS="$K_FS_LIST"
+SYSFS_SRC="$K_SYS_SRC"
+SYSFS_DST="$CH/sys"
+PSTORE_DIR="$K_PSTORE_SRC"
+PSTORE_CHROOT_DST="$CH/sys/fs/pstore"
+DEBUGFS_DST="$CH/sys/kernel/debug"
+TRACEFS_DST="$CH/sys/kernel/tracing"
+CONFIGFS_DST="$CH/sys/kernel/config"
+DECK_MOUNT_DEBUGFS_RW=0
+DECK_MOUNT_TRACEFS_RW=0
+DECK_MOUNT_CONFIGFS_RW=0
+MODULES_SRC="$K_MOD_SRC"
+MODULES_DST="$CH/lib/modules"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$*" in
+  *remount*) exit 0 ;;
+esac
+printf 'mock %s mock ro 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() mounts all kernel interfaces read-only"
+else
+  fail "prep() mounts all kernel interfaces read-only" "returned non-zero: $MOUNT_ERR"
+fi
+
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() bind-mounts /sys read-only" "-o bind,ro $K_SYS_SRC $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() remounts /sys read-only" "-o remount,ro,bind $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts /sys/fs/pstore read-only" "-o bind,ro $K_PSTORE_SRC $CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts debugfs read-only by default" "-t debugfs -o ro debugfs $CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts tracefs read-only by default" "-t tracefs -o ro tracefs $CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts configfs read-only by default" "-t configfs -o ro configfs $CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts /lib/modules read-only" "-o bind,ro $K_MOD_SRC $CH/lib/modules" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "second prep() with all kernel mounts is idempotent"
+else
+  fail "second prep() with all kernel mounts is idempotent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with kernel mounts invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+# 15b. Explicit RW opt-in mounts debugfs/tracefs/configfs read-write
+setup_case "kernel_mounts_rw_opt_in"
+K_FS_LIST="$CASE_DIR/proc_filesystems"
+cat > "$K_FS_LIST" <<'EOF'
+nodev	debugfs
+nodev	tracefs
+nodev	configfs
+EOF
+PROC_FILESYSTEMS="$K_FS_LIST"
+SYSFS_SRC="$CASE_DIR/missing_sys"
+PSTORE_DIR="$CASE_DIR/missing_pstore"
+MODULES_SRC="$CASE_DIR/missing_modules"
+DEBUGFS_DST="$CH/sys/kernel/debug"
+TRACEFS_DST="$CH/sys/kernel/tracing"
+CONFIGFS_DST="$CH/sys/kernel/config"
+DECK_MOUNT_DEBUGFS_RW=1
+DECK_MOUNT_TRACEFS_RW=1
+DECK_MOUNT_CONFIGFS_RW=1
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds with explicit RW opt-in and missing optional host dirs"
+else
+  fail "prep() succeeds with explicit RW opt-in and missing optional host dirs" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() mounts debugfs rw when DECK_MOUNT_DEBUGFS_RW=1" "-t debugfs -o rw debugfs $CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts tracefs rw when DECK_MOUNT_TRACEFS_RW=1" "-t tracefs -o rw tracefs $CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts configfs rw when DECK_MOUNT_CONFIGFS_RW=1" "-t configfs -o rw configfs $CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips /sys/fs/pstore when host pstore is unmounted" "$CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips /lib/modules when host dir is absent" "$CH/lib/modules" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs warning for unmounted host pstore" "host pstore" "$LOG_CONTENT"
+assert_contains "prep() logs warning for missing host /lib/modules" "kernel modules source" "$LOG_CONTENT"
+teardown_case
+
+# 15c. Symlink sources/targets are refused with logged warnings and 0 mounts for them
+setup_case "kernel_mounts_symlink_refused"
+K_REAL="$CASE_DIR/real_dir"
+K_SYM_SYS="$CASE_DIR/sym_sys"
+K_SYM_MOD="$CASE_DIR/sym_mod"
+K_FS_LIST="$CASE_DIR/proc_filesystems"
+mkdir -p "$K_REAL" "$CH/sys/kernel"
+ln -s "$K_REAL" "$K_SYM_SYS"
+ln -s "$K_REAL" "$K_SYM_MOD"
+ln -s "$K_REAL" "$CH/sys/kernel/debug"
+ln -s "$K_REAL" "$CH/sys/kernel/config"
+cat > "$K_FS_LIST" <<'EOF'
+nodev	debugfs
+nodev	configfs
+EOF
+PROC_FILESYSTEMS="$K_FS_LIST"
+SYSFS_SRC="$K_SYM_SYS"
+SYSFS_DST="$CH/sys"
+PSTORE_DIR="$CASE_DIR/unmounted_pstore"
+DEBUGFS_DST="$CH/sys/kernel/debug"
+TRACEFS_DST="$CH/sys/kernel/tracing"
+CONFIGFS_DST="$CH/sys/kernel/config"
+DECK_MOUNT_DEBUGFS_RW=0
+DECK_MOUNT_TRACEFS_RW=0
+DECK_MOUNT_CONFIGFS_RW=0
+MODULES_SRC="$K_SYM_MOD"
+MODULES_DST="$CH/lib/modules"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock ro 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when symlinked kernel mount paths are refused"
+else
+  fail "prep() stays healthy when symlinked kernel mount paths are refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() refuses symlinked /sys source" "$K_SYM_SYS" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() refuses symlinked /lib/modules source" "$CH/lib/modules" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() refuses symlinked debugfs target" "$CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() refuses symlinked configfs target" "$CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips unsupported tracefs not in /proc/filesystems" "$CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs symlink refusal for sysfs" "sysfs source" "$LOG_CONTENT"
+assert_contains "prep() logs symlink refusal for debugfs" "debugfs target" "$LOG_CONTENT"
+assert_contains "prep() logs skip for unsupported tracefs" "tracefs filesystem tracefs not supported" "$LOG_CONTENT"
+
+# Reset overrides to defaults
+PROC_FILESYSTEMS="/proc/filesystems"
+SYSFS_SRC="/sys"
+SYSFS_DST=""
+PSTORE_DIR="/sys/fs/pstore"
+PSTORE_CHROOT_DST=""
+DEBUGFS_DST=""
+TRACEFS_DST=""
+CONFIGFS_DST=""
+DECK_MOUNT_DEBUGFS_RW=0
+DECK_MOUNT_TRACEFS_RW=0
+DECK_MOUNT_CONFIGFS_RW=0
+MODULES_SRC="/lib/modules"
+MODULES_DST=""
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
