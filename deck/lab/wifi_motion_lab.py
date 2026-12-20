@@ -97,6 +97,7 @@ DEFAULT_SCAN_INTERVAL_S = 5.0
 DEFAULT_AMBIENT_TOP_K = 5
 DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
+DEFAULT_MAX_BSSID_METRICS = 16
 MIN_AMBIENT_BSSIDS = 2
 
 MIN_VALID_RSSI_DBM = -120.0
@@ -570,6 +571,7 @@ class DetectorConfig:
     ambient_top_k: int = DEFAULT_AMBIENT_TOP_K
     ambient_warmup_samples: int = DEFAULT_AMBIENT_WARMUP_SAMPLES
     ambient_short_window_s: float = DEFAULT_AMBIENT_SHORT_WINDOW_S
+    max_bssid_metrics: int = DEFAULT_MAX_BSSID_METRICS
 
 
 class MotionDetector:
@@ -661,6 +663,7 @@ class MotionDetector:
                 "short_window_samples": 0,
                 "warmup_complete": False,
                 "reconnect_count": self._reconnect_count,
+                "per_bssid_metrics": [],
             }
 
         # Between bounded scan intervals, hold prior ambient classification without duplicating samples
@@ -714,6 +717,8 @@ class MotionDetector:
 
         per_bssid_vars: List[float] = []
         per_bssid_abs_z: List[float] = []
+        per_bssid_metrics: List[Dict[str, Any]] = []
+        max_metrics = max(1, int(self.cfg.max_bssid_metrics))
         total_full_samples = 0
         total_short_samples = 0
 
@@ -728,6 +733,15 @@ class MotionDetector:
             total_full_samples += len(full_vals)
             total_short_samples += len(short_vals)
             if len(short_vals) < min_samples:
+                if len(per_bssid_metrics) < max_metrics:
+                    per_bssid_metrics.append(
+                        {
+                            "bssid": bssid,
+                            "rssi_dbm": round(rssi, 3),
+                            "variance": None,
+                            "z_score": None,
+                        }
+                    )
                 continue
 
             s_mean = sum(short_vals) / len(short_vals)
@@ -741,6 +755,15 @@ class MotionDetector:
             z_val = (rssi - ref_ewma) / b_std
             per_bssid_vars.append(s_var)
             per_bssid_abs_z.append(abs(z_val))
+            if len(per_bssid_metrics) < max_metrics:
+                per_bssid_metrics.append(
+                    {
+                        "bssid": bssid,
+                        "rssi_dbm": round(rssi, 3),
+                        "variance": round(s_var, 4),
+                        "z_score": round(z_val, 4),
+                    }
+                )
 
         strongest = top_k[0]
         strongest_rssi = strongest["rssi_dbm"]
@@ -769,6 +792,7 @@ class MotionDetector:
                 "short_window_samples": total_short_samples,
                 "warmup_complete": False,
                 "reconnect_count": self._reconnect_count,
+                "per_bssid_metrics": per_bssid_metrics,
             }
             self._last_ambient_result = dict(out)
             return out
@@ -819,6 +843,7 @@ class MotionDetector:
             "short_window_samples": total_short_samples,
             "warmup_complete": True,
             "reconnect_count": self._reconnect_count,
+            "per_bssid_metrics": per_bssid_metrics,
         }
         self._last_ambient_result = dict(out)
         return out
@@ -867,6 +892,7 @@ class MotionDetector:
                 "short_window_samples": 0,
                 "warmup_complete": False,
                 "reconnect_count": self._reconnect_count,
+                "per_bssid_metrics": [],
             }
 
         # Switching from unassociated scan back to associated link resets windows
@@ -936,6 +962,16 @@ class MotionDetector:
         if not warmup_complete:
             self._state = "STANDBY"
             self._reason = "AP_ROAM_WARMUP" if self._in_roam_warmup else "WARMUP"
+            warmup_bssid_metrics: List[Dict[str, Any]] = []
+            if bssid is not None:
+                warmup_bssid_metrics.append(
+                    {
+                        "bssid": bssid,
+                        "rssi_dbm": round(rssi, 3),
+                        "variance": None,
+                        "z_score": None,
+                    }
+                )
             out: Dict[str, Any] = {
                 "state": self._state,
                 "prev_state": prev_state,
@@ -962,6 +998,7 @@ class MotionDetector:
                 "short_window_samples": len(short_vals),
                 "warmup_complete": False,
                 "reconnect_count": self._reconnect_count,
+                "per_bssid_metrics": warmup_bssid_metrics,
             }
             for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
                 if extra in reading:
@@ -1001,6 +1038,17 @@ class MotionDetector:
             self._state = "STILL"
             self._reason = "OK"
 
+        assoc_bssid_metrics: List[Dict[str, Any]] = []
+        if bssid is not None:
+            assoc_bssid_metrics.append(
+                {
+                    "bssid": bssid,
+                    "rssi_dbm": round(rssi, 3),
+                    "variance": round(short_var, 4),
+                    "z_score": round(z_score, 4),
+                }
+            )
+
         out = {
             "state": self._state,
             "prev_state": prev_state,
@@ -1023,6 +1071,7 @@ class MotionDetector:
             "short_window_samples": len(short_vals),
             "warmup_complete": True,
             "reconnect_count": self._reconnect_count,
+            "per_bssid_metrics": assoc_bssid_metrics,
         }
         for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
             if extra in reading:
@@ -1065,6 +1114,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "variance": None,
             "std_dbm": None,
             "z_score": None,
+            "per_bssid_metrics": [],
             "state_path": state_path,
         }
     try:
@@ -1088,6 +1138,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "variance": None,
             "std_dbm": None,
             "z_score": None,
+            "per_bssid_metrics": [],
             "state_path": state_path,
         }
 
@@ -1157,6 +1208,7 @@ def build_summary(
         "variance": state.get("variance"),
         "std_dbm": state.get("std_dbm"),
         "z_score": state.get("z_score"),
+        "per_bssid_metrics": state.get("per_bssid_metrics", []),
         "window_samples": state.get("window_samples"),
         "short_window_samples": state.get("short_window_samples"),
         "warmup_complete": state.get("warmup_complete"),
@@ -1278,6 +1330,7 @@ class WifiMotionLabDaemon:
             "variance": res["variance"],
             "std_dbm": res["std_dbm"],
             "z_score": res["z_score"],
+            "per_bssid_metrics": list(res.get("per_bssid_metrics", []))[: self.detector.cfg.max_bssid_metrics],
             "window_samples": res["window_samples"],
             "short_window_samples": res["short_window_samples"],
             "warmup_complete": res["warmup_complete"],
