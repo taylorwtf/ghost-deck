@@ -2,28 +2,27 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
+import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+try:
+    from deck.lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    from lab.wifi_sockets import (
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        resolve_wpa_socket,
+    )
 
-SOCK = "/data/misc/wifi/sockets/wlan0"
+SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
-
-def ensure_socks_mount():
-    # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        src = b"/data/vendor/wifi/wpa/sockets"
-        dst = b"/data/local/linux/data/misc/wifi/sockets"
-        os.makedirs("/data/local/linux/data/misc/wifi/sockets", exist_ok=True)
-        libc.mount(src, dst, None, 4096, None)  # EBUSY/EEXIST fine
-    except Exception:
-        pass
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -79,15 +78,18 @@ def load_oui():
     return m
 
 def wpa(cmd):
+    resolved_sock = resolve_wpa_socket(candidates=SOCK_CANDIDATES)
+    if not resolved_sock:
+        return "ERR no wpa socket"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = "/data/misc/wifi/sockets/wpc_%d" % os.getpid()
+    tmp = os.path.join(os.path.dirname(resolved_sock), "wpc_%d" % os.getpid())
     try:
         try: os.unlink(tmp)
         except OSError: pass
         s.bind(tmp)
         os.chmod(tmp, 0o666)
-        s.connect(SOCK)
+        s.connect(resolved_sock)
         s.sendall(cmd.encode())
         s.settimeout(4)
         out = []
@@ -512,14 +514,11 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
         t0 = time.time()
         try:
-            if not os.path.exists(SOCK):
-                ensure_socks_mount()
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
             usb_poll(db, st)

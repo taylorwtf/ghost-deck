@@ -249,7 +249,6 @@ class TestRfCollectorRetention(unittest.TestCase):
         with mock.patch.object(rf_collector, "OUT", out_path), \
              mock.patch.object(rf_collector, "db_init", return_value=self.db), \
              mock.patch.object(rf_collector, "load_oui", return_value={}), \
-             mock.patch.object(rf_collector, "ensure_socks_mount"), \
              mock.patch.object(rf_collector, "wpa", return_value="OK"), \
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "usb_poll"), \
