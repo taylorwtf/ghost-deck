@@ -117,6 +117,44 @@ def _install_api_stubs(page):
         }
     }
 
+    now_s = int(time.time())
+    hists_data = {
+        "w:aa:bb:cc:dd:ee:01": [[now_s - 600 * (16 - i), -48 - (i % 3)] for i in range(16)],
+        "w:aa:bb:cc:dd:ee:02": [[now_s - 600 * (16 - i), -56 - (i % 2)] for i in range(16)],
+    }
+    heat_data = {
+        "t0": now_s - 21600,
+        "ts": now_s,
+        "bucket": 300,
+        "chans": [1, 6, 11, 36],
+        "grid": {
+            "1": [1, 2, 0, 3, 2],
+            "6": [4, 5, 3, 4, 6],
+            "11": [1, 0, 2, 1, 1],
+            "36": [2, 3, 2, 1, 2],
+        },
+    }
+    lte_truth_data = {
+        "sim": "ABSENT",
+        "hours": 24,
+        "bucket_count": 144,
+        "window_start": now_s - 86400,
+        "window_end": now_s,
+        "mib": {"dl_bw": "10MHz", "phich": "normal"},
+        "mib_ts": now_s - 30,
+        "cells": [
+            {
+                "pci": 101,
+                "earfcn": 5110,
+                "n": 42,
+                "active_buckets": 24,
+                "first": now_s - 7200,
+                "last": now_s - 10,
+                "bucket_runs": [[110, 134]],
+            }
+        ],
+    }
+
     def handle_route(route):
         url = route.request.url
         if "/api/field_prov" in url:
@@ -130,7 +168,11 @@ def _install_api_stubs(page):
         elif "/api/insights" in url:
             body = json.dumps(ins_data)
         elif "/api/hists" in url:
-            body = json.dumps({"wifi:aa:bb:cc:dd:ee:01": [[int(time.time()) - 60, -48]]})
+            body = json.dumps(hists_data)
+        elif "/api/heat" in url:
+            body = json.dumps(heat_data)
+        elif "/api/lte_truth" in url:
+            body = json.dumps(lte_truth_data)
         elif "/api/contact" in url:
             body = json.dumps(
                 {
@@ -168,6 +210,7 @@ class TestStaticConstraints(unittest.TestCase):
         self.assertNotIn("ResizeObserver", html)
         self.assertIn('<canvas id="field" width="1864" height="1010"></canvas>', html)
         self.assertIn("function syncBootLayout()", html)
+        self.assertIn("function sizeCanvasToDisplay(canvas,maxDpr)", html)
         self.assertIn("orientationchange", html)
 
 
@@ -194,8 +237,11 @@ class TestResponsiveBootAndField(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_page(self, width, height):
-        ctx = self.browser.new_context(viewport={"width": width, "height": height})
+    def _open_page(self, width, height, device_scale_factor=1):
+        ctx = self.browser.new_context(
+            viewport={"width": width, "height": height},
+            device_scale_factor=device_scale_factor,
+        )
         page = ctx.new_page()
         _install_api_stubs(page)
         page.goto(self.base_url, wait_until="domcontentloaded")
@@ -446,6 +492,200 @@ class TestResponsiveBootAndField(unittest.TestCase):
             self.assertLessEqual(m["fcBot"], m["vfBot"] + 1.0)
         finally:
             ctx.close()
+
+    def test_all_14_canvases_scale_to_display_and_capped_dpr(self):
+        cases = [
+            (1280, 800, 2, 2),
+            (390, 844, 2, 2),
+            (390, 844, 3, 2),
+        ]
+        view_sequence = [
+            ("hud", ("hudScopeC", "tlc", "opCanvas", "spk")),
+            ("wifi", ("heatC",)),
+            ("lte", ("phyBig", "lteC")),
+            ("fx", ("wf", "heat")),
+            ("field", ("field",)),
+            ("graph", ("graphC", "sigC")),
+        ]
+        for vw, vh, dpr, expected_dpr in cases:
+            with self.subTest(viewport=f"{vw}x{vh}", dpr=dpr):
+                ctx, page = self._open_page(vw, vh, device_scale_factor=dpr)
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                try:
+                    # 1. Measure #bootCanvas while splash is active
+                    boot_m = page.evaluate(
+                        """() => {
+                        var cv = document.getElementById('bootCanvas');
+                        return {
+                            bw: cv.width, bh: cv.height,
+                            cw: cv.clientWidth, ch: cv.clientHeight
+                        };
+                    }"""
+                    )
+                    self.assertGreater(boot_m["cw"], 0)
+                    self.assertGreater(boot_m["ch"], 0)
+                    self.assertAlmostEqual(
+                        boot_m["bw"], round(boot_m["cw"] * expected_dpr), delta=1
+                    )
+                    self.assertAlmostEqual(
+                        boot_m["bh"], round(boot_m["ch"] * expected_dpr), delta=1
+                    )
+
+                    # Dismiss boot splash
+                    page.locator("#enterB").click()
+                    page.wait_for_timeout(520)
+
+                    measured = {"bootCanvas": boot_m}
+
+                    # 2. Measure every canvas across all views
+                    for view_name, canvas_ids in view_sequence:
+                        page.evaluate(f"setView('{view_name}');")
+                        page.wait_for_timeout(220)
+                        res = page.evaluate(
+                            """(ids) => {
+                            var out = {};
+                            for (var i = 0; i < ids.length; i++) {
+                                var id = ids[i];
+                                var c = document.getElementById(id);
+                                var x = c.getContext('2d');
+                                var tr = x && x.getTransform ? x.getTransform() : {a: 1, d: 1};
+                                var fontPx = 0;
+                                var fm = String(x.font || '').match(/(\\d+(?:\\.\\d+)?)px/);
+                                if (fm) fontPx = parseFloat(fm[1]);
+                                out[id] = {
+                                    bw: c.width, bh: c.height,
+                                    cw: c.clientWidth, ch: c.clientHeight,
+                                    tx: tr.a, ty: tr.d,
+                                    fontPx: fontPx
+                                };
+                            }
+                            return out;
+                        }""",
+                            list(canvas_ids),
+                        )
+                        for cid, m in res.items():
+                            measured[cid] = m
+                            self.assertGreater(m["cw"], 0, f"{cid} clientWidth == 0")
+                            self.assertGreater(m["ch"], 0, f"{cid} clientHeight == 0")
+                            self.assertAlmostEqual(
+                                m["bw"],
+                                round(m["cw"] * expected_dpr),
+                                delta=1,
+                                msg=f"{cid} width mismatch at {vw}x{vh} dpr={dpr}: {m}",
+                            )
+                            self.assertAlmostEqual(
+                                m["bh"],
+                                round(m["ch"] * expected_dpr),
+                                delta=1,
+                                msg=f"{cid} height mismatch at {vw}x{vh} dpr={dpr}: {m}",
+                            )
+                            self.assertAlmostEqual(
+                                m["tx"],
+                                expected_dpr,
+                                delta=0.05,
+                                msg=f"{cid} transform scaleX mismatch: {m}",
+                            )
+                            # Effective CSS font size = fontPx * (cw * tx / bw) === fontPx
+                            if m["fontPx"] > 0:
+                                css_font_px = m["fontPx"] * (m["cw"] * m["tx"] / m["bw"])
+                                self.assertGreaterEqual(
+                                    css_font_px,
+                                    7.5,
+                                    f"{cid} CSS label font shrunk below readable size: {css_font_px}",
+                                )
+
+                    # 3. Open contact drawer and verify #dwC
+                    page.evaluate("openDrawer('w:aa:bb:cc:dd:ee:01');")
+                    page.wait_for_timeout(220)
+                    dw_m = page.evaluate(
+                        """() => {
+                        var c = document.getElementById('dwC');
+                        var x = c.getContext('2d');
+                        var tr = x && x.getTransform ? x.getTransform() : {a: 1, d: 1};
+                        return {
+                            bw: c.width, bh: c.height,
+                            cw: c.clientWidth, ch: c.clientHeight,
+                            tx: tr.a, ty: tr.d
+                        };
+                    }"""
+                    )
+                    measured["dwC"] = dw_m
+                    self.assertGreater(dw_m["cw"], 0)
+                    self.assertGreater(dw_m["ch"], 0)
+                    self.assertAlmostEqual(
+                        dw_m["bw"], round(dw_m["cw"] * expected_dpr), delta=1
+                    )
+                    self.assertAlmostEqual(
+                        dw_m["bh"], round(dw_m["ch"] * expected_dpr), delta=1
+                    )
+                    self.assertAlmostEqual(dw_m["tx"], expected_dpr, delta=0.05)
+
+                    # Confirm all 14 DOM canvases were verified
+                    self.assertEqual(len(measured), 14)
+
+                    # 4. Verify pointer hit testing at 2x DPR on #field, #graphC, and #hudScopeC
+                    if dpr == 2 and vw == 1280:
+                        page.evaluate("closeDrawer(); setView('field');")
+                        page.wait_for_timeout(250)
+                        f_pt = page.evaluate(
+                            """() => {
+                            var fc = document.getElementById('field');
+                            var r = fc.getBoundingClientRect();
+                            return {
+                                x: r.left + (fX(2437) / FW) * r.width,
+                                y: r.top + (fY(F.mins - 10) / FH) * r.height
+                            };
+                        }"""
+                        )
+                        page.mouse.click(f_pt["x"], f_pt["y"])
+                        page.wait_for_timeout(200)
+                        self.assertEqual(
+                            page.evaluate("document.getElementById('drawer').style.display"),
+                            "block",
+                            "Clicking #field emitter at 2x DPR did not open drawer",
+                        )
+
+                        page.evaluate("closeDrawer(); setView('graph');")
+                        page.wait_for_timeout(220)
+                        g_pt = page.evaluate(
+                            """() => {
+                            var gc = document.getElementById('graphC');
+                            var r = gc.getBoundingClientRect();
+                            var n = GN && GN.nodes && GN.nodes[0];
+                            return n ? {x: r.left + n.x, y: r.top + n.y} : null;
+                        }"""
+                        )
+                        self.assertIsNotNone(g_pt, "Expected at least one graph node")
+                        page.mouse.click(g_pt["x"], g_pt["y"])
+                        page.wait_for_timeout(200)
+                        self.assertEqual(
+                            page.evaluate("document.getElementById('drawer').style.display"),
+                            "block",
+                            "Clicking #graphC node at 2x DPR did not open drawer",
+                        )
+
+                        page.evaluate("closeDrawer(); setView('hud');")
+                        page.wait_for_timeout(220)
+                        h_pt = page.evaluate(
+                            """() => {
+                            var sc = document.getElementById('hudScopeC');
+                            var r = sc.getBoundingClientRect();
+                            var pk = HUD_PEAKS && HUD_PEAKS[0];
+                            return pk ? {x: r.left + pk.x, y: r.top + r.height * 0.5} : null;
+                        }"""
+                        )
+                        self.assertIsNotNone(h_pt, "Expected at least one HUD peak")
+                        page.mouse.move(h_pt["x"], h_pt["y"])
+                        page.wait_for_timeout(80)
+                        self.assertIsNotNone(
+                            page.evaluate("HUD_HOVER"),
+                            "Hovering #hudScopeC peak at 2x DPR did not set HUD_HOVER",
+                        )
+
+                    self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":
