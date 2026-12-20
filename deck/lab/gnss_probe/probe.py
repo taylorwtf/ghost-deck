@@ -39,8 +39,10 @@ from deck.lab.gnss_probe import (
     RSS_BUDGET_MB,
     SERIAL_DRIVER_NAMES,
     STATE_STANDBY_LOCK_CONTENTION,
+    STATE_STANDBY_NO_QMI_LOC,
     STATE_STANDBY_NO_USB_SERIAL,
     STATE_STANDBY_OPT_IN_DISABLED,
+    STATE_STANDBY_QMI_LOC_PERM_DENIED,
     STATE_STANDBY_USB_PERM_DENIED,
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
 )
@@ -61,6 +63,12 @@ from deck.lab.gnss_probe.nmea_capture import (
     SelfHealingGnssCapture,
     build_status_snapshot,
 )
+from deck.lab.gnss_probe.qmi_loc_capture import (
+    SelfHealingQmiLocCapture,
+    discover_qmi_loc_endpoint,
+)
+
+SOURCE_CHOICES: Tuple[str, ...] = ("auto", "usb", "qmi-loc")
 
 
 def scan_serial_devices(
@@ -287,10 +295,15 @@ def run_probe(
     baud: int = 9600,
     capture_seconds: Optional[float] = 0.0,
     preflight_only: bool = False,
+    source: str = "auto",
     access_fn: Callable[[str, int], bool] = os.access,
     reader_factory: Optional[Callable[[str, int], Any]] = None,
+    qmi_transport_factory: Optional[Callable[[str, bool], Any]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute the gated dual-path GNSS lab probe and return ``(exit_code, report)``."""
+    if source not in SOURCE_CHOICES:
+        raise ValueError(f"Unsupported source {source!r}; expected one of {SOURCE_CHOICES}")
+
     out_path = Path(out_dir)
     status_path = out_path / DEFAULT_STATUS_PATH.name
     probe_report_path = out_path / DEFAULT_PROBE_REPORT_PATH.name
@@ -381,8 +394,95 @@ def run_probe(
                 return scan["usable_devices"][0], "USB_SERIAL_READY"
             return None, scan["state"]
 
-        chosen_dev, dev_state = _find_device()
+        chosen_dev, dev_state = _find_device() if source != "qmi-loc" else (None, STATE_STANDBY_NO_USB_SERIAL)
         rss_mb = preflight["rss"]["combined_rss_mb"]
+        qmux_gps_present = bool(modem_audit["qmi_loc"].get("qmux_gps_present"))
+
+        if source == "qmi-loc":
+            selected_source = "qmi-loc"
+        elif source == "usb":
+            selected_source = "usb"
+        else:
+            # auto: prefer USB serial when present; fall back to qmi-loc when qmux_gps_present=True
+            if chosen_dev:
+                selected_source = "usb"
+            elif qmux_gps_present:
+                selected_source = "qmi-loc"
+            else:
+                selected_source = "usb"
+
+        if selected_source == "qmi-loc":
+            def _find_qmi_endpoint() -> Tuple[Optional[str], bool, str]:
+                return discover_qmi_loc_endpoint(
+                    qmux_paths=qmux_paths,
+                    dev_root=dev_root,
+                    proc_root=proc_root,
+                    access_fn=access_fn,
+                    device_override=device_override if source == "qmi-loc" else None,
+                )
+
+            qmi_endpoint, _qmi_is_sock, qmi_state = _find_qmi_endpoint()
+            if preflight_only or not qmi_endpoint:
+                final_state = qmi_state
+                reason = (
+                    "no_qmi_loc_endpoint_detected"
+                    if final_state == STATE_STANDBY_NO_QMI_LOC
+                    else (
+                        "qmi_loc_permission_denied"
+                        if final_state == STATE_STANDBY_QMI_LOC_PERM_DENIED
+                        else "preflight_only_complete"
+                    )
+                )
+                snap = build_status_snapshot(
+                    state=final_state,
+                    reason=reason,
+                    device=qmi_endpoint,
+                    record=None,
+                    fix_count=0,
+                    modem_audit_summary=modem_summary,
+                    rss_mb=rss_mb,
+                )
+                write_json_atomic(status_path, snap)
+                report = {
+                    "ts": utc_iso(),
+                    "state": final_state,
+                    "reason": reason,
+                    "source_requested": source,
+                    "source_selected": selected_source,
+                    "synthetic_rows": 0,
+                    "status": snap,
+                    "preflight": preflight,
+                    "modem_audit": modem_audit,
+                }
+                write_json_atomic(probe_report_path, report)
+                return 0, report
+
+            # 4b. Run live self-healing QMI LOC capture over qmux_gps / unheld smdcntl
+            qmi_capture = SelfHealingQmiLocCapture(
+                out_dir=out_path,
+                endpoint_finder=_find_qmi_endpoint,
+                transport_factory=qmi_transport_factory,
+                modem_audit_summary=modem_summary,
+            )
+            duration = (
+                None if (capture_seconds is not None and capture_seconds < 0) else capture_seconds
+            )
+            snap = qmi_capture.run(duration_seconds=duration, install_signals=True)
+            final_state = snap.get("state", qmi_capture.last_state)
+            report = {
+                "ts": utc_iso(),
+                "state": final_state,
+                "reason": snap.get("reason", "qmi_loc_capture_complete"),
+                "source_requested": source,
+                "source_selected": selected_source,
+                "synthetic_rows": 0,
+                "fix_count": qmi_capture.fix_count,
+                "status": snap,
+                "preflight": preflight,
+                "modem_audit": modem_audit,
+            }
+            write_json_atomic(probe_report_path, report)
+            return 0, report
 
         if preflight_only or not chosen_dev:
             final_state = (
@@ -417,6 +517,8 @@ def run_probe(
                 "ts": utc_iso(),
                 "state": final_state,
                 "reason": reason,
+                "source_requested": source,
+                "source_selected": selected_source,
                 "synthetic_rows": 0,
                 "status": snap,
                 "preflight": preflight,
@@ -425,7 +527,7 @@ def run_probe(
             write_json_atomic(probe_report_path, report)
             return 0, report
 
-        # 4. Run live self-healing USB serial NMEA/UBX capture
+        # 4a. Run live self-healing USB serial NMEA/UBX capture
         capture = SelfHealingGnssCapture(
             out_dir=out_path,
             baud=baud,
@@ -440,6 +542,8 @@ def run_probe(
             "ts": utc_iso(),
             "state": final_state,
             "reason": snap.get("reason", "capture_complete"),
+            "source_requested": source,
+            "source_selected": selected_source,
             "synthetic_rows": 0,
             "fix_count": capture.fix_count,
             "status": snap,
@@ -462,7 +566,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=DEFAULT_OUT_DIR,
         help="Output directory for status.json, gnss_lab.jsonl, and modem_audit.json.",
     )
-    parser.add_argument("--device", default=None, help="Explicit USB serial device path (e.g. /dev/ttyACM0).")
+    parser.add_argument(
+        "--source",
+        choices=SOURCE_CHOICES,
+        default="auto",
+        help=(
+            "Capture backend: auto (prefer USB serial, fall back to qmi-loc when "
+            "qmux_gps is present), usb, or qmi-loc."
+        ),
+    )
+    parser.add_argument("--device", default=None, help="Explicit USB serial or QMI LOC device/socket path.")
     parser.add_argument("--baud", type=int, default=9600, help="Serial baud rate (default: 9600).")
     parser.add_argument(
         "--capture-seconds",
@@ -490,6 +603,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         baud=args.baud,
         capture_seconds=args.capture_seconds,
         preflight_only=args.preflight_only,
+        source=args.source,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

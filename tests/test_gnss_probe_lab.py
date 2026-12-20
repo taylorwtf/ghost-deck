@@ -6,10 +6,12 @@ import errno
 import json
 import os
 import pty
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,11 +24,13 @@ from deck.lab.gnss_probe import (
     DIAG_GNSS_LOG_CODES,
     DIAG_SUBSYS_GNSS_SOC,
     ENV_OPT_IN,
+    STATE_LIVE_MODEM_QMI_LOC,
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_DIAG_BUSY,
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_NO_FIX,
+    STATE_STANDBY_NO_QMI_LOC,
     STATE_STANDBY_NO_USB_SERIAL,
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
@@ -57,7 +61,34 @@ from deck.lab.gnss_probe.nmea_capture import (
     verify_nmea_checksum,
 )
 from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
+from deck.lab.gnss_probe.qmi_loc_capture import (
+    QMI_CTL_GET_CLIENT_ID,
+    QMI_CTL_RELEASE_CLIENT_ID,
+    QMI_LOC_DEFAULT_EVENT_MASK,
+    QMI_LOC_EVENT_GNSS_SV_INFO_IND,
+    QMI_LOC_EVENT_POSITION_REPORT_IND,
+    QMI_LOC_FIX_RECURRENCE_PERIODIC,
+    QMI_LOC_REG_EVENTS_REQ,
+    QMI_LOC_SESS_STATUS_IN_PROGRESS,
+    QMI_LOC_SESS_STATUS_SUCCESS,
+    QMI_LOC_START_REQ,
+    QMI_LOC_STOP_REQ,
+    QMI_LOC_SV_INFO_STRUCT,
+    QMI_LOC_SV_INFO_VALID_SNR,
+    QMI_SVC_CTL,
+    QMI_SVC_FLAG_INDICATION,
+    QMI_SVC_LOC,
+    decode_qmi_loc_indication,
+    decode_qmux_frame,
+    discover_qmi_loc_endpoint,
+    encode_qmux_frame,
+)
 from deck.lab.gnss_probe.verify import verify_run
+from deck.lab.modem_ctrl_probe.qmi_qmux import (
+    QMI_CTL_FLAG_RESPONSE,
+    QMI_SVC_FLAG_RESPONSE,
+    QMUX_FLAG_SERVICE,
+)
 
 
 def make_nmea(body: str) -> str:
@@ -554,6 +585,492 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     os.close(fd)
                 except OSError:
                     pass
+
+
+def make_qmi_loc_position_ind_frame(
+    *,
+    client_id: int = 0x14,
+    txn_id: int = 1,
+    session_status: int = QMI_LOC_SESS_STATUS_SUCCESS,
+    session_id: int = 1,
+    lat: Optional[float] = 37.7749,
+    lon: Optional[float] = -122.4194,
+    alt_msl: Optional[float] = 18.5,
+    alt_ellipsoid: Optional[float] = None,
+    timestamp_ms: int = 1766061296000,
+    sv_used_ids: Tuple[int, ...] = (2, 4, 7, 9, 12, 19, 24, 30),
+    hdop: Optional[float] = 0.9,
+) -> bytes:
+    """Build a recorded Qualcomm QMUX ``QMI_LOC_EVENT_POSITION_REPORT_IND`` frame."""
+    tlvs: Dict[int, bytes] = {
+        0x01: struct.pack("<I", session_status),
+        0x02: struct.pack("<B", session_id),
+    }
+    if lat is not None:
+        tlvs[0x10] = struct.pack("<d", lat)
+    if lon is not None:
+        tlvs[0x11] = struct.pack("<d", lon)
+    if alt_ellipsoid is not None:
+        tlvs[0x15] = struct.pack("<f", alt_ellipsoid)
+    if alt_msl is not None:
+        tlvs[0x16] = struct.pack("<f", alt_msl)
+    if timestamp_ms > 0:
+        tlvs[0x1F] = struct.pack("<Q", timestamp_ms)
+    if hdop is not None:
+        tlvs[0x22] = struct.pack("<fff", hdop * 1.4, hdop, hdop * 1.1)
+    if sv_used_ids:
+        sv_payload = bytearray(struct.pack("<B", len(sv_used_ids)))
+        for sv_id in sv_used_ids:
+            sv_payload.extend(struct.pack("<H", sv_id))
+        tlvs[0x26] = bytes(sv_payload)
+
+    return encode_qmux_frame(
+        service_type=QMI_SVC_LOC,
+        client_id=client_id,
+        txn_id=txn_id,
+        msg_id=QMI_LOC_EVENT_POSITION_REPORT_IND,
+        tlvs=tlvs,
+        qmux_flags=QMUX_FLAG_SERVICE,
+        sdu_flags=QMI_SVC_FLAG_INDICATION,
+    )
+
+
+def make_qmi_loc_sv_info_ind_frame(
+    *,
+    client_id: int = 0x14,
+    txn_id: int = 1,
+    snrs: Tuple[float, ...] = (42.0, 39.5, 37.0, 35.5, 40.0),
+) -> bytes:
+    """Build a recorded Qualcomm QMUX ``QMI_LOC_EVENT_GNSS_SV_INFO_IND`` frame."""
+    sv_payload = bytearray(struct.pack("<B", len(snrs)))
+    for idx, snr in enumerate(snrs, start=1):
+        valid_mask = QMI_LOC_SV_INFO_VALID_SNR if snr > 0 else 0
+        sv_payload.extend(
+            QMI_LOC_SV_INFO_STRUCT.pack(
+                valid_mask,
+                1,  # GPS
+                idx,
+                1,  # healthy
+                3,  # tracked
+                0x03,
+                45.0,
+                180.0,
+                snr,
+            )
+        )
+    return encode_qmux_frame(
+        service_type=QMI_SVC_LOC,
+        client_id=client_id,
+        txn_id=txn_id,
+        msg_id=QMI_LOC_EVENT_GNSS_SV_INFO_IND,
+        tlvs={
+            0x01: struct.pack("<B", 0),
+            0x10: bytes(sv_payload),
+        },
+        qmux_flags=QMUX_FLAG_SERVICE,
+        sdu_flags=QMI_SVC_FLAG_INDICATION,
+    )
+
+
+def _start_mock_qmux_gps_server(
+    sock_path: str,
+    indications: List[bytes],
+    alloc_cid: int = 0x14,
+) -> Tuple[threading.Thread, threading.Event, Dict[str, Any]]:
+    """Run a local AF_UNIX server speaking QMI CTL + QMI LOC over ``qmux_gps``."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(4)
+    srv.settimeout(2.0)
+
+    state: Dict[str, Any] = {
+        "allocated": [],
+        "released": [],
+        "reg_event_masks": [],
+        "start_reqs": [],
+        "stop_reqs": [],
+    }
+    stop_flag = threading.Event()
+
+    def _recv_exact(conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return b""
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve() -> None:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            srv.close()
+            return
+        conn.settimeout(2.0)
+        try:
+            while not stop_flag.is_set():
+                prefix = _recv_exact(conn, 3)
+                if len(prefix) < 3:
+                    break
+                _if_type, qmux_len = struct.unpack("<BH", prefix)
+                rest = _recv_exact(conn, qmux_len - 2)
+                if len(rest) < qmux_len - 2:
+                    break
+                req = decode_qmux_frame(prefix + rest)
+                svc = int(req["service_type"])
+                msg_id = int(req["msg_id"])
+                txn_id = int(req["txn_id"])
+                cid = int(req["client_id"])
+                tlvs = req["tlvs"]
+
+                if svc == QMI_SVC_CTL and msg_id == QMI_CTL_GET_CLIENT_ID:
+                    req_svc = tlvs[0x01][0]
+                    state["allocated"].append((req_svc, alloc_cid))
+                    resp = encode_qmux_frame(
+                        service_type=QMI_SVC_CTL,
+                        client_id=0x00,
+                        txn_id=txn_id,
+                        msg_id=msg_id,
+                        tlvs={
+                            0x02: struct.pack("<HH", 0, 0),
+                            0x01: struct.pack("<BB", req_svc, alloc_cid),
+                        },
+                        qmux_flags=QMUX_FLAG_SERVICE,
+                        sdu_flags=QMI_CTL_FLAG_RESPONSE,
+                    )
+                    conn.sendall(resp)
+                    continue
+
+                if svc == QMI_SVC_CTL and msg_id == QMI_CTL_RELEASE_CLIENT_ID:
+                    rel_svc, rel_cid = struct.unpack_from("<BB", tlvs[0x01], 0)
+                    state["released"].append((rel_svc, rel_cid))
+                    resp = encode_qmux_frame(
+                        service_type=QMI_SVC_CTL,
+                        client_id=0x00,
+                        txn_id=txn_id,
+                        msg_id=msg_id,
+                        tlvs={
+                            0x02: struct.pack("<HH", 0, 0),
+                            0x01: struct.pack("<BB", rel_svc, rel_cid),
+                        },
+                        qmux_flags=QMUX_FLAG_SERVICE,
+                        sdu_flags=QMI_CTL_FLAG_RESPONSE,
+                    )
+                    conn.sendall(resp)
+                    continue
+
+                if svc == QMI_SVC_LOC and msg_id == QMI_LOC_REG_EVENTS_REQ:
+                    (mask,) = struct.unpack_from("<Q", tlvs[0x01], 0)
+                    state["reg_event_masks"].append(mask)
+                    resp = encode_qmux_frame(
+                        service_type=QMI_SVC_LOC,
+                        client_id=cid,
+                        txn_id=txn_id,
+                        msg_id=msg_id,
+                        tlvs={0x02: struct.pack("<HH", 0, 0)},
+                        qmux_flags=QMUX_FLAG_SERVICE,
+                        sdu_flags=QMI_SVC_FLAG_RESPONSE,
+                    )
+                    conn.sendall(resp)
+                    continue
+
+                if svc == QMI_SVC_LOC and msg_id == QMI_LOC_START_REQ:
+                    sess_id = tlvs[0x01][0]
+                    recurrence = struct.unpack_from("<I", tlvs[0x10], 0)[0] if 0x10 in tlvs else None
+                    interval_ms = struct.unpack_from("<I", tlvs[0x13], 0)[0] if 0x13 in tlvs else None
+                    state["start_reqs"].append(
+                        {"session_id": sess_id, "recurrence": recurrence, "interval_ms": interval_ms}
+                    )
+                    resp = encode_qmux_frame(
+                        service_type=QMI_SVC_LOC,
+                        client_id=cid,
+                        txn_id=txn_id,
+                        msg_id=msg_id,
+                        tlvs={0x02: struct.pack("<HH", 0, 0)},
+                        qmux_flags=QMUX_FLAG_SERVICE,
+                        sdu_flags=QMI_SVC_FLAG_RESPONSE,
+                    )
+                    conn.sendall(resp)
+                    for ind_frame in indications:
+                        conn.sendall(ind_frame)
+                    continue
+
+                if svc == QMI_SVC_LOC and msg_id == QMI_LOC_STOP_REQ:
+                    sess_id = tlvs[0x01][0]
+                    state["stop_reqs"].append(sess_id)
+                    resp = encode_qmux_frame(
+                        service_type=QMI_SVC_LOC,
+                        client_id=cid,
+                        txn_id=txn_id,
+                        msg_id=msg_id,
+                        tlvs={0x02: struct.pack("<HH", 0, 0)},
+                        qmux_flags=QMUX_FLAG_SERVICE,
+                        sdu_flags=QMI_SVC_FLAG_RESPONSE,
+                    )
+                    conn.sendall(resp)
+                    continue
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    return thread, stop_flag, state
+
+
+class TestQmiLocBackendAndVerify(unittest.TestCase):
+    def test_qmi_loc_position_and_sv_info_decoders_and_zero_mock(self) -> None:
+        sv_frame = make_qmi_loc_sv_info_ind_frame(snrs=(42.0, 38.0, 36.0, 40.0))
+        sv_dec = decode_qmi_loc_indication(sv_frame)
+        self.assertIsNotNone(sv_dec)
+        self.assertEqual(sv_dec["protocol"], "QMI_LOC_GNSS_SV_INFO")
+        self.assertEqual(sv_dec["cn0_sv_count"], 4)
+        self.assertAlmostEqual(sv_dec["cn0_mean"], 39.0, places=2)
+
+        pos_frame = make_qmi_loc_position_ind_frame(
+            lat=37.7749,
+            lon=-122.4194,
+            alt_msl=18.5,
+            sv_used_ids=(1, 3, 7, 11, 17, 22, 28),
+            hdop=0.85,
+        )
+        pos_dec = decode_qmi_loc_indication(pos_frame)
+        self.assertIsNotNone(pos_dec)
+        self.assertEqual(pos_dec["protocol"], "QMI_LOC_POSITION_REPORT")
+        self.assertTrue(pos_dec["fix_valid"])
+        self.assertAlmostEqual(pos_dec["lat"], 37.7749, places=4)
+        self.assertAlmostEqual(pos_dec["lon"], -122.4194, places=4)
+        self.assertAlmostEqual(pos_dec["alt"], 18.5, places=2)
+        self.assertEqual(pos_dec["sats"], 7)
+        self.assertAlmostEqual(pos_dec["hdop"], 0.85, places=2)
+
+        agg = GnssFixAggregator(device="/dev/socket/qmux_gps/qmux_connect_socket")
+        agg.feed_qmi_loc_sv_info(sv_dec)
+        rec = agg.feed_qmi_loc_position(pos_dec, now_ts=1766061296.0)
+        self.assertEqual(rec["state"], STATE_LIVE_MODEM_QMI_LOC)
+        self.assertEqual(rec["source"], "modem_qmi_loc")
+        self.assertTrue(rec["fix_valid"])
+        self.assertAlmostEqual(rec["lat"], 37.7749, places=4)
+        self.assertAlmostEqual(rec["lon"], -122.4194, places=4)
+        self.assertAlmostEqual(rec["alt"], 18.5, places=2)
+        self.assertEqual(rec["sats"], 7)
+        self.assertAlmostEqual(rec["cn0"], 39.0, places=2)
+
+        # Ellipsoid altitude fallback when MSL TLV (0x16) is absent
+        ell_frame = make_qmi_loc_position_ind_frame(alt_msl=None, alt_ellipsoid=47.25)
+        ell_dec = decode_qmi_loc_indication(ell_frame)
+        self.assertIsNotNone(ell_dec)
+        self.assertAlmostEqual(ell_dec["alt"], 47.25, places=2)
+
+        # ZERO-MOCK: IN_PROGRESS / no-fix status must never fabricate coordinates
+        nofix_frame = make_qmi_loc_position_ind_frame(
+            session_status=QMI_LOC_SESS_STATUS_IN_PROGRESS,
+            lat=37.7749,
+            lon=-122.4194,
+            alt_msl=18.5,
+            sv_used_ids=(),
+        )
+        nofix_dec = decode_qmi_loc_indication(nofix_frame)
+        self.assertIsNotNone(nofix_dec)
+        self.assertFalse(nofix_dec["fix_valid"])
+        self.assertIsNone(nofix_dec["lat"])
+        self.assertIsNone(nofix_dec["lon"])
+        self.assertIsNone(nofix_dec["alt"])
+
+        nofix_rec = agg.feed_qmi_loc_position(nofix_dec, now_ts=1766061297.0)
+        self.assertEqual(nofix_rec["state"], STATE_STANDBY_NO_FIX)
+        self.assertFalse(nofix_rec["fix_valid"])
+        self.assertIsNone(nofix_rec["lat"])
+        self.assertIsNone(nofix_rec["lon"])
+        self.assertIsNone(nofix_rec["alt"])
+
+    def test_qmi_loc_auto_fallback_capture_shutdown_and_verify_gate1_geojson(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            qmux_gps_dir = dev_root / "socket" / "qmux_gps"
+            for d in (dev_root, proc_root, sys_root, qmux_gps_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            sock_path = str(qmux_gps_dir / "qmux_connect_socket")
+
+            # Build recorded indication burst: 1 no-fix (ZERO-MOCK) + SV info + 12 valid 3D fixes
+            indications: List[bytes] = [
+                make_qmi_loc_position_ind_frame(
+                    txn_id=1,
+                    session_status=QMI_LOC_SESS_STATUS_IN_PROGRESS,
+                    lat=None,
+                    lon=None,
+                    alt_msl=None,
+                    sv_used_ids=(),
+                ),
+                make_qmi_loc_sv_info_ind_frame(txn_id=2, snrs=(41.0, 39.0, 37.5, 36.5, 42.0)),
+            ]
+            base_ts_ms = 1766061296000
+            for idx in range(12):
+                indications.append(
+                    make_qmi_loc_position_ind_frame(
+                        txn_id=3 + idx,
+                        lat=37.7749 + idx * 0.0001,
+                        lon=-122.4194 - idx * 0.0001,
+                        alt_msl=15.0 + idx * 0.5,
+                        timestamp_ms=base_ts_ms + idx * 1000,
+                        sv_used_ids=(2, 4, 7, 9, 12, 19, 24),
+                        hdop=0.9,
+                    )
+                )
+
+            thread, stop_flag, srv_state = _start_mock_qmux_gps_server(sock_path, indications)
+            try:
+                # No USB serial devices exist; --source auto must fall back to qmi-loc
+                code, report = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    dev_root=str(dev_root),
+                    usb_bus_root=str(dev_root / "bus" / "usb"),
+                    proc_root=str(proc_root),
+                    sys_root=str(sys_root),
+                    diag_path=str(dev_root / "diag"),
+                    qmux_paths=(str(qmux_gps_dir),),
+                    capture_seconds=0.35,
+                    source="auto",
+                )
+            finally:
+                stop_flag.set()
+                thread.join(timeout=2.0)
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["source_requested"], "auto")
+            self.assertEqual(report["source_selected"], "qmi-loc")
+            self.assertEqual(report["state"], STATE_LIVE_MODEM_QMI_LOC)
+            self.assertEqual(report["fix_count"], 12)
+            self.assertEqual(report["synthetic_rows"], 0)
+
+            # Verify full QMI LOC lifecycle: CTL alloc -> REG_EVENTS -> START (1Hz) -> STOP -> CTL release
+            self.assertEqual(srv_state["allocated"], [(QMI_SVC_LOC, 0x14)])
+            self.assertEqual(srv_state["reg_event_masks"], [QMI_LOC_DEFAULT_EVENT_MASK])
+            self.assertEqual(
+                srv_state["start_reqs"],
+                [{"session_id": 1, "recurrence": QMI_LOC_FIX_RECURRENCE_PERIODIC, "interval_ms": 1000}],
+            )
+            self.assertEqual(srv_state["stop_reqs"], [1])
+            self.assertEqual(srv_state["released"], [(QMI_SVC_LOC, 0x14)])
+
+            # Verify through verify.py (Gate 1 3D fix check + GeoJSON dry-run + ZERO-MOCK + modem audit)
+            ver = verify_run(out_dir=out_dir, min_consecutive_fixes=10, require_recovery=False)
+            self.assertTrue(ver["passed"], msg=json.dumps(ver, indent=2))
+            self.assertTrue(ver["checks"]["consecutive_3d_fixes"]["passed"])
+            self.assertEqual(ver["checks"]["consecutive_3d_fixes"]["valid_3d_fixes"], 12)
+            self.assertEqual(ver["checks"]["consecutive_3d_fixes"]["max_consecutive_3d_fixes"], 12)
+            self.assertTrue(ver["checks"]["geojson_projection"]["passed"])
+            self.assertEqual(ver["checks"]["geojson_projection"]["feature_count"], 12)
+            self.assertTrue(ver["checks"]["zero_mock_status"]["passed"])
+            self.assertTrue(ver["checks"]["modem_audit"]["passed"])
+            self.assertTrue(ver["checks"]["lockfile_released"]["passed"])
+
+    def test_source_selector_modes_and_smdcntl_holder_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            qmux_gps_dir = dev_root / "socket" / "qmux_gps"
+            for d in (dev_root, proc_root, sys_root, qmux_gps_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Create a real unix socket inside qmux_gps_dir
+            sock_path = str(qmux_gps_dir / "qmux_connect_socket")
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+            try:
+                # 1. --source usb ignores qmux_gps when no USB serial exists
+                code_usb, rep_usb = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    dev_root=str(dev_root),
+                    usb_bus_root=str(dev_root / "bus" / "usb"),
+                    proc_root=str(proc_root),
+                    sys_root=str(sys_root),
+                    diag_path=str(dev_root / "diag"),
+                    qmux_paths=(str(qmux_gps_dir),),
+                    preflight_only=True,
+                    source="usb",
+                )
+                self.assertEqual(code_usb, 0)
+                self.assertEqual(rep_usb["source_selected"], "usb")
+                self.assertEqual(rep_usb["state"], STATE_STANDBY_NO_USB_SERIAL)
+
+                # 2. --source auto prefers USB serial when /dev/ttyACM0 is present
+                (dev_root / "ttyACM0").write_bytes(b"")
+                code_auto, rep_auto = run_probe(
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    dev_root=str(dev_root),
+                    usb_bus_root=str(dev_root / "bus" / "usb"),
+                    proc_root=str(proc_root),
+                    sys_root=str(sys_root),
+                    diag_path=str(dev_root / "diag"),
+                    qmux_paths=(str(qmux_gps_dir),),
+                    preflight_only=True,
+                    source="auto",
+                )
+                self.assertEqual(code_auto, 0)
+                self.assertEqual(rep_auto["source_selected"], "usb")
+                self.assertEqual(rep_auto["state"], "USB_SERIAL_READY")
+            finally:
+                srv.close()
+
+            # 3. --source qmi-loc with no qmux_gps and no smdcntl -> STANDBY_NO_QMI_LOC
+            code_none, rep_none = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(dev_root / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                source="qmi-loc",
+            )
+            self.assertEqual(code_none, 0)
+            self.assertEqual(rep_none["source_selected"], "qmi-loc")
+            self.assertEqual(rep_none["state"], STATE_STANDBY_NO_QMI_LOC)
+            self.assertEqual(rep_none["synthetic_rows"], 0)
+            self.assertIsNone(rep_none["status"]["lat"])
+            self.assertIsNone(rep_none["status"]["lon"])
+
+            # 4. /dev/smdcntl* fallback skips held smdcntl0 and selects unheld smdcntl1
+            smd0 = dev_root / "smdcntl0"
+            smd1 = dev_root / "smdcntl1"
+            smd0.write_bytes(b"")
+            smd1.write_bytes(b"")
+            holder_fd_dir = proc_root / "4321" / "fd"
+            holder_fd_dir.mkdir(parents=True)
+            (proc_root / "4321" / "cmdline").write_bytes(b"/vendor/bin/qmuxd\0")
+            os.symlink(str(smd0), str(holder_fd_dir / "5"))
+
+            ep, is_sock, st = discover_qmi_loc_endpoint(
+                qmux_paths=(),
+                dev_root=str(dev_root),
+                proc_root=str(proc_root),
+                self_pid=99999,
+            )
+            self.assertEqual(ep, str(smd1))
+            self.assertFalse(is_sock)
+            self.assertEqual(st, "QMI_LOC_READY")
 
 
 if __name__ == "__main__":

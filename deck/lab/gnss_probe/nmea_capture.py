@@ -38,6 +38,8 @@ from deck.lab.gnss_probe import (
     DEFAULT_JSONL_PATH,
     DEFAULT_OUT_DIR,
     DEFAULT_STATUS_PATH,
+    LIVE_STATES,
+    STATE_LIVE_MODEM_QMI_LOC,
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_NO_FIX,
@@ -626,6 +628,73 @@ class GnssFixAggregator:
             "hdop": None,
         }
 
+    def feed_qmi_loc_sv_info(self, sv_report: Dict[str, Any]) -> None:
+        """Update tracked mean C/N0 from a decoded ``QMI_LOC_EVENT_GNSS_SV_INFO_IND``."""
+        raw_vals = sv_report.get("cn0_values") or []
+        vals = [float(v) for v in raw_vals if isinstance(v, (int, float)) and v > 0.0]
+        if vals:
+            self._last_cn0_mean = round(sum(vals) / len(vals), 2)
+            self._last_cn0_sv_count = len(vals)
+        else:
+            self._last_cn0_mean = None
+            self._last_cn0_sv_count = 0
+
+    def feed_qmi_loc_position(
+        self, pos_report: Dict[str, Any], now_ts: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Convert a decoded ``QMI_LOC_EVENT_POSITION_REPORT_IND`` into the standard fix record.
+
+        Enforces ZERO-MOCK: when ``fix_valid`` is False, ``lat``, ``lon``, and ``alt``
+        are strictly ``None`` and ``state`` is ``STANDBY_NO_FIX``.
+        """
+        ts = time.time() if now_ts is None else now_ts
+        pos_cn0 = pos_report.get("cn0")
+        if isinstance(pos_cn0, (int, float)) and pos_cn0 > 0.0:
+            cn0 = round(float(pos_cn0), 2)
+            cn0_sv_count = int(pos_report.get("cn0_sv_count") or self._last_cn0_sv_count or 0)
+        else:
+            cn0 = self._last_cn0_mean
+            cn0_sv_count = self._last_cn0_sv_count
+
+        fix_valid = bool(pos_report.get("fix_valid"))
+        lat = pos_report.get("lat")
+        lon = pos_report.get("lon")
+        alt = pos_report.get("alt")
+        if fix_valid and lat is not None and lon is not None:
+            fix_quality = 3 if alt is not None else 2
+            return {
+                "ts": round(ts, 3),
+                "utc_time": pos_report.get("utc_time"),
+                "source": "modem_qmi_loc",
+                "device": self.device,
+                "state": STATE_LIVE_MODEM_QMI_LOC,
+                "fix_valid": True,
+                "fix_quality": fix_quality,
+                "lat": lat,
+                "lon": lon,
+                "alt": alt,
+                "sats": pos_report.get("sats"),
+                "cn0": cn0,
+                "cn0_sv_count": cn0_sv_count,
+                "hdop": pos_report.get("hdop"),
+            }
+        return {
+            "ts": round(ts, 3),
+            "utc_time": pos_report.get("utc_time"),
+            "source": "modem_qmi_loc",
+            "device": self.device,
+            "state": STATE_STANDBY_NO_FIX,
+            "fix_valid": False,
+            "fix_quality": 0,
+            "lat": None,
+            "lon": None,
+            "alt": None,
+            "sats": pos_report.get("sats") if pos_report.get("sats") is not None else 0,
+            "cn0": cn0,
+            "cn0_sv_count": cn0_sv_count,
+            "hdop": pos_report.get("hdop"),
+        }
+
 
 # ---------------------------------------------------------------------------
 # POSIX termios serial port reader
@@ -738,7 +807,7 @@ def build_status_snapshot(
     rss_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build a ZERO-MOCK compliant atomic status snapshot for ``out/status.json``."""
-    is_live = state in (STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX) and record is not None
+    is_live = state in LIVE_STATES and record is not None
     return {
         "ts": round(time.time(), 3),
         "utc_time": record.get("utc_time") if (is_live and record) else utc_iso(),

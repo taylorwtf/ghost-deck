@@ -46,8 +46,11 @@ STATE_STANDBY_NO_USB_SERIAL = "STANDBY_NO_USB_SERIAL"
 STATE_STANDBY_USB_PERM_DENIED = "STANDBY_USB_PERM_DENIED"
 STATE_STANDBY_NO_FIX = "STANDBY_NO_FIX"
 STATE_STANDBY_DIAG_BUSY = "STANDBY_DIAG_BUSY"
+STATE_STANDBY_NO_QMI_LOC = "STANDBY_NO_QMI_LOC"
+STATE_STANDBY_QMI_LOC_PERM_DENIED = "STANDBY_QMI_LOC_PERM_DENIED"
 STATE_LIVE_USB_NMEA = "LIVE_USB_NMEA"
 STATE_LIVE_USB_UBX = "LIVE_USB_UBX"
+STATE_LIVE_MODEM_QMI_LOC = "LIVE_MODEM_QMI_LOC"
 
 STANDBY_STATES = frozenset(
     {
@@ -57,6 +60,8 @@ STANDBY_STATES = frozenset(
         STATE_STANDBY_USB_PERM_DENIED,
         STATE_STANDBY_NO_FIX,
         STATE_STANDBY_DIAG_BUSY,
+        STATE_STANDBY_NO_QMI_LOC,
+        STATE_STANDBY_QMI_LOC_PERM_DENIED,
     }
 )
 
@@ -64,6 +69,7 @@ LIVE_STATES = frozenset(
     {
         STATE_LIVE_USB_NMEA,
         STATE_LIVE_USB_UBX,
+        STATE_LIVE_MODEM_QMI_LOC,
     }
 )
 
@@ -102,9 +108,11 @@ PRODUCTION_PROC_PATTERNS: Tuple[str, ...] = (
 LAB_PROC_PATTERNS: Tuple[str, ...] = (
     "gnss_probe/probe.py",
     "gnss_probe/nmea_capture.py",
+    "gnss_probe/qmi_loc_capture.py",
     "gnss_probe/modem_audit.py",
     "gnss_probe.probe",
     "gnss_probe.nmea_capture",
+    "gnss_probe.qmi_loc_capture",
     "gnss_probe.modem_audit",
 )
 
