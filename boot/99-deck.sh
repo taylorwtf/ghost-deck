@@ -36,6 +36,8 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+WIFISCAN_APP_DIR="${WIFISCAN_APP_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_ALLOW_ROOT_UID="${WIFISCAN_ALLOW_ROOT_UID:-0}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -44,6 +46,15 @@ MOUNT_ERR=""
 get_uid() {
   _path="$1"
   _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+get_gid() {
+  _path="$1"
+  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -203,6 +214,65 @@ verify_chroot_paths() {
   _expected_uid="${2:-0}"
   verify_trusted_dir "$_ch" "$_expected_uid" || return 1
   verify_trusted_dir "$_ch/root/deck" "$_expected_uid" || return 1
+  return 0
+}
+
+# Verify that an optional bind-mount target and every existing parent directory
+# under the chroot root ($CH) are not symlinks or non-directories.
+verify_chroot_mount_target() {
+  _vmt_target="$1"
+  _vmt_root="${2:-$CH}"
+  TRUST_ERR=""
+
+  if [ -z "$_vmt_root" ] || [ -z "$_vmt_target" ]; then
+    TRUST_ERR="empty mount target or chroot root"
+    return 1
+  fi
+
+  while [ "$_vmt_root" != "/" ] && [ "${_vmt_root%/}" != "$_vmt_root" ]; do
+    _vmt_root="${_vmt_root%/}"
+  done
+  while [ "$_vmt_target" != "/" ] && [ "${_vmt_target%/}" != "$_vmt_target" ]; do
+    _vmt_target="${_vmt_target%/}"
+  done
+
+  if [ -L "$_vmt_root" ]; then
+    TRUST_ERR="chroot root $_vmt_root is a symlink"
+    return 1
+  fi
+
+  case "$_vmt_target" in
+    "$_vmt_root"/*) _vmt_rel="${_vmt_target#$_vmt_root/}" ;;
+    *)
+      TRUST_ERR="mount target $_vmt_target is outside chroot $_vmt_root"
+      return 1
+      ;;
+  esac
+
+  _vmt_cur="$_vmt_root"
+  while [ -n "$_vmt_rel" ]; do
+    case "$_vmt_rel" in
+      */*)
+        _vmt_seg="${_vmt_rel%%/*}"
+        _vmt_rel="${_vmt_rel#*/}"
+        ;;
+      *)
+        _vmt_seg="$_vmt_rel"
+        _vmt_rel=""
+        ;;
+    esac
+    [ -n "$_vmt_seg" ] || continue
+    _vmt_cur="$_vmt_cur/$_vmt_seg"
+    if [ -L "$_vmt_cur" ]; then
+      TRUST_ERR="mount path $_vmt_cur is a symlink"
+      return 1
+    fi
+    if [ -e "$_vmt_cur" ] && [ ! -d "$_vmt_cur" ]; then
+      TRUST_ERR="mount path $_vmt_cur exists and is not a directory"
+      return 1
+    fi
+  done
+
   return 0
 }
 
@@ -1029,25 +1099,103 @@ prep() {
 
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
   if ! is_mounted "$CH/system"; then
-    mkdir -p "$CH/system" 2>/dev/null
-    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
+    if ! verify_chroot_mount_target "$CH/system" "$CH"; then
+      boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    else
+      _prep_mkdir_err=$(mkdir -p "$CH/system" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/system (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
+      fi
+    fi
   fi
 
   # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
   if ! is_mounted "$CH/apex/com.android.runtime"; then
-    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
-    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
+    if ! verify_chroot_mount_target "$CH/apex/com.android.runtime" "$CH"; then
+      boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    else
+      _prep_mkdir_err=$(mkdir -p "$CH/apex/com.android.runtime" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/apex/com.android.runtime (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
+      fi
+    fi
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _ws_dst="$CH/data/adb/edge-core/wifiscan"
+  if ! is_mounted "$_ws_dst"; then
+    if ! verify_chroot_mount_target "$_ws_dst" "$CH"; then
+      boot_log "[BOOT] WARN optional mount refused: $TRUST_ERR"
+    elif [ -z "${WIFISCAN_APP_DIR:-}" ]; then
+      boot_log "[BOOT] WARN optional mount degraded: WIFISCAN_APP_DIR is empty; skipping wifiscan mount"
+    elif [ -L "$WIFISCAN_APP_DIR" ]; then
+      boot_log "[BOOT] WARN optional mount refused: wifiscan app dir $WIFISCAN_APP_DIR is a symlink"
+    elif [ ! -d "$WIFISCAN_APP_DIR" ]; then
+      boot_log "[BOOT] WARN optional mount degraded: wifiscan app dir $WIFISCAN_APP_DIR does not exist; skipping wifiscan mount"
+    else
+      _ws_uid=$(get_uid "$WIFISCAN_APP_DIR") || _ws_uid=""
+      _ws_gid=$(get_gid "$WIFISCAN_APP_DIR") || _ws_gid=""
+      if [ -z "$_ws_uid" ] || [ -z "$_ws_gid" ]; then
+        boot_log "[BOOT] WARN optional mount degraded: failed to stat uid/gid for $WIFISCAN_APP_DIR"
+      elif [ "$_ws_uid" = "0" ] && [ "${WIFISCAN_ALLOW_ROOT_UID:-0}" != "1" ]; then
+        boot_log "[BOOT] WARN optional mount refused: wifiscan app dir $WIFISCAN_APP_DIR owned by root uid 0"
+      else
+        _ws_files="$WIFISCAN_APP_DIR/files"
+        if [ -L "$_ws_files" ]; then
+          boot_log "[BOOT] WARN optional mount refused: wifiscan files dir $_ws_files is a symlink"
+        else
+          _ws_files_ok=1
+          if [ ! -e "$_ws_files" ]; then
+            _prep_mkdir_err=$(mkdir "$_ws_files" 2>&1)
+            _prep_mkdir_rc=$?
+            if [ "$_prep_mkdir_rc" -ne 0 ]; then
+              _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional mount degraded: failed to create $_ws_files (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+              _ws_files_ok=0
+            fi
+          fi
+          if [ "$_ws_files_ok" -eq 1 ]; then
+            if [ -L "$_ws_files" ] || [ ! -d "$_ws_files" ]; then
+              boot_log "[BOOT] WARN optional mount refused: wifiscan files path $_ws_files is not a non-symlink directory"
+            else
+              _ws_chown_err=$(chown "${_ws_uid}:${_ws_gid}" "$_ws_files" 2>&1)
+              _ws_chown_rc=$?
+              if [ "$_ws_chown_rc" -ne 0 ]; then
+                _ws_chown_err=$(printf '%s' "$_ws_chown_err" | tr '\r\n' '  ')
+                boot_log "[BOOT] WARN optional mount degraded: failed to chown $_ws_files to ${_ws_uid}:${_ws_gid} (rc=$_ws_chown_rc: ${_ws_chown_err:-no stderr})"
+              else
+                _ws_chmod_err=$(chmod 755 "$_ws_files" 2>&1)
+                _ws_chmod_rc=$?
+                if [ "$_ws_chmod_rc" -ne 0 ]; then
+                  _ws_chmod_err=$(printf '%s' "$_ws_chmod_err" | tr '\r\n' '  ')
+                  boot_log "[BOOT] WARN optional mount degraded: failed to chmod $_ws_files (rc=$_ws_chmod_rc: ${_ws_chmod_err:-no stderr})"
+                else
+                  _prep_mkdir_err=$(mkdir -p "$_ws_dst" 2>&1)
+                  _prep_mkdir_rc=$?
+                  if [ "$_prep_mkdir_rc" -ne 0 ]; then
+                    _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+                    boot_log "[BOOT] WARN optional mount degraded: failed to create $_ws_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+                  else
+                    mount_with_retry "$_ws_dst" optional -o bind "$_ws_files" "$_ws_dst" || true
+                  fi
+                fi
+              fi
+            fi
+          fi
+        fi
+      fi
+    fi
   fi
 
+  TRUST_ERR=""
   MOUNT_ERR=""
   return 0
 }

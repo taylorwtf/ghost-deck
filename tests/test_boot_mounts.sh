@@ -121,6 +121,8 @@ setup_case() {
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
   BOOT_MAX_LOOPS=1
+  WIFISCAN_APP_DIR="/data/data/com.local.wifiscan"
+  WIFISCAN_ALLOW_ROOT_UID=0
   TRUST_ERR=""
   MOUNT_ERR=""
 
@@ -179,6 +181,7 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  hash -r 2>/dev/null || true
 }
 
 # ==============================================================================
@@ -344,6 +347,9 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+none $CH/system none rw 0 0
+none $CH/apex/com.android.runtime none rw 0 0
+none $CH/data/adb/edge-core/wifiscan none rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -1426,6 +1432,449 @@ assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
 assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 teardown_case
+
+# ==============================================================================
+# 14. Dynamic wifiscan UID/GID, symlink guards, and mkdir error handling (mounts 5-7)
+# ==============================================================================
+REAL_MKDIR=$(command -v mkdir)
+
+# 14a. get_gid() supports GNU/Toybox (-c), BSD (-f) fallback, and fails closed
+setup_case "get_gid_portable"
+cat > "$MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%g" ]; then
+  printf '10234\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+GID_OUT=$(get_gid "$CH")
+assert_eq "get_gid() reads numeric gid via stat -c %g" "10234" "$GID_OUT"
+
+cat > "$MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-f" ] && [ "$2" = "%g" ]; then
+  printf '10456\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+GID_OUT=$(get_gid "$CH")
+assert_eq "get_gid() falls back to BSD stat -f %g" "10456" "$GID_OUT"
+
+cat > "$MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+printf 'not_a_number\n'
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/stat"
+if get_gid "$CH" >/dev/null 2>&1; then
+  fail "get_gid() fails closed on non-numeric output" "returned 0"
+else
+  pass "get_gid() fails closed on non-numeric output"
+fi
+teardown_case
+
+# 14b. verify_chroot_mount_target() checks target and existing parents under $CH
+setup_case "verify_chroot_mount_target_cases"
+mkdir -p "$CH/apex"
+if verify_chroot_mount_target "$CH/apex/com.android.runtime" "$CH"; then
+  pass "verify_chroot_mount_target accepts real parent + non-existent leaf"
+else
+  fail "verify_chroot_mount_target accepts real parent + non-existent leaf" "rejected: $TRUST_ERR"
+fi
+
+ln -s "$CASE_DIR" "$CH/system"
+if verify_chroot_mount_target "$CH/system" "$CH"; then
+  fail "verify_chroot_mount_target rejects symlinked target" "returned 0"
+else
+  pass "verify_chroot_mount_target rejects symlinked target"
+  assert_contains "verify_chroot_mount_target symlink error mentions symlink" "symlink" "$TRUST_ERR"
+fi
+
+rmdir "$CH/apex"
+ln -s "$CASE_DIR" "$CH/apex"
+if verify_chroot_mount_target "$CH/apex/com.android.runtime" "$CH"; then
+  fail "verify_chroot_mount_target rejects symlinked parent dir" "returned 0"
+else
+  pass "verify_chroot_mount_target rejects symlinked parent dir"
+  assert_contains "verify_chroot_mount_target parent symlink error mentions $CH/apex" "$CH/apex" "$TRUST_ERR"
+fi
+
+printf 'not a dir\n' > "$CH/regular_file"
+if verify_chroot_mount_target "$CH/regular_file/sub" "$CH"; then
+  fail "verify_chroot_mount_target rejects non-directory parent" "returned 0"
+else
+  pass "verify_chroot_mount_target rejects non-directory parent"
+fi
+
+if verify_chroot_mount_target "/tmp/outside_chroot" "$CH"; then
+  fail "verify_chroot_mount_target rejects path outside \$CH" "returned 0"
+else
+  pass "verify_chroot_mount_target rejects path outside \$CH"
+fi
+teardown_case
+
+# 14c. Mount 7 dynamic UID/GID lookup creates files/, chowns dynamically, chmods 755, and mounts
+setup_case "wifiscan_dynamic_uid"
+WIFISCAN_APP_DIR="$CASE_DIR/com.local.wifiscan"
+mkdir -p "$WIFISCAN_APP_DIR"
+: > "$STATE_DIR/chown.log"
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$WIFISCAN_APP_DIR" ]; then
+    printf '10234\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  if [ "\$3" = "$WIFISCAN_APP_DIR" ]; then
+    printf '10234\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds with dynamic wifiscan UID/GID"
+else
+  fail "prep() succeeds with dynamic wifiscan UID/GID" "returned non-zero: $MOUNT_ERR"
+fi
+
+if [ -d "$WIFISCAN_APP_DIR/files" ] && [ ! -L "$WIFISCAN_APP_DIR/files" ]; then
+  pass "prep() creates \$WIFISCAN_APP_DIR/files as non-symlink directory"
+else
+  fail "prep() creates \$WIFISCAN_APP_DIR/files as non-symlink directory" "missing or symlink"
+fi
+FILES_MODE=$("$REAL_STAT" -c '%a' "$WIFISCAN_APP_DIR/files")
+assert_eq "prep() sets mode 755 on \$WIFISCAN_APP_DIR/files" "755" "$FILES_MODE"
+CHOWN_CONTENT=$(cat "$STATE_DIR/chown.log")
+assert_contains "prep() chowns wifiscan files to dynamic uid:gid 10234:10234" "10234:10234 $WIFISCAN_APP_DIR/files" "$CHOWN_CONTENT"
+assert_not_contains "prep() does not hardcode uid 10154" "10154" "$CHOWN_CONTENT"
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() bind mounts wifiscan files into chroot" "-o bind $WIFISCAN_APP_DIR/files $CH/data/adb/edge-core/wifiscan" "$MOUNT_LOG_CONTENT"
+teardown_case
+
+# 14d. Mount 7 missing app directory logs degraded warning and does not create paths
+setup_case "wifiscan_missing_app_dir"
+WIFISCAN_APP_DIR="$CASE_DIR/uninstalled_wifiscan"
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when wifiscan app dir is missing"
+else
+  fail "prep() succeeds when wifiscan app dir is missing" "returned non-zero: $MOUNT_ERR"
+fi
+
+if [ ! -e "$WIFISCAN_APP_DIR" ]; then
+  pass "prep() does not create missing wifiscan app dir"
+else
+  fail "prep() does not create missing wifiscan app dir" "directory was created"
+fi
+assert_eq "prep() invokes chown 0 times when wifiscan app dir is missing" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_not_contains "prep() skips mount 7 when wifiscan app dir is missing" "$CH/data/adb/edge-core/wifiscan" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "prep() logs degraded warning when wifiscan app dir is missing" "does not exist; skipping wifiscan mount" "$(cat "$HOST_LOG")"
+teardown_case
+
+# 14e. Mount 7 refuses root UID 0 by default, allows when WIFISCAN_ALLOW_ROOT_UID=1
+setup_case "wifiscan_root_uid_guard"
+WIFISCAN_APP_DIR="$CASE_DIR/root_owned_wifiscan"
+mkdir -p "$WIFISCAN_APP_DIR"
+: > "$STATE_DIR/chown.log"
+
+cat > "$MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%g" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+WIFISCAN_ALLOW_ROOT_UID=0
+if prep; then
+  pass "prep() succeeds while refusing root-owned wifiscan app dir by default"
+else
+  fail "prep() succeeds while refusing root-owned wifiscan app dir by default" "returned non-zero"
+fi
+if [ ! -e "$WIFISCAN_APP_DIR/files" ]; then
+  pass "prep() does not create files/ when wifiscan app dir is root-owned"
+else
+  fail "prep() does not create files/ when wifiscan app dir is root-owned" "files/ was created"
+fi
+assert_not_contains "prep() skips mount 7 when wifiscan app dir is root-owned" "$CH/data/adb/edge-core/wifiscan" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "prep() logs refusal for root uid 0 wifiscan app dir" "owned by root uid 0" "$(cat "$HOST_LOG")"
+
+WIFISCAN_ALLOW_ROOT_UID=1
+if prep; then
+  pass "prep() allows root-owned wifiscan app dir when WIFISCAN_ALLOW_ROOT_UID=1"
+else
+  fail "prep() allows root-owned wifiscan app dir when WIFISCAN_ALLOW_ROOT_UID=1" "returned non-zero"
+fi
+assert_contains "prep() chowns to 0:0 when WIFISCAN_ALLOW_ROOT_UID=1" "0:0 $WIFISCAN_APP_DIR/files" "$(cat "$STATE_DIR/chown.log")"
+assert_contains "prep() mounts wifiscan when WIFISCAN_ALLOW_ROOT_UID=1" "$CH/data/adb/edge-core/wifiscan" "$(cat "$STATE_DIR/mount.log")"
+teardown_case
+
+# 14f. Mount 7 refuses symlinked app dir and symlinked files subdir
+setup_case "wifiscan_symlink_refusal"
+REAL_APP="$CASE_DIR/real_app"
+SYM_APP="$CASE_DIR/sym_app"
+mkdir -p "$REAL_APP"
+ln -s "$REAL_APP" "$SYM_APP"
+: > "$STATE_DIR/chown.log"
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$REAL_APP"*|"$SYM_APP"*) printf '10234\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  case "\$3" in
+    "$REAL_APP"*|"$SYM_APP"*) printf '10234\n' ;;
+    *) printf '0\n' ;;
+  esac
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+WIFISCAN_APP_DIR="$SYM_APP"
+prep
+assert_eq "symlinked WIFISCAN_APP_DIR invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_not_contains "symlinked WIFISCAN_APP_DIR skips mount 7" "$CH/data/adb/edge-core/wifiscan" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "symlinked WIFISCAN_APP_DIR logs refusal" "wifiscan app dir $SYM_APP is a symlink" "$(cat "$HOST_LOG")"
+
+# Now test real app dir with symlinked files/ subdir
+ESCAPE_FILES="$CASE_DIR/escape_files"
+mkdir -p "$ESCAPE_FILES"
+ln -s "$ESCAPE_FILES" "$REAL_APP/files"
+WIFISCAN_APP_DIR="$REAL_APP"
+: > "$HOST_LOG"
+prep
+assert_eq "symlinked WIFISCAN_APP_DIR/files invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_not_contains "symlinked WIFISCAN_APP_DIR/files skips mount 7" "$CH/data/adb/edge-core/wifiscan" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "symlinked WIFISCAN_APP_DIR/files logs refusal" "wifiscan files dir $REAL_APP/files is a symlink" "$(cat "$HOST_LOG")"
+teardown_case
+
+# 14g. Mounts 5, 6, 7 refuse symlinked chroot target or parent directory
+setup_case "optional_mounts_chroot_symlinks"
+ESCAPE_DIR="$CASE_DIR/escape_chroot_target"
+mkdir -p "$ESCAPE_DIR" "$CH/data/adb"
+ln -s "$ESCAPE_DIR" "$CH/system"
+ln -s "$ESCAPE_DIR" "$CH/apex"
+ln -s "$ESCAPE_DIR" "$CH/data/adb/edge-core"
+
+WIFISCAN_APP_DIR="$CASE_DIR/real_wifiscan"
+mkdir -p "$WIFISCAN_APP_DIR"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy while refusing symlinked chroot targets for mounts 5-7"
+else
+  fail "prep() stays healthy while refusing symlinked chroot targets for mounts 5-7" "returned non-zero"
+fi
+
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "symlinked \$CH/system skips mount 5" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlinked \$CH/apex parent skips mount 6" "$CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlinked \$CH/data/adb/edge-core parent skips mount 7" "$CH/data/adb/edge-core/wifiscan" "$MOUNT_LOG_CONTENT"
+assert_contains "symlinked \$CH/system logs refusal" "mount path $CH/system is a symlink" "$LOG_CONTENT"
+assert_contains "symlinked \$CH/apex parent logs refusal" "mount path $CH/apex is a symlink" "$LOG_CONTENT"
+assert_contains "symlinked \$CH/data/adb/edge-core parent logs refusal" "mount path $CH/data/adb/edge-core is a symlink" "$LOG_CONTENT"
+if [ ! -e "$ESCAPE_DIR/com.android.runtime" ] && [ ! -e "$ESCAPE_DIR/wifiscan" ]; then
+  pass "symlinked parents do not create subdirs in escape target"
+else
+  fail "symlinked parents do not create subdirs in escape target" "subdir created in escape target"
+fi
+teardown_case
+
+# 14h. Mounts 5, 6, 7 capture mkdir -p stderr/rc and skip mount_with_retry on failure
+setup_case "optional_mounts_mkdir_errors"
+WIFISCAN_APP_DIR="$CASE_DIR/real_wifiscan"
+mkdir -p "$WIFISCAN_APP_DIR/files"
+
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$WIFISCAN_APP_DIR" ]; then
+    printf '10234\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  if [ "\$3" = "$WIFISCAN_APP_DIR" ]; then
+    printf '10234\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+cat > "$MOCK_BIN/chown" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+
+cat > "$MOCK_BIN/mkdir" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do
+  case "\$_arg" in
+    "$CH/system"|"$CH/apex/com.android.runtime"|"$CH/data/adb/edge-core/wifiscan")
+      printf 'mkdir: cannot create directory %s: Read-only file system\n' "\$_arg" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_MKDIR" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/mkdir"
+hash -r 2>/dev/null || true
+
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when optional mount mkdir -p fails"
+else
+  fail "prep() stays healthy when optional mount mkdir -p fails" "returned non-zero"
+fi
+
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "mkdir failure skips mount 5" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "mkdir failure skips mount 6" "$CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+assert_not_contains "mkdir failure skips mount 7" "$CH/data/adb/edge-core/wifiscan" "$MOUNT_LOG_CONTENT"
+assert_contains "mkdir failure logs mount 5 stderr and rc" "failed to create $CH/system (rc=1:" "$LOG_CONTENT"
+assert_contains "mkdir failure logs mount 6 stderr and rc" "failed to create $CH/apex/com.android.runtime (rc=1:" "$LOG_CONTENT"
+assert_contains "mkdir failure logs mount 7 stderr and rc" "failed to create $CH/data/adb/edge-core/wifiscan (rc=1:" "$LOG_CONTENT"
+assert_contains "mkdir failure logs Read-only file system stderr" "Read-only file system" "$LOG_CONTENT"
+teardown_case
+
+# 14i. boot/stage2-service.sh default WIFI_SOCKETS_VENDOR_SRC matches Stage 1 vendor path
+S2_VENDOR_DEFAULT=$(
+  env -u WIFI_SOCKETS_SRC -u WIFI_SOCKETS_VENDOR_SRC -u WIFI_SOCKETS_LEGACY_SRC \
+    DECK_STAGE2_LIB_ONLY=1 sh -c '. "$1"; printf "%s\n" "$WIFI_SOCKETS_VENDOR_SRC"' _ "$REPO_ROOT/boot/stage2-service.sh"
+)
+assert_eq "stage2-service.sh defaults WIFI_SOCKETS_VENDOR_SRC to /data/vendor/wifi/wpa/sockets" "/data/vendor/wifi/wpa/sockets" "$S2_VENDOR_DEFAULT"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
