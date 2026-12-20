@@ -147,10 +147,21 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     printf '%s\n' "$_out"
   }
 
+  _bcb_now_epoch() {
+    _bne_out=$(date +%s 2>/dev/null) || _bne_out=""
+    case "$_bne_out" in
+      ''|*[!0-9]*|0?*) printf '0\n' ;;
+      *) printf '%s\n' "$_bne_out" ;;
+    esac
+  }
+
   _bcb_lock_is_stale() {
     _rl_dir="$1"
     _rl_stale_secs="$2"
     _rl_now="$3"
+    case "$_rl_now" in
+      ''|*[!0-9]*|0|0?*) return 1 ;;
+    esac
     _rl_ts=""
     if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
       if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
@@ -204,8 +215,10 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     fi
 
     _acquired=0
-    _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+    _start_ts=$(_bcb_now_epoch)
     _deadline=$((_start_ts + _wait_secs))
+    _max_steps=$((_wait_secs * 20))
+    _wait_steps=0
     _attempt=0
     while true; do
       if [ -L "$_lock_dir" ]; then
@@ -213,7 +226,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       fi
       if mkdir "$_lock_dir" 2>/dev/null; then
         chmod 700 "$_lock_dir" 2>/dev/null || true
-        _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+        _now_ts=$(_bcb_now_epoch)
         printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
         _acquired=1
         break
@@ -221,7 +234,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       if [ -L "$_lock_dir" ] || [ ! -d "$_lock_dir" ]; then
         return 0
       fi
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+      _now_ts=$(_bcb_now_epoch)
       if _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
         _attempt=$((_attempt + 1))
         _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
@@ -230,10 +243,18 @@ if ! command -v rotate_log >/dev/null 2>&1; then
           continue
         fi
       fi
-      if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+      if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
         return 0
       fi
-      sleep 0.05 2>/dev/null || sleep 1
+      if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+        return 0
+      fi
+      if sleep 0.05 2>/dev/null; then
+        _wait_steps=$((_wait_steps + 1))
+      else
+        sleep 1 2>/dev/null || true
+        _wait_steps=$((_wait_steps + 20))
+      fi
     done
 
     if [ "$_acquired" -ne 1 ]; then
@@ -243,6 +264,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     if [ ! -L "$_log" ] && [ -f "$_log" ]; then
       _size=$(get_file_size "$_log") || _size=0
       if [ "$_size" -ge "$_max_bytes" ]; then
+        _copy_ok=1
         if [ "$_max_backups" -gt 0 ]; then
           rm -f "${_log}.${_max_backups}" 2>/dev/null
           _i=$((_max_backups - 1))
@@ -254,9 +276,16 @@ if ! command -v rotate_log >/dev/null 2>&1; then
             _i=$((_i - 1))
           done
           rm -f "${_log}.1" 2>/dev/null
-          cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+          if cp "${_log}" "${_log}.1" 2>/dev/null; then
+            chmod 600 "${_log}.1" 2>/dev/null || true
+          else
+            rm -f "${_log}.1" 2>/dev/null || true
+            _copy_ok=0
+          fi
         fi
-        : > "${_log}" 2>/dev/null || true
+        if [ "$_copy_ok" -eq 1 ]; then
+          : > "${_log}" 2>/dev/null || true
+        fi
       fi
     fi
 

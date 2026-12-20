@@ -196,6 +196,12 @@ MOCK_DATE_BIN="$TMPDIR_ROOT/mock_date_bin"
 mkdir -p "$MOCK_DATE_BIN"
 cat > "$MOCK_DATE_BIN/date" <<'EOF'
 #!/bin/sh
+for _arg in "$@"; do
+  if [ "$_arg" = "+%s" ]; then
+    printf '12\n'
+    exit 0
+  fi
+done
 printf '19700101T000012Z\n'
 EOF
 chmod 755 "$MOCK_DATE_BIN/date"
@@ -646,6 +652,112 @@ for _target in \
     pass "$_target has zero references to /data/local/deck.log"
   fi
 done
+
+# ============================================================================
+# 5. Boot rotate_log hardening regressions (99-deck.sh, stage2-service.sh, bcb_hygiene.sh)
+# ============================================================================
+RL_TEST_ROOT="$TMPDIR_ROOT/rotate_log_hardening"
+mkdir -p "$RL_TEST_ROOT/bin_nonnum_date" "$RL_TEST_ROOT/bin_fail_date" "$RL_TEST_ROOT/bin_fail_cp" "$RL_TEST_ROOT/bin_fail_chmod"
+
+cat > "$RL_TEST_ROOT/bin_nonnum_date/date" <<'EOF'
+#!/bin/sh
+printf '19700101T000012Z\n'
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_date/date" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_cp/cp" <<'EOF'
+#!/bin/sh
+if [ -n "${2:-}" ]; then
+  printf 'PARTIAL_COPY' > "$2" 2>/dev/null || true
+fi
+exit 1
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_chmod/chmod" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 \
+  "$RL_TEST_ROOT/bin_nonnum_date/date" \
+  "$RL_TEST_ROOT/bin_fail_date/date" \
+  "$RL_TEST_ROOT/bin_fail_cp/cp" \
+  "$RL_TEST_ROOT/bin_fail_chmod/chmod"
+
+_run_boot_rotate_case() {
+  _rb_label="$1"
+  _rb_load_cmd="$2"
+  _rb_case_dir="$RL_TEST_ROOT/$_rb_label"
+  mkdir -p "$_rb_case_dir"
+
+  # 5a. Non-numeric date +%s does not abort and still rotates cleanly
+  _rb_log="$_rb_case_dir/nonnum.log"
+  printf 'NONNUM_PAYLOAD_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$_rb_log"
+  PATH="$RL_TEST_ROOT/bin_nonnum_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_log"
+  assert_eq "$_rb_label: non-numeric date +%s returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: non-numeric date +%s creates .1 backup" "${_rb_log}.1" "NONNUM_PAYLOAD_"
+  assert_eq "$_rb_label: non-numeric date +%s truncates active log" "0" "$(wc -c < "$_rb_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_log}.rotate.lock" ]; then
+    pass "$_rb_label: non-numeric date +%s releases lock"
+  else
+    fail "$_rb_label: non-numeric date +%s left lock behind"
+  fi
+
+  # 5b. Failing date +%s under an active lock exits bounded without reclaiming lock
+  _rb_lock_log="$_rb_case_dir/locked.log"
+  printf 'LOCKED_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$_rb_lock_log"
+  mkdir -p "${_rb_lock_log}.rotate.lock"
+  printf '999999 1\n' > "${_rb_lock_log}.rotate.lock/owner"
+  if command -v timeout >/dev/null 2>&1; then
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    _rb_rc=$?
+  else
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    _rb_rc=$?
+  fi
+  assert_eq "$_rb_label: failing date +%s under active lock exits 0 within timeout" "0" "$_rb_rc"
+  if [ -d "${_rb_lock_log}.rotate.lock" ] && [ -f "${_rb_lock_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: failing date +%s does not reclaim active lock"
+  else
+    fail "$_rb_label: failing date +%s unexpectedly reclaimed active lock"
+  fi
+  assert_file_contains "$_rb_label: failing date +%s under active lock preserves active log" "$_rb_lock_log" "LOCKED_PAYLOAD_"
+  rm -rf "${_rb_lock_log}.rotate.lock"
+
+  # 5c. Failing cp preserves active log, removes partial .1, and releases lock
+  _rb_cp_log="$_rb_case_dir/fail_cp.log"
+  printf 'KEEP_ME_ON_CP_FAIL_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n' > "$_rb_cp_log"
+  PATH="$RL_TEST_ROOT/bin_fail_cp:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_cp_log"
+  assert_eq "$_rb_label: failing cp returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: failing cp preserves active log contents" "$_rb_cp_log" "KEEP_ME_ON_CP_FAIL_"
+  if [ ! -e "${_rb_cp_log}.1" ]; then
+    pass "$_rb_label: failing cp removes partial .1 backup"
+  else
+    fail "$_rb_label: failing cp left partial .1 backup behind"
+  fi
+  if [ ! -e "${_rb_cp_log}.rotate.lock" ]; then
+    pass "$_rb_label: failing cp releases lock"
+  else
+    fail "$_rb_label: failing cp left lock behind"
+  fi
+
+  # 5d. Failing chmod after successful cp still truncates active log and releases lock
+  _rb_chmod_log="$_rb_case_dir/fail_chmod.log"
+  printf 'CHMOD_FAIL_OK_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n' > "$_rb_chmod_log"
+  PATH="$RL_TEST_ROOT/bin_fail_chmod:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_chmod_log"
+  assert_eq "$_rb_label: failing chmod after cp returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: failing chmod after cp preserves .1 backup" "${_rb_chmod_log}.1" "CHMOD_FAIL_OK_"
+  assert_eq "$_rb_label: failing chmod after cp still truncates active log" "0" "$(wc -c < "$_rb_chmod_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_chmod_log}.rotate.lock" ]; then
+    pass "$_rb_label: failing chmod after cp releases lock"
+  else
+    fail "$_rb_label: failing chmod after cp left lock behind"
+  fi
+}
+
+_run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
+_run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+_run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
