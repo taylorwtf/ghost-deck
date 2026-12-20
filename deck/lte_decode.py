@@ -5,11 +5,14 @@
 import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
-for p in ("/root/deck/pylibs",):
-    if p not in sys.path:
+for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
+    if p and p not in sys.path:
         sys.path.insert(0, p)
 
-RING = "/root/deck/lte/ring"
+from state_io import atomic_update_json, atomic_write_json
+
+RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
+RING = RINGS[-1]
 
 def ensure_pycrate():
     try:
@@ -272,16 +275,13 @@ def sib1_facts(top):
 
 def load_state():
     try:
-        with open(STATE_F) as sf:
-            return json.load(sf)
+        with open(STATE_F, "r", encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    with open(tmp, "w") as sf:
-        json.dump(st, sf)
-    os.replace(tmp, STATE_F)
+    atomic_write_json(STATE_F, st)
 
 _sha_cache = {}
 
@@ -353,8 +353,8 @@ def decode_once():
         st = load_state()
         known = {}
         try:
-            with open(CELLS_F) as cf:
-                for r in json.load(cf):
+            with open(CELLS_F, "r", encoding="utf-8") as fh:
+                for r in json.load(fh):
                     known[(r.get("pci"), r.get("earfcn"))] = r
         except Exception:
             pass
@@ -367,30 +367,31 @@ def decode_once():
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
+        pending_offsets = {}
         phy_rows = []
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = sorted(os.listdir(RING))
-        ring_set = set(ring_files)
+        ring_files = [(ring, path) for ring in RINGS for path in sorted(os.listdir(ring))]
+        ring_set = {ring + ":" + path for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
-        for path in ring_files:
+        for ring, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
-            p = os.path.join(RING, path)
+            p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(path, 0)
+            off = st["offsets"].get(ring + ":" + path, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(path)
+                cached = _sha_cache.get(ring + ":" + path)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
@@ -473,10 +474,10 @@ def decode_once():
                             cells[(phy, freq)] = rec
                             n_parsed += 1
             if hasher is not None:
-                _sha_cache[path] = (ino, hashed_off, hasher)
+                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(path, None)
-            st["offsets"][path] = off
+                _sha_cache.pop(ring + ":" + path, None)
+            pending_offsets[ring + ":" + path] = off
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
@@ -502,51 +503,39 @@ def decode_once():
             phy_rows = samples[::step][-240:]
             try:
                 tail = samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                with open(tmp, "w") as out_f:
-                    json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                               "last_rssi": samples[-1][1],
-                               "n": len(samples)}, out_f)
-                os.replace(tmp, PHY_F)
+                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
+                                          "last_rssi": samples[-1][1],
+                                          "n": len(samples)})
             except Exception:
                 pass
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "last": fp,
-                           "fps": [f for _, f in mibs][-20:]}, out_f)
-            os.replace(tmp, MIB_F)
+            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
+                                      "fps": [f for _, f in mibs][-20:]})
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
-            tmp = PAGE_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                          out_f)
-            os.replace(tmp, PAGE_F)
+            atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
-            tmp = CELLS_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump(list(known.values())[-200:], out_f)
-            os.replace(tmp, CELLS_F)
+            atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
             cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
         try:
-            if _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
-                           phy_rows=phy_rows, mib_rows=mib_rows,
-                           paging_rows=paging_rows, cells_rows=cells_rows):
-                if manifest_shas:
-                    st.setdefault("sha", {}).update(manifest_shas)
+            flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                                  phy_rows=phy_rows, mib_rows=mib_rows,
+                                  paging_rows=paging_rows, cells_rows=cells_rows)
+            st["offsets"].update(pending_offsets)
+            if flushed and manifest_shas:
+                st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
         save_state(st)
@@ -568,20 +557,14 @@ def decode_once():
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
     # merge into lte_state.json written by lte_watch; do not clobber its fields
-    ls = {}
-    try:
-        with open(LTE_STATE) as lf:
-            ls = json.load(lf)
-    except Exception:
-        pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-        pass  # nothing new decoded; keep prior decoded fields
-    else:
+    def _merge_lte_state(ls):
+        if not isinstance(ls, dict):
+            ls = {}
+        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
+            return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    with open(tmp, "w") as lf:
-        json.dump(ls, lf)
-    os.replace(tmp, LTE_STATE)
+        return ls
+    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
