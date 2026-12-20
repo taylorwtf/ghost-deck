@@ -621,6 +621,412 @@ class TestOperatorAssets(unittest.TestCase):
         tmp_files = [f for f in os.listdir(self.assets_dir) if f.endswith(".tmp")]
         self.assertEqual(tmp_files, [])
 
+    def test_op_active_normalizes_legacy_query_strings_without_resetting_to_recon01(self):
+        # Replace operator_hud.png with operator_hud.webp to match legacy migration
+        os.unlink(os.path.join(self.assets_dir, "operator_hud.png"))
+        with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "id": "legacy",
+                    "name": "VALKYRIE",
+                    "portrait": "/assets/operator_hud.png?v=rig2",
+                    "video": "/assets/operator_splash.mp4?v=mindelta1",
+                    "source": "local",
+                },
+                fh,
+            )
+
+        status, payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        act = payload["active"]
+        self.assertEqual(act["name"], "VALKYRIE")
+        self.assertEqual(act["portrait"], "/assets/operator_hud.webp")
+        self.assertEqual(act["video"], "/assets/operator_splash.mp4")
+
+        # Active custom codename should also appear in the roster list
+        by_portrait = {item["portrait"]: item for item in payload["items"]}
+        self.assertEqual(by_portrait["/assets/operator_hud.webp"]["name"], "VALKYRIE")
+
+    def test_roster_sidecar_persists_custom_codenames_across_select_and_list(self):
+        # Select operator_rig.png with custom codename VALKYRIE
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "VALKYRIE",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["active"]["name"], "VALKYRIE")
+
+        # roster.json sidecar should persist the custom metadata
+        roster_path = os.path.join(self.assets_dir, "roster.json")
+        self.assertTrue(os.path.isfile(roster_path))
+        with open(roster_path, "r", encoding="utf-8") as fh:
+            roster_data = json.load(fh)
+        self.assertEqual(roster_data["/assets/operator_rig.png"]["name"], "VALKYRIE")
+
+        # Switch away to another operator
+        status, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.png",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+
+        # Listing should still preserve VALKYRIE for operator_rig.png
+        status, list_payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait = {item["portrait"]: item for item in list_payload["items"]}
+        self.assertEqual(by_portrait["/assets/operator_rig.png"]["name"], "VALKYRIE")
+        self.assertEqual(by_portrait["/assets/operator_hud.png"]["name"], "RECON01")
+
+    def test_op_generate_same_second_unique_filenames_and_roster_metadata(self):
+        import base64
+        from unittest import mock
+
+        img_a = b"\x89PNG\r\n\x1a\nIMAGE_A_BYTES"
+        img_b = b"\x89PNG\r\n\x1a\nIMAGE_B_BYTES"
+        responses = [img_a, img_b]
+        call_idx = {"n": 0}
+
+        class _FakeResp:
+            def __init__(self, raw_bytes):
+                self._body = json.dumps(
+                    {"data": [{"b64_json": base64.b64encode(raw_bytes).decode("ascii")}]}
+                ).encode("utf-8")
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=60):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.x.ai" in url:
+                raw = responses[call_idx["n"]]
+                call_idx["n"] += 1
+                return _FakeResp(raw)
+            return real_urlopen(req, timeout=timeout)
+
+        real_urlopen = urllib.request.urlopen
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen), mock.patch(
+            "deck_server.time.time", return_value=1700000123.45
+        ):
+            s1, p1 = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyberpunk recon", "name": "VALKYRIE", "api_key": "test-key", "save_key": False},
+            )
+            s2, p2 = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "orbital sigint", "name": "SPECTRE", "api_key": "test-key", "save_key": False},
+            )
+
+        self.assertEqual(s1, 200)
+        self.assertEqual(s2, 200)
+        self.assertTrue(p1["ok"])
+        self.assertTrue(p2["ok"])
+
+        port1 = p1["active"]["portrait"]
+        port2 = p2["active"]["portrait"]
+        self.assertRegex(port1, r"^/assets/grok_1700000123_[0-9a-f]{8}\.png$")
+        self.assertRegex(port2, r"^/assets/grok_1700000123_[0-9a-f]{8}\.png$")
+        self.assertNotEqual(port1, port2)
+
+        # Verify bytes on disk were not overwritten
+        with open(os.path.join(self.assets_dir, os.path.basename(port1)), "rb") as fh:
+            self.assertEqual(fh.read(), img_a)
+        with open(os.path.join(self.assets_dir, os.path.basename(port2)), "rb") as fh:
+            self.assertEqual(fh.read(), img_b)
+
+        # Verify both custom codenames appear in /api/operator/list
+        s_list, list_payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(s_list, 200)
+        by_portrait = {item["portrait"]: item for item in list_payload["items"]}
+        self.assertEqual(by_portrait[port1]["name"], "VALKYRIE")
+        self.assertEqual(by_portrait[port1]["prompt"], "cyberpunk recon")
+        self.assertEqual(by_portrait[port2]["name"], "SPECTRE")
+        self.assertEqual(by_portrait[port2]["prompt"], "orbital sigint")
+
+    def test_op_generate_concurrent_request_returns_409(self):
+        import base64
+        from unittest import mock
+
+        started = threading.Event()
+        release = threading.Event()
+        xai_calls = {"n": 0}
+
+        class _SlowResp:
+            def read(self):
+                return json.dumps(
+                    {"data": [{"b64_json": base64.b64encode(b"\x89PNG\r\n\x1a\nOK").decode("ascii")}]}
+                ).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        real_urlopen = urllib.request.urlopen
+
+        def _fake_urlopen(req, timeout=60):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.x.ai" in url:
+                xai_calls["n"] += 1
+                started.set()
+                release.wait(timeout=5)
+                return _SlowResp()
+            return real_urlopen(req, timeout=timeout)
+
+        first_result = {}
+
+        def _run_first():
+            first_result["res"] = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "first prompt", "name": "ALPHA", "api_key": "test-key", "save_key": False},
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            t1 = threading.Thread(target=_run_first)
+            t1.start()
+            self.assertTrue(started.wait(timeout=5), "First generate request did not reach xAI")
+
+            s2, p2 = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "second prompt", "name": "BETA", "api_key": "test-key", "save_key": False},
+            )
+            release.set()
+            t1.join(timeout=5)
+
+        self.assertEqual(s2, 409)
+        self.assertEqual(p2, {"ok": False, "err": "generation already in progress"})
+        self.assertEqual(xai_calls["n"], 1)
+        s1, p1 = first_result["res"]
+        self.assertEqual(s1, 200)
+        self.assertTrue(p1["ok"])
+        self.assertEqual(p1["active"]["name"], "ALPHA")
+
+    def test_operator_studio_client_guards_and_es5(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        # Requirement 7: #opGoBtn is a <button type="button">
+        self.assertIn('<button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>', html)
+
+        # Extract entire Operator Studio IIFE
+        marker = "// ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO ================="
+        start = html.index(marker)
+        end = html.index("</script>", start)
+        iife_src = html[start:end]
+
+        # Enforce strict ES5 across the entire Operator Studio IIFE
+        for pattern, label in [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, iife_src),
+                f"ES5 violation ({label}) found in Operator Studio IIFE",
+            )
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for client guard verification")
+
+        driver = (
+            "var window = {};\n"
+            "var VIEW = 'hud';\n"
+            "var HUD_CONS = [], HUD_HOVER = null, DRAWK = null, DW = null;\n"
+            "var toasts = [], sfxLog = [], fieldErrors = [], images = [], drawTexts = [], drawImages = [];\n"
+            "var fetchLog = [], pendingGenResolve = null, fetchMode = 'init';\n"
+            "function toast(m){ toasts.push(String(m)); }\n"
+            "function sfx(k){ sfxLog.push(String(k)); }\n"
+            "function esc(s){ return String(s||''); }\n"
+            "function setFieldError(el,errEl,msg){ fieldErrors.push(msg); if(errEl) errEl.textContent=msg; }\n"
+            "function clearFieldError(el,errEl){ if(errEl) errEl.textContent=''; }\n"
+            "var rafCb = null;\n"
+            "function requestAnimationFrame(cb){ rafCb = cb; }\n"
+            "function Image(){ this.onload=null; this.onerror=null; this.src=''; this.naturalWidth=100; this.naturalHeight=100; images.push(this); }\n"
+            "var fakeCtx = {\n"
+            "  clearRect:function(){}, strokeStyle:'', lineWidth:1, beginPath:function(){}, moveTo:function(){}, lineTo:function(){}, stroke:function(){},\n"
+            "  fillStyle:'', font:'', textAlign:'left', save:function(){}, restore:function(){}, fillRect:function(){},\n"
+            "  drawImage:function(im){ drawImages.push(im); },\n"
+            "  fillText:function(txt){ drawTexts.push(txt); }\n"
+            "};\n"
+            "var els = {\n"
+            "  opRoster: {innerHTML:'', querySelectorAll:function(){return [];}},\n"
+            "  opGenStat: {textContent:''},\n"
+            "  opPrompt: {value:'cyberpunk recon', addEventListener:function(){}},\n"
+            "  opName: {value:'VALKYRIE'},\n"
+            "  opKey: {value:''},\n"
+            "  opPromptErr: {textContent:''},\n"
+            "  opGoBtn: {textContent:'GENERATE WITH GROK', disabled:false, onclick:null},\n"
+            "  opBtn: {onclick:null}, opDrawer: {style:{display:'none'}}, opCycleBtn: {onclick:null},\n"
+            "  opCanvas: {width:276, height:316, getContext:function(){return fakeCtx;}},\n"
+            "  bootOpName: {textContent:''}, bootOpTag: {textContent:''}, bootOpStat: {textContent:''},\n"
+            "  opTitle: {textContent:''}, opSrc: {textContent:''},\n"
+            "  bootVid: {style:{}, getAttribute:function(){return '';}, setAttribute:function(){}, pause:function(){}, load:function(){}, play:function(){}},\n"
+            "  bootOpImg: {style:{}, src:''}\n"
+            "};\n"
+            "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+            "var document = { querySelectorAll: function(){ return []; } };\n"
+            "function fetch(url, opts){\n"
+            "  fetchLog.push({url:url, opts:opts||null});\n"
+            "  if(url === '/api/operator/list'){\n"
+            "    if(fetchMode === 'init'){\n"
+            "      return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({\n"
+            "        active:{name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'},\n"
+            "        items:[\n"
+            "          {name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'},\n"
+            "          {name:'VALKYRIE', portrait:'/assets/operator_rig.png', video:'', source:'local'}\n"
+            "        ],\n"
+            "        grok_ready:true\n"
+            "      }); }});\n"
+            "    }\n"
+            "    if(fetchMode === 'list_401'){\n"
+            "      return Promise.resolve({ok:false, status:401, json:function(){ return Promise.resolve({ok:false, err:'unauthorized'}); }});\n"
+            "    }\n"
+            "    if(fetchMode === 'list_500'){\n"
+            "      return Promise.resolve({ok:false, status:500, json:function(){ return Promise.resolve({ok:false, err:'boom'}); }});\n"
+            "    }\n"
+            "    if(fetchMode === 'post_gen'){\n"
+            "      return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({\n"
+            "        active:{name:'VALKYRIE', portrait:'/assets/grok_1_abcd1234.png?v=1', video:'', source:'grok'},\n"
+            "        items:[\n"
+            "          {name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'},\n"
+            "          {name:'VALKYRIE', portrait:'/assets/grok_1_abcd1234.png?v=1', video:'', source:'grok'}\n"
+            "        ],\n"
+            "        grok_ready:true\n"
+            "      }); }});\n"
+            "    }\n"
+            "  }\n"
+            "  if(url === '/api/operator/generate'){\n"
+            "    return new Promise(function(resolve){ pendingGenResolve = resolve; });\n"
+            "  }\n"
+            "  if(url === '/api/operator/select'){\n"
+            "    if(fetchMode === 'select_500'){\n"
+            "      return Promise.resolve({ok:false, status:500, json:function(){ return Promise.resolve({ok:false, err:'disk full'}); }});\n"
+            "    }\n"
+            "    return Promise.resolve({ok:true, status:200, json:function(){ return Promise.resolve({ok:true, active:JSON.parse(opts.body)}); }});\n"
+            "  }\n"
+            "  return Promise.reject(new Error('unexpected '+url));\n"
+            "}\n"
+            + iife_src
+            + "\n"
+            "function flush(){ return new Promise(function(r){ setTimeout(r, 25); }); }\n"
+            "var out = {};\n"
+            "flush().then(function(){\n"
+            "  // Initial image loads successfully\n"
+            "  images[0].onload();\n"
+            "  out.rosterInit = els.opRoster.innerHTML;\n"
+            "  // Test 401 preserves roster\n"
+            "  fetchMode = 'list_401';\n"
+            "  els.opBtn.onclick();\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.rosterAfter401 = els.opRoster.innerHTML;\n"
+            "  out.statAfter401 = els.opGenStat.textContent;\n"
+            "  out.toastAfter401 = toasts[toasts.length - 1];\n"
+            "  // Test 500 preserves roster\n"
+            "  fetchMode = 'list_500';\n"
+            "  els.opBtn.onclick();\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.rosterAfter500 = els.opRoster.innerHTML;\n"
+            "  out.statAfter500 = els.opGenStat.textContent;\n"
+            "  // Test double-click on #opGoBtn dispatches only 1 POST\n"
+            "  fetchMode = 'post_gen';\n"
+            "  els.opGoBtn.onclick();\n"
+            "  out.disabledWhileGen = els.opGoBtn.disabled;\n"
+            "  els.opGoBtn.onclick();\n"
+            "  out.genPostCount = fetchLog.filter(function(f){ return f.url === '/api/operator/generate'; }).length;\n"
+            "  pendingGenResolve({ok:true, status:200, json:function(){ return Promise.resolve({ok:true, active:{name:'VALKYRIE', portrait:'/assets/grok_1_abcd1234.png?v=1', video:'', source:'grok'}}); }});\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.disabledAfterGen = els.opGoBtn.disabled;\n"
+            "  out.statAfterGen = els.opGenStat.textContent;\n"
+            "  // Check last Image src has no double '?'\n"
+            "  var lastImg = images[images.length - 1];\n"
+            "  out.lastImgSrc = lastImg.src;\n"
+            "  // Trigger onerror on lastImg, then run drawOpRig()\n"
+            "  drawTexts = []; drawImages = [];\n"
+            "  lastImg.onerror();\n"
+            "  rafCb();\n"
+            "  out.drawTextsOnErr = drawTexts.slice();\n"
+            "  out.drawImagesOnErr = drawImages.length;\n"
+            "  // Stale image onload should be ignored\n"
+            "  var staleImg = images[0];\n"
+            "  staleImg.onload();\n"
+            "  drawTexts = []; drawImages = [];\n"
+            "  rafCb();\n"
+            "  out.drawImagesAfterStale = drawImages.length;\n"
+            "  // Failing selectOperator shows error toast and alert sfx\n"
+            "  fetchMode = 'select_500';\n"
+            "  toasts = []; sfxLog = [];\n"
+            "  els.opCycleBtn.onclick();\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.selectErrToast = toasts[toasts.length - 1];\n"
+            "  out.selectErrSfx = sfxLog[sfxLog.length - 1];\n"
+            "  var selCall = fetchLog.filter(function(f){ return f.url === '/api/operator/select'; })[0];\n"
+            "  out.cycleSentName = JSON.parse(selCall.opts.body).name;\n"
+            "  console.log(JSON.stringify(out));\n"
+            "});\n"
+        )
+
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertIn("VALKYRIE", out["rosterInit"])
+        self.assertEqual(out["rosterAfter401"], out["rosterInit"])
+        self.assertIn("401", out["statAfter401"])
+        self.assertIn("401", out["toastAfter401"])
+        self.assertEqual(out["rosterAfter500"], out["rosterInit"])
+        self.assertIn("500", out["statAfter500"])
+        self.assertTrue(out["disabledWhileGen"])
+        self.assertFalse(out["disabledAfterGen"])
+        self.assertEqual(out["genPostCount"], 1)
+        self.assertEqual(out["statAfterGen"], "SYNTH LOCKED · VALKYRIE")
+        self.assertEqual(out["lastImgSrc"].count("?"), 1)
+        self.assertIn("?v=1&t=", out["lastImgSrc"])
+        self.assertIn("PORTRAIT UNAVAILABLE", out["drawTextsOnErr"])
+        self.assertEqual(out["drawImagesOnErr"], 0)
+        self.assertEqual(out["drawImagesAfterStale"], 0)
+        self.assertEqual(out["selectErrToast"], "disk full")
+        self.assertEqual(out["selectErrSfx"], "alert")
+        self.assertEqual(out["cycleSentName"], "RECON01")
+
 
 if __name__ == "__main__":
     unittest.main()

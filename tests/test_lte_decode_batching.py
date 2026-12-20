@@ -254,7 +254,10 @@ class TestLteDecodeBatching(unittest.TestCase):
         # Verify st["sha"] updated for both files
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["sha"], sizes)
+        self.assertEqual(
+            state["sha"],
+            {f"{self.ring_dir}:{k}": v for k, v in sizes.items()},
+        )
 
         # Verify JSON sidecars and stdout summary
         for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
@@ -430,7 +433,7 @@ class TestLteDecodeBatching(unittest.TestCase):
                             else sizes
                         )
                         self.assertEqual(state_after_retry["offsets"], _exp_offsets)
-                        self.assertEqual(state_after_retry["sha"], sizes)
+                        self.assertEqual(state_after_retry["sha"], _exp_offsets)
                         summary = json.loads(out.strip())
                         self.assertEqual(
                             summary, {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2}
@@ -467,7 +470,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         with open(self.paths["STATE_F"]) as sf:
             st3 = json.load(sf)
         self.assertEqual(st3["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1) + len(chunk2))
-        self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["sha"][f"{self.ring_dir}:0001.dlf"], len(chunk1) + len(chunk2))
 
         conn = sqlite3.connect(self.db_path)
         try:
