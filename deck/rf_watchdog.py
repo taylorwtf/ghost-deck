@@ -276,13 +276,12 @@ def run_cycle(base, alerts, dirty=False):
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in alerts):
+                        if fresh("EVIL_TWIN", key):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", key):
-                                alerts.append(_d)
-                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                           (ts, "watchdog", "EVIL_TWIN", _d["data"]))
+                            alerts.append(_d)
+                            db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                       (ts, "watchdog", "EVIL_TWIN", _d["data"]))
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True

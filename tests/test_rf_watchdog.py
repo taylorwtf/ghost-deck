@@ -224,6 +224,82 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual([a for a in alerts_after_clear if a.get("rule") == "EVIL_TWIN"], [])
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
 
+    def test_evil_twin_ha_push_and_realert_after_cooldown(self):
+        t0 = 1_700_000_000.0
+        b1 = "aa:00:00:00:00:01"
+        b2 = "aa:00:00:00:00:02"
+        expected_key = f"EVIL_TWIN:CafeWiFi:{b1}:{b2}"
+
+        self._insert_wifi([
+            (b1, "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            (b2, "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+        ])
+
+        pushes = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushes.append((entity, state, attrs))
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 1)
+        self.assertEqual(evil_alerts[0]["sev"], "HIGH")
+        self.assertEqual(evil_alerts[0]["key"], expected_key)
+        self.assertEqual(evil_alerts[0]["data"], f"CafeWiFi: {b2}@2437 vs {b1}@2412")
+
+        evil_pushes = [p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_pushes), 1)
+        _, _, attrs = evil_pushes[0]
+        self.assertEqual(attrs["sev"], "HIGH")
+        self.assertEqual(attrs["key"], expected_key)
+        self.assertEqual(attrs["data"], evil_alerts[0]["data"])
+        self.assertTrue(attrs["ts"])
+
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # Within 900s cooldown, both BSSIDs are now in ssid_bss so both BSSID orders
+        # (b1 vs b2 and b2 vs b1) are evaluated and must be suppressed.
+        t1 = t0 + 60.0
+        self._insert_wifi([
+            (b1, "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t1),
+            (b2, "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t1),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # After the 900s cooldown expires, re-alerting must fire across alerts, HA push,
+        # and SQLite events even while the original alert remains in alerts, and the
+        # reversed BSSID order in the same cycle must still be suppressed.
+        t2 = t0 + 901.0
+        self._insert_wifi([
+            (b1, "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t2),
+            (b2, "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t2),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        evil_alerts_after = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts_after), 2)
+        self.assertEqual(evil_alerts_after[0]["key"], expected_key)
+        self.assertEqual(evil_alerts_after[1]["key"], expected_key)
+        self.assertEqual(evil_alerts_after[1]["sev"], "HIGH")
+
+        evil_pushes_after = [p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_pushes_after), 2)
+        self.assertEqual(evil_pushes_after[-1][2]["key"], expected_key)
+        self.assertEqual(evil_pushes_after[-1][2]["data"], evil_alerts_after[-1]["data"])
+
+        evil_events_after = self._fetch_events("EVIL_TWIN")
+        self.assertEqual(len(evil_events_after), 2)
+        self.assertEqual(evil_events_after[-1][1], "watchdog")
+        self.assertEqual(evil_events_after[-1][2], "EVIL_TWIN")
+        self.assertEqual(evil_events_after[-1][3], evil_alerts_after[-1]["data"])
+
     def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
         now_ts = time.time()
         stale_ts = now_ts - (7 * 86400)
