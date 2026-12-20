@@ -739,6 +739,132 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         conn.close()
         self.assertEqual(sib1_pcis, [203, 206])
 
+    def test_missing_and_unreadable_ring_dir_does_not_abort_decode_once(self):
+        missing_usb_ring = os.path.join(self.tmpdir, "usb_ring_missing")
+        dlf_name = "0001.dlf"
+        dlf_path = os.path.join(self.ring_dir, dlf_name)
+        blob = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84)) * 3
+        with open(dlf_path, "wb") as fh:
+            fh.write(blob)
+        self._make_quiescent(dlf_path)
+
+        lte_decode.RINGS = [missing_usb_ring, self.ring_dir]
+        lte_decode._rspec = False
+        lte_decode.decode_once()
+
+        expected_sha = hashlib.sha256(blob).hexdigest()[:32]
+        conn = sqlite3.connect(self.rfdb)
+        rows = conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+        conn.close()
+        self.assertEqual(rows, [(dlf_name, len(blob), expected_sha)])
+        self.assertTrue(os.path.exists(self.state_f))
+
+        # Also verify OSError (e.g. PermissionError) on os.listdir for an existing ring dir
+        unreadable_usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(unreadable_usb_ring, exist_ok=True)
+        dlf2_name = "0002.dlf"
+        dlf2_path = os.path.join(self.ring_dir, dlf2_name)
+        blob2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-89)) * 2
+        with open(dlf2_path, "wb") as fh:
+            fh.write(blob2)
+        self._make_quiescent(dlf2_path)
+
+        orig_listdir = os.listdir
+
+        def flaky_listdir(p):
+            if p == unreadable_usb_ring:
+                raise PermissionError("unreadable usb_ring")
+            return orig_listdir(p)
+
+        lte_decode.RINGS = [unreadable_usb_ring, self.ring_dir]
+        with mock.patch("lte_decode.os.listdir", side_effect=flaky_listdir):
+            lte_decode.decode_once()
+
+        conn = sqlite3.connect(self.rfdb)
+        rows2 = dict(
+            (r[0], (r[1], r[2]))
+            for r in conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+        )
+        conn.close()
+        self.assertIn(dlf2_name, rows2)
+        self.assertEqual(rows2[dlf2_name], (len(blob2), hashlib.sha256(blob2).hexdigest()[:32]))
+
+    def test_dual_ring_same_filename_manifest_and_sha_keys_do_not_collide(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode._rspec = False
+
+        # Same-pass collision with identical file sizes and different payloads
+        usb_blob = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-75)) * 4
+        local_blob = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-95)) * 4
+        self.assertEqual(len(usb_blob), len(local_blob))
+        self.assertNotEqual(usb_blob, local_blob)
+
+        usb_p1 = os.path.join(usb_ring, "0001.dlf")
+        local_p1 = os.path.join(self.ring_dir, "0001.dlf")
+        with open(usb_p1, "wb") as fh:
+            fh.write(usb_blob)
+        with open(local_p1, "wb") as fh:
+            fh.write(local_blob)
+        self._make_quiescent(usb_p1)
+        self._make_quiescent(local_p1)
+
+        # Seed a legacy unprefixed st["sha"] key to verify upgrade preserves it and still hashes
+        with open(self.state_f, "w", encoding="utf-8") as fh:
+            json.dump({"offsets": {}, "sha": {"legacy.dlf": 42}}, fh)
+
+        lte_decode.decode_once()
+
+        usb_sha = hashlib.sha256(usb_blob).hexdigest()[:32]
+        local_sha = hashlib.sha256(local_blob).hexdigest()[:32]
+        conn = sqlite3.connect(self.rfdb)
+        manifest = {
+            r[0]: (r[1], r[2])
+            for r in conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+        }
+        conn.close()
+        self.assertEqual(manifest["usb__0001.dlf"], (len(usb_blob), usb_sha))
+        self.assertEqual(manifest["0001.dlf"], (len(local_blob), local_sha))
+
+        with open(self.state_f, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["sha"]["legacy.dlf"], 42)
+        self.assertEqual(st["sha"][f"{usb_ring}:0001.dlf"], len(usb_blob))
+        self.assertEqual(st["sha"][f"{self.ring_dir}:0001.dlf"], len(local_blob))
+
+        # Cross-pass collision: same filename and identical size arrives in local ring on next pass
+        usb_blob2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-72)) * 2
+        local_blob2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-98)) * 2
+        self.assertEqual(len(usb_blob2), len(local_blob2))
+
+        usb_p2 = os.path.join(usb_ring, "0002.dlf")
+        with open(usb_p2, "wb") as fh:
+            fh.write(usb_blob2)
+        self._make_quiescent(usb_p2)
+        lte_decode.decode_once()
+
+        local_p2 = os.path.join(self.ring_dir, "0002.dlf")
+        with open(local_p2, "wb") as fh:
+            fh.write(local_blob2)
+        self._make_quiescent(local_p2)
+        lte_decode.decode_once()
+
+        conn = sqlite3.connect(self.rfdb)
+        manifest2 = {
+            r[0]: (r[1], r[2])
+            for r in conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+        }
+        conn.close()
+        self.assertEqual(
+            manifest2["usb__0002.dlf"],
+            (len(usb_blob2), hashlib.sha256(usb_blob2).hexdigest()[:32]),
+        )
+        self.assertEqual(
+            manifest2["0002.dlf"],
+            (len(local_blob2), hashlib.sha256(local_blob2).hexdigest()[:32]),
+        )
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):
@@ -1245,7 +1371,7 @@ class TestShortReadGuardAndDeferredSealing(unittest.TestCase):
                     conn.close()
                     self.assertEqual(
                         rows,
-                        [("0001_usb.dlf", len(pkt_usb), hashlib.sha256(pkt_usb).hexdigest()[:32])],
+                        [("usb__0001_usb.dlf", len(pkt_usb), hashlib.sha256(pkt_usb).hexdigest()[:32])],
                     )
             finally:
                 lte_decode._rspec = orig_rspec

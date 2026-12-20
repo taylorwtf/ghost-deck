@@ -14,6 +14,12 @@ from state_io import atomic_update_json, atomic_write_json
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
+
+def _manifest_name(ring, path):
+    if os.path.basename(os.path.normpath(ring)) == "usb_ring":
+        return "usb__" + path
+    return path
+
 def ensure_pycrate():
     try:
         import pycrate_lte  # noqa
@@ -317,6 +323,7 @@ def scan_ring_dlf_files(
     sha_cache,
     *,
     key_fn,
+    manifest_name_fn=_manifest_name,
     sha256_file_fn=_sha256_file,
     adec_fn=_adec,
     dl_sch_facts_fn=dl_sch_facts,
@@ -349,9 +356,10 @@ def scan_ring_dlf_files(
     newest_per_ring = {}
     present_keys = set()
     for ring in rings:
-        if not os.path.isdir(ring):
+        try:
+            entries = sorted(os.listdir(ring))
+        except OSError:
             continue
-        entries = sorted(os.listdir(ring))
         for path in entries:
             present_keys.add(key_fn(ring, path))
             if not path.endswith(".dlf"):
@@ -385,15 +393,15 @@ def scan_ring_dlf_files(
         is_sealed = has_newer_sibling or ((now - st_stat.st_mtime) >= quiesce_s)
 
         if off >= sz:
-            if is_sealed and sealed_shas.get(path) != sz:
+            if is_sealed and sealed_shas.get(cache_key) != sz:
                 try:
                     cached = sha_cache.get(cache_key)
                     if cached is not None and cached[0] == ino and cached[1] == sz and off == sz:
                         hsh = cached[2].copy().hexdigest()[:32]
                     else:
                         hsh = sha256_file_fn(p)
-                    manifest_rows.append((path, sz, hsh, now_fn()))
-                    manifest_shas[path] = sz
+                    manifest_rows.append((manifest_name_fn(ring, path), sz, hsh, now_fn()))
+                    manifest_shas[cache_key] = sz
                 except Exception:
                     pass
             continue
@@ -495,14 +503,14 @@ def scan_ring_dlf_files(
             pending_sha_cache[cache_key] = None
         pending_offsets[cache_key] = off
 
-        if is_sealed and sealed_shas.get(path) != sz:
+        if is_sealed and sealed_shas.get(cache_key) != sz:
             try:
                 if hasher is not None and hashed_off == sz and off == sz:
                     hsh = hasher.copy().hexdigest()[:32]
                 else:
                     hsh = sha256_file_fn(p)
-                manifest_rows.append((path, sz, hsh, now_fn()))
-                manifest_shas[path] = sz
+                manifest_rows.append((manifest_name_fn(ring, path), sz, hsh, now_fn()))
+                manifest_shas[cache_key] = sz
                 if off < sz:
                     pending_offsets[cache_key] = sz
                     pending_sha_cache[cache_key] = None
