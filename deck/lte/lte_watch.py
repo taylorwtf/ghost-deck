@@ -5,7 +5,7 @@
 # an opt-in read-only loopback fanout tap (LTE_DIAG_TAP_PORT), runs qcsuper --tcp
 # unix:... into a size-capped ring, and publishes lte_state.json for the deck.
 # No simulated data: state reflects reality.
-import collections, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, json, os, queue, re, select, signal, socket, struct, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
@@ -30,6 +30,9 @@ TAP_QUEUE_MAX_ENV = "LTE_DIAG_TAP_QUEUE_MAX"
 DEFAULT_TAP_QUEUE_MAX = 256
 CTRL_QUEUE_MAX_ENV = "LTE_DIAG_CTRL_QUEUE_MAX"
 DEFAULT_CTRL_QUEUE_MAX = 512
+DIAG_LOCK_HELD = object()
+_LOCK_CONTENTION_ERRNOS = frozenset((errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES))
+BRIDGE_READY_TIMEOUT_S = 10.0
 log = lambda *a: print("[lte_watch]", *a, flush=True)
 
 def parse_tap_port(val=None):
@@ -87,19 +90,34 @@ def write_state(st):
         return merged
     return atomic_update_json(STATE, _merge, default=dict)
 
-def open_diag():
+def open_diag(stop_event=None):
     for attempt in range(1, 40):
+        if stop_event is not None and stop_event.is_set():
+            return None
         try:
             fd = os.open(DIAG, os.O_RDWR | os.O_NONBLOCK)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                pass
-            return fd
         except OSError as e:
+            if stop_event is not None and stop_event.is_set():
+                return None
             log("open diag fail", e, "attempt", attempt)
             subprocess.run(["pkill", "-f", "hq_ftm"])
-            time.sleep(2)
+            if stop_event is not None:
+                if stop_event.wait(timeout=2):
+                    return None
+            else:
+                time.sleep(2)
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if isinstance(e, BlockingIOError) or e.errno in _LOCK_CONTENTION_ERRNOS:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                log("another lte_watch instance holds DIAG lock; exiting")
+                return DIAG_LOCK_HELD
+        return fd
     return None
 
 def _get_peer_uid(conn):
@@ -673,48 +691,115 @@ def capture_loop(fd, st, stop_event=None):
         st["ring_bytes"] = ring_bytes()
         trim_ring(st)
 
+def _wait_for_bridge_ready(ready_event, bridge_exit, stop_event, timeout_s=None):
+    if timeout_s is None:
+        timeout_s = BRIDGE_READY_TIMEOUT_S
+    deadline = time.monotonic() + timeout_s
+    while not ready_event.is_set() and not bridge_exit.is_set() and not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        ready_event.wait(timeout=min(0.05, remaining))
+    return ready_event.is_set() and not bridge_exit.is_set() and not stop_event.is_set()
+
 def main():
-    os.makedirs(RING, exist_ok=True)
-    st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
-          "sim": sim_state(), "diag_open": False}
-    write_state(st)
-    fd = open_diag()
-    if fd is None:
-        st["status"] = "DIAG_UNAVAILABLE"
-        write_state(st)
-        sys.exit(1)
-    st["diag_open"] = True
-    st["sim"] = sim_state()
-    st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"
-    st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
+    stop_event = threading.Event()
+    clean_shutdown = threading.Event()
+    prev_handlers = {}
 
-    bridge_exit = threading.Event()
-    def _run_bridge():
-        try:
-            serve_diag(fd, st, exit_event=bridge_exit)
-        except Exception as e:
-            st["diag_open"] = False
-            st["diag_error"] = str(e)
-            log("serve_diag terminated with error:", e)
-        finally:
-            bridge_exit.set()
+    def _handle_shutdown(signum, _frame):
+        clean_shutdown.set()
+        stop_event.set()
 
-    state_thread = threading.Thread(target=write_state_loop, args=(st, bridge_exit), daemon=True)
-    state_thread.start()
-    bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
-    bridge_thread.start()
-    capture_loop(fd, st, stop_event=bridge_exit)
-    bridge_thread.join(timeout=2.0)
-    state_thread.join(timeout=1.0)
-    st["diag_open"] = False
-    st["status"] = "DIAG_FAILED"
-    st["ts"] = time.strftime("%FT%T%z")
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_shutdown)
+
     try:
-        os.close(fd)
-    except OSError:
-        pass
-    write_state(st)
-    sys.exit(1)
+        fd = open_diag(stop_event=stop_event)
+        if fd is DIAG_LOCK_HELD:
+            sys.exit(0)
+
+        st = {"started": time.strftime("%FT%T%z"), "status": "INIT", "bytes": 0,
+              "sim": sim_state(), "diag_open": False}
+
+        if clean_shutdown.is_set():
+            if isinstance(fd, int):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            st["diag_open"] = False
+            st["status"] = "STOPPED"
+            st["ts"] = time.strftime("%FT%T%z")
+            write_state(st)
+            sys.exit(0)
+
+        if fd is None:
+            st["status"] = "DIAG_UNAVAILABLE"
+            st["ts"] = time.strftime("%FT%T%z")
+            write_state(st)
+            sys.exit(1)
+
+        os.makedirs(RING, exist_ok=True)
+        st["diag_open"] = True
+        st["sim"] = sim_state()
+        st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"
+        st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
+        write_state(st)
+
+        ready_event = threading.Event()
+        bridge_exit = threading.Event()
+
+        def _run_bridge():
+            try:
+                serve_diag(
+                    fd,
+                    st,
+                    stop_event=stop_event,
+                    ready_event=ready_event,
+                    exit_event=bridge_exit,
+                )
+            except Exception as e:
+                st["diag_open"] = False
+                st["diag_error"] = str(e)
+                log("serve_diag terminated with error:", e)
+            finally:
+                bridge_exit.set()
+                stop_event.set()
+
+        state_thread = None
+        bridge_thread = None
+        try:
+            state_thread = threading.Thread(target=write_state_loop, args=(st, stop_event), daemon=True)
+            state_thread.start()
+            bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
+            bridge_thread.start()
+            if _wait_for_bridge_ready(ready_event, bridge_exit, stop_event):
+                capture_loop(fd, st, stop_event=stop_event)
+            elif not bridge_exit.is_set() and not stop_event.is_set():
+                st["diag_error"] = st.get("diag_error") or "bridge_ready_timeout"
+                log("serve_diag did not become ready before timeout; stopping")
+        finally:
+            stop_event.set()
+            if bridge_thread is not None:
+                bridge_thread.join(timeout=5.0)
+            if state_thread is not None:
+                state_thread.join(timeout=2.0)
+            st["diag_open"] = False
+            st["status"] = "STOPPED" if clean_shutdown.is_set() else "DIAG_FAILED"
+            st["ts"] = time.strftime("%FT%T%z")
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            write_state(st)
+        sys.exit(0 if clean_shutdown.is_set() else 1)
+    finally:
+        if prev_handlers:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
 
 def write_state_loop(st, stop_event=None):
     while stop_event is None or not stop_event.is_set():

@@ -1,7 +1,11 @@
+import errno
+import fcntl
 import importlib.util
+import json
 import os
 import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -309,6 +313,312 @@ class TestLteWatchUnixSocket(unittest.TestCase):
             content = f.read()
         self.assertIn("pgrep -f lte_watch.py >/dev/null", content)
         self.assertNotIn(":9999", content)
+
+
+class TestLteWatchLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="lte_watch_lifecycle_")
+        self.ring_dir = os.path.join(self.tmpdir, "ring")
+        self.state_file = os.path.join(self.tmpdir, "lte_state.json")
+        self.sock_dir = os.path.join(self.tmpdir, "run_lte_watch")
+        self.sock_path = os.path.join(self.sock_dir, "diag.sock")
+        self.qcs_dir = os.path.join(self.tmpdir, "qcsuper")
+        os.makedirs(self.qcs_dir, exist_ok=True)
+        self.dev_sock, self.bridge_sock = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_STREAM
+        )
+        self.dev_sock.settimeout(1.0)
+
+    def tearDown(self):
+        for s in (self.dev_sock, self.bridge_sock):
+            try:
+                s.close()
+            except Exception:
+                pass
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_open_diag_lock_contention_real_flock_and_errnos(self):
+        diag_file = os.path.join(self.tmpdir, "fake_diag")
+        with open(diag_file, "wb") as f:
+            f.write(b"\x00")
+
+        holder_fd = os.open(diag_file, os.O_RDWR)
+        try:
+            fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(lte_watch, "DIAG", diag_file), \
+                 mock.patch.object(lte_watch.subprocess, "run") as mock_run:
+                res = lte_watch.open_diag()
+            self.assertIs(res, lte_watch.DIAG_LOCK_HELD)
+            mock_run.assert_not_called()
+        finally:
+            os.close(holder_fd)
+
+        # Also verify explicit BlockingIOError, EAGAIN, EWOULDBLOCK, and EACCES
+        for err in (
+            BlockingIOError("locked"),
+            OSError(errno.EAGAIN, "Resource temporarily unavailable"),
+            OSError(errno.EWOULDBLOCK, "Operation would block"),
+            OSError(errno.EACCES, "Permission denied"),
+        ):
+            with self.subTest(err=err):
+                opened_fd = os.open(diag_file, os.O_RDWR)
+                with mock.patch.object(lte_watch.os, "open", return_value=opened_fd), \
+                     mock.patch.object(lte_watch.fcntl, "flock", side_effect=err), \
+                     mock.patch.object(lte_watch.subprocess, "run") as mock_run:
+                    res = lte_watch.open_diag()
+                self.assertIs(res, lte_watch.DIAG_LOCK_HELD)
+                mock_run.assert_not_called()
+                with self.assertRaises(OSError) as cm:
+                    os.fstat(opened_fd)
+                self.assertEqual(cm.exception.errno, errno.EBADF)
+
+    def test_main_exits_cleanly_on_lock_contention_without_touching_state_or_sock(self):
+        diag_file = os.path.join(self.tmpdir, "fake_diag")
+        with open(diag_file, "wb") as f:
+            f.write(b"\x00")
+
+        existing_state = {"status": "CAPTURE_ARMED", "diag_open": True, "bytes": 4096}
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            json.dump(existing_state, f)
+
+        os.makedirs(self.sock_dir, mode=0o700, exist_ok=True)
+        with open(self.sock_path, "w", encoding="utf-8") as f:
+            f.write("active-socket-marker")
+
+        holder_fd = os.open(diag_file, os.O_RDWR)
+        try:
+            fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(lte_watch, "DIAG", diag_file), \
+                 mock.patch.object(lte_watch, "STATE", self.state_file), \
+                 mock.patch.object(lte_watch, "RING", self.ring_dir), \
+                 mock.patch.object(lte_watch, "SOCK_PATH", self.sock_path), \
+                 mock.patch.object(lte_watch.subprocess, "run") as mock_run:
+                with self.assertRaises(SystemExit) as cm:
+                    lte_watch.main()
+            self.assertEqual(cm.exception.code, 0)
+            mock_run.assert_not_called()
+        finally:
+            os.close(holder_fd)
+
+        # Active state file and active diag.sock must remain untouched
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), existing_state)
+        self.assertTrue(os.path.exists(self.sock_path))
+        with open(self.sock_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "active-socket-marker")
+
+    def test_open_diag_preserves_retry_and_sigterm_stops_during_retries(self):
+        # 1. os.open() failure retries with pkill -f hq_ftm and succeeds on 2nd attempt
+        diag_file = os.path.join(self.tmpdir, "fake_diag_retry")
+        with open(diag_file, "wb") as f:
+            f.write(b"\x00")
+        real_open = os.open
+        attempts = {"n": 0}
+
+        def _flaky_open(path, flags, *args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(lte_watch, "DIAG", diag_file), \
+             mock.patch.object(lte_watch.os, "open", side_effect=_flaky_open), \
+             mock.patch.object(lte_watch.subprocess, "run") as mock_run, \
+             mock.patch.object(lte_watch.time, "sleep"):
+            fd = lte_watch.open_diag()
+        try:
+            self.assertIsInstance(fd, int)
+            self.assertEqual(attempts["n"], 2)
+            mock_run.assert_called_once_with(["pkill", "-f", "hq_ftm"])
+        finally:
+            if isinstance(fd, int):
+                os.close(fd)
+
+        # 2. SIGTERM during open_diag() retries exits 0 with status STOPPED
+        retry_started = threading.Event()
+
+        def _always_busy(path, flags, *args, **kwargs):
+            retry_started.set()
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        def _send_sigterm():
+            if retry_started.wait(timeout=2.0):
+                time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        sender = threading.Thread(target=_send_sigterm, daemon=True)
+        sender.start()
+        with mock.patch.object(lte_watch, "DIAG", diag_file), \
+             mock.patch.object(lte_watch, "STATE", self.state_file), \
+             mock.patch.object(lte_watch, "RING", self.ring_dir), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
+             mock.patch.object(lte_watch.os, "open", side_effect=_always_busy), \
+             mock.patch.object(lte_watch.subprocess, "run"):
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+        sender.join(timeout=2.0)
+
+        self.assertEqual(cm.exception.code, 0)
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["status"], "STOPPED")
+        self.assertFalse(saved["diag_open"])
+
+    def _assert_graceful_signal_shutdown(self, sig):
+        pid_file = os.path.join(self.tmpdir, "qcsuper_child.pid")
+        connected_file = os.path.join(self.tmpdir, "qcsuper_connected")
+        stub_qcs = os.path.join(self.qcs_dir, "qcsuper.py")
+        with open(stub_qcs, "w", encoding="utf-8") as f:
+            f.write(
+                "import os, socket, sys, time\n"
+                "sock_arg = sys.argv[sys.argv.index('--tcp') + 1]\n"
+                "sock_path = sock_arg.split('unix:', 1)[1]\n"
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                "s.connect(sock_path)\n"
+                f"with open({pid_file!r}, 'w') as pf: pf.write(str(os.getpid()))\n"
+                f"with open({connected_file!r}, 'w') as cf: cf.write('ok')\n"
+                "time.sleep(30)\n"
+            )
+
+        dup_fd = os.dup(self.bridge_sock.fileno())
+
+        def _deliver_signal():
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if os.path.exists(connected_file):
+                    break
+                time.sleep(0.02)
+            os.kill(os.getpid(), sig)
+
+        sender = threading.Thread(target=_deliver_signal, daemon=True)
+        sender.start()
+
+        with mock.patch.object(lte_watch, "RING", self.ring_dir), \
+             mock.patch.object(lte_watch, "STATE", self.state_file), \
+             mock.patch.object(lte_watch, "SOCK_PATH", self.sock_path), \
+             mock.patch.object(lte_watch, "QCS", self.qcs_dir), \
+             mock.patch.object(lte_watch, "ALLOWED_UID", os.geteuid()), \
+             mock.patch.object(lte_watch, "open_diag", return_value=dup_fd), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"):
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+        sender.join(timeout=2.0)
+
+        self.assertEqual(cm.exception.code, 0)
+        self.assertTrue(os.path.exists(connected_file), "stub qcsuper never connected to diag.sock")
+        self.assertFalse(os.path.lexists(self.sock_path), "diag.sock was not cleaned up")
+
+        with open(pid_file, "r", encoding="utf-8") as f:
+            child_pid = int(f.read().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        with self.assertRaises(OSError) as fd_err:
+            os.fstat(dup_fd)
+        self.assertEqual(fd_err.exception.errno, errno.EBADF)
+
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["status"], "STOPPED")
+        self.assertFalse(saved["diag_open"])
+
+    def test_sigterm_graceful_cleanup_removes_sock_and_terminates_child(self):
+        self._assert_graceful_signal_shutdown(signal.SIGTERM)
+
+    def test_sigint_graceful_cleanup_removes_sock_and_terminates_child(self):
+        self._assert_graceful_signal_shutdown(signal.SIGINT)
+
+    def test_ready_event_gates_capture_loop_startup(self):
+        dup_fd = os.dup(self.bridge_sock.fileno())
+        events = []
+
+        def _delayed_serve_diag(fd, st, stop_event=None, ready_event=None, exit_event=None, **kwargs):
+            time.sleep(0.15)
+            events.append("ready")
+            if ready_event is not None:
+                ready_event.set()
+            if stop_event is not None:
+                stop_event.wait(timeout=2.0)
+            if exit_event is not None:
+                exit_event.set()
+
+        def _fake_capture_loop(fd, st, stop_event=None):
+            events.append("capture")
+            os.kill(os.getpid(), signal.SIGTERM)
+            if stop_event is not None:
+                stop_event.wait(timeout=2.0)
+
+        with mock.patch.object(lte_watch, "RING", self.ring_dir), \
+             mock.patch.object(lte_watch, "STATE", self.state_file), \
+             mock.patch.object(lte_watch, "open_diag", return_value=dup_fd), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
+             mock.patch.object(lte_watch, "serve_diag", side_effect=_delayed_serve_diag), \
+             mock.patch.object(lte_watch, "capture_loop", side_effect=_fake_capture_loop):
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(events, ["ready", "capture"])
+
+    def test_ready_event_skips_capture_loop_on_early_bridge_exit_or_sigterm(self):
+        # 1. Early bridge_exit before ready_event => skip capture_loop, DIAG_FAILED, exit 1
+        dup_fd1 = os.dup(self.bridge_sock.fileno())
+
+        def _early_exit_serve_diag(fd, st, exit_event=None, **kwargs):
+            st["diag_error"] = "bind_failed"
+            if exit_event is not None:
+                exit_event.set()
+
+        with mock.patch.object(lte_watch, "RING", self.ring_dir), \
+             mock.patch.object(lte_watch, "STATE", self.state_file), \
+             mock.patch.object(lte_watch, "open_diag", return_value=dup_fd1), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
+             mock.patch.object(lte_watch, "serve_diag", side_effect=_early_exit_serve_diag), \
+             mock.patch.object(lte_watch, "capture_loop") as mock_capture:
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+
+        self.assertEqual(cm.exception.code, 1)
+        mock_capture.assert_not_called()
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["status"], "DIAG_FAILED")
+        self.assertFalse(saved["diag_open"])
+
+        # 2. SIGTERM while waiting for ready_event => skip capture_loop, STOPPED, exit 0
+        dup_fd2 = os.dup(self.bridge_sock.fileno())
+        serve_started = threading.Event()
+
+        def _slow_serve_diag(fd, st, stop_event=None, exit_event=None, **kwargs):
+            serve_started.set()
+            if stop_event is not None:
+                stop_event.wait(timeout=2.0)
+            if exit_event is not None:
+                exit_event.set()
+
+        def _send_sigterm():
+            if serve_started.wait(timeout=2.0):
+                time.sleep(0.05)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        sender = threading.Thread(target=_send_sigterm, daemon=True)
+        sender.start()
+        with mock.patch.object(lte_watch, "RING", self.ring_dir), \
+             mock.patch.object(lte_watch, "STATE", self.state_file), \
+             mock.patch.object(lte_watch, "open_diag", return_value=dup_fd2), \
+             mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
+             mock.patch.object(lte_watch, "serve_diag", side_effect=_slow_serve_diag), \
+             mock.patch.object(lte_watch, "capture_loop") as mock_capture:
+            with self.assertRaises(SystemExit) as cm:
+                lte_watch.main()
+        sender.join(timeout=2.0)
+
+        self.assertEqual(cm.exception.code, 0)
+        mock_capture.assert_not_called()
+        with open(self.state_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["status"], "STOPPED")
+        self.assertFalse(saved["diag_open"])
 
 
 if __name__ == "__main__":
