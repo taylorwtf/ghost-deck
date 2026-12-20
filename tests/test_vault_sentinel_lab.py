@@ -643,6 +643,49 @@ class TestGraduationGates(unittest.TestCase):
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
 
+    def test_hash_confined_ring_file_resolves_usb_ring_prefix_and_enforces_confinement(
+        self,
+    ) -> None:
+        usb_dir = self.root / "usb_ring"
+        usb_dir.mkdir(parents=True, exist_ok=True)
+        local_payload = b"LOCAL-RING-COLLISION-PAYLOAD"
+        usb_payload = b"USB-RING-COLLISION-PAYLOAD-EXTRA"
+        (self.ring_dir / "cap.dlf").write_bytes(local_payload)
+        (usb_dir / "cap.dlf").write_bytes(usb_payload)
+
+        bare = hash_confined_ring_file("cap.dlf", ring_dirs=(self.ring_dir, usb_dir))
+        self.assertTrue(bare["ok"], bare)
+        self.assertEqual(bare["sha256"], hashlib.sha256(local_payload).hexdigest())
+
+        prefixed = hash_confined_ring_file(
+            "usb_ring:cap.dlf", ring_dirs=(self.ring_dir, usb_dir)
+        )
+        self.assertTrue(prefixed["ok"], prefixed)
+        self.assertEqual(prefixed["sha256"], hashlib.sha256(usb_payload).hexdigest())
+        self.assertEqual(prefixed["name"], "usb_ring:cap.dlf")
+
+        # Missing usb_ring dir must not fall back to local ring
+        missing_usb = hash_confined_ring_file(
+            "usb_ring:cap.dlf", ring_dirs=(self.ring_dir,)
+        )
+        self.assertFalse(missing_usb["ok"])
+        self.assertEqual(missing_usb["err"], "missing")
+
+        # Invalid prefixed names and symlinks must be rejected
+        for bad in ("usb_ring:", "usb_ring:.", "usb_ring:..", "usb_ring:../x"):
+            res = hash_confined_ring_file(bad, ring_dirs=(self.ring_dir, usb_dir))
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["err"], "invalid_name")
+
+        canary = self.root / "canary.txt"
+        canary.write_bytes(b"SECRET")
+        (usb_dir / "escape.dlf").symlink_to(canary)
+        sym = hash_confined_ring_file(
+            "usb_ring:escape.dlf", ring_dirs=(self.ring_dir, usb_dir)
+        )
+        self.assertFalse(sym["ok"])
+        self.assertEqual(sym["err"], "invalid_path")
+
 
 if __name__ == "__main__":
     unittest.main()

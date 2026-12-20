@@ -67,16 +67,30 @@ def hash_confined_ring_file(
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
+    target_name = name
+    search_dirs: Sequence[Union[str, Path]] = ring_dirs
+    if ":" in name:
+        prefix, rel_name = name.split(":", 1)
+        matched = [
+            d for d in ring_dirs
+            if d and os.path.basename(os.path.normpath(str(d))) == prefix
+        ]
+        if prefix == "usb_ring" or matched:
+            if not _is_valid_vault_name(rel_name):
+                return {"ok": False, "err": "invalid_name", "name": name}
+            target_name = rel_name
+            search_dirs = matched
+
     fp: Optional[str] = None
     matched_dir: Optional[str] = None
-    for d in ring_dirs:
+    for d in search_dirs:
         if not d:
             continue
         d_str = str(d)
         if not os.path.isdir(d_str):
             continue
         base_real = os.path.realpath(d_str)
-        cand = os.path.join(base_real, name)
+        cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)

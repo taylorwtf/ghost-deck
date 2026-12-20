@@ -123,6 +123,52 @@ class TestVaultVerify(unittest.TestCase):
         self.assertTrue(body["ok"])
         self.assertEqual(body["sha"], self.usb_sha)
 
+    def test_usb_ring_prefixed_name_disambiguates_colliding_basename(self):
+        shared = "shared.dlf"
+        ring_bytes = b"LOCAL-RING-SHARED-PAYLOAD"
+        usb_bytes = b"USB-RING-SHARED-PAYLOAD-DIFFERENT"
+        with open(os.path.join(self.ring_dir, shared), "wb") as fh:
+            fh.write(ring_bytes)
+        with open(os.path.join(self.usb_ring_dir, shared), "wb") as fh:
+            fh.write(usb_bytes)
+        ring_sha = hashlib.sha256(ring_bytes).hexdigest()
+        usb_sha = hashlib.sha256(usb_bytes).hexdigest()
+
+        # Bare name resolves to primary RING_DIR
+        code, body = self._post_verify({"name": shared, "sha": ring_sha})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], ring_sha)
+
+        # Prefixed name resolves strictly to USB_RING
+        prefixed = f"usb_ring:{shared}"
+        code, body = self._post_verify({"name": prefixed, "sha": usb_sha})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], usb_sha)
+        self.assertEqual(body["name"], prefixed)
+
+        # Missing USB_RING must not fall back to RING_DIR for usb_ring:<name>
+        deck_server.USB_RING = os.path.join(self.tmpdir, "does_not_exist_usb")
+        code, body = self._post_verify({"name": prefixed, "sha": ring_sha})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "missing")
+
+    def test_usb_ring_prefix_preserves_confinement_and_rejects_symlinks(self):
+        for bad_name in ("usb_ring:", "usb_ring:.", "usb_ring:..", "usb_ring:../canary.txt", "usb_ring:a/b.dlf"):
+            code, body = self._post_verify({"name": bad_name, "sha": self.canary_sha})
+            self.assertEqual(code, 400, f"Expected 400 for {bad_name!r}, got {code}: {body}")
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["err"], "invalid_name")
+
+        usb_link = "usb_escape.dlf"
+        os.symlink(self.canary_path, os.path.join(self.usb_ring_dir, usb_link))
+        code, body = self._post_verify({"name": f"usb_ring:{usb_link}", "sha": self.canary_sha})
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "invalid_path")
+
     def test_rejects_parent_traversal_and_absolute_path_canary(self):
         for bad_name in ("../canary.txt", self.canary_path):
             code, body = self._post_verify({"name": bad_name, "sha": self.canary_sha})
