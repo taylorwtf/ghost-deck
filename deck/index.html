@@ -1225,6 +1225,20 @@ function midMac(s){s=String(s||"");if(s.length===17&&s.charAt(2)===":"&&s.charAt
 function fmtDur(sec){if(sec==null||sec===""||typeof sec==="boolean")return "-";var d=Number(sec);if(!isFinite(d))return "-";if(d<0)d=0;
  if(d<90)return Math.round(d)+"s";if(d<5400)return Math.round(d/60)+"m";
  if(d<172800)return (d/3600).toFixed(1)+"h";return Math.round(d/86400)+"d";}
+var HERE_THRESHOLD_S=120;
+function contactAgeSec(c){
+ if(!c)return 0;
+ var nowSec=Date.now()/1000;
+ if(typeof c.last==="number"&&isFinite(c.last)&&c.last>0){
+  var a=Math.round(nowSec-c.last);
+  return a<0?0:a;
+ }
+ var base=(typeof c.last_ago==="number"&&isFinite(c.last_ago))?c.last_ago:0;
+ var ins=(typeof INS!=="undefined"&&INS)?INS:(typeof window!=="undefined"&&window.INS?window.INS:null);
+ var elapsed=(ins&&typeof ins.now==="number"&&isFinite(ins.now))?Math.max(0,nowSec-ins.now):0;
+ var age=Math.round(base+elapsed);
+ return age<0?0:age;
+}
 function ago(ts){if(!ts)return "-";return fmtDur(NOW/1000-ts);}
 function fit(){}
 function bandOf(e){if(e==null)return "?";var r=[[0,599,"B1"],[600,1199,"B2"],[1200,1399,"B3"],[1400,1649,"B5"],[1650,1714,"B8"],[1750,1784,"B20"],[1850,1919,"B28"],[1950,1999,"B25"],[2000,2149,"B7"],[2150,2179,"B13"],[2180,2249,"B14"],[2250,2299,"B12"],[2300,2399,"B17"],[2600,2649,"B38"],[2650,2729,"B41"],[2730,2849,"B42"],[2850,2919,"B43"],[2920,3019,"B48"]];
@@ -1905,7 +1919,6 @@ function refreshStaleEndpoints(v){
   if(_isStale("fpProv",60000))drawFPProv();
  }else if(v==="pres"){
   if(_isStale("ins",60000))fetchINS();
-  if(_isStale("presLedger",60000))drawPresLedger();
  }else if(v==="graph"){
   if(_isStale("fm",30000))fm();
  }
@@ -1920,7 +1933,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab");
  if(v==="act"){drawACTLog();}
  if(v!=="field"&&typeof stopFieldLoop==="function")stopFieldLoop();
  if(v==="field"){loadField();}
- if(v==="pres"){loadPres();}
+ if(v==="pres"){loadPres();drawPresLedger();}
  if(v==="graph"){loadGraph();drawSigLab(true);}
  refreshStaleEndpoints(v);}
 function connect(){
@@ -2063,7 +2076,7 @@ function narr(){if(!INS)return;var cs=INS.contacts||{},sent=[];
   if(!tb||tb.dir>=0)continue;
   sent.push('<span class="dn">&#9660; RECEDING</span> <b>'+esc(c.label)+'</b> '+c.slope+' dB/h');
   rcN++;}
- var q=0;for(k in cs){if(cs[k].last_ago>900&&cs[k].last_ago<5400)q++;}
+ var q=0;for(k in cs){var qa=(typeof contactAgeSec==="function")?contactAgeSec(cs[k]):cs[k].last_ago;if(qa>900&&qa<5400)q++;}
  if(q)sent.push('<b>'+q+'</b> contact(s) went silent in the last hour');
  $("narr").innerHTML='<span class="ni-tag">INTEL</span>'+(sent.length?sent.join(' &nbsp;&middot;&nbsp; '):"AIRSPACE FLAT &middot; NO ARRIVALS, NO TRENDS");
  fetchINS.t=Date.now();}
@@ -2255,16 +2268,17 @@ function drawPresLedger(){
  var cs=(window.INS&&window.INS.contacts)||{};
  var tracked=0,labeled=0,here=0,silent=0,rows=[];
  for(var k in cs){var c=cs[k];tracked++;if(Boolean(c.labeled))labeled++;
-  if(c.last_ago<=120)here++;if(c.last_ago>900&&c.last_ago<5400)silent++;
-  rows.push([k,c]);}
+  var age=contactAgeSec(c);
+  if(age<=HERE_THRESHOLD_S)here++;if(age>900&&age<5400)silent++;
+  rows.push([k,c,age]);}
  rows.sort(function(a,b){return (b[1].n||0)-(a[1].n||0);});
  var h='<div>TRACKED <b>'+tracked+'</b> · LABELED <b>'+labeled+'</b> · HERE NOW <b>'+here+'</b> · SILENT 15-90m <b>'+silent+'</b></div>';
- for(var i=0;i<rows.length&&i<14;i++){var k2=rows[i][0],c2=rows[i][1];
+ for(var i=0;i<rows.length&&i<14;i++){var k2=rows[i][0],c2=rows[i][1],age2=rows[i][2];
   h+='<div style="display:flex;padding:2px 0;border-bottom:1px solid #10151f">'+
    '<span style="flex:1;color:#e8ecf4">'+esc(c2.label||k2.slice(2,16))+'</span>'+
    '<span style="width:60px;color:#98a2b6">n '+c2.n+'</span>'+
    '<span style="width:70px;color:#98a2b6">dwell '+c2.dwell_h+'h</span>'+
-   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">last '+fmtDur(c2.last_ago)+'</span>'+
+   '<span style="width:70px;color:#8b97ad;color:var(--ink-muted)">last '+fmtDur(age2)+'</span>'+
    '<span style="width:60px;color:'+(Boolean(c2.labeled)?"#2dccd3":"#8b97ad")+'">'+(Boolean(c2.labeled)?"LABELED":"--")+'</span></div>';}
  el.innerHTML=h;
  var m=$("presLedgerMeta");if(m)m.textContent=tracked+" tracked · "+labeled+" labeled";
@@ -2306,7 +2320,7 @@ function drawSigLab(refill){
  var lb3=(window.INS&&window.INS.contacts&&window.INS.contacts[k]&&window.INS.contacts[k].label)||k;
  var m3=$("sigMeta");if(m3)m3.textContent=lb3+" · "+pts.length+" samples · "+rmin+".."+rmax+"dBm";
 }
-setInterval(function(){if(!document.hidden&&VIEW==="pres")drawPresLedger();},60000);
+setInterval(function(){if(!document.hidden&&VIEW==="pres"){loadPres();drawPresLedger();}},60000);
 setInterval(function(){if(!document.hidden&&VIEW==="graph")drawSigLab(false);},30000);
 function drawACTLog(){fetch("/api/actlog").then(function(r){return r.json()}).then(function(rows){
  var el=$("actLog");if(!el)return;
@@ -2634,7 +2648,7 @@ $("dwS").onclick=function(){if(!DW)return;
   if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error updating watch.",{focus:false});
  });};
 $("dwNB").onclick=function(){if(!DW)return;
- var targetKey=DW.key,inp=$("dwN"),errEl=$("dwNErr"),savedVal=inp?inp.value:"";
+ var targetKey=DW.key,inp=$("dwN"),errEl=$("dwNErr"),savedVal=inp?String(inp.value||"").trim():"";
  clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:"note_set",key:targetKey,txt:savedVal})})
@@ -2644,17 +2658,24 @@ $("dwNB").onclick=function(){if(!DW)return;
  .then(function(res){
   if(res.ok&&res.data&&res.data.ok){
    if(DW&&DW.key===targetKey){
-    if(!inp||inp.value===savedVal)DW_NOTE_DIRTY=false;
+    if(!inp||String(inp.value||"").trim()===savedVal){
+     if(inp)inp.value=savedVal;
+     DW_NOTE_DIRTY=false;
+    }
     clearFieldError(inp,errEl);
    }
    toast("note saved");
+   if(typeof fetchINS==="function")fetchINS();
   }else{
    var msg=(res.data&&res.data.err)?("Failed to save note: "+res.data.err):("Failed to save note (HTTP "+(res.status||"error")+").");
    if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg);
+   toast(msg);
   }
  })
  .catch(function(){
-  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,"Network error saving note.");
+  var msg="Network error saving note.";
+  if(DW&&DW.key===targetKey)setFieldError(inp,errEl,msg);
+  toast(msg);
  });};
 var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
 function palList(q){var cons=normContacts(),out=[],i;
@@ -3403,12 +3424,12 @@ function loadPres(){if(!INS){fetchINS();}
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
  for(i=0;i<keys.length;i++){var k=keys[i],d=cs[k];
-  if(d.last_ago<=120)here.push([k,d]);}
- here.sort(function(a,b){return a[1].close-b[1].close;});
+  if(contactAgeSec(d)<=HERE_THRESHOLD_S)here.push([k,d]);}
+ here.sort(function(a,b){return (b[1].close!=null?b[1].close:-999)-(a[1].close!=null?a[1].close:-999);});
  var hh="";for(i=0;i<here.length&&i<20;i++){
   hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
- keys.sort(function(a,b){return cs[a].last_ago-cs[b].last_ago;});
+ keys.sort(function(a,b){return contactAgeSec(cs[a])-contactAgeSec(cs[b]);});
  A11Y.renderPresLegend();
  var rh="";
  for(i=0;i<keys.length&&i<36;i++){var k2=keys[i],d2=cs[k2],pts=HISTS[k2]||[];
@@ -3426,9 +3447,9 @@ function loadPres(){if(!INS){fetchINS();}
     var disp=n>99?"99+":String(n);
     cells+='<i class="ph-hit'+hiCls+'" title="'+esc(tip)+'" aria-label="'+esc(tip)+'" style="background:rgba(45,204,211,'+alpha.toFixed(2)+')"><b class="ph-bar" style="height:'+barPct+'%"></b><span class="ph-n">'+disp+'</span></i>';
    }}
-  var tr=trMark(k2);
+  var tr=trMark(k2),age2=contactAgeSec(d2);
   rh+='<div class="prow" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
-   '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
+   '<div class="ph">'+cells+'</div><div class="pt">'+(age2<=HERE_THRESHOLD_S?"HERE":fmtDur(age2))+' '+tr+'</div>'+
    '<div class="pw">'+d2.dwell_h+'h · '+d2.slope+' dB/h</div></div>';}
  $("presGrid").innerHTML=rh;
  $("presCount").textContent=here.length+" here now · 24h rhythm →";
@@ -3543,12 +3564,12 @@ function runCmd(c){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene(
 // ================= W6 SHIFT REPORT =================
 function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
  var L=[],arr=(INS&&INS.arrivals)||[],ap=(INS&&INS.approaching)||[],rc=(INS&&INS.receding)||[];
- var silent=0;for(var k in cs)if(cs[k].last_ago>900&&cs[k].last_ago<5400)silent++;
+ var silent=0;for(var k in cs){var sa=contactAgeSec(cs[k]);if(sa>900&&sa<5400)silent++;}
  L.push("SHIFT REPORT — "+new Date().toString());
  L.push("window: last 60 min · source: live rf.db (zero synthetic)");
  L.push("");
  L.push("AIRSPACE: "+(M&&M.state?Object.keys(M.state).length:0)+" subsystems · presence_1h "+PRES+" · occupancy "+JSON.stringify(OCC));
- L.push("CONTACTS tracked: "+Object.keys(cs).length+" · here now: "+(function(){var n=0;for(var k2 in cs)if(cs[k2].last_ago<=120)n++;return n;})());
+ L.push("CONTACTS tracked: "+Object.keys(cs).length+" · here now: "+(function(){var n=0;for(var k2 in cs)if(contactAgeSec(cs[k2])<=HERE_THRESHOLD_S)n++;return n;})());
  L.push("");
  L.push("ARRIVALS (first seen <15m): "+(arr.length?arr.map(function(k){return cs[k].label;}).join(", "):"none"));
  L.push("APPROACHING: "+(ap.length?ap.slice(0,6).map(function(k){return cs[k].label+" +"+cs[k].slope;}).join(" · "):"none"));

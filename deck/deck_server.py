@@ -1303,9 +1303,11 @@ def do_action(p, auth_token=None):
             c.commit()
         evt("CTRL", "unwatch " + p["key"]); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
+        raw_txt = p.get("txt")
+        txt = "" if raw_txt is None else str(raw_txt).strip()[:200]
         with contextlib.closing(wr_db()) as c:
-            if p.get("txt"):
-                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], str(p["txt"])[:200]))
+            if txt:
+                c.execute("INSERT OR REPLACE INTO notes VALUES(?,?)", (p["key"], txt))
             else:
                 c.execute("DELETE FROM notes WHERE key=?", (p["key"],))
             c.commit()
@@ -2198,7 +2200,7 @@ def insights_bundle():
             ci = max(range(n), key=lambda i: pts[i][1])
             note = notes.get(key, "")
             out["contacts"][key] = {
-                "n": n, "last_ago": int(now - last),
+                "n": n, "last": last, "last_ago": int(now - last),
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
                 "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
