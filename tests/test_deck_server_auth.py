@@ -630,6 +630,68 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
+    def test_query_token_rejected_on_http_routes_but_cookie_export_and_ws_succeed(self):
+        orig_export_dir = deck_server.EXPORT_DIR
+        export_dir = os.path.join(self.tmpdir, "export")
+        bundle_dir = os.path.join(export_dir, "20261220_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\naa:bb:cc:dd:ee:ff,ghost\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32]}, fh)
+
+        deck_server.EXPORT_DIR = export_dir
+        try:
+            # Query-string deck_token must be rejected with 401 on protected GET routes
+            code, _, _ = self._request(
+                "GET",
+                f"/api/exportfile?dir=20261220_120000&table=wifi&deck_token={self.token}",
+            )
+            self.assertEqual(code, 401)
+
+            code, _, _ = self._request("GET", f"/api/exports?deck_token={self.token}")
+            self.assertEqual(code, 401)
+
+            # Query-string deck_token must be rejected with 401 on protected POST routes
+            code, _, _ = self._request(
+                "POST",
+                f"/api/action?deck_token={self.token}",
+                body={"action": "watch_add", "key": "query-token-rejected"},
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(code, 401)
+
+            conn = sqlite3.connect(self.db_path)
+            rows = conn.execute("SELECT key FROM watch").fetchall()
+            conn.close()
+            self.assertEqual(rows, [])
+
+            # Cookie-only authentication must still succeed for /api/exportfile downloads
+            code, body, _ = self._request(
+                "GET",
+                "/api/exportfile?dir=20261220_120000&table=wifi",
+                headers={"Cookie": f"deck_token={self.token}"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body, csv_payload)
+
+            # WebSocket upgrades must continue to accept ?token= query authentication
+            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            raw = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+        finally:
+            deck_server.EXPORT_DIR = orig_export_dir
+
     def test_query_token_rejected_on_get_and_post_but_allowed_on_ws(self):
         for path in (
             f"/api/meta?deck_token={self.token}",
