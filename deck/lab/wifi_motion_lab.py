@@ -84,6 +84,7 @@ DEFAULT_EVENTS_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_event
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_lab.lock"))
 
 DEFAULT_POLL_HZ = 2.0
+DEFAULT_STATE_HEARTBEAT_S = 3.0
 DEFAULT_WINDOW_S = 30.0
 DEFAULT_SHORT_WINDOW_S = 10.0
 DEFAULT_EWMA_ALPHA = 0.15
@@ -1216,12 +1217,15 @@ class WifiMotionLabDaemon:
         events_writer: Optional[RotatingJsonlWriter] = None,
         poll_hz: float = DEFAULT_POLL_HZ,
         log_samples: bool = True,
+        state_heartbeat_s: float = DEFAULT_STATE_HEARTBEAT_S,
         monotonic_fn: Callable[[], float] = time.monotonic,
         wall_time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if poll_hz <= 0:
             raise ValueError("poll_hz must be > 0")
+        if not math.isfinite(state_heartbeat_s) or state_heartbeat_s < 0:
+            raise ValueError("state_heartbeat_s must be finite and >= 0")
         self.sampler = sampler
         self.detector = detector
         self.state_path = state_path
@@ -1229,6 +1233,7 @@ class WifiMotionLabDaemon:
         self.poll_hz = float(poll_hz)
         self.interval_s = 1.0 / self.poll_hz
         self.log_samples = log_samples
+        self.state_heartbeat_s = float(state_heartbeat_s)
         self._monotonic = monotonic_fn
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
@@ -1238,6 +1243,9 @@ class WifiMotionLabDaemon:
         self.samples_live = 0
         self.samples_dropped = 0
         self._started_mono = self._monotonic()
+        self._last_state_write_mono: Optional[float] = None
+        self._last_state_doc: Optional[Dict[str, Any]] = None
+        self._state_dirty: bool = False
 
     def request_stop(self) -> None:
         self._stop = True
@@ -1298,7 +1306,18 @@ class WifiMotionLabDaemon:
             if extra in res:
                 state_doc[extra] = res[extra]
 
-        atomic_write_json(self.state_path, state_doc)
+        self._last_state_doc = state_doc
+        should_write_state = (
+            self._last_state_write_mono is None
+            or res["state_changed"]
+            or (mono_now - self._last_state_write_mono) >= self.state_heartbeat_s
+        )
+        if should_write_state:
+            atomic_write_json(self.state_path, state_doc)
+            self._last_state_write_mono = mono_now
+            self._state_dirty = False
+        else:
+            self._state_dirty = True
 
         if res["state_changed"]:
             self.events_writer.append(
@@ -1373,7 +1392,13 @@ class WifiMotionLabDaemon:
                 else:
                     self._sleep(next_tick - now)
         finally:
-            self.sampler.close()
+            try:
+                if self._state_dirty and self._last_state_doc is not None:
+                    atomic_write_json(self.state_path, self._last_state_doc)
+                    self._last_state_write_mono = self._monotonic()
+                    self._state_dirty = False
+            finally:
+                self.sampler.close()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1391,6 +1416,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--events-file", default=DEFAULT_EVENTS_FILE, help="Rotating JSONL events log path")
     p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
     p.add_argument("--poll-hz", type=float, default=DEFAULT_POLL_HZ, help="Polling rate in Hz (recommended 1-2)")
+    p.add_argument(
+        "--state-heartbeat-s",
+        type=float,
+        default=DEFAULT_STATE_HEARTBEAT_S,
+        help="Minimum interval in seconds between steady-state JSON flushes (default: 3.0; transitions flush immediately)",
+    )
     p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Sliding window seconds (default: 30)")
     p.add_argument("--short-window-s", type=float, default=DEFAULT_SHORT_WINDOW_S, help="Short variance window seconds (5-15)")
     p.add_argument("--ewma-alpha", type=float, default=DEFAULT_EWMA_ALPHA, help="EWMA smoothing factor (0-1)")
@@ -1400,6 +1431,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-events-bytes", type=int, default=DEFAULT_MAX_EVENTS_BYTES, help="Total disk cap for rotating JSONL logs in bytes")
     p.add_argument("--backup-count", type=int, default=DEFAULT_BACKUP_COUNT, help="Number of rotated JSONL archive files")
     p.add_argument("--transitions-only", action="store_true", help="Log only state transitions (skip per-sample JSONL records)")
+    p.add_argument(
+        "--log-samples",
+        dest="transitions_only",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Log every sample to JSONL (overrides --transitions-only)",
+    )
     p.add_argument(
         "--unassociated-scan-mode",
         action="store_true",
@@ -1481,6 +1519,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         events_writer=writer,
         poll_hz=args.poll_hz,
         log_samples=not args.transitions_only,
+        state_heartbeat_s=args.state_heartbeat_s,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:

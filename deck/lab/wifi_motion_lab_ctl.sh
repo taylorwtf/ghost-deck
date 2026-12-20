@@ -150,6 +150,9 @@ launch_wifi_motion_lab() {
   fi
 
   mkdir -p "$LAB_LOG_DIR" 2>/dev/null || true
+  if [ "${DECK_WIFI_MOTION_LAB_LOG_SAMPLES:-0}" != "1" ]; then
+    set -- --transitions-only "$@"
+  fi
   exec /usr/bin/python3 -u "$_lab_script" "$@"
 }
 
