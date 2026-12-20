@@ -21,7 +21,17 @@ HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
 EVIL_TWIN_RECENCY_S = 300
+IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
+
+
+def _is_named_ssid(ssid):
+    if not ssid:
+        return False
+    norm = str(ssid).strip()
+    if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
+        norm = norm[1:-1].strip()
+    return bool(norm) and norm.lower() not in IGNORED_SSIDS
 _ha_lock = threading.Lock()
 _ha_queue = None
 _ha_worker = None
@@ -261,7 +271,7 @@ def run_cycle(base, alerts, dirty=False):
                                    "data": f"{ssid} {bssid} ch{mhz}"})
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
-            if ssid and ssid != "<hidden>":
+            if _is_named_ssid(ssid):
                 ssid_map = base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
                     ssid_map = {}
@@ -286,7 +296,7 @@ def run_cycle(base, alerts, dirty=False):
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and ssid and ssid != "<hidden>":
+            if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
                 _ce = base.get("cipher_evt")
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
