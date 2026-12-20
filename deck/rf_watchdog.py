@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -20,6 +20,10 @@ HA_QUEUE_MAX = 64
 HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
+SQLITE_TIMEOUT = 15
+SQLITE_BUSY_TIMEOUT_MS = 15000
+LOOP_BACKOFF_BASE = 5.0
+LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
 _hb = 0
 _ha_lock = threading.Lock()
@@ -198,6 +202,45 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
+def load_alerts(path=None):
+    """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
+    target = OUT if path is None else path
+    try:
+        with open(target) as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw_alerts = data.get("alerts")
+    if not isinstance(raw_alerts, list):
+        return []
+    hydrated = []
+    pushed_ts = time.time()
+    for item in raw_alerts:
+        if not isinstance(item, dict):
+            continue
+        rule = item.get("rule")
+        if not isinstance(rule, str) or not rule.strip():
+            continue
+        entry = dict(item)
+        if "_pushed" not in entry:
+            entry["_pushed"] = pushed_ts
+        hydrated.append(entry)
+    return hydrated[-200:]
+
+
+def _open_db(path=None):
+    target = DB if path is None else path
+    conn = sqlite3.connect(target, timeout=SQLITE_TIMEOUT)
+    try:
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
@@ -214,7 +257,7 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    db = _open_db()
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
@@ -335,10 +378,8 @@ def run_cycle(base, alerts, dirty=False):
                               prev.get("part_earfcn"), fp.get("part_earfcn"))}
                     if fresh("CELL_RECONFIG", _d.get("data", "")):
                         alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
                     base["mib"] = fp
                     dirty = True
         except Exception:
@@ -397,11 +438,23 @@ def run_cycle(base, alerts, dirty=False):
 
 def main():
     base, dirty = load_base()
-    alerts = []
+    alerts = load_alerts()
+    consec_errs = 0
     while True:
-        base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-        dirty = False
-        time.sleep(CYCLE)
+        try:
+            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+            dirty = False
+            consec_errs = 0
+            time.sleep(CYCLE)
+        except Exception as exc:
+            consec_errs += 1
+            delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
+            print(
+                f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
 
 if __name__ == "__main__":
     main()
