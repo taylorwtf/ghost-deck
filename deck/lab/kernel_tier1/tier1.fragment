@@ -1,8 +1,10 @@
 # TB-X704V (MSM8953 / 3.18.140) Tier-1 Zero-Risk Kernel Kconfig Fragment
 # Pinned base: lukaspieper/msm8953 @ f21bb40e154a (lineageos_tbx704_defconfig)
 #
-# Scope: ONLY the six zero-porting-risk Tier-1 feature flips verified in
-# TB-X704V Kernel Opportunity Map (Sections 04 and 08, Lane A & Lane C).
+# Scope: ONLY the six zero-porting-risk Tier-1 feature flips, their usable
+# framework sub-options (nftables families/expressions, USB ConfigFS functions),
+# and curated in-tree loadable (=m) drivers verified in the TB-X704V Kernel
+# Opportunity Map (Sections 04 and 08, Lane A & Lane C).
 #
 # Explicitly excluded (rejected by kconfig.py):
 #   - KPROBES / KPROBE_EVENTS (requires arm64 arch backport from 4.8+)
@@ -22,8 +24,19 @@ CONFIG_FUNCTION_GRAPH_TRACER=y
 CONFIG_FTRACE_SYSCALLS=y
 CONFIG_STACK_TRACER=y
 
-# 3. Netfilter nf_tables policy engine
+# 3. Netfilter nf_tables policy engine, address families, and core expressions
 CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NFT_META=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_RBTREE=y
+CONFIG_NFT_HASH=y
+CONFIG_NFT_COUNTER=y
+CONFIG_NFT_LOG=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NFT_REJECT=y
 
 # 4. Virtual Ethernet pairs
 CONFIG_VETH=y
@@ -31,5 +44,23 @@ CONFIG_VETH=y
 # 5. VXLAN overlay tunneling
 CONFIG_VXLAN=y
 
-# 6. USB ConfigFS gadget framework
+# 6. USB ConfigFS gadget framework & supported function drivers (f_hid excluded)
 CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_SERIAL=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+
+# 7. USB serial core (built-in so standalone =m serial drivers load cleanly)
+CONFIG_USB_SERIAL=y
+
+# 8. Curated zero-risk in-tree loadable (=m) USB serial drivers (Lane A)
+CONFIG_USB_SERIAL_FTDI_SIO=m
+CONFIG_USB_SERIAL_CP210X=m
+CONFIG_USB_SERIAL_PL2303=m
+CONFIG_USB_SERIAL_CH341=m
+CONFIG_USB_ACM=m
+
+# 9. Curated zero-risk in-tree loadable (=m) modular RF drivers (Lane C)
+CONFIG_ATH9K_HTC=m
+CONFIG_DVB_USB_RTL28XXU=m

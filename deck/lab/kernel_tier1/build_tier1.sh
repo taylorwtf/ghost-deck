@@ -19,12 +19,14 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 KCONFIG_PY="$SCRIPT_DIR/kconfig.py"
 DTB_VERIFY_PY="$SCRIPT_DIR/dtb_verify.py"
+MODINFO_PY="$SCRIPT_DIR/modinfo.py"
 FRAGMENT_PATH="$SCRIPT_DIR/tier1.fragment"
 
 KERNEL_SRC=""
 OUT_DIR=""
 DEFCONFIG="lineageos_tbx704_defconfig"
 EXPECTED_COMMIT="f21bb40e154a"
+EXPECTED_VERMAGIC="3.18.140-lineageos-gf21bb40e154a"
 CROSS_COMPILE="aarch64-linux-gnu-"
 JOBS=""
 MAKE_BIN="make"
@@ -44,6 +46,7 @@ Options:
   --fragment <path>        Tier-1 Kconfig fragment (default: deck/lab/kernel_tier1/tier1.fragment)
   --defconfig <name>       Kernel defconfig (default: lineageos_tbx704_defconfig)
   --expected-commit <sha>  Pinned git commit prefix (default: f21bb40e154a)
+  --expected-vermagic <s>  Expected .ko vermagic release (default: 3.18.140-lineageos-gf21bb40e154a)
   --cross-compile <prefix> Cross-compiler prefix (default: aarch64-linux-gnu-)
   --jobs <n>               Parallel make jobs (default: nproc or 4)
   --make-bin <path>        Make binary (default: make)
@@ -112,6 +115,11 @@ while [ $# -gt 0 ]; do
     --expected-commit)
       [ $# -ge 2 ] || die "--expected-commit requires a value"
       EXPECTED_COMMIT="$2"
+      shift 2
+      ;;
+    --expected-vermagic)
+      [ $# -ge 2 ] || die "--expected-vermagic requires a value"
+      EXPECTED_VERMAGIC="$2"
       shift 2
       ;;
     --cross-compile)
@@ -193,6 +201,7 @@ fi
 [ -f "$FRAGMENT_PATH" ] || die "Kconfig fragment not found: $FRAGMENT_PATH"
 [ -f "$KCONFIG_PY" ] || die "missing kconfig validator: $KCONFIG_PY"
 [ -f "$DTB_VERIFY_PY" ] || die "missing DTB verifier: $DTB_VERIFY_PY"
+[ -f "$MODINFO_PY" ] || die "missing modinfo verifier: $MODINFO_PY"
 
 if [ -z "$JOBS" ]; then
   JOBS=$(nproc 2>/dev/null || echo 4)
@@ -313,12 +322,111 @@ else
     die "DTB verification failed for $IMAGE_GZ_DTB"
 fi
 
-# Step 7: Collect built in-tree .ko artifacts
-find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_PATH"
+# Step 7: Archive Module.symvers and compute SHA-256 (fail closed if missing)
+BUILD_SYMVERS="$BUILD_DIR/Module.symvers"
+ARCHIVED_SYMVERS="$OUT_DIR_ABS/Module.symvers"
 IMAGE_SHA256=$(sha256_file "$IMAGE_GZ_DTB")
 
+if [ -L "$BUILD_SYMVERS" ] || [ ! -f "$BUILD_SYMVERS" ]; then
+  "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$DEFCONFIG" "$CROSS_COMPILE" \
+    "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$BUILD_LOG" "$DTB_JSON" "$EXPECTED_VERMAGIC" <<'PYEOF'
+import json, sys
+from pathlib import Path
+(
+    manifest_path,
+    commit,
+    defconfig,
+    cross_compile,
+    image_path,
+    image_sha256,
+    build_log,
+    dtb_json_str,
+    expected_vermagic,
+) = sys.argv[1:10]
+payload = {
+    "status": "FAIL",
+    "reason": "MODULE_SYMVERS_MISSING",
+    "build_rc": 0,
+    "commit": commit,
+    "defconfig": defconfig,
+    "cross_compile": cross_compile,
+    "image_gz_dtb": image_path,
+    "image_gz_dtb_sha256": image_sha256,
+    "dtb_verification": json.loads(dtb_json_str),
+    "expected_vermagic": expected_vermagic,
+    "vermagic_all_match": False,
+    "ko_count": 0,
+    "ko_artifacts": [],
+    "ko_modules": [],
+    "module_symvers": None,
+    "build_log": build_log,
+}
+Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+PYEOF
+  exit 1
+fi
+
+refuse_symlink "$ARCHIVED_SYMVERS" "archived Module.symvers"
+cp "$BUILD_SYMVERS" "$ARCHIVED_SYMVERS"
+SYMVERS_SHA256=$(sha256_file "$ARCHIVED_SYMVERS")
+SYMVERS_SIZE=$(wc -c < "$ARCHIVED_SYMVERS" | tr -d '[:space:]')
+
+# Step 8: Run make modules_install into staged output directory
+MODULES_STAGE_DIR="$OUT_DIR_ABS/modules_stage"
+refuse_symlink "$MODULES_STAGE_DIR" "modules_stage"
+rm -rf "$MODULES_STAGE_DIR"
+mkdir -p "$MODULES_STAGE_DIR"
+
+set +e
+if [ -n "$EXTRA_MAKE_ARGS" ]; then
+  # shellcheck disable=SC2086
+  "$MAKE_BIN" -C "$KERNEL_SRC_ABS" O="$BUILD_DIR" ARCH=arm64 \
+    CROSS_COMPILE="$CROSS_COMPILE" $EXTRA_MAKE_ARGS \
+    INSTALL_MOD_PATH="$MODULES_STAGE_DIR" modules_install >>"$BUILD_LOG" 2>&1
+  MODINST_RC=$?
+else
+  "$MAKE_BIN" -C "$KERNEL_SRC_ABS" O="$BUILD_DIR" ARCH=arm64 \
+    CROSS_COMPILE="$CROSS_COMPILE" \
+    INSTALL_MOD_PATH="$MODULES_STAGE_DIR" modules_install >>"$BUILD_LOG" 2>&1
+  MODINST_RC=$?
+fi
+set -e
+
+if [ "$MODINST_RC" -ne 0 ]; then
+  "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$DEFCONFIG" "$MODINST_RC" "$BUILD_LOG" <<'PYEOF'
+import json, sys
+from pathlib import Path
+manifest_path, commit, defconfig, rc_s, log_path = sys.argv[1:6]
+payload = {
+    "status": "FAIL",
+    "reason": "MODULES_INSTALL_FAILED",
+    "build_rc": int(rc_s),
+    "commit": commit,
+    "defconfig": defconfig,
+    "build_log": log_path,
+}
+Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+PYEOF
+  exit "$MODINST_RC"
+fi
+
+# Step 9: Inspect staged .ko modules (SHA-256 + ELF .modinfo vermagic) and fail closed
+# if ko_count == 0 or any .ko has mismatched/missing vermagic.
+set +e
+MODINFO_JSON=$("$PYTHON_BIN" "$MODINFO_PY" --stage-dir "$MODULES_STAGE_DIR" \
+  --expected-vermagic "$EXPECTED_VERMAGIC" --compact)
+MODINFO_RC=$?
+set -e
+
+STAGED_SHA256_PATH="$MODULES_STAGE_DIR/modules.sha256"
+
+set +e
 "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$DEFCONFIG" "$CROSS_COMPILE" \
-  "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" "$BUILD_LOG" "$DTB_JSON" <<'PYEOF'
+  "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" "$STAGED_SHA256_PATH" \
+  "$MODULES_STAGE_DIR" "$ARCHIVED_SYMVERS" "$SYMVERS_SHA256" "$SYMVERS_SIZE" \
+  "$BUILD_LOG" "$DTB_JSON" "$MODINFO_JSON" "$EXPECTED_VERMAGIC" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -330,18 +438,44 @@ from pathlib import Path
     image_path,
     image_sha256,
     ko_manifest_path,
+    staged_sha256_path,
+    modules_stage_dir,
+    archived_symvers,
+    symvers_sha256,
+    symvers_size,
     build_log,
     dtb_json_str,
-) = sys.argv[1:10]
+    modinfo_json_str,
+    expected_vermagic,
+) = sys.argv[1:17]
 
-ko_files = [
-    line.strip()
-    for line in Path(ko_manifest_path).read_text(encoding="utf-8").splitlines()
-    if line.strip()
-]
+modinfo = json.loads(modinfo_json_str)
+ko_modules = modinfo.get("ko_modules", [])
+ko_artifacts = [m["rel_path"] for m in ko_modules]
+ko_count = int(modinfo.get("ko_count", 0))
+vermagic_all_match = bool(modinfo.get("vermagic_all_match", False))
+mod_ok = bool(modinfo.get("ok", False)) and ko_count > 0 and vermagic_all_match
+
+# Write plain lists & sha256sum-compatible manifest for staged .ko files
+Path(ko_manifest_path).write_text(
+    "".join(f"{rel}\n" for rel in ko_artifacts),
+    encoding="utf-8",
+)
+Path(staged_sha256_path).write_text(
+    "".join(
+        f"{m['sha256']}  {m['rel_path']}\n"
+        for m in ko_modules
+        if m.get("sha256")
+    ),
+    encoding="utf-8",
+)
+
+status = "PASS" if mod_ok else "FAIL"
+reason = "OK" if mod_ok else str(modinfo.get("reason") or "MODULE_VERIFICATION_FAILED")
+
 payload = {
-    "status": "PASS",
-    "reason": "OK",
+    "status": status,
+    "reason": reason,
     "build_rc": 0,
     "commit": commit,
     "defconfig": defconfig,
@@ -349,10 +483,38 @@ payload = {
     "image_gz_dtb": image_path,
     "image_gz_dtb_sha256": image_sha256,
     "dtb_verification": json.loads(dtb_json_str),
-    "ko_count": len(ko_files),
-    "ko_artifacts": ko_files,
+    "expected_vermagic": expected_vermagic,
+    "vermagic_all_match": vermagic_all_match,
+    "modules_stage_dir": modules_stage_dir,
+    "modules_sha256_manifest": staged_sha256_path,
+    "ko_count": ko_count,
+    "ko_artifacts": ko_artifacts,
+    "ko_modules": [
+        {
+            "rel_path": m["rel_path"],
+            "module_name": m.get("module_name"),
+            "sha256": m.get("sha256"),
+            "size_bytes": m.get("size_bytes"),
+            "vermagic": m.get("vermagic"),
+            "vermagic_release": m.get("vermagic_release"),
+            "vermagic_match": bool(m.get("vermagic_match", False)),
+            "error": m.get("error"),
+        }
+        for m in ko_modules
+    ],
+    "module_errors": list(modinfo.get("errors", [])),
+    "module_symvers": {
+        "path": archived_symvers,
+        "sha256": symvers_sha256,
+        "size_bytes": int(symvers_size),
+    },
     "build_log": build_log,
 }
 Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+sys.exit(0 if mod_ok else 1)
 PYEOF
+FINAL_RC=$?
+if [ "$MODINFO_RC" -ne 0 ] || [ "$FINAL_RC" -ne 0 ]; then
+  exit 1
+fi

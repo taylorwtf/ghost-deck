@@ -56,6 +56,15 @@ DEFAULT_OUT_DIR = lab_runtime_dir(LAB_MODULE_NAME)
 DEFAULT_LOCK_PATH = lab_runtime_path(LAB_MODULE_NAME, "audit_probe.lock")
 DEFAULT_REPORT_PATH = lab_runtime_path(LAB_MODULE_NAME, "latest_audit.json")
 DEFAULT_HISTORY_PATH = lab_runtime_path(LAB_MODULE_NAME, "audit_history.jsonl")
+DEFAULT_MODULE_LIFECYCLE_LOCK_PATH = lab_runtime_path(
+    LAB_MODULE_NAME, "module_lifecycle.lock"
+)
+DEFAULT_MODULE_LIFECYCLE_REPORT_PATH = lab_runtime_path(
+    LAB_MODULE_NAME, "latest_module_lifecycle.json"
+)
+DEFAULT_MODULE_LIFECYCLE_HISTORY_PATH = lab_runtime_path(
+    LAB_MODULE_NAME, "module_lifecycle_history.jsonl"
+)
 
 # Default on-device kernel inspection paths
 DEFAULT_PROC_CONFIG_GZ = "/proc/config.gz"
@@ -65,30 +74,73 @@ DEFAULT_PSTORE_DIR = "/sys/fs/pstore"
 
 # Standardized ZERO-MOCK lab states
 STATE_PASS = "PASS"
+STATE_DRY_RUN_PASS = "DRY_RUN_PASS"
 STATE_FAIL = "FAIL"
 STATE_STANDBY = "STANDBY"
 REASON_OPT_IN_DISABLED = "STANDBY_OPT_IN_DISABLED"
 REASON_CONFIG_GZ_MISSING = "STANDBY_CONFIG_GZ_MISSING"
 REASON_PROC_MODULES_MISSING = "STANDBY_PROC_MODULES_MISSING"
+REASON_PROC_VERSION_MISSING = "STANDBY_PROC_VERSION_MISSING"
+REASON_STAGED_MODULES_MISSING = "STANDBY_STAGED_MODULES_MISSING"
+REASON_TOOL_MISSING = "STANDBY_TOOL_MISSING"
 REASON_UNSAFE_SYMLINK = "STANDBY_UNSAFE_SYMLINK"
 
-# Six zero-risk Tier-1 Kconfig feature groups and their required flags
+# Six zero-risk Tier-1 Kconfig feature groups and their required built-in (=y) flags
 TIER1_FEATURE_GROUPS = {
-    "modules": ("CONFIG_MODULES", "CONFIG_MODVERSIONS"),
+    "modules": ("CONFIG_MODULES", "CONFIG_MODULE_UNLOAD", "CONFIG_MODVERSIONS"),
     "function_tracer": (
         "CONFIG_FUNCTION_TRACER",
         "CONFIG_FUNCTION_GRAPH_TRACER",
         "CONFIG_FTRACE_SYSCALLS",
         "CONFIG_STACK_TRACER",
     ),
-    "nf_tables": ("CONFIG_NF_TABLES",),
+    "nf_tables": (
+        "CONFIG_NF_TABLES",
+        "CONFIG_NF_TABLES_IPV4",
+        "CONFIG_NF_TABLES_IPV6",
+        "CONFIG_NF_TABLES_INET",
+        "CONFIG_NFT_META",
+        "CONFIG_NFT_CT",
+        "CONFIG_NFT_RBTREE",
+        "CONFIG_NFT_HASH",
+        "CONFIG_NFT_COUNTER",
+        "CONFIG_NFT_LOG",
+        "CONFIG_NFT_LIMIT",
+        "CONFIG_NFT_REJECT",
+    ),
     "veth": ("CONFIG_VETH",),
     "vxlan": ("CONFIG_VXLAN",),
-    "usb_configfs": ("CONFIG_USB_CONFIGFS",),
+    "usb_configfs": (
+        "CONFIG_USB_CONFIGFS",
+        "CONFIG_USB_CONFIGFS_SERIAL",
+        "CONFIG_USB_CONFIGFS_ACM",
+        "CONFIG_USB_CONFIGFS_ECM",
+        "CONFIG_USB_CONFIGFS_MASS_STORAGE",
+    ),
+    "usb_serial_core": ("CONFIG_USB_SERIAL",),
 }
 
 REQUIRED_TIER1_FLAGS: Tuple[str, ...] = tuple(
     flag for flags in TIER1_FEATURE_GROUPS.values() for flag in flags
+)
+
+# Curated zero-risk in-tree loadable (=m) driver groups (Lanes A & C)
+TIER1_MODULE_GROUPS = {
+    "usb_serial": (
+        "CONFIG_USB_SERIAL_FTDI_SIO",
+        "CONFIG_USB_SERIAL_CP210X",
+        "CONFIG_USB_SERIAL_PL2303",
+        "CONFIG_USB_SERIAL_CH341",
+        "CONFIG_USB_ACM",
+    ),
+    "rf_drivers": (
+        "CONFIG_ATH9K_HTC",
+        "CONFIG_DVB_USB_RTL28XXU",
+    ),
+}
+
+REQUIRED_TIER1_MODULE_FLAGS: Tuple[str, ...] = tuple(
+    flag for flags in TIER1_MODULE_GROUPS.values() for flag in flags
 )
 
 # Explicitly rejected non-Tier-1 flags (out of scope / porting risk on 3.18 arm64)

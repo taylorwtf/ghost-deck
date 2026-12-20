@@ -33,7 +33,9 @@ try:
         FORBIDDEN_NON_TIER1_PREFIXES,
         FORBIDDEN_NON_TIER1_SUBSTRINGS,
         REQUIRED_TIER1_FLAGS,
+        REQUIRED_TIER1_MODULE_FLAGS,
         TIER1_FEATURE_GROUPS,
+        TIER1_MODULE_GROUPS,
     )
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
@@ -45,7 +47,9 @@ except ImportError:  # pragma: no cover - direct execution fallback
         FORBIDDEN_NON_TIER1_PREFIXES,
         FORBIDDEN_NON_TIER1_SUBSTRINGS,
         REQUIRED_TIER1_FLAGS,
+        REQUIRED_TIER1_MODULE_FLAGS,
         TIER1_FEATURE_GROUPS,
+        TIER1_MODULE_GROUPS,
     )
 
 _ASSIGN_RE = re.compile(r"^(CONFIG_[A-Za-z0-9_]+)=(.+)$")
@@ -158,6 +162,26 @@ def validate_kconfig_mapping(
             "flags": group_flags,
         }
 
+    missing_or_disabled_modules: List[str] = []
+    required_module_status: Dict[str, str] = {}
+    module_groups: Dict[str, Dict[str, Any]] = {}
+
+    for group_name, flags in TIER1_MODULE_GROUPS.items():
+        group_flags = {}
+        group_ok = True
+        for flag in flags:
+            val = config.get(flag)
+            actual = val if val is not None else "ABSENT"
+            group_flags[flag] = actual
+            required_module_status[flag] = actual
+            if val != "m":
+                group_ok = False
+                missing_or_disabled_modules.append(f"{flag}={actual}")
+        module_groups[group_name] = {
+            "ok": group_ok,
+            "flags": group_flags,
+        }
+
     forbidden_enabled: List[Dict[str, str]] = []
     for name, val in sorted(config.items()):
         if is_forbidden_flag(name) and val not in ("n", ""):
@@ -165,6 +189,7 @@ def validate_kconfig_mapping(
 
     ok = (
         len(missing_or_disabled) == 0
+        and len(missing_or_disabled_modules) == 0
         and len(forbidden_enabled) == 0
         and len(malformed) == 0
     )
@@ -175,6 +200,9 @@ def validate_kconfig_mapping(
         "required_flags": required_status,
         "feature_groups": feature_groups,
         "missing_or_disabled": missing_or_disabled,
+        "required_module_flags": required_module_status,
+        "module_groups": module_groups,
+        "missing_or_disabled_modules": missing_or_disabled_modules,
         "forbidden_enabled": forbidden_enabled,
         "malformed_lines": malformed,
         "total_parsed_entries": len(config),
@@ -193,6 +221,9 @@ def validate_kconfig_file(path: Path) -> Dict[str, Any]:
             "required_flags": {},
             "feature_groups": {},
             "missing_or_disabled": list(REQUIRED_TIER1_FLAGS),
+            "required_module_flags": {},
+            "module_groups": {},
+            "missing_or_disabled_modules": list(REQUIRED_TIER1_MODULE_FLAGS),
             "forbidden_enabled": [],
             "malformed_lines": [],
             "total_parsed_entries": 0,

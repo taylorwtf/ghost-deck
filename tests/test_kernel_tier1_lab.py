@@ -19,7 +19,53 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab import kernel_tier1, runtime
-from deck.lab.kernel_tier1 import audit_probe, dtb_verify, kconfig
+from deck.lab.kernel_tier1 import (
+    audit_probe,
+    dtb_verify,
+    kconfig,
+    modinfo,
+    module_lifecycle,
+)
+
+
+def make_synthetic_elf64_ko(
+    mod_name: str = "ftdi_sio",
+    vermagic: str = f"{kernel_tier1.EXPECTED_KERNEL_RELEASE} SMP preempt mod_unload modversions aarch64",
+) -> bytes:
+    """Build a minimal valid 64-bit little-endian ELF object with a .modinfo section."""
+    shstrtab = b"\x00.shstrtab\x00.modinfo\x00"
+    modinfo_sec = (
+        f"vermagic={vermagic}\x00name={mod_name}\x00license=GPL\x00".encode("utf-8")
+    )
+    ehdr_size = 64
+    shstrtab_off = ehdr_size
+    modinfo_off = shstrtab_off + len(shstrtab)
+    shoff = modinfo_off + len(modinfo_sec)
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        1,  # ET_REL
+        183,  # EM_AARCH64
+        1,  # EV_CURRENT
+        0,
+        0,
+        shoff,
+        0,
+        ehdr_size,
+        0,
+        0,
+        64,
+        3,  # e_shnum
+        1,  # e_shstrndx
+    )
+    sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_str = struct.pack(
+        "<IIQQQQIIQQ", 1, 3, 0, 0, shstrtab_off, len(shstrtab), 0, 0, 1, 0
+    )
+    sh_mod = struct.pack(
+        "<IIQQQQIIQQ", 11, 1, 0, 0, modinfo_off, len(modinfo_sec), 0, 0, 1, 0
+    )
+    return ehdr + shstrtab + modinfo_sec + sh_null + sh_str + sh_mod
 
 
 def make_synthetic_fdt(totalsize: int = kernel_tier1.EXPECTED_DTB_TOTALSIZE) -> bytes:
@@ -72,10 +118,35 @@ class TestKconfigValidation(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["status"], "PASS")
         self.assertEqual(res["missing_or_disabled"], [])
+        self.assertEqual(res["missing_or_disabled_modules"], [])
         self.assertEqual(res["forbidden_enabled"], [])
         self.assertEqual(res["malformed_lines"], [])
         for flag in kernel_tier1.REQUIRED_TIER1_FLAGS:
             self.assertEqual(res["required_flags"][flag], "y")
+        for flag in kernel_tier1.REQUIRED_TIER1_MODULE_FLAGS:
+            self.assertEqual(res["required_module_flags"][flag], "m")
+
+    def test_missing_or_wrong_module_flag_fails(self) -> None:
+        base = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
+        # Built-in (=y) instead of loadable (=m) must fail
+        frag_y = self.tmpdir / "wrong_builtin.fragment"
+        frag_y.write_text(
+            base.replace("CONFIG_USB_SERIAL_FTDI_SIO=m", "CONFIG_USB_SERIAL_FTDI_SIO=y"),
+            encoding="utf-8",
+        )
+        res_y = kconfig.validate_kconfig_file(frag_y)
+        self.assertFalse(res_y["ok"])
+        self.assertIn("CONFIG_USB_SERIAL_FTDI_SIO=y", res_y["missing_or_disabled_modules"])
+
+        # Disabled module driver must fail
+        frag_n = self.tmpdir / "missing_rf.fragment"
+        frag_n.write_text(
+            base.replace("CONFIG_ATH9K_HTC=m", "# CONFIG_ATH9K_HTC is not set"),
+            encoding="utf-8",
+        )
+        res_n = kconfig.validate_kconfig_file(frag_n)
+        self.assertFalse(res_n["ok"])
+        self.assertIn("CONFIG_ATH9K_HTC=n", res_n["missing_or_disabled_modules"])
 
     def test_missing_required_flag_fails(self) -> None:
         frag = self.tmpdir / "missing_vxlan.fragment"
@@ -364,6 +435,8 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "kconfig.py",
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "dtb_verify.py",
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py",
+            REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "modinfo.py",
+            REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "module_lifecycle.py",
         ]
         for script in scripts:
             proc = subprocess.run(
@@ -375,6 +448,257 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
+
+
+class TestModinfoAndModuleLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="kt1_modlife_test_"))
+        self.runtime_root = self.tmpdir / "lab_runtime"
+        self.env_on = {
+            kernel_tier1.ENV_OPT_IN: "1",
+            runtime.ENV_RUNTIME_ROOT: str(self.runtime_root),
+        }
+        self.stage_dir = self.tmpdir / "modules_stage"
+        self.stage_dir.mkdir()
+        self.ko_path = (
+            self.stage_dir
+            / "lib"
+            / "modules"
+            / kernel_tier1.EXPECTED_KERNEL_RELEASE
+            / "kernel"
+            / "drivers"
+            / "usb"
+            / "serial"
+            / "ftdi_sio.ko"
+        )
+        self.ko_path.parent.mkdir(parents=True, exist_ok=True)
+        self.ko_bytes = make_synthetic_elf64_ko("ftdi_sio")
+        self.ko_path.write_bytes(self.ko_bytes)
+
+        self.ko_info = modinfo.inspect_ko_file(
+            self.ko_path, rel_base=self.stage_dir
+        )
+        self.sha256_manifest = self.stage_dir / "modules.sha256"
+        self.sha256_manifest.write_text(
+            f"{self.ko_info['sha256']}  {self.ko_info['rel_path']}\n",
+            encoding="utf-8",
+        )
+
+        self.modules_file = self.tmpdir / "proc_modules"
+        self.modules_file.write_text(
+            "wlan 4194304 0 - Live 0xffffffbffc000000\n",
+            encoding="utf-8",
+        )
+        self.version_file = self.tmpdir / "proc_version"
+        self.version_file.write_text(
+            f"Linux version {kernel_tier1.EXPECTED_KERNEL_RELEASE} "
+            "(builder@deathstar) (gcc version 14.2.0) #1 SMP PREEMPT\n",
+            encoding="utf-8",
+        )
+        self.pstore_dir = self.tmpdir / "pstore"
+        self.pstore_dir.mkdir()
+
+        # Simulated insmod/rmmod scripts that mutate self.modules_file
+        self.mock_bin = self.tmpdir / "mock_bin"
+        self.mock_bin.mkdir()
+        self.calls_log = self.tmpdir / "mod_calls.log"
+        self.insmod_bin = self.mock_bin / "mock_insmod"
+        self.insmod_bin.write_text(
+            "#!/bin/sh\n"
+            f'printf "insmod %s\\n" "$*" >> "{self.calls_log}"\n'
+            'if [ "${MOCK_INSMOD_RC:-0}" -ne 0 ]; then exit "${MOCK_INSMOD_RC}"; fi\n'
+            f'printf "ftdi_sio 45056 0 - Live 0xffffffbffc400000\\n" >> "{self.modules_file}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        self.rmmod_bin = self.mock_bin / "mock_rmmod"
+        self.rmmod_bin.write_text(
+            "#!/bin/sh\n"
+            f'printf "rmmod %s\\n" "$*" >> "{self.calls_log}"\n'
+            'if [ "${MOCK_RMMOD_RC:-0}" -ne 0 ]; then exit "${MOCK_RMMOD_RC}"; fi\n'
+            f'grep -v "^$1 " "{self.modules_file}" > "{self.modules_file}.tmp" || true\n'
+            f'mv "{self.modules_file}.tmp" "{self.modules_file}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.insmod_bin, 0o755)
+        os.chmod(self.rmmod_bin, 0o755)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_modinfo_valid_bad_vermagic_non_elf_and_symlink(self) -> None:
+        self.assertTrue(self.ko_info["ok"])
+        self.assertTrue(self.ko_info["vermagic_match"])
+        self.assertEqual(
+            self.ko_info["vermagic_release"], kernel_tier1.EXPECTED_KERNEL_RELEASE
+        )
+        self.assertEqual(self.ko_info["module_name"], "ftdi_sio")
+
+        bad_ko = self.tmpdir / "bad_vermagic.ko"
+        bad_ko.write_bytes(make_synthetic_elf64_ko("ftdi_sio", "4.9.337-other SMP"))
+        res_bad = modinfo.inspect_ko_file(bad_ko)
+        self.assertFalse(res_bad["ok"])
+        self.assertFalse(res_bad["vermagic_match"])
+        self.assertIn("VERMAGIC_MISMATCH", str(res_bad["error"]))
+
+        non_elf = self.tmpdir / "garbage.ko"
+        non_elf.write_bytes(b"NOT_AN_ELF_FILE")
+        res_non_elf = modinfo.inspect_ko_file(non_elf)
+        self.assertFalse(res_non_elf["ok"])
+        self.assertEqual(res_non_elf["error"], "NOT_ELF")
+
+        sym_ko = self.tmpdir / "sym.ko"
+        os.symlink(self.ko_path, sym_ko)
+        res_sym = modinfo.inspect_ko_file(sym_ko)
+        self.assertFalse(res_sym["ok"])
+        self.assertIn("UNSAFE_SYMLINK", str(res_sym["error"]))
+
+    def test_lifecycle_standby_when_opt_in_disabled_or_inputs_missing(self) -> None:
+        res_off = module_lifecycle.run_module_lifecycle(ko_path=self.ko_path, env={})
+        self.assertEqual(res_off["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(res_off["reason"], kernel_tier1.REASON_OPT_IN_DISABLED)
+
+        res_no_ko = module_lifecycle.run_module_lifecycle(
+            ko_path=self.tmpdir / "missing.ko",
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+        )
+        self.assertEqual(res_no_ko["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(res_no_ko["reason"], kernel_tier1.REASON_STAGED_MODULES_MISSING)
+
+        res_no_proc = module_lifecycle.run_module_lifecycle(
+            ko_path=self.ko_path,
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            modules_path=self.tmpdir / "missing_proc_modules",
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+        )
+        self.assertEqual(res_no_proc["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(res_no_proc["reason"], kernel_tier1.REASON_PROC_MODULES_MISSING)
+
+        res_no_tool = module_lifecycle.run_module_lifecycle(
+            ko_path=self.ko_path,
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+            insmod_bin=str(self.tmpdir / "nonexistent_insmod"),
+            rmmod_bin=str(self.rmmod_bin),
+        )
+        self.assertEqual(res_no_tool["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(res_no_tool["reason"], kernel_tier1.REASON_TOOL_MISSING)
+
+    def test_lifecycle_dry_run_verifies_without_invoking_insmod(self) -> None:
+        report = module_lifecycle.run_module_lifecycle(
+            ko_path=self.ko_path,
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            dry_run=True,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+            insmod_bin=str(self.insmod_bin),
+            rmmod_bin=str(self.rmmod_bin),
+        )
+        self.assertEqual(report["status"], kernel_tier1.STATE_DRY_RUN_PASS, report)
+        self.assertTrue(report["checksum"]["match"])
+        self.assertTrue(report["modinfo"]["vermagic_match"])
+        self.assertFalse(self.calls_log.exists())
+
+    def test_lifecycle_checksum_mismatch_aborts_before_insmod(self) -> None:
+        report = module_lifecycle.run_module_lifecycle(
+            ko_path=self.ko_path,
+            env=self.env_on,
+            expected_sha256="0" * 64,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+            insmod_bin=str(self.insmod_bin),
+            rmmod_bin=str(self.rmmod_bin),
+        )
+        self.assertEqual(report["status"], kernel_tier1.STATE_FAIL)
+        self.assertIn("CHECKSUM_MISMATCH", report["failures"])
+        self.assertIsNone(report["insmod"])
+        self.assertFalse(self.calls_log.exists())
+
+    def test_lifecycle_vermagic_mismatch_aborts_before_insmod(self) -> None:
+        bad_ko = self.tmpdir / "wrong_vermagic.ko"
+        bad_ko.write_bytes(make_synthetic_elf64_ko("ftdi_sio", "4.9.337-other SMP"))
+        bad_info = modinfo.inspect_ko_file(bad_ko)
+
+        report = module_lifecycle.run_module_lifecycle(
+            ko_path=bad_ko,
+            env=self.env_on,
+            expected_sha256=bad_info["sha256"],
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+            insmod_bin=str(self.insmod_bin),
+            rmmod_bin=str(self.rmmod_bin),
+        )
+        self.assertEqual(report["status"], kernel_tier1.STATE_FAIL)
+        self.assertTrue(any("VERMAGIC_MISMATCH" in f for f in report["failures"]))
+        self.assertIsNone(report["insmod"])
+        self.assertFalse(self.calls_log.exists())
+
+    def test_lifecycle_simulated_insmod_rmmod_pass_and_writes_history(self) -> None:
+        report = module_lifecycle.run_module_lifecycle(
+            ko_path=self.ko_path,
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+            insmod_bin=str(self.insmod_bin),
+            rmmod_bin=str(self.rmmod_bin),
+        )
+        self.assertEqual(report["status"], kernel_tier1.STATE_PASS, report)
+        self.assertEqual(report["reason"], "OK")
+        self.assertTrue(report["transitions"]["loaded_after_insmod"])
+        self.assertTrue(report["transitions"]["unloaded_after_rmmod"])
+        self.assertTrue(report["pstore"]["clean"])
+        self.assertEqual(report["pstore"]["new_artifacts"], [])
+
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].startswith("insmod "))
+        self.assertEqual(calls[1], "rmmod ftdi_sio")
+
+        latest = self.runtime_root / "kernel_tier1" / "latest_module_lifecycle.json"
+        history = (
+            self.runtime_root / "kernel_tier1" / "module_lifecycle_history.jsonl"
+        )
+        self.assertTrue(latest.is_file())
+        self.assertTrue(history.is_file())
+        entries = [
+            json.loads(line)
+            for line in history.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], "PASS")
+        self.assertEqual(entries[0]["module_name"], "ftdi_sio")
+
+    def test_lifecycle_symlink_refused(self) -> None:
+        sym_ko = self.tmpdir / "sym_ftdi.ko"
+        os.symlink(self.ko_path, sym_ko)
+        report = module_lifecycle.run_module_lifecycle(
+            ko_path=sym_ko,
+            env=self.env_on,
+            manifest_path=self.sha256_manifest,
+            dry_run=True,
+            modules_path=self.modules_file,
+            version_path=self.version_file,
+            pstore_dir=self.pstore_dir,
+        )
+        self.assertEqual(report["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
 
 
 if __name__ == "__main__":
