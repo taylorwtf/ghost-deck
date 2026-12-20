@@ -528,6 +528,60 @@ class TestRfWatchdog(unittest.TestCase):
             persisted = json.load(f)
         self.assertEqual(persisted["mib"], new_fp)
 
+    def test_new_cell_includes_earfcn_and_keeps_key_id_baseline(self):
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "cells": [
+                    {"pci": 101, "tac": 4200, "earfcn": 5180},
+                    {"pci": 202, "tac": 4201},
+                ],
+            }, f)
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertIn("101:4200", base["cells"])
+        self.assertIn("202:4201", base["cells"])
+
+        new_cell_events = self._fetch_events("NEW_CELL")
+        self.assertEqual(len(new_cell_events), 2)
+        self.assertEqual(new_cell_events[0][3], "PCI 101 TAC 4200 EARFCN 5180")
+        self.assertEqual(new_cell_events[1][3], "202:4201")
+
+        # Re-running with identical cells must not duplicate events or mark baseline dirty.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(len(self._fetch_events("NEW_CELL")), 2)
+
+    def test_cell_reconfig_attaches_earfcn_from_cells_without_mutating_base_mib(self):
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "cells": [
+                    {"pci": 101, "tac": 4200, "earfcn": 5180},
+                ],
+            }, f)
+
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": "None"}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": "None"}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "cells": {"101:4200": time.time()}, "mib": dict(old_fp)}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib"], new_fp)
+        self.assertNotIn("earfcn", base["mib"])
+
+        reconfig_events = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(reconfig_events), 1)
+        payload = json.loads(reconfig_events[0][3])
+        self.assertEqual(payload, {**new_fp, "earfcn": 5180})
+
+        # Next cycle with the same MIB must not re-trigger CELL_RECONFIG.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(len(self._fetch_events("CELL_RECONFIG")), 1)
+
     def test_mib_obs_missing_or_invalid_json_ignored_but_db_errors_propagate(self):
         # Missing MIB_OBS file should be ignored cleanly.
         base = {"bssids": {}, "ssid_bss": {}, "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}

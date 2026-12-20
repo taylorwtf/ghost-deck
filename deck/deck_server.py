@@ -2121,6 +2121,18 @@ def earfcn_mhz(e):
             return round(f_low + 0.1 * (e - lo), 1)
     return None
 
+
+def _parse_earfcn_int(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
 def mib_fp(mib):
     if not mib:
         return ""
@@ -2252,6 +2264,7 @@ def field_bundle():
     mins = 1440
     t0 = now - mins * 60
     mhz_map = {}
+    pci_mhz = {}
     labels = {}
     rows = {}
     evts = []
@@ -2283,6 +2296,7 @@ def field_bundle():
                     continue
                 k = "L:%s:%s" % (pci, e)
                 mhz_map[k] = mhz
+                pci_mhz[str(pci)] = mhz
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
@@ -2297,13 +2311,33 @@ def field_bundle():
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
             mhz = None
             if data:
-                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
+                data_str = str(data)
+                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data_str)
                 if m:
                     mhz = mhz_map.get("w:" + m.group(0).lower())
                 if mhz is None:
-                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
+                    stripped = data_str.strip()
+                    if stripped.startswith("{"):
+                        try:
+                            payload = json.loads(stripped)
+                        except (TypeError, ValueError):
+                            payload = None
+                        if isinstance(payload, dict):
+                            for field in ("earfcn", "part_earfcn"):
+                                earfcn_val = _parse_earfcn_int(payload.get(field))
+                                if earfcn_val is not None:
+                                    mhz = earfcn_mhz(earfcn_val)
+                                    if mhz is not None:
+                                        break
+                if mhz is None:
+                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", data_str)
                     if m2:
                         mhz = earfcn_mhz(int(m2.group(1)))
+                if mhz is None and kind == "NEW_CELL":
+                    m3 = (_re.match(r"^\s*([0-9]+)\s*:", data_str)
+                          or _re.search(r"\b(?:pci|PCI)[^0-9]{0,3}([0-9]+)\b", data_str))
+                    if m3:
+                        mhz = pci_mhz.get(m3.group(1))
             if mhz is None:
                 continue
             evts.append({"t": ts, "mhz": mhz, "rule": kind})

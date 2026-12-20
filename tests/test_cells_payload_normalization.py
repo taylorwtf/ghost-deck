@@ -392,6 +392,131 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
         finally:
             deck_server.RFDB = orig
 
+    def test_field_bundle_parses_json_and_legacy_lte_events(self):
+        now = time.time()
+        # Legacy NEW_CELL pci:tac row -> resolved via pci_mhz from cells (PCI 202, earfcn 1950 -> 2110.0 MHz)
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (now - 90, "watchdog", "NEW_CELL", "202:4201"),
+        )
+        # New-format NEW_CELL row with EARFCN -> Band 12 earfcn 5010 -> 729.0 MHz
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (now - 80, "watchdog", "NEW_CELL", "PCI 505 TAC 1234 EARFCN 5010"),
+        )
+        # CELL_RECONFIG JSON with explicit earfcn and part_earfcn="None" -> 746.0 MHz
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (
+                now - 70,
+                "watchdog",
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": 100, "phich": 2, "part_earfcn": "None", "earfcn": 5180}),
+            ),
+        )
+        # CELL_RECONFIG JSON with numeric string part_earfcn (4 non-digit chars in JSON) -> 751.0 MHz
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (
+                now - 60,
+                "watchdog",
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": 100, "phich": 2, "part_earfcn": "5230"}),
+            ),
+        )
+        # CELL_RECONFIG JSON with integer part_earfcn -> 1930.0 MHz
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (
+                now - 50,
+                "watchdog",
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": 50, "phich": 1, "part_earfcn": 600}),
+            ),
+        )
+        # CELL_RECONFIG JSON with "None" part_earfcn and no earfcn -> skipped cleanly without ValueError
+        self.conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (
+                now - 40,
+                "watchdog",
+                "CELL_RECONFIG",
+                json.dumps({"dl_bw": 50, "phich": 1, "part_earfcn": "None"}),
+            ),
+        )
+        self.conn.commit()
+
+        status, data = self._get_json("/api/field")
+        self.assertEqual(status, 200)
+        evt_pairs = {(e["rule"], e["mhz"]) for e in data["evts"]}
+        self.assertIn(("NEW_CELL", 746.0), evt_pairs)
+        self.assertIn(("NEW_CELL", 2110.0), evt_pairs)
+        self.assertIn(("NEW_CELL", 729.0), evt_pairs)
+        self.assertIn(("CELL_RECONFIG", 746.0), evt_pairs)
+        self.assertIn(("CELL_RECONFIG", 751.0), evt_pairs)
+        self.assertIn(("CELL_RECONFIG", 1930.0), evt_pairs)
+
+    def test_rf_watchdog_lte_events_appear_in_field_bundle_end_to_end(self):
+        import rf_watchdog
+
+        wd_dir = os.path.join(self.tmpdir, "wd_e2e")
+        os.makedirs(wd_dir, exist_ok=True)
+        state_path = os.path.join(wd_dir, "state.json")
+        base_path = os.path.join(wd_dir, "base.json")
+        out_path = os.path.join(wd_dir, "out.json")
+        wd_reset_path = os.path.join(wd_dir, "wd_reset")
+        lte_state_path = os.path.join(wd_dir, "lte_state.json")
+        mib_obs_path = os.path.join(wd_dir, "mib_obs.json")
+        paging_obs_path = os.path.join(wd_dir, "paging_obs.json")
+
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+        with open(lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 606, "tac": 9001, "earfcn": 5010}]}, f)
+        with open(mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 2, "part_earfcn": "None"}}, f)
+
+        orig_attrs = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+        }
+        orig_alert_t = dict(rf_watchdog.ALERT_T)
+        try:
+            rf_watchdog.DB = self.db_path
+            rf_watchdog.STATE = state_path
+            rf_watchdog.BASE = base_path
+            rf_watchdog.OUT = out_path
+            rf_watchdog.WD_RESET = wd_reset_path
+            rf_watchdog.LTE_STATE = lte_state_path
+            rf_watchdog.MIB_OBS = mib_obs_path
+            rf_watchdog.PAGING_OBS = paging_obs_path
+            rf_watchdog.ha_push = lambda *a, **kw: None
+            rf_watchdog.ALERT_T.clear()
+
+            base = {
+                "bssids": {},
+                "ssid_bss": {},
+                "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": "None"},
+            }
+            rf_watchdog.run_cycle(base, [], dirty=False)
+        finally:
+            for k, v in orig_attrs.items():
+                setattr(rf_watchdog, k, v)
+            rf_watchdog.ALERT_T.clear()
+            rf_watchdog.ALERT_T.update(orig_alert_t)
+
+        bundle = deck_server.field_bundle()
+        evt_pairs = {(e["rule"], e["mhz"]) for e in bundle["evts"]}
+        self.assertIn(("NEW_CELL", 729.0), evt_pairs)
+        self.assertIn(("CELL_RECONFIG", 729.0), evt_pairs)
+
 
 if __name__ == "__main__":
     unittest.main()

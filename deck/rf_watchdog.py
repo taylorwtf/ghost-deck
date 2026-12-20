@@ -198,6 +198,18 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
+def _parse_earfcn(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
@@ -297,6 +309,8 @@ def run_cycle(base, alerts, dirty=False):
         cells = st.get("cells") or []
         if cells:
             for c in cells:
+                if not isinstance(c, dict):
+                    continue
                 pci = c.get("pci")
                 if pci is None:
                     continue
@@ -305,12 +319,15 @@ def run_cycle(base, alerts, dirty=False):
                 if key_id not in base.get("cells", {}):
                     base.setdefault("cells", {})[key_id] = c.get("t", ts)
                     dirty = True
+                    earfcn = _parse_earfcn(c.get("earfcn"))
                     alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
                                    "key": "CELL:" + key_id,
                                    "data": "PCI %s TAC %s EARFCN %s" % (
                                        pci, tac or "unknown", c.get("earfcn"))})
+                    evt_data = ("PCI %s TAC %s EARFCN %s" % (
+                        pci, tac or "unknown", earfcn)) if earfcn is not None else key_id
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
+                               (ts, "watchdog", "NEW_CELL", evt_data))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -339,8 +356,16 @@ def run_cycle(base, alerts, dirty=False):
                           prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
                 if fresh("CELL_RECONFIG", _d.get("data", "")):
                     alerts.append(_d)
+                evt_fp = dict(fp)
+                if _parse_earfcn(evt_fp.get("earfcn")) is None:
+                    for c in cells:
+                        if isinstance(c, dict):
+                            cell_earfcn = _parse_earfcn(c.get("earfcn"))
+                            if cell_earfcn is not None:
+                                evt_fp["earfcn"] = cell_earfcn
+                                break
                 db.execute("insert into events values(?,?,?,?)",
-                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(evt_fp)))
                 base["mib"] = fp
                 dirty = True
         # --- paging volume: attach/paging traffic evidence per window
