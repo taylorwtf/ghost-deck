@@ -885,7 +885,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  </div>
  <div id="bootz">
   <div id="bootOpStage">
-   <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.webp?v=rig2" autoplay loop muted playsinline></video>
+   <video id="bootVid" src="/assets/operator_splash.mp4" poster="/assets/operator_rig.webp?v=rig2" autoplay loop muted playsinline></video>
    <img id="bootOpImg" src="/assets/operator_rig.webp?v=rig2" alt="Operator portrait" style="display:none"/>
    <div class="op-tag-tl" id="bootOpTag">OP // RECON01</div>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
@@ -2795,7 +2795,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(c)c.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
  if(dt)dt.textContent=d.toDateString().toUpperCase();}
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
-document.addEventListener("visibilitychange",function(){if(document.hidden){saveCache(true);if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();renderActiveView();refreshStaleEndpoints(VIEW);if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
+document.addEventListener("visibilitychange",function(){var bv=$("bootVid");if(document.hidden){if(bv){try{bv.pause();}catch(e){}}saveCache(true);if(typeof stopFieldLoop==="function")stopFieldLoop();}else{var bz=$("bootz");if(bv&&bz&&bz.parentNode&&(" "+(bz.className||"")+" ").indexOf(" morph ")===-1&&bv.style.display!=="none"){try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}}tickClock();renderActiveView();refreshStaleEndpoints(VIEW);if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
 window.addEventListener("pagehide",function(){saveCache(true);});
 if(loadCache()){render();if(INS)narr();}
 renderActs();connect();
@@ -3118,7 +3118,7 @@ var BOOT_RAF=0;
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);}
- function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
+ function done(){if(exiting)return;exiting=true;var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
   if(scRect&&scRect.width>0&&scRect.height>0){
@@ -3570,7 +3570,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();}catch(e){}}
     var bz=$("bootz");
-    if(!bz||bz.className!=="morph"){try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}}
+    if(!(typeof document!=="undefined"&&document.hidden)&&bz&&bz.parentNode&&(" "+(bz.className||"")+" ").indexOf(" morph ")===-1){try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}}
    }
   }else{
    if(bv){
@@ -3637,9 +3637,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  loadOperators();
 
- // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
+ // Tactile lock sound on ENTER DECK (splash video pause handled in done())
  var eb=$("enterB");
- if(eb){eb.addEventListener("click",function(){sfx("lock");var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}});}
+ if(eb){eb.addEventListener("click",function(){sfx("lock");});}
 
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");

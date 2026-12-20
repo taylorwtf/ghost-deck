@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -211,6 +212,214 @@ class TestDeckAssetServingAndOperatorFallback(unittest.TestCase):
         status, body, _ = self._get("/api/operator/list")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body.decode("utf-8"))["active"]["portrait"], "/assets/grok_1700000000.png")
+
+
+class TestSplashVideoUrlAndLifecycle(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            cls.html = fh.read()
+
+    def _assert_es5(self, src, label):
+        for pattern, feat in [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, src),
+                f"ES5 violation ({feat}) found in {label}",
+            )
+
+    def test_boot_vid_uses_canonical_splash_url_without_query(self):
+        m = re.search(r'<video\b[^>]*\bid="bootVid"[^>]*>', self.html)
+        self.assertIsNotNone(m, "Missing #bootVid video element in deck/index.html")
+        tag = m.group(0)
+        src_m = re.search(r'\bsrc="([^"]+)"', tag)
+        self.assertIsNotNone(src_m, "Missing src attribute on #bootVid")
+        self.assertEqual(src_m.group(1), "/assets/operator_splash.mp4")
+        self.assertNotIn("?", src_m.group(1))
+
+    def test_done_pauses_boot_vid_and_enter_button_keeps_lock_sfx(self):
+        start = self.html.index("function done(){")
+        end = self.html.index("function leave(){done();}", start)
+        done_src = self.html[start:end]
+        self._assert_es5(done_src, "done()")
+        self.assertIn('$("bootVid")', done_src)
+        self.assertIn("bv.pause()", done_src)
+
+        eb_start = self.html.index('var eb=$("enterB");')
+        eb_end = self.html.index("// Wire tactile audio detents", eb_start)
+        eb_src = self.html[eb_start:eb_end]
+        self._assert_es5(eb_src, "#enterB click handler")
+        self.assertIn('sfx("lock")', eb_src)
+        self.assertNotIn("bv.pause()", eb_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            driver = (
+                "var exiting = false, morphing = false, morphStart = 0, W = 1920, H = 1200;\n"
+                "var hudL = 0, hudR = 0, hudTop = 0, hudBot = 0;\n"
+                "var cv = null, bz = {className: '', parentNode: {removeChild: function(){}}};\n"
+                "var paused = 0;\n"
+                "var els = {bootVid: {pause: function(){ paused++; }}};\n"
+                "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+                "function setView(){}\n"
+                "function syncBootLayout(){}\n"
+                "function relayTick(){}\n"
+                "function stopAnim(){}\n"
+                "var window = {};\n"
+                "function setTimeout(){}\n"
+                + done_src
+                + "\ndone();\n"
+                "done();\n"
+                "console.log(JSON.stringify({paused: paused, className: bz.className}));\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", driver],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["paused"], 1)
+            self.assertEqual(out["className"], "morph")
+
+    def test_visibilitychange_gates_boot_vid_playback(self):
+        m = re.search(
+            r'document\.addEventListener\("visibilitychange",function\(\)\{[^\n]+\}\);',
+            self.html,
+        )
+        self.assertIsNotNone(m, "Missing visibilitychange listener in deck/index.html")
+        vis_src = m.group(0)
+        self._assert_es5(vis_src, "visibilitychange listener")
+        self.assertIn('$("bootVid")', vis_src)
+        self.assertIn("bv.pause()", vis_src)
+        self.assertIn("bv.play()", vis_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            driver = (
+                "var listener = null;\n"
+                "var document = {\n"
+                "  hidden: false,\n"
+                "  addEventListener: function(ev, fn){ if(ev === 'visibilitychange') listener = fn; }\n"
+                "};\n"
+                "var VIEW = 'hud';\n"
+                "function saveCache(){}\n"
+                "function stopFieldLoop(){}\n"
+                "function tickClock(){}\n"
+                "function renderActiveView(){}\n"
+                "function refreshStaleEndpoints(){}\n"
+                "function startFieldLoop(){}\n"
+                "var els = {};\n"
+                "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+                + vis_src
+                + "\n"
+                "var counts = {pause: 0, play: 0};\n"
+                "function makeVid(display){\n"
+                "  return {\n"
+                "    style: {display: display},\n"
+                "    pause: function(){ counts.pause++; },\n"
+                "    play: function(){ counts.play++; return {catch: function(){}}; }\n"
+                "  };\n"
+                "}\n"
+                "var results = {};\n"
+                # 1) Hidden pauses #bootVid
+                "els = {bootVid: makeVid('block'), bootz: {parentNode: {}, className: ''}};\n"
+                "document.hidden = true; listener();\n"
+                "results.hidden = {pause: counts.pause, play: counts.play};\n"
+                # 2) Visible with mounted, non-morph #bootz and visible #bootVid resumes playback
+                "document.hidden = false; listener();\n"
+                "results.visible_active = {pause: counts.pause, play: counts.play};\n"
+                # 3) Visible while #bootz has class morph does NOT resume
+                "els.bootz.className = 'morph'; listener();\n"
+                "results.visible_morph = {pause: counts.pause, play: counts.play};\n"
+                # 4) Visible when #bootVid is hidden (static/no-video operator) does NOT resume
+                "els = {bootVid: makeVid('none'), bootz: {parentNode: {}, className: ''}};\n"
+                "listener();\n"
+                "results.visible_hidden_vid = {pause: counts.pause, play: counts.play};\n"
+                # 5) Visible after #bootz is unmounted does NOT resume
+                "els = {bootVid: makeVid('block'), bootz: {parentNode: null, className: ''}};\n"
+                "listener();\n"
+                "results.visible_unmounted = {pause: counts.pause, play: counts.play};\n"
+                "console.log(JSON.stringify(results));\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", driver],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["hidden"], {"pause": 1, "play": 0})
+            self.assertEqual(out["visible_active"], {"pause": 1, "play": 1})
+            self.assertEqual(out["visible_morph"], {"pause": 1, "play": 1})
+            self.assertEqual(out["visible_hidden_vid"], {"pause": 1, "play": 1})
+            self.assertEqual(out["visible_unmounted"], {"pause": 1, "play": 1})
+
+    def test_apply_operator_skips_reload_for_default_and_gates_play_on_visibility(self):
+        start = self.html.index("function applyOperator(op){")
+        end = self.html.index("function renderRoster(){", start)
+        fn_src = self.html[start:end]
+        self._assert_es5(fn_src, "applyOperator()")
+        self.assertIn("document.hidden", fn_src)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            driver = (
+                "var OP_STATE = {active: null, img: null, imgReady: false};\n"
+                "var document = {hidden: false};\n"
+                "var els = {};\n"
+                "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+                "function Image(){ this.onload = null; this.src = ''; }\n"
+                + fn_src
+                + "\n"
+                "function runCase(initialSrc, hidden, bootz){\n"
+                "  document.hidden = hidden;\n"
+                "  var src = initialSrc, setCalls = 0, loadCalls = 0, playCalls = 0;\n"
+                "  els = {\n"
+                "    bootVid: {\n"
+                "      style: {},\n"
+                "      getAttribute: function(k){ return k === 'src' ? src : null; },\n"
+                "      setAttribute: function(k, v){ if(k === 'src'){ src = v; setCalls++; } },\n"
+                "      load: function(){ loadCalls++; },\n"
+                "      play: function(){ playCalls++; return {catch: function(){}}; },\n"
+                "      pause: function(){}\n"
+                "    },\n"
+                "    bootOpImg: {style: {}, src: ''}\n"
+                "  };\n"
+                "  if (bootz) els.bootz = bootz;\n"
+                "  applyOperator({name: 'RECON01', portrait: '/assets/operator_hud.webp', video: '/assets/operator_splash.mp4', source: 'local'});\n"
+                "  return {setCalls: setCalls, loadCalls: loadCalls, playCalls: playCalls};\n"
+                "}\n"
+                "var out = {\n"
+                "  matching_visible: runCase('/assets/operator_splash.mp4', false, {parentNode: {}, className: ''}),\n"
+                "  matching_hidden: runCase('/assets/operator_splash.mp4', true, {parentNode: {}, className: ''}),\n"
+                "  matching_morph: runCase('/assets/operator_splash.mp4', false, {parentNode: {}, className: 'morph'}),\n"
+                "  matching_unmounted: runCase('/assets/operator_splash.mp4', false, null),\n"
+                "  different_visible: runCase('/assets/other.mp4', false, {parentNode: {}, className: ''})\n"
+                "};\n"
+                "console.log(JSON.stringify(out));\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", driver],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["matching_visible"], {"setCalls": 0, "loadCalls": 0, "playCalls": 1})
+            self.assertEqual(out["matching_hidden"], {"setCalls": 0, "loadCalls": 0, "playCalls": 0})
+            self.assertEqual(out["matching_morph"], {"setCalls": 0, "loadCalls": 0, "playCalls": 0})
+            self.assertEqual(out["matching_unmounted"], {"setCalls": 0, "loadCalls": 0, "playCalls": 0})
+            self.assertEqual(out["different_visible"], {"setCalls": 1, "loadCalls": 1, "playCalls": 1})
 
 
 if __name__ == "__main__":
