@@ -443,7 +443,7 @@ const SKELETON = `
   <label>Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
   <label>Origin (blank = same server as this page)</label>
-  <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
+  <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
   <label>Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
@@ -682,7 +682,8 @@ class MapCore {
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
   voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+    const rawVoice = localStorage.getItem("amap_voice");
+    this.voiceUrl = rawVoice ? String(rawVoice).trim().replace(/\/+$/, "") : "";
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -705,9 +706,16 @@ class MapCore {
     } else {
       hico.textContent = "\u25C7";
     }
+    if (!this.voiceUrl) {
+      b.onclick = null;
+      this.voiceState(b, "offline", null);
+      return;
+    }
     b.onclick = () => {
+      if (!this.voiceUrl) return;
       this._voiceFails = 0;
       const done = () => {
+        if (!this.voiceUrl) return;
         this._voiceFails = 0;
         this.voicePoll();
       };
@@ -724,7 +732,7 @@ class MapCore {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
-        } else {
+        } else if (this.voiceUrl) {
           this.voicePoll();
         }
       };
@@ -737,6 +745,7 @@ class MapCore {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (!this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     this._voiceTimer = setTimeout(() => {
       this._voiceTimer = null;
@@ -744,6 +753,7 @@ class MapCore {
     }, delay);
   }
   voicePoll() {
+    if (!this.voiceUrl) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (this._voicePolling) return;
     const b = this.el("#bHermes");
@@ -760,12 +770,14 @@ class MapCore {
       })
       .then((st) => {
         this._voicePolling = false;
+        if (!this.voiceUrl) return;
         this._voiceFails = 0;
         this.voiceState(b, st && st.state, st && st.reply);
         this.voiceSchedule(1500);
       })
       .catch(() => {
         this._voicePolling = false;
+        if (!this.voiceUrl) return;
         this._voiceFails = (this._voiceFails || 0) + 1;
         this.voiceState(b, "offline", null);
         const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));

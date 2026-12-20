@@ -1,14 +1,31 @@
+import http.client
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
+import threading
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 AMAP_JS = os.path.join(DECK_DIR, "amap_es56.js")
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+import deck_server  # noqa: E402
 
 
 class TestAmapVoicePolling(unittest.TestCase):
+    def test_no_banned_ips_or_hardcoded_voice_default_in_source(self):
+        with open(AMAP_JS, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("172.20.10.5", src)
+        self.assertNotIn("192.168.0.127", src)
+        self.assertIn('placeholder="same origin (e.g. /ham)"', src)
+
     def test_chrome56_compatibility_no_finally_or_abort_controller(self):
         with open(AMAP_JS, "r", encoding="utf-8") as f:
             src = f.read()
@@ -18,6 +35,7 @@ class TestAmapVoicePolling(unittest.TestCase):
         self.assertNotIn(".finally(", voice_block)
         self.assertNotIn("AbortController", voice_block)
         self.assertNotIn("setInterval(", voice_block)
+        self.assertNotIn("?.", voice_block)
 
     def test_voice_polling_visibility_inflight_backoff_recovery_and_dom_diff(self):
         node = shutil.which("node")
@@ -41,7 +59,14 @@ function flushMicrotasks() {
 
 function makeHarness(opts) {
   opts = opts || {};
-  const store = { amap_voice: "http://127.0.0.1:8321" };
+  const store = {};
+  if (Object.prototype.hasOwnProperty.call(opts, "amapVoice")) {
+    if (opts.amapVoice !== null && opts.amapVoice !== undefined) {
+      store.amap_voice = opts.amapVoice;
+    }
+  } else {
+    store.amap_voice = "http://127.0.0.1:8321";
+  }
   const localStorage = {
     getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
     setItem: (k, v) => { store[k] = String(v); },
@@ -166,8 +191,10 @@ function makeHarness(opts) {
   return {
     core,
     btn,
+    hico,
     htx,
     classes,
+    localStorage,
     doc,
     listeners,
     timers,
@@ -378,6 +405,62 @@ function makeHarness(opts) {
   await flushMicrotasks();
   assert.strictEqual(headless.fetchCalls.length, 1);
   assert.strictEqual(headless.htx.textContent, "HERMES");
+
+  // 9. Opt-in default: unset amap_voice schedules 0 timers, makes 0 fetches, paints offline, keeps .hico
+  const unset = makeHarness({ amapVoice: null });
+  unset.core.voiceInit();
+  assert.strictEqual(unset.core.voiceUrl, "");
+  assert.strictEqual(unset.timers.size, 0, "Unset amap_voice must schedule 0 timers");
+  assert.strictEqual(unset.scheduledDelays.length, 0);
+  assert.strictEqual(unset.fetchCalls.length, 0, "Unset amap_voice must trigger 0 fetches");
+  assert.strictEqual(unset.btn.onclick, null, "Unset amap_voice must clear b.onclick");
+  assert.strictEqual(unset.htx.textContent, "OFFLINE");
+  assert.ok(unset.classes.has("st-offline"));
+  assert.strictEqual(unset.hico.textContent, "\u25C7");
+  unset.core.voiceSchedule(1500);
+  unset.core.voicePoll();
+  assert.strictEqual(unset.timers.size, 0, "voiceSchedule/voicePoll must no-op when voiceUrl is empty");
+  assert.strictEqual(unset.fetchCalls.length, 0);
+
+  // 10. Whitespace-only amap_voice behaves as unset
+  const wsOnly = makeHarness({ amapVoice: "   \t\n  " });
+  wsOnly.core.voiceInit();
+  assert.strictEqual(wsOnly.core.voiceUrl, "");
+  assert.strictEqual(wsOnly.timers.size, 0);
+  assert.strictEqual(wsOnly.fetchCalls.length, 0);
+  assert.strictEqual(wsOnly.btn.onclick, null);
+  assert.strictEqual(wsOnly.htx.textContent, "OFFLINE");
+  assert.ok(wsOnly.classes.has("st-offline"));
+
+  // 11. Trailing slashes & surrounding whitespace are stripped before building /status and /hold URLs
+  const trimmed = makeHarness({ amapVoice: "  http://127.0.0.1:8321///  " });
+  trimmed.core.voiceInit();
+  assert.strictEqual(trimmed.core.voiceUrl, "http://127.0.0.1:8321");
+  trimmed.fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(trimmed.fetchCalls[0].url, "http://127.0.0.1:8321/status");
+  trimmed.btn.onclick();
+  await flushMicrotasks();
+  assert.strictEqual(trimmed.fetchCalls[1].url, "http://127.0.0.1:8321/hold");
+
+  // 12. Re-running voiceInit() after clearing amap_voice cancels pending timer, clears onclick, ignores visibilitychange
+  assert.strictEqual(trimmed.timers.size, 1, "Expected pending timer before disabling voice");
+  const fetchesBeforeDisable = trimmed.fetchCalls.length;
+  trimmed.localStorage.removeItem("amap_voice");
+  trimmed.core.voiceInit();
+  assert.strictEqual(trimmed.core.voiceUrl, "");
+  assert.strictEqual(trimmed.timers.size, 0, "Re-running voiceInit after clear must cancel pending timer");
+  assert.strictEqual(trimmed.btn.onclick, null, "Re-running voiceInit after clear must clear b.onclick");
+  assert.strictEqual(trimmed.htx.textContent, "OFFLINE");
+  assert.ok(trimmed.classes.has("st-offline"));
+  trimmed.doc.hidden = true;
+  trimmed.listeners.visibilitychange[0]();
+  trimmed.doc.hidden = false;
+  trimmed.listeners.visibilitychange[0]();
+  trimmed.core.voicePoll();
+  trimmed.core.voiceSchedule(1500);
+  assert.strictEqual(trimmed.fetchCalls.length, fetchesBeforeDisable, "Disabled voice must not poll on visibilitychange");
+  assert.strictEqual(trimmed.timers.size, 0, "Disabled voice must not reschedule timer");
 })().catch((e) => {
   console.error(e);
   process.exit(1);
@@ -447,6 +530,7 @@ function makeHarness(opts) {
                       const core = new window.__MapCore(root, { kiosk: true });
                       const toasts = [];
                       core.toast = (msg) => toasts.push(msg);
+                      localStorage.setItem("amap_voice", "http://127.0.0.1:8321");
                       core.voiceInit();
 
                       const flush = () => new Promise((r) => setTimeout(r, 15));
@@ -529,6 +613,42 @@ function makeHarness(opts) {
                 self.assertGreater(result["afterTransitionBtnMutations"], 0)
             finally:
                 browser.close()
+
+    def test_missing_map_core_returns_503_without_remote_fallback(self):
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_map_core_")
+        missing_path = os.path.join(tmpdir, "missing_amap_es56.js")
+        token = "test-map-core-token-0123456789abcdef"
+
+        orig_map_core = deck_server.MAP_CORE
+        orig_auth_token = deck_server.AUTH_TOKEN
+        deck_server.MAP_CORE = missing_path
+        deck_server.AUTH_TOKEN = token
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("remote fallback must not run")) as mock_urlopen:
+                with self.assertLogs("deck_server", level="ERROR") as cm:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", "/map/apartment-map.js", headers={"Authorization": f"Bearer {token}"})
+                    resp = conn.getresponse()
+                    status = resp.status
+                    body = resp.read()
+                    conn.close()
+
+                self.assertEqual(status, 503)
+                self.assertEqual(body, b"apartment-map.js unavailable")
+                self.assertNotIn(missing_path.encode(), body)
+                mock_urlopen.assert_not_called()
+                self.assertTrue(any("MAP_CORE" in msg for msg in cm.output))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.MAP_CORE = orig_map_core
+            deck_server.AUTH_TOKEN = orig_auth_token
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
