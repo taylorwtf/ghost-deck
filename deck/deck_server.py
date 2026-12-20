@@ -166,6 +166,10 @@ def _validate_op_asset(path, kind, assets_dir=None):
     return "/assets/" + "/".join(parts)
 
 
+_OP_ROSTER_LOCK = threading.Lock()
+_OP_GEN_LOCK = threading.Lock()
+
+
 def _write_op_active(adir, data):
     os.makedirs(adir, exist_ok=True)
     ap = os.path.join(adir, "active.json")
@@ -176,6 +180,79 @@ def _write_op_active(adir, data):
             af.flush()
             os.fsync(af.fileno())
         os.replace(tmp, ap)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_op_roster(adir):
+    rp = os.path.join(adir, "roster.json")
+    try:
+        with open(rp, "r", encoding="utf-8") as rf:
+            data = json.loads(rf.read())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_op_roster(adir, data):
+    os.makedirs(adir, exist_ok=True)
+    rp = os.path.join(adir, "roster.json")
+    tmp = os.path.join(adir, f".roster.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as rf:
+            rf.write(json.dumps(data))
+            rf.flush()
+            os.fsync(rf.fileno())
+        os.replace(tmp, rp)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _upsert_op_roster(adir, entry):
+    if not isinstance(entry, dict):
+        return
+    portrait = entry.get("portrait")
+    if not isinstance(portrait, str) or not portrait.startswith("/assets/"):
+        return
+    with _OP_ROSTER_LOCK:
+        roster = _read_op_roster(adir)
+        existing = roster.get(portrait)
+        rec = dict(existing) if isinstance(existing, dict) else {}
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            rec["name"] = name.strip()
+        if "video" in entry and isinstance(entry.get("video"), str):
+            rec["video"] = entry["video"]
+        src = entry.get("source")
+        if isinstance(src, str) and src in ALLOWED_OP_SOURCES:
+            rec["source"] = src
+        prompt = entry.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            rec["prompt"] = prompt.strip()
+        roster[portrait] = rec
+        _write_op_roster(adir, roster)
+
+
+def _write_op_file_atomic(fp, raw_bytes):
+    parent = os.path.dirname(fp)
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with open(tmp, "wb") as out:
+            out.write(raw_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, fp)
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -789,12 +866,20 @@ def _is_valid_vault_name(name):
 def vault_verify(name, expect):
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
+    if name.startswith("usb__"):
+        target_name = name[5:]
+        if not _is_valid_vault_name(target_name):
+            return {"ok": False, "err": "invalid_name", "name": name}
+        search_dirs = (USB_RING,)
+    else:
+        target_name = name
+        search_dirs = (RING_DIR, USB_RING)
     fp = None
-    for d in (RING_DIR, USB_RING):
+    for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
         base_real = os.path.realpath(d)
-        cand = os.path.join(base_real, name)
+        cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
@@ -2259,10 +2344,13 @@ def field_bundle():
     import re as _re
     with contextlib.closing(s2_db()) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if mhz:
-                mhz_map["w:" + b] = float(mhz)
-                labels["w:" + b] = ssid or b
+            if b and mhz:
+                b_norm = str(b).strip().lower()
+                mhz_map["w:" + b_norm] = float(mhz)
+                labels["w:" + b_norm] = ssid or b_norm
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
+            if isinstance(k, str) and k.startswith("w:"):
+                k = "w:" + k[2:].strip().lower()
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 d = rows.setdefault(k, {})
@@ -2505,11 +2593,12 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
-        q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
-            vals = q.get(qk)
-            if vals and verify_auth_token(vals[0].strip()):
-                return vals[0].strip()
+        if allow_query_token:
+            q = parse_qs(urlparse(self.path).query)
+            for qk in ("deck_token", "token"):
+                vals = q.get(qk)
+                if vals and verify_auth_token(vals[0].strip()):
+                    return vals[0].strip()
         return None
 
     def _require_auth(self, allow_query_token=False):
@@ -2732,12 +2821,16 @@ class H(BaseHTTPRequestHandler):
             merged.update(d)
             portrait = merged.get('portrait')
             if isinstance(portrait, str):
-                p_path, _, p_qs = portrait.partition('?')
+                p_path = portrait.split('?', 1)[0]
                 if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
                     old_fn = os.path.basename(p_path)
                     new_fn = os.path.splitext(old_fn)[0] + '.webp'
                     if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
-                        merged['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
+                        p_path = '/assets/' + new_fn
+                merged['portrait'] = p_path
+            video = merged.get('video')
+            if isinstance(video, str):
+                merged['video'] = video.split('?', 1)[0]
             merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
             merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
             if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
@@ -2750,84 +2843,123 @@ class H(BaseHTTPRequestHandler):
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
+        active = self._op_active()
+        roster = _read_op_roster(adir)
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
-                items.append({
-                    'name': os.path.splitext(fn)[0].upper(),
-                    'portrait': '/assets/' + fn,
-                    'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else '',
-                    'source': 'grok' if fn.lower().startswith('grok_') else 'local',
-                })
+                portrait = '/assets/' + fn
+                name = os.path.splitext(fn)[0].upper()
+                video = '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''
+                source = 'grok' if fn.lower().startswith('grok_') else 'local'
+                prompt = None
+                meta = roster.get(portrait)
+                if isinstance(meta, dict):
+                    if isinstance(meta.get('name'), str) and meta['name'].strip():
+                        name = meta['name'].strip()
+                    if 'video' in meta and isinstance(meta.get('video'), str):
+                        try:
+                            video = _validate_op_asset(meta['video'], 'video', adir)
+                        except ValueError:
+                            pass
+                    if isinstance(meta.get('source'), str) and meta['source'] in ALLOWED_OP_SOURCES:
+                        source = meta['source']
+                    if isinstance(meta.get('prompt'), str) and meta['prompt'].strip():
+                        prompt = meta['prompt'].strip()
+                if isinstance(active, dict) and active.get('portrait') == portrait:
+                    if isinstance(active.get('name'), str) and active['name'].strip():
+                        name = active['name'].strip()
+                    if 'video' in active and isinstance(active.get('video'), str):
+                        video = active['video']
+                    if isinstance(active.get('source'), str) and active['source'] in ALLOWED_OP_SOURCES:
+                        source = active['source']
+                    if isinstance(active.get('prompt'), str) and active['prompt'].strip():
+                        prompt = active['prompt'].strip()
+                item = {
+                    'name': name,
+                    'portrait': portrait,
+                    'video': video,
+                    'source': source,
+                }
+                if prompt is not None:
+                    item['prompt'] = prompt
+                items.append(item)
         key_file = os.path.join(DECK_DIR, 'xai.key')
         key_text = ''
         if os.path.isfile(key_file):
             with open(key_file, 'r', encoding='utf-8') as kf:
                 key_text = kf.read().strip()
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
-        return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
+        return {'active': active, 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
-        prompt = (p.get('prompt') or '').strip()
-        if not prompt:
-            return {'ok': False, 'err': 'prompt required'}
-        key_file = os.path.join(DECK_DIR, 'xai.key')
-        api_key = (p.get('api_key') or '').strip()
-        if api_key and p.get('save_key', True):
-            try:
-                with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                os.chmod(key_file, 0o600)
-            except Exception:
-                pass
-        if not api_key:
-            api_key = os.environ.get('XAI_API_KEY', '').strip()
-        if not api_key and os.path.isfile(key_file):
-            api_key = open(key_file).read().strip()
-        if not api_key:
-            return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
-        styled = (
-            'High-budget cel-shaded cyberpunk anime operator portrait, waist-up centered, '
-            + prompt +
-            ', pure #000000 pitch black background with clean dark edges, electric cyan #2dccd3 and magenta #e21b79 rim lighting, '
-            'tactical glossy black techwear bodysuit, NO text, NO HUD overlays, NO watermarks, NO letters'
-        )
-        model = p.get('model') or 'grok-2-image'
-        body = json.dumps({'model': model, 'prompt': styled, 'n': 1, 'response_format': 'b64_json'}).encode()
-        req = urllib.request.Request(
-            'https://api.x.ai/v1/images/generations',
-            data=body,
-            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + api_key},
-            method='POST'
-        )
+        if not _OP_GEN_LOCK.acquire(blocking=False):
+            return {'ok': False, 'err': 'generation already in progress'}
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                res = json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
-        except Exception as e:
-            return {'ok': False, 'err': f'xAI request failed: {e}'}
-        data_list = res.get('data') or []
-        if not data_list:
-            return {'ok': False, 'err': 'empty image response from xAI'}
-        item = data_list[0]
-        raw = None
-        if item.get('b64_json'):
-            raw = base64.b64decode(item['b64_json'])
-        elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                raw = ir.read()
-        if not raw:
-            return {'ok': False, 'err': 'no image bytes returned'}
-        adir = os.path.join(DECK_DIR, 'assets')
-        os.makedirs(adir, exist_ok=True)
-        ts = int(time.time())
-        fn = f'grok_{ts}.png'
-        fp = os.path.join(adir, fn)
-        with open(fp, 'wb') as out:
-            out.write(raw)
-        active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
-        _write_op_active(adir, active)
-        return {'ok': True, 'active': active, 'grok_ready': True}
+            prompt = (p.get('prompt') or '').strip()
+            if not prompt:
+                return {'ok': False, 'err': 'prompt required'}
+            key_file = os.path.join(DECK_DIR, 'xai.key')
+            api_key = (p.get('api_key') or '').strip()
+            if api_key and p.get('save_key', True):
+                try:
+                    with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
+                    os.chmod(key_file, 0o600)
+                except Exception:
+                    pass
+            if not api_key:
+                api_key = os.environ.get('XAI_API_KEY', '').strip()
+            if not api_key and os.path.isfile(key_file):
+                api_key = open(key_file).read().strip()
+            if not api_key:
+                return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
+            styled = (
+                'High-budget cel-shaded cyberpunk anime operator portrait, waist-up centered, '
+                + prompt +
+                ', pure #000000 pitch black background with clean dark edges, electric cyan #2dccd3 and magenta #e21b79 rim lighting, '
+                'tactical glossy black techwear bodysuit, NO text, NO HUD overlays, NO watermarks, NO letters'
+            )
+            model = p.get('model') or 'grok-2-image'
+            body = json.dumps({'model': model, 'prompt': styled, 'n': 1, 'response_format': 'b64_json'}).encode()
+            req = urllib.request.Request(
+                'https://api.x.ai/v1/images/generations',
+                data=body,
+                headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + api_key},
+                method='POST'
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    res = json.loads(r.read().decode())
+            except urllib.error.HTTPError as e:
+                return {'ok': False, 'err': f'xAI HTTP {e.code}: ' + e.read().decode('utf-8', 'ignore')[:220]}
+            except Exception as e:
+                return {'ok': False, 'err': f'xAI request failed: {e}'}
+            data_list = res.get('data') or []
+            if not data_list:
+                return {'ok': False, 'err': 'empty image response from xAI'}
+            item = data_list[0]
+            raw = None
+            if item.get('b64_json'):
+                raw = base64.b64decode(item['b64_json'])
+            elif item.get('url'):
+                with urllib.request.urlopen(item['url'], timeout=30) as ir:
+                    raw = ir.read()
+            if not raw:
+                return {'ok': False, 'err': 'no image bytes returned'}
+            adir = os.path.join(DECK_DIR, 'assets')
+            os.makedirs(adir, exist_ok=True)
+            ts = int(time.time())
+            suffix = secrets.token_hex(4)
+            fn = f'grok_{ts}_{suffix}.png'
+            fp = os.path.join(adir, fn)
+            _write_op_file_atomic(fp, raw)
+            codename = ((p.get('name') or '').strip() or f'GROK-{str(ts)[-4:]}').upper()
+            active = {'id': f'grok_{ts}_{suffix}', 'name': codename, 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
+            _write_op_active(adir, active)
+            _upsert_op_roster(adir, active)
+            return {'ok': True, 'active': active, 'grok_ready': True}
+        finally:
+            _OP_GEN_LOCK.release()
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
         if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
@@ -3020,15 +3152,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
-                import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
-                except Exception:
-                    try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
-                            self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    with open(MAP_CORE, "rb") as fh:
+                        body = fh.read()
+                except FileNotFoundError:
+                    self._send(404, b"apartment-map.js not found", "text/plain; charset=utf-8")
+                except OSError:
+                    LOGGER.exception("Failed to read MAP_CORE")
+                    self._send(500, b"failed to read apartment-map.js", "text/plain; charset=utf-8")
+                else:
+                    self._send(200, body, "text/javascript; charset=utf-8")
             else:
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
@@ -3113,10 +3246,13 @@ class H(BaseHTTPRequestHandler):
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
+                prev_portrait = cur.get('portrait', '')
                 if 'portrait' in p:
                     cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
                 else:
                     cur['portrait'] = _validate_op_asset(cur.get('portrait', ''), 'image', adir)
+                if cur['portrait'] != prev_portrait:
+                    cur.pop('prompt', None)
                 if 'video' in p:
                     cur['video'] = _validate_op_asset(p['video'], 'video', adir)
                 else:
@@ -3130,6 +3266,7 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError('invalid source')
                 cur['source'] = src
                 _write_op_active(adir, cur)
+                _upsert_op_roster(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
@@ -3137,7 +3274,9 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
-                self._send(200, json.dumps(self._op_generate(p)))
+                res = self._op_generate(p)
+                status = 409 if (isinstance(res, dict) and not res.get('ok') and res.get('err') == 'generation already in progress') else 200
+                self._send(status, json.dumps(res))
             except Exception as e:
                 self._send(500, json.dumps({'ok': False, 'err': str(e)}))
             return
