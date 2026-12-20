@@ -1,0 +1,55 @@
+From: Ghost Deck Kernel Lab <ghost-deck@local>
+Subject: [PATCH] staging: prima: wire con_mode=4 monitor mode adapter switch (3.18.140)
+
+Target base: lukaspieper/msm8953 @ f21bb40e154a
+Target kernel: 3.18.140-lineageos-gf21bb40e154a (TB-X704V / MSM8953)
+Fallback use: Apply only if live USB ADB probe (`adb_monitor_probe.py`)
+              reports FIRMWARE_REJECTED_CON_MODE_4 or missing monitor
+              adapter registration when writing `4` to
+              `/sys/module/wlan/parameters/con_mode`.
+
+Summary (~30 LOC):
+- Enables `WLAN_HDD_MONITOR` (`VOS_DRIVER_MODE_MONITOR` / `con_mode=4`) in
+  `hdd_set_conparam()` and `hdd_wlan_startup()` so switching `con_mode=4`
+  tears down station mode cleanly, opens a `WLAN_HDD_MONITOR` netdev with
+  `ARPHRD_IEEE80211_RADIOTAP` (`803`), and restores `WLAN_HDD_INFRA_STATION`
+  when `con_mode=0` is written.
+
+--- a/drivers/staging/prima/CORE/HDD/src/wlan_hdd_main.c
++++ b/drivers/staging/prima/CORE/HDD/src/wlan_hdd_main.c
+@@ -2841,6 +2841,11 @@ static int hdd_set_conparam(const char *val, struct kernel_param *kp)
+ 	if (con_mode < VOS_STA_MODE || con_mode > VOS_MAX_NO_OF_MODE) {
+ 		hddLog(VOS_TRACE_LEVEL_ERROR, "%s: invalid con_mode %d",
+ 		       __func__, con_mode);
+ 		return -EINVAL;
+ 	}
++#ifdef FEATURE_WLAN_MONITOR_MODE
++	if (con_mode == VOS_MONITOR_MODE)
++		hddLog(VOS_TRACE_LEVEL_INFO, "%s: switching prima to monitor mode (con_mode=4)",
++		       __func__);
++#endif
+ 	return hdd_driver_mode_change(con_mode);
+ }
+@@ -11420,8 +11425,19 @@ static int hdd_wlan_startup(struct device *dev, v_VOID_t *hif_sc)
+ 	if (VOS_FTM_MODE == hdd_get_conparam()) {
+ 		pAdapter = hdd_open_adapter(pHddCtx, WLAN_HDD_FTM, "wlan%d",
+ 					    mac_addr, VOS_FALSE);
++#ifdef FEATURE_WLAN_MONITOR_MODE
++	} else if (VOS_MONITOR_MODE == hdd_get_conparam()) {
++		pAdapter = hdd_open_adapter(pHddCtx, WLAN_HDD_MONITOR, "wlan%d",
++					    mac_addr, VOS_FALSE);
++		if (pAdapter && pAdapter->dev) {
++			pAdapter->dev->type = ARPHRD_IEEE80211_RADIOTAP;
++			hdd_mon_rx_register(pAdapter);
++		}
++#endif
+ 	} else {
+ 		pAdapter = hdd_open_adapter(pHddCtx, WLAN_HDD_INFRA_STATION,
+ 					    "wlan%d", mac_addr, VOS_FALSE);
+ 	}
+--- a/drivers/staging/prima/Kbuild
++++ b/drivers/staging/prima/Kbuild
+@@ -118,6 +118,7 @@ CDEFINES := \
+ 	-DWLAN_FEATURE_11W \
++	-DFEATURE_WLAN_MONITOR_MODE \
+ 	-DQCA_WIFI_3_0

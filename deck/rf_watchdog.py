@@ -5,6 +5,11 @@
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+import monitor_lease
+
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -13,6 +18,7 @@ WD_RESET = "/data/adb/edge-core/wd_reset"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
+MONITOR_LEASE = monitor_lease.DEFAULT_MONITOR_LEASE_PATH
 HA_URL = os.environ.get("HA_URL", "http://192.168.137.1:8123")  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_TOKEN_FILE = "/root/deck/ha_token"
 HA_TIMEOUT = 2
@@ -51,6 +57,8 @@ def _read_ha_token():
 
 def _ha_deliver(entity, state, attrs):
     global _ha_consec_fails, _ha_cooldown_until
+    if monitor_lease.is_monitor_lease_active(MONITOR_LEASE):
+        return
     now_mono = time.monotonic()
     if now_mono < _ha_cooldown_until:
         return
@@ -139,6 +147,8 @@ def stop_ha_worker(timeout=5.0, drain=True):
 
 def ha_push(entity, state, attrs):
     # Home Assistant REST push; non-blocking best-effort sink for phone-side alerting
+    if monitor_lease.is_monitor_lease_active(MONITOR_LEASE):
+        return False
     base_url = (HA_URL or "").strip().rstrip("/")
     if not base_url:
         return False
@@ -363,35 +373,47 @@ def run_cycle(base, alerts, dirty=False):
     finally:
         db.close()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
+    monitor_paused = monitor_lease.is_monitor_lease_active(MONITOR_LEASE)
     pending_pushes = []
-    for a in alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
-            pending_pushes.append((
-                "sensor.rfdeck_alert",
-                a.get("rule"),
-                {"sev": a.get("sev"), "data": a.get("data"),
-                 "key": a.get("key", ""), "ts": a.get("ts")},
-            ))
+    if not monitor_paused:
+        for a in alerts:
+            if "_pushed" not in a:
+                a["_pushed"] = ts
+                pending_pushes.append((
+                    "sensor.rfdeck_alert",
+                    a.get("rule"),
+                    {"sev": a.get("sev"), "data": a.get("data"),
+                     "key": a.get("key", ""), "ts": a.get("ts")},
+                ))
     global _hb
     _hb += 1
-    if _hb % 6 == 1:
+    if not monitor_paused and _hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     alerts = alerts[-200:]
+    out_doc = {
+        "ts": now(),
+        "watch": "LIVE",
+        "rules_active": [
+            "NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+            "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+        ],
+        "alerts": alerts[-50:],
+        "baseline_bssids": len(base["bssids"]),
+    }
+    if monitor_paused:
+        out_doc["ha_delivery"] = "DEFERRED_MONITOR_MODE"
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
+        json.dump(out_doc, f)
     os.replace(tmp, OUT)
     if dirty:
         tmp = BASE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(base, f)
         os.replace(tmp, BASE)
-    for entity, state, attrs in pending_pushes:
-        ha_push(entity, state, attrs)
+    if not monitor_paused:
+        for entity, state, attrs in pending_pushes:
+            ha_push(entity, state, attrs)
     return base, alerts, dirty
 
 

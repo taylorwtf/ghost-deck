@@ -7,12 +7,14 @@ import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threa
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+import monitor_lease
 import trusted_io
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
+MONITOR_LEASE = monitor_lease.DEFAULT_MONITOR_LEASE_PATH
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -319,6 +321,11 @@ def wifiscan_poll(db, oui, st):
 
 def wifi_poll(db, oui, st):
     global _LAST_DUMPSYS_DISCONNECTED
+    lease = monitor_lease.read_active_monitor_lease(MONITOR_LEASE)
+    if lease is not None:
+        st["wifi"] = "PAUSED_MONITOR_MODE"
+        st["wifi_monitor_lease_until"] = lease["expires_at"]
+        return
     if wifiscan_poll(db, oui, st):
         return
     r = wpa("SCAN_RESULTS")
@@ -512,13 +519,15 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    if not monitor_lease.is_monitor_lease_active(MONITOR_LEASE):
+        ensure_socks_mount()
+        threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
         t0 = time.time()
         try:
-            if not os.path.exists(SOCK):
+            lease_active = monitor_lease.is_monitor_lease_active(MONITOR_LEASE)
+            if not lease_active and not os.path.exists(SOCK):
                 ensure_socks_mount()
             st = {"ts": time.strftime("%FT%T%z")}
             wifi_poll(db, oui, st)
@@ -533,7 +542,8 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(st, f)
             os.replace(tmp, OUT)
-            wpa("SCAN")
+            if st.get("wifi") != "PAUSED_MONITOR_MODE" and not monitor_lease.is_monitor_lease_active(MONITOR_LEASE):
+                wpa("SCAN")
         except Exception as e:
             try:
                 db.rollback()
