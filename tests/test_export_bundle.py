@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and integration tests for collision-safe exports, error surfacing, atomic manifests, and supervisor retries."""
 
+import csv
 import hashlib
 import io
 import json
@@ -553,6 +554,202 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertFalse(deck_supervisor.maybe_daily_export(now=2000.0))
             self.assertEqual(m_exp.call_count, 0)
             self.assertIsNone(deck_supervisor.last_export_day)
+
+
+class TestCsvExportHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_csv_harden_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.export_dir = os.path.join(self.tmpdir, "export")
+        self.token = "test-csv-harden-token-0123456789abcdef"
+
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_export_dir = deck_server.EXPORT_DIR
+        self._orig_token = deck_server.AUTH_TOKEN
+        self._orig_events = list(deck_server.STATE["last_evt"])
+
+        deck_server.RFDB = self.db_path
+        deck_server.EXPORT_DIR = self.export_dir
+        deck_server.AUTH_TOKEN = self.token
+        deck_server.STATE["last_evt"].clear()
+
+    def tearDown(self):
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.EXPORT_DIR = self._orig_export_dir
+        deck_server.AUTH_TOKEN = self._orig_token
+        deck_server.STATE["last_evt"].clear()
+        deck_server.STATE["last_evt"].extend(self._orig_events)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _seed_adversarial_db(self):
+        _create_export_db(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM wifi")
+        conn.executemany(
+            "INSERT INTO wifi (bssid, ssid) VALUES (?, ?)",
+            [
+                ("00:11:22:33:44:01", "=SUM(1;2)"),
+                ("00:11:22:33:44:02", 'a, "quoted"\nline2\nline3'),
+                ("00:11:22:33:44:03", None),
+                ("00:11:22:33:44:04", "+cmd|' /C calc'!A0"),
+                ("00:11:22:33:44:05", "-2+3"),
+                ("00:11:22:33:44:06", "@SUM(A1:A2)"),
+                ("00:11:22:33:44:07", "\tleading_tab"),
+                ("00:11:22:33:44:08", "\rleading_cr"),
+                ("00:11:22:33:44:09", "  =leading_space_formula"),
+                ("00:11:22:33:44:10", "safe-normal-ap"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def test_sanitize_csv_cell_handles_formulas_whitespace_numbers_and_none(self):
+        self.assertEqual(deck_server._sanitize_csv_cell(None), "")
+        self.assertEqual(deck_server._sanitize_csv_cell(-72.5), -72.5)
+        self.assertEqual(deck_server._sanitize_csv_cell(-122.4), -122.4)
+        self.assertEqual(deck_server._sanitize_csv_cell(-50), -50)
+        self.assertEqual(deck_server._sanitize_csv_cell(0), 0)
+        self.assertEqual(deck_server._sanitize_csv_cell("normal"), "normal")
+        self.assertEqual(deck_server._sanitize_csv_cell(""), "")
+        for payload in (
+            "=SUM(1;2)",
+            "+1+1",
+            "-1-1",
+            "@SUM(1,2)",
+            "\tfoo",
+            "\rfoo",
+            "  =1+1",
+            "\n+cmd",
+        ):
+            self.assertEqual(
+                deck_server._sanitize_csv_cell(payload),
+                "'" + payload,
+                f"Failed to neutralize {payload!r}",
+            )
+
+    def test_csv_export_quotes_newlines_commas_quotes_nulls_and_neutralizes_formulas(self):
+        self._seed_adversarial_db()
+
+        raw_csv = deck_server.csv_export("wifi")
+        rows = list(csv.reader(io.StringIO(raw_csv)))
+
+        # 1 header + 10 data rows: embedded newlines must NOT split rows
+        self.assertEqual(len(rows), 11)
+        self.assertEqual(rows[0], ["bssid", "ssid"])
+        self.assertEqual(rows[1], ["00:11:22:33:44:01", "'=SUM(1;2)"])
+        self.assertEqual(rows[2], ["00:11:22:33:44:02", 'a, "quoted"\nline2\nline3'])
+        self.assertEqual(rows[3], ["00:11:22:33:44:03", ""])
+        self.assertEqual(rows[4], ["00:11:22:33:44:04", "'+cmd|' /C calc'!A0"])
+        self.assertEqual(rows[5], ["00:11:22:33:44:05", "'-2+3"])
+        self.assertEqual(rows[6], ["00:11:22:33:44:06", "'@SUM(A1:A2)"])
+        self.assertEqual(rows[7], ["00:11:22:33:44:07", "'\tleading_tab"])
+        self.assertEqual(rows[8], ["00:11:22:33:44:08", "'\rleading_cr"])
+        self.assertEqual(rows[9], ["00:11:22:33:44:09", "'  =leading_space_formula"])
+        self.assertEqual(rows[10], ["00:11:22:33:44:10", "safe-normal-ap"])
+
+    def test_csv_export_preserves_negative_numeric_fields(self):
+        _create_export_db(self.db_path)
+
+        raw_gnss = deck_server.csv_export("gnss")
+        rows = list(csv.reader(io.StringIO(raw_gnss)))
+        self.assertEqual(rows[0], ["ts", "lat", "lon"])
+        self.assertEqual(rows[1], ["6.0", "37.7", "-122.4"])
+
+    def test_csv_export_rejects_disallowed_tables(self):
+        _create_export_db(self.db_path)
+        for bad_table in ("sqlite_master", "phy", "wifi; DROP TABLE wifi", "", "WIFI"):
+            with self.subTest(table=bad_table):
+                with self.assertRaises(ValueError):
+                    deck_server.csv_export(bad_table)
+
+    def test_do_action_export_neutralizes_formulas_and_preserves_negative_numbers_and_manifest(self):
+        self._seed_adversarial_db()
+
+        res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tables"], 7)
+
+        wifi_csv_path = os.path.join(res["dir"], "wifi.csv")
+        with open(wifi_csv_path, "r", encoding="utf-8", newline="") as fh:
+            wifi_rows = list(csv.reader(fh))
+        self.assertEqual(len(wifi_rows), 11)
+        self.assertEqual(wifi_rows[1], ["00:11:22:33:44:01", "'=SUM(1;2)"])
+        self.assertEqual(wifi_rows[2], ["00:11:22:33:44:02", 'a, "quoted"\nline2\nline3'])
+        self.assertEqual(wifi_rows[3], ["00:11:22:33:44:03", ""])
+        self.assertEqual(wifi_rows[9], ["00:11:22:33:44:09", "'  =leading_space_formula"])
+
+        # Negative numeric fields in phy.csv and gnss.csv must remain unprefixed
+        with open(os.path.join(res["dir"], "phy.csv"), "r", encoding="utf-8", newline="") as fh:
+            phy_rows = list(csv.reader(fh))
+        self.assertEqual(phy_rows[1], ["2.0", "-72.5"])
+
+        with open(os.path.join(res["dir"], "gnss.csv"), "r", encoding="utf-8", newline="") as fh:
+            gnss_rows = list(csv.reader(fh))
+        self.assertEqual(gnss_rows[1], ["6.0", "37.7", "-122.4"])
+
+        # Manifest SHA-256 digest matches the sanitized wifi.csv bytes
+        with open(os.path.join(res["dir"], "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        with open(wifi_csv_path, "rb") as fh:
+            expected_sha = hashlib.sha256(fh.read()).hexdigest()[:32]
+        self.assertEqual(manifest["wifi"], [10, expected_sha])
+
+    def test_http_api_export_sets_download_headers_and_masks_errors(self):
+        self._seed_adversarial_db()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            for kind in deck_server.CSV_EXPORT_TABLES:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/export/{kind}",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    self.assertEqual(
+                        resp.headers.get("Content-Disposition"),
+                        f'attachment; filename="{kind}.csv"',
+                    )
+                    body = resp.read().decode("utf-8")
+                parsed = list(csv.reader(io.StringIO(body)))
+                self.assertGreaterEqual(len(parsed), 2)
+
+            # Disallowed table returns 404
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/export/sqlite_master",
+                headers=headers,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+
+            # Database failure returns HTTP 500 with generic JSON error (no SQLite details leaked)
+            conn = sqlite3.connect(self.db_path)
+            conn.execute("DROP TABLE wifi")
+            conn.commit()
+            conn.close()
+
+            err_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/export/wifi",
+                headers=headers,
+            )
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(err_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 500)
+            err_body = ctx.exception.read().decode("utf-8")
+            self.assertEqual(json.loads(err_body), {"error": "internal server error"})
+            self.assertNotIn("no such table", err_body.lower())
+            self.assertNotIn("sqlite", err_body.lower())
+            self.assertTrue(any("/api/export/wifi" in msg for msg in cm.output))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

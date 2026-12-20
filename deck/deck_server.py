@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, csv, errno, glob, hashlib, hmac, html, io, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1300,10 +1300,12 @@ def do_action(p, auth_token=None):
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
                         rows = c.execute("select * from %s" % t).fetchall()
                         fp = os.path.join(d, t + ".csv")
-                        with open(fp, "w", newline="") as fh:
+                        with open(fp, "w", newline="", encoding="utf-8") as fh:
                             w = _csv.writer(fh)
                             w.writerow(cols)
-                            w.writerows(rows)
+                            w.writerows(
+                                [_sanitize_csv_cell(x) for x in row] for row in rows
+                            )
                         with open(fp, "rb") as fh:
                             digest = hashlib.sha256(fh.read()).hexdigest()[:32]
                         man[t] = [len(rows), digest]
@@ -1983,17 +1985,41 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
+CSV_EXPORT_TABLES = ("wifi", "cells", "events", "gnss")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_LEAD_CHARS = ("=", "+", "-", "@")
+
+
+def _sanitize_csv_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return value
+    text = value if isinstance(value, str) else str(value)
+    if text and (
+        text[0] in _CSV_FORMULA_PREFIXES
+        or text.lstrip().startswith(_CSV_FORMULA_LEAD_CHARS)
+    ):
+        return "'" + text
+    return text
+
+
 def csv_export(table):
+    if table not in CSV_EXPORT_TABLES:
+        raise ValueError("unsupported export table")
     try:
         with contextlib.closing(s2_db()) as c:
-            cur = c.execute("select * from %s" % table)
+            cur = c.execute("SELECT * FROM %s" % table)
             cols = [d[0] for d in cur.description]
-            lines = [",".join(cols)]
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(cols)
             for r in cur:
-                lines.append(",".join(str(x).replace(",", ";") for x in r))
-            return "\n".join(lines)
-    except Exception as e:
-        return "# export unavailable: %s" % e
+                writer.writerow([_sanitize_csv_cell(x) for x in r])
+            return buf.getvalue()
+    except Exception:
+        LOGGER.exception("CSV export failed for table %s", table)
+        raise
 
 def geojson_export():
     try:
@@ -2768,8 +2794,19 @@ class H(BaseHTTPRequestHandler):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
                 self._send(200, geojson_export(), "application/geo+json")
-            elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+            elif kind in CSV_EXPORT_TABLES:
+                try:
+                    self._send(
+                        200,
+                        csv_export(kind),
+                        "text/csv; charset=utf-8",
+                        extra_headers={
+                            "Content-Disposition": f'attachment; filename="{kind}.csv"',
+                        },
+                    )
+                except Exception:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(500, "internal server error")
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
