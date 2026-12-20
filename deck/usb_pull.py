@@ -29,6 +29,7 @@ import secrets
 import stat
 import struct
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -76,6 +77,24 @@ _PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 _MIN_PCAP_BYTES = 24
 _MIN_PCAPNG_BYTES = 28
 _MIN_DLF_BYTES = 12
+_HTML_PREFIXES = (
+    b"<!doctype",
+    b"<html",
+    b"<head",
+    b"<body",
+    b"<script",
+    b"<title",
+    b"<?xml",
+    b"<!--",
+)
+_SYNC_LOCK = threading.Lock()
+
+
+def _looks_like_html(data):
+    if not data:
+        return False
+    stripped = data.lstrip(b" \t\r\n\x0c").lower()
+    return any(stripped.startswith(prefix) for prefix in _HTML_PREFIXES)
 
 
 def _state_path():
@@ -294,24 +313,25 @@ def validate_capture_file(path, filename):
     except OSError:
         return False
     size = st.st_size
+    if size <= 0:
+        return False
+    with open(path, "rb") as fh:
+        head = fh.read(64)
+    if not head or _looks_like_html(head):
+        return False
     if filename.endswith(".pcap"):
         if size < _MIN_PCAP_BYTES:
             return False
-        with open(path, "rb") as fh:
-            magic = fh.read(4)
+        magic = head[:4]
         if magic in _PCAP_MAGICS:
             return True
         if magic == _PCAPNG_MAGIC and size >= _MIN_PCAPNG_BYTES:
             return True
         return False
     if filename.endswith(".dlf"):
-        if size < _MIN_DLF_BYTES:
+        if size < _MIN_DLF_BYTES or len(head) < _MIN_DLF_BYTES:
             return False
-        with open(path, "rb") as fh:
-            hdr = fh.read(_MIN_DLF_BYTES)
-        if len(hdr) < _MIN_DLF_BYTES:
-            return False
-        ln, log_code, _qc_time = struct.unpack("<HHQ", hdr)
+        ln, log_code, _qc_time = struct.unpack("<HHQ", head[:_MIN_DLF_BYTES])
         if ln < _MIN_DLF_BYTES or ln > 65535 or ln > size:
             return False
         if log_code == 0:
@@ -367,10 +387,10 @@ def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
     return kept, (kept + reserve <= budget)
 
 
-def listing(token=None):
+def _listing_with_error(token=None):
     tok = token if token is not None else load_token()
     if not tok:
-        return None
+        return None, "auth_unconfigured"
     url = _build_url("")
     try:
         with _open_authenticated(url, tok, timeout=8) as resp:
@@ -387,14 +407,28 @@ def listing(token=None):
             files.append(candidate)
             if len(files) >= MAX_FILES_PER_SYNC:
                 break
-        return files
-    except Exception:
-        return None
+        return files, None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def listing(token=None):
+    files, _err = _listing_with_error(token=token)
+    return files
 
 
 def _download_file(filename, tmp_path, token, max_bytes):
     url = _build_url(filename)
     with _open_authenticated(url, token, timeout=60) as resp:
+        ct = (
+            (resp.headers.get("Content-Type") or "").strip().lower()
+            if resp.headers is not None
+            else ""
+        )
+        if ct.startswith("text/html"):
+            raise ValueError(
+                f"Capture {filename} returned HTML Content-Type ({ct})"
+            )
         cl = _parse_content_length(resp.headers)
         if cl is not None and cl > max_bytes:
             raise ValueError(
@@ -416,6 +450,8 @@ def _download_file(filename, tmp_path, token, max_bytes):
                 fh.write(chunk)
             fh.flush()
             os.fsync(fh.fileno())
+    if written <= 0:
+        raise ValueError(f"Capture {filename} returned empty response")
     return written
 
 
@@ -472,57 +508,112 @@ def _update_state_ok(pulled, evicted):
         pass
 
 
-def sync():
-    token = load_token()
-    if not token:
-        return "auth_unconfigured"
+def sync_detailed():
+    """Run one capture sync pass and return a structured result dict."""
+    with _SYNC_LOCK:
+        token = load_token()
+        if not token:
+            return {
+                "ok": False,
+                "status": "auth_unconfigured",
+                "pulled": 0,
+                "files": len(_ring_files()),
+                "rejected": [],
+                "err": "USB pull auth token not configured",
+            }
 
-    os.makedirs(OUT, exist_ok=True)
-    files = listing(token=token)
-    if files is None:
-        _update_state_channel_down()
-        return "channel_down"
+        os.makedirs(OUT, exist_ok=True)
+        files, list_err = _listing_with_error(token=token)
+        if files is None:
+            _update_state_channel_down()
+            detail = f": {list_err}" if list_err else ""
+            return {
+                "ok": False,
+                "status": "channel_down",
+                "pulled": 0,
+                "files": len(_ring_files()),
+                "rejected": [],
+                "err": f"port 8099 channel down or returned invalid data{detail}",
+            }
 
-    evicted = _load_evicted()
-    evicted_set = set(evicted)
-    effective_max = min(MAX_FILE_BYTES, CAP)
-    got = 0
+        evicted = _load_evicted()
+        evicted_set = set(evicted)
+        effective_max = min(MAX_FILE_BYTES, CAP)
+        got = 0
+        rejected = []
 
-    for fname in files[:MAX_FILES_PER_SYNC]:
-        if not _is_safe_capture_name(fname):
-            continue
-        if fname in evicted_set:
-            continue
-        dst = os.path.join(OUT, fname)
-        if os.path.exists(dst):
-            continue
-        if effective_max <= 0:
-            continue
-        tmp = os.path.join(OUT, "%s.%d.part" % (fname, os.getpid()))
-        try:
-            written = _download_file(fname, tmp, token, effective_max)
-            if not validate_capture_file(tmp, fname):
-                raise ValueError(f"Invalid capture header for {fname}")
-            newly_evicted = []
-            _kept, fits = enforce_cap(
-                OUT, CAP, reserve=written, evicted_out=newly_evicted
+        for fname in files[:MAX_FILES_PER_SYNC]:
+            if not _is_safe_capture_name(fname):
+                continue
+            if fname in evicted_set:
+                continue
+            dst = os.path.join(OUT, fname)
+            if os.path.exists(dst):
+                continue
+            if effective_max <= 0:
+                continue
+            tmp = os.path.join(
+                OUT, "%s.%d.%d.part" % (fname, os.getpid(), threading.get_ident())
             )
-            _record_evicted(newly_evicted, evicted, evicted_set)
-            if not fits:
-                raise ValueError(f"Insufficient ring capacity for {fname}")
-            os.replace(tmp, dst)
-            got += 1
-        except Exception:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                written = _download_file(fname, tmp, token, effective_max)
+                if not validate_capture_file(tmp, fname):
+                    raise ValueError(f"Invalid capture payload for {fname}")
+                newly_evicted = []
+                _kept, fits = enforce_cap(
+                    OUT, CAP, reserve=written, evicted_out=newly_evicted
+                )
+                _record_evicted(newly_evicted, evicted, evicted_set)
+                if not fits:
+                    raise ValueError(f"Insufficient ring capacity for {fname}")
+                os.replace(tmp, dst)
+                got += 1
+            except Exception as exc:
+                rejected.append({"file": fname, "err": str(exc)[:160]})
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
-    newly_evicted = []
-    enforce_cap(OUT, CAP, reserve=0, evicted_out=newly_evicted)
-    _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted)
-    return got
+        newly_evicted = []
+        enforce_cap(OUT, CAP, reserve=0, evicted_out=newly_evicted)
+        _record_evicted(newly_evicted, evicted, evicted_set)
+        _update_state_ok(got, evicted)
+        total_files = len(_ring_files())
+
+        if rejected and got == 0:
+            first = rejected[0]
+            return {
+                "ok": False,
+                "status": "invalid_payload",
+                "pulled": 0,
+                "files": total_files,
+                "rejected": rejected,
+                "err": (
+                    f"port 8099 returned invalid data "
+                    f"({len(rejected)} rejected; {first['file']}: {first['err']})"
+                ),
+            }
+
+        noun = "capture" if got == 1 else "captures"
+        msg = f"pulled {got} {noun} ({total_files} in ring)"
+        if rejected:
+            msg += f", {len(rejected)} rejected"
+        return {
+            "ok": True,
+            "status": "ok",
+            "pulled": got,
+            "files": total_files,
+            "rejected": rejected,
+            "msg": msg,
+        }
+
+
+def sync():
+    res = sync_detailed()
+    if res["status"] in ("auth_unconfigured", "channel_down"):
+        return res["status"]
+    return res["pulled"]
 
 
 def main():

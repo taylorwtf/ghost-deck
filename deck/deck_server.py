@@ -1360,20 +1360,23 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        import urllib.request
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
-            try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+        msg = "selfpull is deprecated and disabled; use sync_captures for LTE captures or deploy code via ADB/SSH"
+        LOGGER.warning("Blocked deprecated selfpull action request")
+        evt("CTRL", "selfpull blocked (deprecated; use sync_captures or ADB/SSH)")
+        return {"ok": False, "err": msg}
+    if a == "sync_captures":
+        try:
+            import sys as _sys
+            if DECK_DIR not in _sys.path:
+                _sys.path.insert(0, DECK_DIR)
+            import usb_pull as _usb_pull
+            res = _usb_pull.sync_detailed()
+            summary = res.get("msg") or res.get("err") or res.get("status", "unknown")
+            evt("CTRL", "sync_captures: " + str(summary)[:180])
+            return res
+        except Exception as e:
+            evt("CTRL", "sync_captures error: " + str(e)[:180])
+            return {"ok": False, "err": str(e)}
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))

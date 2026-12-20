@@ -1852,7 +1852,7 @@ function loadExports(){_LAST_FETCH.exports=Date.now();fetch("/api/exports").then
 var ACTS=[
  ["baseline","BASELINE","re-arm the watchdog contact baseline (clears NEW flags)"],
  ["decode","DECODE NOW","force a decode pass over the ring"],
- ["selfpull","SELF-PULL","tablet fetches latest captures from i9"],
+ ["sync_captures","SYNC CAPTURES","fetch latest LTE captures from i9"],
  ["export","EXPORT","snapshot CSV bundle + hash manifest"],
  ["reload_kiosk","RELOAD KIOSK","refresh the kiosk webview"],
  ["brightness","BRIGHTNESS +","raise screen brightness one step"],
@@ -1860,10 +1860,18 @@ var ACTS=[
  ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
 function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+ body:JSON.stringify({action:a})}).then(function(r){
+ return r.text().then(function(txt){
+  var d=null;try{d=JSON.parse(txt);}catch(e){}
+  if(!d||typeof d!=="object")d={ok:false,err:r.ok?"invalid response":("HTTP "+r.status)};
+  return d;
+ });
+}).then(function(d){
  var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
- var ok=d&&d.ok!==false;
- var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
+ var ok=!!(d&&d.ok===true);
+ var errTxt=(d&&(d.err||d.error||d.msg))||"unknown";
+ var okTxt=d.msg||d.dir||(typeof d.pulled==="number"?("pulled "+d.pulled):"ok");
+ var msg=ok?(okTxt+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+errTxt);
  toast(label+": "+msg);
  if(typeof drawACTLog==="function")drawACTLog();
  if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
