@@ -626,5 +626,76 @@ class TestStage2UltrasonicModem(unittest.TestCase):
         self.assertLessEqual(writer.total_bytes(), cap_bytes)
 
 
+class TestUltrasonicModemGraduationGates(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ultrasonic_gates_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_gates_pending_fail_pass_and_soak_writer(self):
+        from pathlib import Path
+        from deck.lab.ultrasonic_modem import gates as um_gates
+        from deck.lab.ultrasonic_modem import soak as um_soak
+
+        out_dir = Path(self.tmpdir)
+
+        # 1. Empty directory -> all Gates 1-3 PENDING, Gate 4 BLOCKED
+        pending = um_gates.evaluate_all_gates(out_dir)
+        self.assertFalse(pending["graduation_ready"])
+        self.assertEqual([g["status"] for g in pending["gates"]], ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+        self.assertEqual(um_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+        # 2. Failing capability, RX, and soak reports -> FAIL
+        (out_dir / "hf_sweep_report.json").write_text(
+            json.dumps({"status": "STANDBY_HF_UNUSABLE", "passband": {"usable": False, "usable_carriers_hz": []}}),
+            encoding="utf-8",
+        )
+        (out_dir / "ultrasonic_modem.jsonl").write_text(
+            json.dumps({"stage": "stage2_modem_rx", "status": "NO_VALID_PACKET", "decoded": False, "crc_ok": False}) + "\n",
+            encoding="utf-8",
+        )
+        fail_soak = um_soak.run_soak(
+            samples_count=2,
+            interval_sec=0.0,
+            out_dir=out_dir,
+            sample_fn=lambda: (410.0, {"1:test": 410.0}),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(fail_soak["status"], "FAIL")
+        self.assertTrue((out_dir / "latest_soak.json").is_file())
+
+        failed = um_gates.evaluate_all_gates(out_dir)
+        self.assertFalse(failed["graduation_ready"])
+        self.assertEqual([g["status"] for g in failed["gates"]], ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+        # 3. Passing sweep, CRC-verified RX packet, and 20-min soak -> PASS + READY
+        (out_dir / "hf_sweep_report.json").write_text(
+            json.dumps({"status": "OK", "passband": {"usable": True, "usable_carriers_hz": [19000.0, 20000.0]}}),
+            encoding="utf-8",
+        )
+        (out_dir / "ultrasonic_modem.jsonl").write_text(
+            json.dumps({"stage": "stage2_modem_rx", "status": "OK", "decoded": True, "crc_ok": True}) + "\n",
+            encoding="utf-8",
+        )
+        pass_soak = um_soak.run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: (125.5, {"1:test": 125.5}),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(pass_soak["status"], "PASS")
+        self.assertEqual(pass_soak["peak_total_rss_mb"], 125.5)
+        self.assertEqual(pass_soak["new_oom_events"], [])
+
+        passed = um_gates.evaluate_all_gates(out_dir)
+        self.assertTrue(passed["graduation_ready"])
+        self.assertEqual([g["status"] for g in passed["gates"]], ["PASS", "PASS", "PASS", "READY"])
+        self.assertEqual(um_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

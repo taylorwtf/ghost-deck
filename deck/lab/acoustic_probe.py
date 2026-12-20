@@ -25,20 +25,41 @@ import sys
 import tempfile
 import time
 import wave
+from pathlib import Path
 
 try:
+    from deck.lab.gates import (
+        DEFAULT_MIN_SOAK_DURATION_SEC,
+        DEFAULT_PIPELINE_PROC_PATTERNS,
+        DEFAULT_RSS_BUDGET_MB,
+        assemble_gate_report,
+        evaluate_soak_gate,
+        run_gates_cli,
+        run_rss_soak,
+    )
     from deck.lab.runtime import (
         LabInstanceLock,
         lab_runtime_path,
+        load_json_opt,
         write_json_atomic as _runtime_write_json_atomic,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
+    from gates import (  # type: ignore
+        DEFAULT_MIN_SOAK_DURATION_SEC,
+        DEFAULT_PIPELINE_PROC_PATTERNS,
+        DEFAULT_RSS_BUDGET_MB,
+        assemble_gate_report,
+        evaluate_soak_gate,
+        run_gates_cli,
+        run_rss_soak,
+    )
     from runtime import (  # type: ignore
         LabInstanceLock,
         lab_runtime_path,
+        load_json_opt,
         write_json_atomic as _runtime_write_json_atomic,
     )
 
@@ -46,6 +67,7 @@ TINYCAP = "/system/bin/tinycap"
 TINYPLAY = "/system/bin/tinyplay"
 ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
 OUT_PATH = str(lab_runtime_path("acoustic_probe", "lab_acoustic.json"))
+DEFAULT_OUT_DIR = Path(OUT_PATH).parent
 
 ALSA_CARD = 0
 ALSA_CAPTURE_DEV = 8
@@ -698,6 +720,122 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     }
 
 
+def evaluate_gate_1(out_dir=DEFAULT_OUT_DIR):
+    """Gate 1: High-rate 48/96 kHz tinycap capture produces non-zero PCM with clean SIGINT."""
+    report_path = Path(out_dir) / Path(OUT_PATH).name
+    report = load_json_opt(report_path)
+    if not report:
+        return {
+            "gate": 1,
+            "name": "high_rate_pcm_capture",
+            "status": "PENDING",
+            "reason": f"no acoustic probe report found at {report_path}",
+        }
+
+    overall = report.get("status")
+    if overall in (STANDBY_ALSA_BUSY, STANDBY_NO_BINARY):
+        return {
+            "gate": 1,
+            "name": "high_rate_pcm_capture",
+            "status": "PENDING",
+            "reason": f"latest acoustic probe ran in standby ({overall})",
+        }
+
+    gates = report.get("graduation_gates") or evaluate_graduation_gates(
+        report.get("probes") or [],
+        report.get("active_probe"),
+    )
+    g1 = gates.get("gate_1_high_rate_capture") or {}
+    if g1.get("status") == "PASS":
+        return {
+            "gate": 1,
+            "name": "high_rate_pcm_capture",
+            "status": "PASS",
+            "reason": "verified 48/96 kHz non-zero 16-bit PCM capture with clean SIGINT exit",
+        }
+    return {
+        "gate": 1,
+        "name": "high_rate_pcm_capture",
+        "status": "FAIL",
+        "reason": f"48/96 kHz capture check failed (probe status={overall})",
+    }
+
+
+def evaluate_gate_2(out_dir=DEFAULT_OUT_DIR):
+    """Gate 2: >= 10 dB SNR on 19 kHz tone or repeatable hand-motion Doppler shift."""
+    report_path = Path(out_dir) / Path(OUT_PATH).name
+    report = load_json_opt(report_path)
+    if not report:
+        return {
+            "gate": 2,
+            "name": "signal_and_doppler_snr",
+            "status": "PENDING",
+            "reason": f"no acoustic probe report found at {report_path}",
+        }
+
+    overall = report.get("status")
+    if overall in (STANDBY_ALSA_BUSY, STANDBY_NO_BINARY):
+        return {
+            "gate": 2,
+            "name": "signal_and_doppler_snr",
+            "status": "PENDING",
+            "reason": f"latest acoustic probe ran in standby ({overall})",
+        }
+
+    gates = report.get("graduation_gates") or evaluate_graduation_gates(
+        report.get("probes") or [],
+        report.get("active_probe"),
+    )
+    g2 = gates.get("gate_2_signal_and_doppler") or {}
+    if g2.get("status") == "PASS":
+        return {
+            "gate": 2,
+            "name": "signal_and_doppler_snr",
+            "status": "PASS",
+            "reason": "verified >= 10 dB carrier or Doppler SNR on real capture",
+        }
+    return {
+        "gate": 2,
+        "name": "signal_and_doppler_snr",
+        "status": "FAIL",
+        "reason": "carrier and Doppler SNR below 10 dB threshold",
+    }
+
+
+def evaluate_gate_3(out_dir=DEFAULT_OUT_DIR):
+    """Gate 3: 20-minute soak keeps combined pipeline RSS < 350 MB with zero OOM events."""
+    return evaluate_soak_gate(
+        out_dir,
+        gate_number=3,
+        gate_name="soak_20m_rss_under_350mb",
+        soak_filename="latest_soak.json",
+        min_duration_sec=DEFAULT_MIN_SOAK_DURATION_SEC,
+        rss_budget_mb=DEFAULT_RSS_BUDGET_MB,
+        use_nominal_duration=True,
+    )
+
+
+def evaluate_all_gates(out_dir=DEFAULT_OUT_DIR):
+    """Assemble standardized Gates 1-4 graduation report via ``deck/lab/gates.py``."""
+    g1 = evaluate_gate_1(out_dir)
+    g2 = evaluate_gate_2(out_dir)
+    g3 = evaluate_gate_3(out_dir)
+    return assemble_gate_report(
+        out_dir,
+        [g1, g2, g3],
+        gate4_name="production_promotion",
+        ready_reason=(
+            "Gates 1-3 passed; eligible for production promotion into "
+            "deck/talk_ptt.py, deck/rf_collector.py, and deck/index.html"
+        ),
+        targets=[
+            "deck/talk_ptt.py (shared ALSA PCM 0,8 lock coordination)",
+            "deck/rf_collector.py (optional acoustic Doppler sensing status)",
+            "deck/index.html (optional acoustic telemetry indicator)",
+        ],
+    )
+
+
 def atomic_write_json(path, payload):
     _runtime_write_json_atomic(path, payload)
 
@@ -857,6 +995,28 @@ def parse_args(argv=None):
         default=OUT_PATH,
         help=f"Output JSON path (default: {OUT_PATH})",
     )
+    parser.add_argument(
+        "--gates",
+        action="store_true",
+        help="Evaluate standardized Gates 1-4 graduation report via deck/lab/gates.py.",
+    )
+    parser.add_argument(
+        "--soak-seconds",
+        type=float,
+        default=None,
+        help="Run a bounded RSS & OOM soak for N seconds and write latest_soak.json.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Lab output directory for --gates / --soak-seconds (default: {DEFAULT_OUT_DIR})",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output for --gates or --soak-seconds.",
+    )
     return parser.parse_args(argv)
 
 
@@ -864,6 +1024,43 @@ def main(argv=None):
     install_signal_handlers()
     reset_stop_flag()
     args = parse_args(argv)
+    if args.gates:
+        cli_argv = ["--out-dir", str(args.out_dir)]
+        if args.json:
+            cli_argv.append("--json")
+        return run_gates_cli(
+            description="Evaluate acoustic_probe lab graduation gates (Gates 1-4).",
+            banner="ACOUSTIC-PROBE GATES",
+            default_out_dir=DEFAULT_OUT_DIR,
+            evaluate_fn=lambda ns: evaluate_all_gates(ns.out_dir),
+            argv=cli_argv,
+        )
+    if args.soak_seconds is not None:
+        report = run_rss_soak(
+            module_name="acoustic_probe",
+            out_dir=args.out_dir,
+            soak_seconds=args.soak_seconds,
+            interval_sec=min(60.0, max(0.01, float(args.soak_seconds))),
+            rss_budget_mb=DEFAULT_RSS_BUDGET_MB,
+            proc_patterns=(
+                *DEFAULT_PIPELINE_PROC_PATTERNS,
+                "acoustic_probe.py",
+                "talk_ptt.py",
+                "tinycap",
+                "tinyplay",
+            ),
+        )
+        if args.json:
+            sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stdout.write(
+                f"[ACOUSTIC-PROBE SOAK] status={report['status']} "
+                f"peak_total={report['peak_total_rss_mb']}MB "
+                f"(budget={report['rss_budget_mb']}MB) "
+                f"oom={len(report['new_oom_events'])} "
+                f"report={report['latest_file']}\n"
+            )
+        return 0 if report["status"] == "PASS" else 1
     rates = tuple(int(x.strip()) for x in args.rates.split(",") if x.strip())
     channels = tuple(int(x.strip()) for x in args.channels.split(",") if x.strip())
     window_s = max(MIN_WINDOW_S, min(MAX_WINDOW_S, args.window))

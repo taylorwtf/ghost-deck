@@ -652,6 +652,8 @@ class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "optical_probe" / "probe.py",
             REPO_ROOT / "deck" / "lab" / "optical_probe" / "witness.py",
             REPO_ROOT / "deck" / "lab" / "optical_probe" / "verify.py",
+            REPO_ROOT / "deck" / "lab" / "optical_probe" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "optical_probe" / "soak.py",
         ]
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
@@ -669,6 +671,110 @@ class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
                 0,
                 f"Direct execution failed for {script}: {proc.stderr}",
             )
+
+
+class TestOpticalProbeGraduationGates(unittest.TestCase):
+    def test_gates_pending_fail_pass_and_soak_writer(self) -> None:
+        from deck.lab.optical_probe import gates as op_gates
+        from deck.lab.optical_probe import soak as op_soak
+
+        with tempfile.TemporaryDirectory(prefix="optical_gates_test_") as tmp:
+            out_dir = Path(tmp)
+
+            # 1. Empty directory -> PENDING + BLOCKED
+            pending = op_gates.evaluate_all_gates(out_dir)
+            self.assertFalse(pending["graduation_ready"])
+            self.assertEqual([g["status"] for g in pending["gates"]], ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+            self.assertEqual(op_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+            # 2. Failing capability, verification, and soak -> FAIL
+            (out_dir / "capability_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "STANDBY",
+                        "reason": "STANDBY_NO_CAMERA_NODES",
+                        "ownership": {
+                            "ownership_class": "NO_CAMERA_NODES",
+                            "recommended_backend": "none",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out_dir / "optical_samples.jsonl").write_text(
+                json.dumps({"ts": 100.0, "status": "LIVE", "mean_luma": 50.0, "motion_energy": 0.5}) + "\n",
+                encoding="utf-8",
+            )
+            (out_dir / "optical_witness.jsonl").write_text("", encoding="utf-8")
+            fail_soak = op_soak.run_soak(
+                samples_count=2,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                sample_fn=lambda: (390.0, {"1:test": 390.0}),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(fail_soak["status"], "FAIL")
+
+            failed = op_gates.evaluate_all_gates(out_dir)
+            self.assertFalse(failed["graduation_ready"])
+            self.assertEqual([g["status"] for g in failed["gates"]], ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+            # 3. Passing capability, Stage B real-signal logs, and 20-min soak -> PASS + READY
+            (out_dir / "capability_report.json").write_text(
+                json.dumps(
+                    {
+                        "status": "READY",
+                        "reason": "OK",
+                        "ownership": {
+                            "ownership_class": "DIRECT_V4L2_AVAILABLE",
+                            "recommended_backend": "v4l2",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            samples = [
+                {"ts": 1000.0, "status": "LIVE", "mean_luma": 12.0, "motion_energy": 0.4},
+                {"ts": 1001.0, "status": "LIVE", "mean_luma": 15.0, "motion_energy": 0.5},
+                {"ts": 1002.0, "status": "LIVE", "mean_luma": 120.0, "motion_energy": 18.0},
+                {"ts": 1003.0, "status": "LIVE", "mean_luma": 118.0, "motion_energy": 0.6},
+            ]
+            (out_dir / "optical_samples.jsonl").write_text(
+                "\n".join(json.dumps(s) for s in samples) + "\n",
+                encoding="utf-8",
+            )
+            witness = [
+                {
+                    "record_type": "rf_optical_witness",
+                    "alert": {"rule": "NEW_BSSID", "ts": 1002.0},
+                    "optical_window": {
+                        "correlated": True,
+                        "optical_status": "LIVE",
+                        "mean_luma": 120.0,
+                        "peak_motion_energy": 18.0,
+                        "nearest_sample_delta_s": 0.5,
+                    },
+                }
+            ]
+            (out_dir / "optical_witness.jsonl").write_text(
+                "\n".join(json.dumps(w) for w in witness) + "\n",
+                encoding="utf-8",
+            )
+            pass_soak = op_soak.run_soak(
+                samples_count=21,
+                interval_sec=60.0,
+                out_dir=out_dir,
+                sample_fn=lambda: (140.0, {"1:test": 140.0}),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(pass_soak["status"], "PASS")
+
+            passed = op_gates.evaluate_all_gates(out_dir)
+            self.assertTrue(passed["graduation_ready"])
+            self.assertEqual([g["status"] for g in passed["gates"]], ["PASS", "PASS", "PASS", "READY"])
+            self.assertEqual(op_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
 
 
 if __name__ == "__main__":

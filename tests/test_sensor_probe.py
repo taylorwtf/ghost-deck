@@ -701,5 +701,107 @@ class TestVerificationScript(unittest.TestCase):
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
 
 
+class TestSensorProbeGraduationGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="sensor_gates_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_gates_pending_fail_pass_and_soak_writer(self) -> None:
+        from pathlib import Path
+        from deck.lab.sensor_probe import gates as sp_gates
+        from deck.lab.sensor_probe import soak as sp_soak
+
+        out_dir = Path(self.tmpdir)
+
+        # 1. Empty directory -> PENDING + BLOCKED
+        pending = sp_gates.evaluate_all_gates(out_dir)
+        self.assertFalse(pending["graduation_ready"])
+        self.assertEqual([g["status"] for g in pending["gates"]], ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+        self.assertEqual(sp_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+        # 2. Failing hardware probe, fusion log, and soak -> FAIL
+        (out_dir / "latest_probe.json").write_text(
+            json.dumps(
+                {
+                    "sysfs": {"mounted": False, "reason": "not mounted"},
+                    "sensors": {
+                        "accel": {"status": "STANDBY_SYSFS_UNAVAILABLE"},
+                        "gyro": {"status": "STANDBY_SYSFS_UNAVAILABLE"},
+                        "mag": {"status": "STANDBY_SYSFS_UNAVAILABLE"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / "sensor_fusion.jsonl").write_text(
+            json.dumps({"ts": 100.0, "type": "fusion_tick", "gravity_mps2": 3.0, "heading_deg": 0.0}) + "\n",
+            encoding="utf-8",
+        )
+        fail_soak = sp_soak.run_soak(
+            samples_count=2,
+            interval_sec=0.0,
+            out_dir=out_dir,
+            sample_fn=lambda: (400.0, {"1:test": 400.0}),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(fail_soak["status"], "FAIL")
+
+        failed = sp_gates.evaluate_all_gates(out_dir)
+        self.assertFalse(failed["graduation_ready"])
+        self.assertEqual([g["status"] for g in failed["gates"]], ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+        # 3. Passing probe, 9-DOF fusion log, and 20-min soak -> PASS + READY
+        (out_dir / "latest_probe.json").write_text(
+            json.dumps(
+                {
+                    "sysfs": {"mounted": True, "reason": "mounted"},
+                    "sensors": {
+                        "accel": {"status": "READY"},
+                        "gyro": {"status": "READY"},
+                        "mag": {"status": "READY"},
+                        "baro": {"status": "STANDBY_NO_HARDWARE"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        ticks = [
+            {
+                "ts": 1000.0 + i,
+                "type": "fusion_tick",
+                "gravity_mps2": 9.81,
+                "heading_deg": float((i * 10) % 360),
+                "pressure_hpa": None,
+                "status": {"baro": STATUS_STANDBY_NO_HARDWARE},
+            }
+            for i in range(40)
+        ]
+        (out_dir / "sensor_fusion.jsonl").write_text(
+            "\n".join(json.dumps(t) for t in ticks) + "\n",
+            encoding="utf-8",
+        )
+        (out_dir / "sensor_state.json").write_text(
+            json.dumps({"disabled_on_exit": [], "status": {"baro": STATUS_STANDBY_NO_HARDWARE}}),
+            encoding="utf-8",
+        )
+        pass_soak = sp_soak.run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=lambda: (132.0, {"1:test": 132.0}),
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(pass_soak["status"], "PASS")
+
+        passed = sp_gates.evaluate_all_gates(out_dir)
+        self.assertTrue(passed["graduation_ready"])
+        self.assertEqual([g["status"] for g in passed["gates"]], ["PASS", "PASS", "PASS", "READY"])
+        self.assertEqual(sp_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

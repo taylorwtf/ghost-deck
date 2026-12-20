@@ -589,5 +589,93 @@ class TestChronometerLab(unittest.TestCase):
             self.assertTrue((out_dir / "chronometer_lab.jsonl").is_file())
 
 
+class TestChronometerGraduationGates(unittest.TestCase):
+    def test_gates_pending_fail_pass_and_soak_writer(self) -> None:
+        from deck.lab.chronometer import gates as ch_gates
+        from deck.lab.chronometer import soak as ch_soak
+
+        with tempfile.TemporaryDirectory(prefix="chronometer_gates_test_") as tmp:
+            out_dir = Path(tmp)
+
+            # 1. Empty directory -> PENDING + BLOCKED
+            pending = ch_gates.evaluate_all_gates(out_dir)
+            self.assertFalse(pending["graduation_ready"])
+            self.assertEqual([g["status"] for g in pending["gates"]], ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+            self.assertEqual(ch_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+            # 2. Failing capability, synthetic-row status, and soak -> FAIL
+            (out_dir / "capabilities.json").write_text(
+                json.dumps(
+                    {
+                        "proc_capabilities": {"ok": False, "errno_name": "EACCES"},
+                        "can_discipline": False,
+                        "rtc": {"read_ok": False},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "state": "LIVE_GNSS",
+                        "active_source": "gnss",
+                        "offset_s": 0.01,
+                        "synthetic_rows": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fail_soak = ch_soak.run_soak(
+                samples_count=2,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                sample_fn=lambda: (375.0, {"1:test": 375.0}),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(fail_soak["status"], "FAIL")
+
+            failed = ch_gates.evaluate_all_gates(out_dir)
+            self.assertFalse(failed["graduation_ready"])
+            self.assertEqual([g["status"] for g in failed["gates"]], ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+            # 3. Passing capabilities, live GNSS lock, and 20-min soak -> PASS + READY
+            (out_dir / "capabilities.json").write_text(
+                json.dumps(
+                    {
+                        "proc_capabilities": {"ok": True},
+                        "can_discipline": True,
+                        "rtc": {"read_ok": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out_dir / "status.json").write_text(
+                json.dumps(
+                    {
+                        "state": "LIVE_GNSS",
+                        "active_source": "gnss",
+                        "offset_s": 0.012,
+                        "synthetic_rows": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pass_soak = ch_soak.run_soak(
+                samples_count=21,
+                interval_sec=60.0,
+                out_dir=out_dir,
+                sample_fn=lambda: (118.4, {"1:test": 118.4}),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(pass_soak["status"], "PASS")
+
+            passed = ch_gates.evaluate_all_gates(out_dir)
+            self.assertTrue(passed["graduation_ready"])
+            self.assertEqual([g["status"] for g in passed["gates"]], ["PASS", "PASS", "PASS", "READY"])
+            self.assertEqual(ch_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

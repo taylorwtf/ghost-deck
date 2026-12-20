@@ -554,5 +554,95 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
         )
 
 
+class TestAcousticProbeStandardizedGates(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="acoustic_gates_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_gates_pending_fail_pass_and_cli_soak(self):
+        from pathlib import Path
+
+        out_dir = Path(self.tmpdir)
+
+        # 1. Empty directory -> PENDING + BLOCKED
+        pending = acoustic_probe.evaluate_all_gates(out_dir)
+        self.assertFalse(pending["graduation_ready"])
+        self.assertEqual([g["status"] for g in pending["gates"]], ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+        self.assertEqual(acoustic_probe.main(["--gates", "--out-dir", str(out_dir), "--json"]), 1)
+
+        # 2. Failing probe report + short/over-budget soak -> FAIL
+        (out_dir / "lab_acoustic.json").write_text(
+            json.dumps(
+                {
+                    "status": acoustic_probe.STANDBY_UNSUPPORTED_RATE,
+                    "probes": [],
+                    "graduation_gates": {
+                        "gate_1_high_rate_capture": {"status": "FAIL"},
+                        "gate_2_signal_and_doppler": {"status": "FAIL"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps(
+                {
+                    "status": "FAIL",
+                    "elapsed_sec": 60.0,
+                    "duration_nominal_sec": 60.0,
+                    "peak_total_rss_mb": 420.0,
+                    "new_oom_events": ["oom-killer"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        failed = acoustic_probe.evaluate_all_gates(out_dir)
+        self.assertFalse(failed["graduation_ready"])
+        self.assertEqual([g["status"] for g in failed["gates"]], ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+        # 3. Passing probe report + passing 20-min soak -> PASS + READY
+        (out_dir / "lab_acoustic.json").write_text(
+            json.dumps(
+                {
+                    "status": "OK",
+                    "probes": [],
+                    "graduation_gates": {
+                        "gate_1_high_rate_capture": {"status": "PASS"},
+                        "gate_2_signal_and_doppler": {"status": "PASS"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "duration_nominal_sec": 1200.0,
+                    "peak_total_rss_mb": 148.2,
+                    "new_oom_events": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        passed = acoustic_probe.evaluate_all_gates(out_dir)
+        self.assertTrue(passed["graduation_ready"])
+        self.assertEqual([g["status"] for g in passed["gates"]], ["PASS", "PASS", "PASS", "READY"])
+        self.assertEqual(acoustic_probe.main(["--gates", "--out-dir", str(out_dir), "--json"]), 0)
+
+        # 4. --soak-seconds CLI writes latest_soak.json
+        soak_dir = out_dir / "soak_cli"
+        rc = acoustic_probe.main(["--soak-seconds", "0.02", "--out-dir", str(soak_dir), "--json"])
+        self.assertEqual(rc, 0)
+        soak_disk = json.loads((soak_dir / "latest_soak.json").read_text(encoding="utf-8"))
+        self.assertEqual(soak_disk["status"], "PASS")
+        self.assertIn("elapsed_sec", soak_disk)
+        self.assertIn("peak_total_rss_mb", soak_disk)
+        self.assertIn("new_oom_events", soak_disk)
+
+
 if __name__ == "__main__":
     unittest.main()

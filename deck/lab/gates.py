@@ -18,20 +18,41 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
-    from deck.lab.runtime import load_json_opt
+    from deck.lab.runtime import (
+        load_json_opt,
+        measure_pipeline_rss_mb,
+        write_json_atomic,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
-    from runtime import load_json_opt  # type: ignore
+    from runtime import (  # type: ignore
+        load_json_opt,
+        measure_pipeline_rss_mb,
+        write_json_atomic,
+    )
 
 DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
+DEFAULT_PIPELINE_PROC_PATTERNS: Tuple[str, ...] = (
+    "deck_server.py",
+    "rf_collector.py",
+    "lte_watch.py",
+    "lte_decode.py",
+    "rf_watchdog.py",
+    "deck_supervisor.py",
+    "sensor_daemon.py",
+)
+_OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
 
 
 def evaluate_soak_gate(
@@ -205,10 +226,192 @@ def run_gates_cli(
     return 0 if result["graduation_ready"] else 1
 
 
+def check_dmesg_oom() -> Dict[str, Any]:
+    """Best-effort scan of ``dmesg`` for kernel OOM-killer events."""
+    try:
+        proc = subprocess.run(
+            ["dmesg"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"accessible": False, "oom_events": []}
+        hits = [
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if _OOM_RE.search(line)
+        ]
+        return {"accessible": True, "oom_events": hits[-20:]}
+    except (OSError, subprocess.SubprocessError):
+        return {"accessible": False, "oom_events": []}
+
+
+def run_rss_soak(
+    *,
+    module_name: str,
+    out_dir: Union[str, Path],
+    samples_count: int = 21,
+    interval_sec: float = 60.0,
+    soak_seconds: Optional[float] = None,
+    rss_budget_mb: float = DEFAULT_RSS_BUDGET_MB,
+    proc_patterns: Sequence[str] = DEFAULT_PIPELINE_PROC_PATTERNS,
+    proc_root: Union[str, Path] = "/proc",
+    sample_fn: Optional[Callable[[], Tuple[float, Dict[str, float]]]] = None,
+    oom_fn: Callable[[], Dict[str, Any]] = check_dmesg_oom,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Dict[str, Any]:
+    """Run a bounded combined-pipeline RSS & OOM soak and write ``latest_soak.json``."""
+    eff_samples = max(1, int(samples_count))
+    eff_interval = max(0.0, float(interval_sec))
+    if soak_seconds is not None:
+        target_sec = max(0.0, float(soak_seconds))
+        if target_sec == 0.0:
+            eff_samples = 1
+            eff_interval = 0.0
+        else:
+            step = eff_interval if eff_interval > 0.0 else min(60.0, target_sec)
+            eff_samples = max(2, int(round(target_sec / step)) + 1)
+            eff_interval = target_sec / (eff_samples - 1)
+
+    sampler = sample_fn or (
+        lambda: measure_pipeline_rss_mb(proc_root=proc_root, patterns=proc_patterns)
+    )
+
+    ts_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    t0 = time.monotonic()
+
+    oom_pre = oom_fn()
+    samples: List[Dict[str, Any]] = []
+    peak_total_mb = 0.0
+
+    for idx in range(eff_samples):
+        total_mb, per_proc = sampler()
+        total_val = round(float(total_mb), 2)
+        samples.append(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "total_rss_mb": total_val,
+                "process_count": len(per_proc),
+            }
+        )
+        peak_total_mb = max(peak_total_mb, total_val)
+        if idx + 1 < eff_samples and eff_interval > 0.0:
+            sleep_fn(eff_interval)
+
+    oom_post = oom_fn()
+    pre_events = list(oom_pre.get("oom_events") or [])
+    post_events = list(oom_post.get("oom_events") or [])
+    new_oom = [e for e in post_events if e not in pre_events]
+
+    elapsed_sec = round(time.monotonic() - t0, 2)
+    duration_nominal_sec = round(max(0, eff_samples - 1) * eff_interval, 2)
+    passed = peak_total_mb < float(rss_budget_mb) and len(new_oom) == 0
+
+    report: Dict[str, Any] = {
+        "schema_version": 1,
+        "module": module_name,
+        "ts_start": ts_start,
+        "ts_end": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "status": "PASS" if passed else "FAIL",
+        "rss_budget_mb": float(rss_budget_mb),
+        "peak_total_rss_mb": round(peak_total_mb, 2),
+        "samples_count": len(samples),
+        "interval_sec": round(eff_interval, 4),
+        "duration_nominal_sec": duration_nominal_sec,
+        "elapsed_sec": elapsed_sec,
+        "dmesg_accessible": bool(oom_post.get("accessible")),
+        "new_oom_events": new_oom,
+        "samples": samples,
+    }
+
+    out_path = Path(out_dir)
+    soak_file = out_path / f"soak_{ts_slug}.json"
+    latest_file = out_path / "latest_soak.json"
+    write_json_atomic(soak_file, report, dir_mode=0o700)
+    write_json_atomic(latest_file, report, dir_mode=0o700)
+    report["soak_file"] = str(soak_file)
+    report["latest_file"] = str(latest_file)
+    return report
+
+
+def run_soak_cli(
+    *,
+    module_name: str,
+    description: str,
+    banner: str,
+    default_out_dir: Path,
+    proc_patterns: Sequence[str] = DEFAULT_PIPELINE_PROC_PATTERNS,
+    default_rss_budget_mb: float = DEFAULT_RSS_BUDGET_MB,
+    argv: Optional[Sequence[str]] = None,
+) -> int:
+    """Standard CLI runner for recording ``latest_soak.json``."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=21,
+        help="Number of RSS samples (default: 21 = 20 min @ 60s).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=60.0,
+        help="Seconds between samples (default: 60.0).",
+    )
+    parser.add_argument(
+        "--soak-seconds",
+        type=float,
+        default=None,
+        help="Optional target soak duration in seconds (overrides --samples).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=default_out_dir,
+        help="Output directory for soak reports.",
+    )
+    parser.add_argument(
+        "--rss-budget-mb",
+        type=float,
+        default=default_rss_budget_mb,
+        help=f"Total pipeline RSS budget in MB (default: {default_rss_budget_mb}).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    args = parser.parse_args(argv)
+
+    report = run_rss_soak(
+        module_name=module_name,
+        out_dir=args.out_dir,
+        samples_count=args.samples,
+        interval_sec=args.interval,
+        soak_seconds=args.soak_seconds,
+        rss_budget_mb=args.rss_budget_mb,
+        proc_patterns=proc_patterns,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[{banner}] status={report['status']} "
+            f"peak_total={report['peak_total_rss_mb']}MB "
+            f"(budget={report['rss_budget_mb']}MB) "
+            f"oom={len(report['new_oom_events'])} "
+            f"report={report['latest_file']}"
+        )
+    return 0 if report["status"] == "PASS" else 1
+
+
 __all__ = [
     "DEFAULT_MIN_SOAK_DURATION_SEC",
+    "DEFAULT_PIPELINE_PROC_PATTERNS",
     "DEFAULT_RSS_BUDGET_MB",
     "assemble_gate_report",
+    "check_dmesg_oom",
     "evaluate_soak_gate",
     "run_gates_cli",
+    "run_rss_soak",
+    "run_soak_cli",
 ]
