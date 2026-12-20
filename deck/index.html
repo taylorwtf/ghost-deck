@@ -1941,6 +1941,14 @@ setTimeout(function(){fetch("/api/hist").then(function(r){if(!r.ok)throw new Err
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
+function getViewOrder(){
+ var tabs=document.querySelectorAll("#tabs .tab"),out=[],i,v;
+ for(i=0;i<tabs.length;i++){
+  v=tabs[i].getAttribute("data-v");
+  if(v)out.push(v);
+ }
+ return out;
+}
 function isEditableTarget(el){
  if(!el)return false;
  if(el.nodeType===3)el=el.parentNode;
@@ -1948,6 +1956,24 @@ function isEditableTarget(el){
  if(el.isContentEditable)return true;
  var tag=el.tagName?String(el.tagName).toUpperCase():"";
  return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT";
+}
+function hasClassName(el,cls){
+ if(!el||!el.className||typeof el.className!=="string")return false;
+ return (" "+el.className+" ").indexOf(" "+cls+" ")!==-1;
+}
+function isSwipeExcludedTarget(el){
+ if(!el)return false;
+ if(el.nodeType===3)el=el.parentNode;
+ if(!el)return false;
+ if(isEditableTarget(el))return true;
+ var cur=el;
+ while(cur&&cur.nodeType===1){
+  if(cur.id==="field"||cur.id==="graphC")return true;
+  if(hasClassName(cur,"tbl-scroll"))return true;
+  if(isEditableTarget(cur))return true;
+  cur=cur.parentNode;
+ }
+ return false;
 }
 function loadKeysEnabled(){
  try{
@@ -1962,29 +1988,41 @@ function saveKeysEnabled(on){
 }
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
- var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
+ var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
  if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
  if(ev.ctrlKey||ev.metaKey)return;
  if(!KEYS_ENABLED&&!ev.altKey)return;
  if(ev.key==="/"){ev.preventDefault();$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
- if(Object.prototype.hasOwnProperty.call(map,ev.key)){
+ if(/^[1-9]$/.test(ev.key)){
+  var order=getViewOrder(),idx=Number(ev.key)-1;
+  if(idx>=0&&idx<order.length){
+   if(ev.altKey)ev.preventDefault();
+   setView(order[idx]);
+  }
+ }
+ else if(Object.prototype.hasOwnProperty.call(map,ev.key)){
   if(ev.altKey)ev.preventDefault();
-  var entry=map[ev.key];
-  if(typeof entry==="function")entry();
-  else setView(entry);
+  map[ev.key]();
  }
  else if(ev.key==="n"){if(ev.altKey)ev.preventDefault();$("nightBtn").click();}
  else if(ev.key==="e"){if(ev.altKey)ev.preventDefault();$("eyeBtn").click();}
  else if(ev.key==="s"){if(ev.altKey)ev.preventDefault();$("sndBtn").click();}
 });
 var swX=null,swY=null;
-document.addEventListener("touchstart",function(e){swX=e.touches[0].clientX;swY=e.touches[0].clientY;},{passive:true});
-document.addEventListener("touchend",function(e){if(swX==null)return;
- var dx=e.changedTouches[0].clientX-swX,dy=e.changedTouches[0].clientY-swY;swX=null;
+document.addEventListener("touchstart",function(e){
+ if(!e.touches||e.touches.length!==1||isSwipeExcludedTarget(e.target)){swX=null;swY=null;return;}
+ swX=e.touches[0].clientX;swY=e.touches[0].clientY;
+},{passive:true});
+document.addEventListener("touchcancel",function(){swX=null;swY=null;},{passive:true});
+document.addEventListener("touchend",function(e){
+ if(swX===null||!e.changedTouches||!e.changedTouches.length)return;
+ var dx=e.changedTouches[0].clientX-swX,dy=e.changedTouches[0].clientY-swY;swX=null;swY=null;
  if(Math.abs(dx)<80||Math.abs(dy)>Math.abs(dx))return;
- var order=["hud","wifi","lte","alr","fx","act"],ix=order.indexOf(VIEW);
- setView(order[(ix+(dx<0?1:order.length-1))%order.length]);},{passive:true});
+ var order=getViewOrder(),ix=order.indexOf(VIEW);
+ if(ix===-1||order.length<2)return;
+ setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
+},{passive:true});
 // ===== Stage3 pro layer =====
 var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null;
 var INS=null;
