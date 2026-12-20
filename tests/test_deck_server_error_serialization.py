@@ -279,7 +279,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
                 self.assertNotIn("Expecting property name", body)
 
     def test_ha_proxy_and_map_asset_sanitize_502_errors(self):
-        """ha_proxy and /map/apartment-map.js log upstream errors and return fixed 502 responses."""
+        """ha_proxy logs upstream errors with fixed 502; /map/apartment-map.js returns sanitized 404/500."""
         secret_exc = OSError("dial tcp 192.168.137.1:8123 /secret/internal: connection refused")
 
         token_file = os.path.join(self.tmpdir, "ha_token")
@@ -298,15 +298,22 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertTrue(any("/ham/api/states" in m for m in cm.output))
 
         missing_core = os.path.join(self.tmpdir, "missing_amap.js")
-        with mock.patch.object(deck_server, "MAP_CORE", missing_core), \
-             mock.patch.object(deck_server.urllib.request, "urlopen", side_effect=secret_exc):
+        with mock.patch.object(deck_server, "MAP_CORE", missing_core):
+            status, body, _ = self._get("/map/apartment-map.js")
+        self.assertEqual(status, 404)
+        self.assertEqual(body, "apartment-map.js not found")
+        self.assertNotIn(self.tmpdir, body)
+
+        unreadable_core = os.path.join(self.tmpdir, "amap_dir_secret")
+        os.makedirs(unreadable_core, exist_ok=True)
+        with mock.patch.object(deck_server, "MAP_CORE", unreadable_core):
             with self.assertLogs("deck_server", level="ERROR") as cm:
                 status, body, _ = self._get("/map/apartment-map.js")
-        self.assertEqual(status, 502)
-        self.assertEqual(body, "upstream asset unavailable")
-        self.assertNotIn("192.168.137.1", body)
-        self.assertNotIn("/secret/internal", body)
-        self.assertTrue(any("/map/apartment-map.js" in m for m in cm.output))
+        self.assertEqual(status, 500)
+        self.assertEqual(body, "failed to read apartment-map.js")
+        self.assertNotIn("amap_dir_secret", body)
+        self.assertNotIn(self.tmpdir, body)
+        self.assertTrue(any("Failed to read MAP_CORE" in m for m in cm.output))
 
     def test_read_allowed_state_file_and_do_action_branches_sanitize_errors(self):
         """_read_allowed_state_file and do_action branches log exceptions and return fixed error strings."""
