@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
-from datetime import datetime
+from datetime import datetime, timezone
 from logging import warning
 from struct import unpack
 import gzip
 
 from ._base_input import BaseInput
+
+TIMESTAMP_OFFSET = datetime(1980, 1, 6, tzinfo=timezone.utc).timestamp()
+TIMESTAMP_MIN = datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp()
+TIMESTAMP_MAX = datetime(2050, 1, 1, tzinfo=timezone.utc).timestamp()
 
 """
     This class implements reading Qualcomm DIAG data from a DLF file.
@@ -34,10 +38,6 @@ class DlfReader(BaseInput):
     def read_loop(self):
 
         while True:
-            TIMESTAMP_OFFSET = datetime(1980, 1, 6).timestamp()
-            TIMESTAMP_MIN = datetime(2010, 1, 1).timestamp()
-            TIMESTAMP_MAX = datetime(2050, 1, 1).timestamp()
-
             """
                 Parse the inner header and payload.
             """
