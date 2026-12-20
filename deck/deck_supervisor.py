@@ -8,6 +8,7 @@ import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
+RUN_DIR = os.environ.get("DECK_RUN_DIR", os.path.join(DECK, "run"))
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
@@ -69,6 +70,15 @@ CORE_DAEMON_REL = (
     "gnss_log.py",
     "talk_ptt.py",
 )
+
+SHED_DAEMON_REL = (
+    "lte_decode.py",
+    "modem_log.py",
+    "gnss_log.py",
+    "talk_ptt.py",
+)
+SHED_UI_FLAG = "shed_ui"
+SHED_DAEMONS_FLAG = "shed_daemons"
 
 
 def verify_trusted_dir(path, expected_uid=0):
@@ -150,6 +160,51 @@ def verify_trusted_log(log_path, expected_uid=0):
     if (mode & 0o022) != 0:
         return False, "log %s has unsafe mode %04o (group/world-writable)" % (
             log_path, mode)
+    return True, ""
+
+
+def check_shed_flag(run_dir, flag_name, expected_uid=0):
+    """Verify run_dir and shed flag via os.lstat (non-symlink, regular dir/file,
+    owned by expected_uid, not group/world-writable).
+
+    Returns (active, warning):
+      - (False, "") when run_dir or flag_name does not exist.
+      - (True, "") when both run_dir and flag_name exist and pass trust checks.
+      - (False, reason) when run_dir or flag_name exists but fails trust checks
+        (fail-closed so unprivileged processes cannot disable supervision).
+    """
+    if not run_dir or not flag_name:
+        return False, ""
+    try:
+        os.lstat(run_dir)
+    except FileNotFoundError:
+        return False, ""
+    except OSError as exc:
+        return False, "failed to stat shed dir %s: %s" % (run_dir, exc)
+
+    ok_dir, dir_err = verify_trusted_dir(run_dir, expected_uid=expected_uid)
+    if not ok_dir:
+        return False, "untrusted shed %s" % dir_err
+
+    flag_path = os.path.join(run_dir, flag_name)
+    try:
+        st = os.lstat(flag_path)
+    except FileNotFoundError:
+        return False, ""
+    except OSError as exc:
+        return False, "failed to stat shed flag %s: %s" % (flag_path, exc)
+
+    if stat.S_ISLNK(st.st_mode):
+        return False, "shed flag %s is a symlink" % flag_path
+    if not stat.S_ISREG(st.st_mode):
+        return False, "shed flag %s is not a regular file" % flag_path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "shed flag %s owned by uid %d (expected %d)" % (
+            flag_path, st.st_uid, expected_uid)
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0:
+        return False, "shed flag %s has unsafe mode %04o (group/world-writable)" % (
+            flag_path, mode)
     return True, ""
 
 
@@ -523,6 +578,7 @@ def run_cycle(
     run_periodic=True,
     kiosk_wait=2.0,
     enable_wifi_motion_lab=None,
+    run_dir=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -531,6 +587,10 @@ def run_cycle(
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
+    if run_dir is None:
+        target_run_dir = RUN_DIR if deck_dir is None else os.path.join(base_deck, "run")
+    else:
+        target_run_dir = run_dir
 
     if daemons is None:
         daemon_list = (
@@ -551,11 +611,43 @@ def run_cycle(
         except OSError:
             pass
 
+    shed_daemons, shed_daemons_warn = check_shed_flag(
+        target_run_dir, SHED_DAEMONS_FLAG, expected_uid=uid
+    )
+    if shed_daemons_warn:
+        _record_refusal(
+            "shed_flag:" + SHED_DAEMONS_FLAG,
+            os.path.join(target_run_dir, SHED_DAEMONS_FLAG),
+            "ignoring untrusted shed flag (%s)" % shed_daemons_warn,
+            state,
+            log_line,
+        )
+    else:
+        _clear_refusal("shed_flag:" + SHED_DAEMONS_FLAG, state)
+
+    shed_ui, shed_ui_warn = check_shed_flag(
+        target_run_dir, SHED_UI_FLAG, expected_uid=uid
+    )
+    if shed_ui_warn:
+        _record_refusal(
+            "shed_flag:" + SHED_UI_FLAG,
+            os.path.join(target_run_dir, SHED_UI_FLAG),
+            "ignoring untrusted shed flag (%s)" % shed_ui_warn,
+            state,
+            log_line,
+        )
+    else:
+        _clear_refusal("shed_flag:" + SHED_UI_FLAG, state)
+
     snapshot = snapshot_proc(proc_root)
+    shed_targets = {os.path.join(base_deck, rel) for rel in SHED_DAEMON_REL}
 
     # 1. Core Python daemons
     for path in daemon_list:
         if is_python_daemon_alive(path, snapshot):
+            _clear_refusal(path, state)
+            continue
+        if shed_daemons and path in shed_targets:
             _clear_refusal(path, state)
             continue
         ok, err = verify_trusted_script(path, expected_uid=uid)
@@ -614,7 +706,7 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if is_kiosk_alive(KIOSK_PKG, snapshot):
+    if shed_ui or is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
         try:

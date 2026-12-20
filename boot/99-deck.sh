@@ -28,6 +28,9 @@ BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+POWER_GOV_SCRIPT="${POWER_GOV_SCRIPT:-/data/adb/sentinel-core/power-governor.sh}"
+POWER_GOV_LOG="${POWER_GOV_LOG:-/data/adb/sentinel-core/power-governor.log}"
+POWER_GOV_EXPECTED_UID="${POWER_GOV_EXPECTED_UID:-0}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -655,6 +658,50 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+# --- supervise battery governor with root trust checks and bounded log rotation ---
+supervise_power_governor() {
+  _pg_script="${1:-$POWER_GOV_SCRIPT}"
+  _pg_log="${2:-$POWER_GOV_LOG}"
+  _pg_uid="${3:-${POWER_GOV_EXPECTED_UID:-0}}"
+  TRUST_ERR=""
+
+  if [ -z "$_pg_script" ]; then
+    return 0
+  fi
+  if [ ! -e "$_pg_script" ] && [ ! -L "$_pg_script" ]; then
+    return 0
+  fi
+
+  if ! verify_trusted_script "$_pg_script" "$_pg_uid"; then
+    return 1
+  fi
+  if ! verify_trusted_log "$_pg_log" "$_pg_uid"; then
+    return 1
+  fi
+
+  rotate_log "$_pg_log" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+
+  if ! pgrep -f "$_pg_script" >/dev/null 2>&1; then
+    _pg_sh="${POWER_GOV_SHELL:-/system/bin/sh}"
+    if [ ! -x "$_pg_sh" ]; then
+      _pg_sh="sh"
+    fi
+    (
+      umask 077
+      : >> "$_pg_log"
+    ) 2>/dev/null || true
+    setsid "$_pg_sh" "$_pg_script" >> "$_pg_log" 2>&1 </dev/null &
+    _pg_rc=$?
+    if [ "$_pg_rc" -ne 0 ]; then
+      TRUST_ERR="power-governor.sh launch failed (rc=$_pg_rc)"
+      return 1
+    fi
+    boot_log "[BOOT] power-governor.sh (re)launched"
+  fi
+
+  return 0
+}
+
 main_loop() {
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
@@ -670,11 +717,6 @@ main_loop() {
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
   run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
-
-  # --- battery governor (graceful load shedding instead of brownout) ---
-  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
-    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null &
-  fi
 
   sync 2>/dev/null || true
 
@@ -716,6 +758,7 @@ main_loop() {
   _ml_fail_prep=0
   _ml_fail_watchdog=0
   _ml_fail_sshd=0
+  _ml_fail_gov=0
   _ml_fail_total=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
@@ -843,6 +886,16 @@ main_loop() {
           _ml_fail_sshd=0
         fi
       fi
+    fi
+
+    # --- battery governor supervision (trust-checked + log rotation) ---
+    if ! supervise_power_governor "$POWER_GOV_SCRIPT" "$POWER_GOV_LOG" "$POWER_GOV_EXPECTED_UID"; then
+      _ml_fail_gov=$((_ml_fail_gov + 1))
+      if [ "$_ml_fail_gov" -eq 1 ]; then
+        boot_log "[BOOT] REFUSED power-governor.sh: ${TRUST_ERR:-untrusted script or log}"
+      fi
+    else
+      _ml_fail_gov=0
     fi
 
     if [ "$_ml_cycle_failed" -ne 0 ]; then

@@ -390,5 +390,158 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
 
 
+class TestDeckSupervisorShedFlags(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.run_dir = os.path.join(self.deck, "run")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.makedirs(self.run_dir, mode=0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.run_dir, 0o700)
+        os.chmod(self.log_dir, 0o700)
+
+        self.core_paths = [
+            os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        for path in self.core_paths:
+            _make_script(path, 0o700, content="#!/usr/bin/env python3\n")
+
+    def _write_flag(self, name, mode=0o600):
+        path = os.path.join(self.run_dir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("")
+        os.chmod(path, mode)
+        return path
+
+    def _run_cycle_capture(self, refusal_state=None):
+        spawned = []
+        am_calls = []
+        next_pid = [2000]
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            next_pid[0] += 1
+            m = mock.MagicMock()
+            m.pid = next_pid[0]
+            return m
+
+        def fake_call(cmd, **kwargs):
+            am_calls.append(cmd)
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={} if refusal_state is None else refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+            )
+        return spawned, am_calls
+
+    def test_shed_daemons_skips_only_four_shed_targets_and_keeps_core_supervised(self):
+        self._write_flag("shed_daemons", 0o600)
+        spawned, am_calls = self._run_cycle_capture()
+
+        spawned_scripts = [cmd[2] for cmd in spawned if len(cmd) >= 3]
+        expected_core = [
+            os.path.join(self.deck, rel)
+            for rel in (
+                "deck_server.py",
+                "rf_collector.py",
+                "lte/lte_watch.py",
+                "rf_watchdog.py",
+                "usb_pull.py",
+            )
+        ]
+        self.assertEqual(spawned_scripts, expected_core)
+        for shed_rel in deck_supervisor.SHED_DAEMON_REL:
+            self.assertNotIn(os.path.join(self.deck, shed_rel), spawned_scripts)
+        # shed_ui is not active, so kiosk should still be relaunched
+        self.assertEqual(len(am_calls), 1)
+
+    def test_shed_ui_skips_kiosk_relaunch_and_restore_relaunches_all(self):
+        ui_flag = self._write_flag("shed_ui", 0o600)
+        daemons_flag = self._write_flag("shed_daemons", 0o600)
+
+        spawned, am_calls = self._run_cycle_capture()
+        self.assertEqual(am_calls, [])
+        self.assertEqual(len(spawned), 5)
+
+        # Simulate battery >= 22%: remove both flags -> next cycle relaunches all 9 + kiosk
+        os.unlink(ui_flag)
+        os.unlink(daemons_flag)
+        spawned2, am_calls2 = self._run_cycle_capture()
+        spawned_scripts2 = [cmd[2] for cmd in spawned2 if len(cmd) >= 3]
+        self.assertEqual(spawned_scripts2, self.core_paths)
+        self.assertEqual(
+            am_calls2,
+            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
+        )
+
+    def test_untrusted_symlinked_or_writable_shed_flags_fail_closed_with_warning(self):
+        # 1. Symlinked shed_daemons and group-writable shed_ui must be ignored
+        target = os.path.join(self.tmpdir.name, "flag_target")
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write("")
+        os.chmod(target, 0o600)
+        os.symlink(target, os.path.join(self.run_dir, "shed_daemons"))
+        self._write_flag("shed_ui", 0o660)
+
+        refusal_state = {}
+        spawned, am_calls = self._run_cycle_capture(refusal_state=refusal_state)
+
+        # Fail closed: all 9 daemons and kiosk are still relaunched
+        spawned_scripts = [cmd[2] for cmd in spawned if len(cmd) >= 3]
+        self.assertEqual(spawned_scripts, self.core_paths)
+        self.assertEqual(len(am_calls), 1)
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("ignoring untrusted shed flag", log_text)
+        self.assertIn("symlink", log_text)
+        self.assertIn("group/world-writable", log_text)
+
+    def test_untrusted_run_dir_and_wrong_uid_fail_closed(self):
+        self._write_flag("shed_daemons", 0o600)
+        os.chmod(self.run_dir, 0o770)
+        active, warn = deck_supervisor.check_shed_flag(
+            self.run_dir, "shed_daemons", expected_uid=self.uid
+        )
+        self.assertFalse(active)
+        self.assertIn("group/world-writable", warn)
+        os.chmod(self.run_dir, 0o700)
+
+        if self.uid != 0:
+            active_uid, warn_uid = deck_supervisor.check_shed_flag(
+                self.run_dir, "shed_daemons", expected_uid=0
+            )
+            self.assertFalse(active_uid)
+            self.assertIn("expected 0", warn_uid)
+
+        # Directory as flag must fail closed
+        dir_flag = os.path.join(self.run_dir, "shed_ui")
+        os.makedirs(dir_flag, mode=0o700)
+        active_dir, warn_dir = deck_supervisor.check_shed_flag(
+            self.run_dir, "shed_ui", expected_uid=self.uid
+        )
+        self.assertFalse(active_dir)
+        self.assertIn("not a regular file", warn_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

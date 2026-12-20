@@ -2,12 +2,14 @@
 # Deck supervisor v3: relaunch any dead daemon within 20s. Own log line, low cost.
 # v3: also supervises talk_ptt (push-to-talk) and ble_poll (BLE presence).
 DECK="${DECK:-/root/deck}"
+RUN_DIR="${RUN_DIR:-$DECK/run}"
 LOG_DIR="${LOG_DIR:-$DECK/logs}"
 LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
+SHED_DAEMONS="lte_decode modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
@@ -272,6 +274,41 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+is_shed_daemon() {
+  case " $SHED_DAEMONS " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_shed_flag_active() {
+  _flag_name="$1"
+  _expected_uid="${2:-0}"
+  _run_dir="${3:-$RUN_DIR}"
+  TRUST_ERR=""
+
+  if [ -z "$_run_dir" ] || [ -z "$_flag_name" ]; then
+    return 1
+  fi
+  if [ ! -e "$_run_dir" ] && [ ! -L "$_run_dir" ]; then
+    return 1
+  fi
+  if ! verify_trusted_dir "$_run_dir" "$_expected_uid"; then
+    log_msg "[SUP] WARNING: ignoring untrusted shed dir $_run_dir: $TRUST_ERR" "$_expected_uid"
+    return 1
+  fi
+
+  _flag_path="$_run_dir/$_flag_name"
+  if [ ! -e "$_flag_path" ] && [ ! -L "$_flag_path" ]; then
+    return 1
+  fi
+  if ! verify_trusted_script "$_flag_path" "$_expected_uid"; then
+    log_msg "[SUP] WARNING: ignoring untrusted shed flag $_flag_path: $TRUST_ERR" "$_expected_uid"
+    return 1
+  fi
+  return 0
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -282,7 +319,19 @@ main_loop() {
     if prepare_log_dir && verify_trusted_log "$LOG" 0; then
       rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
     fi
+    _shed_daemons=0
+    if is_shed_flag_active "shed_daemons" 0 "$RUN_DIR"; then
+      _shed_daemons=1
+    fi
+    _shed_ui=0
+    if is_shed_flag_active "shed_ui" 0 "$RUN_DIR"; then
+      _shed_ui=1
+    fi
+
     for f in $FILES; do
+      if [ "$_shed_daemons" -eq 1 ] && is_shed_daemon "$f"; then
+        continue
+      fi
       _script=$(resolve_daemon_script "$f" "$DECK")
       if ! pgrep -f "$_script" >/dev/null 2>&1; then
         if verify_trusted_script "$_script" 0; then
@@ -312,7 +361,7 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
+    if [ "$_shed_ui" -eq 0 ] && ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
       /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
       sleep 2
       log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
