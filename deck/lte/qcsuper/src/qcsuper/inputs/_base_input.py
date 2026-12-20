@@ -600,7 +600,19 @@ class BaseInput:
 
         for module in modules_snapshot:
             if hasattr(module, 'on_log'):
-                module.on_log(log_type, log_payload, log_header, timestamp)
+                try:
+                    module.on_log(log_type, log_payload, log_header, timestamp)
+                except Exception as exc:
+                    error(
+                        'Exception in %s.on_log (log 0x%04x): %s: %s'
+                        % (
+                            type(module).__name__,
+                            log_type,
+                            type(exc).__name__,
+                            exc,
+                        )
+                    )
+                    debug(format_exc())
 
     def dispatch_diag_message(self, opcode, payload):
 
