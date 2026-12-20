@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -730,6 +731,359 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+    def test_unreadable_telemetry_after_pause_restores_pmic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            writes = []
+
+            def write_then_drop_capacity(path: str, value: str):
+                writes.append((path, value))
+                Path(path).write_text(value, encoding="utf-8")
+                if len(writes) == 1 and value == "0":
+                    os.unlink(cap_file)
+                return True, None
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=write_then_drop_capacity,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=3)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            self.assertEqual([v for _, v in writes], ["0", "1"])
+
+    def test_mid_run_write_error_after_pause_restores_pmic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            writes = []
+
+            def fail_second_write(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    Path(path).write_text(value, encoding="utf-8")
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text("35\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                    return True, None
+                if len(writes) == 2:
+                    return False, "OSError: simulated mid-run write failure"
+                Path(path).write_text(value, encoding="utf-8")
+                return True, None
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_second_write,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=3)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            self.assertEqual([v for _, v in writes], ["0", "1", "1"])
+
+    def test_unhandled_exception_in_loop_restores_pmic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            real_read = read_battery_telemetry
+            call_count = 0
+
+            def flaky_telemetry(*, sys_root: str = "/sys"):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 1:
+                    return real_read(sys_root=sys_root)
+                raise RuntimeError("simulated telemetry crash")
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=flaky_telemetry,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated telemetry crash"):
+                    guard.run(max_cycles=3)
+
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+            )
+
+    def test_restore_failure_in_finally_preserves_original_exit_and_logs_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Restore exception during STANDBY_UNREADABLE_TELEMETRY preserves return
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys1",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            log_path = os.path.join(tmp, "guard1.jsonl")
+            calls = []
+
+            def crash_on_restore(path: str, value: str):
+                calls.append(value)
+                if len(calls) == 1:
+                    Path(path).write_text(value, encoding="utf-8")
+                    os.unlink(cap_file)
+                    return True, None
+                raise OSError("simulated restore boom")
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard1.lock"),
+                guard_state_path=os.path.join(tmp, "guard1.state"),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=crash_on_restore,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=3)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restore_errs = [r for r in records if r.get("event") == "pmic_restore_error"]
+            self.assertEqual(len(restore_errs), 1)
+            self.assertIn("simulated restore boom", restore_errs[0]["error"])
+
+            # 2. Restore exception during unhandled exception preserves original exception
+            sys_root2 = _build_synthetic_sysfs(
+                Path(tmp) / "sys2",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            log_path2 = os.path.join(tmp, "guard2.jsonl")
+            calls2 = []
+
+            def crash_on_restore2(path: str, value: str):
+                calls2.append(value)
+                if len(calls2) == 1:
+                    Path(path).write_text(value, encoding="utf-8")
+                    return True, None
+                raise OSError("secondary restore crash")
+
+            real_read = read_battery_telemetry
+            read_count = 0
+
+            def crash_on_second_read(*, sys_root: str = "/sys"):
+                nonlocal read_count
+                read_count += 1
+                if read_count == 1:
+                    return real_read(sys_root=sys_root)
+                raise RuntimeError("original loop crash")
+
+            guard2 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root2),
+                lock_path=os.path.join(tmp, "guard2.lock"),
+                guard_state_path=os.path.join(tmp, "guard2.state"),
+                log_path=log_path2,
+                env={ENV_OPT_IN: "1"},
+                write_fn=crash_on_restore2,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=crash_on_second_read,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "original loop crash"):
+                    guard2.run(max_cycles=3)
+
+            records2 = [
+                json.loads(line)
+                for line in Path(log_path2).read_text(encoding="utf-8").splitlines()
+            ]
+            restore_errs2 = [
+                r for r in records2 if r.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errs2), 1)
+            self.assertIn("secondary restore crash", restore_errs2[0]["error"])
+
+    def test_once_pause_and_resume_cycle_on_constant_charge_current_max(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="2000000",
+                pmic_mode=0o644,
+                capacity="82",
+            )
+            ctrl_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            baseline_path = os.path.join(tmp, "pmic_baseline.json")
+
+            # Invocation 1: 82% -> pause charging to 0 and persist baseline sidecar
+            guard1 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res1 = guard1.run(once=True)
+            self.assertEqual(res1["status"], STATUS_OK)
+            self.assertEqual(res1["final_mode"], "paused")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "paused"
+            )
+            self.assertTrue(os.path.isfile(baseline_path))
+            saved = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+            self.assertEqual(saved["path"], str(ctrl_file))
+            self.assertEqual(saved["baseline_value"], "2000000")
+
+            # Invocation 2: 60% (hysteresis band) -> stay paused, keep sidecar intact
+            os.chmod(cap_file, 0o644)
+            cap_file.write_text("60\n", encoding="utf-8")
+            os.chmod(cap_file, 0o444)
+            guard2 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res2 = guard2.run(once=True)
+            self.assertEqual(res2["status"], STATUS_OK)
+            self.assertEqual(res2["final_mode"], "paused")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertTrue(os.path.isfile(baseline_path))
+
+            # Invocation 3: 38% (<= 40%) -> resume charging to 2000000 and clear sidecar
+            os.chmod(cap_file, 0o644)
+            cap_file.write_text("38\n", encoding="utf-8")
+            os.chmod(cap_file, 0o444)
+            guard3 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res3 = guard3.run(once=True)
+            self.assertEqual(res3["status"], STATUS_OK)
+            self.assertEqual(res3["final_mode"], "charging")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "2000000")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "charging"
+            )
+            self.assertFalse(os.path.exists(baseline_path))
+
+    def test_zero_constant_charge_current_max_missing_or_corrupt_sidecar_standby(
+        self,
+    ) -> None:
+        scenarios = [
+            ("missing", None),
+            ("corrupt_json", "{not-valid-json"),
+            ("non_dict_json", "[1, 2, 3]"),
+            ("zero_baseline", json.dumps({"path": "__CTRL__", "baseline_value": "0"})),
+            ("negative_baseline", json.dumps({"path": "__CTRL__", "baseline_value": "-100"})),
+            ("non_numeric", json.dumps({"path": "__CTRL__", "baseline_value": "fast"})),
+            (
+                "mismatched_path",
+                json.dumps({"path": "/sys/other/node", "baseline_value": "2000000"}),
+            ),
+        ]
+        for label, sidecar_content in scenarios:
+            with self.subTest(scenario=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr="constant_charge_current_max",
+                        pmic_supply="battery",
+                        pmic_value="0",
+                        pmic_mode=0o644,
+                        capacity="35",
+                    )
+                    ctrl_file = (
+                        sys_root
+                        / "class/power_supply/battery/constant_charge_current_max"
+                    )
+                    baseline_path = Path(tmp) / "pmic_baseline.json"
+                    if sidecar_content is not None:
+                        baseline_path.write_text(
+                            sidecar_content.replace("__CTRL__", str(ctrl_file)),
+                            encoding="utf-8",
+                        )
+                    guard = BatteryGuard(
+                        sys_root=str(sys_root),
+                        lock_path=os.path.join(tmp, "guard.lock"),
+                        guard_state_path=os.path.join(tmp, "guard.state"),
+                        log_path=os.path.join(tmp, "guard.jsonl"),
+                        env={ENV_OPT_IN: "1"},
+                        install_signals=False,
+                    )
+                    res = guard.run(once=True)
+                    self.assertEqual(res["status"], STATUS_STANDBY)
+                    self.assertEqual(res["reason"], STANDBY_NO_WRITABLE_PMIC)
+                    self.assertEqual(
+                        ctrl_file.read_text(encoding="utf-8").strip(), "0"
+                    )
 
 
 if __name__ == "__main__":

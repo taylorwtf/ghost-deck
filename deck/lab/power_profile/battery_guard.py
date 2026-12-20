@@ -56,6 +56,7 @@ from deck.lab.power_profile.io_utils import (
     LockBusyError,
     SingleInstanceLock,
     append_jsonl,
+    atomic_write_json,
     atomic_write_text,
     check_sysfs_available,
     is_opt_in_enabled,
@@ -76,9 +77,76 @@ PMIC_SELECTION_PRIORITY: Tuple[str, ...] = (
     "battery/constant_charge_current_max",
 )
 
+PMIC_BASELINE_FILENAME = "pmic_baseline.json"
+
+
+def _is_positive_int_str(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdigit()
+        and int(value) > 0
+    )
+
+
+def load_pmic_baseline(path: str) -> Optional[Dict[str, str]]:
+    """Load and validate a persisted PMIC baseline sidecar JSON file."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    node_path = payload.get("path")
+    baseline_value = payload.get("baseline_value")
+    if (
+        not isinstance(node_path, str)
+        or not node_path.strip()
+        or not isinstance(baseline_value, str)
+        or not baseline_value.strip()
+    ):
+        return None
+    result: Dict[str, str] = {
+        "path": node_path,
+        "baseline_value": baseline_value.strip(),
+    }
+    key = payload.get("key")
+    if isinstance(key, str) and key:
+        result["key"] = key
+    return result
+
+
+def save_pmic_baseline(
+    path: str, control: Mapping[str, Any]
+) -> Tuple[bool, Optional[str]]:
+    """Atomically persist the original PMIC control path and baseline value."""
+    payload = {
+        "key": str(control["key"]),
+        "path": str(control["path"]),
+        "baseline_value": str(control["baseline_value"]),
+        "utc": utc_iso(),
+    }
+    try:
+        atomic_write_json(path, payload)
+        return True, None
+    except (OSError, PermissionError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def clear_pmic_baseline(path: str) -> None:
+    """Remove the PMIC baseline sidecar file if present."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
 
 def select_writable_pmic_control(
     manifest: Mapping[str, Any],
+    baseline_record: Optional[Mapping[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Select the highest-priority PMIC control verified writable by Stage 1 probe."""
     pmic_controls = manifest.get("power_supply", {}).get("pmic_controls", {})
@@ -109,8 +177,21 @@ def select_writable_pmic_control(
                 "baseline_value": baseline_val if baseline_val is not None else "0",
             }
         if attr == "constant_charge_current_max":
-            # Require a positive baseline current so charging can be safely resumed
-            if baseline_val is None or not baseline_val.isdigit() or int(baseline_val) <= 0:
+            # Require a positive baseline current so charging can be safely resumed.
+            # When the live node reads "0" (e.g. paused by a prior --once run),
+            # accept it only if the sidecar holds a valid positive baseline for
+            # this exact control node path.
+            effective_baseline = baseline_val
+            if effective_baseline == "0" and isinstance(baseline_record, Mapping):
+                saved_path = baseline_record.get("path")
+                saved_val = baseline_record.get("baseline_value")
+                if (
+                    isinstance(saved_path, str)
+                    and os.path.normpath(saved_path) == os.path.normpath(node["path"])
+                    and _is_positive_int_str(saved_val)
+                ):
+                    effective_baseline = str(saved_val)
+            if not _is_positive_int_str(effective_baseline):
                 continue
             return {
                 "key": key,
@@ -118,8 +199,8 @@ def select_writable_pmic_control(
                 "attribute": attr,
                 "path": node["path"],
                 "pause_value": "0",
-                "charge_value": baseline_val,
-                "baseline_value": baseline_val,
+                "charge_value": str(effective_baseline),
+                "baseline_value": str(effective_baseline),
             }
     return None
 
@@ -184,6 +265,7 @@ class BatteryGuard:
         lock_path: str = DEFAULT_LOCK_PATH,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: str = DEFAULT_GUARD_LOG_PATH,
+        baseline_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -201,6 +283,11 @@ class BatteryGuard:
         self.lock_path = lock_path
         self.guard_state_path = guard_state_path
         self.log_path = log_path
+        if baseline_path is not None:
+            self.baseline_path = baseline_path
+        else:
+            runtime_dir = os.path.dirname(os.path.abspath(log_path))
+            self.baseline_path = os.path.join(runtime_dir, PMIC_BASELINE_FILENAME)
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
@@ -301,6 +388,38 @@ class BatteryGuard:
         control: Optional[Dict[str, Any]] = None
         last_capacity: Optional[int] = None
         pmic_mutated = False
+        restored = False
+        standby_state_written = False
+
+        def restore_pmic(*, update_guard_state: bool = True) -> Dict[str, Any]:
+            assert control is not None
+            ok, err = self.write_fn(control["path"], control["baseline_value"])
+            result_info = {
+                "ok": ok,
+                "error": err,
+                "path": control["path"],
+                "value": control["baseline_value"],
+            }
+            if ok:
+                clear_pmic_baseline(self.baseline_path)
+                if update_guard_state:
+                    write_guard_state(self.guard_state_path, "off", last_capacity)
+            else:
+                try:
+                    append_jsonl(
+                        self.log_path,
+                        {
+                            "event": "pmic_restore_error",
+                            "pmic_control": control["key"],
+                            "path": control["path"],
+                            "value": control["baseline_value"],
+                            "error": err,
+                            "utc": utc_iso(),
+                        },
+                    )
+                except OSError:
+                    pass
+            return result_info
 
         try:
             manifest = run_capability_probe(
@@ -317,7 +436,10 @@ class BatteryGuard:
                     "utc": utc_iso(),
                 }
 
-            control = select_writable_pmic_control(manifest)
+            baseline_record = load_pmic_baseline(self.baseline_path)
+            control = select_writable_pmic_control(
+                manifest, baseline_record=baseline_record
+            )
             if control is None:
                 pmic_diag = manifest.get("power_supply", {}).get("pmic_controls", {})
                 write_guard_state(self.guard_state_path, "standby", None)
@@ -356,6 +478,7 @@ class BatteryGuard:
                 cap = bat["capacity_pct"]
                 if cap is None:
                     write_guard_state(self.guard_state_path, "standby", None)
+                    standby_state_written = True
                     return {
                         "stage": "battery_guard",
                         "status": STATUS_STANDBY,
@@ -381,9 +504,34 @@ class BatteryGuard:
 
                 # Write PMIC node on first cycle or mode transition
                 if cycles == 0 or target_mode != current_mode:
+                    sidecar_written_now = False
+                    if (
+                        control["attribute"] == "constant_charge_current_max"
+                        and target_mode == "paused"
+                    ):
+                        saved_ok, saved_err = save_pmic_baseline(
+                            self.baseline_path, control
+                        )
+                        if not saved_ok:
+                            write_guard_state(self.guard_state_path, "standby", cap)
+                            standby_state_written = True
+                            return {
+                                "stage": "battery_guard",
+                                "status": STATUS_STANDBY,
+                                "reason": STANDBY_WRITE_ERROR,
+                                "utc": utc_iso(),
+                                "pmic_control": control["key"],
+                                "error": saved_err,
+                                "cycles": cycles,
+                            }
+                        sidecar_written_now = True
+
                     ok, err = self.write_fn(control["path"], target_val)
                     if not ok:
+                        if sidecar_written_now and not pmic_mutated and current_mode != "paused":
+                            clear_pmic_baseline(self.baseline_path)
                         write_guard_state(self.guard_state_path, "standby", cap)
+                        standby_state_written = True
                         return {
                             "stage": "battery_guard",
                             "status": STATUS_STANDBY,
@@ -394,6 +542,8 @@ class BatteryGuard:
                             "cycles": cycles,
                         }
                     pmic_mutated = True
+                    if target_mode == "charging":
+                        clear_pmic_baseline(self.baseline_path)
                     if cycles > 0 or target_mode != current_mode:
                         transitions.append(
                             {
@@ -441,15 +591,9 @@ class BatteryGuard:
                     self._stop_event.wait(timeout=self.interval_seconds)
 
             restored_pmic = None
-            if should_restore and control is not None and pmic_mutated:
-                ok, err = self.write_fn(control["path"], control["baseline_value"])
-                restored_pmic = {
-                    "ok": ok,
-                    "error": err,
-                    "path": control["path"],
-                    "value": control["baseline_value"],
-                }
-                write_guard_state(self.guard_state_path, "off", last_capacity)
+            if should_restore and control is not None and pmic_mutated and not restored:
+                restored_pmic = restore_pmic(update_guard_state=True)
+                restored = True
 
             return {
                 "stage": "battery_guard",
@@ -471,11 +615,26 @@ class BatteryGuard:
                 should_restore
                 and control is not None
                 and pmic_mutated
-                and self._stop_event.is_set()
+                and not restored
             ):
-                # Ensure restoration on unexpected exception during signal handling
-                self.write_fn(control["path"], control["baseline_value"])
-                write_guard_state(self.guard_state_path, "off", last_capacity)
+                try:
+                    restore_pmic(update_guard_state=not standby_state_written)
+                except Exception as exc:
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "pmic_restore_error",
+                                "pmic_control": control["key"],
+                                "path": control["path"],
+                                "value": control["baseline_value"],
+                                "error": f"{type(exc).__name__}: {exc}",
+                                "utc": utc_iso(),
+                            },
+                        )
+                    except OSError:
+                        pass
+                restored = True
             self._unregister_signals()
             lock.release()
 
@@ -539,6 +698,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_GUARD_LOG_PATH,
         help=f"JSONL log path (default: {DEFAULT_GUARD_LOG_PATH}).",
     )
+    parser.add_argument(
+        "--baseline-path",
+        default=None,
+        help=(
+            "Optional JSON sidecar path for persisting PMIC baseline current "
+            f"(default: <log-dir>/{PMIC_BASELINE_FILENAME})."
+        ),
+    )
     return parser
 
 
@@ -553,6 +720,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock_path=args.lock_path,
         guard_state_path=args.guard_state_path,
         log_path=args.log_path,
+        baseline_path=args.baseline_path,
     )
     result = guard.run(
         once=args.once,
