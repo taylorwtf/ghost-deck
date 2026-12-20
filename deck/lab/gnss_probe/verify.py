@@ -43,36 +43,17 @@ from deck.lab.gnss_probe import (
     STATE_STANDBY_NO_USB_SERIAL,
 )
 from deck.lab.gnss_probe.io_utils import is_lock_held
+from deck.lab.runtime import (
+    load_json_opt,
+    load_jsonl as _runtime_load_jsonl,
+)
 
 MIN_CONSECUTIVE_3D_FIXES = 10
 MIN_SATS_3D = 4
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
-    records: List[Dict[str, Any]] = []
-    if not path.is_file():
-        return records
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            records.append(obj)
-    return records
-
-
-def load_json_opt(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.is_file():
-        return None
-    try:
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        return obj if isinstance(obj, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+    return _runtime_load_jsonl(path, skip_invalid=True)
 
 
 def is_valid_3d_fix(rec: Dict[str, Any]) -> bool:

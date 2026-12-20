@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import calendar
 import errno
-import fcntl
 import json
 import os
 import shutil
-import time
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
@@ -20,11 +19,27 @@ from . import (
     ENV_OPT_IN,
 )
 
-
-def utc_iso(ts: Optional[float] = None) -> str:
-    """Return an ISO-8601 UTC timestamp string."""
-    when = time.time() if ts is None else ts
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+try:
+    from deck.lab.runtime import (
+        acquire_exclusive_lock,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        measure_self_rss_mb,
+        release_exclusive_lock,
+        utc_iso,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        acquire_exclusive_lock,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        measure_self_rss_mb,
+        release_exclusive_lock,
+        utc_iso,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 
 
 def parse_utc_iso(value: Optional[str]) -> Optional[float]:
@@ -73,81 +88,17 @@ def rtc_tuple_to_epoch(
 
 def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True iff ``DECK_LAB_CHRONOMETER=1`` is explicitly set."""
-    source = os.environ if env is None else env
-    return str(source.get(ENV_OPT_IN, "")).strip() == "1"
+    return _runtime_is_opt_in_enabled(ENV_OPT_IN, env=env)
 
 
 def is_apply_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True iff ``DECK_LAB_CHRONOMETER_APPLY=1`` is explicitly set."""
-    source = os.environ if env is None else env
-    return str(source.get(ENV_APPLY, "")).strip() == "1"
-
-
-def acquire_exclusive_lock(lockfile_path: Union[str, Path]) -> Optional[int]:
-    """Acquire a non-blocking exclusive ``flock`` on ``lockfile_path``.
-
-    Refuses symlinks via ``O_NOFOLLOW``. Returns open fd on success, or ``None``
-    on contention or unsafe path.
-    """
-    path_str = str(lockfile_path)
-    parent = os.path.dirname(os.path.abspath(path_str))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    if os.path.islink(path_str):
-        return None
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(path_str, flags, 0o600)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    try:
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-    except OSError:
-        pass
-    return fd
-
-
-def release_exclusive_lock(fd: Optional[int]) -> None:
-    """Release and close an exclusive lock file descriptor."""
-    if fd is None:
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+    return _runtime_is_opt_in_enabled(ENV_APPLY, env=env)
 
 
 def write_json_atomic(path: Union[str, Path], payload: Dict[str, Any]) -> None:
-    """Atomically write JSON to ``path`` using a PID-scoped temp file + ``os.replace``."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.parent / f".{target.name}.tmp.{os.getpid()}"
-    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(str(tmp_path), str(target))
-    except Exception:
-        try:
-            os.unlink(str(tmp_path))
-        except OSError:
-            pass
-        raise
+    """Atomically write JSON to ``path`` via sibling temp file + ``os.fsync`` + ``os.replace``."""
+    _runtime_write_json_atomic(path, payload, mode=0o644)
 
 
 def copy_truncate_rotate(
@@ -230,16 +181,17 @@ def errno_name(code: Optional[int]) -> Optional[str]:
     return errno.errorcode.get(code, f"ERRNO_{code}")
 
 
-def measure_self_rss_mb(proc_root: str = "/proc") -> Optional[float]:
-    """Return current process VmRSS in MiB, or None if unreadable."""
-    status_path = Path(proc_root) / str(os.getpid()) / "status"
-    try:
-        text = status_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    for line in text.splitlines():
-        if line.startswith("VmRSS:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                return round(int(parts[1]) / 1024.0, 2)
-    return None
+__all__ = [
+    "acquire_exclusive_lock",
+    "append_jsonl_bounded",
+    "copy_truncate_rotate",
+    "errno_name",
+    "is_apply_enabled",
+    "is_opt_in_enabled",
+    "measure_self_rss_mb",
+    "parse_utc_iso",
+    "release_exclusive_lock",
+    "rtc_tuple_to_epoch",
+    "utc_iso",
+    "write_json_atomic",
+]

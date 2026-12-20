@@ -23,8 +23,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import errno
-import fcntl
 import json
 import os
 import shlex
@@ -41,12 +39,24 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
-    from deck.lab.runtime import lab_runtime_path
+    from deck.lab.runtime import (
+        acquire_exclusive_lock,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lab_runtime_path,
+        release_exclusive_lock,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
-    from runtime import lab_runtime_path  # type: ignore
+    from runtime import (  # type: ignore
+        acquire_exclusive_lock,
+        is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lab_runtime_path,
+        release_exclusive_lock,
+        write_json_atomic as _runtime_write_json_atomic,
+    )
 
 # Default paths and constants matching the TB-X704V Ghost Deck layout.
 ENV_OPT_IN = "DECK_LAB_STANDALONE_DIAG"
@@ -194,68 +204,14 @@ def write_report(report: Dict[str, object], report_path: Optional[str]) -> None:
     if not report_path:
         return
     try:
-        parent = os.path.dirname(os.path.abspath(report_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{report_path}.tmp.{os.getpid()}"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp_path, report_path)
+        _runtime_write_json_atomic(report_path, report)
     except OSError:
         # Best-effort persistence; report is always returned/printed to stdout.
         pass
 
 
 def is_opt_in_enabled(env: Optional[Dict[str, str]] = None) -> bool:
-    source = os.environ if env is None else env
-    return source.get(ENV_OPT_IN, "").strip() == "1"
-
-
-def acquire_exclusive_lock(lockfile_path: str) -> Optional[int]:
-    """Acquire a non-blocking exclusive flock on ``lockfile_path``.
-
-    Returns the open file descriptor on success, or ``None`` if contended or
-    if the path is an unsafe symlink.
-    """
-    parent = os.path.dirname(os.path.abspath(lockfile_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    if os.path.islink(lockfile_path):
-        return None
-    flags = os.O_CREAT | os.O_RDWR
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(lockfile_path, flags, 0o600)
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        os.close(fd)
-        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
-            return None
-        return None
-    try:
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-    except OSError:
-        pass
-    return fd
-
-
-def release_exclusive_lock(fd: Optional[int]) -> None:
-    if fd is None:
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+    return _runtime_is_opt_in_enabled(ENV_OPT_IN, env=env)
 
 
 def find_diag_conflicts(

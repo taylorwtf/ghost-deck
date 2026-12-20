@@ -48,6 +48,7 @@ try:
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
+        write_json_atomic as _runtime_write_json_atomic,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
@@ -58,6 +59,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
+        write_json_atomic as _runtime_write_json_atomic,
     )
 
 LAB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -980,16 +982,14 @@ class MotionDetector:
 
 
 def atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
-    """Atomically write JSON payload via sibling temp file + os.replace."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{path}.tmp.{os.getpid()}"
-    data = json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(data)
-        fh.flush()
-    os.replace(tmp_path, path)
+    """Atomically write JSON payload via sibling temp file + os.fsync + os.replace."""
+    _runtime_write_json_atomic(
+        path,
+        payload,
+        indent=None,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 # ---------------------------------------------------------------------------
