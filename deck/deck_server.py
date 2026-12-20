@@ -2364,11 +2364,12 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
-        q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
-            vals = q.get(qk)
-            if vals and verify_auth_token(vals[0].strip()):
-                return vals[0].strip()
+        if allow_query_token:
+            q = parse_qs(urlparse(self.path).query)
+            for qk in ("deck_token", "token"):
+                vals = q.get(qk)
+                if vals and verify_auth_token(vals[0].strip()):
+                    return vals[0].strip()
         return None
 
     def _require_auth(self, allow_query_token=False):
