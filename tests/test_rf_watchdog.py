@@ -416,6 +416,347 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 2)
         self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 2)
 
+    def test_lte_watchlist_reappearance_alert_ha_push_and_cooldown(self):
+        t0 = 1_700_000_000.0
+        watched_key = "c:202"
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", (watched_key, t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 202, "tac": 100, "earfcn": 1950, "t": t0 - 10}]}, f)
+
+        pushes = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushes.append((entity, state, attrs))
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cells": {"202:100": t0 - 5000},
+            # 45m offline gap: (t0 - 10) - (t0 - 2710) == 2700s (45m)
+            "watch_state": {
+                watched_key: {"last": t0 - 2710},
+            },
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["sev"], "HIGH")
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:c:202")
+        self.assertEqual(wl_alerts[0]["data"], "c:202 back after 45m offline")
+        self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t0 - 10, places=3)
+
+        wl_pushes = [p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_pushes), 1)
+        _, _, attrs = wl_pushes[0]
+        self.assertEqual(attrs["sev"], "HIGH")
+        self.assertEqual(attrs["key"], "WATCH:c:202")
+        self.assertEqual(attrs["data"], "c:202 back after 45m offline")
+
+        wl_events = self._fetch_events("WATCHLIST_SEEN")
+        self.assertEqual(len(wl_events), 1)
+        self.assertEqual(wl_events[0][1], "watch")
+        self.assertEqual(wl_events[0][2], "WATCHLIST_SEEN")
+        self.assertEqual(wl_events[0][3], watched_key)
+
+        # Unchanged cycle must not mark baseline dirty.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+        # Within 900s cooldown, another reappearance updates watch_state but suppresses alert/event/push.
+        t1 = t0 + 60.0
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 202, "tac": 100, "earfcn": 1950, "t": t1 - 5}]}, f)
+        base["watch_state"][watched_key] = {"last": (t1 - 5) - 2760}
+
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t1 - 5, places=3)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]), 1)
+        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 1)
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
+
+        # After 900s cooldown expires, a new reappearance fires alert, event, and HA push.
+        t2 = t0 + 901.0
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 202, "tac": 100, "earfcn": 1950, "t": t2 - 5}]}, f)
+        base["watch_state"][watched_key] = {"last": (t2 - 5) - 2820}
+
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        wl_alerts_after = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts_after), 2)
+        self.assertEqual(wl_alerts_after[-1]["data"], "c:202 back after 47m offline")
+        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 2)
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 2)
+
+    def test_lte_watchlist_duplicate_pci_timestamps_placeholder_and_unwatch_cleanup(self):
+        t0 = 1_700_000_000.0
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:202", t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:?", t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:999", t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        # Multiple entries for PCI 202 with invalid and older timestamps alongside the newest valid timestamp,
+        # plus placeholder "?" and null PCI entries.
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "cells": [
+                    {"pci": 202, "tac": 100, "earfcn": 1950, "t": t0 - 120},
+                    {"pci": 202, "tac": 100, "earfcn": 1950, "t": "not-a-number"},
+                    {"pci": 202, "tac": 100, "earfcn": 1950, "t": None},
+                    {"pci": 202, "tac": 100, "earfcn": 1950, "t": True},
+                    {"pci": 202, "tac": 100, "earfcn": 1950},
+                    {"pci": 202, "tac": 100, "earfcn": 5230, "t": t0 - 15},
+                    {"pci": "?", "tac": 100, "earfcn": 1950, "t": t0 - 5},
+                    {"pci": None, "tac": 100, "earfcn": 1950, "t": t0 - 5},
+                    "not-a-dict",
+                ]
+            }, f)
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cells": {"202:100": t0 - 5000, "?:100": t0 - 5000},
+            "watch_state": {
+                "c:202": {"last": t0 - 2715},
+                "c:999": {"last": t0 - 4000},
+                "c:stale": {"last": t0 - 6000},
+            },
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        # Newest valid numeric "t" (t0 - 15) must win for PCI 202.
+        self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 15, places=3)
+        # Placeholder c:? must be ignored and never added to watch_state or alerted.
+        self.assertNotIn("c:?", base["watch_state"])
+        # Still-watched c:999 must be retained even when absent from lte_state.json.
+        self.assertIn("c:999", base["watch_state"])
+        # Unwatched c:stale must be removed.
+        self.assertNotIn("c:stale", base["watch_state"])
+
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:c:202")
+        self.assertEqual(wl_alerts[0]["data"], "c:202 back after 45m offline")
+
+        # Unwatching c:202 must remove it from base["watch_state"] and mark baseline dirty.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM watch WHERE key = ?", ("c:202",))
+        conn.commit()
+        conn.close()
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertNotIn("c:202", base["watch_state"])
+        self.assertIn("c:999", base["watch_state"])
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertNotIn("c:202", persisted["watch_state"])
+
+    def test_normalize_base_repairs_malformed_watch_state(self):
+        # Non-dict watch_state is reset to {} and marked dirty.
+        for bad_ws in (None, "corrupt", ["c:202"], 123):
+            base, dirty = rf_watchdog.normalize_base(
+                {"bssids": {}, "ssid_bss": {}, "watch_state": bad_ws}
+            )
+            self.assertTrue(dirty)
+            self.assertEqual(base["watch_state"], {})
+
+        # Malformed per-key entries are pruned while valid entries are preserved.
+        corrupt_doc = {
+            "bssids": {},
+            "ssid_bss": {},
+            "watch_state": {
+                "c:202": {"last": 1_700_000_000.0},
+                "w:aa:bb:cc:dd:ee:01": {"last": 1_700_000_010},
+                "w:bad:none": None,
+                "c:bad:str": "not-a-dict",
+                "c:bad:empty": {},
+                "c:bad:non_numeric": {"last": "12345"},
+                "c:bad:bool": {"last": True},
+                "": {"last": 1_700_000_000.0},
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(corrupt_doc, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        self.assertEqual(
+            base["watch_state"],
+            {
+                "c:202": {"last": 1_700_000_000.0},
+                "w:aa:bb:cc:dd:ee:01": {"last": 1_700_000_010},
+            },
+        )
+
+        # Persisting and reloading the repaired baseline reports dirty=False.
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        _, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+
+    def test_watchlist_malformed_watch_state_logs_stderr_and_continues(self):
+        import io
+
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "Net1", 1, 2412, -55, "WPA2", "V", t0 - 5000, t0 - 10),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:01", t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:202", t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 202, "tac": 100, "earfcn": 1950, "t": t0 - 10}]}, f)
+
+        # Pass malformed watch_state directly to run_cycle() (bypassing load_base) to verify runtime isolation.
+        base = {
+            "bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Net1", "first": t0 - 5000}},
+            "ssid_bss": {"Net1": {"aa:bb:cc:dd:ee:01": 2412}},
+            "cells": {"202:100": t0 - 5000},
+            "watch_state": {
+                "w:aa:bb:cc:dd:ee:01": None,
+                "c:202": {"last": t0 - 2710},
+                "w:stale:key": {"last": t0 - 5000},
+            },
+        }
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("sys.stderr", stderr_buf):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertIn("w:aa:bb:cc:dd:ee:01", stderr_buf.getvalue())
+        # Remaining watched key c:202 still fires WATCHLIST_SEEN.
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:c:202")
+        # Stale key cleanup still ran and corrupt entry was repaired with current last_seen.
+        self.assertNotIn("w:stale:key", base["watch_state"])
+        self.assertEqual(base["watch_state"]["w:aa:bb:cc:dd:ee:01"], {"last": t0 - 10})
+        self.assertEqual(base["watch_state"]["c:202"], {"last": t0 - 10})
+
+        # Non-dict watch_state at runtime also logs to stderr and resets cleanly.
+        base_bad_ws = {
+            "bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Net1", "first": t0 - 5000}},
+            "ssid_bss": {"Net1": {"aa:bb:cc:dd:ee:01": 2412}},
+            "cells": {"202:100": t0 - 5000},
+            "watch_state": "corrupt-not-a-dict",
+        }
+        stderr_buf2 = io.StringIO()
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("sys.stderr", stderr_buf2):
+            base_bad_ws, _, wrote2 = rf_watchdog.run_cycle(base_bad_ws, [], dirty=False)
+
+        self.assertTrue(wrote2)
+        self.assertIn("watch_state", stderr_buf2.getvalue())
+        self.assertIsInstance(base_bad_ws["watch_state"], dict)
+        self.assertEqual(base_bad_ws["watch_state"]["c:202"], {"last": t0 - 10})
+
+    def test_watchlist_sqlite_operational_error_propagates_and_logs_in_main(self):
+        import io
+
+        t0 = 1_700_000_000.0
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:202", t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 202, "tac": 100, "earfcn": 1950, "t": t0 - 10}]}, f)
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cells": {"202:100": t0 - 5000},
+            "watch_state": {"c:202": {"last": t0 - 2710}},
+        }
+
+        orig_connect = sqlite3.connect
+
+        def make_failing_conn(fail_predicate, closed_counter):
+            class FailingWatchConn:
+                def __init__(self, real_conn):
+                    self._conn = real_conn
+
+                def execute(self, sql, params=()):
+                    if fail_predicate(sql, params):
+                        raise sqlite3.OperationalError("database is locked")
+                    return self._conn.execute(sql, params)
+
+                def commit(self):
+                    return self._conn.commit()
+
+                def close(self):
+                    closed_counter["count"] += 1
+                    return self._conn.close()
+
+            return lambda *a, **kw: FailingWatchConn(orig_connect(*a, **kw))
+
+        # 1. OperationalError on SELECT key FROM watch propagates and closes connection.
+        closed_select = {"count": 0}
+        with mock.patch(
+            "rf_watchdog.sqlite3.connect",
+            side_effect=make_failing_conn(lambda sql, params: "FROM watch" in sql, closed_select),
+        ), mock.patch("rf_watchdog.time.time", return_value=t0):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(dict(base), [], dirty=False)
+        self.assertEqual(closed_select["count"], 1)
+
+        # 2. OperationalError on INSERT INTO events for WATCHLIST_SEEN propagates and closes connection.
+        closed_insert = {"count": 0}
+        with mock.patch(
+            "rf_watchdog.sqlite3.connect",
+            side_effect=make_failing_conn(lambda sql, params: "WATCHLIST_SEEN" in params, closed_insert),
+        ), mock.patch("rf_watchdog.time.time", return_value=t0):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(dict(base), [], dirty=False)
+        self.assertEqual(closed_insert["count"], 1)
+
+        # 3. End-to-end through main(): OperationalError in watchlist SELECT logs to sys.stderr.
+        rf_watchdog.ALERT_T.clear()
+
+        class StopLoop(Exception):
+            pass
+
+        stderr_buf = io.StringIO()
+        closed_main = {"count": 0}
+        with mock.patch("rf_watchdog.load_base", return_value=(dict(base), False)), \
+             mock.patch(
+                 "rf_watchdog.sqlite3.connect",
+                 side_effect=make_failing_conn(lambda sql, params: "FROM watch" in sql, closed_main),
+             ), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=StopLoop()), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(StopLoop):
+                rf_watchdog.main()
+
+        self.assertEqual(closed_main["count"], 1)
+        self.assertIn("database is locked", stderr_buf.getvalue())
+
     def test_skips_watchdog_json_writes_on_unchanged_cycles_while_updating_state(self):
         now_ts = time.time()
         self._insert_wifi([

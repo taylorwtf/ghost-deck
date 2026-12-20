@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, sys, threading, time, urllib.request
+import json, math, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -151,6 +151,14 @@ def ha_push(entity, state, attrs):
         return False
 
 
+def _is_valid_ts(val):
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
+
+
 def normalize_base(base):
     """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
     dirty = False
@@ -181,6 +189,21 @@ def normalize_base(base):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+    if "watch_state" in base:
+        watch_state = base.get("watch_state")
+        if not isinstance(watch_state, dict):
+            base["watch_state"] = {}
+            dirty = True
+        else:
+            for key, entry in list(watch_state.items()):
+                if (
+                    not isinstance(key, str)
+                    or not key
+                    or not isinstance(entry, dict)
+                    or not _is_valid_ts(entry.get("last"))
+                ):
+                    del watch_state[key]
+                    dirty = True
     return base, dirty
 
 
@@ -219,36 +242,94 @@ def run_cycle(base, alerts, dirty=False):
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        cells = st.get("cells")
+        if not isinstance(cells, list):
+            cells = []
+        lte_last = {}
+        for c in cells:
+            if not isinstance(c, dict):
+                continue
+            pci = c.get("pci")
+            if pci is None or isinstance(pci, bool):
+                continue
+            pci_key = str(pci)
+            if not pci_key or pci_key == "?":
+                continue
+            cell_t = c.get("t")
+            if not _is_valid_ts(cell_t):
+                continue
+            prev_t = lte_last.get(pci_key)
+            if prev_t is None or cell_t > prev_t:
+                lte_last[pci_key] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
-        try:
-            wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
+        wk = set(
+            r[0] for r in db.execute("SELECT key FROM watch")
+            if isinstance(r[0], str) and r[0].startswith(("w:", "c:"))
+        )
+        if "watch_state" in base and not isinstance(base["watch_state"], dict):
+            print(
+                f"[rf_watchdog] invalid watch_state type ({type(base['watch_state']).__name__}); resetting",
+                file=sys.stderr,
+                flush=True,
+            )
+            wl = {}
+            base["watch_state"] = wl
+            dirty = True
+        else:
             wl = base.get("watch_state")
-            if not isinstance(wl, dict):
+            if wl is None:
                 wl = {}
-            for k in wk:
-                last_seen = wifi_last.get(k[2:])
-                if last_seen is None:
-                    continue
-                prev = wl.get(k, {}).get("last", 0)
-                if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "key": "WATCH:" + k,
-                          "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", k):
-                        alerts.append(_d)
-                        db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                   (ts, "watch", "WATCHLIST_SEEN", k))
-                new_entry = {"last": last_seen}
-                if wl.get(k) != new_entry:
-                    wl[k] = new_entry
+        for k in sorted(wk):
+            prev = 0
+            if k in wl:
+                entry = wl[k]
+                if isinstance(entry, dict) and _is_valid_ts(entry.get("last")):
+                    prev = entry["last"]
+                else:
+                    print(
+                        f"[rf_watchdog] ignoring malformed watch_state entry for {k}: {entry!r}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    del wl[k]
                     base["watch_state"] = wl
                     dirty = True
-            for k in list(wl):
-                if k not in wk:
-                    del wl[k]
-                    dirty = True
-        except Exception:
-            pass
+            if k.startswith("w:"):
+                last_seen = wifi_last.get(k[2:])
+            elif k.startswith("c:"):
+                pci_key = k[2:]
+                if not pci_key or pci_key == "?":
+                    continue
+                last_seen = lte_last.get(pci_key)
+            else:
+                continue
+            if last_seen is None:
+                continue
+            if not _is_valid_ts(last_seen):
+                print(
+                    f"[rf_watchdog] ignoring non-numeric last_seen for {k}: {last_seen!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
+                _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
+                      "key": "WATCH:" + k,
+                      "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
+                if fresh("WATCHLIST_SEEN", k):
+                    alerts.append(_d)
+                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                               (ts, "watch", "WATCHLIST_SEEN", k))
+            new_entry = {"last": last_seen}
+            if wl.get(k) != new_entry:
+                wl[k] = new_entry
+                base["watch_state"] = wl
+                dirty = True
+        for k in list(wl):
+            if k not in wk:
+                del wl[k]
+                base["watch_state"] = wl
+                dirty = True
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
@@ -294,9 +375,10 @@ def run_cycle(base, alerts, dirty=False):
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
-        cells = st.get("cells") or []
         if cells:
             for c in cells:
+                if not isinstance(c, dict):
+                    continue
                 pci = c.get("pci")
                 if pci is None:
                     continue
