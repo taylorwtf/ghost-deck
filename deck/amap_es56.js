@@ -201,7 +201,7 @@ const ICON = {
   undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
 };
 const STYLE = `
-.amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
+.amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
  font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -243,9 +243,9 @@ const STYLE = `
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
-.amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+.amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
-.amap svg.map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 .amap .grid path{stroke:${P.line2};stroke-width:1;fill:none;opacity:.42}
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}

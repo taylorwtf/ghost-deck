@@ -459,23 +459,41 @@ function makeEnv(metaToken, fetchImpl) {
     headers: [["X-Pair", "pair-val"], ["Content-Type", "application/json"]],
   });
   await env1.sandbox.window.fetch("/ham/api/config", { headers: { "X-Plain": "plain-val" } });
+  await env1.sandbox.window.fetch("/ham/api/omit", { credentials: "omit" });
+  await env1.sandbox.window.fetch("/ham/api/include", { credentials: "include" });
+  const extInit = { method: "GET" };
+  await env1.sandbox.window.fetch("https://example.com/external", extInit);
+  await env1.sandbox.window.fetch("https://example.com/no-init");
 
-  // calls1[0] is apartment-map.js, calls1[1..3] are our fetches
+  // calls1[0] is apartment-map.js, calls1[1..5] are deck fetches, calls1[6..7] are non-deck fetches
+  assert.strictEqual(calls1[0].init.credentials, "same-origin", "Initial apartment-map.js fetch must default credentials to same-origin");
+
   const hHeaders = calls1[1].init.headers;
+  assert.strictEqual(calls1[1].init.credentials, "same-origin", "Deck fetch must default credentials to same-origin");
   assert.strictEqual(hHeaders["x-custom"] || hHeaders["X-Custom"], "yes", "Headers instance value must be preserved");
   assert.strictEqual(hHeaders["Authorization"], "Bearer tok-valid-123");
   assert.strictEqual(hHeaders["X-Deck-Token"], "tok-valid-123");
 
   const hArray = calls1[2].init.headers;
+  assert.strictEqual(calls1[2].init.credentials, "same-origin", "Deck POST fetch must default credentials to same-origin");
   assert.strictEqual(hArray["X-Pair"], "pair-val", "Array pair header must be preserved");
   assert.strictEqual(hArray["Content-Type"], "application/json");
   assert.strictEqual(hArray["Authorization"], "Bearer tok-valid-123");
   assert.strictEqual(hArray["X-Deck-Token"], "tok-valid-123");
 
   const hObj = calls1[3].init.headers;
+  assert.strictEqual(calls1[3].init.credentials, "same-origin", "Deck config fetch must default credentials to same-origin");
   assert.strictEqual(hObj["X-Plain"], "plain-val", "Plain object header must be preserved");
   assert.strictEqual(hObj["Authorization"], "Bearer tok-valid-123");
   assert.strictEqual(hObj["X-Deck-Token"], "tok-valid-123");
+
+  assert.strictEqual(calls1[4].init.credentials, "omit", "Explicit credentials:'omit' must be preserved on deck URLs");
+  assert.strictEqual(calls1[5].init.credentials, "include", "Explicit credentials:'include' must be preserved on deck URLs");
+
+  assert.strictEqual(calls1[6].init, extInit, "Non-deck URL init object must be passed through untouched");
+  assert.strictEqual(calls1[6].init.credentials, undefined, "Non-deck URL must not receive injected credentials");
+  assert.strictEqual(calls1[6].init.headers, undefined, "Non-deck URL must not receive injected auth headers");
+  assert.strictEqual(calls1[7].init, undefined, "Non-deck URL without init must stay undefined");
 
   // 2. Without initial token: fetch wrapper is still installed, 401 opens auth prompt,
   //    mistyped token is rejected inline without reload, valid token validates + sets cookie + reloads.
@@ -491,6 +509,9 @@ function makeEnv(metaToken, fetchImpl) {
   };
   const env2 = makeEnv("", baseFetch2);
   assert.notStrictEqual(env2.sandbox.window.fetch, baseFetch2, "window.fetch must be wrapped even when no token is present");
+  assert.strictEqual(origCalls2[0].init.credentials, "same-origin", "Cookie-only apartment-map.js fetch must send same-origin credentials");
+  await env2.sandbox.window.fetch("/ham/api/states");
+  assert.strictEqual(origCalls2[1].init.credentials, "same-origin", "Cookie-only deck fetch without init must send same-origin credentials");
 
   await new Promise((r) => setImmediate(r));
   assert(env2.elements["deckAuthOverlay"], "401 response must open deckAuthOverlay");
