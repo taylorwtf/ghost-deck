@@ -151,13 +151,33 @@ def ha_push(entity, state, attrs):
         return False
 
 
+def _evil_twin_channels_overlap(mhz, m2):
+    if (
+        mhz is None
+        or m2 is None
+        or isinstance(mhz, bool)
+        or isinstance(m2, bool)
+        or not isinstance(mhz, (int, float))
+        or not isinstance(m2, (int, float))
+        or mhz <= 0
+        or m2 <= 0
+    ):
+        return False
+    if 2400 <= mhz <= 2500 and 2400 <= m2 <= 2500:
+        return abs(m2 - mhz) < 20
+    return m2 == mhz
+
+
 def normalize_base(base):
     """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
     dirty = False
     if not isinstance(base, dict):
-        return {"bssids": {}, "ssid_bss": {}}, True
+        return {"bssids": {}, "ssid_bss": {}, "evil_twin_alerted": {}}, True
     if not isinstance(base.get("bssids"), dict):
         base["bssids"] = {}
+        dirty = True
+    if not isinstance(base.get("evil_twin_alerted"), dict):
+        base["evil_twin_alerted"] = {}
         dirty = True
     ssid_bss = base.get("ssid_bss")
     if not isinstance(ssid_bss, dict):
@@ -186,7 +206,7 @@ def normalize_base(base):
 
 def load_base(path=None):
     target = BASE if path is None else path
-    base = {"bssids": {}, "ssid_bss": {}}
+    base = {"bssids": {}, "ssid_bss": {}, "evil_twin_alerted": {}}
     loaded = False
     try:
         with open(target) as f:
@@ -201,7 +221,7 @@ def load_base(path=None):
 def run_cycle(base, alerts, dirty=False):
     if os.path.exists(WD_RESET):
         os.unlink(WD_RESET)
-        base = {"bssids": {}, "ssid_bss": {}}
+        base = {"bssids": {}, "ssid_bss": {}, "evil_twin_alerted": {}}
         alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         dirty = True
     try:
@@ -268,21 +288,27 @@ def run_cycle(base, alerts, dirty=False):
                     base["ssid_bss"][ssid] = ssid_map
                     dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
+                    evil_alerted = base.get("evil_twin_alerted")
+                    if not isinstance(evil_alerted, dict):
+                        evil_alerted = {}
                     for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                        if b2 == bssid or not _evil_twin_channels_overlap(mhz, m2):
                             continue
                         b2_last = wifi_last.get(b2)
                         if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in alerts):
+                        if key not in evil_alerted and not any(a.get("key") == key for a in alerts):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key):
                                 alerts.append(_d)
                                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                            (ts, "watchdog", "EVIL_TWIN", _d["data"]))
+                                evil_alerted[key] = ts
+                                base["evil_twin_alerted"] = evil_alerted
+                                dirty = True
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     dirty = True

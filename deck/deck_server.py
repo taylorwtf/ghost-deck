@@ -2206,7 +2206,7 @@ def field_bundle():
                     prev_fp[k] = fp
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
-                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
+                "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') order by ts", (t0,)):
             mhz = None
             if data:
                 m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)

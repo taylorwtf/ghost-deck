@@ -305,6 +305,32 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertNotIn("L:99:99999", by_key)
         self.assertNotIn("L:98:bad", by_key)
 
+    def test_field_bundle_includes_evil_twin_events(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        b1 = "aa:00:00:00:00:01"
+        b2 = "aa:00:00:00:00:02"
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (b1, "CafeWiFi", 1, 2412, -45, "WPA2", "Test", now - 600, now),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            (b2, "CafeWiFi", 1, 2412, -48, "WPA2", "Test", now - 600, now),
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?)",
+            (now - 60, "EVIL_TWIN", f"CafeWiFi: {b2}@2412 vs {b1}@2412"),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        evil_evts = [e for e in bundle["evts"] if e.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_evts), 1)
+        self.assertAlmostEqual(evil_evts[0]["mhz"], 2412.0, places=1)
+        self.assertAlmostEqual(evil_evts[0]["t"], now - 60, places=1)
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""

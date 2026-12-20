@@ -188,7 +188,7 @@ class TestRfWatchdog(unittest.TestCase):
         now_ts = time.time()
         self._insert_wifi([
             ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
-            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),  # |2437-2412| == 25 -> EVIL_TWIN
+            ("aa:00:00:00:00:02", "CafeWiFi", 1, 2412, -48, "WPA2", "V", now_ts, now_ts),  # same 2.4 GHz channel -> EVIL_TWIN
             ("bb:00:00:00:00:01", "FarWiFi", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
             ("bb:00:00:00:00:02", "FarWiFi", 11, 2462, -48, "WPA2", "V", now_ts, now_ts),  # |2462-2412| == 50 -> no alert
             ("cc:00:00:00:00:01", "<hidden>", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
@@ -197,14 +197,16 @@ class TestRfWatchdog(unittest.TestCase):
 
         expected_key = "EVIL_TWIN:CafeWiFi:aa:00:00:00:00:01:aa:00:00:00:00:02"
         base = {"bssids": {}, "ssid_bss": {}}
-        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
 
         evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
         self.assertEqual(evil_alerts[0]["sev"], "HIGH")
         self.assertEqual(evil_alerts[0]["key"], expected_key)
-        self.assertIn("aa:00:00:00:00:02@2437 vs aa:00:00:00:00:01@2412", evil_alerts[0]["data"])
+        self.assertIn("aa:00:00:00:00:02@2412 vs aa:00:00:00:00:01@2412", evil_alerts[0]["data"])
         self.assertNotIn("<hidden>", base["ssid_bss"])
+        self.assertIn(expected_key, base["evil_twin_alerted"])
 
         # Emitted EVIL_TWIN alert must be persisted to SQLite events.
         evil_events = self._fetch_events("EVIL_TWIN")
@@ -213,32 +215,124 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(evil_events[0][2], "EVIL_TWIN")
         self.assertEqual(evil_events[0][3], evil_alerts[0]["data"])
 
-        # Cycle 2 evaluates the reversed BSSID pair (01 vs 02) and must not emit a duplicate.
-        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        # Cycle 2 evaluates the reversed BSSID pair (01 vs 02) and must not emit a duplicate or mark dirty.
+        base, alerts, wrote_c2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote_c2)
         evil_alerts_c2 = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts_c2), 1)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
 
-        # Even if alerts list is cleared within the cooldown window, fresh() must suppress the reversed pair.
-        base, alerts_after_clear, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        # Even if alerts list is cleared, persisted evil_twin_alerted suppresses re-alerting.
+        base, alerts_after_clear, wrote_c3 = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote_c3)
         self.assertEqual([a for a in alerts_after_clear if a.get("rule") == "EVIL_TWIN"], [])
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
 
+    def test_evil_twin_channel_matching_bands_and_invalid_mhz(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            # Standard non-overlapping 2.4 GHz channel plan (1 / 6 / 11) -> no alert
+            ("10:00:00:00:00:01", "Plan24", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("10:00:00:00:00:02", "Plan24", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            ("10:00:00:00:00:03", "Plan24", 11, 2462, -50, "WPA2", "V", now_ts, now_ts),
+            # 2.4 GHz 20 MHz separation (ch 1 vs ch 5: 2412 vs 2432) -> no alert
+            ("11:00:00:00:00:01", "Edge24", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("11:00:00:00:00:02", "Edge24", 5, 2432, -50, "WPA2", "V", now_ts, now_ts),
+            # 2.4 GHz overlapping (< 20 MHz apart: ch 1 vs ch 4: 2412 vs 2427) -> alerts
+            ("12:00:00:00:00:01", "Overlap24", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("12:00:00:00:00:02", "Overlap24", 4, 2427, -50, "WPA2", "V", now_ts, now_ts),
+            # 5 GHz adjacent 20 MHz channels 36/40 (5180 vs 5200) -> no alert
+            ("20:00:00:00:00:01", "Adj5G", 36, 5180, -50, "WPA2", "V", now_ts, now_ts),
+            ("20:00:00:00:00:02", "Adj5G", 40, 5200, -50, "WPA2", "V", now_ts, now_ts),
+            # 5 GHz same channel 36 (5180 vs 5180) -> alerts
+            ("21:00:00:00:00:01", "Same5G", 36, 5180, -50, "WPA2", "V", now_ts, now_ts),
+            ("21:00:00:00:00:02", "Same5G", 36, 5180, -50, "WPA2", "V", now_ts, now_ts),
+            # 6 GHz adjacent 20 MHz channels (5955 vs 5975) -> no alert
+            ("30:00:00:00:00:01", "Adj6G", 1, 5955, -50, "WPA3", "V", now_ts, now_ts),
+            ("30:00:00:00:00:02", "Adj6G", 5, 5975, -50, "WPA3", "V", now_ts, now_ts),
+            # 6 GHz same channel (5955 vs 5955) -> alerts
+            ("31:00:00:00:00:01", "Same6G", 1, 5955, -50, "WPA3", "V", now_ts, now_ts),
+            ("31:00:00:00:00:02", "Same6G", 1, 5955, -50, "WPA3", "V", now_ts, now_ts),
+            # Zero, negative, and None MHz rows -> no alert
+            ("40:00:00:00:00:01", "ZeroMhz", 0, 0, -50, "WPA2", "V", now_ts, now_ts),
+            ("40:00:00:00:00:02", "ZeroMhz", 0, 0, -50, "WPA2", "V", now_ts, now_ts),
+            ("41:00:00:00:00:01", "NegMhz", 0, -5, -50, "WPA2", "V", now_ts, now_ts),
+            ("41:00:00:00:00:02", "NegMhz", 0, -5, -50, "WPA2", "V", now_ts, now_ts),
+            ("42:00:00:00:00:01", "NoneMhz", 0, None, -50, "WPA2", "V", now_ts, now_ts),
+            ("42:00:00:00:00:02", "NoneMhz", 0, None, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=dirty)
+
+        evil_keys = sorted(a["key"] for a in alerts if a.get("rule") == "EVIL_TWIN")
+        self.assertEqual(
+            evil_keys,
+            [
+                "EVIL_TWIN:Overlap24:12:00:00:00:00:01:12:00:00:00:00:02",
+                "EVIL_TWIN:Same5G:21:00:00:00:00:01:21:00:00:00:00:02",
+                "EVIL_TWIN:Same6G:31:00:00:00:00:01:31:00:00:00:00:02",
+            ],
+        )
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 3)
+
+    def test_evil_twin_persisted_dedup_survives_200_alert_eviction_and_clears_on_reset(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:55:00:00:00:01", "EvictNet", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
+            ("aa:55:00:00:00:02", "EvictNet", 1, 2412, -48, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        expected_key = "EVIL_TWIN:EvictNet:aa:55:00:00:00:01:aa:55:00:00:00:02"
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+        self.assertIn(expected_key, base["evil_twin_alerted"])
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # Simulate >200 subsequent alerts evicting the EVIL_TWIN entry from alerts[-200:]
+        # and >900s cooldown expiry (clearing in-memory ALERT_T).
+        for i in range(205):
+            alerts.append({"ts": rf_watchdog.now(), "sev": "INFO", "rule": "FILLER", "data": str(i), "_pushed": now_ts})
+        rf_watchdog.ALERT_T.clear()
+
+        base, alerts, wrote_after_evict = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote_after_evict)
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # Reloading persisted watchdog.json preserves evil_twin_alerted with dirty=False.
+        reloaded, reload_dirty = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(reload_dirty)
+        self.assertIn(expected_key, reloaded["evil_twin_alerted"])
+
+        # WD_RESET clears evil_twin_alerted automatically.
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+        rf_watchdog.ALERT_T.clear()
+        base_reset, alerts_reset, wrote_reset = rf_watchdog.run_cycle(reloaded, [], dirty=False)
+        self.assertTrue(wrote_reset)
+        self.assertIn(expected_key, base_reset["evil_twin_alerted"])
+        self.assertEqual(len([a for a in alerts_reset if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+
     def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
         now_ts = time.time()
-        stale_ts = now_ts - (7 * 86400)
+        stale_24h_ts = now_ts - 86400
+        stale_7d_ts = now_ts - (7 * 86400)
         self._insert_wifi([
-            # Both APs stale (7 days old)
-            ("aa:11:00:00:00:01", "StaleBoth", 1, 2412, -50, "WPA2", "V", stale_ts, stale_ts),
-            ("aa:11:00:00:00:02", "StaleBoth", 6, 2437, -50, "WPA2", "V", stale_ts, stale_ts),
-            # One AP stale, one AP fresh
-            ("aa:22:00:00:00:01", "StaleOne", 1, 2412, -50, "WPA2", "V", stale_ts, stale_ts),
-            ("aa:22:00:00:00:02", "StaleOne", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
-            # Fresh AP with null-last peer in wifi table
+            # Both APs stale (24 hours old) on the same channel
+            ("aa:11:00:00:00:01", "StaleBoth", 1, 2412, -50, "WPA2", "V", stale_24h_ts, stale_24h_ts),
+            ("aa:11:00:00:00:02", "StaleBoth", 1, 2412, -50, "WPA2", "V", stale_24h_ts, stale_24h_ts),
+            # One AP stale (7 days old), one AP fresh on the same channel
+            ("aa:22:00:00:00:01", "StaleOne", 1, 2412, -50, "WPA2", "V", stale_7d_ts, stale_7d_ts),
+            ("aa:22:00:00:00:02", "StaleOne", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            # Fresh AP with null-last peer in wifi table on the same channel
             ("aa:33:00:00:00:01", "NullLast", 1, 2412, -50, "WPA2", "V", now_ts, None),
-            ("aa:33:00:00:00:02", "NullLast", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
-            # Fresh AP whose peer exists only in baseline ssid_bss (not in wifi table)
-            ("aa:44:00:00:00:02", "BaselineOnlyPeer", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:33:00:00:00:02", "NullLast", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            # Fresh AP whose peer exists only in baseline ssid_bss (not in wifi table) on the same channel
+            ("aa:44:00:00:00:02", "BaselineOnlyPeer", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
         ])
 
         base = {
@@ -255,11 +349,11 @@ class TestRfWatchdog(unittest.TestCase):
         # Baseline ssid_bss tracking must still record seen BSSIDs regardless of recency.
         self.assertEqual(
             base["ssid_bss"]["StaleBoth"],
-            {"aa:11:00:00:00:01": 2412, "aa:11:00:00:00:02": 2437},
+            {"aa:11:00:00:00:01": 2412, "aa:11:00:00:00:02": 2412},
         )
         self.assertEqual(
             base["ssid_bss"]["BaselineOnlyPeer"],
-            {"aa:44:00:00:00:01": 2412, "aa:44:00:00:00:02": 2437},
+            {"aa:44:00:00:00:01": 2412, "aa:44:00:00:00:02": 2412},
         )
 
     def test_watchlist_cycle1_ts_and_no_per_key_sqlite_queries(self):
