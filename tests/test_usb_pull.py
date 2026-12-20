@@ -6,19 +6,24 @@ import hmac
 import json
 import os
 import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 
+import deck_server  # noqa: E402
 import usb_pull  # noqa: E402
 
 
@@ -73,6 +78,8 @@ class TestUsbPull(unittest.TestCase):
         self.test_token = "test-usb-pull-token-for-unit-tests"
 
         self.remote_files = {}
+        self.streaming_files = {}
+        self.custom_listing_html = None
         self.download_counts = {}
         self.server_enabled = True
 
@@ -95,11 +102,17 @@ class TestUsbPull(unittest.TestCase):
                     self.end_headers()
                     return
                 if self.path == "/":
-                    links = "\n".join(
-                        f'<a href="{name}">{name}</a>'
-                        for name in sorted(test_case.remote_files.keys())
-                    )
-                    body = f"<html><body>{links}</body></html>".encode("utf-8")
+                    if test_case.custom_listing_html is not None:
+                        body = test_case.custom_listing_html.encode("utf-8")
+                    else:
+                        all_names = sorted(
+                            set(test_case.remote_files.keys())
+                            | set(test_case.streaming_files.keys())
+                        )
+                        links = "\n".join(
+                            f'<a href="{name}">{name}</a>' for name in all_names
+                        )
+                        body = f"<html><body>{links}</body></html>".encode("utf-8")
                     self.send_response(200)
                     self._send_auth_header()
                     self.send_header("Content-Type", "text/html")
@@ -108,6 +121,17 @@ class TestUsbPull(unittest.TestCase):
                     self.wfile.write(body)
                     return
                 name = self.path.lstrip("/")
+                if name in test_case.streaming_files:
+                    test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
+                    total_len, chunk_iter = test_case.streaming_files[name]
+                    self.send_response(200)
+                    self._send_auth_header()
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(total_len))
+                    self.end_headers()
+                    for chunk in chunk_iter():
+                        self.wfile.write(chunk)
+                    return
                 if name in test_case.remote_files:
                     test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
                     data = test_case.remote_files[name]
@@ -254,6 +278,186 @@ class TestUsbPull(unittest.TestCase):
             st2 = json.load(fh)
         self.assertEqual(st2["status"], "ok")
         self.assertEqual(st2["pulled"], 0)
+
+    def test_import_safety_creates_no_directories_or_loops(self):
+        uncreated_out = os.path.join(self.tmpdir, "never_created_ring")
+        uncreated_state_dir = os.path.join(self.tmpdir, "never_created_state")
+        env = os.environ.copy()
+        env["USB_PULL_OUT"] = uncreated_out
+        env["USB_PULL_STATE_FILE"] = os.path.join(uncreated_state_dir, "usb_pull_state.json")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; sys.path.insert(0, {DECK_DIR!r}); import usb_pull; print('IMPORTED_OK')",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("IMPORTED_OK", proc.stdout)
+        self.assertFalse(os.path.exists(uncreated_out))
+        self.assertFalse(os.path.exists(uncreated_state_dir))
+
+    def test_streaming_16mib_capture_keeps_peak_heap_under_4mib(self):
+        total_bytes = 16 * 1024 * 1024
+        chunk_size = 64 * 1024
+        pcap_hdr = b"\xd4\xc3\xb2\xa1" + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
+        first_chunk = pcap_hdr + (b"\x5a" * (chunk_size - len(pcap_hdr)))
+        body_chunk = bytes(range(256)) * (chunk_size // 256)
+        num_chunks = total_bytes // chunk_size
+
+        expected_hasher = hashlib.sha256()
+        expected_hasher.update(first_chunk)
+        for _ in range(num_chunks - 1):
+            expected_hasher.update(body_chunk)
+        expected_sha256 = expected_hasher.hexdigest()
+
+        def _stream_16mib():
+            yield first_chunk
+            for _ in range(num_chunks - 1):
+                yield body_chunk
+
+        self.streaming_files["large_16m.pcap"] = (total_bytes, _stream_16mib)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            got = usb_pull.sync()
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(got, 1)
+        self.assertLess(
+            peak,
+            4 * 1024 * 1024,
+            f"Peak Python heap {peak / (1024 * 1024):.2f} MiB exceeded 4 MiB budget",
+        )
+
+        dst = os.path.join(self.out_dir, "large_16m.pcap")
+        self.assertEqual(os.path.getsize(dst), total_bytes)
+        actual_hasher = hashlib.sha256()
+        with open(dst, "rb") as fh:
+            first_actual = fh.read(chunk_size)
+            self.assertEqual(first_actual, first_chunk)
+            actual_hasher.update(first_actual)
+            while True:
+                buf = fh.read(chunk_size)
+                if not buf:
+                    break
+                actual_hasher.update(buf)
+        self.assertEqual(actual_hasher.hexdigest(), expected_sha256)
+
+    def test_filename_sanitization_rejects_unsafe_links_and_pulls_valid_captures(self):
+        valid_pcap = _make_valid_pcap(128, b"P")
+        valid_dlf = _make_valid_dlf(128, b"D")
+        self.remote_files["valid_capture-01.pcap"] = valid_pcap
+        self.remote_files["valid.capture_02.dlf"] = valid_dlf
+        unsafe_names = [
+            "cap.pcap?v=1.pcap",
+            "..%2f..%2fescape.dlf",
+            "../escape.pcap",
+            r"win\traversal.pcap",
+        ]
+        self.custom_listing_html = (
+            "<html><body>"
+            + "".join(f'<a href="{n}">{n}</a>' for n in unsafe_names)
+            + '<a href="valid_capture-01.pcap">valid_capture-01.pcap</a>'
+            + '<a href="valid.capture_02.dlf">valid.capture_02.dlf</a>'
+            + "</body></html>"
+        )
+
+        listed = usb_pull.listing()
+        self.assertEqual(listed, ["valid_capture-01.pcap", "valid.capture_02.dlf"])
+
+        got = usb_pull.sync()
+        self.assertEqual(got, 2)
+        self.assertEqual(
+            sorted(os.listdir(self.out_dir)),
+            ["valid.capture_02.dlf", "valid_capture-01.pcap"],
+        )
+
+    def test_realpath_containment_rejects_symlink_escape(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        outside_target = os.path.join(self.tmpdir, "escaped.part")
+        tmp_symlink = os.path.join(self.out_dir, f"escape.pcap.{os.getpid()}.part")
+        os.symlink(outside_target, tmp_symlink)
+
+        self.remote_files["escape.pcap"] = _make_valid_pcap(128, b"X")
+        got = usb_pull.sync()
+        self.assertEqual(got, 0)
+        self.assertFalse(os.path.exists(outside_target))
+        self.assertFalse(os.path.exists(os.path.join(self.out_dir, "escape.pcap")))
+
+    def test_missing_state_parent_directory_created_and_oserror_recovered(self):
+        nested_state = os.path.join(
+            self.tmpdir, "missing", "edge-core", "usb_pull_state.json"
+        )
+        self.assertFalse(os.path.exists(os.path.dirname(nested_state)))
+        self.remote_files["nested.pcap"] = _make_valid_pcap(128, b"N")
+
+        got = usb_pull.sync(state_file=nested_state)
+        self.assertEqual(got, 1)
+        self.assertTrue(os.path.isfile(nested_state))
+        with open(nested_state, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["pulled"], 1)
+        self.assertEqual(st["files"], 1)
+
+        with mock.patch(
+            "usb_pull.atomic_update_json", side_effect=OSError("read-only fs")
+        ), self.assertLogs("usb_pull", level="WARNING") as cm:
+            got_err = usb_pull.sync(state_file=nested_state)
+        self.assertEqual(got_err, 0)
+        self.assertTrue(any("Failed to write ok state" in msg for msg in cm.output))
+
+    def test_unreachable_server_writes_channel_down_with_updated_timestamp(self):
+        stale_ts = "2020-01-01T00:00:00+0000"
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"ts": stale_ts, "status": "ok", "pulled": 2, "files": 0, "evicted": []},
+                fh,
+            )
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+
+        res = usb_pull.sync(
+            base=f"http://127.0.0.1:{closed_port}/",
+            out_dir=self.out_dir,
+            state_file=self.state_file,
+            token=self.test_token,
+        )
+        self.assertEqual(res, "channel_down")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "channel_down")
+        self.assertNotEqual(st["ts"], stale_ts)
+        self.assertIn("T", st["ts"])
+
+    def test_deck_server_readf_allows_usb_pull_state_json(self):
+        self.assertIn("usb_pull_state.json", deck_server.READF_ALLOWED_FILENAMES)
+        adb_root = os.path.join(self.tmpdir, "adb")
+        edge_core = os.path.join(adb_root, "edge-core")
+        os.makedirs(edge_core, exist_ok=True)
+        payload = json.dumps({"status": "ok", "pulled": 3, "files": 3})
+        with open(os.path.join(edge_core, "usb_pull_state.json"), "w", encoding="utf-8") as fh:
+            fh.write(payload)
+
+        for key in (
+            "edge-core/usb_pull_state.json",
+            "/data/adb/edge-core/usb_pull_state.json",
+        ):
+            res = deck_server._read_allowed_state_file(key, base_dir=adb_root)
+            self.assertTrue(res["ok"], f"Expected ok=True for {key}, got {res}")
+            self.assertEqual(res["head"], payload)
+            self.assertEqual(res["len"], len(payload))
 
 
 if __name__ == "__main__":

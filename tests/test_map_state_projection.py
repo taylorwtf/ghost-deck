@@ -496,7 +496,7 @@ function makeHeaders(map) {
                 page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
 
                 result = page.evaluate(
-                    """([s1, s2, s3]) => {
+                    """async ([s1, s2, s3]) => {
                       const root = document.getElementById("test-root");
                       const core = new window.__MapCore(root, { kiosk: false });
                       core.setStates(s1);
@@ -584,9 +584,9 @@ function makeHeaders(map) {
                       // 3. Weather-only change -> updates chips only, zero SVG or tray mutations
                       const weatherOnly = runObserved(() => core.setStates(s3));
 
-                      // 4. Optimistic toggle in sim mode + edit mode + undo
+                      // 4. Offline zero-mock toggle guard + edit mode + undo
                       const beforeToggle = core.isOn("light.living_room_lr1");
-                      core.toggle("light.living_room_lr1");
+                      const toggleOkOffline = await core.toggle("light.living_room_lr1");
                       const afterToggle = core.isOn("light.living_room_lr1");
                       core.setEdit(true);
                       const editHasVtx = core.gEdit.querySelectorAll("rect.vtx").length > 0;
@@ -605,6 +605,7 @@ function makeHeaders(map) {
                         staticPreserved,
                         weatherOnly,
                         beforeToggle,
+                        toggleOkOffline,
                         afterToggle,
                         editHasVtx,
                         origRoomCount,
@@ -639,9 +640,10 @@ function makeHeaders(map) {
                 self.assertEqual(result["weatherOnly"]["tray"], 0)
                 self.assertGreater(result["weatherOnly"]["chips"], 0)
 
-                # 4. Optimistic toggle, edit mode, undo
+                # 4. Offline zero-mock toggle guard, edit mode, undo
                 self.assertFalse(result["beforeToggle"])
-                self.assertTrue(result["afterToggle"])
+                self.assertFalse(result["toggleOkOffline"])
+                self.assertFalse(result["afterToggle"])
                 self.assertTrue(result["editHasVtx"])
                 self.assertEqual(result["afterPopCount"], result["origRoomCount"] - 1)
                 self.assertEqual(result["afterUndoCount"], result["origRoomCount"])

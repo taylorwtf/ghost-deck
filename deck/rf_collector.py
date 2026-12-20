@@ -164,12 +164,23 @@ def wpa(cmd):
 _LAST_DUMPSYS_DISCONNECTED = False
 
 
+def _sanitize_mwifiinfo_ssid(raw_ssid):
+    ssid = raw_ssid.strip()
+    if len(ssid) >= 2 and ssid[0] == '"' and ssid[-1] == '"':
+        ssid = ssid[1:-1]
+    return ssid.strip() or "<hidden>"
+
+
 def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
     """Validate Wi-Fi BSS attributes before inserting into rf.db (ZERO-MOCK)."""
     if not isinstance(bssid, str):
         return False
     bssid_clean = bssid.strip().lower()
-    if not bssid_clean or ":" not in bssid_clean or bssid_clean == "00:00:00:00:00:00":
+    if (
+        not bssid_clean
+        or ":" not in bssid_clean
+        or bssid_clean in ("00:00:00:00:00:00", "02:00:00:00:00:00")
+    ):
         return False
     try:
         rssi_val = int(rssi)
@@ -178,7 +189,7 @@ def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
         return False
     if rssi_val < -120 or rssi_val > -1:
         return False
-    if not ((2412 <= mhz_val <= 2484) or (5160 <= mhz_val <= 5900)):
+    if not ((2400 <= mhz_val <= 2500) or (4900 <= mhz_val <= 7125)):
         return False
     if ssid is not None:
         ssid_clean = str(ssid).strip().strip('"').strip().lower()
@@ -217,14 +228,14 @@ def parse_dumpsys_wifi(out):
         for ln in out.splitlines():
             if "mWifiInfo " not in ln:
                 continue
-            m_ssid = re.search(r"SSID:\s*([^,]+)", ln)
+            m_ssid = re.search(r"SSID:\s*(.*?),\s*BSSID:", ln)
             m_bssid = re.search(r"BSSID:\s*([0-9a-fA-F:]{17})", ln)
             m_state = re.search(r"Supplicant state:\s*([^,]+)", ln)
             m_rssi = re.search(r"RSSI:\s*(-?\d+)", ln)
             m_freq = re.search(r"Frequency:\s*(-?\d+)MHz", ln)
             sup_state = m_state.group(1).strip().upper() if m_state else ""
             if m_ssid and m_bssid and m_rssi and m_freq:
-                ssid = m_ssid.group(1).strip()
+                ssid = _sanitize_mwifiinfo_ssid(m_ssid.group(1))
                 bssid = m_bssid.group(1).strip()
                 rssi = int(m_rssi.group(1))
                 mhz = int(m_freq.group(1))
@@ -402,8 +413,8 @@ def wifi_poll(db, oui, st):
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, lvl, vend, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
