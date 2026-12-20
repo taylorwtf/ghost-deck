@@ -35,8 +35,10 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.power_profile import (
+    DEFAULT_CRITICAL_TEMP_C,
     DEFAULT_DEADMAN_SECONDS,
     DEFAULT_LOCK_PATH,
+    DEFAULT_MAX_TEMP_C,
     DEFAULT_PROFILE_LOG_PATH,
     DEFAULT_SNAPSHOT_PATH,
     ENV_OPT_IN,
@@ -48,6 +50,7 @@ from deck.lab.power_profile import (
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    THERMAL_STEPDOWN_HYSTERESIS,
 )
 from deck.lab.power_profile.io_utils import (
     LockBusyError,
@@ -85,6 +88,22 @@ PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
         "devfreq_max_freq_ratio": 1.0,
     },
 }
+
+
+THERMAL_STEPDOWN_NEXT: Dict[str, Optional[str]] = {
+    "burst": "balanced",
+    "balanced": "recon_low_heat",
+    "recon_low_heat": None,
+}
+
+
+def _parse_int(raw: Optional[str]) -> Optional[int]:
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
 
 
 def _parse_tokens(raw: Optional[str]) -> List[str]:
@@ -130,6 +149,20 @@ def _choose_max_freq(
     if ratio >= 1.0 and cpuinfo_max_raw and cpuinfo_max_raw.isdigit():
         return cpuinfo_max_raw
     return None
+
+
+def _choose_min_freq(
+    target_max: int,
+    available_raw: Optional[str],
+    min_bound_raw: Optional[str] = None,
+) -> str:
+    freqs = _parse_sorted_ints(available_raw)
+    if freqs and freqs[0] <= target_max:
+        return str(freqs[0])
+    min_bound = _parse_int(min_bound_raw)
+    if min_bound is not None and min_bound <= target_max:
+        return str(min_bound)
+    return str(target_max)
 
 
 def capture_baseline_snapshot(manifest: Mapping[str, Any]) -> Dict[str, Any]:
@@ -198,12 +231,38 @@ def plan_profile_writes(
                 )
         max_node = attrs.get("scaling_max_freq", {})
         if max_node.get("write_eligible"):
+            avail_freqs_raw = attrs.get("scaling_available_frequencies", {}).get("value")
             target_max = _choose_max_freq(
                 spec["cpu_max_freq_ratio"],
-                attrs.get("scaling_available_frequencies", {}).get("value"),
+                avail_freqs_raw,
                 attrs.get("cpuinfo_max_freq", {}).get("value"),
             )
             if target_max:
+                min_node = attrs.get("scaling_min_freq", {})
+                target_max_int = _parse_int(target_max)
+                cur_min_int = _parse_int(min_node.get("value"))
+                if (
+                    target_max_int is not None
+                    and cur_min_int is not None
+                    and target_max_int < cur_min_int
+                ):
+                    if min_node.get("write_eligible"):
+                        target_min = _choose_min_freq(
+                            target_max_int,
+                            avail_freqs_raw,
+                            attrs.get("cpuinfo_min_freq", {}).get("value"),
+                        )
+                        writes.append(
+                            {
+                                "domain": "cpufreq",
+                                "device": cpu_name,
+                                "attribute": "scaling_min_freq",
+                                "path": min_node["path"],
+                                "value": target_min,
+                            }
+                        )
+                    else:
+                        target_max = str(cur_min_int)
                 writes.append(
                     {
                         "domain": "cpufreq",
@@ -232,11 +291,36 @@ def plan_profile_writes(
                 )
         max_node = attrs.get("max_freq", {})
         if max_node.get("write_eligible"):
+            avail_freqs_raw = attrs.get("available_frequencies", {}).get("value")
             target_max = _choose_max_freq(
                 spec["devfreq_max_freq_ratio"],
-                attrs.get("available_frequencies", {}).get("value"),
+                avail_freqs_raw,
             )
             if target_max:
+                min_node = attrs.get("min_freq", {})
+                target_max_int = _parse_int(target_max)
+                cur_min_int = _parse_int(min_node.get("value"))
+                if (
+                    target_max_int is not None
+                    and cur_min_int is not None
+                    and target_max_int < cur_min_int
+                ):
+                    if min_node.get("write_eligible"):
+                        target_min = _choose_min_freq(
+                            target_max_int,
+                            avail_freqs_raw,
+                        )
+                        writes.append(
+                            {
+                                "domain": "devfreq",
+                                "device": dev_name,
+                                "attribute": "min_freq",
+                                "path": min_node["path"],
+                                "value": target_min,
+                            }
+                        )
+                    else:
+                        target_max = str(cur_min_int)
                 writes.append(
                     {
                         "domain": "devfreq",
@@ -342,6 +426,8 @@ class PowerProfileSession:
         profile: str,
         deadman_seconds: float = DEFAULT_DEADMAN_SECONDS,
         interval_seconds: float = 5.0,
+        max_temp_c: float = DEFAULT_MAX_TEMP_C,
+        critical_temp_c: float = DEFAULT_CRITICAL_TEMP_C,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
         lock_path: str = DEFAULT_LOCK_PATH,
@@ -356,10 +442,16 @@ class PowerProfileSession:
             raise ValueError(f"Unsupported profile {profile!r}; expected one of {PROFILES}")
         if deadman_seconds <= 0:
             raise ValueError("deadman_seconds must be strictly positive (> 0)")
+        if max_temp_c <= 0:
+            raise ValueError("max_temp_c must be strictly positive (> 0)")
+        if critical_temp_c < max_temp_c:
+            raise ValueError("critical_temp_c must be >= max_temp_c")
 
         self.profile = profile
         self.deadman_seconds = float(deadman_seconds)
         self.interval_seconds = max(0.05, float(interval_seconds))
+        self.max_temp_c = float(max_temp_c)
+        self.critical_temp_c = float(critical_temp_c)
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.lock_path = lock_path
@@ -379,6 +471,26 @@ class PowerProfileSession:
         self._deadman_timer: Optional[threading.Timer] = None
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
+
+    def _apply_writes(
+        self, planned_writes: Sequence[Mapping[str, str]]
+    ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], bool]:
+        """Apply planned sysfs writes while synchronizing each write on ``_restore_lock``."""
+        applied: List[Dict[str, str]] = []
+        write_errors: List[Dict[str, str]] = []
+        aborted = False
+        for item in planned_writes:
+            with self._restore_lock:
+                if self._restored or self._stop_event.is_set():
+                    aborted = True
+                    break
+                ok, err = self.write_fn(item["path"], item["value"])
+            if ok:
+                applied.append(dict(item))
+            else:
+                write_errors.append({**item, "error": err or "write_failed"})
+                break
+        return applied, write_errors, aborted
 
     def restore_baseline(self, trigger: str = "exit") -> Optional[Dict[str, Any]]:
         """Idempotently restore baseline governors and frequency limits."""
@@ -542,15 +654,9 @@ class PowerProfileSession:
             self._deadman_timer.daemon = True
             self._deadman_timer.start()
 
-            applied: List[Dict[str, str]] = []
-            write_errors: List[Dict[str, str]] = []
-            for item in planned_writes:
-                ok, err = self.write_fn(item["path"], item["value"])
-                if ok:
-                    applied.append(item)
-                else:
-                    write_errors.append({**item, "error": err or "write_failed"})
-                    break
+            applied, write_errors, aborted_during_apply = self._apply_writes(
+                planned_writes
+            )
 
             if write_errors:
                 self._exit_reason = "write_error_rollback"
@@ -566,23 +672,27 @@ class PowerProfileSession:
                     "restore": restore_res,
                 }
 
-            try:
-                append_jsonl(
-                    self.log_path,
-                    {
-                        "event": "profile_applied",
-                        "profile": self.profile,
-                        "deadman_seconds": self.deadman_seconds,
-                        "applied_count": len(applied),
-                        "baseline_mW": baseline_telemetry["mW"],
-                        "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
-                        "utc": utc_iso(),
-                    },
-                )
-            except OSError:
-                pass
+            if not aborted_during_apply:
+                try:
+                    append_jsonl(
+                        self.log_path,
+                        {
+                            "event": "profile_applied",
+                            "profile": self.profile,
+                            "deadman_seconds": self.deadman_seconds,
+                            "max_temp_c": self.max_temp_c,
+                            "critical_temp_c": self.critical_temp_c,
+                            "applied_count": len(applied),
+                            "baseline_mW": baseline_telemetry["mW"],
+                            "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                            "utc": utc_iso(),
+                        },
+                    )
+                except OSError:
+                    pass
 
-            # Hold session until duration elapses, signal arrives, or deadman fires
+            # Hold session until duration elapses, signal arrives, deadman fires,
+            # or thermal ceiling triggers abort
             hold_seconds = (
                 self.deadman_seconds
                 if duration_seconds is None
@@ -592,6 +702,8 @@ class PowerProfileSession:
             sample_count = 0
             mw_deltas: List[float] = []
             temp_deltas: List[float] = []
+            hot_streak = 0
+            thermal_stepdowns: List[Dict[str, Any]] = []
 
             while not self._stop_event.is_set():
                 snap = sample_telemetry(sys_root=self.sys_root)
@@ -623,6 +735,80 @@ class PowerProfileSession:
                     pass
                 sample_count += 1
 
+                cur_temp = snap["max_temp_c"]
+                if cur_temp is not None and cur_temp >= self.critical_temp_c:
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "thermal_abort",
+                                "profile": self.profile,
+                                "max_temp_c": cur_temp,
+                                "threshold_c": self.critical_temp_c,
+                                "reason": "critical_temp_c_reached",
+                                "utc": utc_iso(),
+                            },
+                        )
+                    except OSError:
+                        pass
+                    self._exit_reason = "thermal_ceiling"
+                    self._stop_event.set()
+                    self.restore_baseline(trigger="thermal_ceiling")
+                    break
+                elif cur_temp is not None and cur_temp >= self.max_temp_c:
+                    hot_streak += 1
+                    if hot_streak >= THERMAL_STEPDOWN_HYSTERESIS:
+                        hot_streak = 0
+                        next_profile = THERMAL_STEPDOWN_NEXT.get(self.profile)
+                        if next_profile is None:
+                            try:
+                                append_jsonl(
+                                    self.log_path,
+                                    {
+                                        "event": "thermal_abort",
+                                        "profile": self.profile,
+                                        "max_temp_c": cur_temp,
+                                        "threshold_c": self.max_temp_c,
+                                        "reason": "max_temp_c_exceeded_in_lowest_profile",
+                                        "utc": utc_iso(),
+                                    },
+                                )
+                            except OSError:
+                                pass
+                            self._exit_reason = "thermal_ceiling"
+                            self._stop_event.set()
+                            self.restore_baseline(trigger="thermal_ceiling")
+                            break
+                        step_writes = plan_profile_writes(next_profile, manifest)
+                        step_applied, step_errors, step_aborted = self._apply_writes(
+                            step_writes
+                        )
+                        if step_aborted:
+                            break
+                        if step_errors:
+                            self._exit_reason = "write_error_rollback"
+                            self._stop_event.set()
+                            self.restore_baseline(trigger="write_error_rollback")
+                            break
+                        prev_profile = self.profile
+                        self.profile = next_profile
+                        step_event = {
+                            "event": "thermal_stepdown",
+                            "from_profile": prev_profile,
+                            "to_profile": next_profile,
+                            "max_temp_c": cur_temp,
+                            "threshold_c": self.max_temp_c,
+                            "applied_count": len(step_applied),
+                            "utc": utc_iso(),
+                        }
+                        thermal_stepdowns.append(step_event)
+                        try:
+                            append_jsonl(self.log_path, step_event)
+                        except OSError:
+                            pass
+                else:
+                    hot_streak = 0
+
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if duration_seconds is None or duration_seconds >= self.deadman_seconds:
@@ -639,10 +825,13 @@ class PowerProfileSession:
                 "reason": self._exit_reason,
                 "utc": utc_iso(),
                 "deadman_seconds": self.deadman_seconds,
+                "max_temp_c": self.max_temp_c,
+                "critical_temp_c": self.critical_temp_c,
                 "snapshot_path": self.snapshot_path,
                 "log_path": self.log_path,
                 "applied_count": len(applied),
                 "applied": applied,
+                "thermal_stepdowns": thermal_stepdowns,
                 "samples": sample_count,
                 "baseline_mW": baseline_telemetry["mW"],
                 "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
@@ -700,6 +889,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=5.0,
         help="Telemetry sampling interval in seconds (default: 5.0).",
     )
+    parser.add_argument(
+        "--max-temp-c",
+        type=float,
+        default=DEFAULT_MAX_TEMP_C,
+        help=(
+            "Thermal ceiling in Celsius triggering profile step-down after "
+            f"2 consecutive samples (default: {DEFAULT_MAX_TEMP_C})."
+        ),
+    )
+    parser.add_argument(
+        "--critical-temp-c",
+        type=float,
+        default=DEFAULT_CRITICAL_TEMP_C,
+        help=(
+            "Critical thermal threshold in Celsius triggering immediate "
+            f"baseline restoration (default: {DEFAULT_CRITICAL_TEMP_C})."
+        ),
+    )
     parser.add_argument("--sys-root", default="/sys", help="Sysfs root path.")
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     parser.add_argument(
@@ -736,10 +943,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         )
         return 2
+    if args.max_temp_c <= 0 or args.critical_temp_c < args.max_temp_c:
+        print(
+            json.dumps(
+                {
+                    "stage": "stage2_profile",
+                    "status": STATUS_STANDBY,
+                    "reason": "invalid_thermal_thresholds",
+                    "message": "--max-temp-c must be > 0 and --critical-temp-c must be >= --max-temp-c.",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
     session = PowerProfileSession(
         profile=args.profile,
         deadman_seconds=args.deadman_seconds,
         interval_seconds=args.interval,
+        max_temp_c=args.max_temp_c,
+        critical_temp_c=args.critical_temp_c,
         sys_root=args.sys_root,
         proc_root=args.proc_root,
         lock_path=args.lock_path,

@@ -89,14 +89,16 @@ def read_thermal_zones(sys_root: str = "/sys") -> List[Dict[str, Any]]:
             continue  # unconnected on this board
         else:
             scaled = val / 1000.0  # bms/pmu/charger: milli-degrees
-        if 0 < scaled < 90:
-            out.append(
-                {
-                    "zone": typ,
-                    "path": zone_dir,
-                    "c": round(scaled, 1),
-                }
-            )
+        if 0 < scaled < 125:
+            temp_c = round(scaled, 1)
+            entry: Dict[str, Any] = {
+                "zone": typ,
+                "path": zone_dir,
+                "c": temp_c,
+            }
+            if temp_c >= 90.0:
+                entry["critical"] = True
+            out.append(entry)
     return out
 
 

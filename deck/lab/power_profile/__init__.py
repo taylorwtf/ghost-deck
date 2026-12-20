@@ -104,6 +104,9 @@ PROFILES = ("recon_low_heat", "balanced", "burst")
 DEFAULT_LOW_PCT = 40
 DEFAULT_HIGH_PCT = 80
 DEFAULT_DEADMAN_SECONDS = 300.0
+DEFAULT_MAX_TEMP_C = 80.0
+DEFAULT_CRITICAL_TEMP_C = 90.0
+THERMAL_STEPDOWN_HYSTERESIS = 2
 
 UNVERIFIED_HARDWARE_ASSUMPTIONS = (
     "Writable PMIC charging attributes (charging_enabled, input_suspend, "

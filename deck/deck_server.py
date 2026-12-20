@@ -399,8 +399,12 @@ def thermal_zones():
             continue             # unconnected on this board
         else:
             v /= 1000.0          # bms/pmu/charger: milli-degrees
-        if 0 < v < 90:
-            out.append({"zone": typ, "c": round(v, 1)})
+        if 0 < v < 125:
+            c = round(v, 1)
+            entry = {"zone": typ, "c": c}
+            if c >= 90.0:
+                entry["critical"] = True
+            out.append(entry)
     return out
 
 def zram_stats():

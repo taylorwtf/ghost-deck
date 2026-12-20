@@ -8,9 +8,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -45,7 +47,10 @@ from deck.lab.power_profile.probe import (
     run_benchmark,
     run_capability_probe,
 )
-from deck.lab.power_profile.profiles import PowerProfileSession
+from deck.lab.power_profile.profiles import (
+    PowerProfileSession,
+    plan_profile_writes,
+)
 
 
 def _write_node(path: Path, content: str, mode: int = 0o644) -> None:
@@ -141,7 +146,7 @@ def _build_synthetic_sysfs(
 
     tz4 = root / "class" / "thermal" / "thermal_zone4"
     _write_node(tz4 / "type", "pm8953_tz\n", 0o444)
-    _write_node(tz4 / "temp", "95000\n", 0o444)  # >= 90 -> must be filtered out
+    _write_node(tz4 / "temp", "130000\n", 0o444)  # >= 125 -> must be filtered out
 
     # zram0/mm_stat
     zram = root / "block" / "zram0"
@@ -283,6 +288,65 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             # Battery mW parity: (-450000 * 4000000) / 1e9 == -1800 mW
             bat = read_battery_telemetry(str(sys_root))
             self.assertEqual(bat["mW"], -1800)
+
+    def test_thermal_zones_90_to_125_ceiling_and_critical_flag_parity(self) -> None:
+        from deck import deck_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp) / "sys"
+            tdir = sys_root / "class" / "thermal"
+            sensors = [
+                ("thermal_zone0", "tsens_tz_sensor0", "450"),      # 45.0 C -> normal
+                ("thermal_zone1", "tsens_tz_sensor1", "950"),      # 95.0 C -> critical
+                ("thermal_zone2", "pm8953_tz", "105000"),          # 105.0 C -> critical
+                ("thermal_zone3", "xo_therm", "0"),                # 0.0 C -> filtered
+                ("thermal_zone4", "bms", "-5000"),                 # -5.0 C -> filtered
+                ("thermal_zone5", "case_therm", "125"),            # 125.0 C -> filtered
+                ("thermal_zone6", "tsens_tz_sensor2", "1249"),     # 124.9 C -> critical
+            ]
+            for name, typ, temp in sensors:
+                _write_node(tdir / name / "type", f"{typ}\n", 0o444)
+                _write_node(tdir / name / "temp", f"{temp}\n", 0o444)
+
+            probe_zones = {z["zone"]: z for z in read_thermal_zones(str(sys_root))}
+            self.assertEqual(
+                set(probe_zones.keys()),
+                {"tsens_tz_sensor0", "tsens_tz_sensor1", "pm8953_tz", "tsens_tz_sensor2"},
+            )
+            self.assertEqual(probe_zones["tsens_tz_sensor0"]["c"], 45.0)
+            self.assertFalse(probe_zones["tsens_tz_sensor0"].get("critical"))
+            self.assertEqual(probe_zones["tsens_tz_sensor1"]["c"], 95.0)
+            self.assertTrue(probe_zones["tsens_tz_sensor1"]["critical"])
+            self.assertEqual(probe_zones["pm8953_tz"]["c"], 105.0)
+            self.assertTrue(probe_zones["pm8953_tz"]["critical"])
+            self.assertEqual(probe_zones["tsens_tz_sensor2"]["c"], 124.9)
+            self.assertTrue(probe_zones["tsens_tz_sensor2"]["critical"])
+
+            real_glob = deck_server.glob.glob
+            with mock.patch.object(
+                deck_server.glob,
+                "glob",
+                side_effect=lambda _pat: real_glob(str(tdir / "thermal_zone*")),
+            ):
+                server_zones = {z["zone"]: z for z in deck_server.thermal_zones()}
+
+            self.assertEqual(
+                set(server_zones.keys()),
+                {"tsens_tz_sensor0", "tsens_tz_sensor1", "pm8953_tz", "tsens_tz_sensor2"},
+            )
+            self.assertEqual(server_zones["tsens_tz_sensor0"], {"zone": "tsens_tz_sensor0", "c": 45.0})
+            self.assertEqual(
+                server_zones["tsens_tz_sensor1"],
+                {"zone": "tsens_tz_sensor1", "c": 95.0, "critical": True},
+            )
+            self.assertEqual(
+                server_zones["pm8953_tz"],
+                {"zone": "pm8953_tz", "c": 105.0, "critical": True},
+            )
+            self.assertEqual(
+                server_zones["tsens_tz_sensor2"],
+                {"zone": "tsens_tz_sensor2", "c": 124.9, "critical": True},
+            )
 
     def test_benchmark_logs_real_mw_and_never_fabricates_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -534,6 +598,372 @@ class TestStage2PowerProfiles(unittest.TestCase):
             res_ro = session_ro.run(duration_seconds=0.1)
             self.assertEqual(res_ro["status"], STATUS_STANDBY)
             self.assertEqual(res_ro["reason"], STANDBY_NO_WRITABLE_CONTROLS)
+
+    def test_plan_profile_writes_lowers_min_before_max_on_boosted_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            # Simulate boosted kernel with elevated min freqs above recon_low_heat caps
+            for cpu in ("cpu0", "cpu4"):
+                _write_node(
+                    sys_root / "devices/system/cpu" / cpu / "cpufreq/scaling_min_freq",
+                    "1689600\n",
+                    0o644,
+                )
+            _write_node(
+                sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq",
+                "510000000\n",
+                0o644,
+            )
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            writes = plan_profile_writes("recon_low_heat", manifest)
+            by_dev: dict[str, list[tuple[str, str]]] = {}
+            for w in writes:
+                by_dev.setdefault(w["device"], []).append((w["attribute"], w["value"]))
+
+            for cpu in ("cpu0", "cpu4"):
+                attrs = [a for a, _ in by_dev[cpu]]
+                self.assertIn("scaling_min_freq", attrs)
+                self.assertIn("scaling_max_freq", attrs)
+                self.assertLess(
+                    attrs.index("scaling_min_freq"), attrs.index("scaling_max_freq")
+                )
+                vals = dict(by_dev[cpu])
+                self.assertEqual(vals["scaling_min_freq"], "652800")
+                self.assertEqual(vals["scaling_max_freq"], "1401600")
+
+            gpu_dev = "1c00000.qcom,kgsl-3d0"
+            gpu_attrs = [a for a, _ in by_dev[gpu_dev]]
+            self.assertIn("min_freq", gpu_attrs)
+            self.assertIn("max_freq", gpu_attrs)
+            self.assertLess(gpu_attrs.index("min_freq"), gpu_attrs.index("max_freq"))
+            gpu_vals = dict(by_dev[gpu_dev])
+            self.assertEqual(gpu_vals["min_freq"], "133330000")
+            self.assertEqual(gpu_vals["max_freq"], "320000000")
+
+            # Enforce kernel-like EINVAL if max < min is ever written
+            def kernel_enforced_write(path: str, value: str):
+                p = Path(path)
+                if p.name == "scaling_max_freq":
+                    cur_min = int((p.parent / "scaling_min_freq").read_text().strip())
+                    if int(value) < cur_min:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                elif p.name == "scaling_min_freq":
+                    cur_max = int((p.parent / "scaling_max_freq").read_text().strip())
+                    if int(value) > cur_max:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                elif p.name == "max_freq":
+                    cur_min = int((p.parent / "min_freq").read_text().strip())
+                    if int(value) < cur_min:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                elif p.name == "min_freq":
+                    cur_max = int((p.parent / "max_freq").read_text().strip())
+                    if int(value) > cur_max:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                p.write_text(value, encoding="utf-8")
+                return True, None
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=kernel_enforced_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.08)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            # Original elevated min bounds must be restored cleanly
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_min_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "1689600",
+            )
+            self.assertEqual(
+                (sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "510000000",
+            )
+
+    def test_plan_profile_writes_clamps_to_readonly_min_freq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            for cpu in ("cpu0", "cpu4"):
+                _write_node(
+                    sys_root / "devices/system/cpu" / cpu / "cpufreq/scaling_min_freq",
+                    "1689600\n",
+                    0o444,
+                )
+            _write_node(
+                sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq",
+                "510000000\n",
+                0o444,
+            )
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            writes = plan_profile_writes("recon_low_heat", manifest)
+            attrs = [(w["device"], w["attribute"], w["value"]) for w in writes]
+            self.assertFalse(any(a in ("scaling_min_freq", "min_freq") for _, a, _ in attrs))
+            self.assertIn(("cpu0", "scaling_max_freq", "1689600"), attrs)
+            self.assertIn(("cpu4", "scaling_max_freq", "1689600"), attrs)
+            self.assertIn(("1c00000.qcom,kgsl-3d0", "max_freq", "510000000"), attrs)
+
+    def test_deadman_fires_mid_apply_serializes_with_restore_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            first_write_started = threading.Event()
+            release_first_write = threading.Event()
+            apply_writes_seen: list[tuple[str, str]] = []
+            restore_finished = threading.Event()
+            post_restore_writes: list[tuple[str, str]] = []
+
+            session_holder: list[PowerProfileSession] = []
+
+            def synchronized_write(path: str, value: str):
+                if restore_finished.is_set():
+                    post_restore_writes.append((path, value))
+                Path(path).write_text(value, encoding="utf-8")
+                if not first_write_started.is_set():
+                    apply_writes_seen.append((path, value))
+                    first_write_started.set()
+                    release_first_write.wait(timeout=3.0)
+                return True, None
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=10.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=synchronized_write,
+                install_signals=False,
+            )
+            session_holder.append(session)
+
+            def trigger_deadman_mid_apply() -> None:
+                self.assertTrue(first_write_started.wait(timeout=3.0))
+                # Start deadman rollback while first write holds _restore_lock
+                deadman_thread = threading.Thread(target=session._on_deadman)
+                deadman_thread.start()
+                # Wait briefly so _on_deadman sets _stop_event and blocks on _restore_lock
+                deadline = time.monotonic() + 2.0
+                while not session._stop_event.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                release_first_write.set()
+                deadman_thread.join(timeout=3.0)
+                restore_finished.set()
+
+            helper = threading.Thread(target=trigger_deadman_mid_apply)
+            helper.start()
+            res = session.run(duration_seconds=5.0)
+            helper.join(timeout=3.0)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "deadman_timeout")
+            # Only the single in-flight write before deadman should have been applied
+            self.assertEqual(res["applied_count"], 1)
+            self.assertEqual(post_restore_writes, [])
+            # Verify baseline_restored logged exactly once
+            log_events = [
+                json.loads(line)
+                for line in Path(session.log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restored_events = [e for e in log_events if e["event"] == "baseline_restored"]
+            self.assertEqual(len(restored_events), 1)
+            self.assertEqual(restored_events[0]["trigger"], "deadman_timeout")
+            # Baseline governor must be intact
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "interactive",
+            )
+
+    def test_thermal_stepdown_burst_to_balanced_to_recon_and_critical_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            tz0_temp = sys_root / "class/thermal/thermal_zone0/temp"
+            os.chmod(tz0_temp, 0o644)
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            # Sequence of tsens deci-degree values per sample (first read is baseline)
+            temp_sequence = iter(["450", "750", "820", "830", "790", "840", "850", "910"])
+            from deck.lab.power_profile import profiles as profiles_mod
+
+            orig_sample = profiles_mod.sample_telemetry
+
+            def scripted_sample(sys_root: str = "/sys"):
+                nxt = next(temp_sequence, "910")
+                tz0_temp.write_text(f"{nxt}\n", encoding="utf-8")
+                return orig_sample(sys_root=sys_root)
+
+            session = PowerProfileSession(
+                profile="burst",
+                deadman_seconds=10.0,
+                interval_seconds=0.05,
+                max_temp_c=80.0,
+                critical_temp_c=90.0,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            with mock.patch.object(
+                profiles_mod, "sample_telemetry", side_effect=scripted_sample
+            ):
+                res = session.run(duration_seconds=5.0)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "thermal_ceiling")
+            self.assertEqual(res["profile"], "recon_low_heat")
+            self.assertEqual(len(res["thermal_stepdowns"]), 2)
+            self.assertEqual(res["thermal_stepdowns"][0]["from_profile"], "burst")
+            self.assertEqual(res["thermal_stepdowns"][0]["to_profile"], "balanced")
+            self.assertEqual(res["thermal_stepdowns"][1]["from_profile"], "balanced")
+            self.assertEqual(res["thermal_stepdowns"][1]["to_profile"], "recon_low_heat")
+
+            events = [
+                json.loads(line)
+                for line in Path(session.log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            step_events = [e for e in events if e["event"] == "thermal_stepdown"]
+            abort_events = [e for e in events if e["event"] == "thermal_abort"]
+            restore_events = [e for e in events if e["event"] == "baseline_restored"]
+            self.assertEqual(len(step_events), 2)
+            self.assertEqual(len(abort_events), 1)
+            self.assertEqual(abort_events[0]["reason"], "critical_temp_c_reached")
+            self.assertEqual(len(restore_events), 1)
+            self.assertEqual(restore_events[0]["trigger"], "thermal_ceiling")
+            self.assertEqual(cpu0_gov.read_text(encoding="utf-8").strip(), "interactive")
+
+    def test_thermal_abort_when_max_temp_exceeded_in_recon_low_heat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            tz0_temp = sys_root / "class/thermal/thermal_zone0/temp"
+            os.chmod(tz0_temp, 0o644)
+            temp_sequence = iter(["450", "820", "830"])
+            from deck.lab.power_profile import profiles as profiles_mod
+
+            orig_sample = profiles_mod.sample_telemetry
+
+            def scripted_sample(sys_root: str = "/sys"):
+                nxt = next(temp_sequence, "830")
+                tz0_temp.write_text(f"{nxt}\n", encoding="utf-8")
+                return orig_sample(sys_root=sys_root)
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=10.0,
+                interval_seconds=0.05,
+                max_temp_c=80.0,
+                critical_temp_c=90.0,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            with mock.patch.object(
+                profiles_mod, "sample_telemetry", side_effect=scripted_sample
+            ):
+                res = session.run(duration_seconds=5.0)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "thermal_ceiling")
+            events = [
+                json.loads(line)
+                for line in Path(session.log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            abort_events = [e for e in events if e["event"] == "thermal_abort"]
+            self.assertEqual(len(abort_events), 1)
+            self.assertEqual(
+                abort_events[0]["reason"], "max_temp_c_exceeded_in_lowest_profile"
+            )
+            self.assertEqual(res["restore"]["trigger"], "thermal_ceiling")
+
+    def test_cli_thermal_threshold_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+
+            # Invalid threshold: critical_temp_c < max_temp_c -> exit code 2
+            bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "balanced",
+                    "--deadman-seconds",
+                    "5",
+                    "--max-temp-c",
+                    "85",
+                    "--critical-temp-c",
+                    "80",
+                    "--sys-root",
+                    str(sys_root),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad.returncode, 2)
+            bad_payload = json.loads(bad.stdout)
+            self.assertEqual(bad_payload["reason"], "invalid_thermal_thresholds")
+
+            # Valid custom thresholds passed through to session output
+            ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "balanced",
+                    "--deadman-seconds",
+                    "5",
+                    "--duration-seconds",
+                    "0.08",
+                    "--interval",
+                    "0.05",
+                    "--max-temp-c",
+                    "75.5",
+                    "--critical-temp-c",
+                    "88.0",
+                    "--sys-root",
+                    str(sys_root),
+                    "--lock-path",
+                    os.path.join(tmp, "lock"),
+                    "--snapshot-path",
+                    os.path.join(tmp, "snap.json"),
+                    "--log-path",
+                    os.path.join(tmp, "log.jsonl"),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0)
+            ok_payload = json.loads(ok.stdout)
+            self.assertEqual(ok_payload["status"], STATUS_OK)
+            self.assertEqual(ok_payload["max_temp_c"], 75.5)
+            self.assertEqual(ok_payload["critical_temp_c"], 88.0)
 
 
 class TestBatteryGuard(unittest.TestCase):
