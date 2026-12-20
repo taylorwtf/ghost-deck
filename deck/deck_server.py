@@ -138,6 +138,7 @@ _AUTH_LOCK = threading.Lock()
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
+OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -176,6 +177,61 @@ def _write_op_active(adir, data):
             af.flush()
             os.fsync(af.fileno())
         os.replace(tmp, ap)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_op_key(key_file, api_key):
+    parent = os.path.dirname(key_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent or ".",
+        f".xai.key.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+    )
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            kf = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with kf:
+            kf.write(api_key + "\n")
+            kf.flush()
+            os.fsync(kf.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, key_file)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_op_image(adir, fn, raw):
+    os.makedirs(adir, exist_ok=True)
+    fp = os.path.join(adir, fn)
+    tmp = os.path.join(
+        adir,
+        f".{fn}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+    )
+    try:
+        with open(tmp, "wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, fp)
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -2575,12 +2631,12 @@ class H(BaseHTTPRequestHandler):
             merged.update(d)
             portrait = merged.get('portrait')
             if isinstance(portrait, str):
-                p_path, _, p_qs = portrait.partition('?')
+                p_path = portrait.partition('?')[0]
                 if p_path in ('/assets/operator_hud.png', '/assets/operator_rig.png'):
                     old_fn = os.path.basename(p_path)
                     new_fn = os.path.splitext(old_fn)[0] + '.webp'
                     if not os.path.isfile(os.path.join(adir, old_fn)) and os.path.isfile(os.path.join(adir, new_fn)):
-                        merged['portrait'] = '/assets/' + new_fn + (('?' + p_qs) if p_qs else '')
+                        merged['portrait'] = '/assets/' + new_fn
             merged['portrait'] = _validate_op_asset(merged.get('portrait', ''), 'image', adir)
             merged['video'] = _validate_op_asset(merged.get('video', ''), 'video', adir)
             if not isinstance(merged.get('source'), str) or merged['source'] not in ALLOWED_OP_SOURCES:
@@ -2593,13 +2649,14 @@ class H(BaseHTTPRequestHandler):
     def _op_list(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
+        has_splash = os.path.isfile(os.path.join(adir, 'operator_splash.mp4'))
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 items.append({
                     'name': os.path.splitext(fn)[0].upper(),
                     'portrait': '/assets/' + fn,
-                    'video': '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else '',
+                    'video': '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else '',
                     'source': 'grok' if fn.lower().startswith('grok_') else 'local',
                 })
         key_file = os.path.join(DECK_DIR, 'xai.key')
@@ -2611,21 +2668,23 @@ class H(BaseHTTPRequestHandler):
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
         import urllib.request, urllib.error
-        prompt = (p.get('prompt') or '').strip()
+        raw_prompt = p.get('prompt')
+        prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ''
         if not prompt:
             return {'ok': False, 'err': 'prompt required'}
         key_file = os.path.join(DECK_DIR, 'xai.key')
-        api_key = (p.get('api_key') or '').strip()
+        raw_key = p.get('api_key')
+        api_key = raw_key.strip() if isinstance(raw_key, str) else ''
         if api_key and p.get('save_key', True):
             try:
-                with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                os.chmod(key_file, 0o600)
+                _write_op_key(key_file, api_key)
             except Exception:
                 pass
         if not api_key:
             api_key = os.environ.get('XAI_API_KEY', '').strip()
         if not api_key and os.path.isfile(key_file):
-            api_key = open(key_file).read().strip()
+            with open(key_file, 'r', encoding='utf-8') as kf:
+                api_key = kf.read().strip()
         if not api_key:
             return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
         styled = (
@@ -2650,25 +2709,45 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             return {'ok': False, 'err': f'xAI request failed: {e}'}
         data_list = res.get('data') or []
-        if not data_list:
+        if not data_list or not isinstance(data_list[0], dict):
             return {'ok': False, 'err': 'empty image response from xAI'}
         item = data_list[0]
         raw = None
         if item.get('b64_json'):
-            raw = base64.b64decode(item['b64_json'])
+            try:
+                raw = base64.b64decode(item['b64_json'])
+            except Exception:
+                return {'ok': False, 'err': 'invalid image data'}
+            if len(raw) > OP_IMAGE_MAX_BYTES:
+                return {'ok': False, 'err': 'image exceeds maximum allowed size'}
         elif item.get('url'):
-            with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                raw = ir.read()
+            img_url = item['url']
+            if not isinstance(img_url, str):
+                return {'ok': False, 'err': 'invalid image url'}
+            parsed_url = urlparse(img_url)
+            if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
+                return {'ok': False, 'err': 'invalid image url'}
+            try:
+                with urllib.request.urlopen(img_url, timeout=30) as ir:
+                    final_url = ir.geturl() if hasattr(ir, 'geturl') else None
+                    if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
+                        return {'ok': False, 'err': 'invalid image url'}
+                    raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+            except Exception:
+                return {'ok': False, 'err': 'failed to download generated image'}
+            if len(raw) > OP_IMAGE_MAX_BYTES:
+                return {'ok': False, 'err': 'image exceeds maximum allowed size'}
         if not raw:
             return {'ok': False, 'err': 'no image bytes returned'}
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
         ts = int(time.time())
-        fn = f'grok_{ts}.png'
-        fp = os.path.join(adir, fn)
-        with open(fp, 'wb') as out:
-            out.write(raw)
-        active = {'id': f'grok_{ts}', 'name': (p.get('name') or f'GROK-{str(ts)[-4:]}').upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
+        op_id = f'grok_{ts}_{secrets.token_hex(4)}'
+        fn = f'{op_id}.png'
+        _write_op_image(adir, fn, raw)
+        raw_name = p.get('name')
+        op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
+        active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
         _write_op_active(adir, active)
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
@@ -2970,7 +3049,7 @@ class H(BaseHTTPRequestHandler):
                     if not isinstance(p['name'], str) or not p['name'].strip():
                         raise ValueError('invalid name')
                     cur['name'] = p['name']
-                src = p.get('source', 'local')
+                src = p.get('source', cur.get('source', 'local'))
                 if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
                     raise ValueError('invalid source')
                 cur['source'] = src
@@ -2982,9 +3061,17 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            try:
                 self._send(200, json.dumps(self._op_generate(p)))
-            except Exception as e:
-                self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception:
+                LOGGER.exception("POST /api/operator/generate failed")
+                self._send(500, json.dumps({'ok': False, 'err': 'operator generation failed'}))
             return
         if path_only == '/api/ack':
             if n < 0:

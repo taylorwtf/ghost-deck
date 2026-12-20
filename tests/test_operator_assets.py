@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Unit and integration tests for operator roster source metadata, asset validation, and active.json sanitization."""
 
+import base64
+import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -326,6 +330,296 @@ class TestOperatorAssets(unittest.TestCase):
             self.assertEqual(out["res2"]["name"], "RECON01 · LIVE FEED")
             self.assertEqual(out["res3"]["name"], "VANGUARD · NEURAL RIG")
             self.assertEqual(out["res3"]["title"], "OP · VANGUARD")
+
+    def test_legacy_query_string_migration_strips_query_and_preserves_operator(self):
+        # Replace legacy PNGs with migrated WebP files
+        os.unlink(os.path.join(self.assets_dir, "operator_hud.png"))
+        os.unlink(os.path.join(self.assets_dir, "operator_rig.png"))
+        for fname in ("operator_hud.webp", "operator_rig.webp"):
+            with open(os.path.join(self.assets_dir, fname), "wb") as fh:
+                fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "id": "rig_legacy",
+                    "name": "RIG_LEGACY",
+                    "portrait": "/assets/operator_rig.png?v=123",
+                    "video": "",
+                    "source": "local",
+                },
+                fh,
+            )
+
+        status, payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        act = payload["active"]
+        self.assertEqual(act["name"], "RIG_LEGACY")
+        self.assertEqual(act["portrait"], "/assets/operator_rig.webp")
+        self.assertEqual(act["video"], "")
+        self.assertEqual(act["source"], "local")
+
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "id": "hud_legacy",
+                    "name": "HUD_LEGACY",
+                    "portrait": "/assets/operator_hud.png?cache=9",
+                    "video": "/assets/operator_splash.mp4",
+                    "source": "local",
+                },
+                fh,
+            )
+        status, payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        act = payload["active"]
+        self.assertEqual(act["name"], "HUD_LEGACY")
+        self.assertEqual(act["portrait"], "/assets/operator_hud.webp")
+
+        # New writes with query strings must still be rejected
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {"portrait": "/assets/operator_rig.webp?v=1", "video": "", "source": "local"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(payload["ok"])
+
+    def test_partial_select_preserves_grok_source(self):
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "GROK_1700000001",
+                "portrait": "/assets/grok_1700000001.png",
+                "video": "",
+                "source": "grok",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["source"], "grok")
+
+        # Partial update omitting source must preserve "grok"
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "SCOUT-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["active"]["name"], "SCOUT-1")
+        self.assertEqual(payload["active"]["portrait"], "/assets/grok_1700000001.png")
+        self.assertEqual(payload["active"]["source"], "grok")
+
+        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["source"], "grok")
+        self.assertEqual(saved["name"], "SCOUT-1")
+
+    def test_op_list_omits_missing_splash_video_and_roster_item_is_selectable(self):
+        os.unlink(os.path.join(self.assets_dir, "operator_splash.mp4"))
+
+        status, payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait = {item["portrait"]: item for item in payload["items"]}
+        hud_item = by_portrait["/assets/operator_hud.png"]
+        self.assertEqual(hud_item["video"], "")
+
+        # Selecting the roster item returned by _op_list must succeed
+        status, sel = self._request("POST", "/api/operator/select", hud_item)
+        self.assertEqual(status, 200)
+        self.assertTrue(sel["ok"])
+        self.assertEqual(sel["active"]["portrait"], "/assets/operator_hud.png")
+        self.assertEqual(sel["active"]["video"], "")
+
+    def test_generate_rejects_non_dict_and_malformed_json_with_400(self):
+        for bad in (["not", "a", "dict"], "just-a-string", 42):
+            status, payload = self._request("POST", "/api/operator/generate", bad)
+            self.assertEqual(status, 400, f"Expected 400 for {bad!r}, got {status}")
+            self.assertFalse(payload["ok"])
+
+        # Raw malformed JSON
+        hdrs = self._auth_headers()
+        hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            self.base_url + "/api/operator/generate",
+            data=b"{not-valid-json",
+            headers=hdrs,
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+        err_body = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertFalse(err_body["ok"])
+
+    def test_generate_sanitizes_internal_500_error(self):
+        secret_msg = "sensitive internal path /root/deck/xai.key leaked"
+        with mock.patch.object(deck_server.H, "_op_generate", side_effect=RuntimeError(secret_msg)):
+            status, payload = self._request("POST", "/api/operator/generate", {"prompt": "cyber scout"})
+        self.assertEqual(status, 500)
+        self.assertFalse(payload["ok"])
+        self.assertNotIn("sensitive", payload["err"])
+        self.assertNotIn("xai.key", payload["err"])
+        self.assertEqual(payload["err"], "operator generation failed")
+
+    def _make_fake_url_resp(self, body_bytes, url="https://api.x.ai/v1/images/generations"):
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+            def geturl(self):
+                return url
+
+        return _Resp(body_bytes)
+
+    def _patch_external_urlopen(self, handler):
+        orig_urlopen = urllib.request.urlopen
+        external_calls = []
+
+        def _dispatch(req, *args, **kwargs):
+            target = req.full_url if hasattr(req, "full_url") else str(req)
+            if target.startswith(self.base_url):
+                return orig_urlopen(req, *args, **kwargs)
+            external_calls.append(target)
+            return handler(target, req, *args, **kwargs)
+
+        return mock.patch("urllib.request.urlopen", side_effect=_dispatch), external_calls
+
+    def test_generate_writes_xai_key_atomically_0600_and_cleans_up_on_failure(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGDATA"
+        api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}).encode("utf-8")
+
+        patcher, calls = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with patcher:
+            status, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "neon recon", "api_key": "xai-secret-key-123", "save_key": True, "name": "NOVA"},
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(len(calls), 1)
+
+        key_file = os.path.join(self.tmpdir, "xai.key")
+        self.assertTrue(os.path.isfile(key_file))
+        mode = stat.S_IMODE(os.stat(key_file).st_mode)
+        self.assertEqual(mode, 0o600)
+        with open(key_file, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "xai-secret-key-123\n")
+        leftovers = [f for f in os.listdir(self.tmpdir) if f.startswith(".xai.key.")]
+        self.assertEqual(leftovers, [])
+
+        # Verify temp file cleanup if os.replace fails mid-write
+        with mock.patch("os.replace", side_effect=OSError("simulated disk error")):
+            with self.assertRaises(OSError):
+                deck_server._write_op_key(key_file, "xai-another-key")
+        leftovers = [f for f in os.listdir(self.tmpdir) if f.startswith(".xai.key.")]
+        self.assertEqual(leftovers, [])
+
+    def test_generate_url_validation_rejects_non_https_and_oversize_without_modifying_active(self):
+        # Seed active.json
+        status, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "OPERATOR_RIG", "portrait": "/assets/operator_rig.png", "video": "", "source": "local"},
+        )
+        self.assertEqual(status, 200)
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            before = fh.read()
+
+        # Non-HTTPS URLs must be rejected before fetching
+        for bad_url in ("http://insecure.example/op.png", "file:///etc/passwd", "ftp://example.com/a.png"):
+            api_reply = json.dumps({"data": [{"url": bad_url}]}).encode("utf-8")
+            patcher, calls = self._patch_external_urlopen(
+                lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+            )
+            with patcher:
+                status, payload = self._request(
+                    "POST",
+                    "/api/operator/generate",
+                    {"prompt": "cyber", "api_key": "xai-test", "save_key": False},
+                )
+            self.assertEqual(status, 200)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(len(calls), 1, f"Should not fetch non-HTTPS URL {bad_url!r}")
+            with open(active_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before)
+
+        # Oversize HTTPS response must be rejected without modifying active.json
+        https_url = "https://cdn.example/too_big.png"
+        api_reply = json.dumps({"data": [{"url": https_url}]}).encode("utf-8")
+        oversize_bytes = b"A" * (deck_server.OP_IMAGE_MAX_BYTES + 1)
+
+        def _oversize_handler(target, req, *a, **kw):
+            if target == https_url:
+                return self._make_fake_url_resp(oversize_bytes, url=https_url)
+            return self._make_fake_url_resp(api_reply)
+
+        patcher, calls = self._patch_external_urlopen(_oversize_handler)
+        with patcher:
+            status, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyber", "api_key": "xai-test", "save_key": False},
+            )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertIn("size", payload["err"].lower())
+        self.assertEqual(len(calls), 2)
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), before)
+
+    def test_generate_writes_unique_atomic_pngs_in_same_second_and_cleans_up_on_failure(self):
+        png_bytes = b"\x89PNG\r\n\x1a\nUNIQUE_IMAGE_BYTES"
+        api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}).encode("utf-8")
+
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with mock.patch("time.time", return_value=1700001234.0), patcher:
+            st1, p1 = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "operator one", "api_key": "xai-test", "save_key": False, "name": "OP1"},
+            )
+            st2, p2 = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "operator two", "api_key": "xai-test", "save_key": False, "name": "OP2"},
+            )
+
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+        self.assertTrue(p1["ok"])
+        self.assertTrue(p2["ok"])
+        self.assertNotEqual(p1["active"]["id"], p2["active"]["id"])
+        self.assertNotEqual(p1["active"]["portrait"], p2["active"]["portrait"])
+        self.assertRegex(p1["active"]["portrait"], r"^/assets/grok_1700001234_[0-9a-f]{8}\.png$")
+        self.assertRegex(p2["active"]["portrait"], r"^/assets/grok_1700001234_[0-9a-f]{8}\.png$")
+
+        for res in (p1, p2):
+            fn = os.path.basename(res["active"]["portrait"])
+            with open(os.path.join(self.assets_dir, fn), "rb") as fh:
+                self.assertEqual(fh.read(), png_bytes)
+
+        tmp_files = [f for f in os.listdir(self.assets_dir) if f.endswith(".tmp")]
+        self.assertEqual(tmp_files, [])
+
+        # Verify temp file cleanup if os.replace fails mid-write
+        with mock.patch("os.replace", side_effect=OSError("simulated disk error")):
+            with self.assertRaises(OSError):
+                deck_server._write_op_image(self.assets_dir, "grok_fail.png", png_bytes)
+        tmp_files = [f for f in os.listdir(self.assets_dir) if f.endswith(".tmp")]
+        self.assertEqual(tmp_files, [])
 
 
 if __name__ == "__main__":
