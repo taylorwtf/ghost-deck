@@ -396,5 +396,92 @@ assert_fail "patch-boot-adb-keys.sh rejects symlinked keys file" \
 
 PATH="$ORIG_PATH"
 
+# --- Test 10: Mode-matrix regression tests for boot/restore-adb-keys.sh ---
+ADB_MODE_MOCK_BIN="$TMPDIR_ROOT/adb_mode_mock_bin"
+mkdir -p "$ADB_MODE_MOCK_BIN"
+cat > "$ADB_MODE_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '%s\n' "${MOCK_STAT_UID:-0}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_STAT_TARGET:-}" ]; then
+    printf '%s\n' "${MOCK_STAT_MODE:-}"
+  else
+    printf '%s\n' "${MOCK_STAT_DEFAULT_MODE:-0700}"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$ADB_MODE_MOCK_BIN/stat"
+
+ADB_MODE_DIR="$TMPDIR_ROOT/adb_mode_matrix"
+mkdir -p "$ADB_MODE_DIR"
+chmod 700 "$ADB_MODE_DIR"
+ADB_MODE_SRC="$ADB_MODE_DIR/deck_adb_keys"
+ADB_MODE_DST="$ADB_MODE_DIR/adb_keys"
+printf '%s\n' "$KEY1" > "$ADB_MODE_SRC"
+printf '%s\n' "$KEY1" > "$ADB_MODE_DST"
+chmod 600 "$ADB_MODE_SRC" "$ADB_MODE_DST"
+
+PATH="$ADB_MODE_MOCK_BIN:$ORIG_PATH"
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in 0755 0750 0700 0644 0640 0600 2755; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$ADB_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "restore-adb-keys.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$ADB_MODE_DIR" 0
+
+  MOCK_STAT_TARGET="$ADB_MODE_SRC"
+  export MOCK_STAT_TARGET
+  assert_pass "restore-adb-keys.sh verify_trusted_source accepts safe mode $_m" \
+    verify_trusted_source "$ADB_MODE_SRC" 0
+
+  MOCK_STAT_TARGET="$ADB_MODE_DST"
+  export MOCK_STAT_TARGET
+  assert_pass "restore-adb-keys.sh verify_trusted_adb_keys_target accepts safe mode $_m" \
+    verify_trusted_adb_keys_target "$ADB_MODE_DST" "0 1000"
+done
+
+for _m in 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$ADB_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "restore-adb-keys.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$ADB_MODE_DIR" 0
+
+  MOCK_STAT_TARGET="$ADB_MODE_SRC"
+  export MOCK_STAT_TARGET
+  assert_fail "restore-adb-keys.sh verify_trusted_source rejects unsafe mode $_m" \
+    verify_trusted_source "$ADB_MODE_SRC" 0
+
+  MOCK_STAT_TARGET="$ADB_MODE_DST"
+  export MOCK_STAT_TARGET
+  assert_fail "restore-adb-keys.sh verify_trusted_adb_keys_target rejects unsafe mode $_m" \
+    verify_trusted_adb_keys_target "$ADB_MODE_DST" "0 1000"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$ADB_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "restore-adb-keys.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$ADB_MODE_DIR" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

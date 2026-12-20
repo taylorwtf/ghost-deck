@@ -432,5 +432,91 @@ assert_pass "99-deck.sh run_bcb_hygiene_once runs trusted helper and clears stal
 AFTER_HDR=$(dd if="$CASE_DIR/misc.img" bs=2048 count=1 2>/dev/null | sha256sum | awk '{print $1}')
 assert_eq "99-deck.sh end-to-end clears first 2048 bytes" "$AFTER_HDR" "$BCB_ZERO2048_SHA256"
 
+# ============================================================================
+# 10. Mode-matrix regression tests for boot/bcb_hygiene.sh fallback guards
+# ============================================================================
+BCB_MODE_MOCK_BIN="$TMPDIR_ROOT/bcb_mode_mock_bin"
+mkdir -p "$BCB_MODE_MOCK_BIN"
+cat > "$BCB_MODE_MOCK_BIN/stat" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-c" ] && [ "$2" = "%u" ]; then
+  printf '%s\n' "${MOCK_STAT_UID:-0}"
+  exit 0
+fi
+if [ "$1" = "-c" ] && [ "$2" = "%a" ]; then
+  if [ "${3:-}" = "${MOCK_STAT_TARGET:-}" ]; then
+    printf '%s\n' "${MOCK_STAT_MODE:-}"
+  else
+    printf '%s\n' "${MOCK_STAT_DEFAULT_MODE:-0700}"
+  fi
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$BCB_MODE_MOCK_BIN/stat"
+
+BCB_MODE_DIR="$TMPDIR_ROOT/bcb_mode_matrix"
+mkdir -p "$BCB_MODE_DIR"
+chmod 700 "$BCB_MODE_DIR"
+BCB_MODE_LOG="$BCB_MODE_DIR/bcb.log"
+printf 'bcb\n' > "$BCB_MODE_LOG"
+chmod 600 "$BCB_MODE_LOG"
+
+(
+  unset -f verify_trusted_dir verify_trusted_log verify_trusted_script get_uid get_mode 2>/dev/null || true
+  PATH="$BCB_MODE_MOCK_BIN:$ORIG_PATH"
+  MOCK_STAT_UID="0"
+  MOCK_STAT_DEFAULT_MODE="0700"
+  export PATH MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+  BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+  BCB_HYGIENE_LIB_ONLY=1
+  # shellcheck source=../boot/bcb_hygiene.sh
+  . "$REPO_ROOT/boot/bcb_hygiene.sh"
+
+  # Confirm fallback definitions are active (99-deck.sh was not sourced)
+  if command -v verify_trusted_script >/dev/null 2>&1; then
+    exit 19
+  fi
+
+  for _m in 0755 0750 0700 0644 0640 0600 2755; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
+
+    MOCK_STAT_TARGET="$BCB_MODE_DIR"
+    export MOCK_STAT_TARGET
+    verify_trusted_dir "$BCB_MODE_DIR" 0 || exit 21
+
+    MOCK_STAT_TARGET="$BCB_MODE_LOG"
+    export MOCK_STAT_TARGET
+    verify_trusted_log "$BCB_MODE_LOG" 0 || exit 22
+  done
+
+  for _m in 0777 0776 0775 0770 0720 0664 0602 0020 0002; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
+
+    MOCK_STAT_TARGET="$BCB_MODE_DIR"
+    export MOCK_STAT_TARGET
+    if verify_trusted_dir "$BCB_MODE_DIR" 0; then exit 31; fi
+
+    MOCK_STAT_TARGET="$BCB_MODE_LOG"
+    export MOCK_STAT_TARGET
+    if verify_trusted_log "$BCB_MODE_LOG" 0; then exit 32; fi
+  done
+
+  for _bad in "" "0888" "rwxr-xr-x"; do
+    MOCK_STAT_MODE="$_bad"
+    export MOCK_STAT_MODE
+    MOCK_STAT_TARGET="$BCB_MODE_DIR"
+    export MOCK_STAT_TARGET
+    if verify_trusted_dir "$BCB_MODE_DIR" 0; then exit 41; fi
+  done
+
+  exit 0
+)
+BCB_MODE_RC=$?
+assert_eq "boot/bcb_hygiene.sh fallback verify_trusted_dir and verify_trusted_log pass full mode matrix" "$BCB_MODE_RC" "0"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

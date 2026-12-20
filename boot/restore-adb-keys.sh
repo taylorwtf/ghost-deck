@@ -96,10 +96,12 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_vtd_dir"
     return 1
   }
-  if [ $(( (0$_vtd_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="directory $_vtd_dir has unsafe mode $_vtd_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_vtd_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_vtd_dir has unsafe mode $_vtd_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -146,10 +148,12 @@ verify_trusted_source() {
     TRUST_ERR="failed to stat mode for source $_vts_src"
     return 1
   }
-  if [ $(( (0$_vts_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="source $_vts_src has unsafe mode $_vts_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_vts_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="source $_vts_src has unsafe mode $_vts_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -187,10 +191,12 @@ verify_trusted_adb_keys_target() {
       TRUST_ERR="failed to stat mode for target $_vtk_dst"
       return 1
     }
-    if [ $(( (0$_vtk_mode) & 0022 )) -ne 0 ]; then
-      TRUST_ERR="target $_vtk_dst has unsafe mode $_vtk_mode (group/world-writable)"
-      return 1
-    fi
+    case "$_vtk_mode" in
+      *[2367]?|*[2367])
+        TRUST_ERR="target $_vtk_dst has unsafe mode $_vtk_mode (group/world-writable)"
+        return 1
+        ;;
+    esac
   fi
 
   return 0

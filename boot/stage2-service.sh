@@ -164,10 +164,12 @@ _s2_verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_dir"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -210,10 +212,12 @@ _s2_verify_trusted_file() {
     TRUST_ERR="failed to stat mode for file $_file"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="file $_file has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -288,10 +292,12 @@ _s2_write_health() {
   case "$_s2h_dmode" in
     ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): invalid parent mode"; return 1 ;;
   esac
-  if [ $(( (0$_s2h_dmode) & 0022 )) -ne 0 ]; then
-    stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
-    return 1
-  fi
+  case "$_s2h_dmode" in
+    *[2367]?|*[2367])
+      stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_file): unsafe parent mode $_s2h_dmode"
+      return 1
+      ;;
+  esac
 
   _s2h_tmp="${_s2h_file}.tmp.$$"
   for _s2h_f in "$_s2h_file" "$_s2h_tmp"; do
@@ -322,10 +328,12 @@ _s2_write_health() {
       case "$_s2h_fmode" in
         ''|*[!0-7]*) stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): invalid mode"; return 1 ;;
       esac
-      if [ $(( (0$_s2h_fmode) & 0022 )) -ne 0 ]; then
-        stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): unsafe mode $_s2h_fmode"
-        return 1
-      fi
+      case "$_s2h_fmode" in
+        *[2367]?|*[2367])
+          stage2_kmsg_log "[STAGE2] REFUSED stage2_health ($_s2h_f): unsafe mode $_s2h_fmode"
+          return 1
+          ;;
+      esac
     fi
   done
 

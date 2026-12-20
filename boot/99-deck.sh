@@ -82,10 +82,12 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_dir"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -128,10 +130,12 @@ verify_trusted_script() {
     TRUST_ERR="failed to stat mode for script $_script"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -174,10 +178,12 @@ verify_trusted_log() {
       TRUST_ERR="failed to stat mode for log $_log"
       return 1
     }
-    if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-      TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
-      return 1
-    fi
+    case "$_mode" in
+      *[2367]?|*[2367])
+        TRUST_ERR="log $_log has unsafe mode $_mode (group/world-writable)"
+        return 1
+        ;;
+    esac
   fi
 
   return 0
