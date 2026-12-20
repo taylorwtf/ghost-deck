@@ -35,7 +35,9 @@ VERIFY_UNVERIFIED = "unverified"
 # Default paths
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_OUT_DIR = str(PACKAGE_DIR / "out")
-DEFAULT_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
+DEFAULT_PROFILE_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
+DEFAULT_GUARD_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.lock")
+DEFAULT_LOCK_PATH = DEFAULT_PROFILE_LOCK_PATH
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")

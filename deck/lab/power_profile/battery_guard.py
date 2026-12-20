@@ -37,10 +37,10 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.power_profile import (
+    DEFAULT_GUARD_LOCK_PATH,
     DEFAULT_GUARD_LOG_PATH,
     DEFAULT_GUARD_STATE_PATH,
     DEFAULT_HIGH_PCT,
-    DEFAULT_LOCK_PATH,
     DEFAULT_LOW_PCT,
     ENV_OPT_IN,
     STANDBY_LOCK_CONTENTION,
@@ -181,7 +181,7 @@ class BatteryGuard:
         interval_seconds: float = 30.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
-        lock_path: str = DEFAULT_LOCK_PATH,
+        lock_path: str = DEFAULT_GUARD_LOCK_PATH,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: str = DEFAULT_GUARD_LOG_PATH,
         env: Optional[Mapping[str, str]] = None,
@@ -526,8 +526,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc", help="Procfs root path.")
     parser.add_argument(
         "--lock-path",
-        default=DEFAULT_LOCK_PATH,
-        help=f"Single-writer flock path (default: {DEFAULT_LOCK_PATH}).",
+        default=DEFAULT_GUARD_LOCK_PATH,
+        help=f"Single-writer flock path (default: {DEFAULT_GUARD_LOCK_PATH}).",
     )
     parser.add_argument(
         "--guard-state-path",

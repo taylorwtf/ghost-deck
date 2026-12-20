@@ -25,7 +25,7 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
 - **ZERO-MOCK**: Never synthesizes fake mW, thermal, `devfreq`, or PMIC readings.
 - **OFFLINE-FIRST**: Python 3 standard library only; zero external network calls.
 - **SELF-HEALING**: Catches all `OSError` and `PermissionError` failures, degrades cleanly to `STANDBY`, and always attempts baseline restoration on failure.
-- **Single-writer safety**: Acquires a non-blocking `flock` lockfile before mutating governors or PMIC nodes and refuses concurrent writers with `STANDBY` (`STANDBY_LOCK_CONTENTION`).
+- **Single-writer safety**: Acquires a non-blocking `flock` lockfile per sysfs control domain before mutating governors or PMIC nodes and refuses concurrent writers within the same domain with `STANDBY` (`STANDBY_LOCK_CONTENTION`). `profiles.py` defaults to `out/power_profile.lock` (`cpufreq`/`devfreq`) and `battery_guard.py` defaults to `out/battery_guard.lock` (`power_supply` PMIC), allowing both tools to run concurrently unless explicitly pointed at the same file via `--lock-path`.
 
 ## Unverified Hardware Assumptions
 
