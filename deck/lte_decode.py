@@ -61,7 +61,81 @@ def qc_ts(q):
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
+            CH_PCCH: "PCCH", CH_CCCH: "DL_CCCH", CH_DL_DCCH: "DL_DCCH"}
+
+# Qualcomm 0xB0C0 LTE RRC OTA channel tables matching qcsuper
+# (deck/lte/qcsuper/src/qcsuper/protocol/log_types.py & modules/pcap_dump.py)
+_LTE_CH_NB = {
+    45: "BCCH_BCH",
+    46: "BCCH_DL_SCH",
+    47: "PCCH",
+    48: "DL_CCCH",
+    49: "DL_DCCH",
+    50: "UL_CCCH",
+    52: "UL_DCCH",
+}
+_LTE_CH_V9 = {
+    8: "BCCH_BCH",
+    9: "BCCH_DL_SCH",
+    10: "MCCH",
+    11: "PCCH",
+    12: "DL_CCCH",
+    13: "DL_DCCH",
+    14: "UL_CCCH",
+    15: "UL_DCCH",
+}
+_LTE_CH_V0 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    3: "MCCH",
+    4: "PCCH",
+    5: "DL_CCCH",
+    6: "DL_DCCH",
+    7: "UL_CCCH",
+    8: "UL_DCCH",
+}
+_LTE_CH_V14 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    4: "MCCH",
+    5: "PCCH",
+    6: "DL_CCCH",
+    7: "DL_DCCH",
+    8: "UL_CCCH",
+    9: "UL_DCCH",
+}
+_LTE_CH_V19 = {
+    1: "BCCH_BCH",
+    3: "BCCH_DL_SCH",
+    6: "MCCH",
+    7: "PCCH",
+    8: "DL_CCCH",
+    9: "DL_DCCH",
+    10: "UL_CCCH",
+    11: "UL_DCCH",
+}
+
+_LTE_CH_TABLE_V9 = {**_LTE_CH_NB, **_LTE_CH_V9}
+_LTE_CH_TABLE_V14 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V14}
+_LTE_CH_TABLE_V19 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V19}
+_LTE_CH_TABLE_V0 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V0}
+
+
+def resolve_lte_channel(ext_header_ver, chtype):
+    """Map Qualcomm 0xB0C0 (ext_header_ver, chtype) to canonical logical channel name."""
+    if chtype in (254, 255):
+        return None
+    if 52 < chtype <= 61:
+        chtype -= 9
+    if ext_header_ver in (14, 15, 16, 20, 24, 25):
+        table = _LTE_CH_TABLE_V14
+    elif ext_header_ver == 19 or ext_header_ver >= 26:
+        table = _LTE_CH_TABLE_V19
+    elif ext_header_ver in (9, 12):
+        table = _LTE_CH_TABLE_V9
+    else:
+        table = _LTE_CH_TABLE_V0
+    return table.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
@@ -127,17 +201,14 @@ def mib_facts(val):
             "part_earfcn": str(pe_s)}
 
 def page_count(val):
-    try:
-        p = val["message"][1][1]
-    except Exception:
-        try:
-            p = val["message"]["c1"][1]
-        except Exception:
-            return 0
-    try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
-    except Exception:
+    if not isinstance(val, dict):
         return 0
+    c1 = _choice_get(val.get("message"), "c1")
+    p = _choice_get(c1, "paging")
+    if not isinstance(p, dict):
+        return 0
+    recs = p.get("pagingRecordList")
+    return len(recs) if isinstance(recs, list) else 0
 
 def parse_ext(payload):
     if len(payload) < 6:
@@ -162,8 +233,63 @@ def parse_ext(payload):
     if len(payload) < off + hsz:
         return None
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
+    if chtype in (254, 255):
+        return None
     body = payload[off + hsz: off + hsz + ln]
-    return phy, freq, sfn, chtype, body
+    return phy, freq, sfn, chtype, body, ev
+
+
+def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
+    """Parse and strictly dispatch a 0xB0C0 LTE RRC OTA frame by resolved logical channel."""
+    pr = parse_ext(body)
+    if not pr:
+        return None
+    phy, freq, sfn, chtype, msg, ev = pr
+    ch_name = resolve_lte_channel(ev, chtype)
+    if ch_name is None:
+        return None
+    if now is None:
+        now = time.time()
+    if adec_fn is None:
+        adec_fn = _adec
+    if dl_sch_fn is None:
+        dl_sch_fn = dl_sch_facts
+    rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+    mib_obs = None
+    pages = 0
+    page_recs = 0
+    sib1_row = None
+    if msg:
+        if ch_name == "BCCH_BCH":
+            v = adec_fn("BCCH_BCH_Message", msg, 2)
+            if v:
+                mfp = mib_facts(v)
+                if mfp:
+                    mib_obs = (qc_ts(qc_ts_raw), mfp)
+        elif ch_name == "PCCH":
+            v = adec_fn("PCCH_Message", msg, 2)
+            if v:
+                pages = 1
+                page_recs = page_count(v)
+        elif ch_name == "BCCH_DL_SCH":
+            f2 = dl_sch_fn(msg)
+            if f2:
+                rec.update({k: v for k, v in f2.items() if v is not None})
+                if f2.get("cell_id") is not None:
+                    sib1_row = (now, phy, freq, json.dumps(f2))
+    return {
+        "phy": phy,
+        "freq": freq,
+        "sfn": sfn,
+        "ev": ev,
+        "chtype": chtype,
+        "ch": ch_name,
+        "rec": rec,
+        "mib": mib_obs,
+        "pages": pages,
+        "page_recs": page_recs,
+        "sib1_row": sib1_row,
+    }
 
 def _choice_get(obj, key):
     if isinstance(obj, tuple) and len(obj) == 2:
@@ -442,69 +568,29 @@ def decode_once():
                             pages += 1
                             page_recs += page_count(v)
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                        pr = parse_ext(body)
-                        if pr:
-                            phy, freq, sfn, chtype, msg = pr
-                            ev = body[0]
+                        dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
+                        if dispatched:
+                            phy = dispatched["phy"]
+                            freq = dispatched["freq"]
                             key = (phy, freq)
                             existing = cells.get(key)
                             if existing is None:
                                 existing = known.get(key)
                             rec = dict(existing) if isinstance(existing, dict) else {}
-                            rec.update({"pci": phy, "earfcn": freq, "src": "diag",
-                                        "ch": CH_NAMES.get(chtype, hex(chtype)),
-                                        "t": time.time()})
-                            if msg:
-                                if ev > 0 and chtype in CH_NAMES:
-                                    if chtype == CH_BCCH_BCH:
-                                        v = _adec("BCCH_BCH_Message", msg, 2)
-                                        if v:
-                                            mfp = mib_facts(v)
-                                            if mfp:
-                                                mib_ts = qc_ts(struct.unpack("<Q", h[4:12])[0])
-                                                mibs.append((mib_ts, mfp, phy, freq))
-                                                rec["mib"] = mfp
-                                                rec["mib_t"] = mib_ts
-                                    elif chtype == CH_PCCH:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pc = page_count(v)
-                                            pages += 1
-                                            page_recs += pc
-                                            cp = cell_pages.setdefault(key, [0, 0])
-                                            cp[0] += 1
-                                            cp[1] += pc
-                                    elif chtype == CH_BCCH_DLSCH:
-                                        f2 = dl_sch_facts(msg)
-                                        if f2:
-                                            rec.update({k: v for k, v in f2.items() if v is not None})
-                                            if f2.get("cell_id") is not None:
-                                                sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                                else:
-                                    # chtype unreliable in v0 logs or unknown; strict UPER class-tries
-                                    v = _adec("BCCH_BCH_Message", msg, 2)
-                                    if v:
-                                        mfp = mib_facts(v)
-                                        if mfp:
-                                            mib_ts = qc_ts(struct.unpack("<Q", h[4:12])[0])
-                                            mibs.append((mib_ts, mfp, phy, freq))
-                                            rec["mib"] = mfp
-                                            rec["mib_t"] = mib_ts
-                                    else:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pc = page_count(v)
-                                            pages += 1
-                                            page_recs += pc
-                                            cp = cell_pages.setdefault(key, [0, 0])
-                                            cp[0] += 1
-                                            cp[1] += pc
-                                        else:
-                                            f2 = dl_sch_facts(msg)
-                                            if f2:
-                                                rec.update({k: v for k, v in f2.items() if v is not None})
-                                                if f2.get("cell_id") is not None:
-                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
+                            rec.update({k: v for k, v in dispatched["rec"].items() if v is not None})
+                            if dispatched["mib"] is not None:
+                                mib_ts, mfp = dispatched["mib"]
+                                mibs.append((mib_ts, mfp, phy, freq))
+                                rec["mib"] = mfp
+                                rec["mib_t"] = mib_ts
+                            if dispatched["pages"]:
+                                pages += dispatched["pages"]
+                                page_recs += dispatched["page_recs"]
+                                cp = cell_pages.setdefault(key, [0, 0])
+                                cp[0] += dispatched["pages"]
+                                cp[1] += dispatched["page_recs"]
+                            if dispatched["sib1_row"] is not None:
+                                sib1_rows.append(dispatched["sib1_row"])
                             cells[key] = rec
                             n_parsed += 1
             ring_key = ring + ":" + path
@@ -523,8 +609,9 @@ def decode_once():
                     manifest_shas[ring_key] = sz
                 except Exception:
                     pass
+        fresh_cells = cells
         if n_parsed > 0:
-            known.update(cells)
+            known.update(fresh_cells)
         for k, (cpages, crecs) in cell_pages.items():
             if k in known:
                 known[k]["paging_win"] = cpages
@@ -566,10 +653,11 @@ def decode_once():
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
             atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
-        try:
-            atomic_write_json(CELLS_F, list(known.values())[-200:])
-        except Exception:
-            pass
+        if n_parsed > 0 or mibs or cell_pages or not os.path.exists(CELLS_F):
+            try:
+                atomic_write_json(CELLS_F, list(known.values())[-200:])
+            except Exception:
+                pass
         try:
             with open(LTE_STATE, "r", encoding="utf-8") as fh:
                 prev_ls = json.load(fh)
@@ -579,7 +667,9 @@ def decode_once():
             pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), sim_val, json.dumps(latest))]
+        if n_parsed > 0 and fresh_cells:
+            fresh_latest = sorted(fresh_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
+            cells_rows = [(time.time(), sim_val, json.dumps(fresh_latest))]
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
