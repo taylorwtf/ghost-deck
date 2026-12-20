@@ -250,7 +250,8 @@ class TestLteDecodeBatching(unittest.TestCase):
         # Verify st["sha"] updated for both files
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["sha"], sizes)
+        expected_sha = {f"{self.ring_dir}:{name}": sz for name, sz in sizes.items()}
+        self.assertEqual(state["sha"], expected_sha)
 
         # Verify JSON sidecars and stdout summary
         for key in ("PHY_F", "MIB_F", "PAGE_F", "CELLS_F", "LTE_STATE"):
@@ -420,8 +421,13 @@ class TestLteDecodeBatching(unittest.TestCase):
 
                         with open(self.paths["STATE_F"]) as sf:
                             state_after_retry = json.load(sf)
-                        self.assertEqual(state_after_retry["offsets"], sizes)
-                        self.assertEqual(state_after_retry["sha"], sizes)
+                        expected_keys = (
+                            {f"{ring_dir}:{name}": sz for name, sz in sizes.items()}
+                            if mod is lte_decode
+                            else sizes
+                        )
+                        self.assertEqual(state_after_retry["offsets"], expected_keys)
+                        self.assertEqual(state_after_retry["sha"], expected_keys)
                         summary = json.loads(out.strip())
                         self.assertEqual(
                             summary, {"rrc_parsed": 5, "cells": 2, "mibs": 2, "pages": 2}
@@ -431,6 +437,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
     def test_commit_failure_preserves_nonzero_prior_offset_and_retries_only_new_bytes(self):
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
+        dlf_key = f"{self.ring_dir}:0001.dlf"
         chunk1 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-85))
         with open(dlf_path, "wb") as f:
             f.write(chunk1)
@@ -440,7 +447,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st1 = json.load(sf)
-        self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st1["offsets"][dlf_key], len(chunk1))
 
         # Append chunk2 and fail commit on Pass 2
         chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77))
@@ -450,15 +457,15 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertIn("db_err", err)
         with open(self.paths["STATE_F"]) as sf:
             st2 = json.load(sf)
-        self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st2["offsets"][dlf_key], len(chunk1))
 
         # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st3 = json.load(sf)
-        self.assertEqual(st3["offsets"]["0001.dlf"], len(chunk1) + len(chunk2))
-        self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["offsets"][dlf_key], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["sha"][dlf_key], len(chunk1) + len(chunk2))
 
         conn = sqlite3.connect(self.db_path)
         try:
@@ -473,6 +480,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         ignored_pkt = _dlf_packet(0x9999, b"\x00" * 8)
         trailing_incomplete = b"\x01\x02\x03\x04"
         dlf_path = os.path.join(self.ring_dir, "ignored.dlf")
+        dlf_key = f"{self.ring_dir}:ignored.dlf"
         with open(dlf_path, "wb") as f:
             f.write(ignored_pkt + trailing_incomplete)
 
@@ -484,7 +492,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
+        self.assertEqual(state["offsets"][dlf_key], len(ignored_pkt))
         self.assertEqual(state.get("sha", {}), {})
 
 

@@ -159,6 +159,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.phy_f = os.path.join(self.tmpdir, "phy_rssi.json")
 
         self._saved = {
+            "RINGS": list(lte_decode.RINGS),
             "RING": lte_decode.RING,
             "RFDB": lte_decode.RFDB,
             "LTE_STATE": lte_decode.LTE_STATE,
@@ -383,15 +384,17 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         lte_decode.decode_once()
 
         expected_sha = hashlib.sha256(blob).hexdigest()[:32]
+        dlf_key = f"{self.ring_dir}:{dlf_name}"
         conn = sqlite3.connect(self.rfdb)
         row = conn.execute(
-            "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
         ).fetchone()
         conn.close()
-        self.assertEqual(row, (dlf_name, len(blob), expected_sha))
+        self.assertEqual(row, (dlf_key, len(blob), expected_sha))
 
     def test_incremental_sha256_multi_cycle_appends_and_pruning(self):
         dlf_name = "growing.dlf"
+        dlf_key = f"{self.ring_dir}:{dlf_name}"
         dlf_path = os.path.join(self.ring_dir, dlf_name)
         rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-88))
         chunk = rec * 20
@@ -408,21 +411,22 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 expected_sha = hashlib.sha256(full_data).hexdigest()[:32]
                 conn = sqlite3.connect(self.rfdb)
                 row = conn.execute(
-                    "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                    "SELECT path, size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
                 ).fetchone()
                 conn.close()
-                self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
+                self.assertEqual(row, (dlf_key, len(full_data), expected_sha))
 
             self.assertEqual(spy_sha.call_count, 0)
-            self.assertIn(dlf_name, lte_decode._sha_cache)
+            self.assertIn(dlf_key, lte_decode._sha_cache)
 
             # Removing the file from RING must prune its cache entry on the next pass
             os.unlink(dlf_path)
             lte_decode.decode_once()
-            self.assertNotIn(dlf_name, lte_decode._sha_cache)
+            self.assertNotIn(dlf_key, lte_decode._sha_cache)
 
     def test_incremental_sha256_fallback_after_restart_and_inode_change(self):
         dlf_name = "restart.dlf"
+        dlf_key = f"{self.ring_dir}:{dlf_name}"
         dlf_path = os.path.join(self.ring_dir, dlf_name)
         rec1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-80)) * 5
         rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85)) * 5
@@ -445,7 +449,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             expected_after_restart = hashlib.sha256(rec1 + rec2).hexdigest()[:32]
             conn = sqlite3.connect(self.rfdb)
             row = conn.execute(
-                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
             ).fetchone()
             conn.close()
             self.assertEqual(row, (len(rec1 + rec2), expected_after_restart))
@@ -454,7 +458,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             rec3 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-92)) * 15
             # Prime cache for current inode/offset first so mismatch is strictly due to inode change
             st_now = os.stat(dlf_path)
-            lte_decode._sha_cache[dlf_name] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
+            lte_decode._sha_cache[dlf_key] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
 
             tmp_new = dlf_path + ".new"
             with open(tmp_new, "wb") as fh:
@@ -466,13 +470,14 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             expected_after_replace = hashlib.sha256(rec3).hexdigest()[:32]
             conn = sqlite3.connect(self.rfdb)
             row2 = conn.execute(
-                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
             ).fetchone()
             conn.close()
             self.assertEqual(row2, (len(rec3), expected_after_replace))
 
     def test_incremental_sha256_mid_pass_exception_does_not_corrupt_cache(self):
         dlf_name = "flaky.dlf"
+        dlf_key = f"{self.ring_dir}:{dlf_name}"
         dlf_path = os.path.join(self.ring_dir, dlf_name)
         chunk1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84)) * 4
         chunk2 = (
@@ -493,7 +498,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 fh.write(chunk1)
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 0)
-            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+            self.assertEqual(lte_decode._sha_cache[dlf_key][1], len(chunk1))
 
             # Cycle 2 appends chunk2 and crashes mid-file
             with open(dlf_path, "ab") as fh:
@@ -510,7 +515,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 lte_decode.decode_once()
 
             # Cached offset must remain at chunk1 length (uncorrupted)
-            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+            self.assertEqual(lte_decode._sha_cache[dlf_key][1], len(chunk1))
 
             # Cycle 3 replays cleanly without calling _sha256_file
             with mock.patch(
@@ -523,13 +528,14 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             expected_sha = hashlib.sha256(chunk1 + chunk2).hexdigest()[:32]
             conn = sqlite3.connect(self.rfdb)
             row = conn.execute(
-                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+                "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
             ).fetchone()
             conn.close()
             self.assertEqual(row, (len(chunk1 + chunk2), expected_sha))
 
     def test_incremental_sha256_truncated_trailing_packet_falls_back(self):
         dlf_name = "truncated.dlf"
+        dlf_key = f"{self.ring_dir}:{dlf_name}"
         dlf_path = os.path.join(self.ring_dir, dlf_name)
         good_rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-86))
         # Header claims ln=64 (52B body), but only 10B of body are present
@@ -546,7 +552,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         expected_sha = hashlib.sha256(blob).hexdigest()[:32]
         conn = sqlite3.connect(self.rfdb)
         row = conn.execute(
-            "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_name,)
+            "SELECT size, sha FROM ring_manifest WHERE path=?", (dlf_key,)
         ).fetchone()
         conn.close()
         self.assertEqual(row, (len(blob), expected_sha))
@@ -678,6 +684,126 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         sib1_pcis = [r[0] for r in conn.execute("SELECT pci FROM sib1 ORDER BY pci").fetchall()]
         conn.close()
         self.assertEqual(sib1_pcis, [203, 206])
+
+    def test_multi_ring_skips_missing_or_unreadable_usb_ring(self):
+        missing_usb = os.path.join(self.tmpdir, "missing_usb_ring")
+        lte_decode.RINGS = [missing_usb, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        dlf_path = os.path.join(self.ring_dir, "local.dlf")
+        payload = _pack_rrc_ota_ext(301, 2300, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_LOCAL", ev=2)
+        with open(dlf_path, "wb") as fh:
+            fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        lte_decode._rspec = self._make_channel_spec()
+        lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            state = json.load(fh)
+        self.assertEqual(state["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state["rrc_logs_total"], 1)
+        self.assertEqual(len(state["cells"]), 1)
+        self.assertEqual(state["cells"][0]["pci"], 301)
+
+        # Now simulate an unreadable usb_ring (PermissionError) and verify prior live cells survive
+        # when no new records are present, and a new record in self.ring_dir still decodes.
+        unreadable_usb = os.path.join(self.tmpdir, "unreadable_usb_ring")
+        os.makedirs(unreadable_usb, exist_ok=True)
+        lte_decode.RINGS = [unreadable_usb, self.ring_dir]
+        real_listdir = os.listdir
+
+        def guarded_listdir(path):
+            if path == unreadable_usb:
+                raise PermissionError(13, "Permission denied", path)
+            return real_listdir(path)
+
+        with mock.patch("lte_decode.os.listdir", side_effect=guarded_listdir):
+            lte_decode.decode_once()
+
+        with open(self.lte_state) as fh:
+            state_after = json.load(fh)
+        self.assertEqual(state_after["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state_after["rrc_logs_total"], 1)
+        self.assertEqual(len(state_after["cells"]), 1)
+
+        # If all configured rings are missing, decode_once must not abort with rrc_logs_total=-1
+        # or wipe existing cells in lte_state.json.
+        lte_decode.RINGS = [missing_usb, os.path.join(self.tmpdir, "also_missing")]
+        lte_decode.decode_once()
+        with open(self.lte_state) as fh:
+            state_all_missing = json.load(fh)
+        self.assertEqual(state_all_missing["state"], "DIAG_SIB_LIVE")
+        self.assertEqual(state_all_missing["rrc_logs_total"], 1)
+        self.assertEqual(len(state_all_missing["cells"]), 1)
+
+    def test_multi_ring_same_filename_uses_composite_manifest_and_sha_keys(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        usb_blob = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-81)) * 2
+        local_blob = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-93)) * 5
+        with open(os.path.join(usb_ring, "cap_001.dlf"), "wb") as fh:
+            fh.write(usb_blob)
+        with open(os.path.join(self.ring_dir, "cap_001.dlf"), "wb") as fh:
+            fh.write(local_blob)
+
+        lte_decode._rspec = False
+        lte_decode.decode_once()
+
+        usb_key = f"{usb_ring}:cap_001.dlf"
+        local_key = f"{self.ring_dir}:cap_001.dlf"
+
+        with open(self.state_f) as fh:
+            st = json.load(fh)
+        self.assertEqual(st["offsets"][usb_key], len(usb_blob))
+        self.assertEqual(st["offsets"][local_key], len(local_blob))
+        self.assertEqual(st["sha"][usb_key], len(usb_blob))
+        self.assertEqual(st["sha"][local_key], len(local_blob))
+        self.assertNotIn("cap_001.dlf", st["sha"])
+        self.assertIn(usb_key, lte_decode._sha_cache)
+        self.assertIn(local_key, lte_decode._sha_cache)
+
+        conn = sqlite3.connect(self.rfdb)
+        rows = dict(
+            (path, (size, sha))
+            for path, size, sha in conn.execute("SELECT path, size, sha FROM ring_manifest").fetchall()
+        )
+        conn.close()
+        self.assertEqual(
+            rows[usb_key],
+            (len(usb_blob), hashlib.sha256(usb_blob).hexdigest()[:32]),
+        )
+        self.assertEqual(
+            rows[local_key],
+            (len(local_blob), hashlib.sha256(local_blob).hexdigest()[:32]),
+        )
+        self.assertNotIn("cap_001.dlf", rows)
+
+    def test_multi_ring_qc_offset_computed_from_usb_ring_when_local_ring_empty(self):
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(usb_ring, exist_ok=True)
+        lte_decode.RINGS = [usb_ring, self.ring_dir]
+        lte_decode.RING = self.ring_dir
+
+        base_ticks = (1700000000 - lte_decode.QC_EPOCH) * 50
+        q_ts = base_ticks << 20
+        usb_dlf = os.path.join(usb_ring, "phy_only.dlf")
+        with open(usb_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-87), qc_time=q_ts))
+
+        expected_mtime = 1700000000.0 - 18.0
+        os.utime(usb_dlf, (expected_mtime, expected_mtime))
+
+        lte_decode._rspec = False
+        lte_decode.decode_once()
+
+        with open(self.state_f) as fh:
+            st = json.load(fh)
+        expected_offset = round(lte_decode.qc_ts(q_ts) - os.path.getmtime(usb_dlf), 1)
+        self.assertEqual(st.get("qc_offset"), expected_offset)
+        self.assertAlmostEqual(st["qc_offset"], 18.0, places=1)
 
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):

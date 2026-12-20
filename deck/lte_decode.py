@@ -11,8 +11,16 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
 
 from state_io import atomic_update_json, atomic_write_json
 
-RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
+_DEFAULT_RINGS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
+RINGS = list(_DEFAULT_RINGS)
 RING = RINGS[-1]
+
+
+def _active_rings():
+    rings = list(RINGS) if RINGS is not None else []
+    if tuple(rings) == _DEFAULT_RINGS and RING != _DEFAULT_RINGS[-1]:
+        return [RING] if RING else []
+    return rings
 
 def ensure_pycrate():
     try:
@@ -361,6 +369,7 @@ def decode_once():
         cells = {}
         n_parsed = 0
         phy_samples = collections.deque(maxlen=6000)
+        last_phy_file = None
         mibs = []
         pages = 0
         page_recs = 0
@@ -372,26 +381,36 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = [(ring, path) for ring in RINGS for path in sorted(os.listdir(ring))]
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+        ring_files = []
+        for ring in _active_rings():
+            if not ring:
+                continue
+            try:
+                names = sorted(os.listdir(ring))
+            except OSError:
+                continue
+            for path in names:
+                ring_files.append((ring, path))
+        ring_set = {f"{ring}:{path}" for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
         for ring, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
+            key = f"{ring}:{path}"
             p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(ring + ":" + path, 0)
+            off = st["offsets"].get(key, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(ring + ":" + path)
+                cached = _sha_cache.get(key)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
@@ -421,6 +440,7 @@ def decode_once():
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
                             phy_samples.append((qc_ts(q), rssi))
+                            last_phy_file = p
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
@@ -474,18 +494,18 @@ def decode_once():
                             cells[(phy, freq)] = rec
                             n_parsed += 1
             if hasher is not None:
-                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
+                _sha_cache[key] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(ring + ":" + path, None)
-            pending_offsets[ring + ":" + path] = off
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+                _sha_cache.pop(key, None)
+            pending_offsets[key] = off
+            if off >= sz and st.setdefault("sha", {}).get(key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((path, sz, hsh, time.time()))
-                    manifest_shas[path] = sz
+                    manifest_rows.append((key, sz, hsh, time.time()))
+                    manifest_shas[key] = sz
                 except Exception:
                     pass
         if n_parsed > 0:
@@ -493,12 +513,12 @@ def decode_once():
         cells = known
         if phy_samples:
             samples = list(phy_samples)
-            try:
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
-            except Exception:
-                pass
+            if last_phy_file is not None:
+                try:
+                    st["qc_offset"] = round(
+                        samples[-1][0] - os.path.getmtime(last_phy_file), 1)
+                except Exception:
+                    pass
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:
