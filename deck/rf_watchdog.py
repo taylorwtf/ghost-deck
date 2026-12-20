@@ -21,6 +21,7 @@ HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
 EVIL_TWIN_RECENCY_S = 300
+NEW_BSSID_CYCLE_CAP = 10
 _hb = 0
 _ha_lock = threading.Lock()
 _ha_queue = None
@@ -40,6 +41,14 @@ def fresh(rule, key, cool=900):
     return True
 
 def now(): return time.strftime("%FT%T%z")
+
+
+def _format_channel(chan, mhz):
+    if isinstance(chan, int) and not isinstance(chan, bool) and chan > 0:
+        return f"ch{chan}"
+    if isinstance(mhz, (int, float)) and not isinstance(mhz, bool) and mhz > 0:
+        return f"{mhz}MHz"
+    return "ch?"
 
 def _read_ha_token():
     try:
@@ -216,9 +225,9 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = sqlite3.connect(DB)
     try:
-        rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
+        rows = db.execute("select bssid,ssid,chan,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
-        wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_last = {bssid: last for bssid, _, _, _, _, _, last in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
@@ -250,15 +259,16 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
-        for bssid, ssid, mhz, rssi, cipher, last in rows:
+        cycle_new_bssid = 0
+        for bssid, ssid, chan, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
                 base["bssids"][bssid] = {"ssid": ssid, "first": last}
                 dirty = True
-                # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
-                if n_nb < 10:
+                # flood control: cap NEW_BSSID alerts per cycle, DB event always logged
+                if cycle_new_bssid < NEW_BSSID_CYCLE_CAP:
                     alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                   "data": f"{ssid} {bssid} ch{mhz}"})
+                                   "data": f"{ssid} {bssid} {_format_channel(chan, mhz)}"})
+                    cycle_new_bssid += 1
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
             if ssid and ssid != "<hidden>":

@@ -382,6 +382,108 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_new_bssid_per_cycle_cap_cycle2_delivery_and_wd_reset_recovery(self):
+        now_ts = time.time()
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        # Cycle 1: 15 new BSSIDs appear at once -> capped at NEW_BSSID_CYCLE_CAP (10) alerts,
+        # while all 15 are persisted in base["bssids"] and SQLite events.
+        cycle1_rows = [
+            (f"aa:01:00:00:00:{i:02x}", f"NetC1_{i}", 6, 2437, -55, "WPA2", "V", now_ts, now_ts)
+            for i in range(15)
+        ]
+        self._insert_wifi(cycle1_rows)
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+
+        c1_nb = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(c1_nb), rf_watchdog.NEW_BSSID_CYCLE_CAP)
+        self.assertEqual(len(base["bssids"]), 15)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 15)
+        c1_pushed_nb = [p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "NEW_BSSID"]
+        self.assertEqual(len(c1_pushed_nb), rf_watchdog.NEW_BSSID_CYCLE_CAP)
+
+        # Cycle 2: 3 more new BSSIDs arrive while Cycle 1's 10 NEW_BSSID alerts remain in alerts.
+        # All 3 must still be emitted to alerts, watchdog_state.json, and ha_push.
+        pushed.clear()
+        cycle2_rows = [
+            (f"aa:02:00:00:00:{i:02x}", f"NetC2_{i}", 36, 5180, -60, "WPA2", "V", now_ts + 10, now_ts + 10)
+            for i in range(3)
+        ]
+        self._insert_wifi(cycle2_rows)
+
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        c2_nb = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(c2_nb), rf_watchdog.NEW_BSSID_CYCLE_CAP + 3)
+        self.assertEqual(len(base["bssids"]), 18)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 18)
+        c2_pushed_nb = [p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "NEW_BSSID"]
+        self.assertEqual(len(c2_pushed_nb), 3)
+        self.assertTrue(all("NetC2_" in p[2]["data"] and "ch36" in p[2]["data"] for p in c2_pushed_nb))
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_doc = json.load(f)
+        out_c2 = [a for a in out_doc["alerts"] if a.get("rule") == "NEW_BSSID" and "NetC2_" in a.get("data", "")]
+        self.assertEqual(len(out_c2), 3)
+
+        # Cycle 3 (WD_RESET): clears base and alerts, repopulates 18 existing rows -> capped at 10.
+        pushed.clear()
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts + 20))
+
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+        reset_nb = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(reset_nb), rf_watchdog.NEW_BSSID_CYCLE_CAP)
+        self.assertEqual(len(base["bssids"]), 18)
+
+        # Cycle 4 (post-WD_RESET): another new BSSID arrives and must NOT be starved.
+        pushed.clear()
+        self._insert_wifi([
+            ("aa:04:00:00:00:01", "PostResetNet", 149, 5745, -52, "WPA2", "V", now_ts + 30, now_ts + 30),
+        ])
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        post_reset_nb = [a for a in alerts if a.get("rule") == "NEW_BSSID" and "PostResetNet" in a.get("data", "")]
+        self.assertEqual(len(post_reset_nb), 1)
+        self.assertEqual(post_reset_nb[0]["data"], "PostResetNet aa:04:00:00:00:01 ch149")
+        c4_pushed_nb = [p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "NEW_BSSID"]
+        self.assertEqual(len(c4_pushed_nb), 1)
+        self.assertEqual(c4_pushed_nb[0][2]["data"], "PostResetNet aa:04:00:00:00:01 ch149")
+
+    def test_new_bssid_channel_formatting_and_missing_chan_fallbacks(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("bb:00:00:00:00:01", "ChanValid24", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+            ("bb:00:00:00:00:02", "ChanValid5", 36, 5180, -52, "WPA2", "V", now_ts, now_ts),
+            ("bb:00:00:00:00:03", "ChanNone", None, 2462, -55, "WPA2", "V", now_ts, now_ts),
+            ("bb:00:00:00:00:04", "ChanZero", 0, 5745, -58, "WPA2", "V", now_ts, now_ts),
+            ("bb:00:00:00:00:05", "ChanAndMhzMissing", None, None, -60, "WPA2", "V", now_ts, now_ts),
+            ("bb:00:00:00:00:06", "ChanAndMhzZero", 0, 0, -61, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+
+        nb_data = [a["data"] for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(
+            nb_data,
+            [
+                "ChanValid24 bb:00:00:00:00:01 ch6",
+                "ChanValid5 bb:00:00:00:00:02 ch36",
+                "ChanNone bb:00:00:00:00:03 2462MHz",
+                "ChanZero bb:00:00:00:00:04 5745MHz",
+                "ChanAndMhzMissing bb:00:00:00:00:05 ch?",
+                "ChanAndMhzZero bb:00:00:00:00:06 ch?",
+            ],
+        )
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
