@@ -382,6 +382,97 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_normalize_base_lowercases_and_merges_all_bssid_maps(self):
+        mixed = {
+            "bssids": {
+                "AA:BB:CC:DD:EE:01": {"ssid": "HomeNet", "first": 200.0},
+                "aa:bb:cc:dd:ee:01": {"ssid": "<hidden>", "first": 100.0},
+                "11:22:33:44:55:AA": {"ssid": "UpperNet", "first": 150.0},
+            },
+            "ssid_bss": {
+                "HomeNet": {"AA:BB:CC:DD:EE:01": 2412, "aa:bb:cc:dd:ee:01": 2437},
+                "LegacyNet": [["AA:BB:CC:DD:EE:02", 5180], ["aa:bb:cc:dd:ee:02", 5200]],
+            },
+            "watch_state": {
+                "w:AA:BB:CC:DD:EE:01": {"last": 500.0},
+                "w:aa:bb:cc:dd:ee:01": {"last": 900.0},
+                "L:101:1950": {"last": 700.0},
+            },
+            "cipher_evt": {
+                "AA:BB:CC:DD:EE:01|OPEN": 10,
+                "aa:bb:cc:dd:ee:01|OPEN": 12,
+                "11:22:33:44:55:AA|WPA-PSK": 11,
+            },
+        }
+        norm, dirty = rf_watchdog.normalize_base(mixed)
+        self.assertTrue(dirty)
+        self.assertEqual(
+            norm["bssids"],
+            {
+                "aa:bb:cc:dd:ee:01": {"ssid": "HomeNet", "first": 100.0},
+                "11:22:33:44:55:aa": {"ssid": "UpperNet", "first": 150.0},
+            },
+        )
+        self.assertEqual(norm["ssid_bss"]["HomeNet"], {"aa:bb:cc:dd:ee:01": 2412})
+        self.assertEqual(norm["ssid_bss"]["LegacyNet"], {"aa:bb:cc:dd:ee:02": 5200})
+        self.assertEqual(
+            norm["watch_state"],
+            {"w:aa:bb:cc:dd:ee:01": {"last": 900.0}, "L:101:1950": {"last": 700.0}},
+        )
+        self.assertEqual(
+            norm["cipher_evt"],
+            {"aa:bb:cc:dd:ee:01|OPEN": 12, "11:22:33:44:55:aa|WPA-PSK": 11},
+        )
+        # Second pass on already-normalized base reports dirty=False
+        _, dirty_again = rf_watchdog.normalize_base(norm)
+        self.assertFalse(dirty_again)
+
+    def test_run_cycle_case_changes_no_false_evil_twin_and_matches_watchlist(self):
+        now_ts = time.time()
+        # Cycle 1: uppercase BSSID seen, watched via lowercase key, prior watch_state uppercase >30m ago
+        self._insert_wifi([
+            ("AA:BB:CC:DD:EE:FF", "CorpAP", 6, 2437, -55, "OPEN", "Vendor", now_ts - 3600, now_ts - 10),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:ff", now_ts - 4000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "watch_state": {"w:AA:BB:CC:DD:EE:FF": {"last": now_ts - 2500}},
+        }
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        # Cycle 2: same radio now reported in lowercase
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM wifi")
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            ("aa:bb:cc:dd:ee:ff", "CorpAP", 6, 2437, -52, "OPEN", "Vendor", now_ts - 3600, now_ts),
+        )
+        conn.commit()
+        conn.close()
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        new_bssid_alerts = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        evil_twin_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        watch_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(new_bssid_alerts), 1)
+        self.assertEqual(len(evil_twin_alerts), 0)
+        self.assertEqual(len(watch_alerts), 1)
+        self.assertIn("w:aa:bb:cc:dd:ee:ff", watch_alerts[0]["msg"])
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            new_events = conn.execute("SELECT data FROM events WHERE kind='NEW_BSSID'").fetchall()
+            cipher_events = conn.execute("SELECT data FROM events WHERE kind='CIPHER_OPEN'").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(new_events, [("aa:bb:cc:dd:ee:ff",)])
+        self.assertEqual(len(cipher_events), 1)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

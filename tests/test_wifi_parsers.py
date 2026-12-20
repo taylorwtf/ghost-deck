@@ -797,5 +797,227 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         self.assertEqual(state["wifi"], "LIVE")
 
 
+class TestRfCollectorBssidNormalizationAndMigration(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_bssid_norm_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.scan_path = os.path.join(self.tmpdir, "wifi_scan.json")
+        self._orig_db = rf_collector.DB
+        self._orig_paths = rf_collector.WIFISCAN_PATHS
+        rf_collector.DB = self.db_path
+        rf_collector.WIFISCAN_PATHS = (self.scan_path,)
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        self.oui = {"AABBCC": "LabVendor"}
+
+    def tearDown(self):
+        rf_collector.DB = self._orig_db
+        rf_collector.WIFISCAN_PATHS = self._orig_paths
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_cross_source_mixed_case_ingest_produces_single_canonical_record(self):
+        db = rf_collector.db_init()
+        try:
+            t0 = 1_750_000_000.0
+            # 1. Ingest uppercase BSSID via dumpsys_bss() (table + mWifiInfo parser)
+            dumpsys_out = (
+                "mWifiInfo SSID: FieldNet, BSSID: AA:BB:CC:DD:EE:FF, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -62, Link speed: 144Mbps, Frequency: 2437MHz, Net ID: 1\n"
+            )
+            fake_proc = subprocess.CompletedProcess(
+                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                returncode=0,
+                stdout=dumpsys_out.encode("utf-8"),
+                stderr=b"",
+            )
+            st1 = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+                mock.patch.object(rf_collector.time, "time", return_value=t0),
+            ):
+                rf_collector.wifi_poll(db, self.oui, st1)
+            self.assertEqual(st1["wifi_src"], "dumpsys")
+
+            # 2. Ingest lowercase BSSID via wpa_ctrl >= 60s later
+            wpa_out = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "  aa:bb:cc:dd:ee:ff \t2437\t-55\t[WPA2-PSK-CCMP][ESS]\tFieldNet\n"
+            )
+            st2 = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value=wpa_out),
+                mock.patch.object(rf_collector.time, "time", return_value=t0 + 65.0),
+            ):
+                rf_collector.wifi_poll(db, self.oui, st2)
+
+            # 3. Ingest mixed-case BSSID with surrounding whitespace via wifiscan_poll >= 60s later
+            t2 = t0 + 130.0
+            with open(self.scan_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "ts": t2,
+                        "rows": [
+                            ["FieldNet", " Aa:Bb:Cc:Dd:Ee:Ff ", -49, 6, 2437, "[WPA2-PSK-CCMP][ESS]"],
+                        ],
+                    },
+                    fh,
+                )
+            st3 = {}
+            with mock.patch.object(rf_collector.time, "time", return_value=t2 + 1.0):
+                self.assertTrue(rf_collector.wifiscan_poll(db, self.oui, st3))
+
+            wifi_rows = db.execute(
+                "SELECT bssid, ssid, rssi, vendor, first, last FROM wifi"
+            ).fetchall()
+            self.assertEqual(len(wifi_rows), 1)
+            self.assertEqual(
+                wifi_rows[0],
+                ("aa:bb:cc:dd:ee:ff", "FieldNet", -49, "LabVendor", t0, t2),
+            )
+
+            hist_keys = [
+                r[0] for r in db.execute("SELECT DISTINCT key FROM rssi_hist").fetchall()
+            ]
+            self.assertEqual(hist_keys, ["w:aa:bb:cc:dd:ee:ff"])
+            hist_vals = [
+                r[0] for r in db.execute("SELECT v FROM rssi_hist ORDER BY ts").fetchall()
+            ]
+            self.assertEqual(hist_vals, [-62.0, -55.0, -49.0])
+        finally:
+            db.close()
+
+    def test_db_init_migration_consolidates_mixed_case_and_is_idempotent(self):
+        # Seed a legacy user_version=0 database with mixed-case duplicates and LTE keys
+        raw = sqlite3.connect(self.db_path)
+        raw.executescript(
+            """
+            CREATE TABLE wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
+              cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
+            CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT);
+            CREATE TABLE cells(ts REAL,sim TEXT,data TEXT);
+            CREATE TABLE rssi_hist(key TEXT,ts REAL,v REAL);
+            CREATE TABLE watch(key TEXT,ts REAL);
+            CREATE TABLE notes(key TEXT,txt TEXT);
+            CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+            """
+        )
+        raw.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("AA:BB:CC:DD:EE:FF", "OldSSID", 1, 2412, -70, "?", "LabVendor", 100.0, 200.0),
+        )
+        raw.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("aa:bb:cc:dd:ee:ff", "NewSSID", 6, 2437, -52, "[WPA2-PSK-CCMP][ESS]", "LabVendor", 150.0, 300.0),
+        )
+        raw.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("11:22:33:44:55:AA", "UpperOnly", 36, 5180, -60, "[ESS]", "", 120.0, 220.0),
+        )
+        raw.executemany(
+            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            [
+                ("w:AA:BB:CC:DD:EE:FF", 100.0, -70.0),
+                ("w:aa:bb:cc:dd:ee:ff", 200.0, -52.0),
+                ("w:11:22:33:44:55:AA", 120.0, -60.0),
+                ("L:101:1950", 180.0, -45.0),
+            ],
+        )
+        raw.executemany(
+            "INSERT INTO watch VALUES(?,?)",
+            [
+                ("w:AA:BB:CC:DD:EE:FF", 110.0),
+                ("w:aa:bb:cc:dd:ee:ff", 250.0),
+                ("w:11:22:33:44:55:AA", 130.0),
+                ("L:101:1950", 190.0),
+            ],
+        )
+        raw.executemany(
+            "INSERT INTO notes VALUES(?,?)",
+            [
+                ("w:AA:BB:CC:DD:EE:FF", "Initial Note"),
+                ("w:aa:bb:cc:dd:ee:ff", "Latest Label"),
+                ("w:Aa:Bb:Cc:Dd:Ee:Ff", "   "),
+                ("w:11:22:33:44:55:AA", "Upper Note"),
+                ("L:101:1950", "Macro Tower"),
+            ],
+        )
+        raw.commit()
+        self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 0)
+        raw.close()
+
+        # First db_init() runs migration inside one transaction
+        db1 = rf_collector.db_init()
+        try:
+            self.assertEqual(db1.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db1.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertFalse(db1.in_transaction)
+
+            wifi_rows = db1.execute(
+                "SELECT bssid, ssid, chan, mhz, rssi, cipher, first, last FROM wifi ORDER BY bssid"
+            ).fetchall()
+            self.assertEqual(
+                wifi_rows,
+                [
+                    ("11:22:33:44:55:aa", "UpperOnly", 36, 5180, -60, "[ESS]", 120.0, 220.0),
+                    ("aa:bb:cc:dd:ee:ff", "NewSSID", 6, 2437, -52, "[WPA2-PSK-CCMP][ESS]", 100.0, 300.0),
+                ],
+            )
+
+            hist_rows = db1.execute("SELECT key, ts, v FROM rssi_hist ORDER BY ts").fetchall()
+            self.assertEqual(
+                hist_rows,
+                [
+                    ("w:aa:bb:cc:dd:ee:ff", 100.0, -70.0),
+                    ("w:11:22:33:44:55:aa", 120.0, -60.0),
+                    ("L:101:1950", 180.0, -45.0),
+                    ("w:aa:bb:cc:dd:ee:ff", 200.0, -52.0),
+                ],
+            )
+
+            watch_rows = db1.execute("SELECT key, ts FROM watch ORDER BY key").fetchall()
+            self.assertEqual(
+                watch_rows,
+                [
+                    ("L:101:1950", 190.0),
+                    ("w:11:22:33:44:55:aa", 130.0),
+                    ("w:aa:bb:cc:dd:ee:ff", 250.0),
+                ],
+            )
+
+            notes_rows = db1.execute("SELECT key, txt FROM notes ORDER BY key").fetchall()
+            self.assertEqual(
+                notes_rows,
+                [
+                    ("L:101:1950", "Macro Tower"),
+                    ("w:11:22:33:44:55:aa", "Upper Note"),
+                    ("w:aa:bb:cc:dd:ee:ff", "Latest Label"),
+                ],
+            )
+            snapshot_after_first = (
+                db1.execute("SELECT rowid, * FROM wifi ORDER BY bssid").fetchall(),
+                db1.execute("SELECT rowid, * FROM watch ORDER BY key").fetchall(),
+                db1.execute("SELECT rowid, * FROM notes ORDER BY key").fetchall(),
+            )
+        finally:
+            db1.close()
+
+        # Second db_init() is a no-op
+        db2 = rf_collector.db_init()
+        try:
+            self.assertEqual(db2.execute("PRAGMA user_version").fetchone()[0], 1)
+            snapshot_after_second = (
+                db2.execute("SELECT rowid, * FROM wifi ORDER BY bssid").fetchall(),
+                db2.execute("SELECT rowid, * FROM watch ORDER BY key").fetchall(),
+                db2.execute("SELECT rowid, * FROM notes ORDER BY key").fetchall(),
+            )
+            self.assertEqual(snapshot_after_first, snapshot_after_second)
+        finally:
+            db2.close()
+
+
 if __name__ == "__main__":
     unittest.main()

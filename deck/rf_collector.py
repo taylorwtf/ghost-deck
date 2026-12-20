@@ -42,7 +42,101 @@ TABLE_RETENTION_S = {
 }
 LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
+DB_SCHEMA_VERSION = 1
+
 def log(*a): print("[collector]", *a, flush=True)
+
+def normalize_bssid(bssid):
+    if not isinstance(bssid, str):
+        return ""
+    return bssid.strip().lower()
+
+def _migrate_bssid_case(c):
+    ver = c.execute("PRAGMA user_version").fetchone()[0]
+    if ver >= DB_SCHEMA_VERSION:
+        return
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        # 1. Consolidate wifi rows by canonical lowercase BSSID, keeping MIN(first),
+        #    MAX(last), and radio attributes from the newest sighting.
+        wifi_groups = {}
+        for row in c.execute(
+            "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last FROM wifi"
+        ).fetchall():
+            bssid = row[1]
+            if not isinstance(bssid, str):
+                continue
+            canon = normalize_bssid(bssid)
+            if not canon:
+                continue
+            wifi_groups.setdefault(canon, []).append(row)
+        for canon, grp in wifi_groups.items():
+            if len(grp) == 1 and grp[0][1] == canon:
+                continue
+            firsts = [r[8] for r in grp if r[8] is not None]
+            lasts = [r[9] for r in grp if r[9] is not None]
+            min_first = min(firsts) if firsts else None
+            max_last = max(lasts) if lasts else None
+            newest = max(grp, key=lambda r: (r[9] if r[9] is not None else -math.inf, r[0]))
+            rowids = [r[0] for r in grp]
+            placeholders = ",".join("?" * len(rowids))
+            c.execute(f"DELETE FROM wifi WHERE rowid IN ({placeholders})", rowids)
+            c.execute(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (canon, newest[2], newest[3], newest[4], newest[5], newest[6], newest[7], min_first, max_last),
+            )
+
+        # 2. Rewrite rssi_hist w: keys to lowercase (preserving non-Wi-Fi keys such as L:...).
+        c.execute(
+            "UPDATE rssi_hist "
+            "SET key = 'w:' || LOWER(TRIM(substr(key, 3))) "
+            "WHERE substr(key, 1, 2) = 'w:' "
+            "AND key != 'w:' || LOWER(TRIM(substr(key, 3)))"
+        )
+
+        # 3. Deduplicate watch w: keys to lowercase while keeping MAX(ts).
+        watch_groups = {}
+        for rowid, key, ts in c.execute(
+            "SELECT rowid, key, ts FROM watch WHERE substr(key, 1, 2) = 'w:'"
+        ).fetchall():
+            canon = "w:" + normalize_bssid(key[2:])
+            watch_groups.setdefault(canon, []).append((rowid, key, ts))
+        for canon, grp in watch_groups.items():
+            if len(grp) == 1 and grp[0][1] == canon:
+                continue
+            tss = [r[2] for r in grp if r[2] is not None]
+            max_ts = max(tss) if tss else None
+            rowids = [r[0] for r in grp]
+            placeholders = ",".join("?" * len(rowids))
+            c.execute(f"DELETE FROM watch WHERE rowid IN ({placeholders})", rowids)
+            c.execute("INSERT INTO watch(key, ts) VALUES(?,?)", (canon, max_ts))
+
+        # 4. Deduplicate notes w: keys to lowercase while keeping latest non-empty txt by rowid.
+        notes_groups = {}
+        for rowid, key, txt in c.execute(
+            "SELECT rowid, key, txt FROM notes WHERE substr(key, 1, 2) = 'w:' ORDER BY rowid ASC"
+        ).fetchall():
+            canon = "w:" + normalize_bssid(key[2:])
+            notes_groups.setdefault(canon, []).append((rowid, key, txt))
+        for canon, grp in notes_groups.items():
+            if len(grp) == 1 and grp[0][1] == canon:
+                continue
+            chosen_txt = grp[-1][2]
+            for _, _, txt in reversed(grp):
+                if isinstance(txt, str) and txt.strip():
+                    chosen_txt = txt
+                    break
+            rowids = [r[0] for r in grp]
+            placeholders = ",".join("?" * len(rowids))
+            c.execute(f"DELETE FROM notes WHERE rowid IN ({placeholders})", rowids)
+            c.execute("INSERT INTO notes(key, txt) VALUES(?,?)", (canon, chosen_txt))
+
+        c.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
 
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
@@ -62,6 +156,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
     c.commit()
+    _migrate_bssid_case(c)
     return c
 
 def load_oui():
@@ -157,8 +252,9 @@ def parse_dumpsys_wifi(out):
         except ValueError:
             continue
         ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
-        if is_valid_wifi_row(p[0], mhz, rssi, ssid=ssid):
-            rows.append((p[0], mhz, rssi, ssid))
+        bssid = normalize_bssid(p[0])
+        if is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid):
+            rows.append((bssid, mhz, rssi, ssid))
     if not rows:
         for ln in out.splitlines():
             if "mWifiInfo " not in ln:
@@ -171,7 +267,7 @@ def parse_dumpsys_wifi(out):
             sup_state = m_state.group(1).strip().upper() if m_state else ""
             if m_ssid and m_bssid and m_rssi and m_freq:
                 ssid = m_ssid.group(1).strip()
-                bssid = m_bssid.group(1).strip()
+                bssid = normalize_bssid(m_bssid.group(1))
                 rssi = int(m_rssi.group(1))
                 mhz = int(m_freq.group(1))
                 if is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid, supplicant_state=sup_state):
@@ -272,7 +368,7 @@ def wifiscan_poll(db, oui, st):
                 caps_raw = r[5] if len(r) > 5 else "?"
                 if not isinstance(bssid_raw, str):
                     continue
-                bssid = bssid_raw.strip()
+                bssid = normalize_bssid(bssid_raw)
                 if not bssid or ":" not in bssid:
                     continue
                 if any(isinstance(v, bool) for v in (lvl_raw, chan_raw, mhz_raw)):
@@ -326,7 +422,7 @@ def wifi_poll(db, oui, st):
         _LAST_DUMPSYS_DISCONNECTED = False
         raw_rows = dumpsys_bss()
         rows = [
-            (bssid, mhz, lvl, ssid)
+            (normalize_bssid(bssid), mhz, lvl, ssid)
             for bssid, mhz, lvl, ssid in raw_rows
             if is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid)
         ]
@@ -373,7 +469,7 @@ def wifi_poll(db, oui, st):
         p = ln.split("\t", 4)
         if len(p) < 4:
             continue
-        bssid = p[0].strip()
+        bssid = normalize_bssid(p[0])
         if not bssid or ":" not in bssid:
             continue
         freq, signal_level, flags = p[1].strip(), p[2].strip(), p[3].strip()
