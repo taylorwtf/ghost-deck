@@ -326,8 +326,9 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 #opPresets{display:flex;flex-wrap:wrap;margin-bottom:2px}
 .op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid var(--ui-border-default);border-radius:2px;color:#c2cce0;font-size:10px;font-weight:700;letter-spacing:1px;cursor:pointer}
 .op-chip:hover{border-color:var(--ui-border-active);color:#ffffff}
-.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0}
+.btn.op-go{background:#e21b79;border-color:#f57eb6;color:#ffffff;margin:0;font-family:inherit}
 .btn.op-go:hover{background:#f57eb6;color:#05080f;color:var(--ink-on-hot-hover);border-color:#ffffff}
+.btn.op-go:disabled{opacity:.55;cursor:not-allowed;background:#e21b79;border-color:#f57eb6;color:#ffffff}
 #palI{width:100%;margin-bottom:10px}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:13px;cursor:pointer}
 .pr:hover{background:#121828}
@@ -422,7 +423,7 @@ body.sleep .pulse{animation:none}
  animation:trackLock .62s cubic-bezier(.16,1,.3,1) .36s forwards}
 #bootOpStage{position:absolute;top:44px;right:72px;width:620px;height:448px;z-index:2;background:transparent;overflow:hidden;pointer-events:none;mix-blend-mode:lighten;transition:opacity .42s ease,transform .42s cubic-bezier(.22,1,.36,1)}
 #bootz.morph #bootOpStage{opacity:0;transform:scale(1.03)}
-#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent;mix-blend-mode:lighten}
+#bootRigCanvas,#bootVid,#bootOpImg{display:block;width:620px;height:520px;background:transparent}
 @keyframes opBreath{0%{transform:translateY(0px) scale(1)}50%{transform:translateY(-3px) scale(1.01)}100%{transform:translateY(0px) scale(1)}}
 #bootOpImg{animation:opBreath 4.2s ease-in-out infinite}
 .op-c{position:absolute;width:16px;height:16px;z-index:4;pointer-events:none}
@@ -876,7 +877,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   </div>
   <div class="dwrow" style="justify-content:space-between">
    <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
-   <span class="btn op-go" id="opGoBtn">GENERATE WITH GROK</span>
+   <button type="button" class="btn op-go" id="opGoBtn">GENERATE WITH GROK</button>
   </div>
  </div>
  <div id="foot">
@@ -1013,6 +1014,7 @@ function clearFieldError(inputEl,errEl){
    clearFieldError(inp,errEl);
    if(!_origFetch){
     try{sessionStorage.setItem("deck_token",v);}catch(e){}
+    document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";
     location.reload();
     return;
    }
@@ -1026,6 +1028,7 @@ function clearFieldError(inputEl,errEl){
      btn.textContent="AUTHENTICATE";
      if(resp&&resp.ok){
       try{sessionStorage.setItem("deck_token",v);}catch(e){}
+      document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";
       location.reload();
      }else if(resp&&resp.status===401){
       setFieldError(inp,errEl,"Invalid bearer token (HTTP 401). Check /root/deck/deck_token.");
@@ -1842,9 +1845,8 @@ function renderFx(){var s=M.state||{},i;
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
-  var _dt=window.deckToken?window.deckToken():"";
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
-   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+t.toUpperCase()+
+   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+'">'+t.toUpperCase()+
     ' ('+tabs[t][0]+')</a>';}}
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
@@ -2092,12 +2094,14 @@ function fXlbl(k){return k;}
 function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
  var tb=trendBadge(INS.contacts[k].slope);
  return tb?tb.html:'';}
-function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){return r.json()}).then(function(d){
- WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
- if(typeof F!=="undefined"&&F){F.watch=d.watch||[];if(VIEW==="field"&&typeof buildField==="function")buildField();}
- OCC=d.occ||{};PRES=d.presence_1h||0;
- if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});}).catch(function(){});
- fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h||{};HISTS_REV++;if(VIEW==="fx")drawFx2();if(VIEW==="graph")drawSigLab(false);if(M)render()}).catch(function(){});}
+function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+ if(!d||typeof d!=="object"||Array.isArray(d))return;
+ WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
+ if(typeof F!=="undefined"&&F){F.watch=wl;if(VIEW==="field"&&typeof buildField==="function")buildField();}
+ OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
+ if(DRAWK&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
+ if(M)render();}).catch(function(){});
+ fetch("/api/hists").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){if(!h||typeof h!=="object"||Array.isArray(h))return;HISTS=h;HISTS_REV++;if(VIEW==="fx")drawFx2();if(VIEW==="graph")drawSigLab(false);if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
  if(!d)return;
@@ -3146,12 +3150,22 @@ var BOOT_RAF=0;
  function relayTick(freq){if(!SND)return;try{var AC=window.AudioContext||window.webkitAudioContext;var ac=chirp.ac||(chirp.ac=new AC());
   if(ac.state==="suspended")return;var o=ac.createOscillator(),g=ac.createGain();o.type="triangle";o.frequency.value=freq||1850;
   g.gain.value=0.025;o.connect(g);g.connect(ac.destination);var nt=ac.currentTime;o.start(nt);o.stop(nt+0.007);}catch(e){}}
+ function teardownBootVid(release){
+  var bv=$("bootVid");
+  if(!bv)return;
+  try{bv.pause();}catch(e){}
+  if(release){
+   try{bv.removeAttribute("src");}catch(e){}
+   try{bv.load();}catch(e){}
+  }
+ }
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
   if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
+  teardownBootVid(true);
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);}
- function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
+ function done(){if(exiting)return;exiting=true;teardownBootVid(false);setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
   if(scRect&&scRect.width>0&&scRect.height>0){
@@ -3366,7 +3380,16 @@ var BOOT_RAF=0;
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
    raw.push({bin:mapBin(wf[i].mhz||2437),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
-  for(i=0;i<lc.length;i++){raw.push({bin:mapBin(1950),amp:68,sig:lc[i].rsrp||-82,lbl:"LTE PCI "+(lc[i].pci!=null?lc[i].pci:"?")});}
+  for(i=0;i<lc.length;i++){
+   var c=lc[i];if(!c)continue;
+   var rsrp=c.rsrp;
+   if(typeof rsrp!=="number"||!isFinite(rsrp)||rsrp<=-110)continue;
+   var earfcn=c.earfcn;
+   if(typeof earfcn!=="number"||!isFinite(earfcn))continue;
+   var fr=bandFreq(bandOf(earfcn),earfcn);
+   var lmhz=fr?parseFloat(fr.dl):NaN;
+   if(!isFinite(lmhz))continue;
+   raw.push({bin:mapBin(lmhz),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
   EMIT=raw;
   if(bootLoaded)return;
@@ -3410,7 +3433,6 @@ var BOOT_RAF=0;
 
 
 // ================= W3 PRESENCE =================
-var PRES=null;
 function loadPres(){if(!INS){fetchINS();}
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
@@ -3575,7 +3597,7 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   L.push("FIELD events 24h: "+F.evts.length);
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
- L.push("WATCHED: "+((M&&M.watch)||[]).join(", ")||"none");
+ L.push("WATCHED: "+(Object.keys(WATCH||{}).join(", ")||"none"));
  $("repB").textContent=L.join("\n");$("rep").style.display="block";}
 $("repX").onclick=function(){$("rep").style.display="none";};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
@@ -3584,7 +3606,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,img:null,imgReady:false,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0};
  window._opPulse=function(v){OP_STATE.alertPulse=Math.max(OP_STATE.alertPulse,v||1.0);};
 
  function applyOperator(op){
@@ -3596,14 +3618,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var bs=$("bootOpStat");if(bs)bs.textContent=op.video?"OPTICAL SYNC · 24FPS":"STATIC LOCK";
   var ot=$("opTitle");if(ot)ot.textContent="OP · "+nm;
   var os=$("opSrc");if(os)os.textContent=(op.source==="grok"?"GROK SYNTH":"LOCAL RIG")+" · 2D CANVAS";
+  var bz=$("bootz"),bootActive=!!(bz&&bz.parentNode&&(" "+bz.className+" ").indexOf(" morph ")<0);
   var bv=$("bootVid"),bi=$("bootOpImg");
   if(op.video){
    if(bi)bi.style.display="none";
-   if(bv){
+   if(bv&&bootActive){
     bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();}catch(e){}}
-    var bz=$("bootz");
-    if(!bz||bz.className!=="morph"){try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}}
+    try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}
    }
   }else{
    if(bv){
@@ -3619,10 +3641,28 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     }
    }
   }
+  var seq=(OP_STATE.imgSeq||0)+1;
+  OP_STATE.imgSeq=seq;
+  OP_STATE.imgReady=false;
+  OP_STATE.imgError=false;
   if(op.portrait){
    var im=new Image();
-   im.onload=function(){OP_STATE.img=im;OP_STATE.imgReady=true;};
-   im.src=op.portrait+"?t="+Date.now();
+   im.onload=function(){
+    if(OP_STATE.imgSeq!==seq)return;
+    OP_STATE.img=im;
+    OP_STATE.imgReady=true;
+    OP_STATE.imgError=false;
+   };
+   im.onerror=function(){
+    if(OP_STATE.imgSeq!==seq)return;
+    OP_STATE.img=null;
+    OP_STATE.imgReady=false;
+    OP_STATE.imgError=true;
+   };
+   im.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
+  }else{
+   OP_STATE.img=null;
+   OP_STATE.imgError=true;
   }
  }
 
@@ -3652,27 +3692,55 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  function selectOperator(it){
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
    body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
-  .then(function(r){return r.json();})
-  .then(function(d){if(d&&d.ok&&d.active){applyOperator(d.active);renderRoster();toast("operator "+d.active.name);}})
-  .catch(function(){});
+  .then(function(r){
+   return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+  })
+  .then(function(res){
+   var d=res.data;
+   if(res.ok&&d&&d.ok&&d.active){
+    applyOperator(d.active);
+    renderRoster();
+    toast("operator "+d.active.name);
+   }else{
+    var msg=(d&&d.err)?String(d.err):("operator switch failed"+(res.status?" (HTTP "+res.status+")":""));
+    toast(msg);
+    sfx("alert");
+   }
+  })
+  .catch(function(){
+   toast("operator switch failed (network error)");
+   sfx("alert");
+  });
  }
 
- function loadOperators(){
-  fetch("/api/operator/list").then(function(r){return r.json();}).then(function(d){
-   if(!d)return;
-   OP_STATE.items=d.items||[];
+ function loadOperators(preserveStatus){
+  fetch("/api/operator/list").then(function(r){
+   if(!r||!r.ok){
+    var err=new Error("HTTP "+(r?r.status:"ERR"));
+    err.status=r?r.status:0;
+    throw err;
+   }
+   return r.json();
+  }).then(function(d){
+   if(!d||!Array.isArray(d.items))return;
+   OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
    if(d.active)applyOperator(d.active);
    renderRoster();
    var gs=$("opGenStat");
-   if(gs)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
-  }).catch(function(){});
+   if(gs&&!preserveStatus)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+  }).catch(function(err){
+   var gs=$("opGenStat");
+   var msg=(err&&err.status)?"OPERATOR ROSTER UNAVAILABLE (HTTP "+err.status+")":"OPERATOR ROSTER UNAVAILABLE";
+   if(gs&&!preserveStatus)gs.textContent=msg;
+   if(typeof toast==="function")toast(msg);
+  });
  }
  loadOperators();
 
- // Pause splash video on ENTER DECK to free Chrome 56 hardware decoder
+ // Tactile lock chime on ENTER DECK (boot video teardown is centralized in done()/stopAnim())
  var eb=$("enterB");
- if(eb){eb.addEventListener("click",function(){sfx("lock");var bv=$("bootVid");if(bv){try{bv.pause();}catch(e){}}});}
+ if(eb){eb.addEventListener("click",function(){sfx("lock");});}
 
  // Wire tactile audio detents on nav tabs & top buttons
  var tabs=document.querySelectorAll("#tabs .tab");
@@ -3701,10 +3769,13 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
  var go=$("opGoBtn");
  if(go)go.onclick=function(){
+  if(OP_STATE.generating||go.disabled)return;
   var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat"),errEl=$("opPromptErr");
   var prompt=(pr&&pr.value||"").trim();
   if(!prompt){setFieldError(pr,errEl,"Operator prompt is required.");if(st)st.textContent="PROMPT REQUIRED";return;}
   clearFieldError(pr,errEl);
+  OP_STATE.generating=true;
+  go.disabled=true;
   sfx("lock");
   go.textContent="SYNTHESIZING...";
   if(st)st.textContent="CALLING XAI GROK IMAGINE...";
@@ -3714,12 +3785,14 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
   })
   .then(function(res){
+   OP_STATE.generating=false;
+   go.disabled=false;
    go.textContent="GENERATE WITH GROK";
    var d=res.data;
    if(res.ok&&d&&d.ok&&d.active){
     clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
-    applyOperator(d.active);loadOperators();sfx("lock");toast("operator "+d.active.name+" live");
+    applyOperator(d.active);loadOperators(true);sfx("lock");toast("operator "+d.active.name+" live");
    }else{
     var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));
     setFieldError(pr,errEl,msg);
@@ -3727,6 +3800,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     sfx("alert");
    }
   }).catch(function(){
+   OP_STATE.generating=false;
+   go.disabled=false;
    go.textContent="GENERATE WITH GROK";
    setFieldError(pr,errEl,"Network error calling operator generator.");
    if(st)st.textContent="NETWORK ERROR";
@@ -3785,6 +3860,12 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    var dw=iw*fit,dh=ih*fit;
    var dx=(W-dw)/2,dy0=(H-dh)/2+dy+4;
    x.drawImage(OP_STATE.img,dx,dy0,dw,dh);
+  }else if(OP_STATE.imgError){
+   x.save();
+   x.fillStyle="#ff4d9e";x.font="700 11px 'JetBrains Mono',monospace";
+   x.textAlign="center";
+   x.fillText("PORTRAIT UNAVAILABLE",W/2,H/2);
+   x.restore();
   }else{
    x.fillStyle="#2dccd3";x.font="700 11px 'JetBrains Mono',monospace";
    x.fillText("LOADING OPERATOR...",64,H/2);
