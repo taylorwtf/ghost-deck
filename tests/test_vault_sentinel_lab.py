@@ -412,6 +412,89 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertFalse(res_big["ok"])
         self.assertEqual(res_big["err"], "too_large")
 
+    def test_usb_prefixed_ring_files_disambiguate_and_enforce_confinement(
+        self,
+    ) -> None:
+        usb_ring = self.root / "usb_ring"
+        usb_ring.mkdir()
+
+        shared_name = "0001.dlf"
+        local_payload = b"LOCAL-RING-COLLISION-PAYLOAD-0001"
+        usb_payload = b"USB-RING-COLLISION-PAYLOAD-0001!!"
+        (self.ring_dir / shared_name).write_bytes(local_payload)
+        (usb_ring / shared_name).write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        # Direct hash_confined_ring_file checks
+        res_local = hash_confined_ring_file(shared_name, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(res_local["ok"])
+        self.assertEqual(res_local["sha256"], local_sha)
+        self.assertEqual(res_local["name"], shared_name)
+
+        res_usb = hash_confined_ring_file("usb__" + shared_name, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(res_usb["ok"])
+        self.assertEqual(res_usb["sha256"], usb_sha)
+        self.assertEqual(res_usb["name"], "usb__" + shared_name)
+
+        # Strict confinement: usb__ prefix must NOT fall back to local ring
+        res_no_usb = hash_confined_ring_file("usb__" + shared_name, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res_no_usb["ok"])
+        self.assertEqual(res_no_usb["err"], "missing")
+
+        # Malformed usb__ prefixed names rejected
+        for bad in ("usb__", "usb__.", "usb__..", "usb__../canary.txt", "usb__a/b.dlf"):
+            res_bad = hash_confined_ring_file(bad, ring_dirs=(self.ring_dir, usb_ring))
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["err"], "invalid_name")
+
+        # Legacy unprefixed USB-only file still resolves via fallback
+        legacy_usb = "legacy_usb_only.dlf"
+        legacy_bytes = b"LEGACY-USB-ONLY-FILE"
+        (usb_ring / legacy_usb).write_bytes(legacy_bytes)
+        res_legacy = hash_confined_ring_file(legacy_usb, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(res_legacy["ok"])
+        self.assertEqual(res_legacy["sha256"], hashlib.sha256(legacy_bytes).hexdigest())
+
+        # End-to-end seal_ring_manifest + verify_ledger_and_files with colliding filenames
+        dual_db = self.root / "dual_rf.db"
+        conn = sqlite3.connect(str(dual_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                (shared_name, len(local_payload), local_sha[:32], 1700000001.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb__" + shared_name, len(usb_payload), usb_sha[:32], 1700000002.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        dual_out = self.root / "dual_out"
+        seal_res = seal_ring_manifest(
+            out_dir=dual_out,
+            rfdb_path=dual_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 2)
+        self.assertEqual(seal_res["skipped"], [])
+
+        ver = verify_ledger_and_files(
+            ledger_path=dual_out / "vault_ledger.jsonl",
+            key_path=dual_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 2)
+        self.assertEqual(ver["errors"], [])
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:

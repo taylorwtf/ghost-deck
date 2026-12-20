@@ -19,6 +19,7 @@ BCB_HEX_BOOTONCE_BOOTLOADER="62 6f 6f 74 6f 6e 63 65 2d 62 6f 6f 74 6c 6f 61 64 
 BCB_MISC_LINK="${BCB_MISC_LINK:-/dev/block/bootdevice/by-name/misc}"
 BCB_MISC_ALT_LINK="${BCB_MISC_ALT_LINK:-/dev/block/by-name/misc}"
 BCB_BACKUP_DIR="${BCB_BACKUP_DIR:-/data/adb/bcb_backup}"
+BCB_MAX_BACKUPS="${BCB_MAX_BACKUPS:-10}"
 BCB_KMSG_PATH="${BCB_KMSG_PATH:-/dev/kmsg}"
 BCB_LOG_FILE="${BCB_LOG_FILE:-}"
 BCB_LOG_MAX_BYTES="${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}"
@@ -267,25 +268,29 @@ fi
 
 # Log to the boot log and /dev/kmsg (when writable and safe).
 bcb_log() {
-  _msg="[BCB] $1"
+  _bcb_msg="[BCB] $1"
+  _kmsg_written=0
   if [ -n "${BCB_LOG_FILE:-}" ]; then
     if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
       rotate_log "$BCB_LOG_FILE" "${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}" "${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
-      printf '%s\n' "$_msg" >> "$BCB_LOG_FILE" 2>/dev/null
+      printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" 2>/dev/null
     else
-      printf '%s\n' "$_msg" >&2
+      printf '%s\n' "$_bcb_msg" >&2
     fi
   elif command -v boot_log >/dev/null 2>&1; then
-    boot_log "$_msg"
+    boot_log "$_bcb_msg"
+    if [ -n "${KMSG:-}" ] && [ "${KMSG:-}" = "${BCB_KMSG_PATH:-}" ]; then
+      _kmsg_written=1
+    fi
   else
-    printf '%s\n' "$_msg" >&2
+    printf '%s\n' "$_bcb_msg" >&2
   fi
 
-  if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+  if [ "$_kmsg_written" -eq 0 ] && [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
     if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      printf '<6>%s\n' "$_bcb_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
     elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      printf '<6>%s\n' "$_bcb_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
     fi
   fi
 }
@@ -631,41 +636,108 @@ backup_bcb_header() {
   _ts=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || printf 'unknown')
   _short=$(printf '%s' "$_before_sha" | cut -c1-12)
   _dest="$_backup_dir/bcb-header-${_ts}-${_short}.bin"
+  _tmp="$_backup_dir/.bcb-header-${_ts}-${_short}.$$.tmp"
 
   if [ -L "$_dest" ]; then
     BCB_ERR="backup destination $_dest is a symlink"
     return 1
   fi
+  if [ -L "$_tmp" ]; then
+    BCB_ERR="backup staging path $_tmp is a symlink"
+    return 1
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
 
-  (umask 077 && cp "$_hdr_file" "$_dest" 2>/dev/null) || {
-    BCB_ERR="failed to write BCB backup to $_dest"
+  (umask 077 && cp "$_hdr_file" "$_tmp" 2>/dev/null) || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to write BCB backup to $_tmp"
     return 1
   }
-  chmod 600 "$_dest" 2>/dev/null || {
-    BCB_ERR="failed to chmod 600 BCB backup $_dest"
+  chmod 600 "$_tmp" 2>/dev/null || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to chmod 600 BCB backup $_tmp"
+    return 1
+  }
+
+  if [ -L "$_tmp" ] || [ ! -f "$_tmp" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup staging file $_tmp missing or not a regular file"
+    return 1
+  fi
+  _bak_mode=$(get_mode "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to stat mode for backup staging file $_tmp"
+    return 1
+  }
+  case "$_bak_mode" in
+    600|0600) ;;
+    *)
+      [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+      BCB_ERR="backup staging file $_tmp has unexpected mode $_bak_mode (expected 600)"
+      return 1
+      ;;
+  esac
+  _bak_len=$(get_file_size "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to stat backup file $_tmp"
+    return 1
+  }
+  if [ "$_bak_len" -ne "$BCB_HEADER_BYTES" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup file $_tmp size mismatch (got ${_bak_len}, expected ${BCB_HEADER_BYTES})"
+    return 1
+  fi
+  _bak_sha=$(sha256_file "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to hash backup file $_tmp"
+    return 1
+  }
+  if [ "$_bak_sha" != "$_before_sha" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup SHA-256 mismatch (got ${_bak_sha}, expected ${_before_sha})"
+    return 1
+  fi
+
+  if [ -L "$_dest" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup destination $_dest is a symlink"
+    return 1
+  fi
+  mv -f "$_tmp" "$_dest" 2>/dev/null || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to move staged BCB backup $_tmp to $_dest"
     return 1
   }
   sync
 
-  if [ -L "$_dest" ] || [ ! -f "$_dest" ]; then
-    BCB_ERR="backup file $_dest missing or not a regular file"
-    return 1
-  fi
-  _bak_len=$(get_file_size "$_dest") || {
-    BCB_ERR="failed to stat backup file $_dest"
-    return 1
-  }
-  if [ "$_bak_len" -ne "$BCB_HEADER_BYTES" ]; then
-    BCB_ERR="backup file $_dest size mismatch (got ${_bak_len}, expected ${BCB_HEADER_BYTES})"
-    return 1
-  fi
-  _bak_sha=$(sha256_file "$_dest") || {
-    BCB_ERR="failed to hash backup file $_dest"
-    return 1
-  }
-  if [ "$_bak_sha" != "$_before_sha" ]; then
-    BCB_ERR="backup SHA-256 mismatch (got ${_bak_sha}, expected ${_before_sha})"
-    return 1
+  _max_backups="${BCB_MAX_BACKUPS:-10}"
+  case "$_max_backups" in
+    ''|*[!0-9]*) _max_backups=10 ;;
+  esac
+  while [ "${#_max_backups}" -gt 1 ] && [ "${_max_backups#0}" != "$_max_backups" ]; do
+    _max_backups="${_max_backups#0}"
+  done
+  if [ "$_max_backups" -gt 0 ]; then
+    _bak_count=0
+    for _bf in "$_backup_dir"/bcb-header-*.bin; do
+      [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+      _bak_count=$((_bak_count + 1))
+    done
+    if [ "$_bak_count" -gt "$_max_backups" ]; then
+      _bak_excess=$((_bak_count - _max_backups))
+      _bak_removed=0
+      for _bf in "$_backup_dir"/bcb-header-*.bin; do
+        if [ "$_bak_removed" -ge "$_bak_excess" ]; then
+          break
+        fi
+        [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+        if [ "$_bf" = "$_dest" ]; then
+          continue
+        fi
+        rm -f "$_bf" 2>/dev/null || true
+        _bak_removed=$((_bak_removed + 1))
+      done
+    fi
   fi
 
   BCB_LAST_BACKUP_PATH="$_dest"
