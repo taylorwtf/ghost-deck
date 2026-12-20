@@ -17,9 +17,12 @@ Guardrails:
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
+import stat
+import subprocess
 import sys
 import threading
 import time
@@ -73,7 +76,28 @@ DEFAULT_RETENTION_S = DEFAULT_SQLITE_RETENTION_S
 DEFAULT_MAX_DB_BYTES = DEFAULT_SQLITE_MAX_BYTES
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
+DEFAULT_SYS_ROOT = "/sys"
+DEFAULT_IW_TIMEOUT = 2.0
 LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy")
+ALL_LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy", "hw_capabilities", "prima_field_evidence")
+
+# Known USB Wi-Fi drivers capable of monitor mode (e.g., Tier-1 AR9271 ath9k_htc).
+MONITOR_USB_DRIVERS = (
+    "ath9k_htc",
+    "rt2800usb",
+    "rtl88xxau",
+    "rtl8812au",
+    "mt7601u",
+    "mt76x2u",
+    "mt76x0u",
+    "carl9170",
+    "zd1211rw",
+)
+_USB_DRIVER_CONTROL_ENTRIES = frozenset(
+    {"bind", "unbind", "uevent", "module", "new_id", "remove_id"}
+)
+_USB_BOUND_DEV_RE = re.compile(r"^[0-9]+-[0-9A-Za-z._:-]+$")
+_WIRELESS_IFACE_TYPES = frozenset({801, 802, 803})
 
 # Fields whose availability on the stock Lenovo Tab 4 10 Plus (TB-X704V)
 # prima 3.18.140 wpa_supplicant driver requires on-device hardware verification.
@@ -332,6 +356,380 @@ def parse_bss(raw, fallback_bssid=None):
     }
 
 
+def _read_sysfs_text(path):
+    """Read a sysfs file strictly read-only, returning stripped text or None."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def probe_prima_con_mode(sys_root=DEFAULT_SYS_ROOT, con_mode_path=None):
+    """Read-only inspection of /sys/module/wlan/parameters/con_mode.
+
+    Records whether con_mode exists, its current integer value, and whether
+    the attribute is root-writable (owner write bit set), without ever writing.
+    """
+    path = (
+        con_mode_path
+        if con_mode_path is not None
+        else os.path.join(sys_root, "module", "wlan", "parameters", "con_mode")
+    )
+    if not os.path.exists(path):
+        return {
+            "path": path,
+            "exists": False,
+            "value": None,
+            "raw_value": None,
+            "root_writable": False,
+            "mode_octal": None,
+            "monitor_mode_active": False,
+            "status": "ABSENT",
+            "error": None,
+        }
+
+    try:
+        st = os.stat(path)
+        mode = stat.S_IMODE(st.st_mode)
+        root_writable = bool(mode & stat.S_IWUSR)
+        mode_octal = oct(mode)
+    except OSError as exc:
+        return {
+            "path": path,
+            "exists": True,
+            "value": None,
+            "raw_value": None,
+            "root_writable": False,
+            "mode_octal": None,
+            "monitor_mode_active": False,
+            "status": "UNREADABLE",
+            "error": str(exc),
+        }
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            raw_value = fh.read().strip()
+    except OSError as exc:
+        return {
+            "path": path,
+            "exists": True,
+            "value": None,
+            "raw_value": None,
+            "root_writable": root_writable,
+            "mode_octal": mode_octal,
+            "monitor_mode_active": False,
+            "status": "UNREADABLE",
+            "error": str(exc),
+        }
+
+    int_val = _safe_int(raw_value)
+    return {
+        "path": path,
+        "exists": True,
+        "value": int_val,
+        "raw_value": raw_value,
+        "root_writable": root_writable,
+        "mode_octal": mode_octal,
+        "monitor_mode_active": int_val == 4,
+        "status": "OBSERVED",
+        "error": None,
+    }
+
+
+def probe_wireless_interfaces_and_usb(sys_root=DEFAULT_SYS_ROOT):
+    """Read-only scan of /sys/class/net and /sys/bus/usb/drivers for secondary/monitor radios."""
+    net_root = os.path.join(sys_root, "class", "net")
+    usb_drivers_root = os.path.join(sys_root, "bus", "usb", "drivers")
+
+    sys_net_exists = os.path.isdir(net_root)
+    sys_usb_drivers_exists = os.path.isdir(usb_drivers_root)
+
+    wireless_interfaces = []
+    secondary_wireless_interfaces = []
+    monitor_interfaces = []
+
+    if sys_net_exists:
+        try:
+            iface_names = sorted(os.listdir(net_root))
+        except OSError:
+            iface_names = []
+
+        for iface in iface_names:
+            iface_dir = os.path.join(net_root, iface)
+            if not os.path.isdir(iface_dir):
+                continue
+
+            iface_type = _safe_int(_read_sysfs_text(os.path.join(iface_dir, "type")))
+            has_wireless = os.path.exists(os.path.join(iface_dir, "wireless"))
+            has_phy = os.path.exists(os.path.join(iface_dir, "phy80211"))
+            is_monitor_type = iface_type in _WIRELESS_IFACE_TYPES
+
+            if not (has_wireless or has_phy or is_monitor_type):
+                continue
+
+            driver = None
+            driver_link = os.path.join(iface_dir, "device", "driver")
+            if os.path.exists(driver_link):
+                try:
+                    driver = os.path.basename(os.path.realpath(driver_link)) or None
+                except OSError:
+                    driver = None
+
+            device_path = os.path.join(iface_dir, "device")
+            is_usb = False
+            if driver in MONITOR_USB_DRIVERS:
+                is_usb = True
+            elif os.path.exists(device_path):
+                try:
+                    if "/usb" in os.path.realpath(device_path).lower():
+                        is_usb = True
+                except OSError:
+                    pass
+
+            operstate = _read_sysfs_text(os.path.join(iface_dir, "operstate"))
+            is_monitor = is_monitor_type or iface.startswith("mon")
+            is_secondary = iface != "wlan0" and not iface.startswith("p2p")
+
+            entry = {
+                "name": iface,
+                "type": iface_type,
+                "operstate": operstate,
+                "driver": driver,
+                "is_usb": is_usb,
+                "is_monitor": is_monitor,
+                "is_secondary": is_secondary,
+            }
+            wireless_interfaces.append(entry)
+            if is_secondary:
+                secondary_wireless_interfaces.append(iface)
+            if is_monitor:
+                monitor_interfaces.append(iface)
+
+    usb_monitor_drivers = []
+    if sys_usb_drivers_exists:
+        try:
+            present_drivers = sorted(os.listdir(usb_drivers_root))
+        except OSError:
+            present_drivers = []
+
+        for drv in present_drivers:
+            if drv not in MONITOR_USB_DRIVERS:
+                continue
+            drv_dir = os.path.join(usb_drivers_root, drv)
+            if not os.path.isdir(drv_dir):
+                continue
+            bound = []
+            try:
+                for item in sorted(os.listdir(drv_dir)):
+                    if item in _USB_DRIVER_CONTROL_ENTRIES:
+                        continue
+                    if _USB_BOUND_DEV_RE.match(item):
+                        bound.append(item)
+            except OSError:
+                bound = []
+            usb_monitor_drivers.append(
+                {
+                    "driver": drv,
+                    "driver_loaded": True,
+                    "bound_devices": bound,
+                }
+            )
+
+    has_bound_usb_monitor = any(bool(d["bound_devices"]) for d in usb_monitor_drivers)
+    dual_radio_available = bool(
+        secondary_wireless_interfaces or monitor_interfaces or has_bound_usb_monitor
+    )
+
+    return {
+        "sys_net_exists": sys_net_exists,
+        "sys_usb_drivers_exists": sys_usb_drivers_exists,
+        "wireless_interfaces": wireless_interfaces,
+        "secondary_wireless_interfaces": secondary_wireless_interfaces,
+        "monitor_interfaces": monitor_interfaces,
+        "usb_monitor_drivers": usb_monitor_drivers,
+        "dual_radio_available": dual_radio_available,
+    }
+
+
+def parse_iw_phy(raw):
+    """Parse `iw phy` output for supported interface modes and nl80211 RTT/FTM features."""
+    if not raw or not raw.strip():
+        return {
+            "phys": [],
+            "phy_count": 0,
+            "interface_modes": [],
+            "supports_monitor": False,
+            "supports_mesh": False,
+            "supports_ftm_responder": False,
+            "supports_ftm_initiator": False,
+            "supports_rtt_ftm": False,
+        }
+
+    phys = []
+    current = None
+    in_modes = False
+
+    for line in raw.splitlines():
+        m_phy = re.match(r"^Wiphy\s+(\S+)", line.strip())
+        if m_phy:
+            if current is not None:
+                phys.append(current)
+            current = {
+                "name": m_phy.group(1),
+                "interface_modes": [],
+                "supports_monitor": False,
+                "supports_mesh": False,
+                "supports_ftm_responder": False,
+                "supports_ftm_initiator": False,
+            }
+            in_modes = False
+            continue
+
+        if current is None:
+            continue
+
+        stripped = line.strip()
+        lower = stripped.lower()
+
+        if lower.startswith("supported interface modes:"):
+            in_modes = True
+            continue
+
+        if in_modes:
+            if stripped.startswith("*"):
+                mode = stripped.lstrip("*").strip()
+                if mode and mode not in current["interface_modes"]:
+                    current["interface_modes"].append(mode)
+                    mode_l = mode.lower()
+                    if mode_l == "monitor":
+                        current["supports_monitor"] = True
+                    if "mesh" in mode_l:
+                        current["supports_mesh"] = True
+                continue
+            elif stripped:
+                in_modes = False
+
+        if "ftm_responder" in lower or "ftm responder" in lower:
+            current["supports_ftm_responder"] = True
+        if "ftm_initiator" in lower or "ftm initiator" in lower:
+            current["supports_ftm_initiator"] = True
+
+    if current is not None:
+        phys.append(current)
+
+    all_modes = sorted({m for p in phys for m in p["interface_modes"]})
+    supports_monitor = any(p["supports_monitor"] for p in phys)
+    supports_mesh = any(p["supports_mesh"] for p in phys)
+    supports_ftm_responder = any(p["supports_ftm_responder"] for p in phys)
+    supports_ftm_initiator = any(p["supports_ftm_initiator"] for p in phys)
+
+    return {
+        "phys": phys,
+        "phy_count": len(phys),
+        "interface_modes": all_modes,
+        "supports_monitor": supports_monitor,
+        "supports_mesh": supports_mesh,
+        "supports_ftm_responder": supports_ftm_responder,
+        "supports_ftm_initiator": supports_ftm_initiator,
+        "supports_rtt_ftm": supports_ftm_responder or supports_ftm_initiator,
+    }
+
+
+def probe_iw_phy(timeout=DEFAULT_IW_TIMEOUT, iw_bin="iw", runner=None):
+    """Optionally query `iw phy` with a bounded timeout and graceful fallback."""
+    empty = {
+        "available": False,
+        "status": "UNAVAILABLE",
+        "reason": "iw_not_found",
+        "phys": [],
+        "phy_count": 0,
+        "interface_modes": [],
+        "supports_monitor": False,
+        "supports_mesh": False,
+        "supports_ftm_responder": False,
+        "supports_ftm_initiator": False,
+        "supports_rtt_ftm": False,
+    }
+    run_fn = runner if runner is not None else subprocess.run
+    try:
+        proc = run_fn(
+            [iw_bin, "phy"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        return empty
+    except subprocess.TimeoutExpired:
+        out = dict(empty)
+        out["status"] = "TIMEOUT"
+        out["reason"] = "iw_timeout"
+        return out
+    except OSError as exc:
+        out = dict(empty)
+        out["status"] = "ERROR"
+        out["reason"] = f"iw_os_error:{exc}"
+        return out
+
+    if proc.returncode != 0:
+        out = dict(empty)
+        out["status"] = "ERROR"
+        out["reason"] = f"iw_exit_{proc.returncode}"
+        return out
+
+    parsed = parse_iw_phy(proc.stdout or "")
+    return {
+        "available": True,
+        "status": "OBSERVED",
+        "reason": "OK",
+        **parsed,
+    }
+
+
+def probe_hw_capabilities(
+    sys_root=DEFAULT_SYS_ROOT,
+    query_iw=True,
+    iw_timeout=DEFAULT_IW_TIMEOUT,
+    iw_bin="iw",
+    iw_runner=None,
+):
+    """Build a read-only hardware capability inventory for prima, USB dongles, and nl80211."""
+    con_mode = probe_prima_con_mode(sys_root=sys_root)
+    interfaces = probe_wireless_interfaces_and_usb(sys_root=sys_root)
+    if query_iw:
+        iw_phy = probe_iw_phy(timeout=iw_timeout, iw_bin=iw_bin, runner=iw_runner)
+    else:
+        iw_phy = {
+            "available": False,
+            "status": "SKIPPED",
+            "reason": "iw_query_disabled",
+            "phys": [],
+            "phy_count": 0,
+            "interface_modes": [],
+            "supports_monitor": False,
+            "supports_mesh": False,
+            "supports_ftm_responder": False,
+            "supports_ftm_initiator": False,
+            "supports_rtt_ftm": False,
+        }
+
+    monitor_capable = bool(
+        (con_mode["exists"] and con_mode["root_writable"])
+        or interfaces["dual_radio_available"]
+        or iw_phy["supports_monitor"]
+    )
+    return {
+        "sys_root": str(sys_root),
+        "prima_con_mode": con_mode,
+        "interfaces": interfaces,
+        "iw_phy": iw_phy,
+        "dual_radio_available": interfaces["dual_radio_available"],
+        "monitor_capable": monitor_capable,
+    }
+
+
 def init_lab_db(db_path=DEFAULT_DB):
     """Initialize the isolated lab SQLite store (never touches rf.db)."""
     parent = os.path.dirname(os.path.abspath(db_path))
@@ -376,6 +774,26 @@ def init_lab_db(db_path=DEFAULT_DB):
             ftm_initiator INTEGER,
             raw_keys TEXT
         );
+        CREATE TABLE IF NOT EXISTS hw_capabilities (
+            ts REAL,
+            con_mode_exists INTEGER,
+            con_mode_value INTEGER,
+            con_mode_root_writable INTEGER,
+            dual_radio_available INTEGER,
+            iw_available INTEGER,
+            supports_monitor INTEGER,
+            supports_mesh INTEGER,
+            supports_rtt_ftm INTEGER,
+            capabilities_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS prima_field_evidence (
+            ts REAL,
+            field TEXT,
+            status TEXT,
+            observed_in_signal_poll INTEGER,
+            observed_in_bss_count INTEGER,
+            bss_total INTEGER
+        );
         """
     )
     conn.commit()
@@ -391,10 +809,17 @@ def prune_lab_db(
     batch_size=1000,
     max_batches=20,
 ):
-    """Prune expired rows across probe_cycles, signal_poll, and bss_phy."""
+    """Prune expired rows across probe_cycles, signal_poll, bss_phy, and capability tables."""
+    existing = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    tables = tuple(tbl for tbl in ALL_LAB_DB_TABLES if tbl in existing) or LAB_DB_TABLES
     return prune_sqlite_tables(
         conn,
-        LAB_DB_TABLES,
+        tables,
         now=now,
         retention_s=retention_s,
         max_db_bytes=max_db_bytes,
@@ -404,18 +829,40 @@ def prune_lab_db(
     )
 
 
+def evaluate_prima_field_evidence(signal_data, bss_records):
+    """Compare live SIGNAL_POLL and BSS responses against UNVERIFIED_PRIMA_FIELDS.
+
+    Returns a per-field dict mapping each of the 8 UNVERIFIED_PRIMA_FIELDS to
+    either ``"observed"`` or ``"absent"`` along with source counts.
+    """
+    evidence = {}
+    bss_list = bss_records or []
+    bss_total = len(bss_list)
+    for field in UNVERIFIED_PRIMA_FIELDS:
+        in_sig = bool(signal_data and signal_data.get(field) is not None)
+        bss_hits = sum(1 for rec in bss_list if rec.get(field) is not None)
+        observed = in_sig or bss_hits > 0
+        sources = []
+        if in_sig:
+            sources.append("signal_poll")
+        if bss_hits > 0:
+            sources.append("bss")
+        evidence[field] = {
+            "status": "observed" if observed else "absent",
+            "sources": sources,
+            "observed_in_signal_poll": in_sig,
+            "observed_in_bss_count": bss_hits,
+            "bss_total": bss_total,
+        }
+    return evidence
+
+
 def summarize_unverified_fields(signal_data, bss_records):
     """Report which unverified prima fields were observed vs missing in this cycle."""
+    evidence = evaluate_prima_field_evidence(signal_data, bss_records)
     status = {}
     for field, note in UNVERIFIED_PRIMA_FIELDS.items():
-        observed = False
-        if signal_data and signal_data.get(field) is not None:
-            observed = True
-        if not observed:
-            for rec in bss_records:
-                if rec.get(field) is not None:
-                    observed = True
-                    break
+        observed = evidence[field]["status"] == "observed"
         status[field] = "OBSERVED" if observed else ("STANDBY:" + note)
     return status
 
@@ -430,6 +877,11 @@ def probe_once(
     jsonl_max_bytes=DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups=DEFAULT_JSONL_BACKUPS,
     candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    sys_root=DEFAULT_SYS_ROOT,
+    query_iw=True,
+    iw_timeout=DEFAULT_IW_TIMEOUT,
+    iw_bin="iw",
+    iw_runner=None,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
     t0 = time.monotonic()
@@ -475,9 +927,20 @@ def probe_once(
             reason = "NO_LIVE_WIFI"
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+    field_evidence_detail = evaluate_prima_field_evidence(signal_data, bss_records)
+    field_evidence = {
+        field: info["status"] for field, info in field_evidence_detail.items()
+    }
     field_status = summarize_unverified_fields(signal_data, bss_records)
+    hw_caps = probe_hw_capabilities(
+        sys_root=sys_root,
+        query_iw=query_iw,
+        iw_timeout=iw_timeout,
+        iw_bin=iw_bin,
+        iw_runner=iw_runner,
+    )
 
-    cycle = {
+    cycle_jsonl = {
         "ts": ts,
         "status": status,
         "reason": reason,
@@ -487,6 +950,11 @@ def probe_once(
         "signal_poll": signal_data,
         "bss": bss_records,
         "unverified_prima_fields": field_status,
+        "prima_field_evidence": field_evidence,
+    }
+    cycle = {
+        **cycle_jsonl,
+        "hw_capabilities": hw_caps,
     }
 
     if db_conn is not None:
@@ -537,16 +1005,53 @@ def probe_once(
                     json.dumps(rec["raw_keys"]),
                 ),
             )
+        con_mode = hw_caps["prima_con_mode"]
+        iw_phy = hw_caps["iw_phy"]
+        db_conn.execute(
+            "INSERT INTO hw_capabilities VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                ts,
+                int(bool(con_mode["exists"])),
+                con_mode["value"],
+                int(bool(con_mode["root_writable"])),
+                int(bool(hw_caps["dual_radio_available"])),
+                int(bool(iw_phy["available"])),
+                int(bool(iw_phy["supports_monitor"])),
+                int(bool(iw_phy["supports_mesh"])),
+                int(bool(iw_phy["supports_rtt_ftm"])),
+                json.dumps(hw_caps),
+            ),
+        )
+        for field, info in field_evidence_detail.items():
+            db_conn.execute(
+                "INSERT INTO prima_field_evidence VALUES(?,?,?,?,?,?)",
+                (
+                    ts,
+                    field,
+                    info["status"],
+                    int(bool(info["observed_in_signal_poll"])),
+                    info["observed_in_bss_count"],
+                    info["bss_total"],
+                ),
+            )
         db_conn.commit()
 
+    hw_caps_record = {
+        "record_type": "hw_capabilities",
+        "ts": ts,
+        "hw_capabilities": hw_caps,
+    }
     if jsonl_writer is not None:
-        jsonl_writer.append(cycle)
+        jsonl_writer.append(cycle_jsonl)
+        jsonl_writer.append(hw_caps_record)
     elif jsonl_path:
-        RotatingJsonlWriter(
+        writer = RotatingJsonlWriter(
             jsonl_path,
             max_total_bytes=jsonl_max_bytes,
             backup_count=jsonl_backups,
-        ).append(cycle)
+        )
+        writer.append(cycle_jsonl)
+        writer.append(hw_caps_record)
 
     return cycle
 
@@ -597,6 +1102,8 @@ def main(argv=None):
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="seconds between cycles")
     parser.add_argument("--duration", type=float, default=0.0, help="total run duration in seconds (0=forever)")
     parser.add_argument("--max-bss", type=int, default=DEFAULT_MAX_BSS, help="max BSSIDs queried per cycle")
+    parser.add_argument("--sys-root", default=DEFAULT_SYS_ROOT, help="sysfs root for read-only hardware inventory")
+    parser.add_argument("--no-iw", action="store_true", help="skip optional `iw phy` capability query")
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
     args = parser.parse_args(argv)
 
@@ -643,6 +1150,8 @@ def main(argv=None):
                 jsonl_writer=jsonl_writer,
                 timeout=args.timeout,
                 max_bss=args.max_bss,
+                sys_root=args.sys_root,
+                query_iw=not args.no_iw,
             )
             now_mono = time.monotonic()
             if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:

@@ -648,6 +648,145 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
 
+    def test_wifi_phy_probe_and_motion_lab_graduation_gates(self) -> None:
+        self.assertIn("wifi_phy_probe", lab_gates.list_registered_lab_gates())
+        self.assertIn("wifi_motion_lab", lab_gates.list_registered_lab_gates())
+
+        phy_dir = Path(self.tmpdir) / "wifi_phy_probe"
+        phy_dir.mkdir()
+        # Empty dir -> PENDING & not graduation ready
+        pending_phy = lab_gates.evaluate_registered_lab_gates("wifi_phy_probe", phy_dir)
+        self.assertFalse(pending_phy["graduation_ready"])
+        self.assertEqual(pending_phy["gates"][0]["status"], "PENDING")
+        self.assertEqual(pending_phy["gates"][1]["status"], "PENDING")
+        self.assertEqual(pending_phy["gates"][2]["status"], "PENDING")
+        self.assertEqual(pending_phy["gates"][3]["status"], "BLOCKED")
+
+        # Build fake sysfs hardware capability inventory
+        fake_sys = Path(self.tmpdir) / "fake_sys"
+        con_mode = fake_sys / "module" / "wlan" / "parameters" / "con_mode"
+        con_mode.parent.mkdir(parents=True)
+        con_mode.write_text("0\n", encoding="utf-8")
+        os.chmod(con_mode, 0o644)
+        hw_caps = wifi_phy_probe.probe_hw_capabilities(sys_root=str(fake_sys), query_iw=False)
+
+        # Write a STANDBY / stale cycle -> FAIL Gate 1 & Gate 2
+        stale_jsonl = phy_dir / "wifi_phy.jsonl"
+        runtime.append_jsonl(
+            stale_jsonl,
+            {
+                "ts": 1_750_000_000.0,
+                "status": "LIVE",
+                "reason": "OK",
+                "sock_path": "/data/vendor/wifi/wpa/sockets/wlan0",
+                "latency_ms": 12.5,
+                "bss_count": 1,
+                "signal_poll": {"status": "LIVE", "rssi": -55},
+                "bss": [{"bssid": "aa:bb:cc:dd:ee:ff", "age": 180}],
+                "prima_field_evidence": {f: "absent" for f in lab_gates.REQUIRED_PRIMA_FIELDS},
+            },
+        )
+        fail_phy = lab_gates.evaluate_wifi_phy_probe_gates(phy_dir, max_scan_age_s=60.0)
+        self.assertFalse(fail_phy["graduation_ready"])
+        self.assertEqual(fail_phy["gates"][0]["status"], "FAIL")
+        self.assertIn("freshness budget", fail_phy["gates"][0]["reason"])
+        self.assertEqual(fail_phy["gates"][1]["status"], "FAIL")
+        self.assertIn("missing recorded hw_capabilities", fail_phy["gates"][1]["reason"])
+
+        # Write passing live JSONL + hw_capabilities + soak report -> graduation_ready=True
+        stale_jsonl.unlink()
+        passing_evidence = {f: "observed" for f in lab_gates.REQUIRED_PRIMA_FIELDS}
+        passing_evidence["snr"] = "absent"
+        runtime.append_jsonl(
+            stale_jsonl,
+            {
+                "ts": 1_750_000_100.0,
+                "status": "LIVE",
+                "reason": "OK",
+                "sock_path": "/data/vendor/wifi/wpa/sockets/wlan0",
+                "latency_ms": 18.0,
+                "bss_count": 1,
+                "signal_poll": {"status": "LIVE", "rssi": -52, "noise": -94},
+                "bss": [{"bssid": "aa:bb:cc:dd:ee:ff", "age": 3}],
+                "prima_field_evidence": passing_evidence,
+            },
+        )
+        runtime.append_jsonl(
+            stale_jsonl,
+            {
+                "record_type": "hw_capabilities",
+                "ts": 1_750_000_100.0,
+                "hw_capabilities": hw_caps,
+            },
+        )
+        runtime.write_json_atomic(
+            phy_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 175.0,
+                "new_oom_events": [],
+            },
+        )
+        pass_phy = lab_gates.evaluate_registered_lab_gates("wifi_phy_probe", phy_dir)
+        self.assertTrue(pass_phy["graduation_ready"])
+        self.assertEqual(pass_phy["gates"][0]["status"], "PASS")
+        self.assertEqual(pass_phy["gates"][1]["status"], "PASS")
+        self.assertEqual(pass_phy["gates"][1]["absent_fields"], ["snr"])
+        self.assertEqual(len(pass_phy["gates"][1]["observed_fields"]), 7)
+        self.assertEqual(pass_phy["gates"][2]["status"], "PASS")
+        self.assertEqual(pass_phy["gates"][3]["status"], "READY")
+
+        # wifi_motion_lab graduation gates: PENDING -> FAIL (stale/no hw_caps) -> PASS (via sibling phy_dir)
+        motion_dir = Path(self.tmpdir) / "wifi_motion_lab"
+        motion_dir.mkdir()
+        pending_motion = lab_gates.evaluate_registered_lab_gates("wifi_motion_lab", motion_dir)
+        self.assertFalse(pending_motion["graduation_ready"])
+        self.assertEqual(pending_motion["gates"][0]["status"], "PENDING")
+
+        runtime.write_json_atomic(
+            motion_dir / "wifi_motion_state.json",
+            {
+                "state": "STILL",
+                "link_status": "LIVE",
+                "source": "signal_poll",
+                "samples_live": 40,
+                "drop_rate_pct": 0.5,
+                "ts_epoch": 1_750_000_000.0,
+                "stale": False,
+            },
+        )
+        stale_motion = lab_gates.evaluate_wifi_motion_lab_gates(
+            motion_dir,
+            now=1_750_000_200.0,
+            max_scan_age_s=60.0,
+        )
+        self.assertFalse(stale_motion["graduation_ready"])
+        self.assertEqual(stale_motion["gates"][0]["status"], "FAIL")
+        self.assertIn("freshness budget", stale_motion["gates"][0]["reason"])
+
+        runtime.write_json_atomic(
+            motion_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+            },
+        )
+        pass_motion = lab_gates.evaluate_registered_lab_gates(
+            "wifi_motion_lab",
+            motion_dir,
+            now=1_750_000_010.0,
+            max_scan_age_s=60.0,
+            phy_out_dir=phy_dir,
+        )
+        self.assertTrue(pass_motion["graduation_ready"])
+        self.assertEqual(pass_motion["gates"][0]["status"], "PASS")
+        self.assertEqual(pass_motion["gates"][1]["status"], "PASS")
+        self.assertEqual(pass_motion["gates"][2]["status"], "PASS")
+        self.assertEqual(pass_motion["gates"][3]["status"], "READY")
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:
