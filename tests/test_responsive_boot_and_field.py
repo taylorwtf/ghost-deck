@@ -170,6 +170,38 @@ class TestStaticConstraints(unittest.TestCase):
         self.assertIn("function syncBootLayout()", html)
         self.assertIn("orientationchange", html)
 
+    def test_boot_modal_dialog_semantics_and_es5_focus_guard(self):
+        import re
+
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(
+            '<div id="bootz" role="dialog" aria-modal="true" aria-labelledby="brandTitle">',
+            html,
+        )
+        self.assertIn('<h1 class="brand-title" id="brandTitle">', html)
+        self.assertIn('<button type="button" id="enterB">ENTER DECK</button>', html)
+        self.assertNotIn('<div id="enterB">', html)
+
+        enter_css = re.search(r"#bootz #enterB\{[^}]+\}", html)
+        self.assertIsNotNone(enter_css, "#bootz #enterB CSS rule not found")
+        css_block = enter_css.group(0)
+        self.assertIn("font-family:inherit", css_block)
+        self.assertIn("-webkit-appearance:none", css_block)
+        self.assertIn("appearance:none", css_block)
+
+        modal_js = re.search(
+            r"var hiddenSiblings=\[\],savedTabs=\[\].*?document\.addEventListener\(\"focus\",onBootFocus,true\);",
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(modal_js, "ES5 boot modal guard not found in boot IIFE")
+        js_block = modal_js.group(0)
+        self.assertNotRegex(js_block, r"\binert\b")
+        self.assertNotRegex(js_block, r"\b(?:let|const)\b")
+        self.assertNotIn("=>", js_block)
+        self.assertNotIn("`", js_block)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestResponsiveBootAndField(unittest.TestCase):
@@ -444,6 +476,156 @@ class TestResponsiveBootAndField(unittest.TestCase):
             self.assertEqual(m["bh"], m["FH"])
             self.assertAlmostEqual(m["fcH"], m["bh"], delta=1.0)
             self.assertLessEqual(m["fcBot"], m["vfBot"] + 1.0)
+        finally:
+            ctx.close()
+
+    def test_boot_modal_focus_trap_and_keyboard_dismissal(self):
+        # 1. Verify initial focus, Tab/Shift+Tab trap, shortcut guard, dynamic focus redirect, and Space dismissal
+        ctx, page = self._open_page(1280, 800)
+        try:
+            init_state = page.evaluate(
+                """() => {
+                var bz = document.getElementById('bootz');
+                var ae = document.activeElement;
+                var kb = document.getElementById('keysBtn');
+                var vh = document.getElementById('v-hud');
+                var sibIds = ['watermark', 'top', 'tmrail', 'workspace', 'foot'];
+                var sibHidden = {};
+                for (var i = 0; i < sibIds.length; i++) {
+                    var el = document.getElementById(sibIds[i]);
+                    sibHidden[sibIds[i]] = el ? el.getAttribute('aria-hidden') : null;
+                }
+                return {
+                    role: bz.getAttribute('role'),
+                    ariaModal: bz.getAttribute('aria-modal'),
+                    ariaLabelledBy: bz.getAttribute('aria-labelledby'),
+                    activeId: ae ? ae.id : null,
+                    activeTag: ae ? ae.tagName : null,
+                    keysTabIndex: kb.getAttribute('tabindex'),
+                    keysPressed: kb.getAttribute('aria-pressed'),
+                    hudTabIndex: vh.getAttribute('tabindex'),
+                    sibHidden: sibHidden
+                };
+            }"""
+            )
+            self.assertEqual(init_state["role"], "dialog")
+            self.assertEqual(init_state["ariaModal"], "true")
+            self.assertEqual(init_state["ariaLabelledBy"], "brandTitle")
+            self.assertEqual(init_state["activeId"], "enterB")
+            self.assertEqual(init_state["activeTag"], "BUTTON")
+            self.assertEqual(init_state["keysTabIndex"], "-1")
+            self.assertEqual(init_state["keysPressed"], "true")
+            self.assertEqual(init_state["hudTabIndex"], "-1")
+            for sib_id, val in init_state["sibHidden"].items():
+                self.assertEqual(val, "true", f"Expected #{sib_id} to have aria-hidden='true'")
+
+            for _ in range(5):
+                page.keyboard.press("Tab")
+                self.assertEqual(page.evaluate("document.activeElement.id"), "enterB")
+            for _ in range(2):
+                page.keyboard.press("Shift+Tab")
+                self.assertEqual(page.evaluate("document.activeElement.id"), "enterB")
+
+            # Global shortcuts must be blocked while #bootz is active
+            page.keyboard.press("2")
+            page.keyboard.press("/")
+            page.keyboard.press("n")
+            shortcut_state = page.evaluate(
+                """() => ({
+                    view: VIEW,
+                    palDisplay: window.getComputedStyle(document.getElementById('pal')).display,
+                    night: NIGHT
+                })"""
+            )
+            self.assertEqual(shortcut_state["view"], "hud")
+            self.assertNotEqual(shortcut_state["palDisplay"], "block")
+            self.assertFalse(shortcut_state["night"])
+
+            # Capture-phase focus guard redirects focus even for dynamically inserted background controls
+            dyn_active = page.evaluate(
+                """() => {
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.id = 'dynBgBtn';
+                btn.textContent = 'DYN';
+                document.getElementById('workspace').appendChild(btn);
+                btn.focus();
+                var ae = document.activeElement ? document.activeElement.id : null;
+                btn.parentNode.removeChild(btn);
+                return ae;
+            }"""
+            )
+            self.assertEqual(dyn_active, "enterB")
+
+            # Space activates #enterB without toggling #keysBtn behind the modal
+            page.keyboard.press("Space")
+            page.wait_for_timeout(520)
+            after_space = page.evaluate(
+                """() => {
+                var kb = document.getElementById('keysBtn');
+                var vh = document.getElementById('v-hud');
+                var sibIds = ['watermark', 'top', 'tmrail', 'workspace', 'foot'];
+                var sibHidden = {};
+                for (var i = 0; i < sibIds.length; i++) {
+                    var el = document.getElementById(sibIds[i]);
+                    sibHidden[sibIds[i]] = el ? el.getAttribute('aria-hidden') : null;
+                }
+                return {
+                    bootzPresent: document.getElementById('bootz') !== null,
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    keysEnabled: KEYS_ENABLED,
+                    keysPressed: kb.getAttribute('aria-pressed'),
+                    keysHasTabIndex: kb.hasAttribute('tabindex'),
+                    hudTabIndex: vh.getAttribute('tabindex'),
+                    sibHidden: sibHidden
+                };
+            }"""
+            )
+            self.assertFalse(after_space["bootzPresent"])
+            self.assertEqual(after_space["activeId"], "v-hud")
+            self.assertTrue(after_space["keysEnabled"])
+            self.assertEqual(after_space["keysPressed"], "true")
+            self.assertFalse(after_space["keysHasTabIndex"])
+            self.assertEqual(after_space["hudTabIndex"], "0")
+            for sib_id, val in after_space["sibHidden"].items():
+                self.assertIsNone(val, f"Expected #{sib_id} aria-hidden to be removed after dismissal")
+
+            # Global shortcuts work again once #bootz is dismissed
+            page.keyboard.press("2")
+            self.assertEqual(page.evaluate("VIEW"), "wifi")
+        finally:
+            ctx.close()
+
+        # 2. Verify Enter dismissal also restores state and focuses #v-hud
+        ctx, page = self._open_page(1280, 800)
+        try:
+            self.assertEqual(page.evaluate("document.activeElement.id"), "enterB")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(520)
+            after_enter = page.evaluate(
+                """() => {
+                var kb = document.getElementById('keysBtn');
+                var vh = document.getElementById('v-hud');
+                return {
+                    bootzPresent: document.getElementById('bootz') !== null,
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    keysPressed: kb.getAttribute('aria-pressed'),
+                    keysHasTabIndex: kb.hasAttribute('tabindex'),
+                    hudTabIndex: vh.getAttribute('tabindex'),
+                    topHidden: document.getElementById('top').getAttribute('aria-hidden'),
+                    wsHidden: document.getElementById('workspace').getAttribute('aria-hidden'),
+                    footHidden: document.getElementById('foot').getAttribute('aria-hidden')
+                };
+            }"""
+            )
+            self.assertFalse(after_enter["bootzPresent"])
+            self.assertEqual(after_enter["activeId"], "v-hud")
+            self.assertEqual(after_enter["keysPressed"], "true")
+            self.assertFalse(after_enter["keysHasTabIndex"])
+            self.assertEqual(after_enter["hudTabIndex"], "0")
+            self.assertIsNone(after_enter["topHidden"])
+            self.assertIsNone(after_enter["wsHidden"])
+            self.assertIsNone(after_enter["footHidden"])
         finally:
             ctx.close()
 

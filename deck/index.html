@@ -458,7 +458,8 @@ body.sleep .pulse{animation:none}
 /* Precision Hardware Ignition Actuator (zero outer halo, crisp machined keycap) */
 #bootz #enterB{margin-top:22px;display:inline-flex;align-items:center;justify-content:center;min-width:256px;height:48px;padding:0 48px;
  border:1px solid var(--ui-border-default);border-radius:3px;background:#0a0e1a;color:#9aa6bd;
- font-size:13px;font-weight:800;letter-spacing:3px;cursor:pointer;user-select:none;
+ font-family:inherit;font-size:13px;font-weight:800;letter-spacing:3px;cursor:pointer;user-select:none;
+ -webkit-appearance:none;appearance:none;
  opacity:0;transform:translateY(8px);animation:bootSnapIn .38s cubic-bezier(.16,1,.3,1) .86s forwards;
  transition:background .16s,color .16s,border-color .16s}
 #bootz #enterB.go{background:#e21b79;border-color:#f57eb6;color:#ffffff;box-shadow:inset 0 1px 0 rgba(255,255,255,.28)}
@@ -883,7 +884,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   <span class="legend"><b>ZERO SYNTHETIC DATA</b> &middot; every value carries an age &middot; STANDBY = armed, idle &middot; NEW = unseen since baseline</span>
   <span style="margin-left:auto" id="fStats"></span>
  </div>
- <div id="bootz">
+ <div id="bootz" role="dialog" aria-modal="true" aria-labelledby="brandTitle">
   <div id="bootOpStage">
    <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.webp?v=rig2" autoplay loop muted playsinline></video>
    <img id="bootOpImg" src="/assets/operator_rig.webp?v=rig2" alt="Operator portrait" style="display:none"/>
@@ -901,7 +902,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <h1 class="brand-title" id="brandTitle"><span class="bglyph">T</span><span class="bglyph">A</span><span class="bglyph">Y</span><span class="bglyph">L</span><span class="bglyph">O</span><span class="bglyph">R</span><span class="bglyph wtf">.</span><span class="bglyph wtf">W</span><span class="bglyph wtf">T</span><span class="bglyph wtf">F</span></h1>
     <div class="brand-sub">PASSIVE RF INTERCEPT &middot; REAL-TIME SPECTRUM ANALYZER</div>
-    <div id="enterB">ENTER DECK</div>
+    <button type="button" id="enterB">ENTER DECK</button>
     <div class="enter-hint">PRESS <span class="kcap">RETURN</span> TO ENGAGE</div>
    </div>
 
@@ -1950,6 +1951,8 @@ function saveKeysEnabled(on){
 }
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
+ var bz=$("bootz");
+ if(bz&&bz.parentNode&&bz.className!=="morph"&&bz.style.display!=="none")return;
  var map={"1":"hud","2":"wifi","3":"lte","4":"alr","5":"fx","[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive,"7":"field","8":"pres","9":"graph","6":"act"};
  if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
@@ -2970,7 +2973,12 @@ var BOOT_RAF=0;
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);}
- function done(){if(exiting)return;exiting=true;setView("hud");syncBootLayout();
+ function done(){if(exiting)return;exiting=true;
+  cleanupBootModal();
+  setView("hud");
+  var focusTarget=$("v-hud")||$("keysBtn");
+  if(focusTarget&&typeof focusTarget.focus==="function")focusTarget.focus();
+  syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
   if(scRect&&scRect.width>0&&scRect.height>0){
@@ -2984,10 +2992,79 @@ var BOOT_RAF=0;
   morphing=true;morphStart=Date.now();relayTick(2400);
   if(bz)bz.className="morph";
   setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
+ var hiddenSiblings=[],savedTabs=[],bootObs=null;
+ function initBootModal(){
+  var stage=$("stage");
+  if(!stage||!bz)return;
+  var focusSel="button, a[href], input, select, textarea, [tabindex]";
+  var children=stage.children,i,j,ch,nodes,el;
+  for(i=0;i<children.length;i++){
+   ch=children[i];
+   if(ch===bz)continue;
+   hiddenSiblings.push({el:ch,prev:ch.getAttribute("aria-hidden")});
+   ch.setAttribute("aria-hidden","true");
+   if(ch.hasAttribute("tabindex")){
+    savedTabs.push({el:ch,prev:ch.getAttribute("tabindex")});
+    ch.setAttribute("tabindex","-1");
+   }
+   nodes=ch.querySelectorAll(focusSel);
+   for(j=0;j<nodes.length;j++){
+    el=nodes[j];
+    savedTabs.push({el:el,prev:el.getAttribute("tabindex")});
+    el.setAttribute("tabindex","-1");
+   }
+  }
+  if(typeof MutationObserver==="function"){
+   bootObs=new MutationObserver(function(){
+    if(!bz||!bz.parentNode||bz.style.display==="none")cleanupBootModal();
+   });
+   bootObs.observe(stage,{childList:true});
+   bootObs.observe(bz,{attributes:true,attributeFilter:["style"]});
+  }
+  if(eb&&typeof eb.focus==="function")eb.focus();
+ }
+ function restoreBootModal(){
+  var i,item;
+  for(i=0;i<hiddenSiblings.length;i++){
+   item=hiddenSiblings[i];
+   if(item.prev===null)item.el.removeAttribute("aria-hidden");
+   else item.el.setAttribute("aria-hidden",item.prev);
+  }
+  hiddenSiblings=[];
+  for(i=0;i<savedTabs.length;i++){
+   item=savedTabs[i];
+   if(item.prev===null)item.el.removeAttribute("tabindex");
+   else item.el.setAttribute("tabindex",item.prev);
+  }
+  savedTabs=[];
+ }
+ function cleanupBootModal(){
+  if(bootObs){bootObs.disconnect();bootObs=null;}
+  document.removeEventListener("keydown",onBootKeydown);
+  document.removeEventListener("focus",onBootFocus,true);
+  restoreBootModal();
+ }
+ function onBootKeydown(ev){
+  if(exiting||!bz||!bz.parentNode||bz.style.display==="none")return;
+  var k=ev.key,kc=ev.keyCode;
+  if(k==="Tab"||kc===9){
+   ev.preventDefault();
+   if(eb&&typeof eb.focus==="function")eb.focus();
+   return;
+  }
+  if(k==="Enter"||kc===13)done();
+ }
+ function onBootFocus(ev){
+  if(exiting||!bz||!bz.parentNode||bz.style.display==="none")return;
+  var t=ev&&ev.target;
+  if(t&&t.nodeType===1&&bz.contains(t))return;
+  if(eb&&typeof eb.focus==="function"&&document.activeElement!==eb)eb.focus();
+ }
  function leave(){done();}
  eb.onclick=leave;
- document.addEventListener("keydown",function(ev){
-  if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode)done();});
+ initBootModal();
+ document.addEventListener("keydown",onBootKeydown);
+ document.addEventListener("focus",onBootFocus,true);
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
  function arm(){armed=true;eb.className="go";}
