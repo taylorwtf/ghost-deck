@@ -1591,16 +1591,30 @@ def _format_json_ts(ts_val):
 
 def _serialize_s2_bundle(bundle):
     has_ts = "ts" in bundle
-    stable = {k: v for k, v in bundle.items() if k != "ts"} if has_ts else bundle
-    stable_bytes = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    content_hash = hashlib.sha256(stable_bytes).hexdigest()
-    if not has_ts:
-        return stable_bytes, content_hash
-    ts_bytes = _format_json_ts(bundle["ts"])
-    if stable_bytes == b"{}":
-        payload_bytes = b'{"ts":' + ts_bytes + b"}"
+    state = bundle.get("state")
+    wd = bundle.get("watchdog")
+    strip_state = isinstance(state, dict) and "ts" in state
+    strip_wd = isinstance(wd, dict) and "ts" in wd
+    if has_ts or strip_state or strip_wd:
+        hash_obj = {k: v for k, v in bundle.items() if k != "ts"}
+        if strip_state:
+            hash_obj["state"] = {k: v for k, v in state.items() if k != "ts"}
+        if strip_wd:
+            hash_obj["watchdog"] = {k: v for k, v in wd.items() if k != "ts"}
     else:
-        payload_bytes = b'{"ts":' + ts_bytes + b"," + stable_bytes[1:]
+        hash_obj = bundle
+    hash_bytes = json.dumps(hash_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    content_hash = hashlib.sha256(hash_bytes).hexdigest()
+    if not has_ts and not strip_state and not strip_wd:
+        return hash_bytes, content_hash
+    if not strip_state and not strip_wd:
+        ts_bytes = _format_json_ts(bundle["ts"])
+        if hash_bytes == b"{}":
+            payload_bytes = b'{"ts":' + ts_bytes + b"}"
+        else:
+            payload_bytes = b'{"ts":' + ts_bytes + b"," + hash_bytes[1:]
+        return payload_bytes, content_hash
+    payload_bytes = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return payload_bytes, content_hash
 
 

@@ -22,14 +22,21 @@ def listing():
         return None
 
 
-def _load_evicted():
+def _load_state():
     try:
         with open(STATE, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("evicted"), list):
-            return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
+        if isinstance(data, dict):
+            return data
     except Exception:
         pass
+    return None
+
+
+def _load_evicted(prev_state=None):
+    data = prev_state if isinstance(prev_state, dict) else _load_state()
+    if isinstance(data, dict) and isinstance(data.get("evicted"), list):
+        return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
     return []
 
 
@@ -63,8 +70,19 @@ def _stream_download(name, dst_path):
 
 def sync():
     os.makedirs(OUT, exist_ok=True)
+    prev_state = _load_state()
     files = listing()
     if files is None:
+        ring_count = len(_ring_files())
+        if (
+            isinstance(prev_state, dict)
+            and prev_state.get("status") == "channel_down"
+            and prev_state.get("files") == ring_count
+            and prev_state.get("pulled") == 0
+            and os.path.exists(STATE)
+        ):
+            return "channel_down"
+
         def _mark_down(prev):
             prev = prev if isinstance(prev, dict) else {}
             evicted = prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
@@ -73,14 +91,22 @@ def sync():
                 "ts": time.strftime("%FT%T%z"),
                 "status": "channel_down",
                 "pulled": 0,
-                "files": len(_ring_files()),
+                "files": ring_count,
                 "evicted": evicted,
             }
-        atomic_update_json(STATE, _mark_down, default=dict)
+        atomic_update_json(
+            STATE,
+            _mark_down,
+            default=dict,
+            skip_if_unchanged=True,
+            ignore_keys=("ts",),
+        )
         return "channel_down"
 
-    evicted = _load_evicted()
+    prev_evicted = _load_evicted(prev_state)
+    evicted = list(prev_evicted)
     evicted_set = set(evicted)
+    newly_evicted = []
     got = 0
     for f in files:
         if not f.endswith((".pcap", ".dlf")):
@@ -110,21 +136,39 @@ def sync():
                 if name not in evicted_set:
                     evicted.append(name)
                     evicted_set.add(name)
+                    newly_evicted.append(name)
             except OSError:
                 pass
 
     bounded_evicted = evicted[-MAX_EVICTED:]
+    ring_count = len(_ring_files())
+    if (
+        got == 0
+        and not newly_evicted
+        and bounded_evicted == prev_evicted
+        and isinstance(prev_state, dict)
+        and prev_state.get("status") == "ok"
+        and prev_state.get("files") == ring_count
+        and os.path.exists(STATE)
+    ):
+        return got
 
     def _mark_ok(_prev):
         return {
             "ts": time.strftime("%FT%T%z"),
             "status": "ok",
             "pulled": got,
-            "files": len(_ring_files()),
+            "files": ring_count,
             "evicted": bounded_evicted,
         }
 
-    atomic_update_json(STATE, _mark_ok, default=dict)
+    atomic_update_json(
+        STATE,
+        _mark_ok,
+        default=dict,
+        skip_if_unchanged=True,
+        ignore_keys=("ts",),
+    )
     return got
 
 

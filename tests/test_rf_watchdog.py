@@ -279,11 +279,11 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.out_path, replaces)
             self.assertIn(self.base_path, replaces)
 
-            # Cycle 2: completely unchanged -> writes OUT only, skips BASE.
+            # Cycle 2: completely unchanged -> skips both OUT and BASE.
             replaces.clear()
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
             self.assertFalse(wrote)
-            self.assertEqual(replaces, [self.out_path])
+            self.assertEqual(replaces, [])
 
             # Cycle 3: paging_recs changes -> triggers BASE write and PAGING_SPIKE alert.
             with open(self.paging_obs_path, "w", encoding="utf-8") as f:

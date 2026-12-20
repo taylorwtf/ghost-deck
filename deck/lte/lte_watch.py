@@ -71,6 +71,32 @@ def parse_ctrl_queue_max(val=None):
 def sim_state():
     return trusted_io.read_sim_state(SIDE, default="ABSENT")
 
+def _state_semantic_sig(st):
+    snap = {k: v for k, v in dict(st).items() if k != "ts"}
+    return json.dumps(snap, sort_keys=True, separators=(",", ":"))
+
+
+def _file_stat(path):
+    try:
+        s = os.stat(path)
+        return (s.st_mtime_ns, s.st_size, s.st_ino)
+    except OSError:
+        return None
+
+
+def _read_diag_decode_ts(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            val = data.get("diag_decode_ts")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                return float(val)
+    except Exception:
+        pass
+    return None
+
+
 def write_state(st):
     snap = dict(st)
     # preserve diag-decoded fields from lte_decode if fresh
@@ -85,7 +111,13 @@ def write_state(st):
                 if k in old:
                     merged[k] = old[k]
         return merged
-    return atomic_update_json(STATE, _merge, default=dict)
+    return atomic_update_json(
+        STATE,
+        _merge,
+        default=dict,
+        skip_if_unchanged=True,
+        ignore_keys=("ts",),
+    )
 
 def open_diag():
     for attempt in range(1, 40):
@@ -717,12 +749,37 @@ def main():
     sys.exit(1)
 
 def write_state_loop(st, stop_event=None):
+    last_sig = None
+    last_state_path = None
+    last_file_stat = None
+    diag_decode_ts = None
     while stop_event is None or not stop_event.is_set():
         st["sim"] = sim_state()
         if st.get("diag_open"):
             st["status"] = "CAPTURE_STANDBY_NO_SIM" if st["sim"] != "READY" else "CAPTURE_ARMED"
-        st["ts"] = time.strftime("%FT%T%z")
-        write_state(st)
+        sig = _state_semantic_sig(st)
+        cur_stat = _file_stat(STATE)
+        if cur_stat is not None and cur_stat != last_file_stat:
+            diag_decode_ts = _read_diag_decode_ts(STATE)
+            last_file_stat = cur_stat
+        decode_expired = bool(diag_decode_ts and (time.time() - diag_decode_ts) >= 900)
+        if (
+            last_state_path != STATE
+            or last_sig != sig
+            or cur_stat is None
+            or decode_expired
+        ):
+            st["ts"] = time.strftime("%FT%T%z")
+            merged = write_state(st)
+            last_state_path = STATE
+            last_sig = sig
+            last_file_stat = _file_stat(STATE)
+            val = merged.get("diag_decode_ts") if isinstance(merged, dict) else None
+            diag_decode_ts = (
+                float(val)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
+                else None
+            )
         if stop_event is not None:
             stop_event.wait(timeout=10)
         else:

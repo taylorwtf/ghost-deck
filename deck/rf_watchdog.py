@@ -15,6 +15,8 @@ MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 CYCLE = 10
 _hb = 0
+_last_out_path = None
+_last_out_sig = None
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
@@ -254,18 +256,28 @@ def run_cycle(base, alerts, dirty=False):
             ha_push("sensor.rfdeck_alert", a.get("rule"),
                     {"sev": a.get("sev"), "data": a.get("data"),
                      "key": a.get("key", ""), "ts": a.get("ts")})
-    global _hb
+    global _hb, _last_out_path, _last_out_sig
     _hb += 1
     if _hb % 6 == 1:
         ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
     alerts = alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    out_semantic = {
+        "watch": "LIVE",
+        "rules_active": [
+            "NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+            "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+        ],
+        "alerts": alerts[-50:],
+        "baseline_bssids": len(base["bssids"]),
+    }
+    out_sig = json.dumps(out_semantic, sort_keys=True, separators=(",", ":"))
+    if _last_out_path != OUT or _last_out_sig != out_sig or not os.path.exists(OUT):
+        tmp = OUT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ts": now(), **out_semantic}, f)
+        os.replace(tmp, OUT)
+        _last_out_path = OUT
+        _last_out_sig = out_sig
     if dirty:
         tmp = BASE + ".tmp"
         with open(tmp, "w") as f:

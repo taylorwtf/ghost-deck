@@ -387,6 +387,26 @@ def prune_db(db, now=None):
         log("prune_db error:", e)
         return False
 
+_last_state_path = None
+_last_state_sig = None
+
+
+def write_deck_state(st):
+    """Write deck_state.json only on startup, missing file, or when non-ts fields change."""
+    global _last_state_path, _last_state_sig
+    semantic = {k: v for k, v in st.items() if k != "ts"}
+    sig = json.dumps(semantic, sort_keys=True, separators=(",", ":"))
+    if _last_state_path == OUT and _last_state_sig == sig and os.path.exists(OUT):
+        return False
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, OUT)
+    _last_state_path = OUT
+    _last_state_sig = sig
+    return True
+
+
 def main():
     db = db_init()
     oui = load_oui()
@@ -408,10 +428,7 @@ def main():
                 last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
             st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-            tmp = OUT + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(st, f)
-            os.replace(tmp, OUT)
+            write_deck_state(st)
             wpa("SCAN")
         except Exception as e:
             try:

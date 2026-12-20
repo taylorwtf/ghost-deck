@@ -11,8 +11,10 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
 
 from state_io import atomic_update_json, atomic_write_json
 
-RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
-RING = RINGS[-1]
+_DEFAULT_RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
+RINGS = list(_DEFAULT_RINGS)
+_DEFAULT_RING = RINGS[-1]
+RING = _DEFAULT_RING
 
 def ensure_pycrate():
     try:
@@ -349,6 +351,11 @@ def db_upsert_obs(ts, sim, data):
 
 def decode_once():
     latest = []
+    cells_file_exists = os.path.isfile(CELLS_F)
+    state_file_exists = os.path.isfile(STATE_F)
+    lte_state_exists = os.path.isfile(LTE_STATE)
+    has_new_decode = False
+    decode_error = False
     try:
         st = load_state()
         known = {}
@@ -372,8 +379,22 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = [(ring, path) for ring in RINGS for path in sorted(os.listdir(ring))]
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+        single_ring_override = (RING != _DEFAULT_RING and RINGS == _DEFAULT_RINGS)
+        active_rings = [RING] if single_ring_override else list(RINGS)
+        ring_files = []
+        for ring in active_rings:
+            try:
+                names = sorted(os.listdir(ring))
+            except OSError:
+                if single_ring_override:
+                    raise
+                continue
+            for path in names:
+                ring_files.append((ring, path))
+        ring_set = {
+            (path if single_ring_override else (ring + ":" + path))
+            for ring, path in ring_files
+        }
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
@@ -384,14 +405,15 @@ def decode_once():
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(ring + ":" + path, 0)
+            rk = path if single_ring_override else (ring + ":" + path)
+            off = st["offsets"].get(rk, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(ring + ":" + path)
+                cached = _sha_cache.get(rk)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
@@ -474,10 +496,10 @@ def decode_once():
                             cells[(phy, freq)] = rec
                             n_parsed += 1
             if hasher is not None:
-                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
+                _sha_cache[rk] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(ring + ":" + path, None)
-            pending_offsets[ring + ":" + path] = off
+                _sha_cache.pop(rk, None)
+            pending_offsets[rk] = off
             if off >= sz and st.setdefault("sha", {}).get(path) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
@@ -488,6 +510,17 @@ def decode_once():
                     manifest_shas[path] = sz
                 except Exception:
                     pass
+        offsets_changed = any(st["offsets"].get(k) != v for k, v in pending_offsets.items())
+        has_new_decode = bool(
+            n_parsed > 0
+            or mibs
+            or pages
+            or phy_samples
+            or sib1_rows
+            or manifest_rows
+            or offsets_changed
+        )
+        cells_changed = bool(n_parsed > 0 or mibs or pages)
         if n_parsed > 0:
             known.update(cells)
         cells = known
@@ -522,24 +555,31 @@ def decode_once():
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
-        try:
-            atomic_write_json(CELLS_F, list(known.values())[-200:])
-        except Exception:
-            pass
+        if cells_changed or not cells_file_exists:
+            try:
+                atomic_write_json(CELLS_F, list(known.values())[-200:])
+            except Exception:
+                pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
-        try:
-            flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
-                                  phy_rows=phy_rows, mib_rows=mib_rows,
-                                  paging_rows=paging_rows, cells_rows=cells_rows)
-            st["offsets"].update(pending_offsets)
-            if flushed and manifest_shas:
-                st.setdefault("sha", {}).update(manifest_shas)
-        except Exception as e:
-            print("db_err", e, file=sys.stderr)
-        save_state(st)
+            if cells_changed:
+                cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
+        flushed = False
+        if has_new_decode or cells_rows:
+            try:
+                flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
+                                      phy_rows=phy_rows, mib_rows=mib_rows,
+                                      paging_rows=paging_rows, cells_rows=cells_rows)
+                st["offsets"].update(pending_offsets)
+                if flushed and manifest_shas:
+                    st.setdefault("sha", {}).update(manifest_shas)
+            except Exception as e:
+                print("db_err", e, file=sys.stderr)
+        state_dirty = bool(offsets_changed or (flushed and manifest_shas) or phy_samples)
+        if state_dirty or not state_file_exists:
+            save_state(st)
     except Exception as e:
+        decode_error = True
         st = None
         cells = {}
         latest = []
@@ -547,6 +587,10 @@ def decode_once():
         mibs = []
         pages = 0
         print("decode_err", e, file=sys.stderr)
+    if not has_new_decode and not decode_error and cells_file_exists and lte_state_exists:
+        print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
+                          "mibs": len(mibs), "pages": pages}))
+        return
     if cells:
         upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
@@ -564,7 +608,7 @@ def decode_once():
             return ls  # nothing new decoded; keep prior decoded fields
         ls.update(upd)
         return ls
-    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
+    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict, skip_if_unchanged=True)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 

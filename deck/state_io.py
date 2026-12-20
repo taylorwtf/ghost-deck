@@ -7,9 +7,29 @@ import os
 import threading
 
 
-def atomic_write_json(path, data, **dump_kwargs):
-    """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
+def _canonical_json(data, ignore_keys=None):
+    if ignore_keys and isinstance(data, dict):
+        ignore_set = set(ignore_keys)
+        data = {k: v for k, v in data.items() if k not in ignore_set}
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def atomic_write_json(path, data, skip_if_unchanged=False, ignore_keys=None, **dump_kwargs):
+    """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace.
+
+    When skip_if_unchanged is True, skips temp-file creation, fsync, and os.replace if the
+    existing JSON file already matches the semantic payload (ignoring any keys in ignore_keys).
+    Returns True if the file was written, False if skipped.
+    """
     abs_path = os.path.abspath(path)
+    if skip_if_unchanged:
+        try:
+            with open(abs_path, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+            if _canonical_json(existing, ignore_keys) == _canonical_json(data, ignore_keys):
+                return False
+        except Exception:
+            pass
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -24,6 +44,7 @@ def atomic_write_json(path, data, **dump_kwargs):
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, abs_path)
+        return True
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -32,8 +53,21 @@ def atomic_write_json(path, data, **dump_kwargs):
         raise
 
 
-def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwargs):
-    """Perform a locked read-modify-write cycle on a JSON file using fcntl.flock(LOCK_EX)."""
+def atomic_update_json(
+    path,
+    updater,
+    default=None,
+    lock_path=None,
+    skip_if_unchanged=False,
+    ignore_keys=None,
+    **dump_kwargs,
+):
+    """Perform a locked read-modify-write cycle on a JSON file using fcntl.flock(LOCK_EX).
+
+    When skip_if_unchanged is True and the file already existed as valid JSON, skips temp-file
+    creation, fsync, and os.replace if the updated payload matches the prior semantic payload
+    (ignoring any keys in ignore_keys).
+    """
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
@@ -48,12 +82,15 @@ def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwarg
         try:
             current = None
             loaded = False
+            before_sig = None
             try:
                 with open(abs_path, "r", encoding="utf-8") as fh:
                     current = json.load(fh)
                     loaded = True
             except Exception:
                 loaded = False
+            if loaded and skip_if_unchanged:
+                before_sig = _canonical_json(current, ignore_keys)
             if not loaded:
                 if callable(default):
                     current = default()
@@ -65,6 +102,9 @@ def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwarg
             updated = updater(current)
             if updated is None:
                 updated = current
+            if loaded and skip_if_unchanged:
+                if _canonical_json(updated, ignore_keys) == before_sig:
+                    return updated
             atomic_write_json(abs_path, updated, **dump_kwargs)
             return updated
         finally:
