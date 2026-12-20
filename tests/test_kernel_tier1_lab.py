@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab import kernel_tier1, runtime
-from deck.lab.kernel_tier1 import audit_probe, dtb_verify, kconfig
+from deck.lab.kernel_tier1 import audit_probe, dtb_verify, kconfig, prima_monitor_probe
 
 
 def make_synthetic_fdt(totalsize: int = kernel_tier1.EXPECTED_DTB_TOTALSIZE) -> bytes:
@@ -364,6 +364,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "kconfig.py",
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "dtb_verify.py",
             REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py",
+            REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "prima_monitor_probe.py",
         ]
         for script in scripts:
             proc = subprocess.run(
@@ -375,6 +376,211 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
+
+
+class TestPrimaMonitorProbe(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="kt1_prima_mon_test_"))
+        self.runtime_root = self.tmpdir / "lab_runtime"
+        self.con_mode = self.tmpdir / "con_mode"
+        self.con_mode.write_text("0\n", encoding="utf-8")
+        self.usb_state = self.tmpdir / "usb_state"
+        self.usb_state.write_text("CONFIGURED\n", encoding="utf-8")
+        self.usb_functions = self.tmpdir / "usb_functions"
+        self.usb_functions.write_text("adb\n", encoding="utf-8")
+        self.env_on = {
+            kernel_tier1.ENV_OPT_IN: "1",
+            runtime.ENV_RUNTIME_ROOT: str(self.runtime_root),
+        }
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_opt_in_disabled_returns_standby_without_touching_sysfs(self) -> None:
+        report = prima_monitor_probe.run_probe(
+            env={},
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_OPT_IN_DISABLED)
+        self.assertIsNone(report["con_mode_during"])
+        self.assertIsNone(report["radiotap_frames_observed"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_dry_run_default_returns_standby_and_does_not_mutate_con_mode(self) -> None:
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertIsNone(report["con_mode_during"])
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["preflight"]["con_mode_exists"])
+        self.assertTrue(report["preflight"]["transport"]["safe"])
+        self.assertTrue(report["preflight"]["capture_tools"]["tcpdump_available"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_missing_con_mode_sysfs_node_returns_standby(self) -> None:
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.tmpdir / "missing_con_mode",
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_CON_MODE_MISSING)
+        self.assertFalse(report["preflight"]["con_mode_exists"])
+        self.assertIsNone(report["con_mode_before"])
+
+    def test_symlink_con_mode_returns_standby_unsafe_symlink(self) -> None:
+        sym = self.tmpdir / "sym_con_mode"
+        os.symlink(self.con_mode, sym)
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=sym,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+
+    def test_wifi_ssh_transport_refusal_blocks_execute(self) -> None:
+        ssh_env = dict(self.env_on)
+        ssh_env["SSH_CONNECTION"] = "192.168.1.10 51234 192.168.1.50 22"
+        report = prima_monitor_probe.run_probe(
+            env=ssh_env,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertTrue(report["preflight"]["transport"]["ssh_detected"])
+        self.assertFalse(report["preflight"]["transport"]["safe"])
+        self.assertIsNone(report["con_mode_during"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_unverified_usb_adb_refusal_blocks_execute(self) -> None:
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:2] == ["adb", "devices"]:
+                # Wireless TCP ADB only -> must NOT count as USB ADB
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="List of devices attached\n192.168.1.50:5555 device product:tbx704\n",
+                )
+            return prima_monitor_probe.CommandResult(returncode=1, stderr="unavailable")
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.tmpdir / "missing_usb_state",
+            usb_functions_path=self.tmpdir / "missing_usb_functions",
+            command_runner=fake_runner,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_USB_ADB_UNVERIFIED)
+        self.assertFalse(report["preflight"]["transport"]["usb_adb_verified"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+    def test_execute_successful_simulated_capture_and_restoration(self) -> None:
+        commands_seen: list[list[str]] = []
+        observed_mode_in_capture: list[str] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            commands_seen.append(list(cmd))
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                observed_mode_in_capture.append(self.con_mode.read_text(encoding="utf-8").strip())
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="12:00:00.000001 Beacon (TestAP)\n12:00:00.000002 Probe Request\n",
+                    stderr="7 packets captured\n7 packets received by filter\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=120.0,  # should be capped at 30.0
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=fake_runner,
+            which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+        )
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["reason"], "OK")
+        self.assertEqual(report["duration_s"], prima_monitor_probe.MAX_DURATION_S)
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertEqual(report["radiotap_frames_observed"], 7)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(observed_mode_in_capture, ["4"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertGreaterEqual(
+            commands_seen.count(["ip", "link", "set", "wlan0", "up"]),
+            2,
+        )
+
+        latest = self.runtime_root / "kernel_tier1" / "latest_prima_monitor_probe.json"
+        history = self.runtime_root / "kernel_tier1" / "prima_monitor_probe_history.jsonl"
+        self.assertTrue(latest.is_file())
+        self.assertTrue(history.is_file())
+
+    def test_forced_con_mode_zero_restoration_on_capture_error(self) -> None:
+        restore_calls: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            restore_calls.append(list(cmd))
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        def exploding_capture(iface: str, duration_s: float, max_frames: int) -> tuple[int | None, str | None]:
+            # Confirm con_mode is 4 when capture begins, then crash
+            self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "4")
+            raise RuntimeError("simulated capture crash")
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=2.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=fake_runner,
+            capture_fn=exploding_capture,
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["con_mode_before"], 0)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertIsNone(report["radiotap_frames_observed"])
+        self.assertTrue(report["wifi_recovered"])
+        self.assertTrue(any("CAPTURE_EXCEPTION" in f for f in report["failures"]))
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertGreaterEqual(
+            restore_calls.count(["ip", "link", "set", "wlan0", "up"]),
+            2,
+        )
 
 
 if __name__ == "__main__":
