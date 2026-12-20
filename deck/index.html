@@ -1821,6 +1821,9 @@ function renderFx(){var s=M.state||{},i;
  if(!FXLOADED){loadExports();return;}
  var ex=FXEXPORTS||[];
  var html="";
+ if(FXEXPORTS_TOTAL>FXEXPORTS_RETURNED){
+  html+='<div class="legend" style="margin-bottom:10px">Showing latest '+FXEXPORTS_RETURNED+' of '+FXEXPORTS_TOTAL+' retained export bundles</div>';
+ }
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
@@ -1831,9 +1834,12 @@ function renderFx(){var s=M.state||{},i;
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
  $("exportsList").innerHTML=html;}
-var FXLOADED=false,FXEXPORTS=null;
+var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0;
 function loadExports(){_LAST_FETCH.exports=Date.now();fetch("/api/exports").then(function(r){return r.json()}).then(function(d){
- FXEXPORTS=d.exports||[];FXLOADED=true;if(VIEW==="fx")renderFx();else DIRTY.fx=true;}).catch(function(){});}
+ FXEXPORTS=(d&&d.exports)||[];
+ FXEXPORTS_RETURNED=(d&&typeof d.returned==="number")?d.returned:FXEXPORTS.length;
+ FXEXPORTS_TOTAL=(d&&typeof d.total==="number")?d.total:FXEXPORTS.length;
+ FXLOADED=true;if(VIEW==="fx")renderFx();else DIRTY.fx=true;}).catch(function(){});}
 var ACTS=[
  ["baseline","BASELINE","re-arm the watchdog contact baseline (clears NEW flags)"],
  ["decode","DECODE NOW","force a decode pass over the ring"],

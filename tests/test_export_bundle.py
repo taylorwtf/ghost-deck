@@ -64,17 +64,23 @@ class TestExportBundle(unittest.TestCase):
 
         self._orig_rfdb = deck_server.RFDB
         self._orig_export_dir = deck_server.EXPORT_DIR
+        self._orig_max_bundles = deck_server.EXPORT_MAX_BUNDLES
+        self._orig_max_bytes = deck_server.EXPORT_MAX_BYTES
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_events = list(deck_server.STATE["last_evt"])
 
         deck_server.RFDB = self.db_path
         deck_server.EXPORT_DIR = self.export_dir
+        deck_server.EXPORT_MAX_BUNDLES = 20
+        deck_server.EXPORT_MAX_BYTES = 200 * 1024 * 1024
         deck_server.AUTH_TOKEN = self.token
         deck_server.STATE["last_evt"].clear()
 
     def tearDown(self):
         deck_server.RFDB = self._orig_rfdb
         deck_server.EXPORT_DIR = self._orig_export_dir
+        deck_server.EXPORT_MAX_BUNDLES = self._orig_max_bundles
+        deck_server.EXPORT_MAX_BYTES = self._orig_max_bytes
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.STATE["last_evt"].clear()
         deck_server.STATE["last_evt"].extend(self._orig_events)
@@ -221,6 +227,221 @@ class TestExportBundle(unittest.TestCase):
         # No leftover temp files in export dir
         leftovers = [f for f in os.listdir(res["dir"]) if ".tmp." in f]
         self.assertEqual(leftovers, [])
+
+    def _make_bundle(self, name, payload_bytes=64):
+        d = os.path.join(self.export_dir, name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "cells.csv"), "wb") as fh:
+            fh.write(b"x" * payload_bytes)
+        with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cells": [1, "0" * 32]}, fh)
+        return d
+
+    def test_count_cap_pruning_removes_oldest_and_reports_pruned_count(self):
+        _create_export_db(self.db_path)
+        deck_server.EXPORT_MAX_BUNDLES = 3
+
+        timestamps = [
+            "20261217_120001",
+            "20261217_120002",
+            "20261217_120003",
+            "20261217_120004",
+            "20261217_120005",
+        ]
+        results = []
+        for ts in timestamps:
+            with mock.patch.object(deck_server.time, "strftime", return_value=ts):
+                results.append(deck_server.do_action({"action": "export"}, auth_token=self.token))
+
+        self.assertEqual([r["pruned"] for r in results], [0, 0, 0, 1, 1])
+        remaining = sorted(os.listdir(self.export_dir))
+        self.assertEqual(remaining, ["20261217_120003", "20261217_120004", "20261217_120005"])
+
+        export_evts = [e for e in deck_server.STATE["last_evt"] if e["src"] == "EXPORT"]
+        self.assertTrue(any("pruned 1 old export bundle" in e["msg"] for e in export_evts))
+
+    def test_byte_cap_pruning_removes_oldest_until_under_limit(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        self._make_bundle("20261217_120001", payload_bytes=400)
+        self._make_bundle("20261217_120002", payload_bytes=400)
+        self._make_bundle("20261217_120003", payload_bytes=400)
+        newest = self._make_bundle("20261217_120004", payload_bytes=400)
+
+        # Each bundle is ~430 bytes; cap at 950 bytes so only 2 newest fit
+        res = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=newest,
+            max_bundles=10,
+            max_bytes=950,
+        )
+        self.assertEqual(res["pruned"], 2)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_120003", "20261217_120004"])
+
+    def test_oldest_first_ordering_across_sequence_suffixes(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        for name in (
+            "20261217_120000",
+            "20261217_120000_2",
+            "20261217_120000_3",
+            "20261217_120000_9",
+            "20261217_120000_10",
+            "20261217_120000_11",
+        ):
+            self._make_bundle(name, payload_bytes=32)
+
+        res = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=os.path.join(self.export_dir, "20261217_120000_11"),
+            max_bundles=2,
+            max_bytes=10 * 1024 * 1024,
+        )
+        self.assertEqual(res["pruned"], 4)
+        # Numeric sequence ordering keeps _10 and _11 (not _3/_9 lexicographically)
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_120000_10", "20261217_120000_11"])
+
+    def test_symlink_and_non_bundle_entries_are_untouched_and_not_followed(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        external_dir = os.path.join(self.tmpdir, "external_keep")
+        os.makedirs(external_dir, exist_ok=True)
+        external_file = os.path.join(external_dir, "big.bin")
+        with open(external_file, "wb") as fh:
+            fh.write(b"Z" * 10000)
+
+        # Symlink matching timestamp pattern pointing to external_dir
+        sym_bundle = os.path.join(self.export_dir, "20261217_100000")
+        os.symlink(external_dir, sym_bundle)
+
+        # Non-bundle directory and non-bundle file
+        notes_dir = os.path.join(self.export_dir, "notes_backup")
+        os.makedirs(notes_dir, exist_ok=True)
+        readme_file = os.path.join(self.export_dir, "README.txt")
+        with open(readme_file, "w", encoding="utf-8") as fh:
+            fh.write("keep me")
+
+        # Real bundles, one containing an internal symlink to the huge external file
+        b1 = self._make_bundle("20261217_120001", payload_bytes=50)
+        b2 = self._make_bundle("20261217_120002", payload_bytes=50)
+        os.symlink(external_file, os.path.join(b2, "linked_big.bin"))
+
+        # Cap bytes at 500: both real bundles (~80 bytes each) easily fit if symlink isn't followed
+        res = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=b2,
+            max_bundles=2,
+            max_bytes=500,
+        )
+        self.assertEqual(res["pruned"], 0)
+        self.assertTrue(os.path.islink(sym_bundle))
+        self.assertTrue(os.path.isdir(external_dir))
+        self.assertTrue(os.path.isfile(external_file))
+        self.assertTrue(os.path.isdir(notes_dir))
+        self.assertTrue(os.path.isfile(readme_file))
+        self.assertTrue(os.path.isdir(b1))
+        self.assertTrue(os.path.isdir(b2))
+
+        # Now cap bundles to 1: only b1 should be pruned; symlink and non-bundles stay intact
+        res2 = deck_server._prune_exports(
+            self.export_dir,
+            keep_dir=b2,
+            max_bundles=1,
+            max_bytes=500,
+        )
+        self.assertEqual(res2["pruned"], 1)
+        self.assertFalse(os.path.exists(b1))
+        self.assertTrue(os.path.isdir(b2))
+        self.assertTrue(os.path.islink(sym_bundle))
+        self.assertTrue(os.path.isdir(external_dir))
+        self.assertTrue(os.path.isdir(notes_dir))
+        self.assertTrue(os.path.isfile(readme_file))
+
+    def test_newest_bundle_preserved_even_when_exceeding_byte_cap(self):
+        _create_export_db(self.db_path)
+        os.makedirs(self.export_dir, exist_ok=True)
+        old_b = self._make_bundle("20261217_100000", payload_bytes=100)
+        deck_server.EXPORT_MAX_BYTES = 1  # Tiny byte cap
+
+        with mock.patch.object(deck_server.time, "strftime", return_value="20261217_120000"):
+            res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pruned"], 1)
+        self.assertFalse(os.path.exists(old_b))
+        self.assertTrue(os.path.isdir(res["dir"]))
+
+    def test_invalid_or_non_positive_env_overrides_fall_back_to_defaults(self):
+        for bad in ("", "0", "-5", "not-an-int", "3.14"):
+            with mock.patch.dict(os.environ, {"DECK_EXPORT_MAX_BUNDLES": bad}, clear=False):
+                self.assertEqual(deck_server._parse_positive_int_env("DECK_EXPORT_MAX_BUNDLES", 20), 20)
+        with mock.patch.dict(os.environ, {"DECK_EXPORT_MAX_BUNDLES": "42"}, clear=False):
+            self.assertEqual(deck_server._parse_positive_int_env("DECK_EXPORT_MAX_BUNDLES", 20), 42)
+
+    def test_prune_oserror_continues_remaining_bundles_and_keeps_export_ok(self):
+        _create_export_db(self.db_path)
+        os.makedirs(self.export_dir, exist_ok=True)
+        b1 = self._make_bundle("20261217_100001", payload_bytes=64)
+        b2 = self._make_bundle("20261217_100002", payload_bytes=64)
+        deck_server.EXPORT_MAX_BUNDLES = 1
+
+        real_rmtree = shutil.rmtree
+
+        def flaky_rmtree(path, *args, **kwargs):
+            if os.path.basename(path) == "20261217_100001":
+                raise PermissionError("simulated rmtree failure")
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(deck_server.shutil, "rmtree", side_effect=flaky_rmtree), \
+             mock.patch.object(deck_server.time, "strftime", return_value="20261217_120000"):
+            res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pruned"], 1)
+        self.assertTrue(os.path.isdir(b1))
+        self.assertFalse(os.path.exists(b2))
+        self.assertTrue(os.path.isdir(res["dir"]))
+        export_evts = [e for e in deck_server.STATE["last_evt"] if e["src"] == "EXPORT"]
+        self.assertTrue(any("export prune errors" in e["msg"] for e in export_evts))
+
+    def test_api_exports_missing_dir_returns_200_empty_and_counts(self):
+        self.assertFalse(os.path.exists(self.export_dir))
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/exports", headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body, {"exports": [], "total": 0, "returned": 0})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_api_exports_returns_total_and_returned_metadata(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        for i in range(1, 26):
+            self._make_bundle("20261217_1200%02d" % i, payload_bytes=32)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/exports", headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body["total"], 25)
+            self.assertEqual(body["returned"], 20)
+            self.assertEqual(len(body["exports"]), 20)
+            self.assertEqual(body["exports"][0]["dir"], "20261217_120025")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class TestSupervisorDailyExport(unittest.TestCase):
