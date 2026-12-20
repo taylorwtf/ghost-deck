@@ -385,6 +385,204 @@ class TestMotionDetectorLogic(unittest.TestCase):
                 saw_motion = True
         self.assertTrue(saw_motion, "Expected MOTION during ambient walk-through")
 
+    def test_proc_wireless_fallback_during_roam_resets_window_to_warmup(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Warm up on AP1 with BSSID roam guard active -> STILL
+        t = 100.0
+        for i in range(6):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertIs(res["roam_guard_active"], True)
+        self.assertEqual(det.current_bssid, "aa:bb:cc:dd:ee:01")
+
+        # Fallback to /proc/net/wireless (bssid=None, roam_guard_active=False) during an AP roam (-72 dBm)
+        t_fb = t + 6 * 0.5
+        fb_states = []
+        for i in range(5):
+            res = det.update(
+                t_fb + i * 0.5,
+                {"rssi_dbm": -72.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+            )
+            fb_states.append((res["state"], res["reason"]))
+            if i == 0:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertEqual(res["link_status"], "LIVE")
+                self.assertEqual(res["ewma_dbm"], -72.0)
+                self.assertEqual(res["window_samples"], 1)
+                self.assertIs(res["roam_guard_active"], False)
+                self.assertIsNone(det.current_bssid)
+                self.assertTrue(res["state_changed"])
+            elif i < 3:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+            else:
+                self.assertEqual(res["state"], "STILL")
+                self.assertEqual(res["reason"], "OK")
+        self.assertNotIn("MOTION", [s for s, _ in fb_states])
+
+        # Transition back from unguarded proc_wireless to BSSID-guarded signal_poll -> resets to WARMUP
+        t_back = t_fb + 5 * 0.5
+        back_states = []
+        for i in range(5):
+            res = det.update(
+                t_back + i * 0.5,
+                {"rssi_dbm": -58.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:02"},
+            )
+            back_states.append((res["state"], res["reason"]))
+            if i == 0:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertEqual(res["window_samples"], 1)
+                self.assertIs(res["roam_guard_active"], True)
+                self.assertEqual(det.current_bssid, "aa:bb:cc:dd:ee:02")
+        self.assertNotIn("MOTION", [s for s, _ in back_states])
+        self.assertEqual(back_states[-1], ("STILL", "OK"))
+
+    def test_continuous_proc_wireless_warms_up_once_and_classifies_normally(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        t = 200.0
+        for i in range(8):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -60.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+            )
+            if i < 3:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+            else:
+                self.assertEqual(res["state"], "STILL")
+                self.assertEqual(res["window_samples"], i + 1)
+
+        # Perturbation triggers MOTION normally without spurious resets
+        res = det.update(
+            t + 8 * 0.5,
+            {"rssi_dbm": -70.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+        )
+        self.assertEqual(res["state"], "MOTION")
+
+    def test_hysteresis_hold_reason_in_associated_and_unassociated_modes(self):
+        # 1. Associated mode: variance decays into hysteresis band with near-zero z-score
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=4,
+            variance_threshold=2.0,
+            z_threshold=2.5,
+            hysteresis_ratio=0.7,
+        )
+        det = wml.MotionDetector(cfg)
+
+        t = 300.0
+        for i in range(6):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "STILL")
+
+        # Induce variance-driven MOTION
+        t_m = t + 6 * 0.5
+        for idx, rssi in enumerate([-59.0, -51.0, -59.0, -51.0]):
+            res = det.update(
+                t_m + idx * 0.5,
+                {"rssi_dbm": rssi, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "VARIANCE_EXCEEDED")
+
+        # Return to steady -55.0 so short_var decays through [1.4, 2.0) while |z_score| < 2.5
+        t_decay = t_m + 4 * 0.5
+        saw_hysteresis_hold = False
+        for idx in range(30):
+            res = det.update(
+                t_decay + idx * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+            if (
+                res["state"] == "MOTION"
+                and res["variance"] < cfg.variance_threshold
+                and abs(res["z_score"]) < cfg.z_threshold
+            ):
+                self.assertEqual(res["reason"], "HYSTERESIS_HOLD")
+                saw_hysteresis_hold = True
+        self.assertTrue(saw_hysteresis_hold, "Expected HYSTERESIS_HOLD during associated variance decay")
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+
+        # 2. Unassociated scan mode: aggregate variance decays into hysteresis band
+        ucfg = wml.DetectorConfig(
+            window_s=60.0,
+            short_window_s=10.0,
+            ambient_short_window_s=36.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=2,
+            variance_threshold=2.0,
+            z_threshold=2.5,
+            hysteresis_ratio=0.7,
+        )
+        udet = wml.MotionDetector(ucfg)
+
+        def make_scan(r1: float, r2: float):
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": r1},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": r2},
+                ],
+            }
+
+        ut = 10.0
+        for i in range(4):
+            res = udet.update(ut + i * 2.0, make_scan(-55.0, -65.0))
+        self.assertEqual(res["state"], "STILL")
+
+        # Induce variance-driven MOTION across ambient APs
+        ut += 8.0
+        for i, (r1, r2) in enumerate([(-59.0, -61.0), (-51.0, -69.0)]):
+            res = udet.update(ut + i * 2.0, make_scan(r1, r2))
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "VARIANCE_EXCEEDED")
+
+        # Steady scans decay agg_var through [1.4, 2.0) while agg_z < 2.5
+        ut += 4.0
+        saw_ambient_hold = False
+        for i in range(30):
+            res = udet.update(ut + i * 2.0, make_scan(-55.0, -65.0))
+            if (
+                res["state"] == "MOTION"
+                and res["variance"] < ucfg.variance_threshold
+                and abs(res["z_score"]) < ucfg.z_threshold
+            ):
+                self.assertEqual(res["reason"], "HYSTERESIS_HOLD")
+                saw_ambient_hold = True
+        self.assertTrue(saw_ambient_hold, "Expected HYSTERESIS_HOLD during unassociated variance decay")
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
