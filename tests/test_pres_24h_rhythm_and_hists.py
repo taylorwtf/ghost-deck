@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Regression tests for 24h hourly buckets in insights_bundle and on-demand 24h /api/hists fetching."""
+
+import http.server
+import json
+import os
+import re
+import shutil
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from playwright.sync_api import sync_playwright
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+INDEX_HTML = os.path.join(DECK_DIR, "index.html")
+sys.path.insert(0, DECK_DIR)
+
+import deck_server  # noqa: E402
+
+
+def _init_db(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, txt TEXT)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS wifi "
+        "(bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz INT, rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS rssi_hist (key TEXT, ts REAL, v REAL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts)")
+    conn.commit()
+    conn.close()
+
+
+class _RecordingConn:
+    def __init__(self, conn, queries):
+        self._conn = conn
+        self._queries = queries
+
+    def execute(self, sql, params=()):
+        self._queries.append((sql, params))
+        return self._conn.execute(sql, params)
+
+    def close(self):
+        return self._conn.close()
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=DECK_DIR, **kwargs)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class _ReusableTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class TestInsightsHoursBackend(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_hours_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_s2_db = deck_server.s2_db
+        deck_server.RFDB = self.db_path
+        with deck_server._FIRST_SEEN_LOCK:
+            deck_server._FIRST_SEEN_CACHE.clear()
+            deck_server._FIRST_SEEN_DB_ID = None
+
+    def tearDown(self):
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.s2_db = self._orig_s2_db
+        with deck_server._FIRST_SEEN_LOCK:
+            deck_server._FIRST_SEEN_CACHE.clear()
+            deck_server._FIRST_SEEN_DB_ID = None
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_insights_bundle_emits_24h_hours_aligned_and_single_scan(self):
+        _init_db(self.db_path)
+        # Anchor mid-hour so boundary-hour behavior is deterministic
+        now = time.time()
+        cur_h = int(now // 3600)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES ('aa:bb:cc:dd:ee:01', 'OFFICE_AP', 6, 2437, -58, 'WPA2', 'Test', ?, ?)",
+            (now - 86400, now - 10),
+        )
+        # Place samples across distinct hour offsets:
+        # 23h ago (idx 0): 2 samples
+        # 12h ago (idx 11): 3 samples
+        # 2h ago (idx 21): 4 samples
+        # current hour (idx 23): 5 samples
+        key = "w:aa:bb:cc:dd:ee:01"
+        offsets = [(23, 2), (12, 3), (2, 4), (0, 5)]
+        for off, count in offsets:
+            base_ts = (cur_h - off) * 3600 + 60.0
+            if base_ts < now - 86400:
+                base_ts = now - 86300.0
+            if base_ts > now - 10:
+                base_ts = now - 10.0 - count
+            for i in range(count):
+                conn.execute(
+                    "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                    (key, base_ts + i, -62.0 - i),
+                )
+
+        # Also add a second contact with a sample in the partial 24th-ago hour (>= now - 86400)
+        key2 = "w:aa:bb:cc:dd:ee:02"
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES ('aa:bb:cc:dd:ee:02', 'BOUNDARY_AP', 36, 5180, -68, 'WPA2', 'Test', ?, ?)",
+            (now - 86400, now - 30),
+        )
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, now - 86390.0, -75.0))
+        for i in range(5):
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", (key2, now - 300 + i * 30, -68.0))
+
+        conn.commit()
+        conn.close()
+
+        queries = []
+        orig_s2_db = self._orig_s2_db
+        deck_server.s2_db = lambda: _RecordingConn(orig_s2_db(), queries)
+
+        bundle = deck_server.insights_bundle()
+        contacts = bundle["contacts"]
+        self.assertIn(key, contacts)
+        self.assertIn(key2, contacts)
+
+        # Single scan of rssi_hist WHERE ts>=?
+        scan_queries = [sql for sql, _ in queries if "FROM rssi_hist WHERE ts>=" in sql]
+        self.assertEqual(len(scan_queries), 1, f"Expected 1 rssi_hist scan, got: {scan_queries}")
+
+        c1 = contacts[key]
+        hours1 = c1["hours"]
+        self.assertIsInstance(hours1, list)
+        self.assertEqual(len(hours1), 24)
+        self.assertTrue(all(isinstance(x, int) and x >= 0 for x in hours1))
+        self.assertEqual(sum(hours1), c1["n"])
+        self.assertEqual(hours1[0], 2)
+        self.assertEqual(hours1[11], 3)
+        self.assertEqual(hours1[21], 4)
+        self.assertEqual(hours1[23], 5)
+        self.assertEqual(hours1[1], 0)
+
+        c2 = contacts[key2]
+        hours2 = c2["hours"]
+        self.assertEqual(len(hours2), 24)
+        self.assertTrue(all(isinstance(x, int) and x >= 0 for x in hours2))
+        self.assertEqual(sum(hours2), c2["n"])
+        self.assertGreaterEqual(hours2[0], 1)
+
+
+class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.browser.close()
+        finally:
+            cls.pw.stop()
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+
+    def test_strict_es5_syntax_in_deck_index_html(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
+        self.assertTrue(scripts)
+        full_js = "\n".join(scripts)
+        proc = subprocess.run(
+            ["node", "--check", "-"],
+            input=full_js,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"JS syntax error: {proc.stderr}")
+
+        m_fm = re.search(r"function fm\(\)\{[\s\S]*?\nsetTimeout\(function\(\)\{if\(!document\.hidden", html)
+        m_pres = re.search(r"function loadPres\(\)\{[\s\S]*?\n// ================= W4", html)
+        m_ref = re.search(r"function refreshStaleEndpoints\(v\)\{[\s\S]*?\n\}", html)
+        self.assertIsNotNone(m_fm)
+        self.assertIsNotNone(m_pres)
+        self.assertIsNotNone(m_ref)
+
+        combined = "\n".join([m_fm.group(0), m_pres.group(0), m_ref.group(0)])
+        stripped = re.sub(
+            r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"",
+            " ",
+            combined,
+        )
+        for pat, label in [
+            (r"\blet\b", "let"),
+            (r"\bconst\b", "const"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\bclass\b", "class"),
+            (r"\basync\b", "async"),
+            (r"\bawait\b", "await"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\?\.", "optional chaining"),
+        ]:
+            self.assertIsNone(re.search(pat, stripped), f"Found non-ES5 {label} in modified JS")
+
+    def test_pres_renders_24h_from_insights_and_fx_graph_fetch_1440_while_hud_stays_40m(self):
+        now = time.time()
+        hists_urls = []
+
+        # 24h hours array with detections across many hours (well beyond 40m)
+        hours_ap1 = [0] * 24
+        hours_ap1[0] = 4   # -23h
+        hours_ap1[5] = 7   # -18h
+        hours_ap1[12] = 12 # -11h
+        hours_ap1[18] = 6  # -5h
+        hours_ap1[22] = 3  # -1h
+        hours_ap1[23] = 8  # current hour
+
+        hours_ap2 = [0] * 24
+        hours_ap2[2] = 2   # -21h
+        hours_ap2[14] = 9  # -9h
+        hours_ap2[23] = 5  # current hour
+
+        # 40-minute hists (only recent samples)
+        hists_40 = {
+            "w:aa:bb:cc:dd:ee:01": [[round(now - 600), -56], [round(now - 300), -54], [round(now - 30), -52]],
+            "w:aa:bb:cc:dd:ee:02": [[round(now - 900), -68], [round(now - 300), -66], [round(now - 60), -65]],
+        }
+        # 24-hour hists (rich samples spanning 24h for FX heat + graph co-occurrence)
+        hists_1440 = {
+            "w:aa:bb:cc:dd:ee:01": [
+                [round(now - h * 3600 - m * 300), -58 - (h % 5)]
+                for h in range(0, 20, 2)
+                for m in range(3)
+            ],
+            "w:aa:bb:cc:dd:ee:02": [
+                [round(now - h * 3600 - m * 300), -66 - (h % 4)]
+                for h in range(0, 20, 2)
+                for m in range(3)
+            ],
+        }
+
+        insights_payload = {
+            "now": now,
+            "contacts": {
+                "w:aa:bb:cc:dd:ee:01": {
+                    "n": sum(hours_ap1),
+                    "last_ago": 12,
+                    "last_rssi": -52,
+                    "slope": 1.2,
+                    "dwell_h": 6,
+                    "hours": hours_ap1,
+                    "close": -50,
+                    "close_ago": 120,
+                    "note": "",
+                    "labeled": False,
+                    "label": "CORP_AP_01",
+                },
+                "w:aa:bb:cc:dd:ee:02": {
+                    "n": sum(hours_ap2),
+                    "last_ago": 45,
+                    "last_rssi": -65,
+                    "slope": -0.5,
+                    "dwell_h": 3,
+                    "hours": hours_ap2,
+                    "close": -62,
+                    "close_ago": 600,
+                    "note": "",
+                    "labeled": False,
+                    "label": "GUEST_5G",
+                },
+            },
+            "arrivals": [],
+            "approaching": ["w:aa:bb:cc:dd:ee:01"],
+            "receding": ["w:aa:bb:cc:dd:ee:02"],
+        }
+
+        stage2_payload = {
+            "state": {
+                "lte": "DIAG_LIVE_VIA_USB",
+                "wifi": "SCANNING",
+                "ble": "STANDBY",
+                "gnss": "STANDBY",
+                "rtl_sdr": "STANDBY",
+                "lte_diag_bytes": 512000,
+                "wifi_networks": 2,
+                "lte_cells": [],
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            },
+            "watchdog": {"alerts": [], "rules_active": []},
+            "phy": {"last_rssi": -72, "vals": [-74, -73, -72]},
+            "ring": [],
+            "ha_ts": now - 10,
+            "cells_n": 0,
+            "gnss_n": 0,
+            "wifi": [
+                {"bssid": "aa:bb:cc:dd:ee:01", "ssid": "CORP_AP_01", "mhz": 2437, "chan": 6, "rssi": -52, "cipher": "WPA2", "first": now - 72000, "last": now - 12},
+                {"bssid": "aa:bb:cc:dd:ee:02", "ssid": "GUEST_5G", "mhz": 5180, "chan": 36, "rssi": -65, "cipher": "WPA2", "first": now - 72000, "last": now - 45},
+            ],
+        }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window.WebSocket = function() {
+                this.readyState = 1;
+                this.close = function() {};
+                this.send = function() {};
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/hists" in url:
+                hists_urls.append(url)
+                body = hists_1440 if "mins=1440" in url else hists_40
+            elif "/api/insights" in url:
+                body = insights_payload
+            elif "/api/stage2" in url:
+                body = stage2_payload
+            elif "/api/meta" in url:
+                body = {"watch": [], "occ": {"2.4G": 1, "SUB5": 0, "5G": 1}, "presence_1h": 2}
+            elif "/api/estate" in url:
+                body = {"battery_pct": 90, "usb_online": "1", "daemons_up": 4, "daemons_total": 4, "rfdb_bytes": 1024, "alerts_n": 0}
+            elif "/api/exports" in url:
+                body = {"exports": [], "total": 0, "returned": 0}
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+        page.goto(f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded")
+        page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+
+        try:
+            # 1) On HUD, fm() fetches /api/hists (40m default, NOT mins=1440)
+            page.evaluate("() => { poll(); }")
+            page.wait_for_function("() => M && M.wifi && M.wifi.length === 2 && HISTS_MINS === 40")
+            self.assertTrue(len(hists_urls) >= 1)
+            self.assertTrue(all("mins=1440" not in u for u in hists_urls), f"HUD fetched 1440: {hists_urls}")
+
+            # 2) Clear HISTS to verify pres tab renders 24h cells purely from INS.contacts[k].hours even before fm() runs
+            page.evaluate(
+                """
+                () => {
+                    HISTS = {};
+                    HISTS_MINS = 0;
+                    INS = null;
+                    setView('pres');
+                }
+                """
+            )
+            page.wait_for_function("() => document.querySelectorAll('#presGrid .prow').length === 2")
+            pres_state = page.evaluate(
+                """
+                () => {
+                    var rows = document.querySelectorAll('#presGrid .prow');
+                    var out = [];
+                    for (var i = 0; i < rows.length; i++) {
+                        var cells = rows[i].querySelectorAll('.ph i');
+                        var hits = [];
+                        for (var j = 0; j < cells.length; j++) {
+                            if (cells[j].className.indexOf('ph-hit') >= 0) {
+                                hits.push({ idx: j, text: cells[j].textContent, title: cells[j].getAttribute('title') });
+                            }
+                        }
+                        out.push({ key: rows[i].getAttribute('data-k'), totalCells: cells.length, hits: hits });
+                    }
+                    return out;
+                }
+                """
+            )
+            self.assertEqual(len(pres_state), 2)
+            ap1 = [r for r in pres_state if r["key"] == "w:aa:bb:cc:dd:ee:01"][0]
+            self.assertEqual(ap1["totalCells"], 24)
+            hit_indices = [h["idx"] for h in ap1["hits"]]
+            self.assertEqual(hit_indices, [0, 5, 12, 18, 22, 23])
+
+            # 3) Legacy stale deck_swr_ins_v1 payload without `hours` falls back to HISTS[k2]
+            legacy_hits = page.evaluate(
+                """
+                () => {
+                    var nowSec = Date.now() / 1000;
+                    INS = {
+                        contacts: {
+                            "w:legacy": { label: "LEGACY_AP", last_ago: 10, dwell_h: 2, slope: 0, close: -60 }
+                        }
+                    };
+                    HISTS = {
+                        "w:legacy": [[nowSec - 7200, -61], [nowSec - 30, -60]]
+                    };
+                    loadPres();
+                    return document.querySelectorAll('#presGrid .prow .ph-hit').length;
+                }
+                """
+            )
+            self.assertEqual(legacy_hits, 2)
+
+            # 4) Switch from HUD (40m) to FX -> immediately triggers /api/hists?mins=1440 even when fm() is not stale
+            page.evaluate(
+                """
+                () => {
+                    HISTS_MINS = 40;
+                    _LAST_FETCH.fm = Date.now();
+                    window._fxDraws = 0;
+                    var origFx = drawFx2;
+                    drawFx2 = function() { window._fxDraws++; return origFx.apply(this, arguments); };
+                    setView('fx');
+                }
+                """
+            )
+            page.wait_for_function("() => HISTS_MINS === 1440")
+            self.assertTrue(any("mins=1440" in u for u in hists_urls))
+            fx_res = page.evaluate(
+                "() => ({ fxDraws: window._fxDraws, histsLen: (HISTS['w:aa:bb:cc:dd:ee:01'] || []).length })"
+            )
+            self.assertGreaterEqual(fx_res["fxDraws"], 2)  # initial + after 24h arrival
+            self.assertEqual(fx_res["histsLen"], 30)
+
+            # 5) Switch to GRAPH when HISTS_MINS < 1440 -> triggers /api/hists?mins=1440 and calls loadGraph() + drawSigLab()
+            before_1440_cnt = sum(1 for u in hists_urls if "mins=1440" in u)
+            page.evaluate(
+                """
+                () => {
+                    HISTS_MINS = 40;
+                    _LAST_FETCH.fm = Date.now();
+                    window._graphLoads = 0;
+                    window._sigDraws = 0;
+                    var origG = loadGraph;
+                    loadGraph = function() { window._graphLoads++; return origG.apply(this, arguments); };
+                    var origS = drawSigLab;
+                    drawSigLab = function() { window._sigDraws++; return origS.apply(this, arguments); };
+                    setView('graph');
+                }
+                """
+            )
+            page.wait_for_function("() => HISTS_MINS === 1440 && window._graphLoads >= 2 && window._sigDraws >= 2")
+            after_1440_cnt = sum(1 for u in hists_urls if "mins=1440" in u)
+            self.assertEqual(after_1440_cnt, before_1440_cnt + 1)
+
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
