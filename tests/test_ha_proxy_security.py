@@ -478,14 +478,16 @@ function makeEnv(metaToken, fetchImpl) {
   assert.strictEqual(hObj["X-Deck-Token"], "tok-valid-123");
 
   // 2. Without initial token: fetch wrapper is still installed, 401 opens auth prompt,
-  //    mistyped token is rejected inline without reload, valid token validates + sets cookie + reloads.
+  //    mistyped token is rejected inline without reload, valid base64 token posts to /api/auth/session + reloads.
+  const validB64Token = "good+tok/999==";
   const origCalls2 = [];
   const baseFetch2 = (input, init) => {
     origCalls2.push({ input, init });
     const hdrs = (init && init.headers) || {};
     const tok = hdrs["X-Deck-Token"] || "";
-    if (tok === "good-token-999") {
-      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
+    const auth = hdrs["Authorization"] || "";
+    if (input === "/api/auth/session" && init && init.method === "POST" && tok === validB64Token && auth === "Bearer " + validB64Token) {
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('{"ok":true}') });
     }
     return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
   };
@@ -503,15 +505,22 @@ function makeEnv(metaToken, fetchImpl) {
   assert.strictEqual(env2.getReloads(), 0, "Mistyped token must not reload");
   assert(env2.elements["deckAuthErr"].textContent.includes("401"), "Mistyped token must show inline 401 error");
   assert.strictEqual(env2.document.cookie, "", "Mistyped token must not set cookie");
+  const badCall = origCalls2[origCalls2.length - 1];
+  assert.strictEqual(badCall.input, "/api/auth/session", "Auth prompt must post to /api/auth/session");
+  assert.strictEqual(badCall.init.method, "POST", "Auth prompt must use POST");
+  assert.strictEqual(badCall.init.credentials, "same-origin", "Auth prompt must send same-origin credentials");
 
-  // Submit valid token -> validated against server, sets cookie, reloads
-  env2.elements["deckAuthInput"].value = "good-token-999";
+  // Submit valid base64 token -> validated via POST /api/auth/session, no direct document.cookie write, reloads
+  env2.elements["deckAuthInput"].value = validB64Token;
   env2.elements["deckAuthBtn"].onclick();
   await new Promise((r) => setImmediate(r));
+  const goodCall = origCalls2[origCalls2.length - 1];
+  assert.strictEqual(goodCall.input, "/api/auth/session", "Valid submit must post to /api/auth/session");
+  assert.strictEqual(goodCall.init.method, "POST", "Valid submit must use POST");
+  assert.strictEqual(goodCall.init.credentials, "same-origin", "Valid submit must send same-origin credentials");
   assert.strictEqual(env2.getReloads(), 1, "Valid token must reload after server verification");
-  assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
-  assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
-  assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+  assert.strictEqual(env2.document.cookie, "", "Client must rely on server HttpOnly Set-Cookie instead of writing document.cookie");
+  assert.strictEqual(env2.ss["deck_token"], validB64Token, "Must store raw base64 token in sessionStorage");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

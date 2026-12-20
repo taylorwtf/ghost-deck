@@ -5,7 +5,7 @@ import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, lo
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -276,6 +276,10 @@ def verify_auth_token(candidate):
     if not expected or not candidate or not isinstance(candidate, str):
         return False
     return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _format_deck_token_cookie(token):
+    return f"deck_token={quote(token, safe='')}; Path=/; SameSite=Strict; HttpOnly"
 
 
 def _inject_deck_token_meta(raw_html, token):
@@ -2360,8 +2364,13 @@ class H(BaseHTTPRequestHandler):
                 c = SimpleCookie()
                 c.load(cookie_hdr)
                 morsel = c.get("deck_token")
-                if morsel and verify_auth_token(morsel.value.strip()):
-                    return morsel.value.strip()
+                if morsel:
+                    raw_val = morsel.value.strip()
+                    decoded_val = unquote(raw_val)
+                    if verify_auth_token(decoded_val):
+                        return decoded_val
+                    if decoded_val != raw_val and verify_auth_token(raw_val):
+                        return raw_val
             except Exception:
                 pass
         q = parse_qs(urlparse(self.path).query)
@@ -2712,7 +2721,7 @@ class H(BaseHTTPRequestHandler):
                     tok = get_active_auth_token()
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
-                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                    extra["Set-Cookie"] = _format_deck_token_cookie(tok)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -2729,7 +2738,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
             if authed_tok:
-                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
+                self.send_header("Set-Cookie", _format_deck_token_cookie(authed_tok))
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
@@ -2876,7 +2885,7 @@ class H(BaseHTTPRequestHandler):
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {"Set-Cookie": _format_deck_token_cookie(authed_tok)} if authed_tok else None
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
@@ -2936,14 +2945,59 @@ class H(BaseHTTPRequestHandler):
             hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
+    def _handle_auth_session(self):
+        tok = None
+        auth = self.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            cand = auth[7:].strip()
+            if cand and verify_auth_token(cand):
+                tok = cand
+        if not tok:
+            hdr_tok = (self.headers.get("X-Deck-Token") or "").strip()
+            if hdr_tok and verify_auth_token(hdr_tok):
+                tok = hdr_tok
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            n = 0
+        if not tok and 0 < n <= 8192:
+            try:
+                raw = self.rfile.read(n)
+                p = json.loads(raw.decode("utf-8"))
+                if isinstance(p, dict):
+                    for key in ("token", "deck_token"):
+                        val = p.get(key)
+                        if isinstance(val, str):
+                            cand = val.strip()
+                            if cand and verify_auth_token(cand):
+                                tok = cand
+                                break
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if not tok:
+            self._send(
+                401,
+                json.dumps({"ok": False, "err": "unauthorized"}),
+                extra_headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+            )
+            return
+        self._send(
+            200,
+            json.dumps({"ok": True}),
+            extra_headers={"Set-Cookie": _format_deck_token_cookie(tok)},
+        )
+
     def do_POST(self):
         if not self._check_origin_and_host():
+            return
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/auth/session":
+            self._handle_auth_session()
             return
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
         n = int(self.headers.get("Content-Length", 0))
-        path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))

@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import stat
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 
@@ -629,6 +631,204 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_auth_session_base64_token_and_non_loopback_cross_route_access(self):
+        b64_token = "AbC+123/456=="
+        encoded_token = urllib.parse.quote(b64_token, safe="")
+        orig_token = deck_server.AUTH_TOKEN
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.AUTH_TOKEN = b64_token
+            deck_server.H._client_is_loopback = lambda self: False
+
+            # Unauthenticated non-loopback client cannot access /map or /map/
+            code, _, hdrs = self._request("GET", "/map/")
+            self.assertEqual(code, 401)
+            self.assertNotIn("Set-Cookie", hdrs)
+
+            # Authenticate via POST /api/auth/session (Authorization, X-Deck-Token, and JSON body)
+            for label, req_body, req_hdrs in (
+                ("Authorization", None, {"Authorization": f"Bearer {b64_token}", "Origin": self.base_url}),
+                ("X-Deck-Token", None, {"X-Deck-Token": b64_token, "Origin": self.base_url}),
+                ("JSON body", {"token": b64_token}, {"Origin": self.base_url}),
+            ):
+                code, body, hdrs = self._request("POST", "/api/auth/session", body=req_body, headers=req_hdrs)
+                self.assertEqual(code, 200, f"Expected 200 for {label}, got {code}")
+                self.assertEqual(json.loads(body), {"ok": True})
+                self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+                set_cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={encoded_token}", set_cookie)
+                self.assertIn("Path=/", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+
+            cookie_pair = set_cookie.split(";", 1)[0]
+            self.assertEqual(cookie_pair, f"deck_token={encoded_token}")
+
+            # Use ONLY the returned Cookie header to access GET /, GET /map, GET /map/, and GET /api/meta
+            code, body, hdrs = self._request("GET", "/", headers={"Cookie": cookie_pair})
+            self.assertEqual(code, 200)
+            self.assertIn(f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8"), body)
+            self.assertIn(f"deck_token={encoded_token}", hdrs.get("Set-Cookie", ""))
+            self.assertIn("HttpOnly", hdrs.get("Set-Cookie", ""))
+
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", "/map", headers={"Cookie": cookie_pair})
+                resp = conn.getresponse()
+                resp.read()
+                map_hdrs = dict(resp.getheaders())
+                self.assertEqual(resp.status, 302)
+                self.assertEqual(map_hdrs.get("Location"), "/map/?kiosk=1")
+                self.assertIn(f"deck_token={encoded_token}", map_hdrs.get("Set-Cookie", ""))
+                self.assertIn("HttpOnly", map_hdrs.get("Set-Cookie", ""))
+            finally:
+                conn.close()
+
+            code, body, hdrs = self._request("GET", "/map/", headers={"Cookie": cookie_pair})
+            self.assertEqual(code, 200)
+            self.assertIn(f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8"), body)
+            self.assertIn(f"deck_token={encoded_token}", hdrs.get("Set-Cookie", ""))
+            self.assertIn("HttpOnly", hdrs.get("Set-Cookie", ""))
+
+            code, _, _ = self._request("GET", "/api/meta", headers={"Cookie": cookie_pair})
+            self.assertEqual(code, 200)
+        finally:
+            deck_server.AUTH_TOKEN = orig_token
+            deck_server.H._client_is_loopback = orig_loopback
+
+    def test_auth_session_rejects_missing_or_wrong_token_without_cookie(self):
+        for body, hdrs in (
+            (None, {"Origin": self.base_url}),
+            (None, {"Authorization": "Bearer wrong-token", "Origin": self.base_url}),
+            (None, {"X-Deck-Token": "wrong-token", "Origin": self.base_url}),
+            ({"token": "wrong-token"}, {"Origin": self.base_url}),
+            (b"not-json", {"Content-Type": "application/json", "Origin": self.base_url}),
+        ):
+            code, _, resp_hdrs = self._request("POST", "/api/auth/session", body=body, headers=hdrs)
+            self.assertEqual(code, 401)
+            self.assertNotIn("Set-Cookie", resp_hdrs)
+
+    def test_auth_session_rejects_mismatched_origin_or_cross_site(self):
+        for hdrs in (
+            {"Origin": "https://evil.example", "Authorization": f"Bearer {self.token}"},
+            {"Origin": "null", "Authorization": f"Bearer {self.token}"},
+            {"Sec-Fetch-Site": "cross-site", "Authorization": f"Bearer {self.token}"},
+        ):
+            code, _, resp_hdrs = self._request("POST", "/api/auth/session", headers=hdrs)
+            self.assertEqual(code, 403)
+            self.assertNotIn("Set-Cookie", resp_hdrs)
+
+    def test_extract_auth_token_accepts_encoded_and_raw_base64_cookies(self):
+        b64_token = "XyZ+789/012=="
+        encoded_token = urllib.parse.quote(b64_token, safe="")
+        orig_token = deck_server.AUTH_TOKEN
+        try:
+            deck_server.AUTH_TOKEN = b64_token
+
+            code, _, _ = self._request("GET", "/api/meta", headers={"Cookie": f"deck_token={encoded_token}"})
+            self.assertEqual(code, 200)
+
+            code, _, _ = self._request("GET", "/api/meta", headers={"Cookie": f"deck_token={b64_token}"})
+            self.assertEqual(code, 200)
+        finally:
+            deck_server.AUTH_TOKEN = orig_token
+
+    def test_index_html_show_deck_auth_prompt_uses_session_endpoint(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const html = fs.readFileSync(process.argv[1], "utf8");
+const start = html.indexOf("var _authPromptOpen=false;");
+const end = html.indexOf("var _origFetch=window.fetch;");
+assert(start > 0 && end > start, "Could not locate showDeckAuthPrompt in index.html");
+const snippet = html.slice(start, end);
+
+const elements = {};
+let reloads = 0;
+const ss = {};
+const calls = [];
+const fieldErrors = [];
+const validToken = "AbC+123/456==";
+
+const fakeFetch = function (url, init) {
+  calls.push({ url, init });
+  const hdrs = (init && init.headers) || {};
+  const auth = hdrs["Authorization"] || "";
+  if (url === "/api/auth/session" && init && init.method === "POST" && auth === "Bearer " + validToken) {
+    return Promise.resolve({ ok: true, status: 200 });
+  }
+  return Promise.resolve({ ok: false, status: 401 });
+};
+
+const document = {
+  body: {
+    appendChild: function (el) {
+      elements[el.id] = el;
+      elements["deckAuthInput"] = { id: "deckAuthInput", value: "", addEventListener: function () {}, focus: function () {} };
+      elements["deckAuthErr"] = { id: "deckAuthErr", textContent: "" };
+      elements["deckAuthBtn"] = { id: "deckAuthBtn", disabled: false, textContent: "AUTHENTICATE" };
+    }
+  },
+  createElement: function (tag) { return { tagName: tag, id: "", style: {}, innerHTML: "" }; },
+  getElementById: function (id) { return elements[id] || null; }
+};
+
+const sandbox = {
+  window: {},
+  document,
+  _origFetch: fakeFetch,
+  sessionStorage: { setItem: function (k, v) { ss[k] = String(v); }, getItem: function (k) { return ss[k] || null; } },
+  location: { reload: function () { reloads += 1; } },
+  setFieldError: function (inp, errEl, msg) { errEl.textContent = msg; fieldErrors.push(msg); },
+  clearFieldError: function (inp, errEl) { errEl.textContent = ""; },
+  setTimeout: function (fn) { fn(); return 1; }
+};
+sandbox.window = sandbox;
+
+vm.runInNewContext(snippet, sandbox);
+sandbox.window.showDeckAuthPrompt();
+
+(async () => {
+  // Invalid token -> inline 401 error, no reload
+  elements["deckAuthInput"].value = "wrong-tok";
+  elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(reloads, 0, "Invalid token must not reload");
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].url, "/api/auth/session");
+  assert.strictEqual(calls[0].init.method, "POST");
+  assert.strictEqual(calls[0].init.credentials, "same-origin");
+  assert(elements["deckAuthErr"].textContent.includes("401"), "Must show inline 401 error");
+
+  // Valid base64 token -> stores in sessionStorage and reloads
+  elements["deckAuthInput"].value = validToken;
+  elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(reloads, 1, "Valid token must reload");
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[1].url, "/api/auth/session");
+  assert.strictEqual(calls[1].init.method, "POST");
+  assert.strictEqual(calls[1].init.credentials, "same-origin");
+  assert.strictEqual(ss["deck_token"], validToken, "Must store raw token in sessionStorage");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "index.html")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node index.html auth prompt test failed:\n{proc.stdout}\n{proc.stderr}")
 
 
 if __name__ == "__main__":
