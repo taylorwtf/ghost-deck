@@ -330,7 +330,7 @@ class TestRfWatchdog(unittest.TestCase):
         with open(self.mib_obs_path, "w", encoding="utf-8") as f:
             json.dump({"last": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}, f)
         with open(self.paging_obs_path, "w", encoding="utf-8") as f:
-            json.dump({"recs": 10}, f)
+            json.dump({"ts": now_ts, "recs": 10}, f)
 
         base = {"bssids": {}, "ssid_bss": {}}
         alerts = []
@@ -343,11 +343,13 @@ class TestRfWatchdog(unittest.TestCase):
             return orig_replace(src, dst)
 
         with mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
-            # Cycle 1: populates bssids, ssid_bss, cipher_evt, cells, mib, paging_recs -> writes both OUT and BASE.
+            # Cycle 1: populates bssids, ssid_bss, cipher_evt, cells, mib, paging_recs/paging_ts -> writes both OUT and BASE.
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
             self.assertTrue(wrote)
             self.assertIn(self.out_path, replaces)
             self.assertIn(self.base_path, replaces)
+            self.assertEqual(base.get("paging_recs"), 10)
+            self.assertEqual(base.get("paging_ts"), now_ts)
 
             # Cycle 2: completely unchanged -> writes OUT only, skips BASE.
             replaces.clear()
@@ -355,14 +357,18 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertFalse(wrote)
             self.assertEqual(replaces, [self.out_path])
 
-            # Cycle 3: paging_recs changes -> triggers BASE write and PAGING_SPIKE alert.
+            # Cycle 3: new paging window arrives with spike -> triggers BASE write (paging_ts updated),
+            # PAGING_SPIKE alert, and SQLite event while preserving baseline paging_recs.
             with open(self.paging_obs_path, "w", encoding="utf-8") as f:
-                json.dump({"recs": 100}, f)
+                json.dump({"ts": now_ts + 120, "recs": 100}, f)
             replaces.clear()
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
             self.assertTrue(wrote)
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "PAGING_SPIKE" for a in alerts))
+            self.assertEqual(base.get("paging_recs"), 10)
+            self.assertEqual(base.get("paging_ts"), now_ts + 120)
+            self.assertEqual(len(self._fetch_events("PAGING_SPIKE")), 1)
 
             # Cycle 4: MIB changes -> triggers CELL_RECONFIG and BASE write.
             with open(self.mib_obs_path, "w", encoding="utf-8") as f:
@@ -373,7 +379,7 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
 
-            # Cycle 5: wd_reset -> clears baseline and writes BASE.
+            # Cycle 5: wd_reset -> clears baseline (including paging_recs/paging_ts) and writes BASE.
             with open(self.wd_reset_path, "w", encoding="utf-8") as f:
                 f.write(str(time.time()))
             replaces.clear()
@@ -381,6 +387,168 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertTrue(wrote)
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+            self.assertNotIn("paging_recs", base)
+            self.assertEqual(base.get("paging_ts"), now_ts + 120)
+
+    def test_normalize_base_treats_legacy_nonpositive_or_nonnumeric_paging_recs_as_unseeded(self):
+        for bad_val in (0, -5, None, "10", True, False, float("nan"), float("inf")):
+            base = {"bssids": {}, "ssid_bss": {}, "paging_recs": bad_val}
+            norm, dirty = rf_watchdog.normalize_base(base)
+            self.assertTrue(dirty, f"expected dirty=True for legacy paging_recs={bad_val!r}")
+            self.assertNotIn("paging_recs", norm)
+
+        valid_base = {"bssids": {}, "ssid_bss": {}, "paging_recs": 12.5}
+        norm_valid, dirty_valid = rf_watchdog.normalize_base(valid_base)
+        self.assertFalse(dirty_valid)
+        self.assertEqual(norm_valid["paging_recs"], 12.5)
+
+    def test_paging_spike_suppresses_low_count_noise_and_uses_ewma(self):
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Window 1: recs=1 seeds baseline at 1, no spike (floor=10 -> threshold 50).
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 1000.0, "pages": 1, "recs": 1}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["paging_recs"], 1)
+        self.assertEqual(base["paging_ts"], 1000.0)
+        self.assertEqual([a for a in alerts if a.get("rule") == "PAGING_SPIKE"], [])
+
+        # Window 2: 1 -> 6 must NOT trigger false alert because effective baseline is floored at 10.
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 1120.0, "pages": 3, "recs": 6}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(base["paging_recs"], 2.0, places=6)
+        self.assertEqual(base["paging_ts"], 1120.0)
+        self.assertEqual([a for a in alerts if a.get("rule") == "PAGING_SPIKE"], [])
+        self.assertEqual(self._fetch_events("PAGING_SPIKE"), [])
+
+    def test_paging_spike_detects_flood_from_zero_and_legacy_zero_baseline(self):
+        # Case A: 0 -> 500 from fresh unseeded baseline.
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 2000.0, "pages": 1, "recs": 0}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertNotIn("paging_recs", base)
+        self.assertEqual(base["paging_ts"], 2000.0)
+        self.assertEqual([a for a in alerts if a.get("rule") == "PAGING_SPIKE"], [])
+
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 2120.0, "pages": 25, "recs": 500}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        spike_alerts = [a for a in alerts if a.get("rule") == "PAGING_SPIKE"]
+        self.assertEqual(len(spike_alerts), 1)
+        self.assertEqual(spike_alerts[0]["key"], "PAGING")
+        self.assertIn("500", spike_alerts[0]["data"])
+        self.assertNotIn("paging_recs", base)
+
+        spike_events = self._fetch_events("PAGING_SPIKE")
+        self.assertEqual(len(spike_events), 1)
+        self.assertEqual(spike_events[0][1], "watchdog")
+        self.assertEqual(spike_events[0][2], "PAGING_SPIKE")
+        self.assertEqual(spike_events[0][3], spike_alerts[0]["data"])
+
+        # Case B: legacy watchdog.json on disk with paging_recs: 0 -> 500 flood still alerts.
+        rf_watchdog.ALERT_T.clear()
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump({"bssids": {}, "ssid_bss": {}, "paging_recs": 0}, f)
+        legacy_base, legacy_dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(legacy_dirty)
+        self.assertNotIn("paging_recs", legacy_base)
+
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 3000.0, "pages": 25, "recs": 500}, f)
+        legacy_base, legacy_alerts, _ = rf_watchdog.run_cycle(legacy_base, [], dirty=legacy_dirty)
+        self.assertEqual(len([a for a in legacy_alerts if a.get("rule") == "PAGING_SPIKE"]), 1)
+        self.assertEqual(len(self._fetch_events("PAGING_SPIKE")), 2)
+
+    def test_paging_spike_preserves_baseline_and_enforces_cooldown_on_sustained_flood(self):
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Window 1: normal baseline of 10.
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 4000.0, "pages": 5, "recs": 10}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base["paging_recs"], 10)
+
+        # Window 2: flood of 100 -> emits alert & DB event, preserves baseline at 10.
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 4120.0, "pages": 40, "recs": 100}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base["paging_recs"], 10)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "PAGING_SPIKE"]), 1)
+        self.assertEqual(len(self._fetch_events("PAGING_SPIKE")), 1)
+
+        # Window 3: sustained flood of 100 within 900s cooldown -> baseline still 10,
+        # alert and SQLite event suppressed by fresh("PAGING_SPIKE", "PAGING").
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 4240.0, "pages": 40, "recs": 100}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base["paging_recs"], 10)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "PAGING_SPIKE"]), 1)
+        self.assertEqual(len(self._fetch_events("PAGING_SPIKE")), 1)
+
+        # Window 4: sustained flood after cooldown expires -> re-alerts because baseline remained 10.
+        for k in list(rf_watchdog.ALERT_T):
+            if k.startswith("PAGING_SPIKE|"):
+                rf_watchdog.ALERT_T[k] -= 901
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 5200.0, "pages": 40, "recs": 100}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base["paging_recs"], 10)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "PAGING_SPIKE"]), 2)
+        self.assertEqual(len(self._fetch_events("PAGING_SPIKE")), 2)
+
+    def test_paging_spike_deduplicates_unchanged_ts_and_falls_back_without_ts(self):
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Seed at 10, then update with 20 -> EWMA becomes 0.8*10 + 0.2*20 = 12.0.
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 6000.0, "recs": 10}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["paging_recs"], 10)
+
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": 6120.0, "recs": 20}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(base["paging_recs"], 12.0, places=6)
+
+        # Repeated run_cycle ticks with unchanged ts must not skew EWMA or mark dirty.
+        for _ in range(3):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertFalse(wrote)
+            self.assertAlmostEqual(base["paging_recs"], 12.0, places=6)
+
+        # Missing ts fallback: tracks paging_last_recs so unchanged recs skips dirty/re-eval.
+        base_no_ts = {"bssids": {}, "ssid_bss": {}}
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"recs": 10}, f)
+        base_no_ts, alerts_no_ts, wrote = rf_watchdog.run_cycle(base_no_ts, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base_no_ts["paging_recs"], 10)
+        self.assertEqual(base_no_ts["paging_last_recs"], 10)
+
+        base_no_ts, alerts_no_ts, wrote = rf_watchdog.run_cycle(base_no_ts, alerts_no_ts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base_no_ts["paging_recs"], 10)
+
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"recs": 100}, f)
+        base_no_ts, alerts_no_ts, wrote = rf_watchdog.run_cycle(base_no_ts, alerts_no_ts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base_no_ts["paging_last_recs"], 100)
+        self.assertEqual(base_no_ts["paging_recs"], 10)
+        self.assertEqual(len([a for a in alerts_no_ts if a.get("rule") == "PAGING_SPIKE"]), 1)
 
 
 class TestRfWatchdogHaPush(unittest.TestCase):

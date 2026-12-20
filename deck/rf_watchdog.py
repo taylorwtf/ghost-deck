@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, math, os, queue, sqlite3, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -21,6 +21,8 @@ HA_BACKOFF_BASE = 5.0
 HA_BACKOFF_MAX = 60.0
 CYCLE = 10
 EVIL_TWIN_RECENCY_S = 300
+PAGING_BASELINE_FLOOR = 10
+PAGING_EWMA_ALPHA = 0.2
 _hb = 0
 _ha_lock = threading.Lock()
 _ha_queue = None
@@ -151,6 +153,10 @@ def ha_push(entity, state, attrs):
         return False
 
 
+def _is_finite_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def normalize_base(base):
     """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
     dirty = False
@@ -180,6 +186,11 @@ def normalize_base(base):
                     ):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
+            dirty = True
+    if "paging_recs" in base:
+        pr = base.get("paging_recs")
+        if not (_is_finite_number(pr) and pr > 0):
+            base.pop("paging_recs", None)
             dirty = True
     return base, dirty
 
@@ -347,16 +358,55 @@ def run_cycle(base, alerts, dirty=False):
         try:
             with open(PAGING_OBS) as f:
                 pob = json.load(f)
-            if pob.get("recs", 0) > 0 and base.get("paging_recs") and \
-                    pob["recs"] > 5 * base.get("paging_recs", 0):
-                alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                               "key": "PAGING",
-                               "data": "paging records %s vs baseline %s" % (
-                                   pob["recs"], base.get("paging_recs"))})
-            new_paging_recs = pob.get("recs", base.get("paging_recs", 0))
-            if "paging_recs" not in base or base.get("paging_recs") != new_paging_recs:
-                base["paging_recs"] = new_paging_recs
-                dirty = True
+            if isinstance(pob, dict):
+                recs = pob.get("recs")
+                if _is_finite_number(recs):
+                    pob_ts = pob.get("ts")
+                    has_ts = (
+                        isinstance(pob_ts, (int, float, str))
+                        and not isinstance(pob_ts, bool)
+                        and pob_ts != ""
+                    )
+                    new_window = False
+                    if has_ts:
+                        if pob_ts != base.get("paging_ts"):
+                            base["paging_ts"] = pob_ts
+                            dirty = True
+                            new_window = True
+                    else:
+                        if "paging_last_recs" not in base or base.get("paging_last_recs") != recs:
+                            base["paging_last_recs"] = recs
+                            dirty = True
+                            new_window = True
+                    if new_window:
+                        baseline = base.get("paging_recs")
+                        has_baseline = _is_finite_number(baseline) and baseline > 0
+                        effective_baseline = (
+                            max(baseline, PAGING_BASELINE_FLOOR)
+                            if has_baseline
+                            else PAGING_BASELINE_FLOOR
+                        )
+                        is_spike = recs > 0 and recs > 5 * effective_baseline
+                        if is_spike:
+                            if fresh("PAGING_SPIKE", "PAGING"):
+                                detail = "paging records %s vs baseline %g" % (
+                                    recs,
+                                    effective_baseline,
+                                )
+                                alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
+                                               "key": "PAGING",
+                                               "data": detail})
+                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                           (ts, "watchdog", "PAGING_SPIKE", detail))
+                        elif recs > 0:
+                            if has_baseline:
+                                base["paging_recs"] = (
+                                    (1.0 - PAGING_EWMA_ALPHA) * baseline
+                                    + PAGING_EWMA_ALPHA * recs
+                                )
+                            else:
+                                base["paging_recs"] = recs
+                            dirty = True
         except Exception:
             pass
         db.commit()
