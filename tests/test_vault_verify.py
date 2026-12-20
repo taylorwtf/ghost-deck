@@ -207,6 +207,59 @@ class TestVaultVerify(unittest.TestCase):
         self.assertEqual(body["err"], "too_large")
         self.assertNotIn("sha", body)
 
+    def test_usb_prefixed_name_disambiguates_same_filename_across_rings(self):
+        shared_name = "0001.dlf"
+        local_bytes = b"LOCAL-RING-SAME-NAME-PAYLOAD"
+        usb_bytes = b"USB-RING-SAME-NAME-PAYLOAD!!"
+        with open(os.path.join(self.ring_dir, shared_name), "wb") as fh:
+            fh.write(local_bytes)
+        with open(os.path.join(self.usb_ring_dir, shared_name), "wb") as fh:
+            fh.write(usb_bytes)
+        local_sha = hashlib.sha256(local_bytes).hexdigest()
+        usb_sha = hashlib.sha256(usb_bytes).hexdigest()
+
+        # Bare name verifies local RING_DIR
+        code, body = self._post_verify({"name": shared_name, "sha": local_sha})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], local_sha)
+        self.assertEqual(body["name"], shared_name)
+
+        # usb__-prefixed name verifies USB_RING strictly
+        code, body = self._post_verify({"name": "usb__" + shared_name, "sha": usb_sha})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], usb_sha)
+        self.assertEqual(body["name"], "usb__" + shared_name)
+
+        # usb__-prefixed name must not match local ring's hash
+        code, body = self._post_verify({"name": "usb__" + shared_name, "sha": local_sha})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["sha"], usb_sha)
+
+        # usb__-prefixed name absent from USB_RING must NOT fall back to RING_DIR
+        code, body = self._post_verify({"name": "usb__" + self.ring_file, "sha": self.ring_sha})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "missing")
+
+    def test_usb_prefixed_rejects_malformed_names_and_symlinks(self):
+        for bad_name in ("usb__", "usb__.", "usb__..", "usb__../canary.txt", "usb__a/b.dlf"):
+            code, body = self._post_verify({"name": bad_name, "sha": self.canary_sha})
+            self.assertEqual(code, 400, f"Expected 400 for {bad_name!r}, got {code}: {body}")
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["err"], "invalid_name")
+            self.assertNotIn("sha", body)
+
+        usb_link = "usb_escape.dlf"
+        os.symlink(self.canary_path, os.path.join(self.usb_ring_dir, usb_link))
+        code, body = self._post_verify({"name": "usb__" + usb_link, "sha": self.canary_sha})
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "invalid_path")
+        self.assertNotIn("sha", body)
+
 
 if __name__ == "__main__":
     unittest.main()
