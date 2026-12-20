@@ -355,35 +355,37 @@ def run_cycle(base, alerts, dirty=False):
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
+        mob = None
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    base["mib"] = fp
-                    dirty = True
-        except Exception:
+        except (OSError, ValueError):
             pass
+        fp = mob.get("last") if isinstance(mob, dict) else None
+        if isinstance(fp, dict) and fp:
+            prev = base.get("mib")
+            if prev is None:
+                base["mib"] = fp
+                dirty = True
+                alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                               "key": "MIB",
+                               "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                   fp.get("dl_bw"), fp.get("phich"),
+                                   fp.get("part_earfcn"))})
+            elif prev != fp:
+                prev_d = prev if isinstance(prev, dict) else {}
+                _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                      "key": "MIB",
+                      "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                          prev_d.get("dl_bw"), fp.get("dl_bw"),
+                          prev_d.get("phich"), fp.get("phich"),
+                          prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
+                if fresh("CELL_RECONFIG", _d.get("data", "")):
+                    alerts.append(_d)
+                db.execute("insert into events values(?,?,?,?)",
+                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                base["mib"] = fp
+                dirty = True
         # --- paging volume: attach/paging traffic evidence per window
         try:
             with open(PAGING_OBS) as f:
@@ -445,7 +447,7 @@ def main():
             base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
             dirty = False
             consec_errs = 0
-            time.sleep(CYCLE)
+            delay = CYCLE
         except Exception as exc:
             consec_errs += 1
             delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
@@ -454,7 +456,7 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
-            time.sleep(delay)
+        time.sleep(delay)
 
 if __name__ == "__main__":
     main()
