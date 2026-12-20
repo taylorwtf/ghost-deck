@@ -139,6 +139,45 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         data["capacity_pct"] = int(data["capacity"]) if data["capacity"] is not None else None
     except ValueError:
         data["capacity_pct"] = None
+    try:
+        data["temp_c"] = (
+            round(int(data["temp"]) / 10.0, 1) if data["temp"] is not None else None
+        )
+    except (TypeError, ValueError):
+        data["temp_c"] = None
+    return data
+
+
+def _parse_int_opt(raw: Optional[str]) -> Optional[int]:
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def read_usb_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
+    """Read real USB power supply telemetry from ``/sys/class/power_supply/usb/``.
+
+    Never fabricates missing values; ``online_int``, ``present_int``, and
+    ``usb_online`` remain ``None`` when sysfs nodes are absent or non-numeric.
+    """
+    usb_dir = os.path.join(sys_root, "class", "power_supply", "usb")
+    data: Dict[str, Any] = {
+        k: safe_read_text(os.path.join(usb_dir, k)) for k in USB_TELEMETRY_ATTRS
+    }
+    online_val = _parse_int_opt(data.get("online"))
+    present_val = _parse_int_opt(data.get("present"))
+    data["online_int"] = online_val
+    data["present_int"] = present_val
+    if online_val is not None:
+        data["usb_online"] = online_val != 0
+    elif present_val is not None:
+        data["usb_online"] = present_val != 0
+    else:
+        data["usb_online"] = None
+    data["usb_offline"] = online_val == 0 and present_val == 0
     return data
 
 
@@ -309,6 +348,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     """
     ts = time.time()
     bat = read_battery_telemetry(sys_root=sys_root)
+    usb = read_usb_telemetry(sys_root=sys_root)
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
@@ -337,6 +377,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "ts": round(ts, 3),
         "utc": utc_iso(ts),
         "battery": bat,
+        "usb": usb,
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,

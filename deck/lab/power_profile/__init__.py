@@ -9,7 +9,16 @@ Production files (``deck/deck_server.py``, ``boot/99-deck.sh``,
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+try:
+    from deck.lab.runtime import lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import lab_runtime_dir  # type: ignore
 
 ENV_OPT_IN = "DECK_LAB_POWER_PROFILE"
 
@@ -32,15 +41,16 @@ VERIFY_READONLY = "verified_readonly"
 VERIFY_MISSING = "missing"
 VERIFY_UNVERIFIED = "unverified"
 
-# Default paths
+# Default paths (stored under /data/local/lab/power_profile or DECK_LAB_RUNTIME_ROOT)
 PACKAGE_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = str(PACKAGE_DIR / "out")
+DEFAULT_OUT_DIR = str(lab_runtime_dir("power_profile"))
 DEFAULT_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")
 DEFAULT_PROFILE_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_session.jsonl")
 DEFAULT_GUARD_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.jsonl")
+DEFAULT_SOAK_REPORT_PATH = os.path.join(DEFAULT_OUT_DIR, "latest_soak.json")
 DEFAULT_GUARD_STATE_PATH = "/var/log/sentinel/guard.state"
 
 # Target sysfs attribute groups
@@ -103,6 +113,8 @@ PROFILES = ("recon_low_heat", "balanced", "burst")
 
 DEFAULT_LOW_PCT = 40
 DEFAULT_HIGH_PCT = 80
+DEFAULT_THERMAL_CUTOFF_C = 45.0
+DEFAULT_THERMAL_RECOVERY_C = 40.0
 DEFAULT_DEADMAN_SECONDS = 300.0
 
 UNVERIFIED_HARDWARE_ASSUMPTIONS = (
@@ -113,4 +125,6 @@ UNVERIFIED_HARDWARE_ASSUMPTIONS = (
     "under /sys/class/devfreq/* remain unverified until Stage 1 probe.py runs on-device.",
     "Ubuntu chroot /sys mount availability is unverified because boot/99-deck.sh:L482-L540 "
     "omits mounting /sys into the chroot.",
+    "Battery temp deci-degrees Celsius scaling (/sys/class/power_supply/battery/temp / 10.0) "
+    "remains unverified until on-device TB-X704V probing confirms raw units.",
 )

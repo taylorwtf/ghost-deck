@@ -37,10 +37,17 @@ from deck.lab.power_profile.battery_guard import (
     evaluate_hysteresis,
     format_guard_state,
 )
+from deck.lab.power_profile.gates import (
+    evaluate_all_gates,
+    evaluate_gate_1,
+    evaluate_gate_2,
+    evaluate_gate_3,
+)
 from deck.lab.power_profile.io_utils import SingleInstanceLock, check_sysfs_available
 from deck.lab.power_profile.probe import (
     read_battery_telemetry,
     read_thermal_zones,
+    read_usb_telemetry,
     read_zram_stats,
     run_benchmark,
     run_capability_probe,
@@ -283,6 +290,52 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             # Battery mW parity: (-450000 * 4000000) / 1e9 == -1800 mW
             bat = read_battery_telemetry(str(sys_root))
             self.assertEqual(bat["mW"], -1800)
+            self.assertEqual(bat["temp_c"], 31.5)
+
+    def test_read_battery_temp_c_and_usb_telemetry_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+
+            # Valid battery temp (315 -> 31.5 C) and USB online/present
+            bat = read_battery_telemetry(str(sys_root))
+            self.assertEqual(bat["temp_c"], 31.5)
+            usb = read_usb_telemetry(str(sys_root))
+            self.assertEqual(usb["online_int"], 1)
+            self.assertEqual(usb["present_int"], 1)
+            self.assertTrue(usb["usb_online"])
+            self.assertFalse(usb["usb_offline"])
+
+            # Non-numeric temp -> None (ZERO-MOCK)
+            temp_path = sys_root / "class/power_supply/battery/temp"
+            os.chmod(temp_path, 0o644)
+            temp_path.write_text("not_a_number\n", encoding="utf-8")
+            self.assertIsNone(read_battery_telemetry(str(sys_root))["temp_c"])
+
+            # Missing temp -> None
+            os.unlink(temp_path)
+            self.assertIsNone(read_battery_telemetry(str(sys_root))["temp_c"])
+
+            # USB confirmed offline (online=0, present=0)
+            online_path = sys_root / "class/power_supply/usb/online"
+            present_path = sys_root / "class/power_supply/usb/present"
+            os.chmod(online_path, 0o644)
+            os.chmod(present_path, 0o644)
+            online_path.write_text("0\n", encoding="utf-8")
+            present_path.write_text("0\n", encoding="utf-8")
+            usb_off = read_usb_telemetry(str(sys_root))
+            self.assertEqual(usb_off["online_int"], 0)
+            self.assertEqual(usb_off["present_int"], 0)
+            self.assertFalse(usb_off["usb_online"])
+            self.assertTrue(usb_off["usb_offline"])
+
+            # Missing USB nodes -> None, usb_offline=False (never fabricates)
+            os.unlink(online_path)
+            os.unlink(present_path)
+            usb_missing = read_usb_telemetry(str(sys_root))
+            self.assertIsNone(usb_missing["online_int"])
+            self.assertIsNone(usb_missing["present_int"])
+            self.assertIsNone(usb_missing["usb_online"])
+            self.assertFalse(usb_missing["usb_offline"])
 
     def test_benchmark_logs_real_mw_and_never_fabricates_missing_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -730,6 +783,499 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+    def test_thermal_cutoff_pause_and_recovery_hysteresis(self) -> None:
+        # Above thermal cutoff overrides even low capacity (below low_pct=40)
+        self.assertEqual(
+            evaluate_hysteresis(
+                25, "charging", temp_c=45.0, thermal_cutoff_c=45.0, thermal_recovery_c=40.0
+            ),
+            "paused",
+        )
+        # In cooldown band (40.0 < temp_c < 45.0) while thermal_cutoff_active -> stay paused
+        self.assertEqual(
+            evaluate_hysteresis(
+                25,
+                "paused",
+                temp_c=42.5,
+                thermal_cutoff_c=45.0,
+                thermal_recovery_c=40.0,
+                thermal_cutoff_active=True,
+            ),
+            "paused",
+        )
+        # At or below recovery threshold -> resume charging when capacity <= low_pct
+        self.assertEqual(
+            evaluate_hysteresis(
+                25,
+                "paused",
+                temp_c=40.0,
+                thermal_cutoff_c=45.0,
+                thermal_recovery_c=40.0,
+                thermal_cutoff_active=True,
+            ),
+            "charging",
+        )
+        # Missing temp_c (None) falls back safely to capacity-only hysteresis
+        self.assertEqual(
+            evaluate_hysteresis(25, "paused", temp_c=None, thermal_cutoff_active=True),
+            "charging",
+        )
+        self.assertEqual(
+            evaluate_hysteresis(85, "charging", temp_c=None),
+            "paused",
+        )
+
+    def test_battery_guard_thermal_cutoff_multi_cycle_and_logging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="30",  # Below low_pct (40)
+            )
+            temp_file = sys_root / "class/power_supply/battery/temp"
+            os.chmod(temp_file, 0o644)
+            temp_file.write_text("460\n", encoding="utf-8")  # 46.0 C >= 45.0 C
+
+            state_path = os.path.join(tmp, "guard.state")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            lock_path = os.path.join(tmp, "guard.lock")
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+
+            # Sequence of temps across 3 cycles: 46.0 C (cutoff) -> 42.0 C (hold) -> 40.0 C (recover)
+            temps_for_next_cycle = iter(["420\n", "400\n"])
+            writes = []
+
+            def tracking_write(path: str, value: str):
+                writes.append((path, value))
+                Path(path).write_text(value, encoding="utf-8")
+                return True, None
+
+            # Use a small wrapper around sleep via interval_seconds and mutate temp between cycles
+            # by subclassing _stop_event.wait
+            guard = BatteryGuard(
+                low_pct=40,
+                high_pct=80,
+                thermal_cutoff_c=45.0,
+                thermal_recovery_c=40.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=tracking_write,
+                install_signals=False,
+            )
+
+            orig_wait = guard._stop_event.wait
+
+            def step_wait(timeout=None):
+                nxt = next(temps_for_next_cycle, None)
+                if nxt is not None:
+                    temp_file.write_text(nxt, encoding="utf-8")
+                return orig_wait(timeout=0.001)
+
+            guard._stop_event.wait = step_wait  # type: ignore[method-assign]
+
+            res = guard.run(max_cycles=3, restore_on_exit=False)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["cycles"], 3)
+            self.assertEqual(res["final_mode"], "charging")
+            self.assertFalse(res["thermal_cutoff_active"])
+
+            ticks = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(ticks), 3)
+            # Cycle 0: 46.0 C -> paused despite 30% capacity
+            self.assertEqual(ticks[0]["mode"], "paused")
+            self.assertEqual(ticks[0]["temp_c"], 46.0)
+            self.assertTrue(ticks[0]["usb_online"])
+            self.assertTrue(ticks[0]["thermal_cutoff_active"])
+            # Cycle 1: 42.0 C -> still paused in thermal cooldown band
+            self.assertEqual(ticks[1]["mode"], "paused")
+            self.assertEqual(ticks[1]["temp_c"], 42.0)
+            self.assertTrue(ticks[1]["thermal_cutoff_active"])
+            # Cycle 2: 40.0 C -> recovered, resumed charging
+            self.assertEqual(ticks[2]["mode"], "charging")
+            self.assertEqual(ticks[2]["temp_c"], 40.0)
+            self.assertFalse(ticks[2]["thermal_cutoff_active"])
+
+            # PMIC written to "0" (paused) on cycle 0, then "1" (charging) on cycle 2
+            self.assertEqual([val for _, val in writes], ["0", "1"])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+
+    def test_battery_guard_untethered_usb_skips_pmic_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",  # Would normally pause if tethered
+            )
+            online_file = sys_root / "class/power_supply/usb/online"
+            present_file = sys_root / "class/power_supply/usb/present"
+            os.chmod(online_file, 0o644)
+            os.chmod(present_file, 0o644)
+            online_file.write_text("0\n", encoding="utf-8")
+            present_file.write_text("0\n", encoding="utf-8")
+
+            writes = []
+
+            def spy_write(path: str, value: str):
+                writes.append((path, value))
+                Path(path).write_text(value, encoding="utf-8")
+                return True, None
+
+            state_path = os.path.join(tmp, "guard.state")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=2)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "untethered")
+            # Zero PMIC writes (including zero exit restore writes)
+            self.assertEqual(writes, [])
+            self.assertIsNone(res["restored_pmic"])
+
+            # guard.state remains whitespace-delimited and parseable by deck_server.py
+            state_tokens = Path(state_path).read_text(encoding="utf-8").split()
+            self.assertEqual(state_tokens[0], "untethered")
+            self.assertEqual(state_tokens[1], "85")
+            self.assertTrue(state_tokens[2].isdigit())
+
+            # JSONL ticks record untethered state and usb_online=False
+            ticks = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(ticks), 2)
+            for tick in ticks:
+                self.assertEqual(tick["mode"], "untethered")
+                self.assertTrue(tick["untethered"])
+                self.assertTrue(tick["pmic_write_skipped"])
+                self.assertFalse(tick["usb_online"])
+                self.assertEqual(tick["temp_c"], 31.5)
+                self.assertFalse(tick["thermal_cutoff_active"])
+
+    def test_battery_guard_missing_temp_and_usb_falls_back_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            os.unlink(sys_root / "class/power_supply/battery/temp")
+            os.unlink(sys_root / "class/power_supply/usb/online")
+            os.unlink(sys_root / "class/power_supply/usb/present")
+
+            state_path = os.path.join(tmp, "guard.state")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = guard.run(once=True)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "paused")
+            tick = json.loads(Path(log_path).read_text(encoding="utf-8").splitlines()[0])
+            self.assertIsNone(tick["temp_c"])
+            self.assertIsNone(tick["usb_online"])
+            self.assertFalse(tick["thermal_cutoff_active"])
+
+
+class TestRuntimeDirMigration(unittest.TestCase):
+    def test_default_out_dir_and_env_override_paths(self) -> None:
+        # Default (no DECK_LAB_RUNTIME_ROOT) resolves to /data/local/lab/power_profile
+        env_clean = {
+            k: v for k, v in os.environ.items() if k != "DECK_LAB_RUNTIME_ROOT"
+        }
+        code = (
+            "import json, deck.lab.power_profile as pp; "
+            "print(json.dumps({"
+            "'out': pp.DEFAULT_OUT_DIR, "
+            "'lock': pp.DEFAULT_LOCK_PATH, "
+            "'manifest': pp.DEFAULT_MANIFEST_PATH, "
+            "'bench': pp.DEFAULT_BENCHMARK_LOG_PATH, "
+            "'snap': pp.DEFAULT_SNAPSHOT_PATH, "
+            "'prof': pp.DEFAULT_PROFILE_LOG_PATH, "
+            "'guard': pp.DEFAULT_GUARD_LOG_PATH"
+            "}))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env_clean,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        defaults = json.loads(proc.stdout)
+        self.assertEqual(defaults["out"], "/data/local/lab/power_profile")
+        for key, path_val in defaults.items():
+            self.assertTrue(
+                path_val.startswith("/data/local/lab/power_profile"),
+                f"{key}={path_val!r} did not resolve under /data/local/lab/power_profile",
+            )
+
+        # DECK_LAB_RUNTIME_ROOT override propagates to all default paths
+        with tempfile.TemporaryDirectory() as tmp:
+            env_override = dict(env_clean)
+            env_override["DECK_LAB_RUNTIME_ROOT"] = tmp
+            proc2 = subprocess.run(
+                [sys.executable, "-c", code],
+                env=env_override,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            overridden = json.loads(proc2.stdout)
+            expected_dir = os.path.join(tmp, "power_profile")
+            self.assertEqual(overridden["out"], expected_dir)
+            for key, path_val in overridden.items():
+                self.assertTrue(
+                    path_val.startswith(expected_dir),
+                    f"{key}={path_val!r} did not honor DECK_LAB_RUNTIME_ROOT",
+                )
+
+    def test_default_cli_runs_create_zero_files_inside_package_dir(self) -> None:
+        pkg_dir = REPO_ROOT / "deck" / "lab" / "power_profile"
+        before_entries = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*") if "__pycache__" not in p.parts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="85")
+            runtime_root = Path(tmp) / "runtime_root"
+            guard_state = Path(tmp) / "guard.state"
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            env["DECK_LAB_RUNTIME_ROOT"] = str(runtime_root)
+
+            # 1. probe.py with default log path + benchmark
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(pkg_dir / "probe.py"),
+                    "--sys-root",
+                    str(sys_root),
+                    "--benchmark-seconds",
+                    "0.05",
+                    "--max-samples",
+                    "1",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p1.stdout)["status"], STATUS_OK)
+
+            # 2. profiles.py with default lock/snapshot/log paths
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(pkg_dir / "profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "2",
+                    "--duration-seconds",
+                    "0.05",
+                    "--interval",
+                    "0.05",
+                    "--sys-root",
+                    str(sys_root),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p2.stdout)["status"], STATUS_OK)
+
+            # 3. battery_guard.py with default lock/log paths
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    str(pkg_dir / "battery_guard.py"),
+                    "--once",
+                    "--sys-root",
+                    str(sys_root),
+                    "--guard-state-path",
+                    str(guard_state),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(json.loads(p3.stdout)["status"], STATUS_OK)
+
+            # Runtime artifacts landed under DECK_LAB_RUNTIME_ROOT/power_profile
+            rt_dir = runtime_root / "power_profile"
+            self.assertTrue((rt_dir / "baseline_benchmark.jsonl").is_file())
+            self.assertTrue((rt_dir / "baseline_snapshot.json").is_file())
+            self.assertTrue((rt_dir / "profile_session.jsonl").is_file())
+            self.assertTrue((rt_dir / "battery_guard.jsonl").is_file())
+
+        after_entries = sorted(p.relative_to(pkg_dir).as_posix() for p in pkg_dir.rglob("*") if "__pycache__" not in p.parts)
+        self.assertEqual(before_entries, after_entries)
+        self.assertFalse((pkg_dir / "out").exists())
+
+
+class TestPowerProfileGates(unittest.TestCase):
+    def _run_gates_cli(self, out_dir: Path) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        return subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck/lab/power_profile/gates.py"),
+                "--out-dir",
+                str(out_dir),
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_gates_pending_when_artifacts_missing_and_cli_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "empty_out"
+            out_dir.mkdir()
+            proc = self._run_gates_cli(out_dir)
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["graduation_ready"])
+            statuses = [g["status"] for g in report["gates"]]
+            self.assertEqual(statuses, ["PENDING", "PENDING", "PENDING", "BLOCKED"])
+
+    def test_gates_fail_on_invalid_artifacts_and_cli_exit_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "fail_out"
+            out_dir.mkdir()
+
+            # Gate 1 FAIL: manifest has 0 writable controls
+            (out_dir / "capability_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": STATUS_OK,
+                        "summary": {
+                            "writable_cpu_governor_count": 0,
+                            "writable_devfreq_control_count": 0,
+                            "writable_pmic_control_count": 0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Gate 2 FAIL: restore had errors and no real mW/thermal telemetry
+            (out_dir / "profile_session.jsonl").write_text(
+                json.dumps(
+                    {
+                        "event": "baseline_restored",
+                        "restored_count": 1,
+                        "error_count": 1,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Gate 3 FAIL: soak exceeded RSS budget and had OOM
+            (out_dir / "latest_soak.json").write_text(
+                json.dumps(
+                    {
+                        "status": "FAIL",
+                        "duration_nominal_sec": 300.0,
+                        "peak_total_rss_mb": 420.0,
+                        "new_oom_events": ["oom-killer"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proc = self._run_gates_cli(out_dir)
+            self.assertEqual(proc.returncode, 1)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["graduation_ready"])
+            statuses = [g["status"] for g in report["gates"]]
+            self.assertEqual(statuses, ["FAIL", "FAIL", "FAIL", "BLOCKED"])
+
+    def test_gates_pass_and_graduation_ready_cli_exit_0(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "pass_out"
+            out_dir.mkdir()
+
+            # Generate real Gate 1 & Gate 2 artifacts from synthetic sysfs
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            run_capability_probe(
+                sys_root=str(sys_root),
+                env={ENV_OPT_IN: "1"},
+                manifest_out=str(out_dir / "capability_manifest.json"),
+            )
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=str(out_dir / "power_profile.lock"),
+                snapshot_path=str(out_dir / "baseline_snapshot.json"),
+                log_path=str(out_dir / "profile_session.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            session.run(duration_seconds=0.08)
+
+            # Gate 3 PASS soak report
+            (out_dir / "latest_soak.json").write_text(
+                json.dumps(
+                    {
+                        "status": "PASS",
+                        "duration_nominal_sec": 1200.0,
+                        "elapsed_sec": 1200.5,
+                        "peak_total_rss_mb": 190.0,
+                        "new_oom_events": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Verify direct API + CLI exit code 0
+            direct = evaluate_all_gates(out_dir)
+            self.assertTrue(direct["graduation_ready"])
+            self.assertEqual(evaluate_gate_1(out_dir)["status"], "PASS")
+            self.assertEqual(evaluate_gate_2(out_dir)["status"], "PASS")
+            self.assertEqual(evaluate_gate_3(out_dir)["status"], "PASS")
+
+            proc = self._run_gates_cli(out_dir)
+            self.assertEqual(proc.returncode, 0)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["graduation_ready"])
+            statuses = [g["status"] for g in report["gates"]]
+            self.assertEqual(statuses, ["PASS", "PASS", "PASS", "READY"])
+            g4 = report["gates"][3]
+            self.assertEqual(g4["name"], "production_promotion")
+            self.assertTrue(any("deck/deck_server.py" in t for t in g4["targets"]))
+            self.assertTrue(any("boot/99-deck.sh" in t for t in g4["targets"]))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,8 @@ from deck.lab.power_profile import (
     DEFAULT_HIGH_PCT,
     DEFAULT_LOCK_PATH,
     DEFAULT_LOW_PCT,
+    DEFAULT_THERMAL_CUTOFF_C,
+    DEFAULT_THERMAL_RECOVERY_C,
     ENV_OPT_IN,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_PMIC,
@@ -65,6 +67,7 @@ from deck.lab.power_profile.io_utils import (
 )
 from deck.lab.power_profile.probe import (
     read_battery_telemetry,
+    read_usb_telemetry,
     run_capability_probe,
 )
 
@@ -161,8 +164,23 @@ def evaluate_hysteresis(
     *,
     low_pct: int = DEFAULT_LOW_PCT,
     high_pct: int = DEFAULT_HIGH_PCT,
+    temp_c: Optional[float] = None,
+    thermal_cutoff_c: float = DEFAULT_THERMAL_CUTOFF_C,
+    thermal_recovery_c: float = DEFAULT_THERMAL_RECOVERY_C,
+    thermal_cutoff_active: bool = False,
 ) -> str:
-    """Return target charging mode ('paused' or 'charging') using 40%-80% hysteresis."""
+    """Return target charging mode ('paused' or 'charging') with thermal and SoC hysteresis.
+
+    When ``temp_c`` is provided, charging is overridden to ``paused`` whenever
+    ``temp_c >= thermal_cutoff_c`` and remains ``paused`` while
+    ``thermal_cutoff_active`` is True until ``temp_c <= thermal_recovery_c``.
+    When ``temp_c`` is ``None``, falls back safely to capacity-only hysteresis.
+    """
+    if temp_c is not None:
+        if temp_c >= thermal_cutoff_c:
+            return "paused"
+        if thermal_cutoff_active and temp_c > thermal_recovery_c:
+            return "paused"
     if capacity_pct >= high_pct:
         return "paused"
     if capacity_pct <= low_pct:
@@ -178,6 +196,8 @@ class BatteryGuard:
         *,
         low_pct: int = DEFAULT_LOW_PCT,
         high_pct: int = DEFAULT_HIGH_PCT,
+        thermal_cutoff_c: float = DEFAULT_THERMAL_CUTOFF_C,
+        thermal_recovery_c: float = DEFAULT_THERMAL_RECOVERY_C,
         interval_seconds: float = 30.0,
         sys_root: str = "/sys",
         proc_root: str = "/proc",
@@ -193,8 +213,15 @@ class BatteryGuard:
             raise ValueError(
                 f"Invalid hysteresis thresholds: low_pct={low_pct}, high_pct={high_pct}"
             )
+        if float(thermal_recovery_c) >= float(thermal_cutoff_c):
+            raise ValueError(
+                f"Invalid thermal thresholds: thermal_recovery_c={thermal_recovery_c}, "
+                f"thermal_cutoff_c={thermal_cutoff_c}"
+            )
         self.low_pct = int(low_pct)
         self.high_pct = int(high_pct)
+        self.thermal_cutoff_c = float(thermal_cutoff_c)
+        self.thermal_recovery_c = float(thermal_recovery_c)
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.sys_root = sys_root
         self.proc_root = proc_root
@@ -343,6 +370,10 @@ class BatteryGuard:
 
             self._register_signals()
             current_mode = self._infer_initial_mode(control)
+            last_reported_mode = current_mode
+            thermal_cutoff_active = False
+            pre_thermal_mode = current_mode
+            pmic_synced = False
             cycles = 0
             transitions: List[Dict[str, Any]] = []
             deadline = (
@@ -353,7 +384,9 @@ class BatteryGuard:
 
             while not self._stop_event.is_set():
                 bat = read_battery_telemetry(sys_root=self.sys_root)
+                usb = read_usb_telemetry(sys_root=self.sys_root)
                 cap = bat["capacity_pct"]
+                temp_c = bat.get("temp_c")
                 if cap is None:
                     write_guard_state(self.guard_state_path, "standby", None)
                     return {
@@ -367,65 +400,125 @@ class BatteryGuard:
                     }
 
                 last_capacity = cap
-                target_mode = evaluate_hysteresis(
-                    cap,
-                    current_mode,
-                    low_pct=self.low_pct,
-                    high_pct=self.high_pct,
-                )
-                target_val = (
-                    control["pause_value"]
-                    if target_mode == "paused"
-                    else control["charge_value"]
-                )
 
-                # Write PMIC node on first cycle or mode transition
-                if cycles == 0 or target_mode != current_mode:
-                    ok, err = self.write_fn(control["path"], target_val)
-                    if not ok:
-                        write_guard_state(self.guard_state_path, "standby", cap)
-                        return {
-                            "stage": "battery_guard",
-                            "status": STATUS_STANDBY,
-                            "reason": STANDBY_WRITE_ERROR,
-                            "utc": utc_iso(),
-                            "pmic_control": control["key"],
-                            "error": err,
-                            "cycles": cycles,
-                        }
-                    pmic_mutated = True
-                    if cycles > 0 or target_mode != current_mode:
-                        transitions.append(
-                            {
-                                "utc": utc_iso(),
-                                "capacity_pct": cap,
-                                "from_mode": current_mode,
-                                "to_mode": target_mode,
-                                "written_value": target_val,
-                            }
-                        )
-                    current_mode = target_mode
+                # Update thermal cutoff state (falls back safely when temp_c is None)
+                prev_thermal_cutoff = thermal_cutoff_active
+                if temp_c is None:
+                    thermal_cutoff_active = False
+                elif temp_c >= self.thermal_cutoff_c:
+                    if not thermal_cutoff_active:
+                        pre_thermal_mode = current_mode
+                    thermal_cutoff_active = True
+                elif thermal_cutoff_active and temp_c <= self.thermal_recovery_c:
+                    thermal_cutoff_active = False
 
-                state_ok, state_err = write_guard_state(
-                    self.guard_state_path, current_mode, cap
-                )
-                try:
-                    append_jsonl(
-                        self.log_path,
-                        {
-                            "event": "guard_tick",
-                            "cycle": cycles,
-                            "mode": current_mode,
-                            "capacity_pct": cap,
-                            "mW": bat["mW"],
-                            "pmic_control": control["key"],
-                            "guard_state_written": state_ok,
-                            "guard_state_error": state_err,
-                            "utc": utc_iso(),
-                        },
+                if usb.get("usb_offline"):
+                    # USB confirmed offline (online == 0 and present == 0):
+                    # skip PMIC writes and record untethered state.
+                    last_reported_mode = "untethered"
+                    state_ok, state_err = write_guard_state(
+                        self.guard_state_path, "untethered", cap
                     )
-                except OSError:
-                    pass
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "guard_tick",
+                                "cycle": cycles,
+                                "mode": "untethered",
+                                "untethered": True,
+                                "pmic_write_skipped": True,
+                                "capacity_pct": cap,
+                                "mW": bat["mW"],
+                                "temp_c": temp_c,
+                                "usb_online": usb.get("usb_online"),
+                                "thermal_cutoff_active": thermal_cutoff_active,
+                                "pmic_control": control["key"],
+                                "guard_state_written": state_ok,
+                                "guard_state_error": state_err,
+                                "utc": utc_iso(),
+                            },
+                        )
+                    except OSError:
+                        pass
+                else:
+                    hysteresis_base_mode = (
+                        pre_thermal_mode
+                        if (prev_thermal_cutoff and not thermal_cutoff_active)
+                        else current_mode
+                    )
+                    target_mode = evaluate_hysteresis(
+                        cap,
+                        hysteresis_base_mode,
+                        low_pct=self.low_pct,
+                        high_pct=self.high_pct,
+                        temp_c=temp_c,
+                        thermal_cutoff_c=self.thermal_cutoff_c,
+                        thermal_recovery_c=self.thermal_recovery_c,
+                        thermal_cutoff_active=thermal_cutoff_active,
+                    )
+                    target_val = (
+                        control["pause_value"]
+                        if target_mode == "paused"
+                        else control["charge_value"]
+                    )
+
+                    # Write PMIC node on first tethered cycle or mode transition
+                    if not pmic_synced or target_mode != current_mode:
+                        ok, err = self.write_fn(control["path"], target_val)
+                        if not ok:
+                            write_guard_state(self.guard_state_path, "standby", cap)
+                            return {
+                                "stage": "battery_guard",
+                                "status": STATUS_STANDBY,
+                                "reason": STANDBY_WRITE_ERROR,
+                                "utc": utc_iso(),
+                                "pmic_control": control["key"],
+                                "error": err,
+                                "cycles": cycles,
+                            }
+                        pmic_mutated = True
+                        pmic_synced = True
+                        if cycles > 0 or target_mode != current_mode:
+                            transitions.append(
+                                {
+                                    "utc": utc_iso(),
+                                    "capacity_pct": cap,
+                                    "temp_c": temp_c,
+                                    "thermal_cutoff_active": thermal_cutoff_active,
+                                    "from_mode": current_mode,
+                                    "to_mode": target_mode,
+                                    "written_value": target_val,
+                                }
+                            )
+                        current_mode = target_mode
+
+                    last_reported_mode = current_mode
+                    state_ok, state_err = write_guard_state(
+                        self.guard_state_path, current_mode, cap
+                    )
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "guard_tick",
+                                "cycle": cycles,
+                                "mode": current_mode,
+                                "untethered": False,
+                                "pmic_write_skipped": False,
+                                "capacity_pct": cap,
+                                "mW": bat["mW"],
+                                "temp_c": temp_c,
+                                "usb_online": usb.get("usb_online"),
+                                "thermal_cutoff_active": thermal_cutoff_active,
+                                "pmic_control": control["key"],
+                                "guard_state_written": state_ok,
+                                "guard_state_error": state_err,
+                                "utc": utc_iso(),
+                            },
+                        )
+                    except OSError:
+                        pass
 
                 cycles += 1
                 if once:
@@ -459,7 +552,10 @@ class BatteryGuard:
                 "pmic_control": control,
                 "low_pct": self.low_pct,
                 "high_pct": self.high_pct,
-                "final_mode": current_mode,
+                "thermal_cutoff_c": self.thermal_cutoff_c,
+                "thermal_recovery_c": self.thermal_recovery_c,
+                "thermal_cutoff_active": thermal_cutoff_active,
+                "final_mode": last_reported_mode,
                 "last_capacity_pct": last_capacity,
                 "cycles": cycles,
                 "transitions": transitions,
@@ -498,6 +594,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_HIGH_PCT,
         help=f"Pause charging at or above this SoC %% (default: {DEFAULT_HIGH_PCT}).",
+    )
+    parser.add_argument(
+        "--thermal-cutoff-c",
+        type=float,
+        default=DEFAULT_THERMAL_CUTOFF_C,
+        help=f"Pause charging at or above this battery temperature in C (default: {DEFAULT_THERMAL_CUTOFF_C}).",
+    )
+    parser.add_argument(
+        "--thermal-recovery-c",
+        type=float,
+        default=DEFAULT_THERMAL_RECOVERY_C,
+        help=f"Resume charging after thermal cutoff once battery cools to or below this C (default: {DEFAULT_THERMAL_RECOVERY_C}).",
     )
     parser.add_argument(
         "--interval",
@@ -547,6 +655,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     guard = BatteryGuard(
         low_pct=args.low_pct,
         high_pct=args.high_pct,
+        thermal_cutoff_c=args.thermal_cutoff_c,
+        thermal_recovery_c=args.thermal_recovery_c,
         interval_seconds=args.interval,
         sys_root=args.sys_root,
         proc_root=args.proc_root,
