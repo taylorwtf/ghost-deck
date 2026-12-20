@@ -197,11 +197,17 @@ def dumpsys_bss():
     return rows
 
 HIST_T = {}
+LTE_SIGNAL_MIN = -140.0
+LTE_SIGNAL_MAX = -20.0
+LTE_PRESENCE_LEVEL = -85.0
+
 def hist_add(db, key, v, now):
     last = HIST_T.get(key, 0)
     if now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
+        return True
+    return False
 
 def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
     if now < RETENTION_S:
@@ -445,7 +451,53 @@ def _normalize_sidecar_cells(payload):
             return [payload]
     return []
 
+def _lte_contact_key(cell):
+    if not isinstance(cell, dict):
+        return None
+    pci = cell.get("pci")
+    if pci is None or isinstance(pci, bool):
+        return None
+    pci_s = str(pci).strip()
+    if not pci_s or pci_s == "?":
+        return None
+    earfcn = cell.get("earfcn")
+    if earfcn is not None and not isinstance(earfcn, bool):
+        earfcn_s = str(earfcn).strip()
+        if earfcn_s and earfcn_s != "?":
+            return "L:%s:%s" % (pci_s, earfcn_s)
+    return "c:%s" % pci_s
+
+def _lte_signal_level(cell):
+    if isinstance(cell, dict):
+        for fld in ("rsrp", "rssi"):
+            raw = cell.get(fld)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and LTE_SIGNAL_MIN <= val <= LTE_SIGNAL_MAX:
+                return val
+    return LTE_PRESENCE_LEVEL
+
+def _record_lte_hist(db, cells, now):
+    wrote = False
+    for cell in cells:
+        key = _lte_contact_key(cell)
+        if not key:
+            continue
+        lvl = _lte_signal_level(cell)
+        try:
+            if hist_add(db, key, lvl, now):
+                wrote = True
+        except sqlite3.OperationalError:
+            break
+    return wrote
+
 def lte_poll(db, st):
+    now = time.time()
+    hist_dirty = False
     try:
         d = json.load(open(LTE_STATE))
         st["lte"] = d.get("status")
@@ -453,9 +505,11 @@ def lte_poll(db, st):
         st["lte_sim"] = d.get("sim")
         st["lte_ring_bytes"] = d.get("ring_bytes")
         cells = d.get("cells") or []
-        if cells and time.time() - d.get("diag_decode_ts", 0) < 900:
+        if cells and now - d.get("diag_decode_ts", 0) < 900:
             st["lte"] = d.get("state", "DIAG_SIB_LIVE")
             st["lte_cells"] = cells[:20]
+            if _record_lte_hist(db, st["lte_cells"], now):
+                hist_dirty = True
         else:
             st["lte_cells"] = []
     except Exception:
@@ -467,11 +521,19 @@ def lte_poll(db, st):
         if side_cells:
             db.execute(
                 "INSERT INTO cells VALUES(?,?,?)",
-                (time.time(), sim, json.dumps(side_cells)),
+                (now, sim, json.dumps(side_cells)),
             )
+            if _record_lte_hist(db, side_cells, now):
+                hist_dirty = True
             db.commit()
+            hist_dirty = False
     except Exception:
         pass
+    if hist_dirty:
+        try:
+            db.commit()
+        except Exception:
+            pass
 
 def prune_db(db, now=None):
     if now is None:
