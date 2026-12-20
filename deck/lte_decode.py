@@ -295,6 +295,7 @@ def _sha256_file(path, chunk_size=65536):
 _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
     "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
     "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
     "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
     "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",

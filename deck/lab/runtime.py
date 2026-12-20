@@ -708,58 +708,95 @@ def sqlite_db_bytes(db_path: Union[str, os.PathLike[str]]) -> int:
 
 def prune_sqlite_tables(
     conn: sqlite3.Connection,
-    tables: Sequence[Union[str, Tuple[str, str]]],
+    tables: Sequence[Union[str, Tuple[str, str], Tuple[str, str, float]]],
     *,
     now: Optional[float] = None,
     retention_s: float = DEFAULT_SQLITE_RETENTION_S,
+    table_retention_s: Optional[Mapping[str, float]] = None,
     max_db_bytes: Optional[int] = DEFAULT_SQLITE_MAX_BYTES,
     db_path: Optional[Union[str, os.PathLike[str]]] = None,
     batch_size: int = DEFAULT_SQLITE_PRUNE_BATCH,
     max_batches: int = DEFAULT_SQLITE_MAX_BATCHES,
     min_valid_epoch: float = MIN_SYNCED_EPOCH_S,
+    skip_missing_tables: bool = False,
+    always_checkpoint: bool = False,
 ) -> Dict[str, Any]:
     """Prune expired SQLite rows in bounded batches with clock-sync and size guards.
 
+    ``tables`` entries may be ``table_name`` (defaults to column ``"ts"``),
+    ``(table_name, ts_col)``, or ``(table_name, ts_col, per_table_retention_s)``.
+    Optional ``table_retention_s`` also maps table names to per-table retention
+    windows when not specified inline in a 3-tuple.
+
     Steps:
-    1. Skip pruning if ``now`` is before clock sync (``now < max(retention_s, min_valid_epoch)``).
-    2. Delete expired rows (``<ts_col> < now - retention_s``) in bounded batches per table.
-    3. Run ``PRAGMA wal_checkpoint(TRUNCATE)`` when rows were deleted.
+    1. Skip pruning if ``now`` is before clock sync (``now < max(max_retention_s, min_valid_epoch)``).
+    2. Delete expired rows (``<ts_col> < now - table_retention``) in bounded batches per table.
+    3. Run ``PRAGMA wal_checkpoint(TRUNCATE)`` when rows were deleted (or ``always_checkpoint``).
     4. If ``max_db_bytes`` is set and total DB bytes exceed the ceiling, delete
-       oldest rows in bounded batches across ``tables``, checkpoint WAL, and
+       oldest rows in bounded batches across active ``tables``, checkpoint WAL, and
        ``VACUUM`` if needed to reclaim disk pages.
     """
     ts_now = time.time() if now is None else float(now)
-    retention = max(0.0, float(retention_s))
+    default_retention = max(0.0, float(retention_s))
     batch_lim = max(1, int(batch_size))
     rounds_lim = max(1, int(max_batches))
 
     resolved_path = _resolve_db_path(conn, db_path)
 
-    normalized: list[Tuple[str, str]] = []
+    normalized: list[Tuple[str, str, float]] = []
     for entry in tables:
         if isinstance(entry, tuple):
-            tbl, col = entry
+            if len(entry) == 3:
+                tbl, col, win_raw = entry
+                win = max(0.0, float(win_raw))
+            elif len(entry) == 2:
+                tbl, col = entry
+                win = (
+                    max(0.0, float(table_retention_s[tbl]))
+                    if table_retention_s is not None and tbl in table_retention_s
+                    else default_retention
+                )
+            else:
+                raise ValueError(f"Invalid table spec tuple length: {entry!r}")
         else:
             tbl, col = entry, "ts"
+            win = (
+                max(0.0, float(table_retention_s[tbl]))
+                if table_retention_s is not None and tbl in table_retention_s
+                else default_retention
+            )
         normalized.append(
-            (_validate_identifier(tbl, "table"), _validate_identifier(col, "column"))
+            (_validate_identifier(tbl, "table"), _validate_identifier(col, "column"), win)
         )
 
-    effective_min_epoch = max(retention, float(min_valid_epoch))
+    max_retention = max((win for _, _, win in normalized), default=default_retention)
+    effective_min_epoch = max(default_retention, max_retention, float(min_valid_epoch))
     if ts_now < effective_min_epoch:
         return {
             "skipped": True,
             "reason": "clock_unsynced",
             "deleted": 0,
-            "per_table": {tbl: 0 for tbl, _ in normalized},
+            "size_pruned": 0,
+            "per_table": {tbl: 0 for tbl, _, _ in normalized},
             "db_bytes": sqlite_db_bytes(resolved_path) if resolved_path else None,
         }
 
-    cutoff = ts_now - retention
-    per_table: Dict[str, int] = {tbl: 0 for tbl, _ in normalized}
+    if skip_missing_tables:
+        existing = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        active = [(tbl, col, win) for tbl, col, win in normalized if tbl in existing]
+    else:
+        active = normalized
+
+    per_table: Dict[str, int] = {tbl: 0 for tbl, _, _ in normalized}
     total_deleted = 0
 
-    for tbl, col in normalized:
+    for tbl, col, win in active:
+        cutoff = ts_now - win
         for _ in range(rounds_lim):
             cur = conn.execute(
                 f"DELETE FROM {tbl} WHERE rowid IN ("
@@ -774,14 +811,14 @@ def prune_sqlite_tables(
             if deleted < batch_lim:
                 break
 
-    if total_deleted > 0:
+    if total_deleted > 0 or always_checkpoint:
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.OperationalError:
             pass
 
     size_pruned = 0
-    if max_db_bytes is not None and max_db_bytes > 0 and resolved_path:
+    if max_db_bytes is not None and max_db_bytes > 0 and resolved_path and active:
         ceiling = int(max_db_bytes)
         if sqlite_db_bytes(resolved_path) > ceiling:
             try:
@@ -792,7 +829,7 @@ def prune_sqlite_tables(
             if sqlite_db_bytes(resolved_path) <= ceiling:
                 break
             round_deleted = 0
-            for tbl, col in normalized:
+            for tbl, col, _ in active:
                 cur = conn.execute(
                     f"DELETE FROM {tbl} WHERE rowid IN ("
                     f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"

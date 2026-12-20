@@ -376,6 +376,9 @@ def init_lab_db(db_path=DEFAULT_DB):
             ftm_initiator INTEGER,
             raw_keys TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_probe_cycles_ts ON probe_cycles(ts);
+        CREATE INDEX IF NOT EXISTS idx_signal_poll_ts ON signal_poll(ts);
+        CREATE INDEX IF NOT EXISTS idx_bss_phy_ts ON bss_phy(ts);
         """
     )
     conn.commit()
@@ -392,6 +395,8 @@ def prune_lab_db(
     max_batches=20,
 ):
     """Prune expired rows across probe_cycles, signal_poll, and bss_phy."""
+    for tbl in LAB_DB_TABLES:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_ts ON {tbl}(ts)")
     return prune_sqlite_tables(
         conn,
         LAB_DB_TABLES,
