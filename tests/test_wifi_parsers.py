@@ -3,12 +3,14 @@
 
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -795,6 +797,349 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         with open(self.out_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         self.assertEqual(state["wifi"], "LIVE")
+
+
+class TestRfCollectorWifiHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_hardening_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.out_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.scan_path = os.path.join(self.tmpdir, "wifi_scan.json")
+        self._orig_db = rf_collector.DB
+        self._orig_out = rf_collector.OUT
+        self._orig_paths = rf_collector.WIFISCAN_PATHS
+        rf_collector.DB = self.db_path
+        rf_collector.OUT = self.out_path
+        rf_collector.WIFISCAN_PATHS = (self.scan_path,)
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        self.db = rf_collector.db_init()
+        self.oui = {"AABBCC": "LabVendor"}
+
+    def tearDown(self):
+        self.db.close()
+        rf_collector.DB = self._orig_db
+        rf_collector.OUT = self._orig_out
+        rf_collector.WIFISCAN_PATHS = self._orig_paths
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_wpa_uses_unique_per_call_socket_paths_consecutively_and_concurrently(self):
+        bound_paths = []
+        unlinked_paths = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def _make_sock(*_args, **_kwargs):
+            sock = mock.MagicMock()
+
+            def _bind(path):
+                with lock:
+                    bound_paths.append(path)
+
+            def _connect(_target):
+                barrier.wait(timeout=5)
+
+            sock.bind.side_effect = _bind
+            sock.connect.side_effect = _connect
+            sock.recv.return_value = b"OK\n"
+            return sock
+
+        def _unlink(path):
+            with lock:
+                unlinked_paths.append(path)
+
+        with (
+            mock.patch.object(rf_collector.socket, "socket", side_effect=_make_sock),
+            mock.patch.object(rf_collector.os, "chmod"),
+            mock.patch.object(rf_collector.os, "unlink", side_effect=_unlink),
+        ):
+            threads = [
+                threading.Thread(target=rf_collector.wpa, args=("SCAN",)),
+                threading.Thread(target=rf_collector.wpa, args=("SCAN_RESULTS",)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5)
+
+        self.assertEqual(len(bound_paths), 2)
+        self.assertEqual(len(set(bound_paths)), 2)
+        pattern = re.compile(rf"^/data/misc/wifi/sockets/wpc_{os.getpid()}_[0-9a-f]{{8}}$")
+        for path in bound_paths:
+            self.assertRegex(path, pattern)
+            self.assertLess(len(path.encode("utf-8")), 108)
+            self.assertEqual(unlinked_paths.count(path), 2)
+
+        # Consecutive calls also produce unique paths
+        consecutive_paths = []
+
+        def _make_seq_sock(*_args, **_kwargs):
+            sock = mock.MagicMock()
+            sock.bind.side_effect = lambda p: consecutive_paths.append(p)
+            sock.recv.return_value = b"OK\n"
+            return sock
+
+        with (
+            mock.patch.object(rf_collector.socket, "socket", side_effect=_make_seq_sock),
+            mock.patch.object(rf_collector.os, "chmod"),
+            mock.patch.object(rf_collector.os, "unlink"),
+        ):
+            self.assertEqual(rf_collector.wpa("PING"), "OK\n")
+            self.assertEqual(rf_collector.wpa("PING"), "OK\n")
+
+        self.assertEqual(len(consecutive_paths), 2)
+        self.assertEqual(len(set(consecutive_paths)), 2)
+
+    def test_scan_results_with_failsafe_ssid_parses_while_fail_replies_fallback(self):
+        scan_out = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tFAILSAFE_AP\n"
+            "aa:bb:cc:dd:ee:02\t2437\t-61\t[ESS]\tFAIL\n"
+        )
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value=scan_out),
+            mock.patch.object(rf_collector, "dumpsys_bss") as mock_dumpsys,
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        mock_dumpsys.assert_not_called()
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 2)
+        self.assertTrue(st["wifi_5ghz_seen"])
+        ssids = {
+            r[0]: r[1]
+            for r in self.db.execute("SELECT bssid, ssid FROM wifi").fetchall()
+        }
+        self.assertEqual(
+            ssids,
+            {
+                "aa:bb:cc:dd:ee:01": "FAILSAFE_AP",
+                "aa:bb:cc:dd:ee:02": "FAIL",
+            },
+        )
+
+        # Actual FAIL and FAIL-BUSY control replies must trigger fallback/standby
+        for reply in ("FAIL", "FAIL\n", "  FAIL-BUSY\n"):
+            st_fail = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value=reply),
+                mock.patch.object(rf_collector, "dumpsys_bss", return_value=[]) as mock_ds,
+            ):
+                rf_collector.wifi_poll(self.db, self.oui, st_fail)
+            mock_ds.assert_called_once()
+            self.assertTrue(st_fail["wifi"].startswith("STANDBY_CTRL_"), msg=repr(reply))
+
+    def test_dumpsys_scan_table_preserves_flags_and_sets_5ghz_seen(self):
+        dumpsys_out = (
+            "Latest scan results:\n"
+            "    BSSID              Frequency      RSSI           Age(sec)     SSID                                 Flags\n"
+            "  aa:bb:cc:11:22:33       5180       -54             1.234      My Lab AP                            [WPA2-PSK-CCMP][ESS]\n"
+            "  11:22:33:44:55:66       2437       -67             2.345                                           [ESS]\n"
+            "\n"
+            "mWifiInfo SSID: <unknown ssid>, BSSID: 00:00:00:00:00:00\n"
+        )
+        rows, disconnected = rf_collector.parse_dumpsys_wifi(dumpsys_out)
+        self.assertFalse(disconnected)
+        self.assertEqual(
+            rows,
+            [
+                ("aa:bb:cc:11:22:33", 5180, -54, "My Lab AP", "[WPA2-PSK-CCMP][ESS]"),
+                ("11:22:33:44:55:66", 2437, -67, "<hidden>", "[ESS]"),
+            ],
+        )
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            returncode=0,
+            stdout=dumpsys_out.encode("utf-8"),
+            stderr=b"",
+        )
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR unreachable"),
+            mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_src"], "dumpsys")
+        self.assertEqual(st["wifi_networks"], 2)
+        self.assertTrue(st["wifi_5ghz_seen"])
+        db_rows = {
+            r[0]: r[1:]
+            for r in self.db.execute("SELECT bssid, ssid, cipher, mhz FROM wifi").fetchall()
+        }
+        self.assertEqual(
+            db_rows,
+            {
+                "aa:bb:cc:11:22:33": ("My Lab AP", "[WPA2-PSK-CCMP][ESS]", 5180),
+                "11:22:33:44:55:66": ("<hidden>", "[ESS]", 2437),
+            },
+        )
+
+    def test_dumpsys_mwifiinfo_quoted_comma_ssid_hidden_and_preserves_existing_cipher(self):
+        # Quoted SSID with commas
+        quoted_out = (
+            'mWifiInfo SSID: "Lab, North, 5G", BSSID: aa:bb:cc:11:22:33, '
+            "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+            "RSSI: -55, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+        )
+        rows, disconnected = rf_collector.parse_dumpsys_wifi(quoted_out)
+        self.assertFalse(disconnected)
+        self.assertEqual(rows, [("aa:bb:cc:11:22:33", 5180, -55, "Lab, North, 5G", "?")])
+
+        # Connected hidden SSIDs (empty quotes or <unknown ssid>) map to <hidden>
+        for raw_ssid in ('""', "<unknown ssid>"):
+            hidden_out = (
+                f"mWifiInfo SSID: {raw_ssid}, BSSID: aa:bb:cc:44:55:66, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -62, Link speed: 72Mbps, Frequency: 2437MHz, Net ID: 2\n"
+            )
+            h_rows, h_disc = rf_collector.parse_dumpsys_wifi(hidden_out)
+            self.assertFalse(h_disc, msg=raw_ssid)
+            self.assertEqual(h_rows, [("aa:bb:cc:44:55:66", 2437, -62, "<hidden>", "?")])
+
+        # Pre-seed known cipher for aa:bb:cc:11:22:33; mWifiInfo "?" update must not clobber it
+        now = 1_750_000_000.0
+        self.db.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("aa:bb:cc:11:22:33", "OldName", 36, 5180, -60, "[WPA2-PSK-CCMP][ESS]", "LabVendor", now - 120, now - 120),
+        )
+        self.db.commit()
+
+        fake_proc = subprocess.CompletedProcess(
+            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            returncode=0,
+            stdout=quoted_out.encode("utf-8"),
+            stderr=b"",
+        )
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR unreachable"),
+            mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            mock.patch.object(rf_collector.time, "time", return_value=now),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_src"], "dumpsys")
+        self.assertTrue(st["wifi_5ghz_seen"])
+        ssid, cipher, rssi = self.db.execute(
+            "SELECT ssid, cipher, rssi FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:11:22:33",),
+        ).fetchone()
+        self.assertEqual((ssid, cipher, rssi), ("Lab, North, 5G", "[WPA2-PSK-CCMP][ESS]", -55))
+
+        # A subsequent scan-table row with real flags DOES update cipher
+        st2 = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR unreachable"),
+            mock.patch.object(
+                rf_collector,
+                "dumpsys_bss",
+                return_value=[("aa:bb:cc:11:22:33", 5180, -53, "Lab, North, 5G", "[WPA3-SAE][ESS]")],
+            ),
+            mock.patch.object(rf_collector.time, "time", return_value=now + 65),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st2)
+
+        cipher_after = self.db.execute(
+            "SELECT cipher FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:11:22:33",),
+        ).fetchone()[0]
+        self.assertEqual(cipher_after, "[WPA3-SAE][ESS]")
+
+    def test_wifiscan_poll_sets_wifi_5ghz_seen_on_fresh_and_cached_cycles(self):
+        scan_ts = 1_750_000_000.0
+        with open(self.scan_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": scan_ts,
+                    "rows": [["Only2G", "aa:bb:cc:00:00:01", -60, 6, 2437, "[ESS]"]],
+                },
+                fh,
+            )
+
+        st_2g = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_2g))
+        self.assertFalse(st_2g["wifi_5ghz_seen"])
+
+        # Cached cycle preserves wifi_5ghz_seen=False
+        st_2g_cached = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts + 15.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_2g_cached))
+        self.assertFalse(st_2g_cached["wifi_5ghz_seen"])
+
+        # Newer snapshot with 5 GHz AP flips wifi_5ghz_seen to True (both fresh and cached)
+        scan_ts2 = scan_ts + 30.0
+        with open(self.scan_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": scan_ts2,
+                    "rows": [["FiveG", "aa:bb:cc:00:00:02", -54, 36, 5180, "[WPA2-PSK-CCMP][ESS]"]],
+                },
+                fh,
+            )
+        st_5g = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts2 + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_5g))
+        self.assertTrue(st_5g["wifi_5ghz_seen"])
+
+        st_5g_cached = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts2 + 10.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st_5g_cached))
+        self.assertTrue(st_5g_cached["wifi_5ghz_seen"])
+
+    def _run_main_one_cycle(self, wifi_poll_fn):
+        wpa_calls = []
+
+        def _fake_sleep(_sec):
+            raise _StopMainLoop()
+
+        with (
+            mock.patch.object(rf_collector, "db_init", return_value=self.db),
+            mock.patch.object(rf_collector, "load_oui", return_value={}),
+            mock.patch.object(rf_collector, "ensure_socks_mount"),
+            mock.patch.object(rf_collector, "wpa", side_effect=lambda cmd: (wpa_calls.append(cmd), "OK")[1]),
+            mock.patch.object(rf_collector, "wifi_poll", side_effect=wifi_poll_fn),
+            mock.patch.object(rf_collector, "usb_poll"),
+            mock.patch.object(rf_collector, "lte_poll"),
+            mock.patch.object(rf_collector, "prune_db", return_value=True),
+            mock.patch.object(rf_collector.os.path, "exists", return_value=True),
+            mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(_StopMainLoop):
+                rf_collector.main()
+        return wpa_calls
+
+    def test_main_gates_wpa_scan_by_active_wifi_source(self):
+        # wifiscan live -> never calls wpa("SCAN")
+        calls_wifiscan = self._run_main_one_cycle(
+            lambda db, oui, st: st.update({"wifi": "LIVE", "wifi_src": "wifiscan"})
+        )
+        self.assertEqual(calls_wifiscan, [])
+
+        # dumpsys live -> never calls wpa("SCAN")
+        calls_dumpsys = self._run_main_one_cycle(
+            lambda db, oui, st: st.update({"wifi": "LIVE", "wifi_src": "dumpsys"})
+        )
+        self.assertEqual(calls_dumpsys, [])
+
+        # standby -> never calls wpa("SCAN")
+        calls_standby = self._run_main_one_cycle(
+            lambda db, oui, st: st.update({"wifi": "STANDBY_CTRL_ERR"})
+        )
+        self.assertEqual(calls_standby, [])
+
+        # wpa_ctrl live -> calls wpa("SCAN") once at end of cycle (no startup thread)
+        calls_wpa = self._run_main_one_cycle(
+            lambda db, oui, st: st.update({"wifi": "LIVE", "wifi_networks": 3})
+        )
+        self.assertEqual(calls_wpa, ["SCAN"])
 
 
 if __name__ == "__main__":

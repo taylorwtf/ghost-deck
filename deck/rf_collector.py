@@ -2,7 +2,7 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, time, uuid
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
@@ -81,7 +81,7 @@ def load_oui():
 def wpa(cmd):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
     # client socket must live where uid 1010 (supplicant) can write replies
-    tmp = "/data/misc/wifi/sockets/wpc_%d" % os.getpid()
+    tmp = "/data/misc/wifi/sockets/wpc_%d_%s" % (os.getpid(), uuid.uuid4().hex[:8])
     try:
         try: os.unlink(tmp)
         except OSError: pass
@@ -156,26 +156,34 @@ def parse_dumpsys_wifi(out):
             mhz = int(p[1]); rssi = int(p[2])
         except ValueError:
             continue
-        ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
+        if p[-1].startswith("[") and p[-1].endswith("]"):
+            flags = p[-1]
+            ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
+        else:
+            flags = "?"
+            ssid = " ".join(p[4:]) or "<hidden>"
         if is_valid_wifi_row(p[0], mhz, rssi, ssid=ssid):
-            rows.append((p[0], mhz, rssi, ssid))
+            rows.append((p[0], mhz, rssi, ssid, flags))
     if not rows:
         for ln in out.splitlines():
             if "mWifiInfo " not in ln:
                 continue
-            m_ssid = re.search(r"SSID:\s*([^,]+)", ln)
+            m_ssid = re.search(r'SSID:\s*(?:"([^"]*)"|([^,]*))(?=\s*,|\s*$)', ln)
             m_bssid = re.search(r"BSSID:\s*([0-9a-fA-F:]{17})", ln)
             m_state = re.search(r"Supplicant state:\s*([^,]+)", ln)
             m_rssi = re.search(r"RSSI:\s*(-?\d+)", ln)
             m_freq = re.search(r"Frequency:\s*(-?\d+)MHz", ln)
             sup_state = m_state.group(1).strip().upper() if m_state else ""
             if m_ssid and m_bssid and m_rssi and m_freq:
-                ssid = m_ssid.group(1).strip()
+                raw_ssid = m_ssid.group(1) if m_ssid.group(1) is not None else m_ssid.group(2)
+                ssid = raw_ssid.strip()
+                if not ssid or ssid.lower() == "<unknown ssid>":
+                    ssid = "<hidden>"
                 bssid = m_bssid.group(1).strip()
                 rssi = int(m_rssi.group(1))
                 mhz = int(m_freq.group(1))
                 if is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid, supplicant_state=sup_state):
-                    rows.append((bssid, mhz, rssi, ssid))
+                    rows.append((bssid, mhz, rssi, ssid, "?"))
                     disconnected = False
                     break
             disconnected = True
@@ -258,9 +266,11 @@ def wifiscan_poll(db, oui, st):
             continue
         cached = WIFISCAN_LAST.get(path)
         if cached is not None and ts <= cached[0]:
+            band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
             st["wifi"] = "LIVE"
             st["wifi_networks"] = cached[1]
             st["wifi_src"] = "wifiscan"
+            st["wifi_5ghz_seen"] = band5
             return True
         sample_ts = min(ts, now)
         n = 0
@@ -310,10 +320,12 @@ def wifiscan_poll(db, oui, st):
             n += 1
         if n:
             db.commit()
+            band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
             WIFISCAN_LAST[path] = (ts, n)
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
+            st["wifi_5ghz_seen"] = band5
             return True
     return False
 
@@ -322,14 +334,20 @@ def wifi_poll(db, oui, st):
     if wifiscan_poll(db, oui, st):
         return
     r = wpa("SCAN_RESULTS")
-    if r.startswith("ERR") or "FAIL" in r or not r.strip():
+    r_stripped = r.strip()
+    if r.startswith("ERR") or not r_stripped or r_stripped.startswith("FAIL"):
         _LAST_DUMPSYS_DISCONNECTED = False
         raw_rows = dumpsys_bss()
-        rows = [
-            (bssid, mhz, lvl, ssid)
-            for bssid, mhz, lvl, ssid in raw_rows
-            if is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid)
-        ]
+        rows = []
+        for item in raw_rows:
+            if len(item) >= 5:
+                bssid, mhz, lvl, ssid, flags = item[0], item[1], item[2], item[3], item[4]
+            else:
+                bssid, mhz, lvl, ssid = item
+                flags = "?"
+            flags = (flags.strip() if isinstance(flags, str) else "") or "?"
+            if is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid):
+                rows.append((bssid, mhz, lvl, ssid, flags))
         if not rows:
             if _LAST_DUMPSYS_DISCONNECTED or raw_rows:
                 st["wifi"] = "STANDBY_DISCONNECTED"
@@ -338,7 +356,7 @@ def wifi_poll(db, oui, st):
             return
         now = time.time()
         n = 0
-        for bssid, mhz, lvl, ssid in rows:
+        for bssid, mhz, lvl, ssid, flags in rows:
             if mhz < 2500:
                 chan = 14 if mhz == 2484 else (mhz - 2407) // 5
             else:
@@ -347,20 +365,26 @@ def wifi_poll(db, oui, st):
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
+                if flags != "?":
+                    db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,last=? WHERE bssid=?",
+                               (ssid, chan, mhz, lvl, flags, now, bssid))
+                else:
+                    db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
+                               (ssid, chan, mhz, lvl, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                           (bssid, ssid, chan, mhz, lvl, "?", vend, now, now))
+                           (bssid, ssid, chan, mhz, lvl, flags, vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             n += 1
         db.commit()
+        band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
         st["wifi"] = "LIVE"
         st["wifi_networks"] = n
         st["wifi_src"] = "dumpsys"
+        st["wifi_5ghz_seen"] = band5
         return
     lines = r.splitlines()
     if lines and lines[0].lower().startswith("bssid"):
@@ -505,7 +529,6 @@ def main():
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     ensure_socks_mount()
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
     while True:
         t0 = time.time()
@@ -525,7 +548,8 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(st, f)
             os.replace(tmp, OUT)
-            wpa("SCAN")
+            if st.get("wifi") == "LIVE" and st.get("wifi_src") not in ("wifiscan", "dumpsys"):
+                wpa("SCAN")
         except Exception as e:
             try:
                 db.rollback()
