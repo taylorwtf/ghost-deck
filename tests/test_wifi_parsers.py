@@ -262,6 +262,199 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         self.assertTrue(st["wifi"].startswith("STANDBY_CTRL_"))
 
 
+class TestRfCollectorWifiScanPoll(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_wifiscan_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self._orig_db = rf_collector.DB
+        self._orig_paths = rf_collector.WIFISCAN_PATHS
+        rf_collector.DB = self.db_path
+        rf_collector.HIST_T.clear()
+        self.db = rf_collector.db_init()
+        self.oui = {"AABBCC": "LabVendor"}
+
+    def tearDown(self):
+        self.db.close()
+        rf_collector.DB = self._orig_db
+        rf_collector.WIFISCAN_PATHS = self._orig_paths
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_scan(self, name, payload):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        return path
+
+    def test_first_sighting_records_rssi_hist_and_5ghz_status(self):
+        t1 = 1_750_000_000.0
+        scan_path = self._write_scan(
+            "scan.json",
+            {
+                "ts": t1 - 5.0,
+                "rows": [
+                    ["MyLab5G", "aa:bb:cc:dd:ee:ff", -52, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            },
+        )
+        rf_collector.WIFISCAN_PATHS = (scan_path,)
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t1):
+            ok = rf_collector.wifiscan_poll(self.db, self.oui, st)
+
+        self.assertTrue(ok)
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 1)
+        self.assertEqual(st["wifi_src"], "wifiscan")
+        self.assertTrue(st["wifi_5ghz_seen"])
+
+        row = self.db.execute(
+            "SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:dd:ee:ff",),
+        ).fetchone()
+        self.assertEqual(
+            row,
+            ("aa:bb:cc:dd:ee:ff", "MyLab5G", 36, 5180, -52, "[WPA2-PSK-CCMP][ESS]", "LabVendor"),
+        )
+        hist = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist WHERE key=?",
+            ("w:aa:bb:cc:dd:ee:ff",),
+        ).fetchall()
+        self.assertEqual(hist, [("w:aa:bb:cc:dd:ee:ff", t1, -52.0)])
+        ev = self.db.execute(
+            "SELECT src, kind, data FROM events WHERE src='wifi'"
+        ).fetchall()
+        self.assertEqual(ev, [("wifi", "new_bss", "aa:bb:cc:dd:ee:ff MyLab5G")])
+
+        # Immediate repeat within 60s updates wifi but throttles rssi_hist
+        self._write_scan(
+            "scan.json",
+            {
+                "ts": t1 + 10.0,
+                "rows": [
+                    ["MyLab5G", "aa:bb:cc:dd:ee:ff", -48, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            },
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 15.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st))
+        hist_after = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist WHERE key=?",
+            ("w:aa:bb:cc:dd:ee:ff",),
+        ).fetchall()
+        self.assertEqual(hist_after, [("w:aa:bb:cc:dd:ee:ff", t1, -52.0)])
+
+    def test_hidden_ssid_and_caps_normalization_and_2ghz_flag(self):
+        t1 = 1_750_000_000.0
+        scan_path = self._write_scan(
+            "scan.json",
+            {
+                "ts": t1 - 1.0,
+                "rows": [
+                    [None, "11:22:33:44:55:66", -65, 6, 2437, None],
+                    ["", "22:33:44:55:66:77", -70, 1, 2412, ""],
+                    ["   ", "33:44:55:66:77:88", -72, 11, 2462, "   "],
+                    [12345, "44:55:66:77:88:99", -60, 6, 2437, 999],
+                    ["TrimAP", "55:66:77:88:99:aa", -58, 1, 2412],
+                ],
+            },
+        )
+        rf_collector.WIFISCAN_PATHS = (scan_path,)
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t1):
+            ok = rf_collector.wifiscan_poll(self.db, self.oui, st)
+
+        self.assertTrue(ok)
+        self.assertEqual(st["wifi_networks"], 5)
+        self.assertFalse(st["wifi_5ghz_seen"])
+        rows = {
+            r[0]: (r[1], r[2])
+            for r in self.db.execute("SELECT bssid, ssid, cipher FROM wifi").fetchall()
+        }
+        self.assertEqual(rows["11:22:33:44:55:66"], ("<hidden>", "?"))
+        self.assertEqual(rows["22:33:44:55:66:77"], ("<hidden>", "?"))
+        self.assertEqual(rows["33:44:55:66:77:88"], ("<hidden>", "?"))
+        self.assertEqual(rows["44:55:66:77:88:99"], ("<hidden>", "?"))
+        self.assertEqual(rows["55:66:77:88:99:aa"], ("TrimAP", "?"))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 5)
+
+    def test_malformed_payloads_skip_cleanly_and_fall_back_to_wpa_ctrl(self):
+        t1 = 1_750_000_000.0
+        bad_payloads = [
+            [],
+            None,
+            "not-a-dict",
+            {"ts": None, "rows": [["AP", "aa:bb:cc:dd:ee:ff", -50, 36, 5180, "[ESS]"]]},
+            {"ts": True, "rows": [["AP", "aa:bb:cc:dd:ee:ff", -50, 36, 5180, "[ESS]"]]},
+            {"ts": "1750000000", "rows": [["AP", "aa:bb:cc:dd:ee:ff", -50, 36, 5180, "[ESS]"]]},
+            {"ts": t1 - 200.0, "rows": [["AP", "aa:bb:cc:dd:ee:ff", -50, 36, 5180, "[ESS]"]]},
+            {"ts": t1, "rows": None},
+            {"ts": t1, "rows": "not-a-list"},
+            {"ts": t1, "rows": []},
+            # Zero valid rows must not commit or return True
+            {
+                "ts": t1,
+                "rows": [
+                    "not-a-row",
+                    {"bssid": "aa:bb:cc:dd:ee:ff"},
+                    ["short", "aa:bb:cc:dd:ee:ff", -50],
+                    ["BadBssid", None, -50, 6, 2437, "[ESS]"],
+                    ["NoColon", "aabbccddeeff", -50, 6, 2437, "[ESS]"],
+                    ["BoolLvl", "aa:bb:cc:dd:ee:ff", True, 6, 2437, "[ESS]"],
+                    ["StrChan", "aa:bb:cc:dd:ee:ff", -50, "6", 2437, "[ESS]"],
+                    ["NullMhz", "aa:bb:cc:dd:ee:ff", -50, 6, None, "[ESS]"],
+                ],
+            },
+        ]
+        wpa_scan = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:ff\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tFallbackWpaAP\n"
+        )
+        for idx, payload in enumerate(bad_payloads):
+            scan_path = self._write_scan(f"bad_{idx}.json", payload)
+            rf_collector.WIFISCAN_PATHS = (scan_path,)
+            st = {}
+            with (
+                mock.patch.object(rf_collector.time, "time", return_value=t1),
+                mock.patch.object(rf_collector, "wpa", return_value=wpa_scan) as mock_wpa,
+            ):
+                rf_collector.wifi_poll(self.db, self.oui, st)
+            mock_wpa.assert_called_once_with("SCAN_RESULTS")
+            self.assertEqual(st["wifi"], "LIVE")
+            self.assertNotEqual(st.get("wifi_src"), "wifiscan")
+
+    def test_mixed_valid_and_invalid_rows_and_second_path_fallback(self):
+        t1 = 1_750_000_000.0
+        bad_first = self._write_scan("first.json", [])
+        mixed_second = self._write_scan(
+            "second.json",
+            {
+                "ts": t1 - 2.0,
+                "rows": [
+                    None,
+                    ["BadLvl", "11:11:11:11:11:11", "bad", 6, 2437, "[ESS]"],
+                    ["BadBssid", 123, -60, 6, 2437, "[ESS]"],
+                    [None, "aa:bb:cc:dd:ee:ff", -53, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                    ["Valid2G", "66:77:88:99:aa:bb", -64, 6, 2437, "[ESS]"],
+                ],
+            },
+        )
+        rf_collector.WIFISCAN_PATHS = (bad_first, mixed_second)
+        st = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t1):
+            ok = rf_collector.wifiscan_poll(self.db, self.oui, st)
+
+        self.assertTrue(ok)
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_src"], "wifiscan")
+        self.assertEqual(st["wifi_networks"], 2)
+        self.assertTrue(st["wifi_5ghz_seen"])
+        bssids = sorted(
+            r[0] for r in self.db.execute("SELECT bssid FROM wifi").fetchall()
+        )
+        self.assertEqual(bssids, ["66:77:88:99:aa:bb", "aa:bb:cc:dd:ee:ff"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 2)
+
+
 class TestRfCollectorWpaChunking(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="rf_wpa_chunk_test_")

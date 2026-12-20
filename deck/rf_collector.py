@@ -2,7 +2,7 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import ctypes, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time
+import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
@@ -13,6 +13,10 @@ SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
+WIFISCAN_PATHS = (
+    "/data/adb/edge-core/wifiscan/wifi_scan.json",
+    "/data/adb/edge-core/wifi_scan.json",
+)
 
 def ensure_socks_mount():
     # self-healing bind of supplicant sockets into chroot (ctypes mount, no binary needed)
@@ -170,47 +174,65 @@ def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCH
             pass
     return total_deleted
 
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
 def wifiscan_poll(db, oui, st):
     # Native helper writes scan rows to its private dir; boot hook binds it at
     # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
-    for path in ("/data/adb/edge-core/wifiscan/wifi_scan.json",
-                 "/data/adb/edge-core/wifi_scan.json"):
+    for path in WIFISCAN_PATHS:
         try:
             with open(path) as fh:
                 doc = json.load(fh)
         except Exception:
             continue
-        ts = doc.get("ts", 0)
-        rows = doc.get("rows", [])
-        if not rows or ts < time.time() - 120:
+        if not isinstance(doc, dict):
             continue
+        ts = doc.get("ts")
+        rows = doc.get("rows")
         now = time.time()
+        if not _is_num(ts) or not isinstance(rows, list) or not rows or ts < now - 120:
+            continue
         n = 0
         for r in rows:
-            try:
-                ssid, bssid, lvl, chan, mhz, caps = r[0], r[1], r[2], r[3], r[4], (r[5] if len(r) > 5 else "?")
-            except Exception:
+            if not isinstance(r, (list, tuple)) or len(r) < 5:
                 continue
+            raw_ssid, raw_bssid, lvl, chan, mhz = r[0], r[1], r[2], r[3], r[4]
+            raw_caps = r[5] if len(r) > 5 else None
+            if not isinstance(raw_bssid, str):
+                continue
+            bssid = raw_bssid.strip()
             if not bssid or ":" not in bssid:
                 continue
+            if not (_is_num(lvl) and _is_num(chan) and _is_num(mhz)):
+                continue
+            ssid = raw_ssid.strip() if isinstance(raw_ssid, str) else ""
+            if not ssid:
+                ssid = "<hidden>"
+            caps = raw_caps.strip() if isinstance(raw_caps, str) else ""
+            if not caps:
+                caps = "?"
             b6 = bssid.replace(":", "")[:6].upper()
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
                 db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, caps or "?", vend, now, bssid))
+                           (ssid, chan, mhz, lvl, caps, vend, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
-                           (bssid, ssid, chan, mhz, lvl, caps or "?", vend, now, now))
+                           (bssid, ssid, chan, mhz, lvl, caps, vend, now, now))
                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                            (now, "wifi", "new_bss", bssid + " " + ssid))
+                hist_add(db, "w:" + bssid, lvl, now)
             n += 1
         if n:
             db.commit()
+            band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
+            st["wifi_5ghz_seen"] = band5
             return True
     return False
 
