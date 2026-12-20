@@ -431,40 +431,83 @@ assert_file_contains "verify_chroot_paths refusal reaches kmsg" "$KMSG" "[ghost-
 assert_file_contains "prepare_host_log refusal reaches kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED host_log:"
 chmod 755 "$BAD_CH"
 
-# 1f. Read-only or missing /dev/kmsg never fails or blocks
+# 1f. Read-only or missing /dev/kmsg never fails, blocks, or leaks stderr
 RO_KMSG="$TMPDIR_ROOT/ro_kmsg"
 : > "$RO_KMSG"
 chmod 444 "$RO_KMSG"
 KMSG="$RO_KMSG"
-if kmsg_log "should not fail on ro kmsg"; then
-  pass "kmsg_log succeeds silently when /dev/kmsg is read-only"
+_km_stderr=$(kmsg_log "should not fail on ro kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log succeeds with zero stderr when /dev/kmsg is read-only"
 else
-  fail "kmsg_log failed when /dev/kmsg is read-only"
+  fail "kmsg_log failed or leaked stderr when /dev/kmsg is read-only (rc=$_km_rc stderr='$_km_stderr')"
 fi
 KMSG="$TMPDIR_ROOT/does_not_exist_kmsg"
-if kmsg_log "should not fail on missing kmsg"; then
-  pass "kmsg_log succeeds silently when /dev/kmsg is absent"
+_km_stderr=$(kmsg_log "should not fail on missing kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log succeeds with zero stderr when /dev/kmsg is absent"
 else
-  fail "kmsg_log failed when /dev/kmsg is absent"
+  fail "kmsg_log failed or leaked stderr when /dev/kmsg is absent (rc=$_km_rc stderr='$_km_stderr')"
 fi
 SYM_KMSG_TARGET="$TMPDIR_ROOT/sym_kmsg_target"
 SYM_KMSG="$TMPDIR_ROOT/sym_kmsg"
 : > "$SYM_KMSG_TARGET"
 ln -s "$SYM_KMSG_TARGET" "$SYM_KMSG"
 KMSG="$SYM_KMSG"
-if kmsg_log "should not write through symlink kmsg" && [ ! -s "$SYM_KMSG_TARGET" ]; then
-  pass "kmsg_log skips symlink KMSG silently and returns 0"
+_km_stderr=$(kmsg_log "should not write through symlink kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$SYM_KMSG_TARGET" ]; then
+  pass "kmsg_log skips symlink KMSG silently with zero stderr and returns 0"
 else
-  fail "kmsg_log wrote through or failed on symlink KMSG"
+  fail "kmsg_log wrote through, failed, or leaked stderr on symlink KMSG (rc=$_km_rc stderr='$_km_stderr')"
 fi
 DIR_KMSG="$TMPDIR_ROOT/dir_kmsg"
 mkdir -p "$DIR_KMSG"
 KMSG="$DIR_KMSG"
-if kmsg_log "should not fail on directory kmsg"; then
-  pass "kmsg_log skips directory KMSG silently and returns 0"
+_km_stderr=$(kmsg_log "should not fail on directory kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log skips directory KMSG silently with zero stderr and returns 0"
 else
-  fail "kmsg_log failed when KMSG is a directory"
+  fail "kmsg_log failed or leaked stderr when KMSG is a directory (rc=$_km_rc stderr='$_km_stderr')"
 fi
+
+# 1g. KMSG="" skips writing silently; KMSG_PATH fallback only applies when KMSG=/dev/kmsg
+FALLBACK_KMSG="$TMPDIR_ROOT/fallback_kmsg"
+OVERRIDE_KMSG="$TMPDIR_ROOT/override_kmsg"
+: > "$FALLBACK_KMSG"
+: > "$OVERRIDE_KMSG"
+KMSG=""
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "should skip when KMSG is empty" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$FALLBACK_KMSG" ]; then
+  pass "kmsg_log skips writing silently when KMSG is empty even if KMSG_PATH is set"
+else
+  fail "kmsg_log did not skip cleanly when KMSG is empty (rc=$_km_rc stderr='$_km_stderr')"
+fi
+KMSG="/dev/kmsg"
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "fallback to KMSG_PATH message" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  assert_file_contains "kmsg_log falls back to KMSG_PATH when KMSG=/dev/kmsg" "$FALLBACK_KMSG" "[ghost-deck] fallback to KMSG_PATH message"
+else
+  fail "kmsg_log failed or leaked stderr on KMSG_PATH fallback (rc=$_km_rc stderr='$_km_stderr')"
+fi
+: > "$FALLBACK_KMSG"
+KMSG="$OVERRIDE_KMSG"
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "KMSG override wins" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$FALLBACK_KMSG" ]; then
+  assert_file_contains "explicit KMSG override takes precedence over KMSG_PATH" "$OVERRIDE_KMSG" "[ghost-deck] KMSG override wins"
+else
+  fail "explicit KMSG override did not take precedence over KMSG_PATH (rc=$_km_rc stderr='$_km_stderr')"
+fi
+unset KMSG_PATH
 
 # ============================================================================
 # 2. deck/deck_watchdog.sh tests (sourced with DECK_WATCHDOG_LIB_ONLY=1)
@@ -600,6 +643,26 @@ fi
 
 assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] ==== stage2 service"
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
+if grep -F "99-deck:" "$S2_KMSG" >/dev/null 2>&1; then
+  fail "stage2-service.sh leaked legacy 99-deck: prefix to kmsg after sourcing boot/99-deck.sh"
+else
+  pass "stage2-service.sh has zero legacy 99-deck: lines in kmsg"
+fi
+
+# Verify Stage 2 preserves [ghost-deck] KMSG logging on kmsg_log after sourcing boot/99-deck.sh
+S2_POST_SOURCE_KMSG="$TMPDIR_ROOT/s2_post_source_kmsg"
+: > "$S2_POST_SOURCE_KMSG"
+_s2_ps_stderr=$(
+  KMSG="$S2_POST_SOURCE_KMSG" \
+  DECK_BOOT_LIB_ONLY=1 \
+  sh -c '. "$1"; kmsg_log "[STAGE2] post-source kmsg check"' _ "$REPO_ROOT/boot/99-deck.sh" 2>&1
+)
+_s2_ps_rc=$?
+if [ "$_s2_ps_rc" -eq 0 ] && [ -z "$_s2_ps_stderr" ]; then
+  assert_file_contains "Stage 2 keeps [ghost-deck] KMSG logging after sourcing boot/99-deck.sh" "$S2_POST_SOURCE_KMSG" "[ghost-deck] [STAGE2] post-source kmsg check"
+else
+  fail "Stage 2 post-source kmsg_log failed or leaked stderr (rc=$_s2_ps_rc stderr='$_s2_ps_stderr')"
+fi
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
 for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do

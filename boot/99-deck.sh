@@ -365,9 +365,13 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
-    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
-      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
+  _km_target="${KMSG:-}"
+  if [ "$_km_target" = "/dev/kmsg" ] && [ -n "${KMSG_PATH:-}" ]; then
+    _km_target="$KMSG_PATH"
+  fi
+  if [ -n "$_km_target" ] && [ ! -L "$_km_target" ] && [ -w "$_km_target" ]; then
+    if [ -c "$_km_target" ] || [ -f "$_km_target" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" 2>/dev/null >> "$_km_target" || true
     fi
   fi
   return 0
@@ -1071,7 +1075,7 @@ run_bcb_hygiene_once() {
 }
 
 main_loop() {
-  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
+  echo 1000000 2>/dev/null > /sys/class/power_supply/usb/input_current_max || true
   export PATH=/system/bin:$PATH
 
   boot_log "[BOOT] 99-deck.sh starting"
