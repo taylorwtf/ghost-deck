@@ -1728,5 +1728,117 @@ assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 teardown_case
 
+# ==============================================================================
+# 14. boot/99-deck.sh battery sysfs bind mount & power-governor removal
+# ==============================================================================
+BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
+assert_not_contains "99-deck.sh has no reference to power-governor.sh" "power-governor.sh" "$BOOT_99_CONTENT"
+assert_not_contains "99-deck.sh has no reference to power-governor.log" "power-governor.log" "$BOOT_99_CONTENT"
+assert_not_contains "99-deck.sh has no reference to sentinel-core" "sentinel-core" "$BOOT_99_CONTENT"
+if [ ! -e "$REPO_ROOT/boot/power-governor.sh" ]; then
+  pass "boot/power-governor.sh is retired"
+else
+  fail "boot/power-governor.sh is retired" "file still exists"
+fi
+
+# 14a. prep() bind-mounts battery sysfs idempotently using mount_with_retry
+setup_case "battery_sysfs_mount_and_idempotent"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
+printf '50\n' > "$BAT_SRC/capacity"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() mounts battery sysfs into chroot"
+else
+  fail "prep() mounts battery sysfs into chroot" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() bind-mounts BATTERY_SYSFS_SRC to BATTERY_SYSFS_DST" "-o bind $BAT_SRC $BAT_DST" "$MOUNT_LOG_CONTENT"
+
+# Second prep() call must be idempotent (0 additional mount calls)
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "prep() is idempotent when battery sysfs and other mounts are present"
+else
+  fail "prep() is idempotent when battery sysfs and other mounts are present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14b. Optional battery sysfs mount failure degrades gracefully (prep() returns 0)
+setup_case "battery_sysfs_optional_degraded"
+BAT_SRC="$CASE_DIR/missing_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$BAT_DST" ]; then
+  printf 'ENOENT: battery sysfs unavailable\n' >&2
+  exit 2
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional battery sysfs mount fails"
+else
+  fail "prep() returns 0 when optional battery sysfs mount fails" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "battery sysfs failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "battery sysfs failure logs stderr" "battery sysfs unavailable" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14c. Symlink battery sysfs target is refused without mounting
+setup_case "battery_sysfs_symlink_target"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_REAL="$CASE_DIR/real_target"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC" "$BAT_REAL" "$(dirname "$BAT_DST")"
+ln -s "$BAT_REAL" "$BAT_DST"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when battery sysfs target symlink is refused"
+else
+  fail "prep() stays healthy when battery sysfs target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount over symlink battery sysfs target" "$BAT_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs battery sysfs symlink refusal" "battery sysfs target" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
