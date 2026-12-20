@@ -344,6 +344,9 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+none $CH/system none rw 0 0
+none $CH/apex/com.android.runtime none rw 0 0
+none $CH/data/adb/edge-core/wifiscan none rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -362,6 +365,39 @@ MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
 SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
 assert_eq "idempotent prep() invokes mount 0 times" "0" "$MOUNT_CALLS"
 assert_eq "idempotent prep() invokes sleep 0 times" "0" "$SLEEP_CALLS"
+teardown_case
+
+# ==============================================================================
+# 7b. Optional bind mounts skip missing host source dirs (0 mounts, 0 sleeps)
+# ==============================================================================
+setup_case "optional_missing_sources"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional host source directories are missing"
+else
+  fail "prep() returns 0 when optional host source directories are missing" "returned non-zero: $MOUNT_ERR"
+fi
+
+MOUNT_CALLS=$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')
+SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
+assert_eq "missing optional host sources invoke mount 0 times" "0" "$MOUNT_CALLS"
+assert_eq "missing optional host sources invoke sleep 0 times" "0" "$SLEEP_CALLS"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "missing /system logs degraded warning" "WARN optional mount degraded: source /system does not exist" "$LOG_CONTENT"
+assert_contains "missing /apex/com.android.runtime logs degraded warning" "WARN optional mount degraded: source /apex/com.android.runtime does not exist" "$LOG_CONTENT"
+assert_contains "missing /data/data/com.local.wifiscan/files logs degraded warning" "WARN optional mount degraded: source /data/data/com.local.wifiscan/files does not exist" "$LOG_CONTENT"
 teardown_case
 
 # ==============================================================================
@@ -410,7 +446,32 @@ main_loop
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "main_loop() exports DECK_BIND_HOST=0.0.0.0" "DECK_BIND_HOST=0.0.0.0" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
+teardown_case
+
+# ==============================================================================
+# 9b. main_loop() untrusted host log fallback launches deck_supervisor.py to /dev/null
+# ==============================================================================
+setup_case "main_loop_untrusted_log_fallback"
+BOOT_MAX_LOOPS=1
+rm -f "$HOST_LOG"
+ln -s "$CASE_DIR/decoy.log" "$HOST_LOG"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+main_loop
+
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+assert_contains "untrusted host log still launches deck_supervisor.py" "/usr/bin/python3 -u /root/deck/deck_supervisor.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "untrusted host log does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "untrusted host log exports DECK_BIND_HOST=0.0.0.0" "DECK_BIND_HOST=0.0.0.0" "$CHROOT_LOG_CONTENT"
+assert_contains "untrusted host log redirects supervisor output to /dev/null" ">/dev/null 2>&1" "$CHROOT_LOG_CONTENT"
 teardown_case
 
 # ==============================================================================
