@@ -10,6 +10,7 @@ for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
         sys.path.insert(0, p)
 
 import lte_decode as _lte_decode
+from state_io import atomic_update_json, atomic_write_json
 
 RING = "/root/deck/ld_test_ring"
 
@@ -120,16 +121,13 @@ def dl_sch_facts(msg):
 
 def load_state():
     try:
-        with open(STATE_F) as sf:
+        with open(STATE_F, "r", encoding="utf-8") as sf:
             return json.load(sf)
     except Exception:
         return {"offsets": {}}
 
 def save_state(st):
-    tmp = STATE_F + ".tmp"
-    with open(tmp, "w") as sf:
-        json.dump(st, sf)
-    os.replace(tmp, STATE_F)
+    atomic_write_json(STATE_F, st)
 
 _sha_cache = {}
 _sha256_file = _lte_decode._sha256_file
@@ -214,19 +212,29 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = sorted(os.listdir(RING))
+        try:
+            ring_files = sorted(os.listdir(RING))
+        except OSError:
+            ring_files = []
         ring_set = set(ring_files)
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
+        newest_dlf_mtime = None
+        offsets = st.setdefault("offsets", {})
         for path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(RING, path)
-            st_stat = os.stat(p)
+            try:
+                st_stat = os.stat(p)
+            except OSError:
+                continue
+            if newest_dlf_mtime is None or st_stat.st_mtime > newest_dlf_mtime:
+                newest_dlf_mtime = st_stat.st_mtime
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(path, 0)
+            off = offsets.get(path, 0)
             if off >= sz:
                 continue
             if off == 0:
@@ -240,7 +248,11 @@ def decode_once():
                 else:
                     hasher = None
                     hashed_off = -1
-            with open(p, "rb") as f:
+            try:
+                fh_dlf = open(p, "rb")
+            except OSError:
+                continue
+            with fh_dlf as f:
                 f.seek(off)
                 while True:
                     h = f.read(12)
@@ -335,50 +347,33 @@ def decode_once():
         cells = known
         if phy_samples:
             samples = list(phy_samples)
-            try:
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
-            except Exception:
-                pass
+            if newest_dlf_mtime is not None:
+                st["qc_offset"] = round(samples[-1][0] - newest_dlf_mtime, 1)
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:
                 tail = samples[::step][-180:]
-                tmp = PHY_F + ".tmp"
-                with open(tmp, "w") as out_f:
-                    json.dump({"ts": time.time(), "vals": [v for _, v in tail],
-                               "last_rssi": samples[-1][1],
-                               "n": len(samples)}, out_f)
-                os.replace(tmp, PHY_F)
+                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
+                                          "last_rssi": samples[-1][1],
+                                          "n": len(samples)})
             except Exception:
                 pass
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            tmp = MIB_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "last": fp,
-                           "fps": [f for _, f in mibs][-20:]}, out_f)
-            os.replace(tmp, MIB_F)
+            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
+                                      "fps": [f for _, f in mibs][-20:]})
             for r in known.values():
                 r["mib"] = fp
                 r["mib_t"] = mibs[-1][0]
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
-            tmp = PAGE_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                          out_f)
-            os.replace(tmp, PAGE_F)
+            atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
         try:
-            tmp = CELLS_F + ".tmp"
-            with open(tmp, "w") as out_f:
-                json.dump(list(known.values())[-200:], out_f)
-            os.replace(tmp, CELLS_F)
+            atomic_write_json(CELLS_F, list(known.values())[-200:])
         except Exception:
             pass
         if cells:
@@ -412,20 +407,14 @@ def decode_once():
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
     # merge into lte_state.json written by lte_watch; do not clobber its fields
-    ls = {}
-    try:
-        with open(LTE_STATE) as lf:
-            ls = json.load(lf)
-    except Exception:
-        pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-        pass  # nothing new decoded; keep prior decoded fields
-    else:
+    def _merge_lte_state(ls):
+        if not isinstance(ls, dict):
+            ls = {}
+        if ls.get("diag_decode_ts", 0) and n_parsed <= 0 and not mibs and not pages:
+            return ls  # nothing new decoded or decode error; keep prior decoded fields
         ls.update(upd)
-    tmp = LTE_STATE + ".tmp"
-    with open(tmp, "w") as lf:
-        json.dump(ls, lf)
-    os.replace(tmp, LTE_STATE)
+        return ls
+    atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 

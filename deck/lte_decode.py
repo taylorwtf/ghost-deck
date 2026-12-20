@@ -11,8 +11,32 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
 
 from state_io import atomic_update_json, atomic_write_json
 
-RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
-RING = RINGS[-1]
+_DEFAULT_RINGS = ("/root/deck/lte/usb_ring", "/root/deck/lte/ring")
+_DEFAULT_RING = _DEFAULT_RINGS[-1]
+RINGS = list(_DEFAULT_RINGS)
+RING = _DEFAULT_RING
+
+
+def _active_rings():
+    if tuple(RINGS) == _DEFAULT_RINGS and RING != _DEFAULT_RING:
+        return [RING] if RING else []
+    return [r for r in RINGS if r]
+
+
+def _ring_key(ring, path, active_rings):
+    if len(active_rings) <= 1:
+        return path
+    norm_ring = os.path.normpath(ring)
+    norm_primary = os.path.normpath(RING) if RING else ""
+    active_norms = [os.path.normpath(r) for r in active_rings]
+    if norm_primary not in active_norms:
+        norm_primary = active_norms[-1]
+    if norm_ring == norm_primary:
+        return path
+    base = os.path.basename(norm_ring)
+    if base in ("usb_ring", "usb"):
+        return "usb__" + path
+    return f"{base}__{path}"
 
 def ensure_pycrate():
     try:
@@ -372,33 +396,56 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = [(ring, path) for ring in RINGS for path in sorted(os.listdir(ring))]
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+        active_rings = _active_rings()
+        ring_files = []
+        for ring in active_rings:
+            try:
+                names = sorted(os.listdir(ring))
+            except OSError:
+                continue
+            for path in names:
+                ring_files.append((ring, path))
+        ring_set = {_ring_key(ring, path, active_rings) for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
+        newest_dlf_mtime = None
+        offsets = st.setdefault("offsets", {})
         for ring, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(ring, path)
-            st_stat = os.stat(p)
+            try:
+                st_stat = os.stat(p)
+            except OSError:
+                continue
+            if newest_dlf_mtime is None or st_stat.st_mtime > newest_dlf_mtime:
+                newest_dlf_mtime = st_stat.st_mtime
             sz = st_stat.st_size
             ino = st_stat.st_ino
-            off = st["offsets"].get(ring + ":" + path, 0)
+            key = _ring_key(ring, path, active_rings)
+            if key in offsets:
+                off = offsets[key]
+            else:
+                off = offsets.get(ring + ":" + path, 0)
             if off >= sz:
                 continue
             if off == 0:
                 hasher = hashlib.sha256()
                 hashed_off = 0
             else:
-                cached = _sha_cache.get(ring + ":" + path)
+                cached = _sha_cache.get(key)
                 if cached is not None and cached[0] == ino and cached[1] == off:
                     hasher = cached[2].copy()
                     hashed_off = off
                 else:
                     hasher = None
                     hashed_off = -1
-            with open(p, "rb") as f:
+            try:
+                fh_dlf = open(p, "rb")
+            except OSError:
+                continue
+            with fh_dlf as f:
                 f.seek(off)
                 while True:
                     h = f.read(12)
@@ -474,18 +521,18 @@ def decode_once():
                             cells[(phy, freq)] = rec
                             n_parsed += 1
             if hasher is not None:
-                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
+                _sha_cache[key] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(ring + ":" + path, None)
-            pending_offsets[ring + ":" + path] = off
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+                _sha_cache.pop(key, None)
+            pending_offsets[key] = off
+            if off >= sz and st.setdefault("sha", {}).get(key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((path, sz, hsh, time.time()))
-                    manifest_shas[path] = sz
+                    manifest_rows.append((key, sz, hsh, time.time()))
+                    manifest_shas[key] = sz
                 except Exception:
                     pass
         if n_parsed > 0:
@@ -493,12 +540,8 @@ def decode_once():
         cells = known
         if phy_samples:
             samples = list(phy_samples)
-            try:
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
-            except Exception:
-                pass
+            if newest_dlf_mtime is not None:
+                st["qc_offset"] = round(samples[-1][0] - newest_dlf_mtime, 1)
             step = max(1, len(samples) // 240)
             phy_rows = samples[::step][-240:]
             try:
@@ -560,8 +603,8 @@ def decode_once():
     def _merge_lte_state(ls):
         if not isinstance(ls, dict):
             ls = {}
-        if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-            return ls  # nothing new decoded; keep prior decoded fields
+        if ls.get("diag_decode_ts", 0) and n_parsed <= 0 and not mibs and not pages:
+            return ls  # nothing new decoded or decode error; keep prior decoded fields
         ls.update(upd)
         return ls
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)

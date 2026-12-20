@@ -207,6 +207,85 @@ class TestVaultVerify(unittest.TestCase):
         self.assertEqual(body["err"], "too_large")
         self.assertNotIn("sha", body)
 
+    def test_usb_prefix_verifies_usb_ring_and_disambiguates_duplicates(self):
+        # Same filename in both RING_DIR and USB_RING with different contents
+        same_ring_bytes = b"PRIMARY-RING-SAME-PAYLOAD"
+        same_usb_bytes = b"USB-RING-SAME-PAYLOAD-DIFFERENT"
+        with open(os.path.join(self.ring_dir, "same.dlf"), "wb") as fh:
+            fh.write(same_ring_bytes)
+        with open(os.path.join(self.usb_ring_dir, "same.dlf"), "wb") as fh:
+            fh.write(same_usb_bytes)
+        same_ring_sha = hashlib.sha256(same_ring_bytes).hexdigest()
+        same_usb_sha = hashlib.sha256(same_usb_bytes).hexdigest()
+
+        # Bare name resolves primary RING_DIR
+        code, body = self._post_verify({"name": "same.dlf", "sha": same_ring_sha})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], same_ring_sha)
+
+        # usb__-prefixed name resolves USB_RING
+        code, body = self._post_verify({"name": "usb__same.dlf", "sha": same_usb_sha[:32]})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["sha"], same_usb_sha)
+        self.assertEqual(body["name"], "usb__same.dlf")
+
+        # usb__-prefixed name must NOT fall back to RING_DIR
+        code, body = self._post_verify({"name": f"usb__{self.ring_file}", "sha": self.ring_sha})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "missing")
+
+    def test_usb_prefix_rejects_traversal_invalid_basenames_and_symlinks(self):
+        for bad_name in ("usb__../canary.txt", "usb__", "usb__.", "usb__..", "usb__sub/a.dlf"):
+            code, body = self._post_verify({"name": bad_name, "sha": self.canary_sha})
+            self.assertEqual(code, 400, f"Expected 400 for {bad_name!r}, got {code}: {body}")
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["err"], "invalid_name")
+            self.assertNotIn("sha", body)
+
+        usb_link = "usb_escape.dlf"
+        os.symlink(self.canary_path, os.path.join(self.usb_ring_dir, usb_link))
+        code, body = self._post_verify({"name": f"usb__{usb_link}", "sha": self.canary_sha})
+        self.assertEqual(code, 400)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["err"], "invalid_path")
+        self.assertNotIn("sha", body)
+
+    def test_vault_ledger_hash_confined_ring_file_supports_usb_prefix(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        from deck.lab.vault_sentinel.vault_ledger import hash_confined_ring_file
+
+        same_ring_bytes = b"LEDGER-PRIMARY-SAME"
+        same_usb_bytes = b"LEDGER-USB-SAME-PAYLOAD"
+        with open(os.path.join(self.ring_dir, "same.dlf"), "wb") as fh:
+            fh.write(same_ring_bytes)
+        with open(os.path.join(self.usb_ring_dir, "same.dlf"), "wb") as fh:
+            fh.write(same_usb_bytes)
+
+        ring_dirs = (self.ring_dir, self.usb_ring_dir)
+        res_primary = hash_confined_ring_file("same.dlf", ring_dirs=ring_dirs)
+        self.assertTrue(res_primary["ok"])
+        self.assertEqual(res_primary["sha256"], hashlib.sha256(same_ring_bytes).hexdigest())
+
+        res_usb = hash_confined_ring_file("usb__same.dlf", ring_dirs=ring_dirs)
+        self.assertTrue(res_usb["ok"])
+        self.assertEqual(res_usb["sha256"], hashlib.sha256(same_usb_bytes).hexdigest())
+        self.assertEqual(res_usb["name"], "usb__same.dlf")
+
+        # Must not resolve RING_DIR-only file via usb__ prefix
+        res_missing = hash_confined_ring_file(f"usb__{self.ring_file}", ring_dirs=ring_dirs)
+        self.assertFalse(res_missing["ok"])
+        self.assertEqual(res_missing["err"], "missing")
+
+        # Invalid usb__ names rejected cleanly
+        for bad in ("usb__../canary.txt", "usb__", "usb__.", "usb__.."):
+            res_bad = hash_confined_ring_file(bad, ring_dirs=ring_dirs)
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["err"], "invalid_name")
+
 
 if __name__ == "__main__":
     unittest.main()
