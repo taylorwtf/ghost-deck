@@ -23,8 +23,10 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
+- `dtb_ingest.py`: Offline downstream DTS parser extracting NT51021B porch timings, DCS command arrays, and GPIOs with SHA-256 provenance.
+- `boot_verify.py`: Offline four-gate graduation verifier evaluating `lk2nd` banners, Linux 7.3.0 `dmesg`, LineageOS cold-reboot recovery snapshots, and LTE parity.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`, `ingest-dtb`, `verify-boot`).
 
 ## Usage
 
@@ -52,6 +54,17 @@ DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe parity \
 
 # Print structured hardware feasibility matrix
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe matrix
+
+# Offline downstream DTS ingestion for NT51021B timings, DCS init commands, and GPIOs
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ingest-dtb \
+  --dts-dump /path/to/tb_x704v_downstream.dts
+
+# Offline four-gate graduation verification
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe verify-boot \
+  --lk2nd-log /path/to/lk2nd_banner.log \
+  --dmesg-log /path/to/linux_7_3_dmesg.log \
+  --recovery-json /path/to/lineageos_recovery.json \
+  --qmi-observation /path/to/mainline_qmi_capture.json
 ```
 
 ## Hardware Feasibility Matrix
