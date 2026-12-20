@@ -160,6 +160,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
         self._saved = {
             "RING": lte_decode.RING,
+            "RINGS": list(lte_decode.RINGS),
             "RFDB": lte_decode.RFDB,
             "LTE_STATE": lte_decode.LTE_STATE,
             "STATE_F": lte_decode.STATE_F,
@@ -175,6 +176,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         lte_decode._sha_cache.clear()
 
         lte_decode.RING = self.ring_dir
+        lte_decode.RINGS = [self.ring_dir]
         lte_decode.RFDB = self.rfdb
         lte_decode.LTE_STATE = self.lte_state
         lte_decode.STATE_F = self.state_f
@@ -414,12 +416,12 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 self.assertEqual(row, (dlf_name, len(full_data), expected_sha))
 
             self.assertEqual(spy_sha.call_count, 0)
-            self.assertIn(dlf_name, lte_decode._sha_cache)
+            self.assertIn(self.ring_dir + ":" + dlf_name, lte_decode._sha_cache)
 
             # Removing the file from RING must prune its cache entry on the next pass
             os.unlink(dlf_path)
             lte_decode.decode_once()
-            self.assertNotIn(dlf_name, lte_decode._sha_cache)
+            self.assertNotIn(self.ring_dir + ":" + dlf_name, lte_decode._sha_cache)
 
     def test_incremental_sha256_fallback_after_restart_and_inode_change(self):
         dlf_name = "restart.dlf"
@@ -454,7 +456,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             rec3 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-92)) * 15
             # Prime cache for current inode/offset first so mismatch is strictly due to inode change
             st_now = os.stat(dlf_path)
-            lte_decode._sha_cache[dlf_name] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
+            lte_decode._sha_cache[self.ring_dir + ":" + dlf_name] = (st_now.st_ino, st_now.st_size, hashlib.sha256(rec1 + rec2))
 
             tmp_new = dlf_path + ".new"
             with open(tmp_new, "wb") as fh:
@@ -493,7 +495,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 fh.write(chunk1)
             lte_decode.decode_once()
             self.assertEqual(spy_sha.call_count, 0)
-            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+            self.assertEqual(lte_decode._sha_cache[self.ring_dir + ":" + dlf_name][1], len(chunk1))
 
             # Cycle 2 appends chunk2 and crashes mid-file
             with open(dlf_path, "ab") as fh:
@@ -510,7 +512,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 lte_decode.decode_once()
 
             # Cached offset must remain at chunk1 length (uncorrupted)
-            self.assertEqual(lte_decode._sha_cache[dlf_name][1], len(chunk1))
+            self.assertEqual(lte_decode._sha_cache[self.ring_dir + ":" + dlf_name][1], len(chunk1))
 
             # Cycle 3 replays cleanly without calling _sha256_file
             with mock.patch(

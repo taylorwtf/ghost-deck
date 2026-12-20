@@ -148,45 +148,34 @@ class TestLoggerLockfiles(unittest.TestCase):
                     self.assertEqual(fh.read(), sentinel)
 
     def test_tmp_lockfile_symlinks_are_ignored_on_startup(self):
-        """Regression test matching the task spec canary check."""
-        canary_gnss = os.path.join(self.tmpdir, "canary_gnss.txt")
-        canary_modem = os.path.join(self.tmpdir, "canary_modem.txt")
+        """Symlinked lockfiles must be refused, never followed (canary check).
+
+        Runs via import + patched LOCK (not by launching the daemon scripts
+        directly: they enter an infinite loop and a live instance may hold
+        the real /root/deck/*.lock paths).
+        """
         sentinel = "UNTOUCHED-CANARY\n"
-        for p in (canary_gnss, canary_modem):
-            with open(p, "w", encoding="utf-8") as fh:
+        for name in ("gnss_log", "modem_log"):
+            canary = os.path.join(self.tmpdir, f"canary_{name}.txt")
+            with open(canary, "w", encoding="utf-8") as fh:
                 fh.write(sentinel)
+            lock_link = os.path.join(self.tmpdir, f"{name}_main.lock")
+            os.symlink(canary, lock_link)
+            code = (
+                f"import sys; sys.path.insert(0, {DECK_DIR!r}); "
+                f"import {name} as m; m.LOCK = {lock_link!r}; m.main()"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failed to open lockfile", res.stderr)
+            with open(canary, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), sentinel)
 
-        tmp_gnss = "/tmp/gnss_log.lock"
-        tmp_modem = "/tmp/modem_log.lock"
-        created = []
-        try:
-            for link_path, target in ((tmp_gnss, canary_gnss), (tmp_modem, canary_modem)):
-                if os.path.lexists(link_path):
-                    os.unlink(link_path)
-                os.symlink(target, link_path)
-                created.append(link_path)
-
-            env = os.environ.copy()
-            env["PYTHONPATH"] = DECK_DIR
-            for script in (
-                os.path.join(DECK_DIR, "gnss_log.py"),
-                os.path.join(DECK_DIR, "modem_log.py"),
-            ):
-                subprocess.run(
-                    [sys.executable, script],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-
-            for p in (canary_gnss, canary_modem):
-                with open(p, "r", encoding="utf-8") as fh:
-                    self.assertEqual(fh.read(), sentinel)
-        finally:
-            for link_path in created:
-                if os.path.islink(link_path):
-                    os.unlink(link_path)
 
 
 if __name__ == "__main__":

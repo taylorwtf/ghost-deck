@@ -518,7 +518,13 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                     self.assertGreaterEqual(style["outlineWidth"], 2.0)
                     self.assertEqual(style["outlineOffset"], "-2px")
                     page.keyboard.press("ArrowDown")
-                    page.wait_for_timeout(60)
+                    try:
+                        page.wait_for_function(
+                            "() => document.getElementById('pal').scrollTop > 0",
+                            timeout=2000,
+                        )
+                    except Exception:
+                        pass
                     pal_top = page.evaluate("() => document.getElementById('pal').scrollTop")
                     self.assertGreater(pal_top, 0, f"ArrowDown did not scroll #pal at {width}x{height}")
             finally:

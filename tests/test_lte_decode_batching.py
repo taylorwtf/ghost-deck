@@ -117,6 +117,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.db_path = os.path.join(self.tmp.name, "rf.db")
         self.paths = {
             "RING": self.ring_dir,
+            "RINGS": [self.ring_dir],
             "RFDB": self.db_path,
             "PHY_F": os.path.join(self.tmp.name, "phy_rssi.json"),
             "LTE_STATE": os.path.join(self.tmp.name, "lte_state.json"),
@@ -190,7 +191,10 @@ class TestLteDecodeBatching(unittest.TestCase):
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch.multiple(mod, **self.paths), \
+        patch_paths = {k: v for k, v in self.paths.items() if hasattr(mod, k)}
+        if hasattr(mod, "RINGS"):
+            patch_paths["RINGS"] = [self.ring_dir]
+        with mock.patch.multiple(mod, **patch_paths), \
              mock.patch.object(mod, "_adec", side_effect=_fake_adec), \
              mock.patch.object(mod.sqlite3, "connect", side_effect=spy_connect), \
              redirect_stdout(stdout_buf), \
@@ -420,7 +424,12 @@ class TestLteDecodeBatching(unittest.TestCase):
 
                         with open(self.paths["STATE_F"]) as sf:
                             state_after_retry = json.load(sf)
-                        self.assertEqual(state_after_retry["offsets"], sizes)
+                        _exp_offsets = (
+                            {f"{ring_dir}:{k}": v for k, v in sizes.items()}
+                            if hasattr(mod, "RINGS")
+                            else sizes
+                        )
+                        self.assertEqual(state_after_retry["offsets"], _exp_offsets)
                         self.assertEqual(state_after_retry["sha"], sizes)
                         summary = json.loads(out.strip())
                         self.assertEqual(
@@ -440,7 +449,7 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st1 = json.load(sf)
-        self.assertEqual(st1["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st1["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1))
 
         # Append chunk2 and fail commit on Pass 2
         chunk2 = _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-77))
@@ -450,14 +459,14 @@ class TestLteDecodeBatching(unittest.TestCase):
         self.assertIn("db_err", err)
         with open(self.paths["STATE_F"]) as sf:
             st2 = json.load(sf)
-        self.assertEqual(st2["offsets"]["0001.dlf"], len(chunk1))
+        self.assertEqual(st2["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1))
 
         # Pass 3 succeeds and writes only chunk2 without duplicating chunk1
         _, _, _, err = self._run_decode_with_spy(lte_decode, fail_on_commit=False)
         self.assertEqual(err, "")
         with open(self.paths["STATE_F"]) as sf:
             st3 = json.load(sf)
-        self.assertEqual(st3["offsets"]["0001.dlf"], len(chunk1) + len(chunk2))
+        self.assertEqual(st3["offsets"][f"{self.ring_dir}:0001.dlf"], len(chunk1) + len(chunk2))
         self.assertEqual(st3["sha"]["0001.dlf"], len(chunk1) + len(chunk2))
 
         conn = sqlite3.connect(self.db_path)
@@ -484,7 +493,7 @@ class TestLteDecodeBatching(unittest.TestCase):
 
         with open(self.paths["STATE_F"]) as sf:
             state = json.load(sf)
-        self.assertEqual(state["offsets"]["ignored.dlf"], len(ignored_pkt))
+        self.assertEqual(state["offsets"][f"{self.ring_dir}:ignored.dlf"], len(ignored_pkt))
         self.assertEqual(state.get("sha", {}), {})
 
 

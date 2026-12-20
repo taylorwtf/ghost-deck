@@ -372,7 +372,8 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = [(ring, path) for ring in RINGS for path in sorted(os.listdir(ring))]
+        ring_files = [(ring, path) for ring in RINGS if os.path.isdir(ring)
+                     for path in sorted(os.listdir(ring))]
         ring_set = {ring + ":" + path for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:

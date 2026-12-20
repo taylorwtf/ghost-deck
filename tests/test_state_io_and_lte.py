@@ -212,6 +212,7 @@ class TestStateIoAndLte(unittest.TestCase):
         os.makedirs(ring_dir, exist_ok=True)
         orig_attrs = {
             "RING": lte_decode.RING,
+            "RINGS": list(lte_decode.RINGS),
             "RFDB": lte_decode.RFDB,
             "LTE_STATE": lte_decode.LTE_STATE,
             "STATE_F": lte_decode.STATE_F,
@@ -222,6 +223,7 @@ class TestStateIoAndLte(unittest.TestCase):
         }
         try:
             lte_decode.RING = ring_dir
+            lte_decode.RINGS = [ring_dir]
             lte_decode.RFDB = os.path.join(self.tmpdir, "rf.db")
             lte_decode.LTE_STATE = os.path.join(self.tmpdir, "lte_state.json")
             lte_decode.STATE_F = os.path.join(self.tmpdir, "decode_state.json")

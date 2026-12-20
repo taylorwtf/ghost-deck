@@ -348,6 +348,7 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                         pstat: document.querySelector('#pTiles .pstat'),
                         occ: document.querySelector('#occ .ob')
                     };
+                    window.render();  // warmup: JIT + first-render costs
                     var jsTimes = [];
                     for (var k = 0; k < 10; k++) {
                         var t0 = performance.now();
@@ -356,6 +357,7 @@ class TestHudKeyedReconciliation(unittest.TestCase):
                     }
                     tally(mo.takeRecords());
 
+                    window.render();  // warmup
                     var layoutTimes = [];
                     for (var k2 = 0; k2 < 10; k2++) {
                         var t1 = performance.now();
@@ -368,13 +370,17 @@ class TestHudKeyedReconciliation(unittest.TestCase):
 
                     var connected = {};
                     for (var rk in refs) connected[rk] = !!(refs[rk] && refs[rk].isConnected);
-                    var mean = function(arr){var s=0;for(var i=0;i<arr.length;i++)s+=arr[i];return s/arr.length;};
+                    var median = function(arr){
+                        var a = arr.slice().sort(function(x, y){return x - y;});
+                        var m = a.length >> 1;
+                        return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+                    };
                     return {
                         removed: removed,
                         added: added,
                         svgRemoved: svgRemoved,
-                        jsMeanMs: +mean(jsTimes).toFixed(2),
-                        layoutMeanMs: +mean(layoutTimes).toFixed(2),
+                        jsMeanMs: +median(jsTimes).toFixed(2),
+                        layoutMeanMs: +median(layoutTimes).toFixed(2),
                         connected: connected
                     };
                 }"""

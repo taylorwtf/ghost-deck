@@ -350,7 +350,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         # Initially missing files
         fp0 = deck_server.field_prov()
         self.assertEqual((fp0["fix_n"], fp0["nofix_n"], fp0["streak"], fp0["last_fix_ts"]), (0, 0, 0, None))
-        self.assertEqual(fp0["alerts_n"], -1)
+        self.assertEqual(fp0["alerts_n"], 0)
         self.assertEqual(deck_server.actlog_recent(), [])
 
         # Write initial rows
@@ -498,7 +498,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
             pass
         self.assertEqual(deck_server.alerts_count(), 0)
         os.unlink(self.alerts_path)
-        self.assertEqual(deck_server.alerts_count(), -1)
+        self.assertEqual(deck_server.alerts_count(), 0)
 
     def test_daemon_scan_is_cached_in_estate(self):
         deck_server.DAEMON_SCAN_TTL = 60.0

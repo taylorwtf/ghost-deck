@@ -385,8 +385,12 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "boot", "stage2-service.sh"), "r", encoding="utf-8") as fh:
             stage2 = fh.read()
 
-        self.assertIn("/root/deck/deck_supervisor.py", boot_99)
-        self.assertNotIn("deck_watchdog.sh", boot_99)
+        # Single entry point: the boot hook launches deck_watchdog.sh, which
+        # launches deck_supervisor.py. The hook must never launch the
+        # supervisor directly (that was the dual-launch bug).
+        self.assertIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
+        self.assertNotIn("setsid /usr/bin/python3", boot_99)
+        self.assertNotIn("setsid python3", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
 
 
