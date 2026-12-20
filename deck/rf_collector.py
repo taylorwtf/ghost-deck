@@ -44,6 +44,59 @@ LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
 
 def log(*a): print("[collector]", *a, flush=True)
 
+def _table_has_key_pk(conn, table):
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    pk_cols = [r[1] for r in rows if r[5] > 0]
+    return pk_cols == ["key"]
+
+
+def _table_has_unique_key_index(conn, table):
+    for row in conn.execute(f"PRAGMA index_list({table})").fetchall():
+        # (seq, name, unique, origin, partial)
+        if row[2] != 1 or row[4] != 0:
+            continue
+        idx_name = row[1].replace('"', '""')
+        cols = [r[2] for r in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()]
+        if cols == ["key"]:
+            return True
+    return False
+
+
+def _migrate_watch_and_notes_uniqueness(conn):
+    need_watch = not _table_has_key_pk(conn, "watch") and not _table_has_unique_key_index(conn, "watch")
+    need_notes = not _table_has_key_pk(conn, "notes") and not _table_has_unique_key_index(conn, "notes")
+    if not (need_watch or need_notes):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if need_watch:
+            conn.execute("""
+            DELETE FROM watch
+            WHERE EXISTS (
+                SELECT 1 FROM watch AS w2
+                WHERE w2.key IS watch.key
+                  AND (
+                      (w2.ts IS NOT NULL AND watch.ts IS NULL)
+                      OR (w2.ts > watch.ts)
+                      OR (w2.ts IS watch.ts AND w2.rowid > watch.rowid)
+                  )
+            )
+            """)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_watch_key_unique ON watch(key)")
+        if need_notes:
+            conn.execute("""
+            DELETE FROM notes
+            WHERE rowid NOT IN (
+                SELECT MAX(rowid) FROM notes GROUP BY key
+            )
+            """)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notes_key_unique ON notes(key)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
@@ -53,14 +106,15 @@ def db_init():
     CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL);
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT);
+    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
+    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     """)
+    _migrate_watch_and_notes_uniqueness(c)
     c.commit()
     return c
 
