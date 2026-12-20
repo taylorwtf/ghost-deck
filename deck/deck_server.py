@@ -20,6 +20,7 @@ READF_ALLOWED_FILENAMES = (
     "decoded_cells.json",
     "decode_state.json",
     "watchdog_state.json",
+    "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
@@ -1626,6 +1627,94 @@ def s2_db():
 def wr_db():
     return sqlite3.connect(RFDB)
 
+
+HISTS_KEY_LIMIT = 60
+HISTS_FULL_RES_MINS = 40
+HISTS_MAX_BUCKETS = 288
+HISTS_MAX_BUCKET_S = 300
+
+_HISTS_FULL_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT r.key, r.ts, r.v
+FROM top_keys tk
+JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+ORDER BY r.key, r.ts
+"""
+
+_HISTS_BUCKETED_SQL = """
+WITH bucketed AS (
+    SELECT
+        key,
+        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(ts) AS ts,
+        ROUND(AVG(v), 1) AS v,
+        MAX(ts) AS max_ts
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY bkt, +key
+)
+SELECT key, ts, v
+FROM bucketed
+WHERE key IN (
+    SELECT key
+    FROM bucketed
+    GROUP BY key
+    ORDER BY MAX(max_ts) DESC
+    LIMIT ?
+)
+ORDER BY key, bkt
+"""
+
+
+def _hists_bucket_params(mins):
+    """Return (bucket_s, max_buckets) for a clamped history window in minutes."""
+    if mins <= HISTS_FULL_RES_MINS:
+        return 0, 0
+    window_s = mins * 60
+    bucket_s = min(HISTS_MAX_BUCKET_S, max(60, int(math.ceil(window_s / float(HISTS_MAX_BUCKETS)))))
+    max_buckets = min(HISTS_MAX_BUCKETS, max(1, int(math.ceil(window_s / float(bucket_s)))))
+    return bucket_s, max_buckets
+
+
+def _hists_query_spec(mins, t0):
+    """Return (sql, params) for a single indexed /api/hists query."""
+    bucket_s, max_buckets = _hists_bucket_params(mins)
+    if bucket_s <= 0:
+        return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
+    return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
+
+
+def query_hists(conn, mins=40, now=None):
+    """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
+    mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
+    t0 = (time.time() if now is None else float(now)) - mins * 60
+    sql, params = _hists_query_spec(mins, t0)
+    out = {}
+    seen_raw = {}
+    merged = set()
+    for k, ts, v in conn.execute(sql, params):
+        if k is None:
+            continue
+        k_norm = normalize_contact_key(k)
+        pts = out.get(k_norm)
+        if pts is None:
+            out[k_norm] = [[round(ts), v]]
+            seen_raw[k_norm] = k
+        else:
+            if seen_raw[k_norm] != k:
+                merged.add(k_norm)
+            pts.append([round(ts), v])
+    for k_norm in merged:
+        out[k_norm].sort(key=lambda pt: pt[0])
+    return out
+
 def wifi_rows(n=24, conn=None):
     own = conn is None
     c = conn
@@ -3126,33 +3215,9 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        t0 = time.time() - mins * 60
-        out = {}
         with contextlib.closing(s2_db()) as c:
-            grouped = {}
-            for raw_k, max_ts in c.execute("SELECT key, MAX(ts) FROM rssi_hist GROUP BY key"):
-                if raw_k is None:
-                    continue
-                k_norm = normalize_contact_key(raw_k)
-                entry = grouped.get(k_norm)
-                if entry is None:
-                    grouped[k_norm] = [max_ts, [raw_k]]
-                else:
-                    if max_ts is not None and (entry[0] is None or max_ts > entry[0]):
-                        entry[0] = max_ts
-                    entry[1].append(raw_k)
-            top = sorted(
-                grouped.items(),
-                key=lambda item: (item[1][0] is not None, item[1][0] if item[1][0] is not None else float("-inf")),
-                reverse=True,
-            )[:60]
-            for k_norm, (_, raw_keys) in top:
-                placeholders = ",".join("?" for _ in raw_keys)
-                out[k_norm] = [[round(ts), v] for ts, v in c.execute(
-                    f"SELECT ts,v FROM rssi_hist WHERE key IN ({placeholders}) AND ts>=? ORDER BY ts",
-                    tuple(raw_keys) + (t0,),
-                )]
-        self._send(200, json.dumps(out))
+            out = query_hists(c, mins)
+        self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
