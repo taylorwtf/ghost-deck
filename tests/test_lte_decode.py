@@ -750,6 +750,74 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         self.assertGreaterEqual(dispatched_ts[-1], dispatched_ts[-2])
         self.assertLess(dispatched_ts[-1] - dispatched_ts[-2], 1e-6)
 
+    def test_vendored_dlf_reader_uses_utc_epoch_and_bounds_under_non_utc_tz(self):
+        import importlib
+        import io
+        import time
+        from datetime import datetime, timezone
+
+        if not hasattr(time, "tzset"):
+            self.skipTest("time.tzset() is not available on this platform")
+
+        qcsuper_src = os.path.join(DECK_DIR, "lte", "qcsuper", "src")
+        if qcsuper_src not in sys.path:
+            sys.path.insert(0, qcsuper_src)
+
+        def _utc_to_qc_time(unix_ts, mantissa=0):
+            ticks = int(round((unix_ts - lte_decode.QC_EPOCH) * 50))
+            return (ticks << 20) | mantissa
+
+        ts_min = datetime(2010, 1, 1, tzinfo=timezone.utc).timestamp()
+        ts_max = datetime(2050, 1, 1, tzinfo=timezone.utc).timestamp()
+
+        q_below_min = _utc_to_qc_time(ts_min - 1)
+        q_at_min = _utc_to_qc_time(ts_min)
+        q_mid = _utc_to_qc_time(1700000000, mantissa=0x80000)
+        q_at_max = _utc_to_qc_time(ts_max)
+        q_above_max = _utc_to_qc_time(ts_max + 1)
+        q_below_min_after = _utc_to_qc_time(ts_min - 1)
+
+        qs = [q_below_min, q_at_min, q_mid, q_at_max, q_above_max, q_below_min_after]
+        stream = b"".join(_pack_dlf_record(0xB112, b"\x00" * 4, qc_time=q) for q in qs)
+
+        orig_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "EST5EDT"
+            time.tzset()
+
+            import qcsuper.inputs.dlf_read as dlf_read
+            dlf_read = importlib.reload(dlf_read)
+
+            self.assertEqual(dlf_read.TIMESTAMP_OFFSET, float(lte_decode.QC_EPOCH))
+            self.assertEqual(dlf_read.TIMESTAMP_MIN, ts_min)
+            self.assertEqual(dlf_read.TIMESTAMP_MAX, ts_max)
+
+            reader = dlf_read.DlfReader(io.BytesIO(stream))
+            dispatched_ts = []
+            reader.dispatch_diag_log = lambda lt, data, hdr, ts: dispatched_ts.append(ts)
+            with self.assertRaises(SystemExit) as cm:
+                reader.read_loop()
+            self.assertEqual(cm.exception.code, 0)
+        finally:
+            if orig_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = orig_tz
+            time.tzset()
+
+        self.assertEqual(len(dispatched_ts), len(qs))
+        # Out-of-bounds below TIMESTAMP_MIN before any valid packet keeps initial 0
+        self.assertEqual(dispatched_ts[0], 0)
+        # In-bounds packets (including exact UTC boundaries) match lte_decode.qc_ts exactly
+        self.assertAlmostEqual(dispatched_ts[1], lte_decode.qc_ts(q_at_min), delta=1e-6)
+        self.assertEqual(dispatched_ts[1], ts_min)
+        self.assertAlmostEqual(dispatched_ts[2], lte_decode.qc_ts(q_mid), delta=1e-6)
+        self.assertAlmostEqual(dispatched_ts[3], lte_decode.qc_ts(q_at_max), delta=1e-6)
+        self.assertEqual(dispatched_ts[3], ts_max)
+        # Out-of-bounds packets above TIMESTAMP_MAX or below TIMESTAMP_MIN retain previous timestamp
+        self.assertEqual(dispatched_ts[4], ts_max)
+        self.assertEqual(dispatched_ts[5], ts_max)
+
     def test_sib1_facts_and_dl_sch_facts_unwrap_pycrate_choice_tuples(self):
         sib1_msg = {
             "message": (
