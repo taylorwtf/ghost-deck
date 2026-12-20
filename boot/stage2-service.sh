@@ -16,8 +16,17 @@ LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 KMSG="${KMSG:-/dev/kmsg}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
 DECK_BOOT_LIB="${DECK_BOOT_LIB:-/data/adb/service.d/99-deck.sh}"
-WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-/data/misc/wifi/sockets}"
+WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
+WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
+if [ -z "${WIFI_SOCKETS_SRC:-}" ]; then
+  if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
+    WIFI_SOCKETS_SRC="$WIFI_SOCKETS_VENDOR_SRC"
+  else
+    WIFI_SOCKETS_SRC="$WIFI_SOCKETS_LEGACY_SRC"
+  fi
+fi
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-$CH/data/misc/wifi/sockets}"
+WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-$CH/data/vendor/wifi/wpa/sockets}"
 STAGE2_WAIT_MAX_ATTEMPTS="${STAGE2_WAIT_MAX_ATTEMPTS:-90}"
 case "$STAGE2_WAIT_MAX_ATTEMPTS" in
   ''|*[!0-9]*) STAGE2_WAIT_MAX_ATTEMPTS=90 ;;
@@ -426,6 +435,11 @@ stage2_main() {
     fi
   fi
 
+  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_SRC" ]; then
+    _s2_ch_trusted=0
+    TRUST_ERR="wifi sockets source $WIFI_SOCKETS_SRC is a symlink"
+  fi
+
   if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
     _s2_ch_trusted=0
     TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
@@ -476,6 +490,47 @@ stage2_main() {
           fi
           if [ "$_s2_mounted" -eq 0 ]; then
             stage2_log "[STAGE2] WARN: wifi sockets bind mount exited 0 but $WIFI_SOCKETS_DST not found in $_s2_mounts"
+          fi
+        fi
+      fi
+    fi
+
+    # Optionally mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists
+    if [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
+      stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+    elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$WIFI_SOCKETS_VENDOR_DST" != "$WIFI_SOCKETS_DST" ]; then
+      if [ -L "$WIFI_SOCKETS_VENDOR_DST" ]; then
+        stage2_log "[STAGE2] WARN: REFUSED vendor wifi sockets mirror: target $WIFI_SOCKETS_VENDOR_DST is a symlink"
+      else
+        _s2_vmkdir_err=$(mkdir -p "$WIFI_SOCKETS_VENDOR_DST" 2>&1)
+        _s2_vmkdir_rc=$?
+        if [ "$_s2_vmkdir_rc" -ne 0 ]; then
+          _s2_vmkdir_err=$(printf '%s' "$_s2_vmkdir_err" | tr '\r\n' '  ')
+          stage2_log "[STAGE2] WARN: failed to create $WIFI_SOCKETS_VENDOR_DST (rc=$_s2_vmkdir_rc: ${_s2_vmkdir_err:-no stderr})"
+        elif [ "$_s2_lib_loaded" -eq 1 ]; then
+          if ! mount_with_retry "$WIFI_SOCKETS_VENDOR_DST" optional -o bind "$WIFI_SOCKETS_VENDOR_SRC" "$WIFI_SOCKETS_VENDOR_DST"; then
+            stage2_log "[STAGE2] WARN: vendor wifi sockets mirror mount degraded: ${MOUNT_ERR:-unknown error}"
+          fi
+        else
+          _s2_mounts="${PROC_MOUNTS:-/proc/mounts}"
+          _s2_vmounted=0
+          if [ -r "$_s2_mounts" ]; then
+            _s2_mnt=""
+            while IFS=' 	' read -r _s2_src _s2_mnt _s2_rest || [ -n "${_s2_mnt:-}" ]; do
+              if [ "${_s2_mnt:-}" = "$WIFI_SOCKETS_VENDOR_DST" ]; then
+                _s2_vmounted=1
+                break
+              fi
+              _s2_mnt=""
+            done < "$_s2_mounts"
+          fi
+          if [ "$_s2_vmounted" -eq 0 ]; then
+            _s2_verr=$(mount -o bind "$WIFI_SOCKETS_VENDOR_SRC" "$WIFI_SOCKETS_VENDOR_DST" 2>&1)
+            _s2_vrc=$?
+            if [ "$_s2_vrc" -ne 0 ]; then
+              _s2_verr=$(printf '%s' "$_s2_verr" | tr '\r\n' '  ')
+              stage2_log "[STAGE2] WARN: vendor wifi sockets mirror mount failed (rc=$_s2_vrc: ${_s2_verr:-no stderr})"
+            fi
           fi
         fi
       fi

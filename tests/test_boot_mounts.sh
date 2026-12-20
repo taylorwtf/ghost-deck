@@ -1212,5 +1212,220 @@ assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "dec
 chmod 700 "$WW_LOG_DIR"
 teardown_case
 
+# ==============================================================================
+# 13. Vendor-first Wi-Fi socket selection, legacy fallback, and symlink checks
+# ==============================================================================
+
+# 13a. boot/99-deck.sh prefers vendor sockets dir when present and mirrors vendor path
+setup_case "deck_vendor_wifi_first"
+VENDOR_SRC="$CASE_DIR/host_vendor_sockets"
+LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+mkdir -p "$VENDOR_SRC" "$LEGACY_SRC"
+WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC"
+WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() succeeds when vendor sockets dir is present"
+else
+  fail "99-deck.sh prep() succeeds when vendor sockets dir is present" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "99-deck.sh binds vendor sockets into canonical /data/misc/wifi/sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "99-deck.sh mirrors vendor sockets into /data/vendor/wifi/wpa/sockets" "-o bind $VENDOR_SRC $CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "99-deck.sh does not bind legacy sockets when vendor dir exists" "$LEGACY_SRC" "$MOUNT_LOG_CONTENT"
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
+# 13b. boot/99-deck.sh falls back to legacy sockets dir when vendor dir is absent
+setup_case "deck_legacy_wifi_fallback"
+VENDOR_SRC="$CASE_DIR/missing_vendor_sockets"
+LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+mkdir -p "$LEGACY_SRC"
+WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC"
+WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() succeeds when falling back to legacy sockets dir"
+else
+  fail "99-deck.sh prep() succeeds when falling back to legacy sockets dir" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "99-deck.sh binds legacy sockets into canonical target when vendor absent" "-o bind $LEGACY_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "99-deck.sh skips vendor mirror when vendor dir absent" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
+# 13c. boot/99-deck.sh stays healthy when neither vendor nor legacy dir exists
+setup_case "deck_neither_wifi_dir_exists"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/no_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/no_legacy"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/data/misc/wifi/sockets" ]; then
+  printf 'ENOENT: no wifi sockets dir\n' >&2
+  exit 2
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() stays healthy when neither vendor nor legacy dir exists"
+else
+  fail "99-deck.sh prep() stays healthy when neither vendor nor legacy dir exists" "returned non-zero: $MOUNT_ERR"
+fi
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
+# 13d. boot/stage2-service.sh prefers vendor sockets dir, mirrors vendor path, falls back to legacy, and rejects symlinks
+setup_case "stage2_vendor_wifi_first"
+VENDOR_SRC="$CASE_DIR/host_vendor_sockets"
+LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+mkdir -p "$VENDOR_SRC" "$LEGACY_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+  WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh vendor-first exits 0" "0" "$S2_RC"
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "stage2-service.sh binds vendor src to canonical /data/misc/wifi/sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "stage2-service.sh mirrors vendor src to /data/vendor/wifi/wpa/sockets" "-o bind $VENDOR_SRC $CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "stage2-service.sh ignores legacy src when vendor dir exists" "$LEGACY_SRC" "$MOUNT_LOG_CONTENT"
+teardown_case
+
+setup_case "stage2_legacy_wifi_fallback"
+VENDOR_SRC="$CASE_DIR/missing_vendor_sockets"
+LEGACY_SRC="$CASE_DIR/host_legacy_sockets"
+mkdir -p "$LEGACY_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+  WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh legacy fallback exits 0" "0" "$S2_RC"
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "stage2-service.sh binds legacy src when vendor dir absent" "-o bind $LEGACY_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "stage2-service.sh skips vendor mirror when vendor dir absent" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+teardown_case
+
+setup_case "stage2_rejects_symlink_wifi_src_and_dst"
+REAL_SRC="$CASE_DIR/real_wifi_src"
+SYM_SRC="$CASE_DIR/sym_wifi_src"
+mkdir -p "$REAL_SRC"
+ln -s "$REAL_SRC" "$SYM_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="$SYM_SRC" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_SRC" "1" "$S2_RC"
+assert_contains "stage2-service.sh logs symlink source refusal" "is a symlink" "$S2_OUT"
+assert_eq "stage2-service.sh invokes mount 0 times for symlink source" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+
+mkdir -p "$CH/data/misc/wifi"
+ln -s "$REAL_SRC" "$CH/data/misc/wifi/sockets"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="$REAL_SRC" \
+  WIFI_SOCKETS_DST="$CH/data/misc/wifi/sockets" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
+assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
+assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

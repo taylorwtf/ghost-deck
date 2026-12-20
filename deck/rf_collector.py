@@ -107,15 +107,39 @@ def wpa(cmd):
         try: os.unlink(tmp)
         except OSError: pass
 
-def dumpsys_bss():
-    # fallback when wpa_ctrl is unreachable: parse the framework scan table
+_LAST_DUMPSYS_DISCONNECTED = False
+
+
+def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
+    """Validate Wi-Fi BSS attributes before inserting into rf.db (ZERO-MOCK)."""
+    if not isinstance(bssid, str):
+        return False
+    bssid_clean = bssid.strip().lower()
+    if not bssid_clean or ":" not in bssid_clean or bssid_clean == "00:00:00:00:00:00":
+        return False
     try:
-        out = subprocess.run(
-            ["/system/bin/sh", "-c", "dumpsys wifi"],
-            capture_output=True, timeout=15).stdout.decode("utf8", "replace")
-    except Exception:
-        return []
+        rssi_val = int(rssi)
+        mhz_val = int(mhz)
+    except (TypeError, ValueError):
+        return False
+    if rssi_val < -120 or rssi_val > -1:
+        return False
+    if not ((2412 <= mhz_val <= 2484) or (5160 <= mhz_val <= 5900)):
+        return False
+    if ssid is not None:
+        ssid_clean = str(ssid).strip().strip('"').strip().lower()
+        if ssid_clean == "<unknown ssid>":
+            return False
+    if supplicant_state is not None:
+        if str(supplicant_state).strip().upper() != "COMPLETED":
+            return False
+    return True
+
+
+def parse_dumpsys_wifi(out):
+    """Parse dumpsys wifi output into (valid_rows, disconnected_observed)."""
     rows = []
+    disconnected = False
     started = False
     for ln in out.splitlines():
         if ln.strip().startswith("BSSID"):
@@ -133,11 +157,43 @@ def dumpsys_bss():
         except ValueError:
             continue
         ssid = " ".join(p[4:-1]) if len(p) > 5 else "<hidden>"
-        rows.append((p[0], mhz, rssi, ssid))
+        if is_valid_wifi_row(p[0], mhz, rssi, ssid=ssid):
+            rows.append((p[0], mhz, rssi, ssid))
     if not rows:
-        m = re.search(r"mWifiInfo SSID:\s*([^,]+),\s*BSSID:\s*([0-9a-fA-F:]{17}),.*?RSSI:\s*(-?\d+).*?Frequency:\s*(\d+)MHz", out)
-        if m:
-            rows.append((m.group(2), int(m.group(4)), int(m.group(3)), m.group(1)))
+        for ln in out.splitlines():
+            if "mWifiInfo " not in ln:
+                continue
+            m_ssid = re.search(r"SSID:\s*([^,]+)", ln)
+            m_bssid = re.search(r"BSSID:\s*([0-9a-fA-F:]{17})", ln)
+            m_state = re.search(r"Supplicant state:\s*([^,]+)", ln)
+            m_rssi = re.search(r"RSSI:\s*(-?\d+)", ln)
+            m_freq = re.search(r"Frequency:\s*(-?\d+)MHz", ln)
+            sup_state = m_state.group(1).strip().upper() if m_state else ""
+            if m_ssid and m_bssid and m_rssi and m_freq:
+                ssid = m_ssid.group(1).strip()
+                bssid = m_bssid.group(1).strip()
+                rssi = int(m_rssi.group(1))
+                mhz = int(m_freq.group(1))
+                if is_valid_wifi_row(bssid, mhz, rssi, ssid=ssid, supplicant_state=sup_state):
+                    rows.append((bssid, mhz, rssi, ssid))
+                    disconnected = False
+                    break
+            disconnected = True
+    return rows, disconnected
+
+
+def dumpsys_bss():
+    # fallback when wpa_ctrl is unreachable: parse the framework scan table
+    global _LAST_DUMPSYS_DISCONNECTED
+    _LAST_DUMPSYS_DISCONNECTED = False
+    try:
+        out = subprocess.run(
+            ["/system/bin/sh", "-c", "dumpsys wifi"],
+            capture_output=True, timeout=15).stdout.decode("utf8", "replace")
+    except Exception:
+        return []
+    rows, disconnected = parse_dumpsys_wifi(out)
+    _LAST_DUMPSYS_DISCONNECTED = disconnected
     return rows
 
 HIST_T = {}
@@ -216,13 +272,23 @@ def wifiscan_poll(db, oui, st):
     return False
 
 def wifi_poll(db, oui, st):
+    global _LAST_DUMPSYS_DISCONNECTED
     if wifiscan_poll(db, oui, st):
         return
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
-        rows = dumpsys_bss()
+        _LAST_DUMPSYS_DISCONNECTED = False
+        raw_rows = dumpsys_bss()
+        rows = [
+            (bssid, mhz, lvl, ssid)
+            for bssid, mhz, lvl, ssid in raw_rows
+            if is_valid_wifi_row(bssid, mhz, lvl, ssid=ssid)
+        ]
         if not rows:
-            st["wifi"] = "STANDBY_CTRL_" + r[:20]
+            if _LAST_DUMPSYS_DISCONNECTED or raw_rows:
+                st["wifi"] = "STANDBY_DISCONNECTED"
+            else:
+                st["wifi"] = "STANDBY_CTRL_" + r[:20]
             return
         now = time.time()
         n = 0

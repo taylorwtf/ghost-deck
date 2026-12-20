@@ -40,7 +40,7 @@ import socket
 import stat
 import sys
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
     from deck.lab.runtime import (
@@ -49,6 +49,12 @@ try:
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
+    )
+    from deck.lab.wifi_sockets import (
+        DEFAULT_VENDOR_WPA_SOCK,
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        is_unix_socket,
+        resolve_wpa_socket,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
@@ -61,9 +67,16 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
     )
+    from wifi_sockets import (  # type: ignore
+        DEFAULT_VENDOR_WPA_SOCK,
+        DEFAULT_WPA_SOCK_CANDIDATES,
+        is_unix_socket,
+        resolve_wpa_socket,
+    )
 
 LAB_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_SOCK = "/data/misc/wifi/sockets/wlan0"
+DEFAULT_SOCK = DEFAULT_VENDOR_WPA_SOCK
+DEFAULT_SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DEFAULT_PROC_WIRELESS = "/proc/net/wireless"
 DEFAULT_IFACE = "wlan0"
 DEFAULT_STATE_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_state.json"))
@@ -90,19 +103,17 @@ MIN_VALID_RSSI_DBM = -120.0
 MAX_VALID_RSSI_DBM = -1.0
 
 
-def verify_socks_available(sock_path: str = DEFAULT_SOCK) -> bool:
+def verify_socks_available(
+    sock_path: Optional[str] = None,
+    candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
+) -> bool:
     """Read-only check that the wpa_supplicant control socket exists as a Unix socket.
 
-    Never creates directories or invokes mount(). Inside the Ubuntu chroot,
-    /data/misc/wifi/sockets must be bind-mounted by the host boot script
-    (boot/99-deck.sh). Note: deck/rf_collector.py:L12-L21 shares the legacy
-    ensure_socks_mount() pattern and is left untouched for post-soak graduation.
+    Never creates directories or invokes mount(). When sock_path is omitted,
+    probes /data/vendor/wifi/wpa/sockets/wlan0 first and
+    /data/misc/wifi/sockets/wlan0 second via stat.S_ISSOCK.
     """
-    try:
-        st = os.stat(sock_path)
-        return stat.S_ISSOCK(st.st_mode)
-    except OSError:
-        return False
+    return resolve_wpa_socket(sock_path, candidates=candidates, verifier=is_unix_socket) is not None
 
 
 def is_valid_rssi(value: Optional[float]) -> bool:
@@ -299,21 +310,34 @@ class WpaSignalClient:
 
     def __init__(
         self,
-        sock_path: str = DEFAULT_SOCK,
+        sock_path: Optional[str] = None,
         timeout_s: float = 0.5,
-        sock_verifier: Callable[[str], bool] = verify_socks_available,
+        sock_verifier: Callable[[str], bool] = is_unix_socket,
         client_dir: Optional[str] = None,
+        sock_candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
     ) -> None:
         self.sock_path = sock_path
         self.timeout_s = timeout_s
         self._sock_verifier = sock_verifier
         self._client_dir = client_dir
+        self._sock_candidates = tuple(sock_candidates)
+        self.resolved_sock_path: Optional[str] = None
+        self._connected_sock_path: Optional[str] = None
         self._sock: Optional[socket.socket] = None
         self._client_path: Optional[str] = None
         self._seq = 0
 
-    def _resolve_client_path(self) -> str:
-        base_dir = self._client_dir or os.path.dirname(self.sock_path) or "/tmp"
+    def _resolve_active_sock(self) -> Optional[str]:
+        resolved = resolve_wpa_socket(
+            self.sock_path,
+            candidates=self._sock_candidates,
+            verifier=self._sock_verifier,
+        )
+        self.resolved_sock_path = resolved
+        return resolved
+
+    def _resolve_client_path(self, target_sock: str) -> str:
+        base_dir = self._client_dir or os.path.dirname(target_sock) or "/tmp"
         self._seq += 1
         return os.path.join(base_dir, f"wpc_mlab_{os.getpid()}_{self._seq}")
 
@@ -324,6 +348,7 @@ class WpaSignalClient:
             except OSError:
                 pass
             self._sock = None
+        self._connected_sock_path = None
         if self._client_path is not None:
             try:
                 os.unlink(self._client_path)
@@ -331,12 +356,13 @@ class WpaSignalClient:
                 pass
             self._client_path = None
 
-    def _connect(self) -> None:
+    def _connect(self, target_sock: Optional[str] = None) -> None:
         self.close()
-        if not self._sock_verifier(self.sock_path):
-            raise FileNotFoundError(self.sock_path)
+        resolved = target_sock if target_sock is not None else self._resolve_active_sock()
+        if not resolved or not self._sock_verifier(resolved):
+            raise FileNotFoundError(self.sock_path or self._sock_candidates[0])
         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        client_path = self._resolve_client_path()
+        client_path = self._resolve_client_path(resolved)
         try:
             try:
                 os.unlink(client_path)
@@ -347,10 +373,11 @@ class WpaSignalClient:
                 os.chmod(client_path, 0o666)
             except OSError:
                 pass
-            s.connect(self.sock_path)
+            s.connect(resolved)
             s.settimeout(self.timeout_s)
             self._sock = s
             self._client_path = client_path
+            self._connected_sock_path = resolved
         except Exception:
             s.close()
             try:
@@ -361,15 +388,19 @@ class WpaSignalClient:
 
     def _send_command(self, cmd: bytes, bufsize: int = 4096) -> Tuple[Optional[str], Optional[str]]:
         """Send a command over the persistent control socket with one reconnect attempt."""
-        if not self._sock_verifier(self.sock_path):
+        target_sock = self._resolve_active_sock()
+        if target_sock is None:
             self.close()
             return None, "WPA_SOCKET_MOUNT_MISSING"
+
+        if self._sock is not None and self._connected_sock_path != target_sock:
+            self.close()
 
         last_err: Optional[str] = None
         for _attempt in range(2):
             try:
                 if self._sock is None:
-                    self._connect()
+                    self._connect(target_sock)
                 assert self._sock is not None
                 self._sock.sendall(cmd)
                 data = self._sock.recv(bufsize)
@@ -383,10 +414,10 @@ class WpaSignalClient:
                 return None, "WPA_SOCKET_MOUNT_MISSING"
             except socket.timeout:
                 self.close()
-                last_err = "WPA_TIMEOUT"
+                last_err = "WPA_CTRL_UNRESPONSIVE"
             except OSError:
                 self.close()
-                if not self._sock_verifier(self.sock_path):
+                if self._resolve_active_sock() is None:
                     return None, "WPA_SOCKET_MOUNT_MISSING"
                 last_err = "WPA_SOCKET_UNAVAILABLE"
         return None, last_err or "WPA_SOCKET_UNAVAILABLE"
@@ -480,8 +511,8 @@ class RssiSampler:
         self._last_scan_mono = now
         # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         _ok, scan_err = self.wpa_client.trigger_scan()
-        if scan_err == "WPA_SOCKET_MOUNT_MISSING":
-            return None, "WPA_SOCKET_MOUNT_MISSING"
+        if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            return None, scan_err
 
         rows, res_err = self.wpa_client.query_scan_results()
         if res_err is not None or rows is None:
@@ -501,15 +532,20 @@ class RssiSampler:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
                 reading["sensing_mode"] = "associated"
+                has_bssid = bool(reading.get("bssid"))
+                reading["roam_guard_active"] = has_bssid
+                reading["degraded_reason"] = None if has_bssid else "WPA_STATUS_BSSID_MISSING"
                 return reading, None
 
         proc_reading, proc_reason = read_proc_wireless(self.proc_wireless_path, self.iface)
         if proc_reading is not None:
             proc_reading["sensing_mode"] = "associated"
+            proc_reading["roam_guard_active"] = False
+            proc_reading["degraded_reason"] = wpa_reason or "PROC_WIRELESS_FALLBACK"
             return proc_reading, None
 
-        if wpa_reason == "WPA_SOCKET_MOUNT_MISSING":
-            return None, "WPA_SOCKET_MOUNT_MISSING"
+        if wpa_reason in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+            return None, wpa_reason
 
         if wpa_reason == "WIFI_DISCONNECTED" or proc_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
@@ -819,6 +855,8 @@ class MotionDetector:
                 "sensing_mode": self._sensing_mode,
                 "bssid": None,
                 "roam_count": self.roam_count,
+                "roam_guard_active": False,
+                "degraded_reason": None,
                 "ambient_bssid_count": 0,
                 "rssi_dbm": None,
                 "ewma_dbm": None,
@@ -842,6 +880,13 @@ class MotionDetector:
         rssi = float(reading["rssi_dbm"])
         raw_bssid = reading.get("bssid")
         bssid = raw_bssid.strip().lower() if isinstance(raw_bssid, str) and raw_bssid.strip() else None
+        if "roam_guard_active" in reading:
+            roam_guard_active = bool(reading["roam_guard_active"])
+        else:
+            roam_guard_active = bssid is not None
+        degraded_reason = reading.get("degraded_reason")
+        if not roam_guard_active and degraded_reason is None and reading.get("source") == "proc_wireless":
+            degraded_reason = "PROC_WIRELESS_FALLBACK"
 
         reconnected = prev_link == "STANDBY"
         roamed = False
@@ -905,6 +950,8 @@ class MotionDetector:
                 "sensing_mode": "associated",
                 "bssid": bssid,
                 "roam_count": self.roam_count,
+                "roam_guard_active": roam_guard_active,
+                "degraded_reason": degraded_reason,
                 "ambient_bssid_count": 0,
                 "rssi_dbm": round(rssi, 3),
                 "ewma_dbm": round(self._ewma, 3),
@@ -964,6 +1011,8 @@ class MotionDetector:
             "sensing_mode": "associated",
             "bssid": bssid,
             "roam_count": self.roam_count,
+            "roam_guard_active": roam_guard_active,
+            "degraded_reason": degraded_reason,
             "ambient_bssid_count": 0,
             "rssi_dbm": round(rssi, 3),
             "ewma_dbm": round(self._ewma, 3),
@@ -1097,6 +1146,8 @@ def build_summary(
         "sensing_mode": state.get("sensing_mode", "standby"),
         "bssid": state.get("bssid"),
         "roam_count": state.get("roam_count", 0),
+        "roam_guard_active": state.get("roam_guard_active", False),
+        "degraded_reason": state.get("degraded_reason"),
         "ambient_bssid_count": state.get("ambient_bssid_count", 0),
         "ts": state.get("ts"),
         "age_s": age_s,
@@ -1219,6 +1270,8 @@ class WifiMotionLabDaemon:
             "sensing_mode": res["sensing_mode"],
             "bssid": res["bssid"],
             "roam_count": res["roam_count"],
+            "roam_guard_active": res.get("roam_guard_active", False),
+            "degraded_reason": res.get("degraded_reason"),
             "ambient_bssid_count": res["ambient_bssid_count"],
             "rssi_dbm": res["rssi_dbm"],
             "ewma_dbm": res["ewma_dbm"],
@@ -1327,7 +1380,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Isolated 1-2 Hz Wi-Fi multipath motion & occupancy lab detector."
     )
-    p.add_argument("--sock", default=DEFAULT_SOCK, help="wpa_supplicant control socket path")
+    p.add_argument(
+        "--sock",
+        default=None,
+        help="Explicit wpa_supplicant control socket path (default: auto-probe vendor then legacy)",
+    )
     p.add_argument("--proc-wireless", default=DEFAULT_PROC_WIRELESS, help="/proc/net/wireless path")
     p.add_argument("--iface", default=DEFAULT_IFACE, help="Wi-Fi interface name (default: wlan0)")
     p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Atomic JSON state output path")

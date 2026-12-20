@@ -236,6 +236,87 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             conn.close()
             server.stop()
 
+    def test_vendor_first_socket_resolution_and_timeout_vs_absent(self):
+        vendor_sock = os.path.join(self.tmpdir, "vendor_wlan0")
+        legacy_sock = os.path.join(self.tmpdir, "legacy_wlan0")
+        missing_sock = os.path.join(self.tmpdir, "absent_wlan0")
+
+        # 1. Both missing -> ERR socket_absent & WPA_SOCKET_MOUNT_MISSING
+        status, payload = wifi_phy_probe.wpa_cmd(
+            "SIGNAL_POLL",
+            sock_path=None,
+            timeout=0.1,
+            candidates=(missing_sock, legacy_sock),
+        )
+        self.assertEqual(status, "STANDBY")
+        self.assertEqual(payload, "ERR socket_absent")
+
+        cycle_missing = wifi_phy_probe.probe_once(
+            sock_path=None,
+            timeout=0.1,
+            candidates=(missing_sock, legacy_sock),
+        )
+        self.assertEqual(cycle_missing["status"], "STANDBY")
+        self.assertEqual(cycle_missing["reason"], "WPA_SOCKET_MOUNT_MISSING")
+        self.assertIsNone(cycle_missing["sock_path"])
+
+        # 2. Vendor + legacy both present -> prefers vendor socket
+        vendor_srv = _FakeWpaServer(
+            vendor_sock,
+            {
+                "SIGNAL_POLL": "RSSI=-47\nFREQUENCY=5180\n",
+                "SCAN_RESULTS": "bssid / frequency / signal level / flags / ssid\n",
+            },
+        )
+        legacy_srv = _FakeWpaServer(
+            legacy_sock,
+            {
+                "SIGNAL_POLL": "RSSI=-69\nFREQUENCY=2437\n",
+                "SCAN_RESULTS": "bssid / frequency / signal level / flags / ssid\n",
+            },
+        )
+        vendor_srv.start()
+        legacy_srv.start()
+        try:
+            cycle_vendor = wifi_phy_probe.probe_once(
+                sock_path=None,
+                timeout=0.5,
+                candidates=(vendor_sock, legacy_sock),
+            )
+            self.assertEqual(cycle_vendor["status"], "LIVE")
+            self.assertEqual(cycle_vendor["sock_path"], vendor_sock)
+            self.assertEqual(cycle_vendor["signal_poll"]["rssi"], -47)
+
+            # Stop vendor -> falls back to legacy
+            vendor_srv.stop()
+            cycle_legacy = wifi_phy_probe.probe_once(
+                sock_path=None,
+                timeout=0.5,
+                candidates=(vendor_sock, legacy_sock),
+            )
+            self.assertEqual(cycle_legacy["status"], "LIVE")
+            self.assertEqual(cycle_legacy["sock_path"], legacy_sock)
+            self.assertEqual(cycle_legacy["signal_poll"]["rssi"], -69)
+        finally:
+            vendor_srv.stop()
+            legacy_srv.stop()
+
+        # 3. Present socket that never replies -> ERR wpa_ctrl_timeout & WPA_CTRL_UNRESPONSIVE
+        silent_sock = os.path.join(self.tmpdir, "silent_wlan0")
+        silent_srv = _FakeWpaServer(silent_sock, {"SIGNAL_POLL": None, "SCAN_RESULTS": None})
+        silent_srv.start()
+        try:
+            st_to, pl_to = wifi_phy_probe.wpa_cmd("SIGNAL_POLL", sock_path=silent_sock, timeout=0.1)
+            self.assertEqual(st_to, "STANDBY")
+            self.assertEqual(pl_to, "ERR wpa_ctrl_timeout")
+
+            cycle_to = wifi_phy_probe.probe_once(sock_path=silent_sock, timeout=0.1)
+            self.assertEqual(cycle_to["status"], "STANDBY")
+            self.assertEqual(cycle_to["reason"], "WPA_CTRL_UNRESPONSIVE")
+            self.assertEqual(cycle_to["sock_path"], silent_sock)
+        finally:
+            silent_srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

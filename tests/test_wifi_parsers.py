@@ -261,6 +261,78 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
             rf_collector.wifi_poll(self.db, self.oui, st)
         self.assertTrue(st["wifi"].startswith("STANDBY_CTRL_"))
 
+    def test_disconnected_mwifiinfo_sentinels_write_zero_rows_and_set_standby_disconnected(self):
+        disconnected_payloads = [
+            (
+                "mWifiInfo SSID: <unknown ssid>, BSSID: 00:00:00:00:00:00, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: DISCONNECTED, "
+                "RSSI: -127, Link speed: -1Mbps, Frequency: -1MHz, Net ID: -1\n"
+            ),
+            (
+                "mWifiInfo SSID: <unknown ssid>, BSSID: 00:00:00:00:00:00, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: DISCONNECTED, "
+                "RSSI: -127, Link speed: -1Mbps, Frequency: 0MHz, Net ID: -1\n"
+            ),
+            (
+                "mWifiInfo SSID: <unknown ssid>, BSSID: 00:00:00:00:00:00, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: DISCONNECTED, "
+                "RSSI: -127, Link speed: -1Mbps, Frequency: 2437MHz, Net ID: -1\n"
+            ),
+            (
+                "mWifiInfo SSID: StaleAP, BSSID: aa:bb:cc:dd:ee:ff, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: SCANNING, "
+                "RSSI: -58, Link speed: 72Mbps, Frequency: 2437MHz, Net ID: 1\n"
+            ),
+        ]
+        for payload in disconnected_payloads:
+            fake_proc = subprocess.CompletedProcess(
+                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                returncode=0,
+                stdout=payload.encode("utf-8"),
+                stderr=b"",
+            )
+            st = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            ):
+                rf_collector.wifi_poll(self.db, self.oui, st)
+
+            self.assertEqual(st["wifi"], "STANDBY_DISCONNECTED", msg=payload)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0)
+
+    def test_connected_completed_mwifiinfo_records_live_rows(self):
+        connected_payload = (
+            "mWifiInfo SSID: FieldLab5G, BSSID: aa:bb:cc:11:22:33, "
+            "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+            "RSSI: -58, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            returncode=0,
+            stdout=connected_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+            mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_networks"], 1)
+        self.assertEqual(st["wifi_src"], "dumpsys")
+        row = self.db.execute(
+            "SELECT bssid, ssid, chan, mhz, rssi FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:11:22:33",),
+        ).fetchone()
+        self.assertEqual(row, ("aa:bb:cc:11:22:33", "FieldLab5G", 36, 5180, -58))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
+
 
 class TestRfCollectorWpaChunking(unittest.TestCase):
     def setUp(self):
