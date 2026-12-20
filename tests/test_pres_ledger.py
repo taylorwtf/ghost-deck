@@ -59,6 +59,28 @@ def _extract_js_functions():
     return "\n".join([esc_m.group(0), fmtdur_m.group(0), ledger_m.group(0)])
 
 
+def _extract_fm_function():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    etag_m = re.search(r"var _JSON_ETAGS=\{\};[\s\S]*?\nvar M=null,", html)
+    if not etag_m:
+        raise AssertionError("Failed to extract fetchJsonEtag() from deck/index.html")
+    etag_code = etag_m.group(0)[: -len("\nvar M=null,")]
+    m = re.search(r"function fm\(\)\{[\s\S]*?\nsetTimeout\(", html)
+    if not m:
+        raise AssertionError("Failed to extract fm() from deck/index.html")
+    return etag_code + "\n" + m.group(0)[: -len("\nsetTimeout(")]
+
+
+def _extract_open_report_function():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    m = re.search(r"function openReport\(\)\{[\s\S]*?\$\(\"rep\"\)\.style\.display=\"block\";\}", html)
+    if not m:
+        raise AssertionError("Failed to extract openReport() from deck/index.html")
+    return m.group(0)
+
+
 class TestPresLedgerBackend(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_pres_")
@@ -224,6 +246,130 @@ class TestPresLedgerFrontend(unittest.TestCase):
         self.assertIn("Front Gate", html)
         self.assertIn("HomeNet", html)
         self.assertIn("StaleCacheAP", html)
+
+    def test_no_duplicate_pres_null_clobber(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIsNone(
+            re.search(r"\bvar\s+PRES\s*=\s*null\b", html),
+            "deck/index.html must not redeclare `var PRES=null` after loadCache()",
+        )
+        self.assertIsNotNone(re.search(r"\bPRES=0\b", html))
+        self.assertIsNotNone(re.search(r"PRES=c\.PRES\|\|0", html))
+
+    def test_fm_guards_http_errors_and_renders_on_meta_200(self):
+        fm_code = _extract_fm_function()
+        script = (
+            "var _LAST_FETCH = {};\n"
+            "var WATCH = { 'w:existing': 1 };\n"
+            "var OCC = { wifi: 3 };\n"
+            "var PRES = 7;\n"
+            "var HISTS = { 'w:existing': [[1, -50]] };\n"
+            "var HISTS_REV = 2;\n"
+            "var DRAWK = null;\n"
+            "var VIEW = 'hud';\n"
+            "var M = { state: {} };\n"
+            "var renderCalls = 0;\n"
+            "function render() { renderCalls++; }\n"
+            "function drawFx2() {}\n"
+            "function drawSigLab() {}\n"
+            "function openDrawer() {}\n"
+            "function $(id) { return null; }\n"
+            "var responses = {};\n"
+            "function fetch(url) { return Promise.resolve(responses[url]); }\n"
+            + fm_code
+            + "\n"
+            "function snap() {\n"
+            "  return { WATCH: Object.assign({}, WATCH), OCC: Object.assign({}, OCC), PRES: PRES, HISTS: JSON.parse(JSON.stringify(HISTS)), HISTS_REV: HISTS_REV, renderCalls: renderCalls };\n"
+            "}\n"
+            "function flush() { return new Promise(function(r) { setTimeout(r, 10); }); }\n"
+            "(async function() {\n"
+            "  var out = {};\n"
+            "  responses = {\n"
+            "    '/api/meta': { ok: false, status: 401, json: function() { return Promise.resolve({ error: 'unauthorized' }); } },\n"
+            "    '/api/hists': { ok: false, status: 401, json: function() { return Promise.resolve({ error: 'unauthorized' }); } }\n"
+            "  };\n"
+            "  fm(); await flush(); out.after401 = snap();\n"
+            "  responses = {\n"
+            "    '/api/meta': { ok: false, status: 500, json: function() { return Promise.resolve({ error: 'server error' }); } },\n"
+            "    '/api/hists': { ok: false, status: 500, json: function() { return Promise.resolve({ error: 'server error' }); } }\n"
+            "  };\n"
+            "  fm(); await flush(); out.after500 = snap();\n"
+            "  responses = {\n"
+            "    '/api/meta': { ok: true, status: 200, json: function() { return Promise.resolve(null); } },\n"
+            "    '/api/hists': { ok: true, status: 200, json: function() { return Promise.resolve(null); } }\n"
+            "  };\n"
+            "  fm(); await flush(); out.afterNull = snap();\n"
+            "  responses = {\n"
+            "    '/api/meta': { ok: true, status: 200, json: function() { return Promise.resolve({ watch: ['w:aa:bb', 'b:11:22'], occ: { wifi: 5 }, presence_1h: 12 }); } },\n"
+            "    '/api/hists': { ok: false, status: 500, json: function() { return Promise.resolve({ error: 'hists down' }); } }\n"
+            "  };\n"
+            "  fm(); await flush(); out.afterMeta200 = snap();\n"
+            "  responses = {\n"
+            "    '/api/meta': { ok: true, status: 200, json: function() { return Promise.resolve({ watch: [], occ: {}, presence_1h: 0 }); } },\n"
+            "    '/api/hists': { ok: true, status: 200, json: function() { return Promise.resolve({ 'w:aa:bb': [[10, -60]] }); } }\n"
+            "  };\n"
+            "  fm(); await flush(); out.afterBoth200 = snap();\n"
+            "  console.log(JSON.stringify(out));\n"
+            "})();\n"
+        )
+        res = self._run_node(script)
+
+        expected_initial = {
+            "WATCH": {"w:existing": 1},
+            "OCC": {"wifi": 3},
+            "PRES": 7,
+            "HISTS": {"w:existing": [[1, -50]]},
+            "HISTS_REV": 2,
+            "renderCalls": 0,
+        }
+        self.assertEqual(res["after401"], expected_initial)
+        self.assertEqual(res["after500"], expected_initial)
+        self.assertEqual(res["afterNull"], expected_initial)
+
+        self.assertEqual(res["afterMeta200"]["WATCH"], {"w:aa:bb": 1, "b:11:22": 1})
+        self.assertEqual(res["afterMeta200"]["OCC"], {"wifi": 5})
+        self.assertEqual(res["afterMeta200"]["PRES"], 12)
+        self.assertEqual(res["afterMeta200"]["HISTS"], {"w:existing": [[1, -50]]})
+        self.assertEqual(res["afterMeta200"]["HISTS_REV"], 2)
+        self.assertEqual(res["afterMeta200"]["renderCalls"], 1)
+
+        self.assertEqual(res["afterBoth200"]["WATCH"], {})
+        self.assertEqual(res["afterBoth200"]["OCC"], {})
+        self.assertEqual(res["afterBoth200"]["PRES"], 0)
+        self.assertEqual(res["afterBoth200"]["HISTS"], {"w:aa:bb": [[10, -60]]})
+        self.assertEqual(res["afterBoth200"]["HISTS_REV"], 3)
+        self.assertEqual(res["afterBoth200"]["renderCalls"], 3)
+
+    def test_open_report_formats_watched_keys_and_none_fallback(self):
+        report_code = _extract_open_report_function()
+        script = (
+            "var els = { repB: { textContent: '' }, rep: { style: { display: 'none' } } };\n"
+            "function $(id) { return els[id] || null; }\n"
+            "var INS = { contacts: {}, arrivals: [], approaching: [], receding: [] };\n"
+            "var M = { state: { wifi: {} }, watchdog: { alerts: [] } };\n"
+            "var OCC = { wifi: 2 };\n"
+            "var F = null;\n"
+            "var PRES = 4;\n"
+            "var WATCH = { 'w:aa:bb': 1, 'b:11:22': 1 };\n"
+            + report_code
+            + "\n"
+            "openReport();\n"
+            "var populated = els.repB.textContent;\n"
+            "var shown = els.rep.style.display;\n"
+            "WATCH = {};\n"
+            "PRES = 0;\n"
+            "openReport();\n"
+            "var empty = els.repB.textContent;\n"
+            "console.log(JSON.stringify({ populated: populated, shown: shown, empty: empty }));\n"
+        )
+        res = self._run_node(script)
+        self.assertEqual(res["shown"], "block")
+        self.assertIn("presence_1h 4", res["populated"])
+        self.assertIn("WATCHED: w:aa:bb, b:11:22", res["populated"])
+        self.assertIn("presence_1h 0", res["empty"])
+        self.assertIn("WATCHED: none", res["empty"])
+        self.assertNotIn("presence_1h null", res["empty"])
 
 
 if __name__ == "__main__":
