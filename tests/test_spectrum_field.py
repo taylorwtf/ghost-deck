@@ -385,13 +385,19 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
             self.field_js,
         )
         self.assertIn(
-            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}',
+            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!F||document.hidden){FRAF=0;return;}',
             self.field_js,
         )
         self.assertIn(
-            'function startFieldLoop(){if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}',
+            'function startFieldLoop(){if(VIEW==="field"&&F&&!document.hidden&&!FRAF){FOVL_FORCE=true;FRAF=requestAnimationFrame(fieldLoop);}}',
             self.field_js,
         )
+        self.assertNotRegex(self.field_js, r"\bFIMG\b")
+        self.assertNotIn("FIMG", self.tm_js)
+        self.assertNotIn("drawImage", self.field_js)
+        self.assertIn("Object.create(null)", self.field_js)
+        self.assertIn('<canvas id="fieldOvl" width="1864" height="1010"></canvas>', self.html)
+        self.assertIn("pointer-events:none", self.html)
         set_view_start = self.html.index("function setView(")
         set_view_end = self.html.index("function connect(", set_view_start)
         set_view_js = self.html[set_view_start:set_view_end]
@@ -504,7 +510,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         # Switch to Spectrum Field view
         page.evaluate("setView('field');")
         page.wait_for_function(
-            "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            "typeof F !== 'undefined' && F !== null && typeof F_WATCH_PTS !== 'undefined'"
         )
         page.wait_for_timeout(150)
         return page, errors
@@ -605,7 +611,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 opened = page.evaluate("window._opened[window._opened.length - 1]")
                 self.assertEqual(opened, expected_key)
 
-            # 3. Verify EVENTS toggle removes static magenta markers from FIMG and canvas
+            # 3. Verify EVENTS toggle removes static magenta markers from #fieldOvl
             evt_pt = page.evaluate(
                 """() => {
                     var e = F.evts[0];
@@ -615,7 +621,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             )
             px_on = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
@@ -635,12 +641,12 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.wait_for_timeout(120)
             px_off = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
             )
-            # Background #05070f = [5, 7, 15, 255]
+            # Transparent on #fieldOvl = [0, 0, 0, 0]
             self.assertLess(
                 px_off[0], 25, f"Expected event pixel removed when OFF, got {px_off}"
             )
@@ -656,7 +662,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             page.wait_for_timeout(120)
             px_restored = page.evaluate(
                 """(pt) => {
-                    var ctx = document.getElementById('field').getContext('2d');
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
                     return Array.from(ctx.getImageData(pt.x, pt.y, 1, 1).data);
                 }""",
                 evt_pt,
@@ -923,6 +929,221 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         finally:
             page.close()
 
+    def test_split_layers_throttling_dirty_clear_precompute_and_tm_veil(self):
+        page, errors = self._open_field_page()
+        try:
+            # 1. Verify #fieldOvl aligns pixel-for-pixel with #field on desktop and has pointer-events:none
+            align = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ovl = document.getElementById('fieldOvl');
+                    var cr = c.getBoundingClientRect();
+                    var or = ovl.getBoundingClientRect();
+                    return {
+                        cw: c.width, ch: c.height,
+                        ow: ovl.width, oh: ovl.height,
+                        dx: Math.abs(cr.left - or.left),
+                        dy: Math.abs(cr.top - or.top),
+                        dw: Math.abs(cr.width - or.width),
+                        dh: Math.abs(cr.height - or.height),
+                        pe: getComputedStyle(ovl).pointerEvents,
+                        watchCount: F_WATCH_PTS.length,
+                        recentEvtCount: F_RECENT_EVTS.length,
+                        hasFimg: typeof FIMG !== 'undefined'
+                    };
+                }"""
+            )
+            self.assertEqual(align["cw"], align["ow"])
+            self.assertEqual(align["ch"], align["oh"])
+            self.assertLessEqual(align["dx"], 0.5)
+            self.assertLessEqual(align["dy"], 0.5)
+            self.assertLessEqual(align["dw"], 0.5)
+            self.assertLessEqual(align["dh"], 0.5)
+            self.assertEqual(align["pe"], "none")
+            self.assertEqual(align["watchCount"], 1)
+            self.assertEqual(align["recentEvtCount"], 1)
+            self.assertFalse(align["hasFimg"])
+
+            # 2. Measure ~650ms of live animation: 0 drawImage, 0 lastMi, <=15fps draws, dirty-rect clears only
+            page.evaluate(
+                """() => {
+                    var ovlCtx = document.getElementById('fieldOvl').getContext('2d');
+                    var baseCtx = document.getElementById('field').getContext('2d');
+                    window._perf = {
+                        drawImages: 0,
+                        lastMiCalls: 0,
+                        ovlDraws: 0,
+                        fullClears: 0,
+                        dirtyClears: 0,
+                        dirtyArea: 0,
+                        baseDraws: 0
+                    };
+                    window._origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+                    CanvasRenderingContext2D.prototype.drawImage = function() {
+                        window._perf.drawImages++;
+                        return window._origDrawImage.apply(this, arguments);
+                    };
+                    window._origLastMi = lastMi;
+                    lastMi = function(row) {
+                        window._perf.lastMiCalls++;
+                        return window._origLastMi(row);
+                    };
+                    window._origOvlClear = ovlCtx.clearRect.bind(ovlCtx);
+                    ovlCtx.clearRect = function(x, y, w, h) {
+                        if (x === 0 && y === 0 && w === FW && h === FH) {
+                            window._perf.fullClears++;
+                        } else {
+                            window._perf.dirtyClears++;
+                            window._perf.dirtyArea += (w * h);
+                        }
+                        return window._origOvlClear(x, y, w, h);
+                    };
+                    window._origDrawOvl = drawFieldOverlay;
+                    drawFieldOverlay = function(ms) {
+                        window._perf.ovlDraws++;
+                        return window._origDrawOvl(ms);
+                    };
+                    window._origBaseFill = baseCtx.fillRect.bind(baseCtx);
+                    baseCtx.fillRect = function() {
+                        window._perf.baseDraws++;
+                        return window._origBaseFill.apply(this, arguments);
+                    };
+                }"""
+            )
+            page.wait_for_timeout(650)
+            perf = page.evaluate(
+                """() => {
+                    CanvasRenderingContext2D.prototype.drawImage = window._origDrawImage;
+                    lastMi = window._origLastMi;
+                    drawFieldOverlay = window._origDrawOvl;
+                    var ovlCtx = document.getElementById('fieldOvl').getContext('2d');
+                    ovlCtx.clearRect = window._origOvlClear;
+                    var baseCtx = document.getElementById('field').getContext('2d');
+                    baseCtx.fillRect = window._origBaseFill;
+                    return {
+                        perf: window._perf,
+                        fullArea: FW * FH
+                    };
+                }"""
+            )
+            p = perf["perf"]
+            self.assertEqual(p["drawImages"], 0, "Expected zero drawImage calls during Field animation")
+            self.assertEqual(p["lastMiCalls"], 0, "Expected zero lastMi calls during Field animation")
+            self.assertEqual(p["baseDraws"], 0, "Expected zero base #field redraws during animation")
+            self.assertGreaterEqual(p["ovlDraws"], 5, f"Expected active overlay draws, got {p['ovlDraws']}")
+            self.assertLessEqual(p["ovlDraws"], 12, f"Expected <=15fps (~10 draws in 650ms), got {p['ovlDraws']}")
+            self.assertEqual(p["fullClears"], 0, "Expected dirty-rect clears only when TM.on is false")
+            self.assertGreater(p["dirtyClears"], 0)
+            avg_dirty = p["dirtyArea"] / max(1, p["ovlDraws"])
+            self.assertLess(avg_dirty, perf["fullArea"] * 0.10)
+
+            # 3. Toggling WATCH clears watch ring on #fieldOvl without rebuilding #field
+            page.evaluate(
+                """() => {
+                    window._buildCount = 0;
+                    window._origBuild = buildField;
+                    buildField = function() {
+                        window._buildCount++;
+                        return window._origBuild();
+                    };
+                }"""
+            )
+            page.click('#fbar .tb[data-l="watch"]')
+            page.wait_for_timeout(120)
+            watch_off = page.evaluate(
+                """() => {
+                    buildField = window._origBuild;
+                    var wp = F_WATCH_PTS[0];
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
+                    var x0 = Math.max(0, Math.floor(wp.x - 14));
+                    var y0 = Math.max(3, Math.floor(wp.y - 14));
+                    var img = ctx.getImageData(x0, y0, 28, 25).data;
+                    var cyanPx = 0;
+                    for (var i = 0; i < img.length; i += 4) {
+                        if (img[i + 3] > 20 && img[i + 1] > 140 && img[i + 2] > 140 && img[i] < 100) cyanPx++;
+                    }
+                    return {buildCount: window._buildCount, cyanPx: cyanPx};
+                }"""
+            )
+            self.assertEqual(watch_off["buildCount"], 0, "WATCH toggle should not rebuild static #field")
+            self.assertEqual(watch_off["cyanPx"], 0, "WATCH off must leave zero ghost cyan ring pixels")
+
+            # Toggle WATCH back on and verify ring returns
+            page.click('#fbar .tb[data-l="watch"]')
+            page.wait_for_timeout(120)
+            watch_on_px = page.evaluate(
+                """() => {
+                    var wp = F_WATCH_PTS[0];
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
+                    var x0 = Math.max(0, Math.floor(wp.x - 14));
+                    var y0 = Math.max(3, Math.floor(wp.y - 14));
+                    var img = ctx.getImageData(x0, y0, 28, 25).data;
+                    var cyanPx = 0;
+                    for (var i = 0; i < img.length; i += 4) {
+                        if (img[i + 3] > 20 && img[i + 1] > 140 && img[i + 2] > 140 && img[i] < 100) cyanPx++;
+                    }
+                    return cyanPx;
+                }"""
+            )
+            self.assertGreater(watch_on_px, 0, "WATCH on must render cyan ring pixels on #fieldOvl")
+
+            # 4. Time Machine replay draws cyan line + dark veil on #fieldOvl and tmLive clears it cleanly
+            page.evaluate("tmSet(360);")
+            page.wait_for_timeout(120)
+            tm_px = page.evaluate(
+                """() => {
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
+                    var ty = fY(Math.max(0, Math.min(F.mins, F.mins - (F.t1 - TM.t) / 60)));
+                    var linePx = Array.from(ctx.getImageData(10, Math.floor(ty + 1), 1, 1).data);
+                    var veilPx = Array.from(ctx.getImageData(10, Math.min(FH - 5, Math.floor(ty + 20)), 1, 1).data);
+                    return {ty: Math.floor(ty), linePx: linePx, veilPx: veilPx};
+                }"""
+            )
+            self.assertGreater(tm_px["linePx"][3], 180, f"Expected cyan TM line on #fieldOvl, got {tm_px['linePx']}")
+            self.assertGreater(tm_px["linePx"][1], 150)
+            self.assertGreater(tm_px["veilPx"][3], 150, f"Expected dark TM veil on #fieldOvl, got {tm_px['veilPx']}")
+
+            page.evaluate("tmLive();")
+            page.wait_for_timeout(120)
+            live_px = page.evaluate(
+                """(ty) => {
+                    var ctx = document.getElementById('fieldOvl').getContext('2d');
+                    return Array.from(ctx.getImageData(10, Math.min(FH - 5, ty + 20), 1, 1).data);
+                }""",
+                tm_px["ty"],
+            )
+            self.assertEqual(live_px[3], 0, f"Expected transparent #fieldOvl after tmLive(), got {live_px}")
+
+            # 5. Narrow viewport (<1280px): #fieldOvl aligns pixel-for-pixel with #field
+            page.set_viewport_size({"width": 800, "height": 1280})
+            page.wait_for_timeout(280)
+            narrow = page.evaluate(
+                """() => {
+                    var c = document.getElementById('field');
+                    var ovl = document.getElementById('fieldOvl');
+                    var cr = c.getBoundingClientRect();
+                    var or = ovl.getBoundingClientRect();
+                    return {
+                        cw: c.width, ch: c.height,
+                        ow: ovl.width, oh: ovl.height,
+                        dx: Math.abs(cr.left - or.left),
+                        dy: Math.abs(cr.top - or.top),
+                        dw: Math.abs(cr.width - or.width),
+                        dh: Math.abs(cr.height - or.height)
+                    };
+                }"""
+            )
+            self.assertEqual(narrow["cw"], narrow["ow"])
+            self.assertEqual(narrow["ch"], narrow["oh"])
+            self.assertLessEqual(narrow["dx"], 0.5)
+            self.assertLessEqual(narrow["dy"], 0.5)
+            self.assertLessEqual(narrow["dw"], 0.5)
+            self.assertLessEqual(narrow["dh"], 0.5)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
     def test_imagedata_reuse_zero_fillrect_evt_decouple_and_debounced_resize(self):
         field_data = _make_mock_field()
         page, errors = self._open_field_page(field_data)
@@ -936,7 +1157,6 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                     var createCanvasCalls = 0;
                     var createImageDataCalls = 0;
                     var putImageDataCalls = 0;
-                    var prevCanvas = FIMG;
                     var prevData = FIMG_DATA;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var origCreateImageData = CanvasRenderingContext2D.prototype.createImageData;
@@ -983,7 +1203,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                         createCanvasCalls: createCanvasCalls,
                         createImageDataCalls: createImageDataCalls,
                         putImageDataCalls: putImageDataCalls,
-                        sameCanvas: FIMG === prevCanvas,
+                        hasFimg: typeof FIMG !== 'undefined',
                         sameData: FIMG_DATA === prevData,
                         packBytes: bytes
                     };
@@ -994,7 +1214,7 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(rebuild_audit["createCanvasCalls"], 0)
             self.assertEqual(rebuild_audit["createImageDataCalls"], 0)
             self.assertEqual(rebuild_audit["putImageDataCalls"], 2)
-            self.assertTrue(rebuild_audit["sameCanvas"])
+            self.assertFalse(rebuild_audit["hasFimg"])
             self.assertTrue(rebuild_audit["sameData"])
             self.assertEqual(rebuild_audit["packBytes"], [12, 34, 56, 255])
 
