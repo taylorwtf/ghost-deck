@@ -156,7 +156,8 @@ def _start_mock_qmux_server(
                     resp_tlvs = {
                         0x02: _make_qmi_result_tlv(0, 0),
                         0x01: struct.pack("<bB", -75, 0x08),
-                        0x14: struct.pack("<bB", -9, 0x08),
+                        0x14: struct.pack("<B", 5),  # 1-byte EV-DO SINR
+                        0x16: struct.pack("<bB", -9, 0x08),  # LTE RSRQ
                         0x18: struct.pack("<h", -98),
                     }
                 else:
@@ -172,6 +173,275 @@ def _start_mock_qmux_server(
                     sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
                 )
                 conn.sendall(resp)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    return thread, stop_flag, state
+
+
+def _start_mock_qmuxd_ipc_server(
+    sock_path: str,
+    fail_after_dms_alloc: bool = False,
+    send_unsolicited_indication: bool = False,
+    send_foreign_cid_frame: bool = False,
+    malformed_mode: str = "",
+):
+    """Run a local AF_UNIX server speaking Android Qualcomm qmuxd IPC framing."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(4)
+    srv.settimeout(2.0)
+
+    state = {
+        "peer_path": None,
+        "registered": False,
+        "unregistered": False,
+        "allocated": [],
+        "released": [],
+        "requests": [],
+    }
+    stop_flag = threading.Event()
+
+    def _recv_exact(conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return b""
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve() -> None:
+        next_cid = 20
+        try:
+            conn, peer_addr = srv.accept()
+        except OSError:
+            srv.close()
+            return
+        state["peer_path"] = peer_addr
+        conn.settimeout(1.5)
+        try:
+            while not stop_flag.is_set():
+                hdr_bytes = _recv_exact(conn, qmi_qmux.QMUXD_HDR_SIZE)
+                if len(hdr_bytes) < qmi_qmux.QMUXD_HDR_SIZE:
+                    break
+                (total_size,) = struct.unpack_from("<I", hdr_bytes, 0)
+                payload = _recv_exact(conn, total_size - qmi_qmux.QMUXD_HDR_SIZE)
+                if len(payload) < total_size - qmi_qmux.QMUXD_HDR_SIZE:
+                    break
+                msg = qmi_qmux.decode_qmuxd_message(hdr_bytes + payload)
+                ipc_msg_id = int(msg["msg_id"])
+                qmux_client_id = int(msg["qmux_client_id"])
+                qmux_txn_id = int(msg["qmux_txn_id"])
+                conn_id = int(msg["qmi_conn_id"])
+                svc = int(msg["qmi_service_id"])
+                cid = int(msg["qmi_client_id"])
+
+                if ipc_msg_id == qmi_qmux.QMUXD_MSG_ADD_QMUX_CLIENT:
+                    if malformed_mode == "bad_reg_size":
+                        conn.sendall(struct.pack("<I", 8) + b"\x00" * 4)
+                        continue
+                    if malformed_mode == "reg_sys_err":
+                        conn.sendall(
+                            qmi_qmux.encode_qmuxd_message(
+                                msg_id=qmi_qmux.QMUXD_MSG_ADD_QMUX_CLIENT,
+                                qmux_client_id=qmux_client_id,
+                                qmux_txn_id=qmux_txn_id,
+                                sys_err_code=-1,
+                                qmi_conn_id=conn_id,
+                            )
+                        )
+                        continue
+                    if malformed_mode == "unexpected_reg_msg":
+                        conn.sendall(
+                            qmi_qmux.encode_qmuxd_message(
+                                msg_id=99,
+                                qmux_client_id=qmux_client_id,
+                                qmux_txn_id=qmux_txn_id,
+                                qmi_conn_id=conn_id,
+                            )
+                        )
+                        continue
+                    state["registered"] = True
+                    conn.sendall(
+                        qmi_qmux.encode_qmuxd_message(
+                            msg_id=qmi_qmux.QMUXD_MSG_ADD_QMUX_CLIENT,
+                            qmux_client_id=qmux_client_id,
+                            qmux_txn_id=qmux_txn_id,
+                            qmi_conn_id=conn_id,
+                        )
+                    )
+                    continue
+
+                if ipc_msg_id == qmi_qmux.QMUXD_MSG_DEL_QMUX_CLIENT:
+                    state["unregistered"] = True
+                    break
+
+                if ipc_msg_id == qmi_qmux.QMUXD_MSG_ALLOC_QMI_CLIENT_ID:
+                    alloc_cid = next_cid
+                    next_cid += 1
+                    state["allocated"].append((svc, alloc_cid))
+                    conn.sendall(
+                        qmi_qmux.encode_qmuxd_message(
+                            msg_id=qmi_qmux.QMUXD_MSG_ALLOC_QMI_CLIENT_ID,
+                            qmux_client_id=qmux_client_id,
+                            qmux_txn_id=qmux_txn_id,
+                            qmi_conn_id=conn_id,
+                            qmi_service_id=svc,
+                            qmi_client_id=alloc_cid,
+                        )
+                    )
+                    continue
+
+                if ipc_msg_id == qmi_qmux.QMUXD_MSG_RELEASE_QMI_CLIENT_ID:
+                    state["released"].append((svc, cid))
+                    conn.sendall(
+                        qmi_qmux.encode_qmuxd_message(
+                            msg_id=qmi_qmux.QMUXD_MSG_RELEASE_QMI_CLIENT_ID,
+                            qmux_client_id=qmux_client_id,
+                            qmux_txn_id=qmux_txn_id,
+                            qmi_conn_id=conn_id,
+                            qmi_service_id=svc,
+                            qmi_client_id=cid,
+                        )
+                    )
+                    continue
+
+                if ipc_msg_id == qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU:
+                    sdu_req = qmi_qmux.decode_qmi_sdu(svc, msg["payload"])
+                    qmi_msg_id = int(sdu_req["msg_id"])
+                    qmi_txn_id = int(sdu_req["txn_id"])
+                    state["requests"].append((svc, cid, qmi_msg_id))
+
+                    if fail_after_dms_alloc and svc == qmi_qmux.QMI_SVC_DMS:
+                        continue
+
+                    if malformed_mode == "bad_sdu_payload" and svc == qmi_qmux.QMI_SVC_DMS:
+                        conn.sendall(
+                            qmi_qmux.encode_qmuxd_message(
+                                msg_id=qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU,
+                                qmux_client_id=qmux_client_id,
+                                qmux_txn_id=qmux_txn_id,
+                                qmi_conn_id=conn_id,
+                                qmi_service_id=svc,
+                                qmi_client_id=cid,
+                                payload=b"\x02\x01",
+                            )
+                        )
+                        continue
+
+                    if (
+                        send_unsolicited_indication
+                        and svc == qmi_qmux.QMI_SVC_DMS
+                        and qmi_msg_id == qmi_qmux.QMI_DMS_GET_DEVICE_REV_ID
+                    ):
+                        # Same svc, cid, txn_id, msg_id but INDICATION flag (0x04)
+                        ind_sdu = qmi_qmux.encode_qmi_sdu(
+                            service_type=svc,
+                            txn_id=qmi_txn_id,
+                            msg_id=qmi_msg_id,
+                            tlvs={
+                                0x02: _make_qmi_result_tlv(0, 0),
+                                0x01: b"WRONG_INDICATION_REV",
+                            },
+                            sdu_flags=qmi_qmux.QMI_SVC_FLAG_INDICATION,
+                        )
+                        conn.sendall(
+                            qmi_qmux.encode_qmuxd_message(
+                                msg_id=qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU,
+                                qmux_client_id=qmux_client_id,
+                                qmux_txn_id=qmux_txn_id,
+                                qmi_conn_id=conn_id,
+                                qmi_service_id=svc,
+                                qmi_client_id=cid,
+                                payload=ind_sdu,
+                            )
+                        )
+
+                    if (
+                        send_foreign_cid_frame
+                        and svc == qmi_qmux.QMI_SVC_DMS
+                        and qmi_msg_id == qmi_qmux.QMI_DMS_GET_DEVICE_REV_ID
+                    ):
+                        # Same svc, txn_id, msg_id, RESPONSE flag, but foreign client_id=99
+                        foreign_sdu = qmi_qmux.encode_qmi_sdu(
+                            service_type=svc,
+                            txn_id=qmi_txn_id,
+                            msg_id=qmi_msg_id,
+                            tlvs={
+                                0x02: _make_qmi_result_tlv(0, 0),
+                                0x01: b"FOREIGN_CLIENT_REV",
+                            },
+                            sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+                        )
+                        conn.sendall(
+                            qmi_qmux.encode_qmuxd_message(
+                                msg_id=qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU,
+                                qmux_client_id=qmux_client_id,
+                                qmux_txn_id=qmux_txn_id,
+                                qmi_conn_id=conn_id,
+                                qmi_service_id=svc,
+                                qmi_client_id=99,
+                                payload=foreign_sdu,
+                            )
+                        )
+
+                    if svc == qmi_qmux.QMI_SVC_DMS and qmi_msg_id == qmi_qmux.QMI_DMS_GET_DEVICE_REV_ID:
+                        resp_tlvs = {
+                            0x02: _make_qmi_result_tlv(0, 0),
+                            0x01: b"MPSS.TA.2.3.c1-00263-8953_GEN_PACK-1.114372.1.115582.1",
+                        }
+                    elif svc == qmi_qmux.QMI_SVC_DMS and qmi_msg_id == qmi_qmux.QMI_DMS_GET_OPERATING_MODE:
+                        resp_tlvs = {
+                            0x02: _make_qmi_result_tlv(0, 0),
+                            0x01: struct.pack("<B", 0),
+                        }
+                    elif svc == qmi_qmux.QMI_SVC_NAS and qmi_msg_id == qmi_qmux.QMI_NAS_GET_SERVING_SYSTEM:
+                        resp_tlvs = {
+                            0x02: _make_qmi_result_tlv(0, 0),
+                            0x01: struct.pack("<BBBBBB", 1, 1, 1, 1, 1, 0x08),
+                            0x12: struct.pack("<HHB", 310, 410, 0),
+                        }
+                    elif svc == qmi_qmux.QMI_SVC_NAS and qmi_msg_id == qmi_qmux.QMI_NAS_GET_SIGNAL_STRENGTH:
+                        resp_tlvs = {
+                            0x02: _make_qmi_result_tlv(0, 0),
+                            0x01: struct.pack("<bB", -75, 0x08),
+                            0x14: struct.pack("<B", 5),  # 1-byte EV-DO SINR
+                            0x16: struct.pack("<bB", -9, 0x08),  # LTE RSRQ
+                            0x18: struct.pack("<h", -98),
+                        }
+                    else:
+                        resp_tlvs = {0x02: _make_qmi_result_tlv(1, 0x0047)}
+
+                    resp_sdu = qmi_qmux.encode_qmi_sdu(
+                        service_type=svc,
+                        txn_id=qmi_txn_id,
+                        msg_id=qmi_msg_id,
+                        tlvs=resp_tlvs,
+                        sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+                    )
+                    conn.sendall(
+                        qmi_qmux.encode_qmuxd_message(
+                            msg_id=qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU,
+                            qmux_client_id=qmux_client_id,
+                            qmux_txn_id=qmux_txn_id,
+                            qmi_conn_id=conn_id,
+                            qmi_service_id=svc,
+                            qmi_client_id=cid,
+                            payload=resp_sdu,
+                        )
+                    )
         except OSError:
             pass
         finally:
@@ -484,7 +754,7 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertTrue(parsed_rev["msm8953_present"])
         self.assertTrue(parsed_rev["mpss_present"])
 
-        # NAS signal strength response
+        # NAS signal strength response (TLV 0x16 LTE RSRQ + 1-byte TLV 0x14 EV-DO SINR)
         nas_frame = qmi_qmux.encode_qmux_frame(
             service_type=qmi_qmux.QMI_SVC_NAS,
             client_id=13,
@@ -493,7 +763,8 @@ class TestModemCtrlProbe(unittest.TestCase):
             tlvs={
                 0x02: _make_qmi_result_tlv(0, 0),
                 0x01: struct.pack("<bB", -82, 0x08),
-                0x14: struct.pack("<bB", -11, 0x08),
+                0x14: struct.pack("<B", 7),  # 1-byte EV-DO SINR
+                0x16: struct.pack("<bB", -11, 0x08),  # LTE RSRQ
                 0x18: struct.pack("<h", -104),
             },
             qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
@@ -506,6 +777,70 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(parsed_sig["rsrq_db"], -11)
         self.assertEqual(parsed_sig["rsrp_dbm"], -104)
 
+        # When only 1-byte EV-DO SINR TLV 0x14 is present (no TLV 0x16), rsrq_db must be None.
+        nas_no_rsrq = qmi_qmux.encode_qmux_frame(
+            service_type=qmi_qmux.QMI_SVC_NAS,
+            client_id=13,
+            txn_id=0x0006,
+            msg_id=qmi_qmux.QMI_NAS_GET_SIGNAL_STRENGTH,
+            tlvs={
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x01: struct.pack("<bB", -82, 0x08),
+                0x14: struct.pack("<B", 7),
+                0x18: struct.pack("<h", -104),
+            },
+            qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+            sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+        )
+        parsed_no_rsrq = qmi_qmux.parse_nas_signal_strength(
+            qmi_qmux.decode_qmux_frame(nas_no_rsrq)
+        )
+        self.assertTrue(parsed_no_rsrq["ok"])
+        self.assertEqual(parsed_no_rsrq["rssi_dbm"], -82)
+        self.assertIsNone(parsed_no_rsrq["rsrq_db"])
+        self.assertEqual(parsed_no_rsrq["rsrp_dbm"], -104)
+
+        # Even if TLV 0x14 happens to be >= 2 bytes, it must NOT be read as LTE RSRQ.
+        nas_wide_0x14 = qmi_qmux.encode_qmux_frame(
+            service_type=qmi_qmux.QMI_SVC_NAS,
+            client_id=13,
+            txn_id=0x0007,
+            msg_id=qmi_qmux.QMI_NAS_GET_SIGNAL_STRENGTH,
+            tlvs={
+                0x02: _make_qmi_result_tlv(0, 0),
+                0x01: struct.pack("<bB", -82, 0x08),
+                0x14: struct.pack("<bB", -11, 0x08),
+            },
+            qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+            sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+        )
+        parsed_wide_0x14 = qmi_qmux.parse_nas_signal_strength(
+            qmi_qmux.decode_qmux_frame(nas_wide_0x14)
+        )
+        self.assertIsNone(parsed_wide_0x14["rsrq_db"])
+
+        # qmuxd_msg_hdr_t encode/decode round-trip and error validation
+        ipc_bytes = qmi_qmux.encode_qmuxd_message(
+            msg_id=qmi_qmux.QMUXD_MSG_WRITE_QMI_SDU,
+            qmux_client_id=1234,
+            qmux_txn_id=9,
+            qmi_conn_id=qmi_qmux.QMUXD_CONN_ID_RMNET_0,
+            qmi_service_id=qmi_qmux.QMI_SVC_NAS,
+            qmi_client_id=13,
+            payload=b"\x01\x02\x03",
+        )
+        self.assertEqual(len(ipc_bytes), qmi_qmux.QMUXD_HDR_SIZE + 3)
+        ipc_dec = qmi_qmux.decode_qmuxd_message(ipc_bytes)
+        self.assertEqual(ipc_dec["qmux_client_id"], 1234)
+        self.assertEqual(ipc_dec["qmux_txn_id"], 9)
+        self.assertEqual(ipc_dec["qmi_service_id"], qmi_qmux.QMI_SVC_NAS)
+        self.assertEqual(ipc_dec["qmi_client_id"], 13)
+        self.assertEqual(ipc_dec["payload"], b"\x01\x02\x03")
+        with self.assertRaises(ValueError):
+            qmi_qmux.decode_qmuxd_message(b"\x00" * 10)
+        with self.assertRaises(ValueError):
+            qmi_qmux.decode_qmuxd_message(ipc_bytes[:-1])
+
         # Truncated / bad if_type frames must raise ValueError.
         with self.assertRaises(ValueError):
             qmi_qmux.decode_qmux_frame(b"\x01\x05\x00")
@@ -514,11 +849,144 @@ class TestModemCtrlProbe(unittest.TestCase):
         with self.assertRaises(ValueError):
             qmi_qmux.decode_qmux_frame(ctl_frame[:-1])
 
-    # 7. End-to-end QMI probe over AF_UNIX socket + CID release guarantee
-    def test_qmi_unix_socket_end_to_end_and_cid_release_on_success_and_timeout(self):
-        sock_path = os.path.join(self.qmux_dir, "qmux_client_socket")
-        srv_thread, stop_flag, state = _start_mock_qmux_server(
-            sock_path, send_unsolicited_indication=True
+    # 7. Response correlation: reject indications and foreign client IDs
+    def test_qmi_session_transact_rejects_indications_and_foreign_client_ids(self):
+        client_sock, peer_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        client_sock.setblocking(False)
+        peer_sock.settimeout(1.0)
+        transport = qmi_qmux.QmuxTransport(sock=client_sock)
+        session = qmi_qmux.QmiClientSession(transport, timeout=0.5)
+
+        def _peer_respond() -> None:
+            # Read request frame (txn_id will be 1 for first service txn)
+            raw = peer_sock.recv(4096)
+            req = qmi_qmux.decode_qmux_frame(raw)
+            txn_id = int(req["txn_id"])
+            svc = int(req["service_type"])
+            cid = int(req["client_id"])
+            msg_id = int(req["msg_id"])
+
+            # 1. Foreign client_id=99 with QMI_SVC_FLAG_INDICATION (0x04) & matching svc/txn/msg
+            peer_sock.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=svc,
+                    client_id=99,
+                    txn_id=txn_id,
+                    msg_id=msg_id,
+                    tlvs={0x02: _make_qmi_result_tlv(0, 0), 0x01: b"BAD_IND_FOREIGN"},
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_SVC_FLAG_INDICATION,
+                )
+            )
+            # 2. Matching client_id=13 but QMI_SVC_FLAG_INDICATION (0x04)
+            peer_sock.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=svc,
+                    client_id=cid,
+                    txn_id=txn_id,
+                    msg_id=msg_id,
+                    tlvs={0x02: _make_qmi_result_tlv(0, 0), 0x01: b"BAD_IND_SAME_CID"},
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_SVC_FLAG_INDICATION,
+                )
+            )
+            # 3. Foreign client_id=99 with QMI_SVC_FLAG_RESPONSE (0x02) & matching svc/txn/msg
+            peer_sock.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=svc,
+                    client_id=99,
+                    txn_id=txn_id,
+                    msg_id=msg_id,
+                    tlvs={0x02: _make_qmi_result_tlv(0, 0), 0x01: b"BAD_RESP_FOREIGN"},
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+                )
+            )
+            # 4. Valid matching response: client_id=13, QMI_SVC_FLAG_RESPONSE (0x02)
+            peer_sock.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=svc,
+                    client_id=cid,
+                    txn_id=txn_id,
+                    msg_id=msg_id,
+                    tlvs={0x02: _make_qmi_result_tlv(0, 0), 0x01: b"MSM8953_VALID_REV"},
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_SVC_FLAG_RESPONSE,
+                )
+            )
+
+        t = threading.Thread(target=_peer_respond, daemon=True)
+        t.start()
+        try:
+            _, parsed = session.query_dms_device_rev(client_id=13)
+        finally:
+            t.join(timeout=1.5)
+            transport.close()
+            peer_sock.close()
+
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["device_rev_id"], "MSM8953_VALID_REV")
+
+        # Also verify CTL transaction rejects QMI_CTL_FLAG_INDICATION (0x02) and non-zero client_id
+        c2, p2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        c2.setblocking(False)
+        p2.settimeout(1.0)
+        t_ctl = qmi_qmux.QmuxTransport(sock=c2)
+        s_ctl = qmi_qmux.QmiClientSession(t_ctl, timeout=0.5)
+
+        def _peer_ctl() -> None:
+            raw = p2.recv(4096)
+            req = qmi_qmux.decode_qmux_frame(raw)
+            txn_id = int(req["txn_id"])
+            # Indication on CTL
+            p2.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=qmi_qmux.QMI_SVC_CTL,
+                    client_id=0x00,
+                    txn_id=txn_id,
+                    msg_id=qmi_qmux.QMI_CTL_GET_CLIENT_ID,
+                    tlvs={
+                        0x02: _make_qmi_result_tlv(0, 0),
+                        0x01: struct.pack("<BB", qmi_qmux.QMI_SVC_DMS, 99),
+                    },
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_CTL_FLAG_INDICATION,
+                )
+            )
+            # Valid CTL response
+            p2.sendall(
+                qmi_qmux.encode_qmux_frame(
+                    service_type=qmi_qmux.QMI_SVC_CTL,
+                    client_id=0x00,
+                    txn_id=txn_id,
+                    msg_id=qmi_qmux.QMI_CTL_GET_CLIENT_ID,
+                    tlvs={
+                        0x02: _make_qmi_result_tlv(0, 0),
+                        0x01: struct.pack("<BB", qmi_qmux.QMI_SVC_DMS, 17),
+                    },
+                    qmux_flags=qmi_qmux.QMUX_FLAG_SERVICE,
+                    sdu_flags=qmi_qmux.QMI_CTL_FLAG_RESPONSE,
+                )
+            )
+
+        t2 = threading.Thread(target=_peer_ctl, daemon=True)
+        t2.start()
+        try:
+            cid = s_ctl.allocate_client_id(qmi_qmux.QMI_SVC_DMS)
+        finally:
+            t2.join(timeout=1.5)
+            t_ctl.close()
+            p2.close()
+
+        self.assertEqual(cid, 17)
+
+    # 8. End-to-end qmuxd IPC probe over AF_UNIX socket + CID release & socket cleanup
+    def test_qmuxd_ipc_unix_socket_end_to_end_and_cid_release_on_success_timeout_and_stop(self):
+        sock_path = os.path.join(self.qmux_dir, "qmux_connect_socket")
+        srv_thread, stop_flag, state = _start_mock_qmuxd_ipc_server(
+            sock_path,
+            send_unsolicited_indication=True,
+            send_foreign_cid_frame=True,
         )
         try:
             cfg = self._base_config()
@@ -533,12 +1001,19 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(report["stage2_status"], "VERIFIED")
         self.assertEqual(report["verified_channels"], [sock_path])
         self.assertEqual(report["synthetic_values"], 0)
+        self.assertTrue(state["registered"])
+        self.assertTrue(state["unregistered"])
+        # Client socket was bound to a temporary local path and cleaned up in finally.
+        self.assertTrue(state["peer_path"])
+        self.assertFalse(os.path.exists(state["peer_path"]))
 
         res = report["stage2_results"][0]
-        self.assertEqual(res["protocol"], "QMI_QMUX")
+        self.assertEqual(res["protocol"], "QMI_QMUXD_IPC")
         tel = res["parsed_telemetry"]
         self.assertTrue(tel["dms_device_rev"]["ok"])
         self.assertTrue(tel["dms_device_rev"]["mpss_present"])
+        self.assertNotEqual(tel["dms_device_rev"]["device_rev_id"], "WRONG_INDICATION_REV")
+        self.assertNotEqual(tel["dms_device_rev"]["device_rev_id"], "FOREIGN_CLIENT_REV")
         self.assertEqual(tel["dms_operating_mode"]["operating_mode"], "online")
         self.assertEqual(tel["nas_serving_system"]["registration_state"], "registered")
         self.assertEqual(tel["nas_serving_system"]["radio_interfaces"], ["LTE"])
@@ -552,14 +1027,14 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(set(state["allocated"]), set(state["released"]))
         self.assertEqual(len(res["client_ids_released"]), 2)
 
-        # Now verify CID release even when a DMS query times out.
+        # Verify CID release and socket cleanup even when DMS queries time out.
         sock_path2 = os.path.join(self.qmux_dir, "qmux_timeout_socket")
-        t2, stop2, state2 = _start_mock_qmux_server(
+        t2, stop2, state2 = _start_mock_qmuxd_ipc_server(
             sock_path2, fail_after_dms_alloc=True
         )
         try:
-            res2 = qmi_qmux.probe_qmi_endpoint(
-                sock_path2, is_unix_socket=True, timeout=0.15
+            res2 = qmi_qmux.probe_qmuxd_socket_endpoint(
+                sock_path2, timeout=0.15, client_socket_dir=self.tmpdir
             )
         finally:
             stop2.set()
@@ -568,6 +1043,119 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertTrue(state2["allocated"])
         self.assertEqual(set(state2["allocated"]), set(state2["released"]))
         self.assertTrue(res2["client_ids_released"])
+        self.assertTrue(state2["peer_path"])
+        self.assertFalse(os.path.exists(state2["peer_path"]))
+
+        # Verify CID release when stop_event is triggered mid-session (SIGTERM / SIGINT).
+        sock_path3 = os.path.join(self.qmux_dir, "qmux_stop_socket")
+        t3, stop3, state3 = _start_mock_qmuxd_ipc_server(
+            sock_path3, fail_after_dms_alloc=True
+        )
+        stop_ev = threading.Event()
+
+        def _trigger_stop() -> None:
+            time.sleep(0.06)
+            stop_ev.set()
+
+        stopper = threading.Thread(target=_trigger_stop, daemon=True)
+        stopper.start()
+        try:
+            res3 = qmi_qmux.probe_qmuxd_socket_endpoint(
+                sock_path3, timeout=0.6, stop_event=stop_ev, client_socket_dir=self.tmpdir
+            )
+        finally:
+            stopper.join(timeout=1.0)
+            stop3.set()
+            t3.join(timeout=2.0)
+
+        self.assertTrue(state3["allocated"])
+        self.assertEqual(set(state3["allocated"]), set(state3["released"]))
+        self.assertTrue(res3["client_ids_released"])
+        self.assertFalse(os.path.exists(state3["peer_path"]))
+
+    # 9. Malformed / unexpected qmuxd IPC responses fail cleanly within qmi_timeout
+    def test_qmuxd_ipc_malformed_and_unexpected_responses_standby_cleanly(self):
+        for mode in ("bad_reg_size", "reg_sys_err", "unexpected_reg_msg", "bad_sdu_payload"):
+            sock_path = os.path.join(self.qmux_dir, f"qmux_{mode}.sock")
+            t, stop, state = _start_mock_qmuxd_ipc_server(sock_path, malformed_mode=mode)
+            start = time.monotonic()
+            try:
+                res = qmi_qmux.probe_qmuxd_socket_endpoint(
+                    sock_path, timeout=0.2, client_socket_dir=self.tmpdir
+                )
+                elapsed = time.monotonic() - start
+            finally:
+                stop.set()
+                t.join(timeout=2.0)
+
+            self.assertLess(elapsed, 1.5, msg=f"mode={mode} exceeded timeout bound")
+            self.assertEqual(res["protocol"], "QMI_QMUXD_IPC")
+            if mode == "bad_sdu_payload":
+                # NAS queries still succeed or DMS fails cleanly; all allocated CIDs released.
+                self.assertEqual(set(state["allocated"]), set(state["released"]))
+                self.assertTrue(any("dms_device_rev" in e for e in res["errors"]))
+            else:
+                self.assertEqual(res["status"], pkg.STANDBY_UNSUPPORTED, msg=f"mode={mode}")
+                self.assertFalse(res["parsed_telemetry"]["verified"])
+                self.assertTrue(res["errors"])
+            if state["peer_path"]:
+                self.assertFalse(os.path.exists(state["peer_path"]))
+
+    # 10. Raw QMUX transport offline integration test (success + timeout CID release)
+    def test_raw_qmux_transport_end_to_end_and_cid_release(self):
+        # Test raw QMUX over a direct transport (modeling /dev/smdcntl* framing)
+        sock_path = os.path.join(self.tmpdir, "raw_qmux_peer.sock")
+        t, stop, state = _start_mock_qmux_server(
+            sock_path, send_unsolicited_indication=True
+        )
+        try:
+            client_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client_sock.settimeout(1.0)
+            client_sock.connect(sock_path)
+            client_sock.setblocking(False)
+            transport = qmi_qmux.QmuxTransport(sock=client_sock)
+            res = qmi_qmux.probe_qmi_transport(transport, timeout=0.4)
+        finally:
+            stop.set()
+            t.join(timeout=2.0)
+
+        self.assertEqual(res["protocol"], "QMI_QMUX")
+        self.assertEqual(res["status"], "VERIFIED")
+        tel = res["parsed_telemetry"]
+        self.assertTrue(tel["dms_device_rev"]["ok"])
+        self.assertEqual(tel["nas_signal_strength"]["rssi_dbm"], -75)
+        self.assertEqual(tel["nas_signal_strength"]["rsrq_db"], -9)
+        self.assertEqual(tel["nas_signal_strength"]["rsrp_dbm"], -98)
+        self.assertEqual(len(state["allocated"]), 2)
+        self.assertEqual(set(state["allocated"]), set(state["released"]))
+
+        # Verify raw QMUX CID release on timeout
+        sock_path2 = os.path.join(self.tmpdir, "raw_qmux_timeout.sock")
+        t2, stop2, state2 = _start_mock_qmux_server(
+            sock_path2, fail_after_dms_alloc=True
+        )
+        try:
+            c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c2.settimeout(1.0)
+            c2.connect(sock_path2)
+            c2.setblocking(False)
+            res2 = qmi_qmux.probe_qmi_transport(
+                qmi_qmux.QmuxTransport(sock=c2), timeout=0.15
+            )
+        finally:
+            stop2.set()
+            t2.join(timeout=2.0)
+
+        self.assertTrue(state2["allocated"])
+        self.assertEqual(set(state2["allocated"]), set(state2["released"]))
+        self.assertTrue(res2["client_ids_released"])
+
+        # Verify probe_qmi_smdcntl_endpoint maps missing char device to STANDBY_NODE_ABSENT
+        missing = qmi_qmux.probe_qmi_smdcntl_endpoint(
+            os.path.join(self.dev_dir, "smdcntl99"), timeout=0.2
+        )
+        self.assertEqual(missing["protocol"], "QMI_QMUX")
+        self.assertEqual(missing["status"], pkg.STANDBY_NODE_ABSENT)
 
     # 8. STANDBY degradation: absent & permission denied
     def test_standby_node_absent_and_permission_denied(self):

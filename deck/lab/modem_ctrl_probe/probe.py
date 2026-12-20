@@ -49,7 +49,7 @@ from . import (
 )
 from .at_probe import probe_at_serial_node, validate_at_commands
 from .inventory import run_stage1_inventory
-from .qmi_qmux import probe_qmi_endpoint
+from .qmi_qmux import probe_qmi_smdcntl_endpoint, probe_qmuxd_socket_endpoint
 
 try:
     from deck.lab.runtime import (
@@ -265,11 +265,15 @@ class ModemCtrlProbe:
                         timeout=self.config.at_timeout,
                         stop_event=self._stop_event,
                     )
-                elif kind in ("qmi_smdcntl", "qmux_socket"):
-                    is_sock = kind == "qmux_socket" or node.get("file_type") == "socket"
-                    res = probe_qmi_endpoint(
+                elif kind == "qmi_smdcntl":
+                    res = probe_qmi_smdcntl_endpoint(
                         path=path,
-                        is_unix_socket=is_sock,
+                        timeout=self.config.qmi_timeout,
+                        stop_event=self._stop_event,
+                    )
+                elif kind == "qmux_socket":
+                    res = probe_qmuxd_socket_endpoint(
+                        path=path,
                         timeout=self.config.qmi_timeout,
                         stop_event=self._stop_event,
                     )
