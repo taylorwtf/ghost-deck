@@ -294,6 +294,7 @@ class TestRfWatchdog(unittest.TestCase):
         }
 
         executed_sql = []
+        ha_calls = []
         orig_connect = sqlite3.connect
 
         def tracing_connect(*args, **kwargs):
@@ -301,16 +302,47 @@ class TestRfWatchdog(unittest.TestCase):
             c.set_trace_callback(executed_sql.append)
             return c
 
-        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracing_connect):
+        def capture_ha_push(entity, state, attrs):
+            ha_calls.append((entity, state, dict(attrs) if isinstance(attrs, dict) else attrs))
+            return True
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracing_connect), \
+             mock.patch("rf_watchdog.ha_push", side_effect=capture_ha_push):
             base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
 
         # Cycle 1 must fire WATCHLIST_SEEN without UnboundLocalError on ts.
         wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
         self.assertEqual(len(wl_alerts), 1)
-        self.assertIn("w:de:ad:be:ef:00:01", wl_alerts[0]["msg"])
+        self.assertNotIn("msg", wl_alerts[0])
+        self.assertEqual(wl_alerts[0]["key"], "WATCHLIST:w:de:ad:be:ef:00:01")
+        self.assertIn("w:de:ad:be:ef:00:01", wl_alerts[0]["data"])
+        self.assertIn("back after", wl_alerts[0]["data"])
         self.assertTrue(wrote)
         self.assertNotIn("w:stale:key", base["watch_state"])
         self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], now_ts - 10, places=3)
+
+        # Verify ha_push received non-null data and non-empty key for WATCHLIST_SEEN.
+        wl_ha_calls = [
+            (entity, state, attrs)
+            for entity, state, attrs in ha_calls
+            if entity == "sensor.rfdeck_alert" and state == "WATCHLIST_SEEN"
+        ]
+        self.assertEqual(len(wl_ha_calls), 1)
+        _, _, wl_attrs = wl_ha_calls[0]
+        self.assertEqual(wl_attrs["sev"], "HIGH")
+        self.assertEqual(wl_attrs["data"], wl_alerts[0]["data"])
+        self.assertIsNotNone(wl_attrs["data"])
+        self.assertEqual(wl_attrs["key"], "WATCHLIST:w:de:ad:be:ef:00:01")
+        self.assertTrue(wl_attrs["key"])
+        self.assertTrue(wl_attrs["ts"])
+
+        # Verify watchdog_state.json persists data and key for UI rendering.
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            persisted_out = json.load(f)
+        out_wl_alerts = [a for a in persisted_out.get("alerts", []) if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(out_wl_alerts), 1)
+        self.assertEqual(out_wl_alerts[0]["data"], wl_alerts[0]["data"])
+        self.assertEqual(out_wl_alerts[0]["key"], "WATCHLIST:w:de:ad:be:ef:00:01")
 
         # Verify no per-key SELECT last FROM wifi WHERE bssid=? queries were executed.
         per_key_queries = [q for q in executed_sql if "WHERE bssid" in q or "where bssid" in q]
@@ -319,6 +351,17 @@ class TestRfWatchdog(unittest.TestCase):
         # Next cycle with identical wifi timestamps and watch table should not mark dirty.
         base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
         self.assertFalse(wrote)
+
+        # Even if watch_state is rewound within the fresh() cooldown window, duplicate alert is suppressed.
+        base["watch_state"]["w:de:ad:be:ef:00:01"]["last"] = now_ts - 2500
+        ha_calls.clear()
+        with mock.patch("rf_watchdog.ha_push", side_effect=capture_ha_push):
+            base, alerts_after_cool, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertEqual([a for a in alerts_after_cool if a.get("rule") == "WATCHLIST_SEEN"], [])
+        self.assertEqual(
+            [c for c in ha_calls if c[0] == "sensor.rfdeck_alert" and c[1] == "WATCHLIST_SEEN"],
+            [],
+        )
 
     def test_skips_watchdog_json_writes_on_unchanged_cycles_while_updating_state(self):
         now_ts = time.time()
