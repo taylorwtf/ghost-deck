@@ -385,6 +385,116 @@ class TestMotionDetectorLogic(unittest.TestCase):
                 saw_motion = True
         self.assertTrue(saw_motion, "Expected MOTION during ambient walk-through")
 
+    def test_unassociated_top_k_ewma_ranking_and_hysteresis_prevent_rank_churn(self):
+        cfg = wml.DetectorConfig(
+            window_s=60.0,
+            short_window_s=10.0,
+            ambient_short_window_s=30.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=3,
+            ewma_alpha=0.25,
+            ambient_rank_hysteresis_dbm=2.0,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Warm up 3 anchor APs alongside a 4th candidate just below the K-th cutoff
+        for i in range(3):
+            res = det.update(
+                10.0 + i * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -50.0},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -55.0},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0},
+                        {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -66.0},
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertTrue(res["warmup_complete"])
+        self.assertEqual(
+            set(det._ambient_active_bssids),
+            {"aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"},
+        )
+
+        # Minor RSSI fluctuations around the K-th cutoff (AP4 transiently 1.5-2 dB above AP3)
+        # must NOT evict the warmed AP3 incumbent or trigger rank-churn warm-up resets.
+        fluctuations = [
+            (-66.0, -64.5),
+            (-65.5, -64.0),
+            (-66.0, -64.5),
+            (-65.5, -64.2),
+        ]
+        for idx, (ap3_rssi, ap4_rssi) in enumerate(fluctuations):
+            res = det.update(
+                25.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -50.0},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -55.0},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": ap3_rssi},
+                        {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": ap4_rssi},
+                    ],
+                },
+            )
+            self.assertTrue(res["warmup_complete"])
+            self.assertEqual(
+                set(det._ambient_active_bssids),
+                {"aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"},
+            )
+            self.assertNotIn("aa:bb:cc:dd:ee:04", det._ambient_windows)
+
+        # Sustained strong signal on AP4 (> 2 dBm above AP3 smoothed EWMA) cleanly promotes AP4
+        promoted = False
+        for idx in range(6):
+            det.update(
+                45.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -50.0},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -55.0},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -66.0},
+                        {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -58.0},
+                    ],
+                },
+            )
+            if "aa:bb:cc:dd:ee:04" in det._ambient_active_bssids:
+                promoted = True
+                break
+        self.assertTrue(promoted, "Expected AP4 to replace AP3 once its EWMA exceeds AP3 by > 2 dBm")
+
+    def test_scan_snapshot_freshness_with_age_and_tsf(self):
+        base = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "freq": 5180, "rssi_dbm": -55.0, "flags": "[ESS]", "ssid": "AP1", "age": 1.0, "tsf": 1000},
+            {"bssid": "aa:bb:cc:dd:ee:02", "freq": 2437, "rssi_dbm": -62.0, "flags": "[ESS]", "ssid": "AP2", "age": 1.2, "tsf": 2000},
+        ]
+        fp_base = wml.scan_results_fingerprint(base)
+        self.assertTrue(wml._is_scan_snapshot_fresh(None, fp_base))
+        self.assertFalse(wml._is_scan_snapshot_fresh(fp_base, fp_base))
+
+        # Only age increased (same cached BSS aging out) -> stale
+        aged = [dict(r, age=r["age"] + 5.0) for r in base]
+        self.assertFalse(wml._is_scan_snapshot_fresh(fp_base, wml.scan_results_fingerprint(aged)))
+
+        # Age decreased (fresh beacon received) -> fresh
+        refreshed_age = [dict(base[0], age=0.2), dict(base[1], age=0.3)]
+        self.assertTrue(wml._is_scan_snapshot_fresh(fp_base, wml.scan_results_fingerprint(refreshed_age)))
+
+        # TSF advanced -> fresh
+        refreshed_tsf = [dict(base[0], tsf=1500), dict(base[1], tsf=2500)]
+        self.assertTrue(wml._is_scan_snapshot_fresh(fp_base, wml.scan_results_fingerprint(refreshed_tsf)))
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
@@ -529,11 +639,11 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             (
                 "bssid / frequency / signal level / flags / ssid\n"
                 "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
-                "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+                "aa:bb:cc:dd:ee:02\t2437\t-61\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
             ),
             (
                 "bssid / frequency / signal level / flags / ssid\n"
-                "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-56\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
                 "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
             ),
             (
@@ -572,6 +682,7 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             iface="wlan0",
             unassociated_scan_mode=True,
             scan_interval_s=5.0,
+            scan_settle_delay_s=2.5,
             monotonic_fn=lambda: clock["t"],
         )
         detector = wml.MotionDetector(
@@ -588,28 +699,49 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         )
         self.addCleanup(sampler.close)
 
-        # First scan at t=100.0 triggers SCAN; rapid polls at t=100.5, 101.0 must NOT trigger SCAN
-        daemon.step()
+        # First scan at t=100.0 triggers SCAN only (SCAN_PENDING); rapid polls at t=100.5, 101.0
+        # must NOT trigger another SCAN or read SCAN_RESULTS before settle delay elapses.
+        doc_pending = daemon.step()
+        self.assertEqual(doc_pending["state"], "STANDBY")
+        self.assertEqual(doc_pending["reason"], "SCAN_PENDING")
+        self.assertEqual(server.received_cmds.count("SCAN"), 1)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 0)
+
         clock["t"] = 100.5
         daemon.step()
         clock["t"] = 101.0
         daemon.step()
         self.assertEqual(server.received_cmds.count("SCAN"), 1)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 0)
 
-        # Advance by 5.0 s per scan through stationary warm-up -> STILL
+        # Read settled scan #1 at t=102.5
+        clock["t"] = 102.5
+        daemon.step()
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 1)
+
+        # Advance by 5.0 s per scan (trigger + 2.5 s settle) through stationary warm-up -> STILL
         clock["t"] = 105.0
         daemon.step()
+        clock["t"] = 107.5
+        daemon.step()
         clock["t"] = 110.0
+        daemon.step()
+        clock["t"] = 112.5
         doc_still = daemon.step()
         self.assertEqual(doc_still["state"], "STILL")
         self.assertEqual(doc_still["sensing_mode"], "unassociated_scan")
         self.assertEqual(doc_still["ambient_bssid_count"], 2)
         self.assertEqual(server.received_cmds.count("SCAN"), 3)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 3)
 
         # Next two scans have strong multipath swing -> MOTION
         clock["t"] = 115.0
+        daemon.step()
+        clock["t"] = 117.5
         doc_m1 = daemon.step()
         clock["t"] = 120.0
+        daemon.step()
+        clock["t"] = 122.5
         doc_m2 = daemon.step()
         self.assertIn("MOTION", (doc_m1["state"], doc_m2["state"]))
 
@@ -621,6 +753,111 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             self.assertIn("roam_count", ev)
             self.assertIn("sensing_mode", ev)
             self.assertIn("ambient_bssid_count", ev)
+
+    def test_unassociated_scan_two_phase_and_duplicate_cache_preserves_variance(self):
+        td = tempfile.mkdtemp(prefix="mlab_stale_scan_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n")
+
+        stale_cached_payload = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-50\t[ESS]\tAP1\n"
+            "aa:bb:cc:dd:ee:02\t2437\t-60\t[ESS]\tAP2\n"
+        )
+        current_payload = {"raw": stale_cached_payload}
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                return current_payload["raw"]
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 10.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=proc_file,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            scan_settle_delay_s=2.5,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=3, ambient_short_window_s=30.0)
+        )
+        self.addCleanup(sampler.close)
+
+        # Tick 1 (t=10.0): triggers SCAN, must NOT read SCAN_RESULTS in the same tick
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertIs(reading["scan_fresh"], False)
+        self.assertIs(reading["scan_pending"], True)
+        self.assertEqual(server.received_cmds.count("SCAN"), 1)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 0)
+        res = detector.update(clock["t"], reading)
+        self.assertEqual(res["reason"], "SCAN_PENDING")
+        self.assertEqual(detector._ambient_windows, {})
+
+        # Tick 2 (t=12.0, < 2.5s settle): still pending, still no SCAN_RESULTS
+        clock["t"] = 12.0
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertIs(reading["scan_fresh"], False)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 0)
+
+        # Tick 3 (t=12.5, >= 2.5s settle): reads fresh scan #1
+        clock["t"] = 12.5
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertIs(reading["scan_fresh"], True)
+        self.assertEqual(server.received_cmds.count("SCAN_RESULTS"), 1)
+        detector.update(clock["t"], reading)
+
+        # Fresh scan #2 (using notify_scan_complete early at +0.5s) and #3 with real variance
+        for t_trig, r1, r2 in [(15.0, -56, -65), (20.0, -51, -59)]:
+            clock["t"] = t_trig
+            r_trig, _ = sampler.sample()
+            self.assertIs(r_trig["scan_pending"], True)
+            current_payload["raw"] = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"aa:bb:cc:dd:ee:01\t5180\t{r1}\t[ESS]\tAP1\n"
+                f"aa:bb:cc:dd:ee:02\t2437\t{r2}\t[ESS]\tAP2\n"
+            )
+            clock["t"] = t_trig + 0.5
+            sampler.notify_scan_complete()
+            r_done, _ = sampler.sample()
+            self.assertIs(r_done["scan_fresh"], True)
+            res = detector.update(clock["t"], r_done)
+
+        self.assertTrue(res["warmup_complete"])
+        self.assertGreater(res["variance"], 1.5)
+        variance_before_dups = res["variance"]
+        samples_before_dups = res["window_samples"]
+
+        # Subsequent scans returning identical cached payload must be flagged scan_fresh=False
+        # and must NOT append to _ambient_windows or collapse variance to zero.
+        for t_trig in (25.0, 30.0, 35.0):
+            clock["t"] = t_trig
+            sampler.sample()
+            clock["t"] = t_trig + 2.5
+            dup_reading, err = sampler.sample()
+            self.assertIsNone(err)
+            self.assertIs(dup_reading["scan_fresh"], False)
+            dup_res = detector.update(clock["t"], dup_reading)
+            self.assertEqual(dup_res["variance"], variance_before_dups)
+            self.assertEqual(dup_res["window_samples"], samples_before_dups)
+            self.assertGreater(dup_res["variance"], 0.0)
 
     def test_end_to_end_ap_roam_over_unix_socket_and_cli_flags(self):
         td = tempfile.mkdtemp(prefix="mlab_roam_e2e_")
@@ -689,9 +926,13 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         default_args = wml.build_arg_parser().parse_args([])
         self.assertFalse(default_args.unassociated_scan_mode)
         self.assertEqual(default_args.scan_interval_s, 5.0)
-        optin_args = wml.build_arg_parser().parse_args(["--unassociated-scan-mode", "--scan-interval-s", "7.5"])
+        self.assertEqual(default_args.scan_settle_delay_s, 2.5)
+        optin_args = wml.build_arg_parser().parse_args(
+            ["--unassociated-scan-mode", "--scan-interval-s", "7.5", "--scan-settle-delay-s", "3.0"]
+        )
         self.assertTrue(optin_args.unassociated_scan_mode)
         self.assertEqual(optin_args.scan_interval_s, 7.5)
+        self.assertEqual(optin_args.scan_settle_delay_s, 3.0)
 
     def test_jsonl_rotation_respects_disk_cap(self):
         td = tempfile.mkdtemp(prefix="mlab_rot_")
