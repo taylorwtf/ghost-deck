@@ -110,9 +110,17 @@ SNTP_TIMEOUT = _parse_sntp_timeout(
 PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
+INPUT_BIN = "/system/bin/input"
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
+
+BATTERY_CAPACITY_PATH = os.environ.get(
+    "DECK_BATTERY_CAPACITY_PATH", "/sys/class/power_supply/battery/capacity"
+)
+BATTERY_SHED_UI_PCT = 15
+BATTERY_SHED_DAEMONS_PCT = 8
+BATTERY_RESTORE_PCT = 22
 
 CORE_DAEMON_REL = (
     "deck_server.py",
@@ -121,6 +129,13 @@ CORE_DAEMON_REL = (
     "lte_decode.py",
     "rf_watchdog.py",
     "usb_pull.py",
+    "modem_log.py",
+    "gnss_log.py",
+    "talk_ptt.py",
+)
+
+SHED_DAEMON_REL = (
+    "lte_decode.py",
     "modem_log.py",
     "gnss_log.py",
     "talk_ptt.py",
@@ -586,6 +601,25 @@ DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 _PERIODIC_LOCK = threading.Lock()
 _PERIODIC_WORKERS = {}
+_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+
+
+def read_battery_capacity(path=None):
+    """Read battery capacity percentage (0-100) from sysfs; fail safe on missing/invalid input."""
+    target = BATTERY_CAPACITY_PATH if path is None else path
+    if not target:
+        return None, "empty battery capacity path"
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError as exc:
+        return None, "failed to read %s: %s" % (target, exc)
+    if not raw or not raw.isdigit():
+        return None, "non-numeric battery capacity %r in %s" % (raw, target)
+    cap = int(raw)
+    if cap < 0 or cap > 100:
+        return None, "out-of-range battery capacity %d in %s" % (cap, target)
+    return cap, ""
 
 
 class TargetHealth(object):
@@ -985,11 +1019,14 @@ def snapshot_proc(proc_root="/proc"):
 
 
 def find_python_daemon_pids(path, snapshot):
-    """Return list of PID strings for real /usr/bin/python3 -u <path> processes in snapshot."""
+    """Return all PIDs (as ints) whose cmdline matches /usr/bin/python3 -u <path>."""
     pids = []
     for pid, argv in snapshot:
         if len(argv) >= 3 and argv[0] == PYTHON_BIN and argv[1] == "-u" and argv[2] == path:
-            pids.append(pid)
+            try:
+                pids.append(int(pid))
+            except ValueError:
+                continue
     return pids
 
 
@@ -1104,6 +1141,62 @@ def _normalize_probe_result(res):
     return bool(res), "" if res else "probe failed"
 
 
+def _evaluate_battery_shedding(
+    base_deck,
+    snapshot,
+    refusal_state,
+    shed_state,
+    log_line,
+    battery_capacity_path=None,
+):
+    """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    shed_state.setdefault("shed_ui", False)
+    shed_state.setdefault("shed_daemons", False)
+
+    cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
+    cap, err = read_battery_capacity(cap_path)
+    if cap is None:
+        _record_refusal("battery_capacity", cap_path or "<battery>", err, refusal_state, log_line)
+        return
+
+    _clear_refusal("battery_capacity", refusal_state)
+
+    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
+        shed_state["shed_ui"] = True
+        log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
+        for cmd in (
+            [INPUT_BIN, "keyevent", "26"],
+            [AM_BIN, "force-stop", KIOSK_PKG],
+        ):
+            try:
+                subprocess.call(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
+
+    if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
+        shed_state["shed_daemons"] = True
+        log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+        for rel in SHED_DAEMON_REL:
+            daemon_path = os.path.join(base_deck, rel)
+            for pid in find_python_daemon_pids(daemon_path, snapshot):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+
+    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
+        shed_state["shed_ui"] = False
+        shed_state["shed_daemons"] = False
+        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+
+
 def run_cycle(
     deck_dir=None,
     daemons=None,
@@ -1122,6 +1215,8 @@ def run_cycle(
     server_probe=None,
     kill_fn=None,
     periodic_workers=None,
+    battery_capacity_path=None,
+    shed_state=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1148,6 +1243,7 @@ def run_cycle(
         )
     else:
         target_health = health_path
+    bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
 
     if daemons is None:
         daemon_list = (
@@ -1173,6 +1269,19 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
+    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    _evaluate_battery_shedding(
+        base_deck=base_deck,
+        snapshot=snapshot,
+        refusal_state=state,
+        shed_state=bstate,
+        log_line=log_line,
+        battery_capacity_path=battery_capacity_path,
+    )
+    shed_daemon_paths = {
+        os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
+    }
+
     # Determine active loopback probe for deck_server.py
     active_server_probe = server_probe
     if active_server_probe is None and proc_root == "/proc":
@@ -1180,6 +1289,8 @@ def run_cycle(
 
     # 1. Core Python daemons
     for path in daemon_list:
+        if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
+            continue
         target_key = os.path.relpath(path, base_deck) if path.startswith(base_deck + os.sep) else os.path.basename(path)
         pids = find_python_daemon_pids(path, snapshot)
         is_server = os.path.basename(path) == "deck_server.py"
@@ -1202,7 +1313,7 @@ def run_cycle(
                 # Consecutive probe failures reached threshold: terminate wedged process
                 log_line(
                     "[SUP] deck_server.py wedged after %d failed probes; terminating pid(s)=%s"
-                    % (t_health.probe_failures, ",".join(pids))
+                    % (t_health.probe_failures, ",".join(str(pid) for pid in pids))
                 )
                 _terminate_pids(pids, kill_fn=kill_fn)
                 reap_children(sup_state.tracked_procs)
@@ -1227,7 +1338,6 @@ def run_cycle(
                 )
                 log_line("[SUP] relaunched %s pid=%d" % (path, p.pid))
                 continue
-
             _clear_refusal(path, state)
             sup_state.record_healthy(target_key, ts, log_line)
             continue
@@ -1304,7 +1414,9 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if is_kiosk_alive(KIOSK_PKG, snapshot):
+    if bstate.get("shed_ui"):
+        _clear_refusal("kiosk", state)
+    elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
         sup_state.record_healthy("kiosk", ts, log_line)
     elif sup_state.can_retry("kiosk", ts):

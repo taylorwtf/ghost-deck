@@ -633,6 +633,59 @@ assert_fail "a506_zap.b02 remains absent after rollback" test -e "$PIL_FIRMWARE_
 assert_eq "rollback with missing originals leaves zero temp or backup files" "0" \
   "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
 
+# 12c. Mid-staging failure on a later segment (b01) cleans up earlier .tmp files and skips commit
+setup_case_env "mid_staging_cleanup"
+cat > "$PIL_PROC_MOUNTS" <<EOF
+/dev/block/bootdevice/by-name/modem $PIL_FIRMWARE_MOUNT ext4 ro,seclabel 0 0
+EOF
+printf 'ORIGINAL-LIVE-MDT\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt"
+printf 'ORIGINAL-LIVE-B00\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00"
+printf 'ORIGINAL-LIVE-B01\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01"
+printf 'ORIGINAL-LIVE-B02\n' > "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02"
+
+STAGED_CHMOD_LOG="$TMPDIR_ROOT/staged_chmod.log"
+MID_STAGE_MV_LOG="$TMPDIR_ROOT/mid_stage_mv.log"
+: > "$STAGED_CHMOD_LOG"
+: > "$MID_STAGE_MV_LOG"
+
+REAL_CHMOD=$(command -v chmod)
+cat > "$MOCK_BIN/chmod_fail_b01" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STAGED_CHMOD_LOG"
+case "\$*" in
+  *".a506_zap.b01.tmp."* )
+    exit 1
+    ;;
+esac
+exec "$REAL_CHMOD" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/chmod_fail_b01"
+
+cat > "$MOCK_BIN/mv_log_only" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MID_STAGE_MV_LOG"
+exec "$REAL_MV" "\$@"
+EOF
+chmod 755 "$MOCK_BIN/mv_log_only"
+
+PIL_CHMOD_BIN="$MOCK_BIN/chmod_fail_b01"
+PIL_MV_BIN="$MOCK_BIN/mv_log_only"
+
+assert_fail "mid-staging failure on b01 aborts restore" pil_guard_run
+assert_eq "mid-staging failure status is FAIL_RESTORE" "FAIL_RESTORE" "$PIL_LAST_STATUS"
+assert_eq "mid-staging staged mdt and b00 before failing on b01" "3" "$(wc -l < "$STAGED_CHMOD_LOG" | tr -d ' ')"
+assert_eq "mid-staging failure skips commit phase (zero mv calls)" "0" "$(wc -l < "$MID_STAGE_MV_LOG" | tr -d ' ')"
+assert_file_contains "mid-staging failure keeps original a506_zap.mdt intact" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.mdt" "ORIGINAL-LIVE-MDT"
+assert_file_contains "mid-staging failure keeps original a506_zap.b00 intact" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b00" "ORIGINAL-LIVE-B00"
+assert_file_contains "mid-staging failure keeps original a506_zap.b01 intact" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b01" "ORIGINAL-LIVE-B01"
+assert_file_contains "mid-staging failure keeps original a506_zap.b02 intact" "$PIL_FIRMWARE_IMAGE_DIR/a506_zap.b02" "ORIGINAL-LIVE-B02"
+assert_eq "mid-staging failure cleans up earlier temp files" "0" \
+  "$(find "$PIL_FIRMWARE_IMAGE_DIR" -maxdepth 1 \( -name '*.tmp.*' -o -name '*.bak.*' \) | wc -l | tr -d ' ')"
+assert_eq "mid-staging failure performs 2 mount calls (rw then ro)" "2" "$(wc -l < "$MOUNT_LOG" | tr -d ' ')"
+assert_eq "mid-staging failure op 1 is remount,rw" "mount -o remount,rw $PIL_FIRMWARE_MOUNT" "$(sed -n '1p' "$OP_LOG")"
+assert_eq "mid-staging failure op 2 is sync" "sync" "$(sed -n '2p' "$OP_LOG")"
+assert_eq "mid-staging failure op 3 is remount,ro" "mount -o remount,ro $PIL_FIRMWARE_MOUNT" "$(sed -n '3p' "$OP_LOG")"
+
 # ============================================================================
 # 13. Live fastboot flash in boot/flash-modem.sh succeeds without adb
 # ============================================================================
