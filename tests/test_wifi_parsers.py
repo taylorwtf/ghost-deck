@@ -354,6 +354,177 @@ class TestRfCollectorWifiPoll(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
 
+    def test_mwifiinfo_parses_quoted_comma_internal_quotes_hidden_and_6ghz(self):
+        cases = [
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:01, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -54, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n",
+                "aa:bb:cc:11:22:01",
+                ("MyLabAP", 36, 5180, -54, "LabVendor"),
+            ),
+            (
+                'mWifiInfo SSID: "Lab, Floor 2", BSSID: aa:bb:cc:11:22:02, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -61, Link speed: 72Mbps, Frequency: 2437MHz, Net ID: 2\n",
+                "aa:bb:cc:11:22:02",
+                ("Lab, Floor 2", 6, 2437, -61, "LabVendor"),
+            ),
+            (
+                'mWifiInfo SSID: ""Quoted"AP"", BSSID: aa:bb:cc:11:22:03, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -59, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 3\n",
+                "aa:bb:cc:11:22:03",
+                ('"Quoted"AP"', 36, 5180, -59, "LabVendor"),
+            ),
+            (
+                'mWifiInfo SSID: "", BSSID: aa:bb:cc:11:22:04, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -65, Link speed: 72Mbps, Frequency: 2412MHz, Net ID: 4\n",
+                "aa:bb:cc:11:22:04",
+                ("<hidden>", 1, 2412, -65, "LabVendor"),
+            ),
+            (
+                "mWifiInfo SSID: , BSSID: aa:bb:cc:11:22:05, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -66, Link speed: 72Mbps, Frequency: 2412MHz, Net ID: 5\n",
+                "aa:bb:cc:11:22:05",
+                ("<hidden>", 1, 2412, -66, "LabVendor"),
+            ),
+            (
+                'mWifiInfo SSID: "Lab6E", BSSID: aa:bb:cc:11:22:06, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -52, Link speed: 1200Mbps, Frequency: 5955MHz, Net ID: 6\n",
+                "aa:bb:cc:11:22:06",
+                ("Lab6E", 191, 5955, -52, "LabVendor"),
+            ),
+        ]
+        for payload, bssid, expected in cases:
+            fake_proc = subprocess.CompletedProcess(
+                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                returncode=0,
+                stdout=payload.encode("utf-8"),
+                stderr=b"",
+            )
+            st = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            ):
+                rf_collector.wifi_poll(self.db, self.oui, st)
+
+            self.assertEqual(st["wifi"], "LIVE", msg=payload)
+            self.assertEqual(st["wifi_src"], "dumpsys", msg=payload)
+            row = self.db.execute(
+                "SELECT ssid, chan, mhz, rssi, vendor FROM wifi WHERE bssid=?",
+                (bssid,),
+            ).fetchone()
+            self.assertEqual(row, expected, msg=payload)
+
+    def test_dumpsys_update_persists_vendor_and_preserves_cipher(self):
+        t0 = 1_750_000_000.0
+        self.db.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("aa:bb:cc:11:22:33", '"MyLabAP"', 36, 5180, -68, "[WPA2-PSK-CCMP][ESS]", "", t0, t0),
+        )
+        self.db.commit()
+
+        connected_payload = (
+            'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+            "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+            "RSSI: -51, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+        )
+        fake_proc = subprocess.CompletedProcess(
+            args=["/system/bin/sh", "-c", "dumpsys wifi"],
+            returncode=0,
+            stdout=connected_payload.encode("utf-8"),
+            stderr=b"",
+        )
+        st = {}
+        with (
+            mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+            mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            mock.patch.object(rf_collector.time, "time", return_value=t0 + 65.0),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st)
+
+        self.assertEqual(st["wifi"], "LIVE")
+        row = self.db.execute(
+            "SELECT ssid, chan, mhz, rssi, cipher, vendor, first, last FROM wifi WHERE bssid=?",
+            ("aa:bb:cc:11:22:33",),
+        ).fetchone()
+        self.assertEqual(
+            row,
+            ("MyLabAP", 36, 5180, -51, "[WPA2-PSK-CCMP][ESS]", "LabVendor", t0, t0 + 65.0),
+        )
+
+    def test_mwifiinfo_rejects_redacted_bssid_unknown_ssid_and_out_of_band_freq(self):
+        rejected_payloads = [
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: 02:00:00:00:00:00, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: 00:00:00:00:00:00, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "<unknown ssid>", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+            ),
+            (
+                "mWifiInfo SSID: <UNKNOWN SSID>, BSSID: aa:bb:cc:11:22:33, "
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -127, Link speed: 433Mbps, Frequency: 5180MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 2399MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 2501MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 4899MHz, Net ID: 1\n"
+            ),
+            (
+                'mWifiInfo SSID: "MyLabAP", BSSID: aa:bb:cc:11:22:33, '
+                "MAC: 02:00:00:00:00:00, Supplicant state: COMPLETED, "
+                "RSSI: -55, Link speed: 433Mbps, Frequency: 7126MHz, Net ID: 1\n"
+            ),
+        ]
+        for payload in rejected_payloads:
+            fake_proc = subprocess.CompletedProcess(
+                args=["/system/bin/sh", "-c", "dumpsys wifi"],
+                returncode=0,
+                stdout=payload.encode("utf-8"),
+                stderr=b"",
+            )
+            st = {}
+            with (
+                mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+                mock.patch.object(rf_collector.subprocess, "run", return_value=fake_proc),
+            ):
+                rf_collector.wifi_poll(self.db, self.oui, st)
+
+            self.assertEqual(st["wifi"], "STANDBY_DISCONNECTED", msg=payload)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0, msg=payload)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0, msg=payload)
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0, msg=payload)
+
 
 class TestRfCollectorWifiscanPoll(unittest.TestCase):
     def setUp(self):
