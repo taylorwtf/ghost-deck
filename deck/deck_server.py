@@ -2992,15 +2992,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             if path_only == "/map/apartment-map.js":
-                import urllib.request
                 try:
-                    self._send(200, open(MAP_CORE, "rb").read(), "text/javascript")
-                except Exception:
-                    try:
-                        with urllib.request.urlopen(HA_URL + "/local/apartment-map/apartment-map.js", timeout=10) as r:
-                            self._send(200, r.read(), "text/javascript")
-                    except Exception as e:
-                        self._send(502, str(e).encode())
+                    with open(MAP_CORE, "rb") as fh:
+                        body = fh.read()
+                except FileNotFoundError:
+                    self._send(404, b"apartment-map.js not found", "text/plain; charset=utf-8")
+                except OSError:
+                    LOGGER.exception("Failed to read MAP_CORE")
+                    self._send(500, b"failed to read apartment-map.js", "text/plain; charset=utf-8")
+                else:
+                    self._send(200, body, "text/javascript; charset=utf-8")
             else:
                 try:
                     body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
