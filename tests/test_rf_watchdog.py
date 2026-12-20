@@ -307,10 +307,19 @@ class TestRfWatchdog(unittest.TestCase):
         # Cycle 1 must fire WATCHLIST_SEEN without UnboundLocalError on ts.
         wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
         self.assertEqual(len(wl_alerts), 1)
-        self.assertIn("w:de:ad:be:ef:00:01", wl_alerts[0]["msg"])
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:w:de:ad:be:ef:00:01")
+        self.assertIn("w:de:ad:be:ef:00:01", wl_alerts[0]["data"])
+        self.assertIn("back after", wl_alerts[0]["data"])
+        self.assertNotIn("msg", wl_alerts[0])
         self.assertTrue(wrote)
         self.assertNotIn("w:stale:key", base["watch_state"])
         self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], now_ts - 10, places=3)
+
+        wl_events = self._fetch_events("WATCHLIST_SEEN")
+        self.assertEqual(len(wl_events), 1)
+        self.assertEqual(wl_events[0][1], "watch")
+        self.assertEqual(wl_events[0][2], "WATCHLIST_SEEN")
+        self.assertEqual(wl_events[0][3], "w:de:ad:be:ef:00:01")
 
         # Verify no per-key SELECT last FROM wifi WHERE bssid=? queries were executed.
         per_key_queries = [q for q in executed_sql if "WHERE bssid" in q or "where bssid" in q]
@@ -319,6 +328,93 @@ class TestRfWatchdog(unittest.TestCase):
         # Next cycle with identical wifi timestamps and watch table should not mark dirty.
         base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
         self.assertFalse(wrote)
+
+    def test_watchlist_seen_ha_push_payload_and_cooldown_suppresses_duplicates(self):
+        t0 = 1_700_000_000.0
+        watched_bssid = "de:ad:be:ef:00:99"
+        watched_key = "w:" + watched_bssid
+
+        self._insert_wifi([
+            (watched_bssid, "TargetNet", 1, 2412, -58, "WPA2", "V", t0 - 5000, t0 - 10),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", (watched_key, t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        pushes = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushes.append((entity, state, attrs))
+
+        base = {
+            "bssids": {
+                watched_bssid: {"ssid": "TargetNet", "first": t0 - 5000},
+            },
+            "ssid_bss": {
+                "TargetNet": {watched_bssid: 2412},
+            },
+            # 45m offline gap: (t0 - 10) - (t0 - 2710) == 2700s (45m)
+            "watch_state": {
+                watched_key: {"last": t0 - 2710},
+            },
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:" + watched_key)
+        self.assertEqual(wl_alerts[0]["data"], watched_key + " back after 45m offline")
+        self.assertNotIn("msg", wl_alerts[0])
+
+        # Verify HA push received populated data and key attributes for WATCHLIST_SEEN.
+        wl_pushes = [p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_pushes), 1)
+        _, _, attrs = wl_pushes[0]
+        self.assertEqual(attrs["sev"], "HIGH")
+        self.assertEqual(attrs["key"], "WATCH:" + watched_key)
+        self.assertEqual(attrs["data"], watched_key + " back after 45m offline")
+        self.assertTrue(attrs["ts"])
+
+        # Exactly one DB event logged on the fresh firing.
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
+
+        # Within 900s cooldown, simulate a second reappearance with a different offline duration (46m offline).
+        # Cooldown must key on watched_key rather than the message text, suppressing both alert and DB event,
+        # while still advancing base["watch_state"][watched_key]["last"].
+        t1 = t0 + 60.0
+        self._insert_wifi([
+            (watched_bssid, "TargetNet", 1, 2412, -58, "WPA2", "V", t0 - 5000, t1 - 5),
+        ])
+        base["watch_state"][watched_key] = {"last": (t1 - 5) - 2760}  # 46m offline
+
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t1 - 5, places=3)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]), 1)
+        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 1)
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 1)
+
+        # After the 900s cooldown expires, a new reappearance fires both alert and DB event.
+        t2 = t0 + 901.0
+        self._insert_wifi([
+            (watched_bssid, "TargetNet", 1, 2412, -58, "WPA2", "V", t0 - 5000, t2 - 5),
+        ])
+        base["watch_state"][watched_key] = {"last": (t2 - 5) - 2820}  # 47m offline
+
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        wl_alerts_after = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts_after), 2)
+        self.assertEqual(wl_alerts_after[-1]["data"], watched_key + " back after 47m offline")
+        self.assertEqual(wl_alerts_after[-1]["key"], "WATCH:" + watched_key)
+        self.assertEqual(len([p for p in pushes if p[0] == "sensor.rfdeck_alert" and p[1] == "WATCHLIST_SEEN"]), 2)
+        self.assertEqual(len(self._fetch_events("WATCHLIST_SEEN")), 2)
 
     def test_skips_watchdog_json_writes_on_unchanged_cycles_while_updating_state(self):
         now_ts = time.time()
@@ -462,7 +558,8 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len(new_bssid_alerts), 1)
         self.assertEqual(len(evil_twin_alerts), 0)
         self.assertEqual(len(watch_alerts), 1)
-        self.assertIn("w:aa:bb:cc:dd:ee:ff", watch_alerts[0]["msg"])
+        self.assertEqual(watch_alerts[0]["key"], "WATCH:w:aa:bb:cc:dd:ee:ff")
+        self.assertIn("w:aa:bb:cc:dd:ee:ff", watch_alerts[0]["data"])
 
         conn = sqlite3.connect(self.db_path)
         try:

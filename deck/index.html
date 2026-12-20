@@ -2071,11 +2071,13 @@ function fXlbl(k){return k;}
 function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
  var tb=trendBadge(INS.contacts[k].slope);
  return tb?tb.html:'';}
-function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){return r.json()}).then(function(d){
- WATCH={};for(var i=0;i<(d.watch||[]).length;i++)WATCH[d.watch[i]]=1;
- OCC=d.occ||{};PRES=d.presence_1h||0;
- if(DRAWK&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});}).catch(function(){});
- fetch("/api/hists").then(function(r){return r.json()}).then(function(h){HISTS=h||{};HISTS_REV++;if(VIEW==="fx")drawFx2();if(VIEW==="graph")drawSigLab(false);if(M)render()}).catch(function(){});}
+function fm(){_LAST_FETCH.fm=Date.now();fetch("/api/meta").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+ if(!d||typeof d!=="object"||Array.isArray(d))return;
+ WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
+ OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
+ if(DRAWK&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
+ if(M)render();}).catch(function(){});
+ fetch("/api/hists").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){if(!h||typeof h!=="object"||Array.isArray(h))return;HISTS=h;HISTS_REV++;if(VIEW==="fx")drawFx2();if(VIEW==="graph")drawSigLab(false);if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
  if(!d)return;
@@ -3398,7 +3400,6 @@ var BOOT_RAF=0;
 
 
 // ================= W3 PRESENCE =================
-var PRES=null;
 function loadPres(){if(!INS){fetchINS();}
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
@@ -3563,7 +3564,7 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   L.push("FIELD events 24h: "+F.evts.length);
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
- L.push("WATCHED: "+((M&&M.watch)||[]).join(", ")||"none");
+ L.push("WATCHED: "+(Object.keys(WATCH||{}).join(", ")||"none"));
  $("repB").textContent=L.join("\n");$("rep").style.display="block";}
 $("repX").onclick=function(){$("rep").style.display="none";};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
