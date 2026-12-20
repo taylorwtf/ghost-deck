@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, sqlite3, time
+import json, os, queue, sqlite3, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -13,9 +13,21 @@ WD_RESET = "/data/adb/edge-core/wd_reset"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
+HA_URL = os.environ.get("HA_URL", "http://192.168.137.1:8123")  # operator-authoritative; old HA IPs are banned, do not reintroduce
+HA_TOKEN_FILE = "/root/deck/ha_token"
+HA_TIMEOUT = 2
+HA_QUEUE_MAX = 64
+HA_BACKOFF_BASE = 5.0
+HA_BACKOFF_MAX = 60.0
 CYCLE = 10
 EVIL_TWIN_RECENCY_S = 300
 _hb = 0
+_ha_lock = threading.Lock()
+_ha_queue = None
+_ha_worker = None
+_ha_consec_fails = 0
+_ha_cooldown_until = 0.0
+_HA_STOP = object()
 
 ALERT_T = {}
 def fresh(rule, key, cool=900):
@@ -29,20 +41,114 @@ def fresh(rule, key, cool=900):
 
 def now(): return time.strftime("%FT%T%z")
 
-def ha_push(entity, state, attrs):
-    # Home Assistant REST push; best-effort sink for phone-side alerting
+def _read_ha_token():
     try:
-        import urllib.request
-        with open("/root/deck/ha_token") as f:
-            tok = f.read().strip()
+        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _ha_deliver(entity, state, attrs):
+    global _ha_consec_fails, _ha_cooldown_until
+    now_mono = time.monotonic()
+    if now_mono < _ha_cooldown_until:
+        return
+    base_url = (HA_URL or "").strip().rstrip("/")
+    if not base_url:
+        return
+    tok = _read_ha_token()
+    if not tok:
+        return
+    try:
         req = urllib.request.Request(
-            "http://172.20.10.8:8123/api/states/" + entity,
+            f"{base_url}/api/states/{entity}",
             data=json.dumps({"state": str(state), "attributes": attrs}).encode(),
             headers={"Authorization": "Bearer " + tok,
                      "Content-Type": "application/json"}, method="POST")
-        urllib.request.urlopen(req, timeout=5).read()
+        with urllib.request.urlopen(req, timeout=HA_TIMEOUT) as resp:
+            resp.read()
+        _ha_consec_fails = 0
+        _ha_cooldown_until = 0.0
     except Exception:
-        pass
+        _ha_consec_fails += 1
+        delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
+        _ha_cooldown_until = time.monotonic() + delay
+
+
+def _ha_worker_loop(q):
+    while True:
+        item = q.get()
+        try:
+            if item is _HA_STOP:
+                return
+            entity, state, attrs = item
+            _ha_deliver(entity, state, attrs)
+        finally:
+            q.task_done()
+
+
+def _ensure_ha_worker():
+    global _ha_queue, _ha_worker
+    with _ha_lock:
+        if _ha_queue is None:
+            _ha_queue = queue.Queue(maxsize=HA_QUEUE_MAX)
+        if _ha_worker is None or not _ha_worker.is_alive():
+            q = _ha_queue
+            _ha_worker = threading.Thread(
+                target=_ha_worker_loop,
+                args=(q,),
+                name="rf-watchdog-ha-push",
+                daemon=True,
+            )
+            _ha_worker.start()
+        return _ha_queue
+
+
+def stop_ha_worker(timeout=5.0, drain=True):
+    """Stop the background HA push worker and reset queue/backoff state."""
+    global _ha_queue, _ha_worker, _ha_consec_fails, _ha_cooldown_until
+    with _ha_lock:
+        q = _ha_queue
+        t = _ha_worker
+        _ha_queue = None
+        _ha_worker = None
+    if q is not None:
+        if not drain:
+            while True:
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except queue.Empty:
+                    break
+            try:
+                q.put_nowait(_HA_STOP)
+            except queue.Full:
+                pass
+        else:
+            try:
+                q.put(_HA_STOP, timeout=timeout)
+            except queue.Full:
+                pass
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+    with _ha_lock:
+        _ha_consec_fails = 0
+        _ha_cooldown_until = 0.0
+
+
+def ha_push(entity, state, attrs):
+    # Home Assistant REST push; non-blocking best-effort sink for phone-side alerting
+    base_url = (HA_URL or "").strip().rstrip("/")
+    if not base_url:
+        return False
+    payload_attrs = dict(attrs) if isinstance(attrs, dict) else attrs
+    q = _ensure_ha_worker()
+    try:
+        q.put_nowait((entity, state, payload_attrs))
+        return True
+    except queue.Full:
+        return False
 
 
 def normalize_base(base):
@@ -256,17 +362,21 @@ def run_cycle(base, alerts, dirty=False):
         db.commit()
     finally:
         db.close()
-    # push alerts newer than last cursor; HA link heartbeat once a minute
+    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
+    pending_pushes = []
     for a in alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
-            ha_push("sensor.rfdeck_alert", a.get("rule"),
-                    {"sev": a.get("sev"), "data": a.get("data"),
-                     "key": a.get("key", ""), "ts": a.get("ts")})
+            pending_pushes.append((
+                "sensor.rfdeck_alert",
+                a.get("rule"),
+                {"sev": a.get("sev"), "data": a.get("data"),
+                 "key": a.get("key", ""), "ts": a.get("ts")},
+            ))
     global _hb
     _hb += 1
     if _hb % 6 == 1:
-        ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
+        pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     alerts = alerts[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
@@ -280,6 +390,8 @@ def run_cycle(base, alerts, dirty=False):
         with open(tmp, "w") as f:
             json.dump(base, f)
         os.replace(tmp, BASE)
+    for entity, state, attrs in pending_pushes:
+        ha_push(entity, state, attrs)
     return base, alerts, dirty
 
 
