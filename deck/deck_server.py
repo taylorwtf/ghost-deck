@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +22,8 @@ READF_ALLOWED_FILENAMES = (
     "watchdog_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
+GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -1289,6 +1291,132 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+def _parse_guard_pid(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text.isdigit():
+        return None
+    pid = int(text)
+    return pid if pid > 0 else None
+
+
+def _is_guard_pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    # Non-blocking reap in case the guard was spawned by this process and already exited
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Check /proc/<pid>/stat to avoid treating a zombie process as live
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 1:].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _import_write_guard_state():
+    try:
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+
+
+def _read_battery_capacity():
+    raw = rd(f"{B}/capacity")
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _handle_guard_toggle(value):
+    pidf = f"{SENT}/guard-daemon.pid"
+    statef = f"{SENT}/guard.state"
+    pid = _parse_guard_pid(rd(pidf))
+
+    if value == "off":
+        stopped_live = False
+        if pid is not None and _is_guard_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped_live = True
+            except ProcessLookupError:
+                stopped_live = False
+            except PermissionError as exc:
+                return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+        try:
+            _write_op_file_atomic(pidf, b"")
+        except OSError as exc:
+            LOGGER.warning("failed to clear %s: %s", pidf, exc)
+        if not stopped_live:
+            write_guard_state = _import_write_guard_state()
+            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            if not ok:
+                return {"ok": False, "err": err or "failed to write guard.state"}
+        evt("CTRL", "guard OFF")
+        return {"ok": True}
+
+    if pid is not None and _is_guard_pid_alive(pid):
+        evt("CTRL", f"guard already running (pid {pid})")
+        return {"ok": True, "pid": pid, "already_running": True}
+
+    child_env = os.environ.copy()
+    child_env["DECK_LAB_POWER_PROFILE"] = "1"
+    cmd = [
+        sys.executable or "/usr/bin/python3",
+        GUARD_SCRIPT,
+        "--guard-state-path",
+        statef,
+        *GUARD_EXTRA_ARGS,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return {"ok": False, "err": str(exc)}
+    try:
+        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+    except OSError as exc:
+        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+    evt("CTRL", f"guard ON (pid {proc.pid})")
+    return {"ok": True, "pid": proc.pid}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1325,15 +1453,7 @@ def do_action(p, auth_token=None):
         evt("CTRL", f"brightness -> {v}/{mx}")
         return {"ok": True, "v": v}
     if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
