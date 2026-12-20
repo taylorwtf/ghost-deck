@@ -294,6 +294,10 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .fld input,.fld textarea{flex:0 0 auto;width:100%}
 #opPrompt{width:100%;resize:none;line-height:1.45;margin-top:8px}
 .fld #opPrompt{margin-top:0}
+.field-err{color:#ff7aa8;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:11px;font-weight:700;letter-spacing:.4px;line-height:1.45;margin-top:6px}
+.field-err:empty{margin:0;padding:0;height:0;overflow:hidden}
+#deckAuthErr:not(:empty){margin:0 0 12px 0}
+[aria-invalid="true"]{border-color:#ff7aa8!important}
 /* Reactive HUD Operator Dock (ng13) + Grok Studio Drawer (ng14) */
 .op-hd-btns{display:flex;align-items:center}
 .op-mini{display:inline-flex;align-items:center;height:20px;padding:0 7px;margin-left:5px;border:1px solid var(--ui-border-default);border-radius:2px;background:#0d1322;color:#b2bdd2;font-size:9px;font-weight:800;letter-spacing:1.1px;cursor:pointer;user-select:none}
@@ -830,12 +834,13 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:12px;line-height:1.6;color:#c8cdd8;margin:0"></pre>
   <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
  </div>
- <div id="toast"></div>
+ <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
  <div id="drawer" class="ovl scroll-region" tabindex="0" role="region" aria-label="Contact details">
   <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160"></canvas>
   <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
+  <div id="dwNErr" class="field-err" role="alert"></div>
  </div>
  <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Contact search">
   <div class="ovh"><span>CONTACT SEARCH</span><span class="x" id="palX">CLOSE</span></div>
@@ -856,7 +861,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   </div>
   <div class="fld" style="margin-top:8px">
    <label class="fld-lbl" for="opPrompt">Operator prompt</label>
-   <textarea id="opPrompt" rows="3" placeholder="Describe your cyberpunk anime operator (automatically styled on pure #000000 with #2dccd3 cyan &amp; #e21b79 magenta rim lighting, zero text)..."></textarea>
+   <textarea id="opPrompt" rows="3" aria-required="true" placeholder="Describe your cyberpunk anime operator (automatically styled on pure #000000 with #2dccd3 cyan &amp; #e21b79 magenta rim lighting, zero text)..."></textarea>
+   <div id="opPromptErr" class="field-err" role="alert"></div>
   </div>
   <div class="dwrow">
    <div class="fld">
@@ -869,7 +875,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
   </div>
   <div class="dwrow" style="justify-content:space-between">
-   <span id="opGenStat" class="dim" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
+   <span id="opGenStat" class="dim" role="status" aria-live="polite" style="font-size:11px">READY &middot; AUTO-KEYS TO #000000</span>
    <span class="btn op-go" id="opGoBtn">GENERATE WITH GROK</span>
   </div>
  </div>
@@ -923,6 +929,38 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
 
 <script>
 
+function _resolveEl(el){return typeof el==="string"?document.getElementById(el):el;}
+function setFieldError(inputEl,errEl,message,opts){
+ var inp=_resolveEl(inputEl),err=_resolveEl(errEl);
+ if(err){err.textContent=message?String(message):"";}
+ if(inp){
+  inp.setAttribute("aria-invalid","true");
+  if(err&&err.id){
+   var cur=(inp.getAttribute("aria-describedby")||"").trim();
+   var parts=cur?cur.split(/\s+/):[];
+   if(parts.indexOf(err.id)===-1){parts.push(err.id);}
+   inp.setAttribute("aria-describedby",parts.join(" "));
+  }
+  if(!opts||opts.focus!==false){try{inp.focus();}catch(e){}}
+ }
+}
+function clearFieldError(inputEl,errEl){
+ var inp=_resolveEl(inputEl),err=_resolveEl(errEl);
+ if(err){err.textContent="";}
+ if(inp){
+  inp.removeAttribute("aria-invalid");
+  if(err&&err.id){
+   var cur=(inp.getAttribute("aria-describedby")||"").trim();
+   if(cur){
+    var parts=cur.split(/\s+/),kept=[],i;
+    for(i=0;i<parts.length;i++){if(parts[i]&&parts[i]!==err.id)kept.push(parts[i]);}
+    if(kept.length){inp.setAttribute("aria-describedby",kept.join(" "));}
+    else{inp.removeAttribute("aria-describedby");}
+   }
+  }
+ }
+}
+
 (function(){
  function _readMetaToken(){
   var m=document.querySelector('meta[name="deck-token"]');
@@ -948,7 +986,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   try{return sessionStorage.getItem("deck_token")||"";}catch(e){return "";}
  };
  var _authPromptOpen=false;
- window.showDeckAuthPrompt=function(){
+ window.showDeckAuthPrompt=function(reasonMsg){
   if(_authPromptOpen||document.getElementById("deckAuthOverlay"))return;
   _authPromptOpen=true;
   var ov=document.createElement("div");
@@ -957,17 +995,49 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
    '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
    '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
-   '<input id="deckAuthInput" class="ui-ctrl ui-auth-input" type="password" autocomplete="off" placeholder="Bearer token">'+
+   '<input id="deckAuthInput" class="ui-ctrl ui-auth-input" type="password" autocomplete="off" aria-required="true" placeholder="Bearer token">'+
+   '<div id="deckAuthErr" class="field-err" role="alert"></div>'+
    '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
    '</div>';
   document.body.appendChild(ov);
   var inp=document.getElementById("deckAuthInput");
+  var errEl=document.getElementById("deckAuthErr");
   var btn=document.getElementById("deckAuthBtn");
+  var _submitting=false;
+  if(reasonMsg){setFieldError(inp,errEl,reasonMsg,{focus:false});}
+  inp.addEventListener("input",function(){clearFieldError(inp,errEl);});
   function submit(){
+   if(_submitting)return;
    var v=(inp.value||"").trim();
-   if(!v)return;
-   try{sessionStorage.setItem("deck_token",v);}catch(e){}
-   location.reload();
+   if(!v){setFieldError(inp,errEl,"Bearer token is required.");return;}
+   clearFieldError(inp,errEl);
+   if(!_origFetch){
+    try{sessionStorage.setItem("deck_token",v);}catch(e){}
+    location.reload();
+    return;
+   }
+   _submitting=true;
+   btn.disabled=true;
+   btn.textContent="VERIFYING...";
+   _origFetch.call(window,"/api/meta",{method:"GET",headers:{"Authorization":"Bearer "+v}})
+    .then(function(resp){
+     _submitting=false;
+     btn.disabled=false;
+     btn.textContent="AUTHENTICATE";
+     if(resp&&resp.ok){
+      try{sessionStorage.setItem("deck_token",v);}catch(e){}
+      location.reload();
+     }else if(resp&&resp.status===401){
+      setFieldError(inp,errEl,"Invalid bearer token (HTTP 401). Check /root/deck/deck_token.");
+     }else{
+      setFieldError(inp,errEl,"Authentication check failed (HTTP "+(resp?resp.status:"error")+").");
+     }
+    }).catch(function(){
+     _submitting=false;
+     btn.disabled=false;
+     btn.textContent="AUTHENTICATE";
+     setFieldError(inp,errEl,"Network error verifying bearer token.");
+    });
   }
   btn.onclick=submit;
   inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
@@ -995,7 +1065,9 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     init.headers=hdrs;
    }
    return _origFetch.call(window,input,init).then(function(resp){
-    if(isProtected&&resp&&resp.status===401){window.showDeckAuthPrompt();}
+    if(isProtected&&resp&&resp.status===401){
+     window.showDeckAuthPrompt("Session unauthorized or token expired (HTTP 401). Enter a valid bearer token.");
+    }
     return resp;
    });
   };
@@ -2433,6 +2505,7 @@ function openDrawer(skey){if(!skey)return;DRAWK=skey;
   $("dwB").innerHTML='<div class="kv">'+h+'</div>';
   $("dwN").value=d.note||"";
   DW.watchKey=(d.key&&d.key.indexOf("c:")===0&&f.pci!=null&&f.earfcn!=null)?("L:"+f.pci+":"+f.earfcn):d.key;
+  clearFieldError($("dwN"),$("dwNErr"));
   $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
   $("drawer").style.display="block";drawDW();}).catch(function(){});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=(DW.hist||[]).slice().sort(function(a,b){return a[0]-b[0];});
@@ -2447,8 +2520,9 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var 
  x.fillStyle="#5fa8a6";x.font="12px 'JetBrains Mono'";
  x.fillText("-110 dBm",8,152);x.fillText("-30 dBm",8,16);
  var lp=pts[pts.length-1];x.fillStyle="#00FFCC";x.fillText(lp[1]+" dBm "+ago(lp[0])+" ago",660,16);}
-function closeDrawer(){$("drawer").style.display="none";DRAWK=null;}
+function closeDrawer(){$("drawer").style.display="none";DRAWK=null;clearFieldError($("dwN"),$("dwNErr"));}
 $("dwX").onclick=closeDrawer;
+if($("dwN"))$("dwN").addEventListener("input",function(){clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
  var wkey=DW.watchKey||DW.key;
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
@@ -2456,8 +2530,25 @@ $("dwS").onclick=function(){if(!DW)return;
   .then(function(){if(typeof FNEXT!=="undefined")FNEXT=0;fm();});};
 $("dwNB").onclick=function(){if(!DW)return;
  var wkey=DW.watchKey||DW.key;
+ var inp=$("dwN"),errEl=$("dwNErr");
+ clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:"note_set",key:wkey,txt:$("dwN").value})}).then(function(){toast("note saved");});};
+  body:JSON.stringify({action:"note_set",key:wkey,txt:inp.value})})
+ .then(function(r){
+  return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+ })
+ .then(function(res){
+  if(res.ok&&res.data&&res.data.ok){
+   clearFieldError(inp,errEl);
+   toast("note saved");
+  }else{
+   var msg=(res.data&&res.data.err)?("Failed to save note: "+res.data.err):("Failed to save note (HTTP "+(res.status||"error")+").");
+   setFieldError(inp,errEl,msg);
+  }
+ })
+ .catch(function(){
+  setFieldError(inp,errEl,"Network error saving note.");
+ });};
 var PCMD=[["GO HUB","hud"],["GO WI-FI","wifi"],["GO LTE","lte"],["GO ALERTS","alr"],["GO FORENSICS","fx"],["GO FIELD","field"],["GO PRESENCE","pres"],["GO GRAPH","graph"],["GO ACTIONS","act"],["SCENE PATROL","sp"],["SCENE HUNT","sh"],["SCENE SLEEP","ss"],["SHIFT REPORT","rep"],["TIME -60m","tm60"],["TIME -6h","tm360"],["GO LIVE","live"],["SOUND ON/OFF","snd"],["NIGHT MODE","night"]];
 function palList(q){var cons=normContacts(),out=[],i;
  q=(q||"").toLowerCase();
@@ -3450,8 +3541,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
- function closeOpDrawer(){sfx("detent");var d=$("opDrawer");if(d)d.style.display="none";}
+ function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
+ function closeOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="none";}
  var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
  var og=$("opGenBtn");if(og)og.onclick=openOpDrawer;
  var ox=$("opDrwX");if(ox)ox.onclick=closeOpDrawer;
@@ -3463,33 +3554,44 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   for(var i=0;i<OP_STATE.items.length;i++){if(OP_STATE.items[i].portrait===cur){idx=(i+1)%OP_STATE.items.length;break;}}
   selectOperator(OP_STATE.items[idx]);
  };
+ var opPr=$("opPrompt");
+ if(opPr)opPr.addEventListener("input",function(){clearFieldError(opPr,$("opPromptErr"));});
  var chips=document.querySelectorAll("#opPresets .op-chip");
  for(var ci=0;ci<chips.length;ci++){
-  chips[ci].onclick=function(){sfx("detent");var pr=$("opPrompt");if(pr)pr.value=this.getAttribute("data-p")||"";};
+  chips[ci].onclick=function(){sfx("detent");var pr=$("opPrompt");if(pr){pr.value=this.getAttribute("data-p")||"";clearFieldError(pr,$("opPromptErr"));}};
  }
  var go=$("opGoBtn");
  if(go)go.onclick=function(){
-  var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat");
+  var pr=$("opPrompt"),nm=$("opName"),ky=$("opKey"),st=$("opGenStat"),errEl=$("opPromptErr");
   var prompt=(pr&&pr.value||"").trim();
-  if(!prompt){if(st)st.textContent="PROMPT REQUIRED";return;}
+  if(!prompt){setFieldError(pr,errEl,"Operator prompt is required.");if(st)st.textContent="PROMPT REQUIRED";return;}
+  clearFieldError(pr,errEl);
   sfx("lock");
   go.textContent="SYNTHESIZING...";
   if(st)st.textContent="CALLING XAI GROK IMAGINE...";
   fetch("/api/operator/generate",{method:"POST",headers:{"Content-Type":"application/json"},
    body:JSON.stringify({prompt:prompt,name:(nm&&nm.value||"").trim(),api_key:(ky&&ky.value||"").trim(),save_key:true})})
-  .then(function(r){return r.json();})
-  .then(function(d){
+  .then(function(r){
+   return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+  })
+  .then(function(res){
    go.textContent="GENERATE WITH GROK";
-   if(d&&d.ok&&d.active){
+   var d=res.data;
+   if(res.ok&&d&&d.ok&&d.active){
+    clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
     applyOperator(d.active);loadOperators();sfx("lock");toast("operator "+d.active.name+" live");
    }else{
-    if(st)st.textContent=(d&&d.err)||"GENERATION FAILED";
+    var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));
+    setFieldError(pr,errEl,msg);
+    if(st)st.textContent=msg;
     sfx("alert");
    }
-  }).catch(function(e){
+  }).catch(function(){
    go.textContent="GENERATE WITH GROK";
+   setFieldError(pr,errEl,"Network error calling operator generator.");
    if(st)st.textContent="NETWORK ERROR";
+   sfx("alert");
   });
  };
 

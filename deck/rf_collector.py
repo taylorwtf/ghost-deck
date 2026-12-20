@@ -170,7 +170,53 @@ def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCH
             pass
     return total_deleted
 
+def wifiscan_poll(db, oui, st):
+    # Native helper writes scan rows to its private dir; boot hook binds it at
+    # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
+    for path in ("/data/adb/edge-core/wifiscan/wifi_scan.json",
+                 "/data/adb/edge-core/wifi_scan.json"):
+        try:
+            with open(path) as fh:
+                doc = json.load(fh)
+        except Exception:
+            continue
+        ts = doc.get("ts", 0)
+        rows = doc.get("rows", [])
+        if not rows or ts < time.time() - 120:
+            continue
+        now = time.time()
+        n = 0
+        for r in rows:
+            try:
+                ssid, bssid, lvl, chan, mhz, caps = r[0], r[1], r[2], r[3], r[4], (r[5] if len(r) > 5 else "?")
+            except Exception:
+                continue
+            if not bssid or ":" not in bssid:
+                continue
+            b6 = bssid.replace(":", "")[:6].upper()
+            vend = oui.get(b6, "")
+            row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
+            if row:
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,cipher=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, lvl, caps or "?", vend, now, bssid))
+                hist_add(db, "w:" + bssid, lvl, now)
+            else:
+                db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+                           (bssid, ssid, chan, mhz, lvl, caps or "?", vend, now, now))
+                db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                           (now, "wifi", "new_bss", bssid + " " + ssid))
+            n += 1
+        if n:
+            db.commit()
+            st["wifi"] = "LIVE"
+            st["wifi_networks"] = n
+            st["wifi_src"] = "wifiscan"
+            return True
+    return False
+
 def wifi_poll(db, oui, st):
+    if wifiscan_poll(db, oui, st):
+        return
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
         rows = dumpsys_bss()
