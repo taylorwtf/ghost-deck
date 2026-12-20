@@ -153,6 +153,7 @@ reset_env() {
   BCB_MISC_LINK="$CASE_DIR/by-name/misc"
   BCB_MISC_ALT_LINK="$CASE_DIR/by-name/misc-alt-absent"
   BCB_BACKUP_DIR="$CASE_DIR/backup"
+  BCB_MAX_BACKUPS=10
   BCB_LOG_FILE="$TEST_LOG"
   BCB_KMSG_PATH="$TEST_KMSG"
   BCB_EXPECTED_UID="$CURRENT_UID"
@@ -517,6 +518,203 @@ chmod 600 "$BCB_MODE_LOG"
 )
 BCB_MODE_RC=$?
 assert_eq "boot/bcb_hygiene.sh fallback verify_trusted_dir and verify_trusted_log pass full mode matrix" "$BCB_MODE_RC" "0"
+
+# ============================================================================
+# 11. Single-line /dev/kmsg deduplication when BCB_LOG_FILE is empty
+# ============================================================================
+reset_env "case_kmsg_dedup_same"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+mkdir -p "$CASE_DIR/chroot/root/deck/logs"
+chmod 700 "$CASE_DIR/chroot" "$CASE_DIR/chroot/root" "$CASE_DIR/chroot/root/deck" "$CASE_DIR/chroot/root/deck/logs"
+_saved_ch="${CH:-}"
+_saved_deck_dir="${DECK_DIR:-}"
+_saved_log_dir="${LOG_DIR:-}"
+_saved_host_log="${HOST_LOG:-}"
+_saved_kmsg="${KMSG:-}"
+_saved_deck_uid="${DECK_EXPECTED_UID:-}"
+CH="$CASE_DIR/chroot"
+DECK_DIR="$CH/root/deck"
+LOG_DIR="$DECK_DIR/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+: > "$HOST_LOG"
+chmod 600 "$HOST_LOG"
+KMSG="$TEST_KMSG"
+DECK_EXPECTED_UID="$CURRENT_UID"
+BCB_LOG_FILE=""
+BCB_KMSG_PATH="$TEST_KMSG"
+
+assert_pass "clean BCB succeeds with empty BCB_LOG_FILE (production boot_log path)" bcb_hygiene_run
+assert_eq "single [BCB] line in kmsg when KMSG equals BCB_KMSG_PATH" "$(grep -c '\[BCB\]' "$TEST_KMSG")" "1"
+assert_file_contains "boot_log still writes [BCB] line to HOST_LOG" "$HOST_LOG" "[BCB] CLEAN:"
+
+# Different KMSG vs BCB_KMSG_PATH keeps direct BCB_KMSG_PATH write
+reset_env "case_kmsg_dedup_diff"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+KMSG_BOOT="$CASE_DIR/kmsg_boot.log"
+KMSG_BCB="$CASE_DIR/kmsg_bcb.log"
+: > "$KMSG_BOOT"
+: > "$KMSG_BCB"
+chmod 600 "$KMSG_BOOT" "$KMSG_BCB"
+KMSG="$KMSG_BOOT"
+BCB_LOG_FILE=""
+BCB_KMSG_PATH="$KMSG_BCB"
+
+assert_pass "clean BCB succeeds when KMSG differs from BCB_KMSG_PATH" bcb_hygiene_run
+assert_eq "boot_log writes [BCB] line to KMSG" "$(grep -c '\[BCB\]' "$KMSG_BOOT")" "1"
+assert_eq "bcb_log also writes [BCB] line to distinct BCB_KMSG_PATH" "$(grep -c '\[BCB\]' "$KMSG_BCB")" "1"
+
+# Standalone without boot_log preserves direct BCB_KMSG_PATH logging
+KMSG_STANDALONE="$CASE_DIR/kmsg_standalone.log"
+: > "$KMSG_STANDALONE"
+chmod 600 "$KMSG_STANDALONE"
+(
+  unset -f boot_log kmsg_log 2>/dev/null || true
+  BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+  BCB_HYGIENE_LIB_ONLY=1
+  # shellcheck source=../boot/bcb_hygiene.sh
+  . "$REPO_ROOT/boot/bcb_hygiene.sh"
+  BCB_LOG_FILE=""
+  BCB_KMSG_PATH="$KMSG_STANDALONE"
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1
+  bcb_log "STANDALONE_DIRECT_KMSG" 2>/dev/null
+)
+assert_eq "standalone bcb_log without boot_log writes directly to BCB_KMSG_PATH" "$(grep -c '\[BCB\] STANDALONE_DIRECT_KMSG' "$KMSG_STANDALONE")" "1"
+
+CH="$_saved_ch"
+DECK_DIR="$_saved_deck_dir"
+LOG_DIR="$_saved_log_dir"
+HOST_LOG="$_saved_host_log"
+KMSG="$_saved_kmsg"
+DECK_EXPECTED_UID="$_saved_deck_uid"
+
+# ============================================================================
+# 12. Preserved stderr fallback from run_bcb_hygiene_once
+# ============================================================================
+reset_env "case_stderr_preserved"
+assert_pass "boot/99-deck.sh launches run_bcb_hygiene_once without discarding stderr" \
+  grep -F -q 'run_bcb_hygiene_once >/dev/null </dev/null &' "$REPO_ROOT/boot/99-deck.sh"
+assert_fail "boot/99-deck.sh does not redirect run_bcb_hygiene_once stderr to /dev/null" \
+  grep -F -q 'run_bcb_hygiene_once >/dev/null 2>&1' "$REPO_ROOT/boot/99-deck.sh"
+
+STDERR_OUT="$CASE_DIR/run_bcb.stderr"
+(
+  CH="$CASE_DIR/missing_chroot"
+  DECK_DIR="$CH/root/deck"
+  LOG_DIR="$DECK_DIR/logs"
+  HOST_LOG="$LOG_DIR/deck.log"
+  DECK_EXPECTED_UID="$CURRENT_UID"
+  KMSG="$CASE_DIR/kmsg_stderr.log"
+  : > "$KMSG"
+  BCB_HELPER="$CASE_DIR/missing_helper.sh"
+  BCB_EXPECTED_UID="$CURRENT_UID"
+  run_bcb_hygiene_once >/dev/null </dev/null 2>"$STDERR_OUT" &
+  wait $!
+)
+assert_file_contains "run_bcb_hygiene_once preserves stderr fallback when HOST_LOG is unavailable" \
+  "$STDERR_OUT" "[BOOT] REFUSED bcb_hygiene.sh:"
+
+# ============================================================================
+# 13. Zero leftover files after backup size or SHA-256 failures
+# ============================================================================
+reset_env "case_backup_size_fail"
+dd if=/dev/zero of="$CASE_DIR/short_hdr.bin" bs=512 count=1 2>/dev/null
+SHORT_SHA=$(sha256_file "$CASE_DIR/short_hdr.bin")
+assert_fail "backup_bcb_header rejects truncated 512-byte header" \
+  backup_bcb_header "$CASE_DIR/short_hdr.bin" "$SHORT_SHA" "$BCB_BACKUP_DIR" "$CURRENT_UID"
+assert_contains "truncated backup error mentions size mismatch" "$BCB_ERR" "size mismatch"
+assert_eq "truncated backup leaves zero files in backup dir" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+reset_env "case_backup_sha_fail"
+dd if=/dev/zero of="$CASE_DIR/full_hdr.bin" bs=2048 count=1 2>/dev/null
+BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+assert_fail "backup_bcb_header rejects SHA-256 mismatch" \
+  backup_bcb_header "$CASE_DIR/full_hdr.bin" "$BAD_SHA" "$BCB_BACKUP_DIR" "$CURRENT_UID"
+assert_contains "mismatched backup error mentions SHA-256 mismatch" "$BCB_ERR" "SHA-256 mismatch"
+assert_eq "mismatched backup leaves zero files in backup dir" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+# ============================================================================
+# 14. BCB_MAX_BACKUPS pruning across repeated clears + symlink safety + opt-out
+# ============================================================================
+reset_env "case_backup_pruning"
+DATE_SEQ_FILE="$CASE_DIR/date_seq"
+printf '0\n' > "$DATE_SEQ_FILE"
+DATE_MOCK_BIN="$CASE_DIR/date_bin"
+mkdir -p "$DATE_MOCK_BIN"
+cat > "$DATE_MOCK_BIN/date" <<EOF
+#!/bin/sh
+n=\$(cat "$DATE_SEQ_FILE")
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$DATE_SEQ_FILE"
+printf '20260101T0000%02dZ\n' "\$n"
+EOF
+chmod 755 "$DATE_MOCK_BIN/date"
+
+OUTSIDE_TARGET="$CASE_DIR/outside_target.txt"
+printf 'keep-me\n' > "$OUTSIDE_TARGET"
+SYMLINK_BAK="$BCB_BACKUP_DIR/bcb-header-20250101T000001Z-symlink00000.bin"
+ln -s "$OUTSIDE_TARGET" "$SYMLINK_BAK"
+
+PATH="$DATE_MOCK_BIN:$MOCK_BIN:$ORIG_PATH"
+BCB_MAX_BACKUPS=3
+_i=1
+while [ "$_i" -le 5 ]; do
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_${_i}"
+  ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  assert_pass "pruning clear iteration $_i succeeds" bcb_hygiene_run
+  _i=$((_i + 1))
+done
+
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "BCB_MAX_BACKUPS=3 caps regular backups at 3" "$_reg_count" "3"
+assert_pass "latest backup is retained after pruning" test -f "$BCB_LAST_BACKUP_PATH"
+assert_eq "latest backup has mode 600" "$(get_mode "$BCB_LAST_BACKUP_PATH")" "600"
+assert_pass "oldest regular backup 01Z was pruned" sh -c 'test ! -e "$1"/bcb-header-20260101T000001Z-*.bin' _ "$BCB_BACKUP_DIR"
+assert_pass "second oldest regular backup 02Z was pruned" sh -c 'test ! -e "$1"/bcb-header-20260101T000002Z-*.bin' _ "$BCB_BACKUP_DIR"
+assert_pass "symlink inside backup dir was not deleted by pruning" test -L "$SYMLINK_BAK"
+assert_eq "symlink target outside backup dir was untouched" "$(cat "$OUTSIDE_TARGET")" "keep-me"
+
+# BCB_MAX_BACKUPS=0 opts out of pruning
+BCB_MAX_BACKUPS=0
+_i=6
+while [ "$_i" -le 7 ]; do
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_${_i}"
+  ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  assert_pass "opt-out clear iteration $_i succeeds" bcb_hygiene_run
+  _i=$((_i + 1))
+done
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "BCB_MAX_BACKUPS=0 disables pruning (5 regular backups kept)" "$_reg_count" "5"
+
+# Non-numeric BCB_MAX_BACKUPS falls back to 10
+_i=1
+while [ "$_i" -le 6 ]; do
+  _pad=$(printf '%02d' "$_i")
+  dd if=/dev/zero of="$BCB_BACKUP_DIR/bcb-header-20251201T0000${_pad}Z-seed00000000.bin" bs=2048 count=1 2>/dev/null
+  chmod 600 "$BCB_BACKUP_DIR/bcb-header-20251201T0000${_pad}Z-seed00000000.bin"
+  _i=$((_i + 1))
+done
+BCB_MAX_BACKUPS="invalid"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_8"
+ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+assert_pass "non-numeric BCB_MAX_BACKUPS clear succeeds" bcb_hygiene_run
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "non-numeric BCB_MAX_BACKUPS falls back to cap of 10" "$_reg_count" "10"
+assert_pass "latest backup retained under non-numeric fallback" test -f "$BCB_LAST_BACKUP_PATH"
+PATH="$MOCK_BIN:$ORIG_PATH"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

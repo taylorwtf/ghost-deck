@@ -14,6 +14,12 @@ from state_io import atomic_update_json, atomic_write_json
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
+
+def _manifest_name(ring, path):
+    if os.path.basename(os.path.normpath(ring)) == "usb_ring":
+        return "usb__" + path
+    return path
+
 def ensure_pycrate():
     try:
         import pycrate_lte  # noqa
@@ -374,8 +380,14 @@ def decode_once():
         paging_rows = []
         cells_rows = []
         sim_val = "ABSENT"
-        ring_files = [(ring, path) for ring in RINGS if os.path.isdir(ring)
-                     for path in sorted(os.listdir(ring))]
+        ring_files = []
+        for ring in RINGS:
+            try:
+                names = sorted(os.listdir(ring))
+            except OSError:
+                continue
+            for path in names:
+                ring_files.append((ring, path))
         ring_set = {ring + ":" + path for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
@@ -495,19 +507,20 @@ def decode_once():
                                                     sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
                             cells[key] = rec
                             n_parsed += 1
+            ring_key = ring + ":" + path
             if hasher is not None:
-                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
+                _sha_cache[ring_key] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(ring + ":" + path, None)
-            pending_offsets[ring + ":" + path] = off
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+                _sha_cache.pop(ring_key, None)
+            pending_offsets[ring_key] = off
+            if off >= sz and st.setdefault("sha", {}).get(ring_key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((path, sz, hsh, time.time()))
-                    manifest_shas[path] = sz
+                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time()))
+                    manifest_shas[ring_key] = sz
                 except Exception:
                     pass
         if n_parsed > 0:
