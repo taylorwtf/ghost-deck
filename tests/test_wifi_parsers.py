@@ -594,6 +594,166 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
                 self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
 
+    def test_newer_snapshot_within_60s_updates_wifi_but_throttles_rssi_hist(self):
+        t0 = 1_750_000_000.0
+        self._write_scan(
+            {
+                "ts": t0,
+                "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -62, 6, 2437, "[ESS]"]],
+            }
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+
+        # Newer snapshot 15s later updates wifi.rssi/last, but rssi_hist stays throttled
+        t1 = t0 + 15.0
+        self._write_scan(
+            {
+                "ts": t1,
+                "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -54, 6, 2437, "[ESS]"]],
+            }
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+
+        row = self.db.execute(
+            "SELECT rssi, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:30",)
+        ).fetchone()
+        self.assertEqual(row, (-54, t1))
+        hist_rows = self.db.execute(
+            "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY ts", ("w:aa:bb:cc:dd:ee:30",)
+        ).fetchall()
+        self.assertEqual(hist_rows, [(t0, -62.0)])
+
+        # Snapshot at +60s appends a second rssi_hist sample
+        t2 = t0 + 60.0
+        self._write_scan(
+            {
+                "ts": t2,
+                "rows": [["ThrottleAP", "aa:bb:cc:dd:ee:30", -49, 6, 2437, "[ESS]"]],
+            }
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t2 + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+
+        hist_rows = self.db.execute(
+            "SELECT ts, v FROM rssi_hist WHERE key=? ORDER BY ts", ("w:aa:bb:cc:dd:ee:30",)
+        ).fetchall()
+        self.assertEqual(hist_rows, [(t0, -62.0), (t2, -49.0)])
+
+    def test_mixed_case_bssid_deduplication_across_writers_and_oui_lookup(self):
+        t0 = 1_750_000_000.0
+        # 1. First sighting via wifiscan_poll with uppercase BSSID (and duplicate mixed-case row)
+        self._write_scan(
+            {
+                "ts": t0,
+                "rows": [
+                    ["CaseAP", "AA:BB:CC:DD:EE:FF", -60, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                    ["CaseAP", "Aa:Bb:Cc:Dd:Ee:Ff", -58, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            }
+        )
+        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 1.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+
+        # 2. Update via dumpsys_bss fallback after 60s with mixed-case BSSID
+        t1 = t0 + 65.0
+        st_dumpsys = {}
+        with (
+            mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+            mock.patch.object(rf_collector, "wpa", return_value="ERR No such file"),
+            mock.patch.object(
+                rf_collector,
+                "dumpsys_bss",
+                return_value=[("AA:bb:CC:dd:EE:ff", 5180, -52, "CaseAP")],
+            ),
+            mock.patch.object(rf_collector.time, "time", return_value=t1),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st_dumpsys)
+        self.assertEqual(st_dumpsys["wifi_src"], "dumpsys")
+
+        # 3. Update via wpa SCAN_RESULTS after another 60s with uppercase BSSID
+        t2 = t1 + 65.0
+        scan_out = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "AA:BB:CC:DD:EE:FF\t5180\t-47\t[WPA2-PSK-CCMP][ESS]\tCaseAP\n"
+        )
+        st_wpa = {}
+        with (
+            mock.patch.object(rf_collector, "wifiscan_poll", return_value=False),
+            mock.patch.object(rf_collector, "wpa", return_value=scan_out),
+            mock.patch.object(rf_collector.time, "time", return_value=t2),
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st_wpa)
+        self.assertEqual(st_wpa["wifi"], "LIVE")
+
+        wifi_rows = self.db.execute(
+            "SELECT bssid, ssid, rssi, vendor, first, last FROM wifi"
+        ).fetchall()
+        self.assertEqual(
+            wifi_rows,
+            [("aa:bb:cc:dd:ee:ff", "CaseAP", -47, "LabVendor", t0, t2)],
+        )
+        event_rows = self.db.execute("SELECT kind, data FROM events").fetchall()
+        self.assertEqual(event_rows, [("new_bss", "aa:bb:cc:dd:ee:ff CaseAP")])
+        hist_rows = self.db.execute(
+            "SELECT key, ts, v FROM rssi_hist ORDER BY ts"
+        ).fetchall()
+        self.assertEqual(
+            hist_rows,
+            [
+                ("w:aa:bb:cc:dd:ee:ff", t0, -60.0),
+                ("w:aa:bb:cc:dd:ee:ff", t1, -52.0),
+                ("w:aa:bb:cc:dd:ee:ff", t2, -47.0),
+            ],
+        )
+
+    def test_field_bundle_normalizes_legacy_uppercase_wifi_and_rssi_hist(self):
+        now = 1_750_000_000.0
+        # Simulate a legacy rf.db containing uppercase BSSID in wifi and mixed-case rssi_hist keys
+        self.db.execute(
+            "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+            ("AA:BB:CC:DD:EE:FF", "LegacyUpperAP", 36, 5180, -55, "[ESS]", "LabVendor", now - 600, now),
+        )
+        self.db.execute(
+            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            ("w:AA:BB:CC:DD:EE:FF", now - 300, -62.0),
+        )
+        self.db.execute(
+            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            ("w:Aa:Bb:Cc:Dd:Ee:Ff", now - 240, -58.0),
+        )
+        self.db.execute(
+            "INSERT INTO rssi_hist VALUES(?,?,?)",
+            ("w:aa:bb:cc:dd:ee:ff", now - 180, -54.0),
+        )
+        self.db.execute(
+            "INSERT INTO events VALUES(?,?,?,?)",
+            (now - 200, "watchdog", "NEW_BSSID", "AA:BB:CC:DD:EE:FF LegacyUpperAP"),
+        )
+        self.db.commit()
+
+        orig_rfdb = deck_server.RFDB
+        deck_server.RFDB = self.db_path
+        try:
+            with mock.patch("time.time", return_value=now):
+                bundle = deck_server.field_bundle()
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertIn("w:aa:bb:cc:dd:ee:ff", by_key)
+        self.assertEqual(len(by_key), 1)
+        entry = by_key["w:aa:bb:cc:dd:ee:ff"]
+        self.assertEqual(entry["mhz"], 5180.0)
+        self.assertEqual(entry["label"], "LegacyUpperAP")
+        samples = [ord(ch) - 143 for ch in entry["row"] if ch != " "]
+        self.assertEqual(sorted(samples), [-62, -58, -54])
+        self.assertEqual(
+            bundle["evts"],
+            [{"t": now - 200, "mhz": 5180.0, "rule": "NEW_BSSID"}],
+        )
+
 
 class TestRfCollectorWpaChunking(unittest.TestCase):
     def setUp(self):

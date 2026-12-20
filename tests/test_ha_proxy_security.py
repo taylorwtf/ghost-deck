@@ -80,6 +80,7 @@ class TestHAProxySecurity(unittest.TestCase):
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL
+        self.orig_map_core = deck_server.MAP_CORE
         self.orig_auth_token = deck_server.AUTH_TOKEN
         self.orig_deck_token_file = deck_server.DECK_TOKEN_FILE
         self.orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
@@ -114,6 +115,7 @@ class TestHAProxySecurity(unittest.TestCase):
 
         deck_server.HA_TOKEN_FILE = self.orig_token_file
         deck_server.HA_URL = self.orig_ha_url
+        deck_server.MAP_CORE = self.orig_map_core
         deck_server.AUTH_TOKEN = self.orig_auth_token
         deck_server.DECK_TOKEN_FILE = self.orig_deck_token_file
         if self.orig_kiosk_token is None:
@@ -148,6 +150,58 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         self.assertNotIn(self.marker_token, location)
         self.assertNotIn(self.marker_token.encode("utf-8"), body)
+
+    def test_map_script_serves_local_bundle_without_ha_request(self):
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers={"Authorization": f"Bearer {self.deck_token}"},
+            auth=False,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
+        with open(self.orig_map_core, "rb") as fh:
+            self.assertEqual(body, fh.read())
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+
+    def test_map_script_missing_local_file_returns_404_without_ha_fallback(self):
+        missing_path = os.path.join(self.tmpdir, "secret_dir", "missing_amap_es56.js")
+        deck_server.MAP_CORE = missing_path
+
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/map/apartment-map.js",
+            headers={"Authorization": f"Bearer {self.deck_token}"},
+            auth=False,
+        )
+        text = body.decode("utf-8")
+        self.assertEqual(status, 404)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+        self.assertNotIn(missing_path, text)
+        self.assertNotIn("missing_amap_es56.js", text)
+        self.assertNotIn(self.tmpdir, text)
+
+    def test_map_script_unreadable_local_file_returns_500_without_ha_fallback(self):
+        deck_server.MAP_CORE = self.tmpdir
+
+        with self.assertLogs(deck_server.LOGGER, level="ERROR") as log_ctx:
+            status, headers, body = self._request(
+                self.deck_srv.server_port,
+                "GET",
+                "/map/apartment-map.js",
+                headers={"Authorization": f"Bearer {self.deck_token}"},
+                auth=False,
+            )
+        text = body.decode("utf-8")
+        self.assertEqual(status, 500)
+        self.assertEqual(headers.get("Content-Type"), "text/plain; charset=utf-8")
+        self.assertEqual(MockHAHandler.recorded_requests, [])
+        self.assertNotIn(self.tmpdir, text)
+        self.assertNotIn("Is a directory", text)
+        self.assertTrue(any("Failed to read MAP_CORE" in msg for msg in log_ctx.output))
 
     def test_ham_get_injects_server_token_and_ignores_client_auth(self):
         status, _, body = self._request(
