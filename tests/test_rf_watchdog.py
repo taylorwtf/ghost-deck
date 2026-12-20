@@ -224,6 +224,26 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual([a for a in alerts_after_clear if a.get("rule") == "EVIL_TWIN"], [])
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
 
+    def test_unknown_ssid_skipped_for_evil_twin_and_cipher_events(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("00:00:00:00:00:00", "<unknown ssid>", -482, 0, -127, "?", "", now_ts, now_ts),
+            ("02:00:00:00:00:00", "<unknown ssid>", -482, 0, -127, "?", "", now_ts, now_ts),
+            ("dd:00:00:00:00:01", '"<unknown ssid>"', 1, 2412, -60, "?", "", now_ts, now_ts),
+            ("dd:00:00:00:00:02", '"<unknown ssid>"', 6, 2437, -60, "OPEN", "", now_ts, now_ts),
+            ("dd:00:00:00:00:03", "<UNKNOWN SSID>", 1, 2412, -60, "?", "", now_ts, now_ts),
+            ("dd:00:00:00:00:04", "<UNKNOWN SSID>", 1, 2412, -60, "?", "", now_ts, now_ts),
+        ])
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        self.assertEqual(self._fetch_events("CIPHER_?"), [])
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+        self.assertEqual(base["ssid_bss"], {})
+
     def test_evil_twin_suppresses_stale_and_missing_wifi_rows(self):
         now_ts = time.time()
         stale_ts = now_ts - (7 * 86400)
