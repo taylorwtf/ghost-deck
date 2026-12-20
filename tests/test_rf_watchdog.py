@@ -312,6 +312,132 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def _new_bssid_event_rows(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT data FROM events WHERE kind = 'NEW_BSSID'"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+    def test_new_bssid_per_cycle_cap_and_immediate_next_cycle_alert(self):
+        now_ts = time.time()
+        initial_rows = [
+            (f"aa:bb:cc:00:00:{i:02x}", f"BurstAP{i:02d}", 1, 2412, -55, "WPA2", "V", now_ts, now_ts)
+            for i in range(1, 13)
+        ]
+        self._insert_wifi(initial_rows)
+
+        ha_calls = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: ha_calls.append((entity, state, attrs))
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Cycle 1: 12 unseen APs -> 10 individual alerts + 1 summary alert, all 12 in baseline and DB.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(len(base["bssids"]), 12)
+        self.assertEqual(len(self._new_bssid_event_rows()), 12)
+
+        nb_alerts = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_alerts), 11)
+        individual = nb_alerts[:10]
+        summary = nb_alerts[10]
+        for a in individual:
+            self.assertEqual(a["sev"], "INFO")
+            self.assertRegex(a["data"], r"^BurstAP\d\d aa:bb:cc:00:00:[0-9a-f]{2} ch2412$")
+        self.assertEqual(summary["sev"], "INFO")
+        self.assertEqual(summary["rule"], "NEW_BSSID")
+        self.assertIn("2", summary["data"])
+        self.assertIn("suppressed", summary["data"])
+
+        cycle1_ha_alerts = [c for c in ha_calls if c[0] == "sensor.rfdeck_alert" and c[1] == "NEW_BSSID"]
+        self.assertEqual(len(cycle1_ha_alerts), 11)
+
+        # Cycle 2: a late-arriving AP must alert and push to Home Assistant immediately.
+        ha_calls.clear()
+        self._insert_wifi([
+            ("dd:ee:ff:00:00:99", "LateArrivingAP", 6, 2437, -50, "WPA2", "V", now_ts + 10, now_ts + 10),
+        ])
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(len(base["bssids"]), 13)
+        self.assertEqual(len(self._new_bssid_event_rows()), 13)
+
+        nb_alerts_after = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_alerts_after), 12)
+        self.assertEqual(nb_alerts_after[-1]["sev"], "INFO")
+        self.assertEqual(nb_alerts_after[-1]["data"], "LateArrivingAP dd:ee:ff:00:00:99 ch2437")
+
+        cycle2_ha_alerts = [c for c in ha_calls if c[0] == "sensor.rfdeck_alert" and c[1] == "NEW_BSSID"]
+        self.assertEqual(len(cycle2_ha_alerts), 1)
+        self.assertEqual(cycle2_ha_alerts[0][2]["data"], "LateArrivingAP dd:ee:ff:00:00:99 ch2437")
+
+    def test_new_bssid_ten_or_fewer_emits_no_summary_alert(self):
+        now_ts = time.time()
+        rows = [
+            (f"11:22:33:00:00:{i:02x}", f"CapAP{i:02d}", 1, 2412, -60, "WPA2", "V", now_ts, now_ts)
+            for i in range(1, 11)
+        ]
+        self._insert_wifi(rows)
+
+        base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(len(base["bssids"]), 10)
+        self.assertEqual(len(self._new_bssid_event_rows()), 10)
+
+        nb_alerts = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_alerts), 10)
+        for a in nb_alerts:
+            self.assertNotIn("suppressed", a["data"])
+
+    def test_new_bssid_cap_after_wd_reset_and_next_cycle(self):
+        now_ts = time.time()
+        initial_rows = [
+            (f"22:33:44:00:00:{i:02x}", f"ResetAP{i:02d}", 1, 2412, -55, "WPA2", "V", now_ts, now_ts)
+            for i in range(1, 13)
+        ]
+        self._insert_wifi(initial_rows)
+
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+
+        ha_calls = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: ha_calls.append((entity, state, attrs))
+
+        base, alerts, wrote = rf_watchdog.run_cycle(
+            {"bssids": {"old:mac": {"ssid": "Old", "first": now_ts - 100}}, "ssid_bss": {}},
+            [{"ts": "old", "sev": "INFO", "rule": "NEW_BSSID", "data": "Old old:mac ch2412"}],
+            dirty=False,
+        )
+        self.assertTrue(wrote)
+        self.assertEqual(len(base["bssids"]), 12)
+        self.assertEqual(alerts[0]["rule"], "BASELINE")
+        nb_alerts = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_alerts), 11)
+        self.assertIn("2", nb_alerts[-1]["data"])
+        self.assertIn("suppressed", nb_alerts[-1]["data"])
+
+        # Subsequent cycle alerts normally on a newly arriving AP.
+        ha_calls.clear()
+        self._insert_wifi([
+            ("22:33:44:00:00:ff", "PostResetAP", 11, 2462, -52, "WPA2", "V", now_ts + 10, now_ts + 10),
+        ])
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(len(base["bssids"]), 13)
+        nb_alerts_after = [a for a in alerts if a.get("rule") == "NEW_BSSID"]
+        self.assertEqual(len(nb_alerts_after), 12)
+        self.assertEqual(nb_alerts_after[-1]["data"], "PostResetAP 22:33:44:00:00:ff ch2462")
+        post_reset_ha = [c for c in ha_calls if c[0] == "sensor.rfdeck_alert" and c[1] == "NEW_BSSID"]
+        self.assertEqual(len(post_reset_ha), 1)
+        self.assertEqual(post_reset_ha[0][2]["data"], "PostResetAP 22:33:44:00:00:ff ch2462")
+
 
 if __name__ == "__main__":
     unittest.main()

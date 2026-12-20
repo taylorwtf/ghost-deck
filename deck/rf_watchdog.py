@@ -14,6 +14,7 @@ LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 CYCLE = 10
+NEW_BSSID_CYCLE_CAP = 10
 _hb = 0
 
 ALERT_T = {}
@@ -143,15 +144,19 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
+        cycle_new_bssid = 0
+        cycle_new_bssid_suppressed = 0
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in base["bssids"]:
                 base["bssids"][bssid] = {"ssid": ssid, "first": last}
                 dirty = True
-                # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
-                if n_nb < 10:
+                # flood control: cap NEW_BSSID alerts per cycle, DB event always logged
+                if cycle_new_bssid < NEW_BSSID_CYCLE_CAP:
                     alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
                                    "data": f"{ssid} {bssid} ch{mhz}"})
+                    cycle_new_bssid += 1
+                else:
+                    cycle_new_bssid_suppressed += 1
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
             if ssid and ssid != "<hidden>":
@@ -179,6 +184,10 @@ def run_cycle(base, alerts, dirty=False):
                     dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+        if cycle_new_bssid_suppressed > 0:
+            noun = "BSSID" if cycle_new_bssid_suppressed == 1 else "BSSIDs"
+            alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
+                           "data": f"+{cycle_new_bssid_suppressed} more new {noun} suppressed this cycle"})
         cells = st.get("cells") or []
         if cells:
             for c in cells:
