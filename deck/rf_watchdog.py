@@ -41,6 +41,24 @@ def fresh(rule, key, cool=900):
 
 def now(): return time.strftime("%FT%T%z")
 
+
+def classify_cipher(cipher):
+    """Classify a wifi.cipher string into 'PROTECTED', 'WEAK', or 'UNKNOWN'."""
+    if not isinstance(cipher, str):
+        return "UNKNOWN"
+    s = cipher.strip().upper()
+    if not s or s == "?":
+        return "UNKNOWN"
+    for tok in ("WPA2", "WPA3", "SAE", "RSN", "EAP"):
+        if tok in s:
+            return "PROTECTED"
+    for tok in ("OPEN", "WEP", "WPA-PSK"):
+        if tok in s:
+            return "WEAK"
+    if "[ESS]" in s:
+        return "WEAK"
+    return "UNKNOWN"
+
 def _read_ha_token():
     try:
         with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
@@ -219,6 +237,8 @@ def run_cycle(base, alerts, dirty=False):
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_cipher = {bssid: cipher for bssid, _, _, _, cipher, _ in rows}
+        wifi_ssid = {bssid: ssid for bssid, ssid, _, _, _, _ in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
@@ -250,9 +270,33 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
+        # Pre-pass: evict renamed BSSIDs from prior ssid_bss buckets before EVIL_TWIN evaluation
+        bssid_to_ssids = {}
+        for s_key, entries in list(base["ssid_bss"].items()):
+            if isinstance(entries, dict):
+                for b_key in entries:
+                    bssid_to_ssids.setdefault(b_key, []).append(s_key)
+        for bssid, ssid, _, _, _, _ in rows:
+            existing = base["bssids"].get(bssid)
+            if isinstance(existing, dict) and existing.get("ssid") != ssid:
+                existing["ssid"] = ssid
+                dirty = True
+            for old_ssid in bssid_to_ssids.get(bssid, ()):
+                if old_ssid != ssid:
+                    old_map = base["ssid_bss"].get(old_ssid)
+                    if isinstance(old_map, dict) and bssid in old_map:
+                        del old_map[bssid]
+                        dirty = True
+                        if not old_map:
+                            del base["ssid_bss"][old_ssid]
+
         for bssid, ssid, mhz, rssi, cipher, last in rows:
-            if bssid not in base["bssids"]:
-                base["bssids"][bssid] = {"ssid": ssid, "first": last}
+            b_tier = classify_cipher(cipher)
+            if bssid not in base["bssids"] or not isinstance(base["bssids"].get(bssid), dict):
+                entry = {"ssid": ssid, "first": last}
+                if b_tier != "UNKNOWN":
+                    entry["cipher"] = cipher
+                base["bssids"][bssid] = entry
                 dirty = True
                 # flood control: cap NEW_BSSID alerts, DB event always logged
                 n_nb = sum(1 for a in alerts if a.get("rule") == "NEW_BSSID")
@@ -261,6 +305,11 @@ def run_cycle(base, alerts, dirty=False):
                                    "data": f"{ssid} {bssid} ch{mhz}"})
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
+            else:
+                entry = base["bssids"][bssid]
+                if b_tier != "UNKNOWN" and entry.get("cipher") != cipher:
+                    entry["cipher"] = cipher
+                    dirty = True
             if ssid and ssid != "<hidden>":
                 ssid_map = base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
@@ -269,16 +318,44 @@ def run_cycle(base, alerts, dirty=False):
                     dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
                     for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                        if b2 == bssid:
+                            continue
+                        if b2 in wifi_ssid and wifi_ssid[b2] != ssid:
                             continue
                         b2_last = wifi_last.get(b2)
-                        if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                        b2_active = (b2_last is not None and (ts - b2_last) < EVIL_TWIN_RECENCY_S)
+                        if b2_active:
+                            b2_cipher = wifi_cipher.get(b2)
+                            b2_tier = classify_cipher(b2_cipher)
+                        else:
+                            b2_cipher = wifi_cipher.get(b2)
+                            b2_tier = classify_cipher(b2_cipher)
+                            if b2_tier == "UNKNOWN":
+                                b2_base = base["bssids"].get(b2)
+                                if isinstance(b2_base, dict):
+                                    b2_cipher = b2_base.get("cipher")
+                                    b2_tier = classify_cipher(b2_cipher)
+                        same_or_adj = (
+                            b2_active
+                            and m2 is not None
+                            and mhz is not None
+                            and abs(m2 - mhz) <= 25
+                        )
+                        cipher_downgrade = (
+                            (b2_active and ((b_tier == "WEAK" and b2_tier == "PROTECTED")
+                                            or (b_tier == "PROTECTED" and b2_tier == "WEAK")))
+                            or (b_tier == "WEAK" and b2_tier == "PROTECTED")
+                        )
+                        if not same_or_adj and not cipher_downgrade:
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
                         if not any(a.get("key") == key for a in alerts):
+                            data_str = f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"
+                            if cipher_downgrade:
+                                data_str += f" (cipher downgrade: {cipher or '?'} vs {b2_cipher or '?'})"
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                  "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                                  "key": key, "data": data_str}
                             if fresh("EVIL_TWIN", key):
                                 alerts.append(_d)
                                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
