@@ -382,6 +382,348 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_per_cell_mib_baselines_switching_between_cells_emits_no_reconfig(self):
+        fp_208 = {
+            "dl_bw": "n25",
+            "phich": "oneSixth",
+            "part_earfcn": "0",
+            "sched_br": 0,
+            "siunchanged": False,
+        }
+        fp_367 = {
+            "dl_bw": "n50",
+            "phich": "one",
+            "part_earfcn": "1",
+            "sched_br": 2,
+            "siunchanged": True,
+        }
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Cycle 1: observe PCI 208 @ EARFCN 2000
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "ts": time.time(),
+                "last": fp_208,
+                "fps": [fp_208],
+                "by_cell": {
+                    "208:2000": {"pci": 208, "earfcn": 2000, "ts": time.time(), "fp": fp_208},
+                },
+            }, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib_by_cell"]["208:2000"], fp_208)
+        self.assertEqual([a["key"] for a in alerts if a["rule"] == "MIB_BASELINE"], ["MIB:208:2000"])
+        self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+
+        # Cycle 2: switch to PCI 367 @ EARFCN 2000 with different MIB fingerprint
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "ts": time.time(),
+                "last": fp_367,
+                "fps": [fp_367],
+                "by_cell": {
+                    "367:2000": {"pci": 367, "earfcn": 2000, "ts": time.time(), "fp": fp_367},
+                },
+            }, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["mib_by_cell"]["208:2000"], fp_208)
+        self.assertEqual(base["mib_by_cell"]["367:2000"], fp_367)
+        self.assertEqual(
+            [a["key"] for a in alerts if a["rule"] == "MIB_BASELINE"],
+            ["MIB:208:2000", "MIB:367:2000"],
+        )
+        self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+
+        # Cycle 3: switch back to both cells unchanged -> zero alerts, no watchdog.json rewrite
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "ts": time.time(),
+                "last": fp_208,
+                "fps": [fp_367, fp_208],
+                "by_cell": {
+                    "208:2000": {"pci": 208, "earfcn": 2000, "ts": time.time(), "fp": fp_208},
+                    "367:2000": {"pci": 367, "earfcn": 2000, "ts": time.time(), "fp": fp_367},
+                },
+            }, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(len([a for a in alerts if a["rule"] == "MIB_BASELINE"]), 2)
+        self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+        self.assertEqual(self._fetch_events("CELL_RECONFIG"), [])
+
+    def test_same_cell_mib_changes_fire_high_cell_reconfig_and_log_sqlite(self):
+        import re
+
+        fp = {
+            "dl_bw": "n25",
+            "phich": "oneSixth",
+            "part_earfcn": "0",
+            "sched_br": 0,
+            "siunchanged": False,
+        }
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "ts": time.time(),
+                "last": fp,
+                "by_cell": {"208:2000": {"pci": 208, "earfcn": 2000, "ts": time.time(), "fp": fp}},
+            }, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+
+        mutations = [
+            ("dl_bw", "n50"),
+            ("phich", "one"),
+            ("part_earfcn", "1"),
+            ("sched_br", 3),
+            ("siunchanged", True),
+        ]
+        earfcn_re = re.compile(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})")
+        for idx, (field, new_val) in enumerate(mutations, start=1):
+            fp = dict(fp)
+            fp[field] = new_val
+            with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "ts": time.time(),
+                    "last": fp,
+                    "by_cell": {"208:2000": {"pci": 208, "earfcn": 2000, "ts": time.time(), "fp": fp}},
+                }, f)
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            reconfigs = [a for a in alerts if a["rule"] == "CELL_RECONFIG"]
+            self.assertEqual(len(reconfigs), idx)
+            latest = reconfigs[-1]
+            self.assertEqual(latest["sev"], "HIGH")
+            self.assertEqual(latest["key"], "MIB:208:2000")
+            self.assertIn("PCI 208", latest["data"])
+            self.assertIn("EARFCN 2000", latest["data"])
+            self.assertIn(field, latest["data"])
+
+            events = self._fetch_events("CELL_RECONFIG")
+            self.assertEqual(len(events), idx)
+            evt_json = events[-1][3]
+            evt_data = json.loads(evt_json)
+            self.assertEqual(evt_data["pci"], 208)
+            self.assertEqual(evt_data["earfcn"], 2000)
+            self.assertEqual(evt_data[field], new_val)
+            m = earfcn_re.search(evt_json)
+            self.assertIsNotNone(m)
+            self.assertEqual(int(m.group(1)), 2000)
+
+    def test_legacy_base_mib_migration_and_legacy_mib_obs_fallback(self):
+        fp1 = {"dl_bw": "n25", "phich": "oneSixth", "part_earfcn": "0"}
+        fp2 = {"dl_bw": "n50", "phich": "oneSixth", "part_earfcn": "0"}
+        legacy_base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "mib": fp1,
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy_base, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        self.assertNotIn("mib", base)
+        self.assertEqual(base["mib_by_cell"]["legacy"], fp1)
+
+        # Unchanged legacy mib_obs.json containing only "last" -> no alert, persists migration once
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp1}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+        self.assertEqual([a for a in alerts if a["rule"] in ("MIB_BASELINE", "CELL_RECONFIG")], [])
+
+        # Subsequent unchanged cycle skips writing watchdog.json
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+        # Reloading migrated file reports dirty=False
+        _, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+
+        # Changed legacy mib_obs.json fires CELL_RECONFIG
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp2}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        reconfigs = [a for a in alerts if a["rule"] == "CELL_RECONFIG"]
+        self.assertEqual(len(reconfigs), 1)
+        self.assertEqual(reconfigs[0]["sev"], "HIGH")
+        self.assertEqual(base["mib_by_cell"]["legacy"], fp2)
+
+        # Corrupt non-dict mib_by_cell is reset by normalize_base()
+        corrupt_base, corrupt_dirty = rf_watchdog.normalize_base(
+            {"bssids": {}, "ssid_bss": {}, "mib_by_cell": "bad"}
+        )
+        self.assertTrue(corrupt_dirty)
+        self.assertEqual(corrupt_base["mib_by_cell"], {})
+
+    def test_new_cell_keys_include_earfcn_and_format_tac_zero(self):
+        now_ts = time.time()
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        # Cycle 1: PCI 208 with tac=None on EARFCN 2000
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 208, "earfcn": 2000, "tac": None, "t": now_ts}]}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        new_cells = [a for a in alerts if a["rule"] == "NEW_CELL"]
+        self.assertEqual(len(new_cells), 1)
+        self.assertEqual(new_cells[0]["key"], "CELL:208:2000:?")
+        self.assertIn("TAC unknown", new_cells[0]["data"])
+        self.assertIn("208:2000:?", base["cells"])
+
+        # Cycle 2: Same PCI 208 with tac=None on EARFCN 6300 must not collide
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 208, "earfcn": 6300, "tac": None, "t": now_ts}]}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        new_cells = [a for a in alerts if a["rule"] == "NEW_CELL"]
+        self.assertEqual(len(new_cells), 2)
+        self.assertEqual(new_cells[1]["key"], "CELL:208:6300:?")
+        self.assertIn("208:6300:?", base["cells"])
+
+        # Cycle 3: Cell with tac == 0 must render "TAC 0" rather than "TAC unknown"
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 367, "earfcn": 2000, "tac": 0, "t": now_ts}]}, f)
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        new_cells = [a for a in alerts if a["rule"] == "NEW_CELL"]
+        self.assertEqual(len(new_cells), 3)
+        self.assertEqual(new_cells[2]["key"], "CELL:367:2000:0")
+        self.assertIn("TAC 0", new_cells[2]["data"])
+        self.assertNotIn("TAC unknown", new_cells[2]["data"])
+
+        # Cycle 4: Unchanged cell list skips writing watchdog.json
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(
+            [e[3] for e in self._fetch_events("NEW_CELL")],
+            ["208:2000:?", "208:6300:?", "367:2000:0"],
+        )
+
+    def test_end_to_end_lte_decode_to_rf_watchdog_multi_cell_and_reconfig(self):
+        import struct
+        import lte_decode
+
+        ring_dir = os.path.join(self.tmpdir, "ring")
+        os.makedirs(ring_dir, exist_ok=True)
+        decode_state_f = os.path.join(self.tmpdir, "decode_state.json")
+        decoded_cells_f = os.path.join(self.tmpdir, "decoded_cells.json")
+        phy_f = os.path.join(self.tmpdir, "phy_rssi.json")
+
+        def _dlf(log_type, body, qc_time=0x1000000000):
+            return struct.pack("<HHQ", 12 + len(body), log_type, qc_time) + body
+
+        def _rrc_ota(pci, earfcn, sfn, chtype, msg):
+            return struct.pack("<BBBBH", 2, 10, 0, 0, pci) + struct.pack(
+                "<HHBH", earfcn, sfn, chtype, len(msg)
+            ) + msg
+
+        def _fake_adec(cls_name, data, maxoff=3):
+            if cls_name != "BCCH_BCH_Message":
+                return None
+            if data == b"MIB_208_V1":
+                return {"message": {
+                    "dl-Bandwidth": "n25",
+                    "phich-Config": {"phich-Resource": "oneSixth"},
+                    "schedulingInfoSIB1-BR-r13": 0,
+                    "systemInfoUnchanged-BR-r15": False,
+                    "partEARFCN-r17": ("n0", 0),
+                }}
+            if data == b"MIB_367_V1":
+                return {"message": {
+                    "dl-Bandwidth": "n50",
+                    "phich-Config": {"phich-Resource": "one"},
+                    "schedulingInfoSIB1-BR-r13": 1,
+                    "systemInfoUnchanged-BR-r15": True,
+                    "partEARFCN-r17": ("n1", 1),
+                }}
+            if data == b"MIB_208_V2":
+                return {"message": {
+                    "dl-Bandwidth": "n100",
+                    "phich-Config": {"phich-Resource": "oneSixth"},
+                    "schedulingInfoSIB1-BR-r13": 0,
+                    "systemInfoUnchanged-BR-r15": False,
+                    "partEARFCN-r17": ("n0", 0),
+                }}
+            return None
+
+        patch_map = {
+            "RING": ring_dir,
+            "RINGS": [ring_dir],
+            "RFDB": self.db_path,
+            "LTE_STATE": self.lte_state_path,
+            "STATE_F": decode_state_f,
+            "CELLS_F": decoded_cells_f,
+            "MIB_F": self.mib_obs_path,
+            "PAGE_F": self.paging_obs_path,
+            "PHY_F": phy_f,
+        }
+        base = {"bssids": {}, "ssid_bss": {}}
+        alerts = []
+
+        with mock.patch.multiple(lte_decode, **patch_map), \
+             mock.patch.object(lte_decode, "_adec", side_effect=_fake_adec):
+            # Pass 1: PCI 208 @ EARFCN 2000
+            with open(os.path.join(ring_dir, "0001.dlf"), "wb") as fh:
+                fh.write(_dlf(
+                    lte_decode.LOG_RRC_OTA,
+                    _rrc_ota(208, 2000, 1, lte_decode.CH_BCCH_BCH, b"MIB_208_V1"),
+                ))
+            lte_decode.decode_once()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+
+            # Pass 2: switch to PCI 367 @ EARFCN 2000 (different MIB) -> zero CELL_RECONFIG
+            with open(os.path.join(ring_dir, "0002.dlf"), "wb") as fh:
+                fh.write(_dlf(
+                    lte_decode.LOG_RRC_OTA,
+                    _rrc_ota(367, 2000, 2, lte_decode.CH_BCCH_BCH, b"MIB_367_V1"),
+                ))
+            lte_decode.decode_once()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+            self.assertEqual(
+                sorted(a["key"] for a in alerts if a["rule"] == "MIB_BASELINE"),
+                ["MIB:208:2000", "MIB:367:2000"],
+            )
+
+            # Pass 3: switch back to PCI 208 @ EARFCN 2000 with same MIB -> zero CELL_RECONFIG
+            with open(os.path.join(ring_dir, "0003.dlf"), "wb") as fh:
+                fh.write(_dlf(
+                    lte_decode.LOG_RRC_OTA,
+                    _rrc_ota(208, 2000, 3, lte_decode.CH_BCCH_BCH, b"MIB_208_V1"),
+                ))
+            lte_decode.decode_once()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertFalse(wrote)
+            self.assertEqual([a for a in alerts if a["rule"] == "CELL_RECONFIG"], [])
+
+            # Pass 4: PCI 208 @ EARFCN 2000 changes dl_bw n25 -> n100 -> HIGH CELL_RECONFIG
+            with open(os.path.join(ring_dir, "0004.dlf"), "wb") as fh:
+                fh.write(_dlf(
+                    lte_decode.LOG_RRC_OTA,
+                    _rrc_ota(208, 2000, 4, lte_decode.CH_BCCH_BCH, b"MIB_208_V2"),
+                ))
+            lte_decode.decode_once()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            reconfigs = [a for a in alerts if a["rule"] == "CELL_RECONFIG"]
+            self.assertEqual(len(reconfigs), 1)
+            self.assertEqual(reconfigs[0]["sev"], "HIGH")
+            self.assertEqual(reconfigs[0]["key"], "MIB:208:2000")
+            self.assertIn("PCI 208 EARFCN 2000", reconfigs[0]["data"])
+            self.assertIn("dl_bw n25->n100", reconfigs[0]["data"])
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

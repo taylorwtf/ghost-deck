@@ -442,7 +442,7 @@ def decode_once():
                                         if v:
                                             mfp = mib_facts(v)
                                             if mfp:
-                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), phy, freq, mfp))
                                     elif chtype == CH_PCCH:
                                         v = _adec("PCCH_Message", msg, 2)
                                         if v:
@@ -460,7 +460,7 @@ def decode_once():
                                     if v:
                                         mfp = mib_facts(v)
                                         if mfp:
-                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
+                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), phy, freq, mfp))
                                     else:
                                         v = _adec("PCCH_Message", msg, 2)
                                         if v:
@@ -490,7 +490,14 @@ def decode_once():
                 except Exception:
                     pass
         if n_parsed > 0:
-            known.update(cells)
+            for k, rec in cells.items():
+                prev_rec = known.get(k)
+                if isinstance(prev_rec, dict):
+                    if "mib" in prev_rec and "mib" not in rec:
+                        rec["mib"] = prev_rec["mib"]
+                    if "mib_t" in prev_rec and "mib_t" not in rec:
+                        rec["mib_t"] = prev_rec["mib_t"]
+                known[k] = rec
         cells = known
         if phy_samples:
             samples = list(phy_samples)
@@ -510,13 +517,29 @@ def decode_once():
             except Exception:
                 pass
         if mibs:
-            mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
-            fp = mibs[-1][1]
+            mib_rows = [(t, json.dumps(f)) for t, _, _, f in mibs[-40:]]
+            fp = mibs[-1][3]
+            by_cell = {}
+            try:
+                with open(MIB_F, "r", encoding="utf-8") as fh:
+                    prev_mob = json.load(fh)
+                    if isinstance(prev_mob, dict) and isinstance(prev_mob.get("by_cell"), dict):
+                        by_cell.update(prev_mob["by_cell"])
+            except Exception:
+                pass
+            for t, phy, freq, f in mibs:
+                cell_key = "%s:%s" % (phy, freq)
+                by_cell.pop(cell_key, None)
+                by_cell[cell_key] = {"pci": phy, "earfcn": freq, "ts": t, "fp": f}
+                cell_rec = known.get((phy, freq))
+                if cell_rec is not None:
+                    cell_rec["mib"] = f
+                    cell_rec["mib_t"] = t
+            if len(by_cell) > 200:
+                by_cell = dict(list(by_cell.items())[-200:])
             atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+                                      "fps": [f for _, _, _, f in mibs][-20:],
+                                      "by_cell": by_cell})
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
             atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})

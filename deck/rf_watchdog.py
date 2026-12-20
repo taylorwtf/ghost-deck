@@ -181,6 +181,19 @@ def normalize_base(base):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+    if "mib_by_cell" in base and not isinstance(base.get("mib_by_cell"), dict):
+        base["mib_by_cell"] = {}
+        dirty = True
+    if "mib" in base:
+        legacy_mib = base.pop("mib")
+        dirty = True
+        if isinstance(legacy_mib, dict) and legacy_mib:
+            mib_by_cell = base.get("mib_by_cell")
+            if not isinstance(mib_by_cell, dict):
+                mib_by_cell = {}
+                base["mib_by_cell"] = mib_by_cell
+            if "legacy" not in mib_by_cell:
+                mib_by_cell["legacy"] = legacy_mib
     return base, dirty
 
 
@@ -300,47 +313,105 @@ def run_cycle(base, alerts, dirty=False):
                 pci = c.get("pci")
                 if pci is None:
                     continue
+                earfcn = c.get("earfcn")
                 tac = c.get("tac")
-                key_id = "%s:%s" % (pci, tac if tac is not None else "?")
+                key_id = "%s:%s:%s" % (
+                    pci,
+                    earfcn if earfcn is not None else "?",
+                    tac if tac is not None else "?",
+                )
                 if key_id not in base.get("cells", {}):
                     base.setdefault("cells", {})[key_id] = c.get("t", ts)
                     dirty = True
                     alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
                                    "key": "CELL:" + key_id,
                                    "data": "PCI %s TAC %s EARFCN %s" % (
-                                       pci, tac or "unknown", c.get("earfcn"))})
+                                       pci,
+                                       tac if tac is not None else "unknown",
+                                       earfcn)})
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
-                    dirty = True
+            mib_entries = []
+            by_cell = mob.get("by_cell") if isinstance(mob, dict) else None
+            if isinstance(by_cell, dict) and by_cell:
+                for cell_key, entry in by_cell.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    fp = entry.get("fp") if isinstance(entry.get("fp"), dict) else entry
+                    if not isinstance(fp, dict) or not fp:
+                        continue
+                    pci = entry.get("pci")
+                    earfcn = entry.get("earfcn")
+                    if (pci is None or earfcn is None) and ":" in str(cell_key):
+                        parts = str(cell_key).split(":", 1)
+                        if pci is None and parts[0]:
+                            pci = int(parts[0]) if parts[0].isdigit() else parts[0]
+                        if earfcn is None and parts[1]:
+                            earfcn = int(parts[1]) if parts[1].isdigit() else parts[1]
+                    if isinstance(pci, str) and pci.isdigit():
+                        pci = int(pci)
+                    if isinstance(earfcn, str) and earfcn.isdigit():
+                        earfcn = int(earfcn)
+                    mib_entries.append((str(cell_key), pci, earfcn, fp))
+            else:
+                fp = mob.get("last") if isinstance(mob, dict) else None
+                if isinstance(fp, dict) and fp:
+                    mib_entries.append(("legacy", None, None, fp))
+            if mib_entries:
+                mib_by_cell = base.get("mib_by_cell")
+                if not isinstance(mib_by_cell, dict):
+                    mib_by_cell = {}
+                for cell_key, pci, earfcn, fp in mib_entries:
+                    prev = mib_by_cell.get(cell_key)
+                    alert_key = "MIB" if cell_key == "legacy" else ("MIB:" + cell_key)
+                    prefix = (
+                        "PCI %s EARFCN %s " % (pci, earfcn)
+                        if (pci is not None or earfcn is not None)
+                        else ""
+                    )
+                    if prev is None:
+                        mib_by_cell[cell_key] = fp
+                        base["mib_by_cell"] = mib_by_cell
+                        dirty = True
+                        alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                       "key": alert_key,
+                                       "data": "%sdl_bw %s phich %s partEARFCN %s" % (
+                                           prefix,
+                                           fp.get("dl_bw"), fp.get("phich"),
+                                           fp.get("part_earfcn"))})
+                    elif prev != fp:
+                        diff_fields = ("dl_bw", "phich", "part_earfcn", "sched_br", "siunchanged")
+                        changes = [
+                            "%s %s->%s" % (fld, prev.get(fld), fp.get(fld))
+                            for fld in diff_fields
+                            if prev.get(fld) != fp.get(fld)
+                        ]
+                        if not changes:
+                            changes = [
+                                "dl_bw %s->%s" % (prev.get("dl_bw"), fp.get("dl_bw")),
+                                "phich %s->%s" % (prev.get("phich"), fp.get("phich")),
+                                "partEARFCN %s->%s" % (prev.get("part_earfcn"), fp.get("part_earfcn")),
+                            ]
+                        _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                              "key": alert_key,
+                              "data": "%sMIB fingerprint changed: %s" % (
+                                  prefix, " ".join(changes))}
+                        if fresh("CELL_RECONFIG", alert_key + "|" + _d.get("data", "")):
+                            alerts.append(_d)
+                        evt_payload = dict(fp)
+                        if pci is not None:
+                            evt_payload["pci"] = pci
+                        if earfcn is not None:
+                            evt_payload["earfcn"] = earfcn
+                        db.execute("insert into events values(?,?,?,?)",
+                                   (ts, "watchdog", "CELL_RECONFIG", json.dumps(evt_payload)))
+                        mib_by_cell[cell_key] = fp
+                        base["mib_by_cell"] = mib_by_cell
+                        dirty = True
         except Exception:
             pass
         # --- paging volume: attach/paging traffic evidence per window

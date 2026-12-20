@@ -681,6 +681,144 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         conn.close()
         self.assertEqual(sib1_pcis, [203, 206])
 
+    def test_per_cell_mib_attribution_in_mib_obs_decoded_cells_and_lte_state(self):
+        def dec_bch(obj, raw):
+            if raw == b"MIB_A":
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n25",
+                        "phich-Config": {"phich-Resource": "oneSixth"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            elif raw == b"MIB_B":
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 2,
+                        "systemInfoUnchanged-BR-r15": True,
+                        "partEARFCN-r17": ("n1", 1),
+                    }
+                }
+            elif raw == b"MIB_B2":
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n100",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 2,
+                        "systemInfoUnchanged-BR-r15": True,
+                        "partEARFCN-r17": ("n1", 1),
+                    }
+                }
+            else:
+                raise ValueError("not mib")
+
+        def dec_pcch(obj, raw):
+            if raw.startswith(b"PCCH"):
+                obj._val = {"message": {"c1": ("paging", {"paging-RecordList": [{"ue": 1}]})}}
+            else:
+                raise ValueError("not pcch")
+
+        def fail_decode(obj, raw):
+            raise ValueError("not sib1")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", fail_decode),
+        })
+
+        base_q = ((1700000000 - lte_decode.QC_EPOCH) * 50) << 20
+        q1 = base_q + (1 << 16)
+        q2 = base_q + (2 << 16)
+        q3 = base_q + (3 << 16)
+        dlf1 = os.path.join(self.ring_dir, "0001.dlf")
+        with open(dlf1, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(208, 2000, 1, lte_decode.CH_BCCH_BCH, b"MIB_A", ev=2),
+                qc_time=q1,
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(367, 2000, 2, lte_decode.CH_BCCH_BCH, b"MIB_B", ev=2),
+                qc_time=q2,
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(400, 6300, 3, lte_decode.CH_PCCH, b"PCCH_ONLY", ev=2),
+                qc_time=q3,
+            ))
+
+        lte_decode.decode_once()
+
+        fp_a = {
+            "dl_bw": "n25",
+            "phich": "oneSixth",
+            "sched_br": 0,
+            "siunchanged": False,
+            "part_earfcn": "0",
+        }
+        fp_b = {
+            "dl_bw": "n50",
+            "phich": "one",
+            "sched_br": 2,
+            "siunchanged": True,
+            "part_earfcn": "1",
+        }
+
+        with open(self.mib_f) as fh:
+            mob = json.load(fh)
+        self.assertEqual(mob["last"], fp_b)
+        self.assertEqual(mob["fps"], [fp_a, fp_b])
+        self.assertEqual(set(mob["by_cell"].keys()), {"208:2000", "367:2000"})
+        self.assertEqual(mob["by_cell"]["208:2000"]["pci"], 208)
+        self.assertEqual(mob["by_cell"]["208:2000"]["earfcn"], 2000)
+        self.assertEqual(mob["by_cell"]["208:2000"]["fp"], fp_a)
+        self.assertAlmostEqual(mob["by_cell"]["208:2000"]["ts"], lte_decode.qc_ts(q1), places=6)
+        self.assertEqual(mob["by_cell"]["367:2000"]["fp"], fp_b)
+
+        for path in (self.cells_f, self.lte_state):
+            with open(path) as fh:
+                data = json.load(fh)
+            cell_list = data if isinstance(data, list) else data["cells"]
+            by_key = {(c["pci"], c["earfcn"]): c for c in cell_list}
+            self.assertEqual(by_key[(208, 2000)]["mib"], fp_a)
+            self.assertAlmostEqual(by_key[(208, 2000)]["mib_t"], lte_decode.qc_ts(q1), places=6)
+            self.assertEqual(by_key[(367, 2000)]["mib"], fp_b)
+            self.assertAlmostEqual(by_key[(367, 2000)]["mib_t"], lte_decode.qc_ts(q2), places=6)
+            self.assertNotIn("mib", by_key[(400, 6300)])
+            self.assertNotIn("mib_t", by_key[(400, 6300)])
+
+        # Pass 2: MIB update for PCI 367 via ev=0 fallback must not overwrite PCI 208 or PCI 400
+        q4 = base_q + (4 << 16)
+        dlf2 = os.path.join(self.ring_dir, "0002.dlf")
+        with open(dlf2, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(367, 2000, 4, lte_decode.CH_CCCH, b"MIB_B2", ev=0),
+                qc_time=q4,
+            ))
+
+        lte_decode.decode_once()
+
+        fp_b2 = dict(fp_b, dl_bw="n100")
+        with open(self.mib_f) as fh:
+            mob2 = json.load(fh)
+        self.assertEqual(mob2["last"], fp_b2)
+        self.assertEqual(mob2["by_cell"]["208:2000"]["fp"], fp_a)
+        self.assertEqual(mob2["by_cell"]["367:2000"]["fp"], fp_b2)
+
+        with open(self.cells_f) as fh:
+            by_key2 = {(c["pci"], c["earfcn"]): c for c in json.load(fh)}
+        self.assertEqual(by_key2[(208, 2000)]["mib"], fp_a)
+        self.assertEqual(by_key2[(367, 2000)]["mib"], fp_b2)
+        self.assertAlmostEqual(by_key2[(367, 2000)]["mib_t"], lte_decode.qc_ts(q4), places=6)
+        self.assertNotIn("mib", by_key2[(400, 6300)])
+
 
 class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
     def setUp(self):
