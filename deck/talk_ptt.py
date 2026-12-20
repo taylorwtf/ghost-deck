@@ -31,6 +31,7 @@ GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
 TRACKING_ID = 57   # ABS_MT_TRACKING_ID on goodix-ts (0x39)
+INPUT_NODES = ("/dev/input/event1", "/dev/input/event2")
 
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
@@ -62,6 +63,14 @@ slots = set()
 cur_slot = 0
 touch_last = 0.0
 active = False
+shutdown_requested = False
+shutdown_signal = None
+
+
+def _handle_signal(signum, _frame):
+    global shutdown_requested, shutdown_signal
+    shutdown_signal = signum
+    shutdown_requested = True
 
 
 def _release_alsa_lock():
@@ -254,19 +263,32 @@ def check_timeouts(now=None):
 
 
 def main():
-    global n_events, cur_slot, touch_last
+    global n_events, cur_slot, touch_last, shutdown_requested, shutdown_signal
+    shutdown_requested = False
+    shutdown_signal = None
     os.makedirs(TALK_DIR, exist_ok=True)
+    lock_dir = os.path.dirname(LOCK)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
 
     lock = open(LOCK, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock.close()
         sys.exit(0)
     lock.write(str(os.getpid()))
     lock.flush()
 
+    prev_handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.signal(sig, _handle_signal)
+    except ValueError:
+        pass
+
     nodes = {}
-    for path in ("/dev/input/event1", "/dev/input/event2"):
+    for path in INPUT_NODES:
         try:
             nodes[path] = open_node(path)
         except OSError:
@@ -275,34 +297,72 @@ def main():
     append_talk_jsonl({"ts": time.time(), "type": "init",
                        "nodes": list(nodes), "gap": GAP})
 
-    while True:
-        now = time.time()
-        for path, f in nodes.items():
-            ev = read_ev(f)
-            while ev is not None:
-                typ, code, val = ev
-                n_events += 1
-                if path == "/dev/input/event1":
-                    if typ == 3:
-                        if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
-                            cur_slot = val
-                        elif code == TRACKING_ID:
-                            if val != -1:
-                                slots.add(cur_slot)
-                                if not active:
-                                    start_rec(now)
-                            else:
-                                slots.discard(cur_slot)
-                                if not slots and active:
-                                    stop_rec(now, "ts-up")
-                else:
-                    touch_last = time.time()
-                    if not active:
-                        start_rec(time.time())
+    try:
+        while not shutdown_requested:
+            now = time.time()
+            for path, f in nodes.items():
                 ev = read_ev(f)
-        # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
-        check_timeouts()
-        time.sleep(0.05)
+                while ev is not None:
+                    if shutdown_requested:
+                        break
+                    typ, code, val = ev
+                    n_events += 1
+                    if path == INPUT_NODES[0]:
+                        if typ == 3:
+                            if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
+                                cur_slot = val
+                            elif code == TRACKING_ID:
+                                if val != -1:
+                                    slots.add(cur_slot)
+                                    if not active:
+                                        start_rec(now)
+                                else:
+                                    slots.discard(cur_slot)
+                                    if not slots and active:
+                                        stop_rec(now, "ts-up")
+                    else:
+                        touch_last = time.time()
+                        if not active:
+                            start_rec(time.time())
+                    ev = read_ev(f)
+                if shutdown_requested:
+                    break
+            if shutdown_requested:
+                break
+            # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
+            check_timeouts()
+            if shutdown_requested:
+                break
+            time.sleep(0.05)
+    finally:
+        if active or rec_proc is not None:
+            if shutdown_signal == signal.SIGTERM:
+                why = "sigterm"
+            elif shutdown_signal == signal.SIGINT:
+                why = "sigint"
+            else:
+                why = "shutdown"
+            stop_rec(time.time(), why)
+        else:
+            _release_alsa_lock()
+        for f in nodes.values():
+            try:
+                f.close()
+            except OSError:
+                pass
+        try:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock.close()
+        except OSError:
+            pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except ValueError:
+                pass
 
 
 if __name__ == "__main__":
