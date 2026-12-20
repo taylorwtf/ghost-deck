@@ -1,6 +1,6 @@
 # Dual Tracepoint Sentinel & Signed RF Vault Lab Spike (`deck/lab/vault_sentinel/`)
 
-Isolated Python 3 standard-library R&D spike for validating two Lane E moonshots on the Lenovo TB-X704V (Snapdragon 636, LineageOS 18.1, kernel `3.18.140`, Ubuntu 22.04 arm64 chroot) without modifying production daemons (`deck/deck_watchdog.sh`, `deck/deck_server.py`, `deck/lte_decode.py`, `deck/rf_watchdog.py`, `boot/99-deck.sh`, `boot/stage2-service.sh`, `/dev/diag`, or `:8400`).
+Isolated Python 3 standard-library R&D spike for validating two Lane E moonshots on the Lenovo TB-X704V (MSM8953 (Snapdragon 625), LineageOS 18.1, kernel `3.18.140`, Ubuntu 22.04 arm64 chroot) without modifying production daemons (`deck/deck_watchdog.sh`, `deck/deck_server.py`, `deck/lte_decode.py`, `deck/rf_watchdog.py`, `boot/99-deck.sh`, `boot/stage2-service.sh`, `/dev/diag`, or `:8400`).
 
 ## Architecture
 
