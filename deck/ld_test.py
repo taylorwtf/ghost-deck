@@ -51,9 +51,14 @@ QC_EPOCH = 315964800             # 1980-01-06
 
 qc_ts = _lte_decode.qc_ts
 
-CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
-CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
+CH_BCCH_BCH = _lte_decode.CH_BCCH_BCH
+CH_BCCH_DLSCH = _lte_decode.CH_BCCH_DLSCH
+CH_PCCH = _lte_decode.CH_PCCH
+CH_CCCH = _lte_decode.CH_CCCH
+CH_DL_DCCH = _lte_decode.CH_DL_DCCH
+CH_NAMES = _lte_decode.CH_NAMES
+resolve_lte_channel = _lte_decode.resolve_lte_channel
+dispatch_rrc_ota = _lte_decode.dispatch_rrc_ota
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
@@ -269,51 +274,20 @@ def decode_once():
                             pages += 1
                             page_recs += page_count(v)
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                        pr = parse_ext(body)
-                        if pr:
-                            phy, freq, sfn, chtype, msg = pr
-                            ev = body[0]
-                            rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                                   "ch": CH_NAMES.get(chtype, hex(chtype)),
-                                   "t": time.time()}
-                            if msg:
-                                if ev > 0 and chtype in CH_NAMES:
-                                    if chtype == CH_BCCH_BCH:
-                                        v = _adec("BCCH_BCH_Message", msg, 2)
-                                        if v:
-                                            mfp = mib_facts(v)
-                                            if mfp:
-                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                                    elif chtype == CH_PCCH:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pages += 1
-                                            page_recs += page_count(v)
-                                    elif chtype == CH_BCCH_DLSCH:
-                                        f2 = dl_sch_facts(msg)
-                                        if f2:
-                                            rec.update(f2)
-                                            if f2.get("cell_id") is not None:
-                                                sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                                else:
-                                    # chtype unreliable in v0 logs or unknown; strict UPER class-tries
-                                    v = _adec("BCCH_BCH_Message", msg, 2)
-                                    if v:
-                                        mfp = mib_facts(v)
-                                        if mfp:
-                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                                    else:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pages += 1
-                                            page_recs += page_count(v)
-                                        else:
-                                            f2 = dl_sch_facts(msg)
-                                            if f2:
-                                                rec.update(f2)
-                                                if f2.get("cell_id") is not None:
-                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                            cells[(phy, freq)] = rec
+                        dispatched = dispatch_rrc_ota(
+                            body,
+                            struct.unpack("<Q", h[4:12])[0],
+                            adec_fn=_adec,
+                            dl_sch_fn=dl_sch_facts,
+                        )
+                        if dispatched:
+                            if dispatched["mib"] is not None:
+                                mibs.append(dispatched["mib"])
+                            pages += dispatched["pages"]
+                            page_recs += dispatched["page_recs"]
+                            if dispatched["sib1_row"] is not None:
+                                sib1_rows.append(dispatched["sib1_row"])
+                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
             if hasher is not None:
                 _sha_cache[path] = (ino, hashed_off, hasher)
