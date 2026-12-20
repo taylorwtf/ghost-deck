@@ -1706,8 +1706,8 @@ function spark(){var c=$("spk"),x=c.getContext("2d"),W=c.width,H=c.height;
   for(i=0;i<hist.length;i++){var qx=8+i*((W-54)/Math.max(1,hist.length-1)),qy=yBot-Math.max(8,Math.min(82,hist[i][1]/maxB*74));
    i?x.lineTo(qx,qy):x.moveTo(qx,qy);}
   x.stroke();}
- var rv=(M.phy&&M.phy.vals)||[];
- if(HIST&&HIST.phy&&HIST.phy.length>rv.length)rv=HIST.phy.map(function(r){return r[1]});
+ var rv=(M&&M.phy&&M.phy.vals)||[];
+ if(rv.length<2&&HIST&&HIST.phy&&HIST.phy.length>1)rv=HIST.phy.map(function(r){return r[1];});
  if(rv.length>1){
   var pW2=W-54,nB=Math.min(rv.length,124),bLo=[],bHi=[],bAv=[];
   for(i=0;i<nB;i++){
@@ -1805,8 +1805,8 @@ function renderLte(){var s=M.state||{},i;
  $("decStats").innerHTML=ds;
  var c=$("phyBig"),x=c.getContext("2d");
  x.fillStyle="#000";x.fillRect(0,0,820,230);
- var rv=(M.phy&&M.phy.vals)||[];
- if(HIST&&HIST.phy&&HIST.phy.length>rv.length)rv=HIST.phy.map(function(r){return r[1]});
+ var rv=(M&&M.phy&&M.phy.vals)||[];
+ if(rv.length<2&&HIST&&HIST.phy&&HIST.phy.length>1)rv=HIST.phy.map(function(r){return r[1];});
  if(rv.length>1){x.strokeStyle="#0a8a8e";x.lineWidth=2;x.beginPath();
   for(i=0;i<rv.length;i++){var rx=i*(810/Math.max(1,rv.length-1)),ry=220-Math.max(0,Math.min(200,(rv[i]+130)*1.8));
    i?x.lineTo(rx,ry):x.moveTo(rx,ry);}
@@ -1887,11 +1887,13 @@ function refreshStaleEndpoints(v){
   if(_isStale("est",10000))fetchEST();
   if(_isStale("ins",60000))fetchINS();
   if(_isStale("fm",30000))fm();
+  if(_isStale("hist",60000))fetchHist();
  }else if(v==="wifi"){
   if(_isStale("heat",60000))drawHeat();
   if(_isStale("fp",60000))drawFP();
  }else if(v==="lte"){
   if(_isStale("lteTruth",60000))drawLTETruth();
+  if(_isStale("hist",60000))fetchHist();
  }else if(v==="fx"){
   if(_isStale("fm",30000))fm();
  }else if(v==="field"){
@@ -1937,7 +1939,9 @@ function poll(){window.pollOn=1;
   if(!d.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){M.wifi=wf;saveCache();render();}).catch(function(){});
   setTimeout(poll,3000);
  }).catch(function(){setTimeout(poll,3000)});}
-setTimeout(function(){fetch("/api/hist").then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(h){HIST=h;if(M)render()}).catch(function(){});},1600);
+function fetchHist(){_LAST_FETCH.hist=Date.now();fetch("/api/hist").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){HIST=h;if(M)render();}).catch(function(){});}
+setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte")&&_isStale("hist",60000))fetchHist();},1600);
+setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte"))fetchHist();},60000);
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}

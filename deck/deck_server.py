@@ -1417,8 +1417,13 @@ def hist_bundle():
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select ts,rssi from phy where ts>? order by ts",
                              (nowS - 86400,)).fetchall()
-            step = max(1, len(rows) // 400)
-            out["phy"] = [[int(a), b] for a, b in rows[::step][-400:]]
+            n = len(rows)
+            if n > 400:
+                last = n - 1
+                sampled = [rows[(i * last) // 399] for i in range(400)]
+            else:
+                sampled = rows
+            out["phy"] = [[int(a), b] for a, b in sampled]
             seen_hours = collections.defaultdict(set)
             for (ts, sim, data) in c.execute(
                     "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
@@ -1429,10 +1434,6 @@ def hist_bundle():
                 for r in lst:
                     seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
             out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
-            out["events"] = [[str(r[0]), r[2], str(r[3])[:90]]
-                             for r in c.execute(
-                                 "select ts,src,kind,data from events where ts>? order by ts",
-                                 (nowS - 86400,))][-80:]
     except Exception:
         pass
     return out
