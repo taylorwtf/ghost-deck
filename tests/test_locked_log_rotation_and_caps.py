@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Tests for locked cross-process log rotation, stale-lock recovery,
+per-writer storage caps, and talk_ptt WAV quota pruning."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DECK_DIR = os.path.join(REPO_ROOT, "deck")
+BOOT_DIR = os.path.join(REPO_ROOT, "boot")
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+
+import deck_server
+import deck_supervisor
+import gnss_log
+import modem_log
+import sensor_daemon
+import soak_sample
+import talk_ptt
+from state_io import RotatingJsonlWriter
+
+
+def _assert_valid_jsonl(testcase, path):
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+    testcase.assertGreater(len(lines), 0, f"Expected non-empty JSONL at {path}")
+    return [json.loads(ln) for ln in lines]
+
+
+class TestLockedLogRotationRace(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_rot_race_")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def test_concurrent_rotation_99deck_stage2_and_supervisor_60_trials(self):
+        """60 concurrent trials across boot/99-deck.sh, boot/stage2-service.sh,
+        and deck/deck_supervisor.py must yield 0 zero-byte .1 backups and 0 lost .2 backups."""
+        trials = 60
+        zero_byte_b1 = 0
+        lost_b2 = 0
+        inode_mismatches = 0
+        leftover_locks = 0
+
+        script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+        script_s2 = os.path.join(BOOT_DIR, "stage2-service.sh")
+        py_cmd = (
+            "import sys; sys.path.insert(0, %r); "
+            "import deck_supervisor; "
+            "deck_supervisor.rotate_log(sys.argv[1], max_bytes=1024, max_backups=3)"
+            % DECK_DIR
+        )
+
+        for trial in range(trials):
+            tdir = os.path.join(self.tmpdir, f"t{trial}")
+            os.makedirs(tdir, mode=0o700)
+            log_path = os.path.join(tdir, "deck.log")
+            b1_path = log_path + ".1"
+            b2_path = log_path + ".2"
+            lock_dir = log_path + ".rotate.lock"
+
+            cur_payload = f"CURRENT_TRIAL_{trial}_" + ("A" * 4096) + "\n"
+            prev_payload = f"PREVIOUS_TRIAL_{trial}_" + ("B" * 2048) + "\n"
+
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(cur_payload)
+            with open(b1_path, "w", encoding="utf-8") as fh:
+                fh.write(prev_payload)
+            orig_ino = os.stat(log_path).st_ino
+
+            sh_99 = (
+                f'DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+                f'rotate_log "{log_path}" 1024 3 30 5'
+            )
+            sh_s2 = (
+                f'DECK_STAGE2_LIB_ONLY=1; . "{script_s2}"; '
+                f'rotate_log "{log_path}" 1024 3 30 5'
+            )
+
+            p_py = subprocess.Popen(
+                [sys.executable, "-c", py_cmd, log_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            p_99 = subprocess.Popen(
+                ["sh", "-c", sh_99],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            p_s2 = subprocess.Popen(
+                ["sh", "-c", sh_s2],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            for proc in (p_py, p_99, p_s2):
+                out, err = proc.communicate(timeout=15)
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Trial {trial} worker failed rc={proc.returncode}: {err.decode('utf-8', 'replace')}",
+                )
+
+            if os.stat(log_path).st_ino != orig_ino:
+                inode_mismatches += 1
+            if not os.path.isfile(b1_path) or os.path.getsize(b1_path) == 0:
+                zero_byte_b1 += 1
+            else:
+                with open(b1_path, "r", encoding="utf-8") as fh:
+                    self.assertIn(f"CURRENT_TRIAL_{trial}_", fh.read())
+
+            if not os.path.isfile(b2_path) or os.path.getsize(b2_path) == 0:
+                lost_b2 += 1
+            else:
+                with open(b2_path, "r", encoding="utf-8") as fh:
+                    self.assertIn(f"PREVIOUS_TRIAL_{trial}_", fh.read())
+
+            if os.path.exists(lock_dir):
+                leftover_locks += 1
+
+        self.assertEqual(zero_byte_b1, 0, f"Observed {zero_byte_b1}/{trials} zero-byte .1 backups")
+        self.assertEqual(lost_b2, 0, f"Observed {lost_b2}/{trials} lost .2 backups")
+        self.assertEqual(inode_mismatches, 0, f"Observed {inode_mismatches} inode changes")
+        self.assertEqual(leftover_locks, 0, f"Observed {leftover_locks} leftover lock dirs")
+
+    def test_stale_lock_reclaimed_by_deck_supervisor(self):
+        log_path = os.path.join(self.tmpdir, "deck.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("X" * 2048)
+
+        os.mkdir(lock_dir, 0o700)
+        old_ts = int(time.time()) - 120
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"999999 {old_ts}\n")
+        os.utime(lock_dir, (old_ts, old_ts))
+
+        rotated = deck_supervisor.rotate_log(
+            log_path,
+            max_bytes=512,
+            max_backups=3,
+            lock_stale_secs=10,
+            lock_wait_secs=2,
+        )
+        self.assertTrue(rotated)
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(os.path.getsize(log_path + ".1"), 2048)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_stale_lock_reclaimed_by_99deck_boot_log_without_wedging(self):
+        ch = os.path.join(self.tmpdir, "ch")
+        log_dir = os.path.join(ch, "root", "deck", "logs")
+        os.makedirs(log_dir, mode=0o700)
+        os.chmod(ch, 0o755)
+        os.chmod(os.path.join(ch, "root"), 0o700)
+        os.chmod(os.path.join(ch, "root", "deck"), 0o700)
+        host_log = os.path.join(log_dir, "deck.log")
+        kmsg = os.path.join(self.tmpdir, "kmsg")
+        with open(kmsg, "w", encoding="utf-8") as fh:
+            fh.write("")
+        with open(host_log, "w", encoding="utf-8") as fh:
+            fh.write("OLD_BOOT_DATA_" + ("Y" * 512) + "\n")
+        os.chmod(host_log, 0o600)
+
+        lock_dir = host_log + ".rotate.lock"
+        os.mkdir(lock_dir, 0o700)
+        old_ts = int(time.time()) - 120
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"999999 {old_ts}\n")
+        os.utime(lock_dir, (old_ts, old_ts))
+
+        uid = os.getuid()
+        script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+        cmd = (
+            f'DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+            f'CH="{ch}"; DECK_DIR="$CH/root/deck"; LOG_DIR="$DECK_DIR/logs"; '
+            f'HOST_LOG="{host_log}"; KMSG="{kmsg}"; '
+            f'LOG_MAX_BYTES=128; LOG_MAX_BACKUPS=3; '
+            f'LOG_ROTATE_LOCK_STALE_SECS=10; LOG_ROTATE_LOCK_WAIT_SECS=2; '
+            f'boot_log "[BOOT] recovered after stale lock" "{uid}"'
+        )
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(os.path.exists(lock_dir))
+        self.assertTrue(os.path.isfile(host_log + ".1"))
+        with open(host_log + ".1", "r", encoding="utf-8") as fh:
+            self.assertIn("OLD_BOOT_DATA_", fh.read())
+        with open(host_log, "r", encoding="utf-8") as fh:
+            self.assertIn("recovered after stale lock", fh.read())
+
+    def test_symlink_lock_dir_refused_fail_closed(self):
+        log_path = os.path.join(self.tmpdir, "deck.log")
+        victim = os.path.join(self.tmpdir, "victim_dir")
+        os.mkdir(victim, 0o700)
+        sentinel = os.path.join(victim, "keep.txt")
+        with open(sentinel, "w", encoding="utf-8") as fh:
+            fh.write("keep")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("Z" * 1024)
+        os.symlink(victim, log_path + ".rotate.lock")
+
+        rotated = deck_supervisor.rotate_log(
+            log_path, max_bytes=128, max_backups=3, lock_stale_secs=1, lock_wait_secs=0
+        )
+        self.assertFalse(rotated)
+        self.assertTrue(os.path.isfile(sentinel))
+
+
+class TestPerWriterStorageCaps(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_caps_test_")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def test_shared_rotating_writer_aggregate_cap_and_thread_safety(self):
+        log_path = os.path.join(self.tmpdir, "shared.jsonl")
+        writer = RotatingJsonlWriter(
+            log_path,
+            max_total_bytes=1200,
+            backup_count=2,
+            keep_open=False,
+            compact=True,
+        )
+        errors = []
+
+        def worker(tid):
+            try:
+                for i in range(25):
+                    writer.append({"t": tid, "i": i, "pad": "p" * 40})
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertLessEqual(writer.total_bytes(), 1200)
+        _assert_valid_jsonl(self, log_path)
+
+    def test_sensor_daemon_rotates_under_byte_cap(self):
+        log_path = os.path.join(self.tmpdir, "sensors.jsonl")
+        cap = 500
+        writer = sensor_daemon.open_log_writer(path=log_path, max_bytes=cap, backup_count=1)
+        try:
+            for i in range(40):
+                sensor_daemon.emit(
+                    writer,
+                    {"ts": 1000.0 + i, "type": "sensor_tick", "accel": {"n": i, "max_abs": 1.2, "last": i}},
+                )
+        finally:
+            writer.close()
+
+        self.assertTrue(os.path.isfile(log_path))
+        self.assertTrue(os.path.isfile(log_path + ".1"))
+        self.assertFalse(os.path.exists(log_path + ".2"))
+        self.assertLessEqual(os.path.getsize(log_path), cap)
+        self.assertLessEqual(os.path.getsize(log_path + ".1"), cap)
+        self.assertLessEqual(writer.total_bytes(), cap * 2)
+        rows = _assert_valid_jsonl(self, log_path)
+        self.assertEqual(rows[-1]["accel"]["n"], 39)
+
+    def test_gnss_and_modem_daemons_rotate_under_byte_cap(self):
+        gnss_path = os.path.join(self.tmpdir, "gnss.jsonl")
+        modem_path = os.path.join(self.tmpdir, "modem.jsonl")
+        cap = 450
+
+        gw = gnss_log.open_log_writer(path=gnss_path, max_bytes=cap, backup_count=1)
+        mw = modem_log.open_log_writer(path=modem_path, max_bytes=cap, backup_count=1)
+        try:
+            for i in range(30):
+                gnss_log.emit(gw, {"type": "nofix", "seq": i, "src": "dumpsys_location"})
+                modem_log.emit(mw, {"type": "snapshot", "seq": i, "note": "m" * 30})
+        finally:
+            gw.close()
+            mw.close()
+
+        for p, w in ((gnss_path, gw), (modem_path, mw)):
+            self.assertTrue(os.path.isfile(p))
+            self.assertTrue(os.path.isfile(p + ".1"))
+            self.assertLessEqual(os.path.getsize(p), cap)
+            self.assertLessEqual(os.path.getsize(p + ".1"), cap)
+            self.assertLessEqual(w.total_bytes(), cap * 2)
+            _assert_valid_jsonl(self, p)
+
+    def test_talk_ptt_rotates_talk_and_alerts_jsonl(self):
+        talk_path = os.path.join(self.tmpdir, "talk.jsonl")
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        cap = 450
+        for i in range(30):
+            talk_ptt.append_talk_jsonl(
+                {"ts": 100.0 + i, "type": "talk", "seq": i, "wav": f"/data/local/talk/talk_{i}.wav"},
+                path=talk_path,
+                max_bytes=cap,
+                backup_count=1,
+            )
+            talk_ptt.append_alerts_jsonl(
+                {"ts": 100.0 + i, "type": "talk", "seq": i, "detail": "ptt release " + ("d" * 25)},
+                path=alerts_path,
+                max_bytes=cap,
+                backup_count=1,
+            )
+
+        for p in (talk_path, alerts_path):
+            self.assertTrue(os.path.isfile(p))
+            self.assertTrue(os.path.isfile(p + ".1"))
+            self.assertLessEqual(os.path.getsize(p), cap)
+            self.assertLessEqual(os.path.getsize(p + ".1"), cap)
+            rows = _assert_valid_jsonl(self, p)
+            self.assertEqual(rows[-1]["seq"], 29)
+
+    def test_deck_server_actlog_rotates_under_byte_cap(self):
+        actlog_path = os.path.join(self.tmpdir, "actlog.jsonl")
+        cap = 500
+        for i in range(30):
+            deck_server.append_actlog(
+                {"ts": 200.0 + i, "action": "ping", "seq": i, "result": {"ok": True, "pad": "r" * 20}},
+                path=actlog_path,
+                max_bytes=cap,
+                backup_count=1,
+            )
+
+        self.assertTrue(os.path.isfile(actlog_path))
+        self.assertTrue(os.path.isfile(actlog_path + ".1"))
+        self.assertLessEqual(os.path.getsize(actlog_path), cap)
+        self.assertLessEqual(os.path.getsize(actlog_path + ".1"), cap)
+        rows = _assert_valid_jsonl(self, actlog_path)
+        self.assertEqual(rows[-1]["seq"], 29)
+
+    def test_soak_sample_rotates_under_byte_cap(self):
+        soak_path = os.path.join(self.tmpdir, "soak.log")
+        cap = 300
+        for i in range(30):
+            soak_sample.write_sample(
+                f"2026-12-19 10:00:{i:02d} TOTPIL=12345K avail=512M 100=1234K",
+                path=soak_path,
+                max_bytes=cap,
+                backup_count=2,
+            )
+
+        self.assertTrue(os.path.isfile(soak_path))
+        self.assertTrue(os.path.isfile(soak_path + ".1"))
+        self.assertTrue(os.path.isfile(soak_path + ".2"))
+        self.assertFalse(os.path.exists(soak_path + ".3"))
+        self.assertLessEqual(os.path.getsize(soak_path), cap)
+        self.assertLessEqual(os.path.getsize(soak_path + ".1"), cap)
+        self.assertLessEqual(os.path.getsize(soak_path + ".2"), cap)
+
+    def test_bcb_hygiene_rotates_bcb_log_file_under_lock(self):
+        log_dir = os.path.join(self.tmpdir, "bcb_logs")
+        os.makedirs(log_dir, mode=0o700)
+        bcb_log_file = os.path.join(log_dir, "bcb.log")
+        uid = os.getuid()
+        bcb_script = os.path.join(BOOT_DIR, "bcb_hygiene.sh")
+
+        cmd = (
+            f'BCB_HYGIENE_LIB_ONLY=1; BCB_EXPECTED_UID="{uid}"; '
+            f'BCB_LOG_FILE="{bcb_log_file}"; BCB_KMSG_PATH=""; '
+            f'BCB_LOG_MAX_BYTES=128; BCB_LOG_MAX_BACKUPS=2; '
+            f'. "{bcb_script}"; '
+            f'i=1; while [ "$i" -le 12 ]; do '
+            f'  bcb_log "entry_$i AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; '
+            f'  i=$((i + 1)); '
+            f'done'
+        )
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isfile(bcb_log_file))
+        self.assertTrue(os.path.isfile(bcb_log_file + ".1"))
+        self.assertTrue(os.path.isfile(bcb_log_file + ".2"))
+        self.assertFalse(os.path.exists(bcb_log_file + ".3"))
+        self.assertFalse(os.path.exists(bcb_log_file + ".rotate.lock"))
+        self.assertLessEqual(os.path.getsize(bcb_log_file), 256)
+        self.assertLessEqual(os.path.getsize(bcb_log_file + ".1"), 256)
+
+
+class TestTalkPttWavQuota(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_wav_quota_")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def _make_wav(self, name, size_bytes, mtime):
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "wb") as fh:
+            fh.write(b"\x00" * size_bytes)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_prunes_oldest_completed_wavs_to_byte_cap_and_protects_active(self):
+        base_t = 1700000000
+        w1 = self._make_wav("talk_1001.wav", 400, base_t + 1)
+        w2 = self._make_wav("talk_1002.wav", 400, base_t + 2)
+        w3 = self._make_wav("talk_1003.wav", 400, base_t + 3)
+        active_w = self._make_wav("talk_1004.wav", 400, base_t + 4)
+        other = self._make_wav("notes.txt", 900, base_t)
+
+        # Total WAVs = 1600 B, cap = 800 B -> must prune w1 and w2, keep w3 and active_w
+        pruned = talk_ptt.prune_talk_wavs(
+            talk_dir=self.tmpdir,
+            max_bytes=800,
+            max_files=50,
+            active_path=active_w,
+        )
+        self.assertEqual(pruned, [w1, w2])
+        self.assertFalse(os.path.exists(w1))
+        self.assertFalse(os.path.exists(w2))
+        self.assertTrue(os.path.isfile(w3))
+        self.assertTrue(os.path.isfile(active_w))
+        self.assertTrue(os.path.isfile(other))
+
+        # Even if cap is smaller than active_w alone, active_w must NEVER be deleted
+        pruned2 = talk_ptt.prune_talk_wavs(
+            talk_dir=self.tmpdir,
+            max_bytes=100,
+            max_files=1,
+            active_path=active_w,
+        )
+        self.assertEqual(pruned2, [w3])
+        self.assertFalse(os.path.exists(w3))
+        self.assertTrue(os.path.isfile(active_w))
+
+    def test_prunes_by_file_count_cap(self):
+        base_t = 1700000000
+        wavs = [self._make_wav(f"talk_{1000 + i}.wav", 100, base_t + i) for i in range(5)]
+        pruned = talk_ptt.prune_talk_wavs(
+            talk_dir=self.tmpdir,
+            max_bytes=100000,
+            max_files=2,
+            active_path=None,
+        )
+        self.assertEqual(pruned, wavs[:3])
+        for p in wavs[:3]:
+            self.assertFalse(os.path.exists(p))
+        for p in wavs[3:]:
+            self.assertTrue(os.path.isfile(p))
+
+    def test_start_and_stop_rec_prune_old_wavs_and_rotate_logs(self):
+        talk_dir = os.path.join(self.tmpdir, "talk")
+        os.makedirs(talk_dir)
+        base_t = 1700000000
+        old1 = os.path.join(talk_dir, "talk_100.wav")
+        old2 = os.path.join(talk_dir, "talk_101.wav")
+        for idx, p in enumerate((old1, old2)):
+            with open(p, "wb") as fh:
+                fh.write(b"\x01" * 300)
+            os.utime(p, (base_t + idx, base_t + idx))
+
+        fake_proc = mock.MagicMock()
+
+        def fake_popen(cmd, **_kwargs):
+            # Simulate tinycap creating the active WAV file
+            with open(cmd[1], "wb") as fh:
+                fh.write(b"\x02" * 300)
+            return fake_proc
+
+        orig = {
+            "TALK_DIR": talk_ptt.TALK_DIR,
+            "TALK_JSONL": talk_ptt.TALK_JSONL,
+            "ALERTS": talk_ptt.ALERTS,
+            "ALSA_LOCK": talk_ptt.ALSA_LOCK,
+            "TALK_MAX_BYTES": talk_ptt.TALK_MAX_BYTES,
+            "TALK_MAX_FILES": talk_ptt.TALK_MAX_FILES,
+        }
+        try:
+            talk_ptt.TALK_DIR = talk_dir
+            talk_ptt.TALK_JSONL = os.path.join(self.tmpdir, "talk.jsonl")
+            talk_ptt.ALERTS = os.path.join(self.tmpdir, "alerts.jsonl")
+            talk_ptt.ALSA_LOCK = os.path.join(self.tmpdir, "alsa.lock")
+            talk_ptt.TALK_MAX_BYTES = 500
+            talk_ptt.TALK_MAX_FILES = 10
+
+            with mock.patch.object(talk_ptt.subprocess, "Popen", side_effect=fake_popen):
+                talk_ptt.start_rec(200.0)
+                active_wav = talk_ptt.rec_path
+                self.assertTrue(os.path.isfile(active_wav))
+                talk_ptt.stop_rec(202.0, "ts-up")
+
+            self.assertFalse(os.path.exists(old1))
+            self.assertFalse(os.path.exists(old2))
+            self.assertTrue(os.path.isfile(active_wav))
+            _assert_valid_jsonl(self, talk_ptt.TALK_JSONL)
+            _assert_valid_jsonl(self, talk_ptt.ALERTS)
+        finally:
+            for k, v in orig.items():
+                setattr(talk_ptt, k, v)
+
+
+if __name__ == "__main__":
+    unittest.main()

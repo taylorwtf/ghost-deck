@@ -15,6 +15,8 @@ PSTORE_MAX_FILES="${PSTORE_MAX_FILES:-20}"
 PSTORE_CONSUME_SOURCE="${PSTORE_CONSUME_SOURCE:-0}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
+LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
+LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
 MOUNT_MAX_ATTEMPTS="${MOUNT_MAX_ATTEMPTS:-4}"
 MOUNT_INITIAL_DELAY="${MOUNT_INITIAL_DELAY:-1}"
@@ -216,10 +218,48 @@ get_size() {
   printf '%s\n' "$_out"
 }
 
+get_mtime() {
+  _path="$1"
+  _out=$(stat -c '%Y' "$_path" 2>/dev/null) || _out=$(stat -f '%m' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+_rotate_lock_is_stale() {
+  _rl_dir="$1"
+  _rl_stale_secs="$2"
+  _rl_now="$3"
+
+  _rl_ts=""
+  if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
+    # owner format: "<pid> <epoch_sec>"
+    if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
+      case "$_rl_owner_ts" in
+        ''|*[!0-9]*) ;;
+        *) _rl_ts="$_rl_owner_ts" ;;
+      esac
+    fi
+  fi
+
+  _rl_mtime=$(get_mtime "$_rl_dir") || _rl_mtime=""
+
+  if [ -n "$_rl_ts" ] && [ $((_rl_now - _rl_ts)) -ge "$_rl_stale_secs" ]; then
+    return 0
+  fi
+  if [ -n "$_rl_mtime" ] && [ $((_rl_now - _rl_mtime)) -ge "$_rl_stale_secs" ]; then
+    return 0
+  fi
+  return 1
+}
+
 rotate_log() {
   _log="$1"
   _max_bytes="${2:-$LOG_MAX_BYTES}"
   _max_backups="${3:-$LOG_MAX_BACKUPS}"
+  _stale_secs="${4:-${LOG_ROTATE_LOCK_STALE_SECS:-30}}"
+  _wait_secs="${5:-${LOG_ROTATE_LOCK_WAIT_SECS:-5}}"
 
   [ -n "$_log" ] || return 0
   [ ! -L "$_log" ] && [ -f "$_log" ] || return 0
@@ -230,26 +270,86 @@ rotate_log() {
   case "$_max_backups" in
     ''|*[!0-9]*) _max_backups=3 ;;
   esac
+  case "$_stale_secs" in
+    ''|*[!0-9]*|0) _stale_secs=30 ;;
+  esac
+  case "$_wait_secs" in
+    ''|*[!0-9]*) _wait_secs=5 ;;
+  esac
 
   _size=$(get_size "$_log") || return 0
   if [ "$_size" -lt "$_max_bytes" ]; then
     return 0
   fi
 
-  if [ "$_max_backups" -gt 0 ]; then
-    rm -f "${_log}.${_max_backups}" 2>/dev/null
-    _i=$((_max_backups - 1))
-    while [ "$_i" -ge 1 ]; do
-      _next=$((_i + 1))
-      if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-        mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
-      fi
-      _i=$((_i - 1))
-    done
-    rm -f "${_log}.1" 2>/dev/null
-    cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+  _lock_dir="${_log}.rotate.lock"
+  if [ -L "$_lock_dir" ]; then
+    return 0
   fi
-  : > "${_log}" 2>/dev/null || true
+
+  _acquired=0
+  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  _deadline=$((_start_ts + _wait_secs))
+  _attempt=0
+  while true; do
+    if [ -L "$_lock_dir" ]; then
+      return 0
+    fi
+    if mkdir "$_lock_dir" 2>/dev/null; then
+      chmod 700 "$_lock_dir" 2>/dev/null || true
+      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+      printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+      _acquired=1
+      break
+    fi
+
+    if [ -L "$_lock_dir" ] || [ ! -d "$_lock_dir" ]; then
+      return 0
+    fi
+
+    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+      _attempt=$((_attempt + 1))
+      _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
+      if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
+        rm -rf "$_reclaim" 2>/dev/null || true
+        continue
+      fi
+    fi
+
+    if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+      return 0
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+  done
+
+  if [ "$_acquired" -ne 1 ]; then
+    return 0
+  fi
+
+  # Re-verify target and re-check size under the lock so a second waiter exits cleanly
+  if [ ! -L "$_log" ] && [ -f "$_log" ]; then
+    _size=$(get_size "$_log") || _size=0
+    if [ "$_size" -ge "$_max_bytes" ]; then
+      if [ "$_max_backups" -gt 0 ]; then
+        rm -f "${_log}.${_max_backups}" 2>/dev/null
+        _i=$((_max_backups - 1))
+        while [ "$_i" -ge 1 ]; do
+          _next=$((_i + 1))
+          if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+            mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+          fi
+          _i=$((_i - 1))
+        done
+        rm -f "${_log}.1" 2>/dev/null
+        cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+      fi
+      : > "${_log}" 2>/dev/null || true
+    fi
+  fi
+
+  rm -f "$_lock_dir/owner" 2>/dev/null || true
+  rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
   return 0
 }
 

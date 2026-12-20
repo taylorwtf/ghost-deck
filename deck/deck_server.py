@@ -409,9 +409,33 @@ ACKS_ALLOWED_STATES = frozenset(("ACK", "DIS"))
 GNSS_JSONL = "/data/local/gnss.jsonl"
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ACTLOG_JSONL = "/data/local/actlog.jsonl"
+ACTLOG_MAX_BYTES = int(os.environ.get("DECK_ACTLOG_MAX_BYTES", str(5 * 1024 * 1024)))
+ACTLOG_BACKUPS = int(os.environ.get("DECK_ACTLOG_BACKUPS", "1"))
+_ACTLOG_LOCK = threading.Lock()
 RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
 TALK_DIR = "/data/local/talk"
 ESTATE_MAC_FILE = "/data/local/estate_mac.json"
+
+
+def append_actlog(record, path=None, max_bytes=None, backup_count=None):
+    """Append one action record to actlog.jsonl with bounded rotation."""
+    import sys
+    for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+        if _p and _p not in sys.path:
+            sys.path.insert(0, _p)
+    from state_io import RotatingJsonlWriter
+
+    target = ACTLOG_JSONL if path is None else path
+    limit = ACTLOG_MAX_BYTES if max_bytes is None else max_bytes
+    backups = ACTLOG_BACKUPS if backup_count is None else backup_count
+    with _ACTLOG_LOCK:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=limit,
+            backup_count=backups,
+            keep_open=False,
+        )
+        writer.write_record(record)
 
 def _acks_read_unlocked():
     try:
@@ -2884,11 +2908,10 @@ class H(BaseHTTPRequestHandler):
             p = json.loads(self.rfile.read(n))
             res = do_action(p, auth_token=authed_tok)
             try:
-                with open(ACTLOG_JSONL, "a") as af:
-                    af.write(json.dumps({"ts": time.time(),
-                                         "action": p.get("action"),
-                                         "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
-                                         "result": res}) + "\n")
+                append_actlog({"ts": time.time(),
+                               "action": p.get("action"),
+                               "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
+                               "result": res})
             except Exception:
                 pass
             self._send(200, json.dumps(res))

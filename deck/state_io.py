@@ -72,26 +72,76 @@ def atomic_update_json(path, updater, default=None, lock_path=None, **dump_kwarg
 
 
 class RotatingJsonlWriter:
-    """Append-only JSONL writer with a byte-size cap and rotated backup files."""
+    """Thread-safe size-bounded rotating JSONL/text writer with rotated backup files.
 
-    def __init__(self, path, max_bytes=10 * 1024 * 1024, backup_count=1):
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+    Reuses the bounded segment + aggregate cap design from ``deck/lab/runtime.py``
+    while preserving ``max_bytes``/``write``/``write_record`` compatibility for
+    existing core daemons.
+    """
+
+    def __init__(
+        self,
+        path,
+        max_bytes=10 * 1024 * 1024,
+        backup_count=1,
+        *,
+        max_file_bytes=None,
+        max_total_bytes=None,
+        keep_open=True,
+        compact=False,
+    ):
         if backup_count < 0:
             raise ValueError("backup_count must be non-negative")
-        self.path = path
-        self.max_bytes = int(max_bytes)
+        self.path = os.fspath(path)
         self.backup_count = int(backup_count)
-        self._fh = None
+        self.keep_open = bool(keep_open)
+        self.compact = bool(compact)
 
-    def _ensure_open(self):
+        if max_file_bytes is not None:
+            seg = int(max_file_bytes)
+            if seg <= 0:
+                raise ValueError("max_file_bytes must be positive")
+            self.max_bytes = seg
+            self.max_file_bytes = seg
+            self.segment_cap = seg
+            if max_total_bytes is not None:
+                tot = int(max_total_bytes)
+                if tot <= 0:
+                    raise ValueError("max_total_bytes must be positive")
+                self.max_total_bytes = tot
+            else:
+                self.max_total_bytes = seg * (self.backup_count + 1)
+        elif max_total_bytes is not None:
+            tot = int(max_total_bytes)
+            if tot <= 0:
+                raise ValueError("max_total_bytes must be positive")
+            self.max_total_bytes = tot
+            self.segment_cap = max(1, tot // (self.backup_count + 1))
+            self.max_bytes = self.segment_cap
+            self.max_file_bytes = self.segment_cap
+        else:
+            seg = int(max_bytes)
+            if seg <= 0:
+                raise ValueError("max_bytes must be positive")
+            self.max_bytes = seg
+            self.max_file_bytes = seg
+            self.segment_cap = seg
+            self.max_total_bytes = seg * (self.backup_count + 1)
+
+        self._fh = None
+        self._lock = threading.Lock()
+
+    def _ensure_parent(self):
+        parent = os.path.dirname(os.path.abspath(self.path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    def _ensure_open_unlocked(self):
         if self._fh is None or self._fh.closed:
-            parent = os.path.dirname(os.path.abspath(self.path))
-            if parent:
-                os.makedirs(parent, exist_ok=True)
+            self._ensure_parent()
             self._fh = open(self.path, "a", encoding="utf-8")
 
-    def _current_size(self):
+    def _current_size_unlocked(self):
         if self._fh is not None and not self._fh.closed:
             try:
                 self._fh.flush()
@@ -103,8 +153,18 @@ class RotatingJsonlWriter:
         except OSError:
             return 0
 
-    def _rotate(self):
-        self.close()
+    def _close_unlocked(self):
+        if self._fh is not None and not self._fh.closed:
+            try:
+                self._fh.flush()
+            finally:
+                self._fh.close()
+        self._fh = None
+
+    def _rotate_unlocked(self):
+        self._close_unlocked()
+        if os.path.islink(self.path):
+            return
         if self.backup_count == 0:
             try:
                 os.unlink(self.path)
@@ -114,42 +174,89 @@ class RotatingJsonlWriter:
         for idx in range(self.backup_count - 1, 0, -1):
             src = "%s.%d" % (self.path, idx)
             dst = "%s.%d" % (self.path, idx + 1)
-            if os.path.exists(src):
+            if os.path.isfile(src) and not os.path.islink(src):
                 os.replace(src, dst)
-        if os.path.exists(self.path):
+        if os.path.isfile(self.path) and not os.path.islink(self.path):
             os.replace(self.path, "%s.1" % self.path)
+
+    def _total_bytes_unlocked(self):
+        total = 0
+        paths = [self.path] + [
+            "%s.%d" % (self.path, i) for i in range(1, self.backup_count + 1)
+        ]
+        for p in paths:
+            try:
+                if not os.path.islink(p):
+                    total += os.path.getsize(p)
+            except OSError:
+                pass
+        return total
+
+    def _enforce_total_cap_unlocked(self):
+        for idx in range(self.backup_count, 0, -1):
+            if self._total_bytes_unlocked() <= self.max_total_bytes:
+                return
+            candidate = "%s.%d" % (self.path, idx)
+            if os.path.lexists(candidate) and not os.path.islink(candidate):
+                try:
+                    os.unlink(candidate)
+                except OSError:
+                    pass
+
+    def total_bytes(self):
+        """Return aggregate bytes on disk across active file and rotated backups."""
+        with self._lock:
+            return self._total_bytes_unlocked()
 
     def write(self, text):
         if not isinstance(text, str):
             text = str(text)
         encoded_len = len(text.encode("utf-8"))
-        self._ensure_open()
-        cur_size = self._current_size()
-        if cur_size > 0 and cur_size + encoded_len > self.max_bytes:
-            self._rotate()
-            self._ensure_open()
-        self._fh.write(text)
-        self._fh.flush()
-        return len(text)
+        with self._lock:
+            if self.keep_open:
+                self._ensure_open_unlocked()
+                cur_size = self._current_size_unlocked()
+                if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                    self._rotate_unlocked()
+                    self._ensure_open_unlocked()
+                self._fh.write(text)
+                self._fh.flush()
+            else:
+                self._ensure_parent()
+                cur_size = self._current_size_unlocked()
+                if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                    self._rotate_unlocked()
+                with open(self.path, "a", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+            if self._total_bytes_unlocked() > self.max_total_bytes:
+                self._enforce_total_cap_unlocked()
+            return len(text)
 
     def write_record(self, rec):
-        line = json.dumps(rec, sort_keys=True) + "\n"
-        self.write(line)
+        if self.compact:
+            line = json.dumps(rec, separators=(",", ":"), sort_keys=True) + "\n"
+        else:
+            line = json.dumps(rec, sort_keys=True) + "\n"
+        return self.write(line)
+
+    def append(self, rec):
+        """Append one JSON record, rotating before exceeding the cap."""
+        return self.write_record(rec)
 
     def flush(self):
-        if self._fh is not None and not self._fh.closed:
-            self._fh.flush()
+        with self._lock:
+            if self._fh is not None and not self._fh.closed:
+                self._fh.flush()
 
     def close(self):
-        if self._fh is not None and not self._fh.closed:
-            try:
-                self._fh.flush()
-            finally:
-                self._fh.close()
-        self._fh = None
+        with self._lock:
+            self._close_unlocked()
 
     def __enter__(self):
-        self._ensure_open()
+        if self.keep_open:
+            with self._lock:
+                self._ensure_open_unlocked()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):

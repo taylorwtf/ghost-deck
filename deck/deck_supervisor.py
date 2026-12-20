@@ -13,6 +13,8 @@ LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
 LOG_MAX_BYTES = int(os.environ.get("DECK_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 LOG_MAX_BACKUPS = int(os.environ.get("DECK_LOG_MAX_BACKUPS", "3"))
+LOG_ROTATE_LOCK_STALE_SECS = int(os.environ.get("LOG_ROTATE_LOCK_STALE_SECS", "30"))
+LOG_ROTATE_LOCK_WAIT_SECS = float(os.environ.get("LOG_ROTATE_LOCK_WAIT_SECS", "5"))
 EXPECTED_UID = int(os.environ.get("DECK_EXPECTED_UID", "0"))
 
 SNTP_DEFAULT_HOST = "129.6.1.1"
@@ -218,8 +220,110 @@ def _open_log_append(path):
         raise
 
 
-def rotate_log(log_path=None, max_bytes=None, max_backups=None):
-    """Copy-truncate rotation so open daemon append FDs keep writing to the same inode."""
+def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
+    """Return True if lock_dir is older than stale_secs based on owner ts or mtime."""
+    cur = time.time() if now is None else float(now)
+    owner_path = os.path.join(lock_dir, "owner")
+    try:
+        if not os.path.islink(owner_path) and os.path.isfile(owner_path):
+            with open(owner_path, "r", encoding="utf-8") as fh:
+                parts = fh.read().strip().split()
+            if len(parts) >= 2:
+                owner_ts = int(parts[1])
+                if (cur - owner_ts) >= stale_secs:
+                    return True
+    except (OSError, ValueError):
+        pass
+    try:
+        st = os.lstat(lock_dir)
+        if (cur - st.st_mtime) >= stale_secs:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
+    """Acquire cross-process atomic mkdir lock beside log_path; recover stale locks safely."""
+    stale = LOG_ROTATE_LOCK_STALE_SECS if stale_secs is None else float(stale_secs)
+    wait = LOG_ROTATE_LOCK_WAIT_SECS if wait_secs is None else float(wait_secs)
+    if stale <= 0:
+        stale = 30.0
+    if wait < 0:
+        wait = 0.0
+
+    lock_dir = "%s.rotate.lock" % log_path
+    if os.path.islink(lock_dir):
+        return None
+
+    deadline = time.monotonic() + wait
+    attempt = 0
+    while True:
+        if os.path.islink(lock_dir):
+            return None
+        try:
+            os.mkdir(lock_dir, 0o700)
+            try:
+                os.chmod(lock_dir, 0o700)
+            except OSError:
+                pass
+            owner_path = os.path.join(lock_dir, "owner")
+            try:
+                fd = os.open(
+                    owner_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, ("%d %d\n" % (os.getpid(), int(time.time()))).encode("ascii"))
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+            return lock_dir
+        except FileExistsError:
+            if os.path.islink(lock_dir) or not os.path.isdir(lock_dir):
+                return None
+            if _rotate_lock_is_stale(lock_dir, stale):
+                attempt += 1
+                reclaim = "%s.reclaim.%d.%d" % (lock_dir, os.getpid(), attempt)
+                try:
+                    os.rename(lock_dir, reclaim)
+                except OSError:
+                    pass
+                else:
+                    shutil.rmtree(reclaim, ignore_errors=True)
+                    continue
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
+        except OSError:
+            return None
+
+
+def _release_rotate_lock(lock_dir):
+    if not lock_dir or os.path.islink(lock_dir):
+        return
+    owner_path = os.path.join(lock_dir, "owner")
+    try:
+        if not os.path.islink(owner_path) and os.path.lexists(owner_path):
+            os.unlink(owner_path)
+    except OSError:
+        pass
+    try:
+        os.rmdir(lock_dir)
+    except OSError:
+        shutil.rmtree(lock_dir, ignore_errors=True)
+
+
+def rotate_log(
+    log_path=None,
+    max_bytes=None,
+    max_backups=None,
+    lock_stale_secs=None,
+    lock_wait_secs=None,
+):
+    """Copy-truncate rotation guarded by a shared cross-process mkdir lock."""
     path = log_path or LOG
     limit = LOG_MAX_BYTES if max_bytes is None else max_bytes
     backups = LOG_MAX_BACKUPS if max_backups is None else max_backups
@@ -235,28 +339,49 @@ def rotate_log(log_path=None, max_bytes=None, max_backups=None):
     if size < limit:
         return False
 
-    if backups > 0:
-        oldest = "%s.%d" % (path, backups)
-        if os.path.lexists(oldest):
-            os.unlink(oldest)
-        for i in range(backups - 1, 0, -1):
-            src = "%s.%d" % (path, i)
-            dst = "%s.%d" % (path, i + 1)
-            if os.path.isfile(src) and not os.path.islink(src):
-                if os.path.lexists(dst):
-                    os.unlink(dst)
-                os.replace(src, dst)
-        first = "%s.1" % path
-        if os.path.lexists(first):
-            os.unlink(first)
-        shutil.copyfile(path, first)
-        try:
-            os.chmod(first, 0o600)
-        except OSError:
-            pass
+    lock_dir = _acquire_rotate_lock(
+        path,
+        stale_secs=lock_stale_secs,
+        wait_secs=lock_wait_secs,
+    )
+    if lock_dir is None:
+        return False
 
-    os.truncate(path, 0)
-    return True
+    try:
+        # Re-verify target and re-check size under the lock
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        if size < limit:
+            return False
+
+        if backups > 0:
+            oldest = "%s.%d" % (path, backups)
+            if os.path.lexists(oldest):
+                os.unlink(oldest)
+            for i in range(backups - 1, 0, -1):
+                src = "%s.%d" % (path, i)
+                dst = "%s.%d" % (path, i + 1)
+                if os.path.isfile(src) and not os.path.islink(src):
+                    if os.path.lexists(dst):
+                        os.unlink(dst)
+                    os.replace(src, dst)
+            first = "%s.1" % path
+            if os.path.lexists(first):
+                os.unlink(first)
+            shutil.copyfile(path, first)
+            try:
+                os.chmod(first, 0o600)
+            except OSError:
+                pass
+
+        os.truncate(path, 0)
+        return True
+    finally:
+        _release_rotate_lock(lock_dir)
 
 
 def kmsg_fallback(msg, kmsg_path=None):
