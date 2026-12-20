@@ -36,8 +36,13 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+SYSTEM_BIND_SRC="${SYSTEM_BIND_SRC:-/system}"
+APEX_RUNTIME_SRC="${APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-/data/data/com.local.wifiscan/files}"
 TRUST_ERR=""
 MOUNT_ERR=""
+_OPT_MNT_KEYS=""
+_OPT_MNT_VENDOR_SYMLINK_LOGGED=0
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -936,6 +941,190 @@ mount_with_retry() {
   return 1
 }
 
+# Reset per-mount optional bind state (used at main_loop startup and in unit tests).
+reset_optional_mount_state() {
+  for _roms_key in ${_OPT_MNT_KEYS:-}; do
+    case "$_roms_key" in
+      ''|*[!A-Za-z0-9_]*) continue ;;
+    esac
+    eval "_OPT_MNT_DEGRADED_${_roms_key}=0"
+    eval "_OPT_MNT_REASON_${_roms_key}=\"\""
+    eval "_OPT_MNT_COOLDOWN_${_roms_key}=0"
+    eval "_OPT_MNT_BACKOFF_${_roms_key}=0"
+    eval "_OPT_MNT_MOUNTED_${_roms_key}=0"
+  done
+  _OPT_MNT_KEYS=""
+  _OPT_MNT_VENDOR_SYMLINK_LOGGED=0
+}
+
+_opt_mnt_track_key() {
+  _omtk_key="$1"
+  case " ${_OPT_MNT_KEYS:-} " in
+    *" $_omtk_key "*) ;;
+    *) _OPT_MNT_KEYS="${_OPT_MNT_KEYS:+$_OPT_MNT_KEYS }$_omtk_key" ;;
+  esac
+}
+
+_opt_mnt_save_state() {
+  _omss_key="$1"
+  _opt_mnt_track_key "$_omss_key"
+  eval "_OPT_MNT_DEGRADED_${_omss_key}=\$_mob_degraded"
+  eval "_OPT_MNT_REASON_${_omss_key}=\"\$_mob_reason\""
+  eval "_OPT_MNT_COOLDOWN_${_omss_key}=\$_mob_cooldown"
+  eval "_OPT_MNT_BACKOFF_${_omss_key}=\$_mob_backoff"
+  eval "_OPT_MNT_MOUNTED_${_omss_key}=\$_mob_mounted"
+}
+
+_opt_mnt_record_failure() {
+  _omrf_key="$1"
+  _omrf_dst="$2"
+  _omrf_new_reason="$3"
+
+  _omrf_loop_int="${LOOP_INTERVAL:-20}"
+  case "$_omrf_loop_int" in
+    ''|*[!0-9]*|0) _omrf_loop_int=20 ;;
+  esac
+  _omrf_max_sec="${BOOT_BACKOFF_MAX:-300}"
+  case "$_omrf_max_sec" in
+    ''|*[!0-9]*|0) _omrf_max_sec=300 ;;
+  esac
+  _omrf_max_ticks=$((_omrf_max_sec / _omrf_loop_int))
+  if [ "$_omrf_max_ticks" -lt 1 ]; then
+    _omrf_max_ticks=1
+  fi
+
+  if [ "$_mob_backoff" -le 0 ]; then
+    _mob_backoff=1
+  else
+    _mob_backoff=$((_mob_backoff * 2))
+  fi
+  if [ "$_mob_backoff" -gt "$_omrf_max_ticks" ]; then
+    _mob_backoff="$_omrf_max_ticks"
+  fi
+  _mob_cooldown="$_mob_backoff"
+
+  if [ "$_mob_degraded" -eq 0 ] || [ "$_mob_reason" != "$_omrf_new_reason" ]; then
+    boot_log "[BOOT] WARN optional mount degraded: key=$_omrf_key target=$_omrf_dst ($_omrf_new_reason) next_retry_ticks=$_mob_cooldown"
+    _mob_degraded=1
+    _mob_reason="$_omrf_new_reason"
+  fi
+  _mob_mounted=0
+  _opt_mnt_save_state "$_omrf_key"
+  return 1
+}
+
+# Single-attempt, non-sleeping optional bind mount with source checks,
+# per-mount exponential tick backoff capped at BOOT_BACKOFF_MAX, and transition/recovery logging.
+# Usage: mount_optional_bind <key> <src> <dst> [src_owner] [src_mode]
+mount_optional_bind() {
+  _mob_key="${1:-}"
+  _mob_src="${2:-}"
+  _mob_dst="${3:-}"
+  _mob_owner="${4:-}"
+  _mob_mode="${5:-}"
+
+  case "$_mob_key" in
+    ''|*[!A-Za-z0-9_]*)
+      boot_log "[BOOT] WARN optional mount skipped: invalid key '$_mob_key'"
+      return 1
+      ;;
+  esac
+
+  eval "_mob_degraded=\${_OPT_MNT_DEGRADED_${_mob_key}:-0}"
+  eval "_mob_reason=\${_OPT_MNT_REASON_${_mob_key}:-}"
+  eval "_mob_cooldown=\${_OPT_MNT_COOLDOWN_${_mob_key}:-0}"
+  eval "_mob_backoff=\${_OPT_MNT_BACKOFF_${_mob_key}:-0}"
+  eval "_mob_mounted=\${_OPT_MNT_MOUNTED_${_mob_key}:-0}"
+
+  if is_mounted "$_mob_dst"; then
+    if [ "$_mob_degraded" -ne 0 ]; then
+      boot_log "[BOOT] optional mount recovered: key=$_mob_key target=$_mob_dst"
+    fi
+    _mob_degraded=0
+    _mob_reason=""
+    _mob_cooldown=0
+    _mob_backoff=0
+    _mob_mounted=1
+    _opt_mnt_save_state "$_mob_key"
+    return 0
+  fi
+
+  if [ "$_mob_mounted" -ne 0 ]; then
+    # Previously mounted target became unmounted: clear cooldown and retry immediately.
+    _mob_mounted=0
+    _mob_degraded=0
+    _mob_reason=""
+    _mob_cooldown=0
+    _mob_backoff=0
+  elif [ "$_mob_cooldown" -gt 0 ]; then
+    _mob_cooldown=$((_mob_cooldown - 1))
+    _opt_mnt_save_state "$_mob_key"
+    return 0
+  fi
+
+  if [ -z "$_mob_src" ] || [ -z "$_mob_dst" ]; then
+    _opt_mnt_record_failure "$_mob_key" "${_mob_dst:-<empty>}" "empty source or target path"
+    return 1
+  fi
+
+  if [ -L "$_mob_src" ]; then
+    _opt_mnt_record_failure "$_mob_key" "$_mob_dst" "source $_mob_src is a symlink"
+    return 1
+  fi
+
+  if [ -L "$_mob_dst" ]; then
+    _opt_mnt_record_failure "$_mob_key" "$_mob_dst" "target $_mob_dst is a symlink"
+    return 1
+  fi
+
+  if [ ! -d "$_mob_src" ]; then
+    _opt_mnt_record_failure "$_mob_key" "$_mob_dst" "source $_mob_src does not exist"
+    return 1
+  fi
+
+  if [ -n "$_mob_owner" ]; then
+    chown "$_mob_owner" "$_mob_src" 2>/dev/null || true
+  fi
+  if [ -n "$_mob_mode" ]; then
+    chmod "$_mob_mode" "$_mob_src" 2>/dev/null || true
+  fi
+
+  _mob_mkdir_err=$(mkdir -p "$_mob_dst" 2>&1)
+  _mob_mkdir_rc=$?
+  if [ "$_mob_mkdir_rc" -ne 0 ]; then
+    _mob_mkdir_err=$(printf '%s' "$_mob_mkdir_err" | tr '\r\n' '  ')
+    _opt_mnt_record_failure "$_mob_key" "$_mob_dst" "failed to create $_mob_dst (rc=$_mob_mkdir_rc: ${_mob_mkdir_err:-no stderr})"
+    return 1
+  fi
+
+  _mob_err=$(mount -o bind "$_mob_src" "$_mob_dst" 2>&1)
+  _mob_rc=$?
+  if [ "$_mob_rc" -eq 0 ] && is_mounted "$_mob_dst"; then
+    if [ "$_mob_degraded" -ne 0 ]; then
+      boot_log "[BOOT] optional mount recovered: key=$_mob_key target=$_mob_dst"
+    fi
+    _mob_degraded=0
+    _mob_reason=""
+    _mob_cooldown=0
+    _mob_backoff=0
+    _mob_mounted=1
+    _opt_mnt_save_state "$_mob_key"
+    return 0
+  fi
+
+  if [ "$_mob_rc" -eq 0 ]; then
+    _mob_rc=1
+    if [ -n "$_mob_err" ]; then
+      _mob_err="mount exited 0 but $_mob_dst not found in ${PROC_MOUNTS:-/proc/mounts} ($_mob_err)"
+    else
+      _mob_err="mount exited 0 but $_mob_dst not found in ${PROC_MOUNTS:-/proc/mounts}"
+    fi
+  fi
+  _mob_err=$(printf '%s' "$_mob_err" | tr '\r\n' '  ')
+  _opt_mnt_record_failure "$_mob_key" "$_mob_dst" "mount failed (rc=$_mob_rc: ${_mob_err:-no stderr})"
+  return 1
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -988,65 +1177,35 @@ prep() {
   if [ -n "${WIFI_SOCKETS_SRC:-}" ]; then
     _wifi_src="$WIFI_SOCKETS_SRC"
   elif [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
-    boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+    if [ "${_OPT_MNT_VENDOR_SYMLINK_LOGGED:-0}" -eq 0 ]; then
+      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+      _OPT_MNT_VENDOR_SYMLINK_LOGGED=1
+    fi
     _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
-  elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ]; then
-    _wifi_src="$WIFI_SOCKETS_VENDOR_SRC"
   else
-    _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
-  fi
-
-  if [ -L "$_wifi_src" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
-  elif [ -L "$_wifi_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst is a symlink"
-  elif ! is_mounted "$_wifi_dst"; then
-    _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    _OPT_MNT_VENDOR_SYMLINK_LOGGED=0
+    if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ]; then
+      _wifi_src="$WIFI_SOCKETS_VENDOR_SRC"
     else
-      mount_with_retry "$_wifi_dst" optional -o bind "$_wifi_src" "$_wifi_dst" || true
+      _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
     fi
   fi
+
+  mount_optional_bind "wifi_sockets" "$_wifi_src" "$_wifi_dst" || true
 
   # 4b. Mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists (optional)
   if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
-    if [ -L "$_wifi_vendor_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst is a symlink"
-    elif ! is_mounted "$_wifi_vendor_dst"; then
-      _prep_mkdir_err=$(mkdir -p "$_wifi_vendor_dst" 2>&1)
-      _prep_mkdir_rc=$?
-      if [ "$_prep_mkdir_rc" -ne 0 ]; then
-        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-        boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_vendor_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-      else
-        mount_with_retry "$_wifi_vendor_dst" optional -o bind "$WIFI_SOCKETS_VENDOR_SRC" "$_wifi_vendor_dst" || true
-      fi
-    fi
+    mount_optional_bind "wifi_vendor_sockets" "$WIFI_SOCKETS_VENDOR_SRC" "$_wifi_vendor_dst" || true
   fi
 
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
-  if ! is_mounted "$CH/system"; then
-    mkdir -p "$CH/system" 2>/dev/null
-    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
-  fi
+  mount_optional_bind "system" "$SYSTEM_BIND_SRC" "$CH/system" || true
 
   # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
-  if ! is_mounted "$CH/apex/com.android.runtime"; then
-    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
-    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
-  fi
+  mount_optional_bind "apex_runtime" "$APEX_RUNTIME_SRC" "$CH/apex/com.android.runtime" || true
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
-  fi
+  mount_optional_bind "wifiscan" "$WIFISCAN_SRC" "$CH/data/adb/edge-core/wifiscan" "10154:10154" "755" || true
 
   MOUNT_ERR=""
   return 0
@@ -1075,8 +1234,12 @@ main_loop() {
   export PATH=/system/bin:$PATH
 
   boot_log "[BOOT] 99-deck.sh starting"
+  reset_optional_mount_state
   harvest_pstore || true
-  if ! prep; then
+  _ml_startup_prep_ok=0
+  if prep; then
+    _ml_startup_prep_ok=1
+  else
     _ml_prep_err="${MOUNT_ERR:-${TRUST_ERR:-unknown prep error}}"
     boot_log "[BOOT] REFUSED prep: $_ml_prep_err"
   fi
@@ -1162,7 +1325,14 @@ main_loop() {
         rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
       fi
 
-      if ! prep; then
+      _ml_prep_ok=0
+      if [ "$_ml_loops" -eq 1 ] && [ "$_ml_startup_prep_ok" -eq 1 ]; then
+        _ml_prep_ok=1
+      elif prep; then
+        _ml_prep_ok=1
+      fi
+
+      if [ "$_ml_prep_ok" -ne 1 ]; then
         _ml_fail_prep=$((_ml_fail_prep + 1))
         _ml_cycle_failed=1
         _ml_cycle_phase="stage1_prep"

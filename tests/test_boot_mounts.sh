@@ -120,9 +120,19 @@ setup_case() {
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
+  BOOT_BACKOFF_MAX=300
   BOOT_MAX_LOOPS=1
+  WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+  WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+  WIFI_SOCKETS_SRC=""
+  WIFI_SOCKETS_DST=""
+  WIFI_SOCKETS_VENDOR_DST=""
+  SYSTEM_BIND_SRC="/system"
+  APEX_RUNTIME_SRC="/apex/com.android.runtime"
+  WIFISCAN_SRC="/data/data/com.local.wifiscan/files"
   TRUST_ERR=""
   MOUNT_ERR=""
+  reset_optional_mount_state
 
   mkdir -p "$MOCK_BIN" "$STATE_DIR" "$LOG_DIR"
   chmod 755 "$CH" "$CH/root"
@@ -306,9 +316,12 @@ fi
 teardown_case
 
 # ==============================================================================
-# 6. Optional wifi/sockets degradation: prep() returns 0 and logs warning
+# 6. Optional wifi/sockets degradation: single non-blocking attempt, returns 0, logs warning
 # ==============================================================================
 setup_case "optional_wifi_degraded"
+WIFI_SRC_DIR="$CASE_DIR/wifi_src"
+mkdir -p "$WIFI_SRC_DIR"
+WIFI_SOCKETS_SRC="$WIFI_SRC_DIR"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
@@ -331,19 +344,29 @@ fi
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "optional failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
 assert_contains "optional failure logs mount stderr" "not ready" "$LOG_CONTENT"
-SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
-assert_eq "optional failure retries with bounded backoff (1 2 4)" "1 2 4" "$SLEEP_SEQ"
+WIFI_MOUNT_CALLS=$(grep -c "$CH/data/misc/wifi/sockets" "$STATE_DIR/mount.log" || true)
+assert_eq "optional failure attempts mount only once" "1" "$WIFI_MOUNT_CALLS"
+SLEEP_CALLS=$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')
+assert_eq "optional failure does not sleep inside prep()" "0" "$SLEEP_CALLS"
 teardown_case
 
 # ==============================================================================
 # 7. Idempotency: repeated prep() skips already-mounted targets (0 mounts, 0 sleeps)
 # ==============================================================================
 setup_case "idempotent_prep"
+mkdir -p "$CASE_DIR/src_wifi" "$CASE_DIR/src_system" "$CASE_DIR/src_apex" "$CASE_DIR/src_wifiscan"
+WIFI_SOCKETS_SRC="$CASE_DIR/src_wifi"
+SYSTEM_BIND_SRC="$CASE_DIR/src_system"
+APEX_RUNTIME_SRC="$CASE_DIR/src_apex"
+WIFISCAN_SRC="$CASE_DIR/src_wifiscan"
 cat > "$PROC_MOUNTS" <<EOF
 proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+ext4 $CH/system ext4 rw 0 0
+ext4 $CH/apex/com.android.runtime ext4 rw 0 0
+ext4 $CH/data/adb/edge-core/wifiscan ext4 rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -1425,6 +1448,347 @@ S2_RC=$?
 assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
 assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# ==============================================================================
+# 14. Optional bind mount fast-fail, per-mount backoff, transition/recovery logs,
+#     unmount retry, and single startup prep() execution in main_loop()
+# ==============================================================================
+
+# 14a. Missing-source fast-fail: 0 optional mounts, 0 sleeps, 0 mkdir, 0 chown/chmod churn
+setup_case "opt_bind_missing_source_fast_fail"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/missing_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/missing_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/missing_system"
+APEX_RUNTIME_SRC="$CASE_DIR/missing_apex"
+WIFISCAN_SRC="$CASE_DIR/missing_wifiscan"
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep && prep && prep; then
+  pass "missing-source optional mounts return 0 across repeated prep() calls"
+else
+  fail "missing-source optional mounts return 0 across repeated prep() calls" "returned non-zero"
+fi
+
+assert_eq "missing-source optional mounts invoke mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "missing-source optional mounts invoke sleep 0 times" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
+assert_eq "missing WIFISCAN_SRC invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "missing WIFISCAN_SRC invokes chmod 0 times" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+if [ ! -e "$CH/system" ] && [ ! -e "$CH/apex/com.android.runtime" ] && [ ! -e "$CH/data/adb/edge-core/wifiscan" ]; then
+  pass "missing-source optional mounts do not create mountpoint dirs"
+else
+  fail "missing-source optional mounts do not create mountpoint dirs" "one or more mountpoint dirs were created"
+fi
+WARN_LINES=$(grep -c 'WARN optional mount degraded:' "$HOST_LOG" || true)
+assert_eq "missing-source optional mounts log once per mount (4 total) across 3 prep() calls" "4" "$WARN_LINES"
+teardown_case
+
+# 14b. Per-mount exponential tick backoff capped at BOOT_BACKOFF_MAX (independent per key)
+setup_case "opt_bind_per_mount_cooldown"
+LOOP_INTERVAL=1
+BOOT_BACKOFF_MAX=4
+mkdir -p "$CASE_DIR/src_system" "$CASE_DIR/src_apex"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/missing_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/missing_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/src_system"
+APEX_RUNTIME_SRC="$CASE_DIR/src_apex"
+WIFISCAN_SRC="$CASE_DIR/missing_wifiscan"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/system" ]; then
+  printf 'system bind busy\n' >&2
+  exit 16
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+# With LOOP_INTERVAL=1 and BOOT_BACKOFF_MAX=4, max cooldown is 4 ticks:
+# Tick 1: attempt -> fail (cooldown=1)
+# Tick 2: skip (cooldown->0)
+# Tick 3: attempt -> fail (cooldown=2)
+# Ticks 4-5: skip
+# Tick 6: attempt -> fail (cooldown=4)
+# Ticks 7-10: skip
+# Tick 11: attempt -> fail (cooldown=4, capped)
+# Tick 12: skip
+_t=1
+while [ "$_t" -le 12 ]; do
+  prep
+  _t=$((_t + 1))
+done
+
+SYS_ATTEMPTS=$(grep -c "$CH/system" "$STATE_DIR/mount.log" || true)
+APEX_ATTEMPTS=$(grep -c "$CH/apex/com.android.runtime" "$STATE_DIR/mount.log" || true)
+assert_eq "failing optional mount obeys exponential tick backoff capped at BOOT_BACKOFF_MAX (4 attempts in 12 ticks)" "4" "$SYS_ATTEMPTS"
+assert_eq "healthy optional mount succeeds on tick 1 independently of failing mount" "1" "$APEX_ATTEMPTS"
+assert_eq "per-mount cooldown never sleeps inside prep()" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
+SYS_WARN_COUNT=$(grep -c 'key=system ' "$HOST_LOG" || true)
+assert_eq "repeated same-reason failures log degraded warning only once across 12 ticks" "1" "$SYS_WARN_COUNT"
+teardown_case
+
+# 14c. Transition logging (reason change) and recovery logging when source appears later
+setup_case "opt_bind_transition_and_recovery"
+LOOP_INTERVAL=1
+BOOT_BACKOFF_MAX=4
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/missing_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/missing_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/missing_system"
+APEX_RUNTIME_SRC="$CASE_DIR/missing_apex"
+WIFISCAN_SRC="$CASE_DIR/late_wifiscan"
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/data/adb/edge-core/wifiscan" ] && [ -f "$STATE_DIR/fail_wifiscan" ]; then
+  printf 'wifiscan busy\n' >&2
+  exit 16
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+# Tick 1: source missing -> logs degraded ("does not exist"), cooldown=1
+# Tick 2: skipped (cooldown->0)
+# Tick 3: still missing -> same reason, no new log, cooldown=2
+prep
+prep
+prep
+WS_LOGS_T3=$(grep -c 'key=wifiscan ' "$HOST_LOG" || true)
+assert_eq "wifiscan missing logs once across ticks 1-3" "1" "$WS_LOGS_T3"
+assert_eq "wifiscan missing invokes chown 0 times across ticks 1-3" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+
+# Create source and force mount failure; ticks 4-5 are in cooldown (0 chown/chmod), tick 6 attempts & logs new reason
+mkdir -p "$WIFISCAN_SRC"
+: > "$STATE_DIR/fail_wifiscan"
+prep
+prep
+assert_eq "wifiscan in cooldown (ticks 4-5) invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+prep
+WS_LOGS_T6=$(grep -c 'key=wifiscan ' "$HOST_LOG" || true)
+assert_eq "wifiscan reason change logs second warning on tick 6" "2" "$WS_LOGS_T6"
+assert_contains "wifiscan reason change logs mount stderr" "wifiscan busy" "$(cat "$HOST_LOG")"
+assert_eq "wifiscan invokes chown once on mount attempt (tick 6)" "1" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+
+# Clear mount failure; ticks 7-10 are in cooldown (4 ticks), tick 11 succeeds and logs recovery
+rm -f "$STATE_DIR/fail_wifiscan"
+prep
+prep
+prep
+prep
+assert_eq "wifiscan in cooldown (ticks 7-10) does not churn chown" "1" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+prep
+if is_mounted "$CH/data/adb/edge-core/wifiscan"; then
+  pass "wifiscan mounts and recovers automatically after cooldown"
+else
+  fail "wifiscan mounts and recovers automatically after cooldown" "not found in $PROC_MOUNTS"
+fi
+assert_contains "wifiscan recovery logs recovery line" "optional mount recovered: key=wifiscan target=$CH/data/adb/edge-core/wifiscan" "$(cat "$HOST_LOG")"
+teardown_case
+
+# 14d. Previously mounted optional bind mount becoming unmounted clears cooldown and retries immediately
+setup_case "opt_bind_unmount_clears_cooldown"
+LOOP_INTERVAL=1
+BOOT_BACKOFF_MAX=4
+mkdir -p "$CASE_DIR/src_system"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/missing_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/missing_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/src_system"
+APEX_RUNTIME_SRC="$CASE_DIR/missing_apex"
+WIFISCAN_SRC="$CASE_DIR/missing_wifiscan"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+prep
+assert_eq "system mounts on tick 1" "1" "$(grep -c "$CH/system" "$STATE_DIR/mount.log" || true)"
+
+# Simulate unmount of $CH/system
+grep -v "$CH/system" "$PROC_MOUNTS" > "$PROC_MOUNTS.tmp" && mv "$PROC_MOUNTS.tmp" "$PROC_MOUNTS"
+
+prep
+if is_mounted "$CH/system"; then
+  pass "previously mounted optional bind mount retries immediately on next tick after unmount"
+else
+  fail "previously mounted optional bind mount retries immediately on next tick after unmount" "not remounted"
+fi
+assert_eq "unmounted optional bind mount triggers second mount attempt immediately" "2" "$(grep -c "$CH/system" "$STATE_DIR/mount.log" || true)"
+teardown_case
+
+# 14e. main_loop() skips duplicate startup prep() on iteration 1 when startup prep succeeds,
+#      and still runs iteration-1 prep() when startup prep fails
+setup_case "main_loop_single_startup_prep"
+LOOP_INTERVAL=1
+BOOT_BACKOFF_MAX=10
+BOOT_DAEMON_VERIFY_DELAY=0
+BOOT_HEALTH_FILE="$CASE_DIR/boot-health.state"
+BCB_HELPER="$CASE_DIR/missing_bcb.sh"
+PIL_STATUS_FILE="$CASE_DIR/missing_pil"
+PIL_FIRMWARE_IMAGE_DIR="$CASE_DIR/missing_fw"
+PSTORE_DIR="$CASE_DIR/missing_pstore"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/missing_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/missing_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/missing_system"
+APEX_RUNTIME_SRC="$CASE_DIR/missing_apex"
+WIFISCAN_SRC="$CASE_DIR/missing_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/pgrep"
+
+# Replace 'prep()' definition name cleanly into prep_inner() in a temp copy for exact call counting
+sed 's/^prep() {/prep_inner() {/' "$REPO_ROOT/boot/99-deck.sh" > "$CASE_DIR/99-deck-wrapped.sh"
+
+(
+  export CH DECK_DIR LOG_DIR HOST_LOG PROC_MOUNTS BOOT_HEALTH_FILE \
+    BCB_HELPER PIL_STATUS_FILE PIL_FIRMWARE_IMAGE_DIR PSTORE_DIR \
+    LOOP_INTERVAL BOOT_BACKOFF_MAX BOOT_DAEMON_VERIFY_DELAY \
+    WIFI_SOCKETS_VENDOR_SRC WIFI_SOCKETS_LEGACY_SRC WIFI_SOCKETS_SRC \
+    WIFI_SOCKETS_DST WIFI_SOCKETS_VENDOR_DST \
+    SYSTEM_BIND_SRC APEX_RUNTIME_SRC WIFISCAN_SRC
+  PREP_COUNT_FILE="$STATE_DIR/prep_calls_loop1"
+  : > "$PREP_COUNT_FILE"
+  cat > "$CASE_DIR/run_ml.sh" <<EOF
+#!/bin/sh
+DECK_BOOT_LIB_ONLY=1
+. "$CASE_DIR/99-deck-wrapped.sh"
+prep() {
+  printf 'call\n' >> "$PREP_COUNT_FILE"
+  prep_inner "\$@"
+}
+main_loop
+EOF
+  BOOT_MAX_LOOPS=1 sh "$CASE_DIR/run_ml.sh" 2>/dev/null
+)
+assert_eq "main_loop() with BOOT_MAX_LOOPS=1 calls prep() once when startup prep succeeds" "1" "$(wc -l < "$STATE_DIR/prep_calls_loop1" | tr -d ' ')"
+
+(
+  export CH DECK_DIR LOG_DIR HOST_LOG PROC_MOUNTS BOOT_HEALTH_FILE \
+    BCB_HELPER PIL_STATUS_FILE PIL_FIRMWARE_IMAGE_DIR PSTORE_DIR \
+    LOOP_INTERVAL BOOT_BACKOFF_MAX BOOT_DAEMON_VERIFY_DELAY \
+    WIFI_SOCKETS_VENDOR_SRC WIFI_SOCKETS_LEGACY_SRC WIFI_SOCKETS_SRC \
+    WIFI_SOCKETS_DST WIFI_SOCKETS_VENDOR_DST \
+    SYSTEM_BIND_SRC APEX_RUNTIME_SRC WIFISCAN_SRC
+  PREP_COUNT_FILE="$STATE_DIR/prep_calls_loop2"
+  : > "$PREP_COUNT_FILE"
+  : > "$PROC_MOUNTS"
+  cat > "$CASE_DIR/run_ml2.sh" <<EOF
+#!/bin/sh
+DECK_BOOT_LIB_ONLY=1
+. "$CASE_DIR/99-deck-wrapped.sh"
+prep() {
+  printf 'call\n' >> "$PREP_COUNT_FILE"
+  prep_inner "\$@"
+}
+main_loop
+EOF
+  BOOT_MAX_LOOPS=2 sh "$CASE_DIR/run_ml2.sh" 2>/dev/null
+)
+assert_eq "main_loop() with BOOT_MAX_LOOPS=2 calls prep() twice (startup + tick 2) when startup prep succeeds" "2" "$(wc -l < "$STATE_DIR/prep_calls_loop2" | tr -d ' ')"
+
+# When startup prep fails on a required mount, iteration 1 MUST still call prep()
+cat > "$MOCK_BIN/mount" <<'EOF'
+#!/bin/sh
+printf 'required mount busy\n' >&2
+exit 16
+EOF
+chmod 755 "$MOCK_BIN/mount"
+: > "$PROC_MOUNTS"
+: > "$HOST_LOG"
+(
+  export CH DECK_DIR LOG_DIR HOST_LOG PROC_MOUNTS BOOT_HEALTH_FILE \
+    BCB_HELPER PIL_STATUS_FILE PIL_FIRMWARE_IMAGE_DIR PSTORE_DIR \
+    LOOP_INTERVAL BOOT_BACKOFF_MAX BOOT_DAEMON_VERIFY_DELAY \
+    WIFI_SOCKETS_VENDOR_SRC WIFI_SOCKETS_LEGACY_SRC WIFI_SOCKETS_SRC \
+    WIFI_SOCKETS_DST WIFI_SOCKETS_VENDOR_DST \
+    SYSTEM_BIND_SRC APEX_RUNTIME_SRC WIFISCAN_SRC
+  PREP_COUNT_FILE="$STATE_DIR/prep_calls_fail"
+  : > "$PREP_COUNT_FILE"
+  cat > "$CASE_DIR/run_ml_fail.sh" <<EOF
+#!/bin/sh
+DECK_BOOT_LIB_ONLY=1
+. "$CASE_DIR/99-deck-wrapped.sh"
+prep() {
+  printf 'call\n' >> "$PREP_COUNT_FILE"
+  prep_inner "\$@"
+}
+main_loop
+EOF
+  MOUNT_MAX_ATTEMPTS=1 BOOT_MAX_LOOPS=1 sh "$CASE_DIR/run_ml_fail.sh" 2>/dev/null
+)
+assert_eq "main_loop() with BOOT_MAX_LOOPS=1 still calls iteration-1 prep() when startup prep fails" "2" "$(wc -l < "$STATE_DIR/prep_calls_fail" | tr -d ' ')"
+assert_contains "main_loop() still logs REFUSED chroot launch when startup prep fails" "REFUSED chroot launch (prep failed)" "$(cat "$HOST_LOG")"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
