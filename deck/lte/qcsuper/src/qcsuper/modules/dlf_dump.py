@@ -24,15 +24,25 @@ class DlfDumper(EnableLogMixin):
     def on_log(self, log_type, log_payload, log_header, timestamp=0):
 
         # print('X', hex(log_type), log_payload, log_header, timestamp)
-        if unpack('<H', log_header[:2])[0] != len(log_header + log_payload):
+        if len(log_header) != 12:
+            warning(
+                'Dismissing log type 0x%04x, invalid header size %d (expected 12)'
+                % (log_type, len(log_header))
+            )
+            return
+
+        expected_length = unpack('<H', log_header[:2])[0]
+        actual_length = len(log_header) + len(log_payload)
+        if expected_length != actual_length:
             warning(
                 'Dismissing log type 0x%04x, indicating size %d instead of %d'
                 % (
                     log_type,
-                    unpack('<H', log_header[:2])[0],
-                    len(log_header + log_payload),
+                    expected_length,
+                    actual_length,
                 )
             )
+            return
 
         self.dlf_file.write(log_header + log_payload)
 
