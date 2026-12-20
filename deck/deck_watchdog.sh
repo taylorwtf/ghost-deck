@@ -7,6 +7,7 @@ LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
+SHED_UI_FLAG="${DECK_SHED_UI_FLAG:-${SHED_UI_FLAG:-/data/adb/sentinel-core/shed_ui}}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
 
@@ -272,6 +273,21 @@ resolve_daemon_script() {
   printf '%s/%s.py\n' "$_base" "$_entry"
 }
 
+check_kiosk_relaunch() {
+  _am_bin="${AM_BIN:-/system/bin/am}"
+  _sleep_s="${KIOSK_RELAUNCH_SLEEP:-2}"
+  if [ -e "$SHED_UI_FLAG" ]; then
+    return 0
+  fi
+  if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
+    "$_am_bin" start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
+    if [ "$_sleep_s" -gt 0 ] 2>/dev/null; then
+      sleep "$_sleep_s"
+    fi
+    log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
+  fi
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -312,11 +328,7 @@ main_loop() {
       fi
     fi
 
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
-    fi
+    check_kiosk_relaunch
     sleep 20
   done
 }

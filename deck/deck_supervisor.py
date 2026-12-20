@@ -56,6 +56,7 @@ SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
+SHED_UI_FLAG = os.environ.get("DECK_SHED_UI_FLAG", "/data/adb/sentinel-core/shed_ui")
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
 
 CORE_DAEMON_REL = (
@@ -523,6 +524,7 @@ def run_cycle(
     run_periodic=True,
     kiosk_wait=2.0,
     enable_wifi_motion_lab=None,
+    shed_ui_flag=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -531,6 +533,7 @@ def run_cycle(
     target_log = LOG if log_path is None else log_path
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
+    shed_flag = SHED_UI_FLAG if shed_ui_flag is None else shed_ui_flag
 
     if daemons is None:
         daemon_list = (
@@ -614,7 +617,9 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    if is_kiosk_alive(KIOSK_PKG, snapshot):
+    if shed_flag and os.path.exists(shed_flag):
+        _clear_refusal("kiosk", state)
+    elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
         try:

@@ -361,5 +361,50 @@ assert_fail "group-writable lte/ subdir is rejected" \
   verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
 chmod 700 "$LTE_SUBDIR"
 
+# 14. deck_watchdog.sh skips kiosk relaunch while SHED_UI_FLAG exists
+SHED_TEST_FLAG="$TMPDIR_ROOT/shed_ui"
+AM_CALLS_LOG="$TMPDIR_ROOT/am_calls.log"
+FAKE_AM="$TMPDIR_ROOT/fake_am.sh"
+cat > "$FAKE_AM" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$AM_CALLS_LOG"
+EOF
+chmod 700 "$FAKE_AM"
+
+touch "$SHED_TEST_FLAG"
+(
+  SHED_UI_FLAG="$SHED_TEST_FLAG"
+  AM_BIN="$FAKE_AM"
+  KIOSK_RELAUNCH_SLEEP=0
+  LOG="$TMPDIR_ROOT/wd.log"
+  KMSG="$TMPDIR_ROOT/wd.kmsg"
+  check_kiosk_relaunch
+)
+if [ ! -s "$AM_CALLS_LOG" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: check_kiosk_relaunch skips am start while SHED_UI_FLAG exists\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: check_kiosk_relaunch invoked am start despite SHED_UI_FLAG\n' >&2
+fi
+
+rm -f "$SHED_TEST_FLAG"
+(
+  SHED_UI_FLAG="$SHED_TEST_FLAG"
+  AM_BIN="$FAKE_AM"
+  KIOSK_RELAUNCH_SLEEP=0
+  LOG="$TMPDIR_ROOT/wd.log"
+  KMSG="$TMPDIR_ROOT/wd.kmsg"
+  pgrep() { return 1; }
+  check_kiosk_relaunch
+)
+if grep -q "start -n com.local.deckkiosk/.MainActivity" "$AM_CALLS_LOG" 2>/dev/null; then
+  PASS=$((PASS + 1))
+  printf 'PASS: check_kiosk_relaunch invokes am start when SHED_UI_FLAG is absent\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: check_kiosk_relaunch did not invoke am start after SHED_UI_FLAG removal\n' >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

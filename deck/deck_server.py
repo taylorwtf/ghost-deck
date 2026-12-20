@@ -2168,6 +2168,12 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
+    def _is_kiosk_client(self):
+        try:
+            ua = self.headers.get("User-Agent", "") or ""
+            return _is_kiosk_user_agent(ua)
+        except Exception:
+            return False
     def _ws(self):
         if not self._check_origin_and_host():
             return
@@ -2182,6 +2188,9 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
         self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
         self.wfile.flush()
+        is_kiosk = self._is_kiosk_client()
+        if is_kiosk:
+            LAST_KIOSK_TS[0] = time.time()
         sock = self.connection
         last_hash = None
         last_sent_at = 0.0
@@ -2209,6 +2218,8 @@ class H(BaseHTTPRequestHandler):
                     sock.sendall(hdr + msg)
                 except Exception:
                     return
+                if is_kiosk:
+                    LAST_KIOSK_TS[0] = time.time()
             r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
             if r:
                 try:
@@ -2426,12 +2437,8 @@ class H(BaseHTTPRequestHandler):
                 authed_tok = self._require_auth(allow_query_token=False)
                 if not authed_tok:
                     return
-        try:
-            ua = self.headers.get("User-Agent", "") or ""
-            if "wv" in ua or "deckkiosk" in ua:
-                LAST_KIOSK_TS[0] = time.time()
-        except Exception:
-            pass
+        if self._is_kiosk_client():
+            LAST_KIOSK_TS[0] = time.time()
         if path_only in ("/", "/index.html"):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
@@ -2776,35 +2783,50 @@ class H(BaseHTTPRequestHandler):
             self._send(400, json.dumps({"ok": False, "err": str(e)}))
 
 LAST_KIOSK_TS = [0.0]
+SHED_UI_FLAG = os.environ.get("DECK_SHED_UI_FLAG", "/data/adb/sentinel-core/shed_ui")
+
+def _is_kiosk_user_agent(ua):
+    return bool(ua and ("wv" in ua or "deckkiosk" in ua))
+
+def _kiosk_ui_shed(flag_path=None):
+    path = SHED_UI_FLAG if flag_path is None else flag_path
+    return bool(path) and os.path.exists(path)
 
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
     env = dict(os.environ)
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
     idx = f"{DECK_DIR}/index.html"
     last = None
+    was_shed = False
     while True:
         try:
-            m = os.path.getmtime(idx)
-            need = False
-            if last is not None and m != last:
-                need = True
-                evt("KIOSK", "hot-reload (index changed)")
-            if LAST_KIOSK_TS[0] and time.time() - LAST_KIOSK_TS[0] > 300:
-                need = True
-                evt("KIOSK", "auto-restart (silent 5m)")
-            if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
+            if _kiosk_ui_shed():
+                was_shed = True
+            elif was_shed:
+                was_shed = False
                 LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
+                last = os.path.getmtime(idx)
+            else:
+                m = os.path.getmtime(idx)
+                need = False
+                if last is not None and m != last:
+                    need = True
+                    evt("KIOSK", "hot-reload (index changed)")
+                if LAST_KIOSK_TS[0] and time.time() - LAST_KIOSK_TS[0] > 300:
+                    need = True
+                    evt("KIOSK", "auto-restart (silent 5m)")
+                if need:
+                    subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
+                    LAST_KIOSK_TS[0] = time.time()
+                    time.sleep(2)
+                    subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
+                    subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
+                    subprocess.run(["/system/bin/am", "start", "-n",
+                                    "com.local.deckkiosk/.MainActivity"], env=env)
+                last = m
         except Exception as e:
             evt("KIOSK", f"watch err: {e}")
-        last = m
         time.sleep(20)
 
 if __name__ == "__main__":
