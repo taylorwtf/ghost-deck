@@ -36,8 +36,10 @@ import urllib.request
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+from daemon_lock import acquire_singleton_lock
 from state_io import atomic_update_json
 
+LOCK_PATH = "/root/deck/run/usb_pull.lock"
 BASE = os.environ.get("USB_PULL_BASE", "http://127.0.0.1:8099/")
 OUT = os.environ.get("USB_PULL_OUT", "/root/deck/lte/usb_ring")
 _DEFAULT_STATE = os.environ.get(
@@ -525,11 +527,41 @@ def sync():
     return got
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    while True:
-        sync()
-        time.sleep(45)
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking exclusive flock for usb_pull."""
+    return acquire_singleton_lock(
+        LOCK_PATH,
+        lock_path=lock_path,
+        env_var="USB_PULL_LOCK_PATH",
+    )
+
+
+def main(lock_path=None):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        print(
+            "[usb_pull] failed to acquire lockfile %s: %s" % (lock_path or LOCK_PATH, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lock_fd is None:
+        print(
+            "[usb_pull] another instance holds %s — exiting" % (lock_path or LOCK_PATH),
+            flush=True,
+        )
+        sys.exit(0)
+    try:
+        os.makedirs(OUT, exist_ok=True)
+        while True:
+            sync()
+            time.sleep(45)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

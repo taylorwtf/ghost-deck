@@ -7,8 +7,11 @@ import ctypes, glob, json, math, os, re, socket, sqlite3, subprocess, sys, threa
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
+from daemon_lock import acquire_singleton_lock
+from state_io import atomic_write_json
 import trusted_io
 
+LOCK_PATH = "/root/deck/run/rf_collector.lock"
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
@@ -500,40 +503,60 @@ def prune_db(db, now=None):
         log("prune_db error:", e)
         return False
 
-def main():
-    db = db_init()
-    oui = load_oui()
-    st = {"ts": None, "sources": {}}
-    ensure_socks_mount()
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
-    last_prune = 0.0
-    while True:
-        t0 = time.time()
-        try:
-            if not os.path.exists(SOCK):
-                ensure_socks_mount()
-            st = {"ts": time.strftime("%FT%T%z")}
-            wifi_poll(db, oui, st)
-            usb_poll(db, st)
-            lte_poll(db, st)
-            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-                prune_db(db, time.time())
-                last_prune = time.monotonic()
-            st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-            st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-            tmp = OUT + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(st, f)
-            os.replace(tmp, OUT)
-            wpa("SCAN")
-        except Exception as e:
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking exclusive flock for rf_collector."""
+    return acquire_singleton_lock(
+        LOCK_PATH,
+        lock_path=lock_path,
+        env_var="RF_COLLECTOR_LOCK_PATH",
+    )
+
+
+def main(lock_path=None):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        print("[collector] failed to acquire lockfile %s: %s" % (lock_path or LOCK_PATH, exc), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock_fd is None:
+        log("another instance holds %s — exiting" % (lock_path or LOCK_PATH))
+        sys.exit(0)
+    try:
+        db = db_init()
+        oui = load_oui()
+        st = {"ts": None, "sources": {}}
+        ensure_socks_mount()
+        threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+        last_prune = 0.0
+        while True:
+            t0 = time.time()
             try:
-                db.rollback()
-            except Exception:
-                pass
-            log("loop error:", e)
-        finally:
-            time.sleep(max(1, SCAN_S - (time.time() - t0)))
+                if not os.path.exists(SOCK):
+                    ensure_socks_mount()
+                st = {"ts": time.strftime("%FT%T%z")}
+                wifi_poll(db, oui, st)
+                usb_poll(db, st)
+                lte_poll(db, st)
+                if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
+                    prune_db(db, time.time())
+                    last_prune = time.monotonic()
+                st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+                st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+                atomic_write_json(OUT, st)
+                wpa("SCAN")
+            except Exception as e:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                log("loop error:", e)
+            finally:
+                time.sleep(max(1, SCAN_S - (time.time() - t0)))
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     main()

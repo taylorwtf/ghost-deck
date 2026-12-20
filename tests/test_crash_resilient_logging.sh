@@ -601,9 +601,13 @@ fi
 assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] ==== stage2 service"
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
 
-S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
+assert_file_contains "stage2-service.sh launches launch_keep.sh" "$S2_CALLS" "/root/deck/launch_keep.sh"
 for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
-  assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
+  if grep -F -- "$_daemon" "$S2_CALLS" >/dev/null 2>&1; then
+    fail "stage2-service.sh should not launch $_daemon"
+  else
+    pass "stage2-service.sh does not launch $_daemon"
+  fi
 done
 
 # Run stage2-service.sh a second time to verify stage2-boot.log copy-truncate rotation on startup

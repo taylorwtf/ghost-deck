@@ -730,6 +730,7 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
                 raise _StopMainLoop()
 
         with (
+            mock.patch.object(rf_collector, "LOCK_PATH", os.path.join(self.tmpdir, "rf_collector.lock")),
             mock.patch.object(rf_collector, "db_init", return_value=spy_db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
             mock.patch.object(rf_collector, "ensure_socks_mount"),
@@ -772,6 +773,7 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
                 raise _StopMainLoop()
 
         with (
+            mock.patch.object(rf_collector, "LOCK_PATH", os.path.join(self.tmpdir, "rf_collector.lock")),
             mock.patch.object(rf_collector, "db_init", return_value=self.db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
             mock.patch.object(rf_collector, "ensure_socks_mount"),

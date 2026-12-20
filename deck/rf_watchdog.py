@@ -3,8 +3,15 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
+_DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_DIR not in sys.path:
+    sys.path.insert(0, _DECK_DIR)
+from daemon_lock import acquire_singleton_lock
+from state_io import atomic_write_json
+
+LOCK_PATH = "/root/deck/run/rf_watchdog.lock"
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
@@ -378,30 +385,58 @@ def run_cycle(base, alerts, dirty=False):
     if _hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     alerts = alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": alerts[-50:], "baseline_bssids": len(base["bssids"])}, f)
-    os.replace(tmp, OUT)
+    atomic_write_json(
+        OUT,
+        {
+            "ts": now(),
+            "watch": "LIVE",
+            "rules_active": [
+                "NEW_BSSID",
+                "EVIL_TWIN",
+                "OPEN_CIPHER",
+                "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM",
+            ],
+            "alerts": alerts[-50:],
+            "baseline_bssids": len(base["bssids"]),
+        },
+    )
     if dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(base, f)
-        os.replace(tmp, BASE)
+        atomic_write_json(BASE, base)
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
     return base, alerts, dirty
 
 
-def main():
-    base, dirty = load_base()
-    alerts = []
-    while True:
-        base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
-        dirty = False
-        time.sleep(CYCLE)
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking exclusive flock for rf_watchdog."""
+    return acquire_singleton_lock(
+        LOCK_PATH,
+        lock_path=lock_path,
+        env_var="RF_WATCHDOG_LOCK_PATH",
+    )
+
+
+def main(lock_path=None):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        print("[rf_watchdog] failed to acquire lockfile %s: %s" % (lock_path or LOCK_PATH, exc), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock_fd is None:
+        print("[rf_watchdog] another instance holds %s — exiting" % (lock_path or LOCK_PATH), flush=True)
+        sys.exit(0)
+    try:
+        base, dirty = load_base()
+        alerts = []
+        while True:
+            base, alerts, _ = run_cycle(base, alerts, dirty=dirty)
+            dirty = False
+            time.sleep(CYCLE)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 if __name__ == "__main__":
     main()

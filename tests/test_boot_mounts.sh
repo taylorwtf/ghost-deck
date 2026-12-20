@@ -116,6 +116,7 @@ setup_case() {
   DECK_DIR="$CH/root/deck"
   LOG_DIR="$DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
+  BOOT_LOCK_FILE="$CASE_DIR/lock/99-deck.lock"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
   MOUNT_MAX_ATTEMPTS=4
   MOUNT_INITIAL_DELAY=1
@@ -135,6 +136,7 @@ setup_case() {
   : > "$STATE_DIR/sleep.log"
   : > "$STATE_DIR/mount.log"
   : > "$STATE_DIR/chroot.log"
+  : > "$STATE_DIR/pkill.log"
 
   # Mock stat returning uid 0 and safe mode so verify_trusted_* passes as non-root
   cat > "$MOCK_BIN/stat" <<'EOF'
@@ -173,6 +175,14 @@ EOF
 exit 1
 EOF
   chmod 755 "$MOCK_BIN/pgrep"
+
+  # Mock pkill recording invocations
+  cat > "$MOCK_BIN/pkill" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/pkill.log"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/pkill"
 
   PATH="$MOCK_BIN:$ORIG_PATH"
 }
@@ -344,6 +354,9 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $CH/system tmpfs rw 0 0
+tmpfs $CH/apex/com.android.runtime tmpfs rw 0 0
+tmpfs $CH/data/adb/edge-core/wifiscan tmpfs rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -408,6 +421,8 @@ chmod 755 "$MOCK_BIN/mount"
 main_loop
 
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+PKILL_LOG_CONTENT=$(cat "$STATE_DIR/pkill.log")
+assert_contains "main_loop() evicts hq_ftm before launching deck_supervisor.py" "-f hq_ftm" "$PKILL_LOG_CONTENT"
 assert_contains "main_loop() launches deck_supervisor.py when required mounts succeed" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "main_loop() does not launch deck_watchdog.sh" "deck_watchdog.sh" "$CHROOT_LOG_CONTENT"
 assert_contains "main_loop() launches sshd -p 2222 when required mounts succeed" "sshd -p 2222" "$CHROOT_LOG_CONTENT"
@@ -778,12 +793,8 @@ assert_eq "stage2 group-writable \$CH/root/deck invokes pkill 0 times" "0" "$PKI
 assert_eq "stage2 group-writable \$CH/root/deck invokes chroot 0 times" "0" "$CHROOT_CALLS"
 teardown_case
 
-# 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable launch_keep.sh
+# 11e. Untrusted individual script: group-writable launch_keep.sh refused, no core daemons launched
 setup_stage2_full_case "stage2_untrusted_scripts"
-rm -f "$DECK_DIR/rf_watchdog.py"
-printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
-chmod 700 "$CASE_DIR/decoy.py"
-ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
 chmod 770 "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
@@ -801,17 +812,14 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 4 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
-assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
 assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
-assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_eq "stage2 invokes chroot 0 times when launch_keep.sh is refused" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
-# 11f. Healthy Stage 2 setup launches all 6 one-shot daemons (no duplicate supervisor) with Linux PATH and $CH
+# 11f. Healthy Stage 2 setup runs only launch_keep.sh with Linux PATH and $CH (no core daemons or kiosk)
 setup_stage2_full_case "stage2_healthy_path_propagation"
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -829,30 +837,31 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_CALLS=$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 PKILL_LOG_CONTENT=$(cat "$STATE_DIR/pkill.log")
 AM_LOG_CONTENT=$(cat "$STATE_DIR/am.log")
 
 assert_eq "stage2 healthy run exits 0" "0" "$S2_RC"
-assert_eq "stage2 healthy run launches all 6 chroot commands (no duplicate supervisor)" "6" "$CHROOT_CALLS"
+assert_eq "stage2 healthy run launches only launch_keep.sh (1 chroot command)" "1" "$CHROOT_CALLS"
 assert_not_contains "stage2 healthy run does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 healthy run evicts hq_ftm" "-f hq_ftm" "$PKILL_LOG_CONTENT"
-assert_contains "stage2 healthy run starts deckkiosk activity" "com.local.deckkiosk/.MainActivity" "$AM_LOG_CONTENT"
+assert_not_contains "stage2 healthy run does not invoke pkill hq_ftm" "hq_ftm" "$PKILL_LOG_CONTENT"
+assert_not_contains "stage2 healthy run does not start deckkiosk activity" "com.local.deckkiosk" "$AM_LOG_CONTENT"
 assert_not_contains "stage2 healthy run uses \$CH instead of hardcoded /data/local/linux" "/data/local/linux" "$CHROOT_LOG_CONTENT"
 
-for _s2_expected in \
-  "/root/deck/lte/lte_watch.py" \
-  "/root/deck/rf_collector.py" \
-  "/root/deck/rf_watchdog.py" \
-  "/root/deck/usb_pull.py" \
-  "/root/deck/lte_decode.py" \
-  "/root/deck/launch_keep.sh"; do
-  _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
-  assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
-  assert_contains "stage2 chroot exports Linux PATH for $_s2_expected" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
+for _s2_forbidden in \
+  "lte_watch.py" \
+  "rf_collector.py" \
+  "rf_watchdog.py" \
+  "usb_pull.py" \
+  "lte_decode.py"; do
+  assert_not_contains "stage2 healthy run does not launch $_s2_forbidden" "$_s2_forbidden" "$CHROOT_LOG_CONTENT"
 done
+
+_s2_line=$(grep -- "/root/deck/launch_keep.sh" "$STATE_DIR/chroot.log" | head -n 1)
+assert_contains "stage2 chroot launches /root/deck/launch_keep.sh using \$CH" "$CH /bin/sh -c" "$_s2_line"
+assert_contains "stage2 chroot exports Linux PATH for /root/deck/launch_keep.sh" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
 
 LAUNCH_KEEP_CONTENT=$(cat "$REPO_ROOT/deck/launch_keep.sh")
 assert_contains "deck/launch_keep.sh exports Linux PATH" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" "$LAUNCH_KEEP_CONTENT"
@@ -1110,7 +1119,7 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 DECOY_AFTER=$(cat "$DECOY_LOG")
 assert_eq "stage2 symlinked STAGE2_DECK_LOG leaves decoy target untouched" "ORIGINAL_SECRET_CONTENT_LONGER_THAN_LIMIT" "$DECOY_AFTER"
 if [ ! -e "${SYM_LOG}.1" ]; then
@@ -1153,7 +1162,7 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 WW_AFTER=$(cat "$WW_LOG")
 assert_eq "stage2 world-writable STAGE2_DECK_LOG leaves file untouched" "ORIGINAL_WW_CONTENT_LONGER_THAN_LIMIT" "$WW_AFTER"
 if [ ! -e "${WW_LOG}.1" ]; then
@@ -1199,7 +1208,7 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 7 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 DIR_AFTER=$(cat "$DIR_LOG")
 assert_eq "stage2 world-writable DECK_LOG_DIR leaves log file untouched" "ORIGINAL_DIR_CONTENT_LONGER_THAN_LIMIT" "$DIR_AFTER"
 if [ ! -e "${DIR_LOG}.1" ]; then
@@ -1425,6 +1434,56 @@ S2_RC=$?
 assert_eq "stage2-service.sh rejects symlink WIFI_SOCKETS_DST" "1" "$S2_RC"
 assert_contains "stage2-service.sh logs symlink target refusal" "is a symlink" "$S2_OUT"
 assert_eq "stage2-service.sh invokes mount 0 times for symlink target" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# ==============================================================================
+# 14. boot/99-deck.sh host-side singleton lock (contention + symlink refusal)
+# ==============================================================================
+setup_case "stage1_singleton_lock"
+LOCK_PATH="$CASE_DIR/run/99-deck.lock"
+BOOT_LOCK_FILE="$LOCK_PATH"
+
+if acquire_stage1_lock "$LOCK_PATH"; then
+  pass "99-deck.sh acquire_stage1_lock succeeds when unlocked"
+else
+  fail "99-deck.sh acquire_stage1_lock succeeds when unlocked" "returned non-zero"
+fi
+
+LOCK_DIR_MODE=$("$REAL_STAT" -c '%a' "$(dirname "$LOCK_PATH")")
+LOCK_FILE_MODE=$("$REAL_STAT" -c '%a' "$LOCK_PATH")
+assert_eq "99-deck.sh lock dir has mode 700" "700" "$LOCK_DIR_MODE"
+assert_eq "99-deck.sh lock file has mode 600" "600" "$LOCK_FILE_MODE"
+
+# Second overlapping invocation in a subshell must exit 0 immediately without calling chroot
+S1_DUP_OUT=$(
+  PATH="$MOCK_BIN:$ORIG_PATH" \
+  BOOT_LOCK_FILE="$LOCK_PATH" \
+  BOOT_MAX_LOOPS=1 \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  sh "$REPO_ROOT/boot/99-deck.sh" 2>&1
+)
+S1_DUP_RC=$?
+assert_eq "overlapping 99-deck.sh exits 0 immediately when lock is held" "0" "$S1_DUP_RC"
+assert_eq "overlapping 99-deck.sh invokes chroot 0 times" "0" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "overlapping 99-deck.sh logs lock contention" "another 99-deck.sh instance holds" "$LOG_CONTENT"
+release_stage1_lock
+
+# Symlinked lock path is refused
+SYM_LOCK_TARGET="$CASE_DIR/canary.txt"
+SYM_LOCK_PATH="$CASE_DIR/sym_99_deck.lock"
+printf 'CANARY\n' > "$SYM_LOCK_TARGET"
+ln -s "$SYM_LOCK_TARGET" "$SYM_LOCK_PATH"
+if acquire_stage1_lock "$SYM_LOCK_PATH"; then
+  fail "99-deck.sh refuses symlink lockfile" "returned 0"
+else
+  pass "99-deck.sh refuses symlink lockfile"
+fi
+assert_eq "99-deck.sh symlink lock refusal leaves canary untouched" "CANARY" "$(cat "$SYM_LOCK_TARGET")"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

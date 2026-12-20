@@ -29,6 +29,9 @@ BOOT_HUNG_THRESHOLD="${BOOT_HUNG_THRESHOLD:-6}"
 BOOT_DAEMON_VERIFY_DELAY="${BOOT_DAEMON_VERIFY_DELAY:-1}"
 BOOT_HEALTH_FILE="${BOOT_HEALTH_FILE:-/data/adb/edge-core/boot-health.state}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
+BOOT_LOCK_FILE="${BOOT_LOCK_FILE:-/data/adb/edge-core/99-deck.lock}"
+_STAGE1_LOCK_MODE=""
+_STAGE1_LOCK_DIR=""
 BCB_HELPER="${BCB_HELPER:-/data/adb/bcb_hygiene.sh}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
 WIFI_SOCKETS_VENDOR_SRC="${WIFI_SOCKETS_VENDOR_SRC:-/data/vendor/wifi/wpa/sockets}"
@@ -289,6 +292,9 @@ rotate_log() {
 
   _acquired=0
   _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  case "$_start_ts" in
+    ''|*[!0-9]*) _start_ts=0 ;;
+  esac
   _deadline=$((_start_ts + _wait_secs))
   _attempt=0
   while true; do
@@ -298,6 +304,9 @@ rotate_log() {
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
       _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+      case "$_now_ts" in
+        ''|*[!0-9]*) _now_ts=0 ;;
+      esac
       printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
       _acquired=1
       break
@@ -308,6 +317,9 @@ rotate_log() {
     fi
 
     _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
+    case "$_now_ts" in
+      ''|*[!0-9]*) _now_ts=0 ;;
+    esac
     if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
@@ -1070,7 +1082,127 @@ run_bcb_hygiene_once() {
   return "$_rc"
 }
 
+# Host-side singleton lock preventing overlapping Magisk Stage 1 invocations.
+# Returns: 0 = lock acquired, 2 = another live instance holds lock, 1 = error/symlink refusal.
+acquire_stage1_lock() {
+  _s1l_file="${1:-${BOOT_LOCK_FILE:-/data/adb/edge-core/99-deck.lock}}"
+  _STAGE1_LOCK_MODE=""
+  _STAGE1_LOCK_DIR=""
+
+  if [ -z "$_s1l_file" ]; then
+    boot_log "[BOOT] REFUSED stage1 lock: empty lock path"
+    return 1
+  fi
+
+  _s1l_parent=$(dirname "$_s1l_file")
+  if [ -L "$_s1l_parent" ]; then
+    boot_log "[BOOT] REFUSED stage1 lock: parent directory $_s1l_parent is a symlink"
+    return 1
+  fi
+  if [ ! -e "$_s1l_parent" ]; then
+    mkdir -p "$_s1l_parent" 2>/dev/null && chmod 700 "$_s1l_parent" 2>/dev/null || {
+      boot_log "[BOOT] ERROR stage1 lock: failed to create parent directory $_s1l_parent"
+      return 1
+    }
+  elif [ ! -d "$_s1l_parent" ]; then
+    boot_log "[BOOT] REFUSED stage1 lock: parent $_s1l_parent is not a directory"
+    return 1
+  fi
+  chmod 700 "$_s1l_parent" 2>/dev/null || true
+
+  if [ -L "$_s1l_file" ]; then
+    boot_log "[BOOT] REFUSED stage1 lock: $_s1l_file is a symlink"
+    return 1
+  fi
+
+  if command -v flock >/dev/null 2>&1; then
+    if [ -e "$_s1l_file" ] && [ ! -f "$_s1l_file" ]; then
+      boot_log "[BOOT] REFUSED stage1 lock: $_s1l_file is not a regular file"
+      return 1
+    fi
+    _s1l_umask=$(umask)
+    umask 077
+    if ! exec 9>>"$_s1l_file" 2>/dev/null; then
+      umask "$_s1l_umask"
+      boot_log "[BOOT] ERROR stage1 lock: failed to open $_s1l_file"
+      return 1
+    fi
+    umask "$_s1l_umask"
+    if ! flock -n 9 2>/dev/null; then
+      exec 9>&- 2>/dev/null || true
+      boot_log "[BOOT] another 99-deck.sh instance holds $_s1l_file — exiting"
+      return 2
+    fi
+    chmod 600 "$_s1l_file" 2>/dev/null || true
+    printf '%s\n' "$$" > "$_s1l_file" 2>/dev/null || true
+    _STAGE1_LOCK_MODE="flock"
+    return 0
+  fi
+
+  # Fallback when flock(1) is unavailable: atomic mkdir lock with PID liveness check.
+  _s1l_dir="${_s1l_file}.d"
+  if [ -L "$_s1l_dir" ]; then
+    boot_log "[BOOT] REFUSED stage1 lock dir: $_s1l_dir is a symlink"
+    return 1
+  fi
+  _s1l_try=0
+  while [ "$_s1l_try" -lt 2 ]; do
+    _s1l_try=$((_s1l_try + 1))
+    if mkdir "$_s1l_dir" 2>/dev/null; then
+      chmod 700 "$_s1l_dir" 2>/dev/null || true
+      (
+        umask 077
+        printf '%s\n' "$$" > "$_s1l_dir/owner"
+      ) 2>/dev/null || true
+      chmod 600 "$_s1l_dir/owner" 2>/dev/null || true
+      _STAGE1_LOCK_MODE="mkdir"
+      _STAGE1_LOCK_DIR="$_s1l_dir"
+      return 0
+    fi
+    if [ -L "$_s1l_dir" ] || [ ! -d "$_s1l_dir" ]; then
+      boot_log "[BOOT] REFUSED stage1 lock dir: $_s1l_dir is not a directory"
+      return 1
+    fi
+    _s1l_pid=""
+    if [ -f "$_s1l_dir/owner" ] && [ ! -L "$_s1l_dir/owner" ]; then
+      read -r _s1l_pid < "$_s1l_dir/owner" 2>/dev/null || _s1l_pid=""
+    fi
+    case "$_s1l_pid" in
+      ''|*[!0-9]*) _s1l_pid="" ;;
+    esac
+    if [ -n "$_s1l_pid" ] && kill -0 "$_s1l_pid" 2>/dev/null; then
+      boot_log "[BOOT] another 99-deck.sh instance (pid=$_s1l_pid) holds $_s1l_dir — exiting"
+      return 2
+    fi
+    _s1l_reclaim="${_s1l_dir}.reclaim.$$.${_s1l_try}"
+    if mv "$_s1l_dir" "$_s1l_reclaim" 2>/dev/null; then
+      rm -rf "$_s1l_reclaim" 2>/dev/null || true
+    fi
+  done
+  boot_log "[BOOT] another 99-deck.sh instance holds $_s1l_dir — exiting"
+  return 2
+}
+
+release_stage1_lock() {
+  if [ "$_STAGE1_LOCK_MODE" = "flock" ]; then
+    exec 9>&- 2>/dev/null || true
+  elif [ "$_STAGE1_LOCK_MODE" = "mkdir" ] && [ -n "$_STAGE1_LOCK_DIR" ] && [ ! -L "$_STAGE1_LOCK_DIR" ]; then
+    rm -f "$_STAGE1_LOCK_DIR/owner" 2>/dev/null || true
+    rmdir "$_STAGE1_LOCK_DIR" 2>/dev/null || true
+  fi
+  _STAGE1_LOCK_MODE=""
+  _STAGE1_LOCK_DIR=""
+}
+
 main_loop() {
+  acquire_stage1_lock
+  _ml_lock_rc=$?
+  if [ "$_ml_lock_rc" -eq 2 ]; then
+    return 0
+  elif [ "$_ml_lock_rc" -ne 0 ]; then
+    return 1
+  fi
+
   echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
   export PATH=/system/bin:$PATH
 
@@ -1176,11 +1308,12 @@ main_loop() {
         _ml_wd_err=""
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
+            pkill -f hq_ftm 2>/dev/null || true
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then
@@ -1302,6 +1435,7 @@ main_loop() {
 
     sleep "$_ml_loop_int"
   done
+  release_stage1_lock
 }
 
 if [ "${DECK_BOOT_LIB_ONLY:-0}" != "1" ]; then

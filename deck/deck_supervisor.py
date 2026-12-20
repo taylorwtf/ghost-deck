@@ -7,7 +7,13 @@
 import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+from daemon_lock import acquire_singleton_lock
+
 DECK = os.environ.get("DECK_DIR", "/root/deck")
+LOCK_PATH = "/root/deck/run/deck_supervisor.lock"
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
@@ -605,6 +611,29 @@ def _clear_refusal(key, refusal_state):
     refusal_state.pop(key, None)
 
 
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking exclusive flock for deck_supervisor."""
+    return acquire_singleton_lock(
+        LOCK_PATH,
+        lock_path=lock_path,
+        env_var="DECK_SUPERVISOR_LOCK_PATH",
+    )
+
+
+def evict_hq_ftm():
+    """Evict factory diag holder hq_ftm before launching lte_watch.py."""
+    try:
+        subprocess.run(
+            ["pkill", "-f", "hq_ftm"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
 def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
@@ -687,6 +716,8 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        if os.path.basename(path) == "lte_watch.py":
+            evict_hq_ftm()
         try:
             p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
         except OSError as exc:
@@ -767,10 +798,27 @@ def run_cycle(
         maybe_daily_export(ts)
 
 
-def main():
-    while True:
-        run_cycle()
-        time.sleep(20)
+def main(lock_path=None):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        msg = "[SUP] failed to acquire lockfile %s: %s" % (lock_path or LOCK_PATH, exc)
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    if lock_fd is None:
+        msg = "[SUP] another instance holds %s — exiting" % (lock_path or LOCK_PATH)
+        print(msg, flush=True)
+        sys.exit(0)
+    try:
+        while True:
+            run_cycle()
+            time.sleep(20)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

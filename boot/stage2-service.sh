@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Stage2 boot hook: wait for chroot deck, evict factory diag holder, start lte_watch
+# Stage2 boot hook: bind Wi-Fi sockets, wait for :8400, verify chroot trust, run launch_keep.sh
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
@@ -469,27 +469,6 @@ _s2_write_health() {
   return 0
 }
 
-_s2_launch_py() {
-  _lp_name="$1"
-  _lp_rel="$2"
-  _lp_echo_pid="${3:-1}"
-  if ! verify_trusted_script "$CH$_lp_rel" 0; then
-    _s2_log "[STAGE2] REFUSED $_lp_name: TRUST_ERR=${TRUST_ERR:-untrusted script}"
-    return 1
-  fi
-  if _s2_prepare_deck_log; then
-    _lp_log="$STAGE2_DECK_LOG"
-  else
-    _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
-    _lp_log="/dev/null"
-  fi
-  setsid sh -c 'chroot "$1" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /usr/bin/python3 -u $2" >> "$3" 2>&1' _ "$CH" "$_lp_rel" "$_lp_log" </dev/null >/dev/null 2>&1 &
-  if [ "$_lp_echo_pid" = "1" ]; then
-    stage2_log "$_lp_name launched pid=$!"
-  fi
-  return 0
-}
-
 stage2_main() {
   if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
     if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
@@ -714,41 +693,8 @@ stage2_main() {
   _s2_refused_count=0
   _s2_refused_targets=""
 
-  pkill -f hq_ftm 2>/dev/null
-  if ! pgrep -f lte_watch.py >/dev/null; then
-    if ! _s2_launch_py "lte_watch" "/root/deck/lte/lte_watch.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_watch"
-    fi
-  else
-    stage2_log "lte_watch already up"
-  fi
-  if ! pgrep -f rf_collector >/dev/null; then
-    if ! _s2_launch_py "rf_collector" "/root/deck/rf_collector.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_collector"
-    fi
-  fi
-  if ! pgrep -f rf_watchdog >/dev/null; then
-    if ! _s2_launch_py "rf_watchdog" "/root/deck/rf_watchdog.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
-    fi
-  fi
-  if ! pgrep -f usb_pull >/dev/null; then
-    if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
-    fi
-  fi
-  if ! pgrep -f lte_decode >/dev/null; then
-    if ! _s2_launch_py "lte_decode" "/root/deck/lte_decode.py" 1; then
-      _s2_refused_count=$((_s2_refused_count + 1))
-      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}lte_decode"
-    fi
-  fi
-
-  # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
+  # Core Python daemons (lte_watch, rf_collector, rf_watchdog, usb_pull, lte_decode, etc.)
+  # and com.local.deckkiosk are owned solely by deck_supervisor.py (launched by boot/99-deck.sh).
 
   if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
     chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
@@ -757,7 +703,6 @@ stage2_main() {
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
   fi
-  pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   if [ "$_s2_refused_count" -gt 0 ]; then
     _s2_write_health "stage2_daemons" "DEGRADED" "$_s2_refused_count" "REFUSED stage2 daemons: $_s2_refused_targets" || true
     stage2_log "stage2 service complete (degraded: refused=$_s2_refused_count targets=$_s2_refused_targets)"

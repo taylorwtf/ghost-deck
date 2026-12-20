@@ -2,15 +2,17 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
+from daemon_lock import acquire_singleton_lock
 from state_io import atomic_update_json, atomic_write_json
 
+LOCK_PATH = "/root/deck/run/lte_decode.lock"
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
@@ -347,7 +349,51 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
 def db_upsert_obs(ts, sim, data):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
 
+def acquire_lock(lock_path=None):
+    """Acquire non-blocking exclusive flock for long-running lte_decode daemon."""
+    return acquire_singleton_lock(
+        LOCK_PATH,
+        lock_path=lock_path,
+        env_var="LTE_DECODE_LOCK_PATH",
+    )
+
+def _open_decode_cycle_lock():
+    """Acquire a short-lived blocking flock beside STATE_F so --once never races with an active decode pass."""
+    lk = os.path.abspath(STATE_F) + ".lock"
+    parent = os.path.dirname(lk)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(lk, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
 def decode_once():
+    cycle_fd = None
+    try:
+        cycle_fd = _open_decode_cycle_lock()
+    except OSError:
+        cycle_fd = None
+    try:
+        _decode_once_unlocked()
+    finally:
+        if cycle_fd is not None:
+            try:
+                fcntl.flock(cycle_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(cycle_fd)
+            except OSError:
+                pass
+
+def _decode_once_unlocked():
     latest = []
     try:
         st = load_state()
@@ -569,15 +615,33 @@ def decode_once():
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
 
-def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
-        decode_once()
-        time.sleep(120)
+def loop(lock_path=None):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        print("[lte_decode] failed to acquire lockfile %s: %s" % (lock_path or LOCK_PATH, exc), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock_fd is None:
+        print("[lte_decode] another instance holds %s — exiting" % (lock_path or LOCK_PATH), flush=True)
+        sys.exit(0)
+    try:
+        print("pycrate_ready:", ensure_pycrate(), flush=True)
+        while True:
+            decode_once()
+            time.sleep(120)
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
-if __name__ == "__main__":
-    if "--once" in sys.argv:
+def main(argv=None, lock_path=None):
+    args = sys.argv[1:] if argv is None else argv
+    if "--once" in args:
         ensure_pycrate()
         decode_once()
     else:
-        loop()
+        loop(lock_path=lock_path)
+
+if __name__ == "__main__":
+    main()

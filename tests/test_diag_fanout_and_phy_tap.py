@@ -502,7 +502,8 @@ class TestDiagBridgeFanout(unittest.TestCase):
                 stop_event.wait(timeout=2.0)
             return False
 
-        with mock.patch.object(lte_watch, "RING", ring_dir), \
+        with mock.patch.object(lte_watch, "LOCK_PATH", os.path.join(self.tmpdir, "lte_watch.lock")), \
+             mock.patch.object(lte_watch, "RING", ring_dir), \
              mock.patch.object(lte_watch, "STATE", state_file), \
              mock.patch.object(lte_watch, "open_diag", return_value=dup_fd), \
              mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \

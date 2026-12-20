@@ -303,11 +303,11 @@ class TestLteWatchUnixSocket(unittest.TestCase):
         self.assertTrue(rotated)
         self.assertLess(elapsed, 3.0)
 
-    def test_stage2_service_uses_pgrep_instead_of_port_9999(self):
+    def test_stage2_service_does_not_probe_port_9999_or_launch_lte_watch(self):
         script_path = os.path.join(REPO_ROOT, "boot", "stage2-service.sh")
         with open(script_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("pgrep -f lte_watch.py >/dev/null", content)
+        self.assertNotIn("lte_watch.py", content)
         self.assertNotIn(":9999", content)
 
 

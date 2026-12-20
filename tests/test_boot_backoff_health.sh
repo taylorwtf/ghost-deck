@@ -215,6 +215,7 @@ setup_case() {
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
   BOOT_HEALTH_FILE="$EDGE_CORE_DIR/boot-health.state"
   STAGE2_HEALTH_FILE="$EDGE_CORE_DIR/stage2-health.state"
+  BOOT_LOCK_FILE="$EDGE_CORE_DIR/99-deck.lock"
   BOOT_HEALTH_EXPECTED_UID=0
   BCB_HELPER="$CASE_DIR/missing_bcb.sh"
   PIL_STATUS_FILE="$CASE_DIR/missing_pil"
@@ -285,6 +286,12 @@ EOF
 exit 1
 EOF
   chmod 755 "$MOCK_BIN/pgrep"
+
+  cat > "$MOCK_BIN/pkill" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/pkill"
 
   cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -655,7 +662,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 
 assert_eq "stage2 recovers on outer cycle 2 and exits 0" "0" "$S2_RC"
 SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
@@ -699,15 +706,18 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 
 assert_eq "stage2 with running deck_supervisor.py exits 0" "0" "$S2_RC"
 assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
-assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
-assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_eq "stage2 launches only launch_keep.sh (1 chroot command)" "1" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
+assert_not_contains "stage2 does not launch lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch usb_pull.py" "usb_pull.py" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 does not launch lte_decode.py" "lte_decode.py" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
 teardown_case
 
 # ==============================================================================
@@ -773,7 +783,7 @@ S2_OUT=$(
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
 S2_RC=$?
-wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+wait_for_lines "$STATE_DIR/chroot.log" 1 || true
 
 assert_eq "Stage 2 completion exits 0" "0" "$S2_RC"
 assert_eq "Stage 2 completion writes HEALTHY to stage2-health.state" "HEALTHY" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
@@ -783,13 +793,13 @@ assert_eq "Stage 2 completion leaves boot-health.state consecutive_failures=6" "
 teardown_case
 
 # ==============================================================================
-# 11. stage2-service.sh: refused daemon launches report DEGRADED
+# 11. stage2-service.sh: refused launch_keep.sh reports DEGRADED
 # ==============================================================================
-# 11a. Single refused daemon (rf_watchdog)
-setup_stage2_case "stage2_refuse_single_daemon"
-rm -f "$DECK_DIR/rf_watchdog.py"
-printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
-ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
+# 11a. Symlinked launch_keep.sh refused -> DEGRADED
+setup_stage2_case "stage2_refuse_symlink_launch_keep"
+rm -f "$DECK_DIR/launch_keep.sh"
+printf '#!/bin/sh\n' > "$CASE_DIR/decoy.sh"
+ln -s "$CASE_DIR/decoy.sh" "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -811,23 +821,16 @@ S2_OUT=$(
   WIFI_SOCKETS_DST="$WIFI_DST" \
   sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
 )
-wait_for_lines "$STATE_DIR/chroot.log" 5 || true
 
-assert_eq "single refused daemon writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
-assert_eq "single refused daemon writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
-assert_eq "single refused daemon records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-assert_contains "single refused daemon records rf_watchdog in last_error" "rf_watchdog" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
+assert_eq "symlinked launch_keep.sh writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "symlinked launch_keep.sh writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "symlinked launch_keep.sh records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "symlinked launch_keep.sh records launch_keep.sh in last_error" "launch_keep.sh" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
 teardown_case
 
-# 11b. All 6 Stage 2 launches refused
-setup_stage2_case "stage2_refuse_all_daemons"
-chmod 777 \
-  "$DECK_DIR/lte/lte_watch.py" \
-  "$DECK_DIR/rf_collector.py" \
-  "$DECK_DIR/rf_watchdog.py" \
-  "$DECK_DIR/usb_pull.py" \
-  "$DECK_DIR/lte_decode.py" \
-  "$DECK_DIR/launch_keep.sh"
+# 11b. World-writable launch_keep.sh refused -> DEGRADED
+setup_stage2_case "stage2_refuse_ww_launch_keep"
+chmod 777 "$DECK_DIR/launch_keep.sh"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -851,12 +854,10 @@ S2_OUT=$(
 )
 
 S2_ALL_ERR=$(get_health_field "$STAGE2_HEALTH_FILE" last_error)
-assert_eq "all refused daemons writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
-assert_eq "all refused daemons writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
-assert_eq "all refused daemons records consecutive_failures=6" "6" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode launch_keep.sh; do
-  assert_contains "all refused daemons last_error includes $_t" "$_t" "$S2_ALL_ERR"
-done
+assert_eq "world-writable launch_keep.sh writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "world-writable launch_keep.sh writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "world-writable launch_keep.sh records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "world-writable launch_keep.sh last_error includes launch_keep.sh" "launch_keep.sh" "$S2_ALL_ERR"
 teardown_case
 
 # ==============================================================================

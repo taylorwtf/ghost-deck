@@ -310,7 +310,13 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
             am_calls.append(cmd)
             return 0
 
-        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+        evict_events = []
+
+        def fake_evict():
+            evict_events.append(("evict_hq_ftm", len(spawned)))
+
+        with mock.patch.object(deck_supervisor, "evict_hq_ftm", side_effect=fake_evict), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
             deck_supervisor.run_cycle(
                 deck_dir=self.deck,
@@ -332,6 +338,8 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
             ["/system/bin/sh", ble_script],
         ]
         self.assertEqual(spawned, expected_cmds)
+        lte_idx = next(i for i, cmd in enumerate(spawned) if cmd[2].endswith("lte_watch.py"))
+        self.assertEqual(evict_events, [("evict_hq_ftm", lte_idx)])
         self.assertEqual(
             am_calls,
             [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
@@ -385,13 +393,22 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "boot", "stage2-service.sh"), "r", encoding="utf-8") as fh:
             stage2 = fh.read()
 
-        # Single entry point: the boot hook launches deck_watchdog.sh, which
-        # launches deck_supervisor.py. The hook must never launch the
-        # supervisor directly (that was the dual-launch bug).
-        self.assertIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
-        self.assertNotIn("setsid /usr/bin/python3", boot_99)
-        self.assertNotIn("setsid python3", boot_99)
-        self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+        # Single entry point: boot/99-deck.sh evicts hq_ftm and launches
+        # deck_supervisor.py; stage2-service.sh does not launch any core
+        # daemons, deck_supervisor.py, or com.local.deckkiosk.
+        self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
+        self.assertIn("pkill -f hq_ftm", boot_99)
+        self.assertNotIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
+        for forbidden in (
+            "_s2_launch_py",
+            "lte_watch.py",
+            "rf_collector.py",
+            "rf_watchdog.py",
+            "usb_pull.py",
+            "lte_decode.py",
+            "am start -n com.local.deckkiosk",
+        ):
+            self.assertNotIn(forbidden, stage2)
 
 
 if __name__ == "__main__":
