@@ -329,6 +329,32 @@ _s2_verify_trusted_file() {
   return 0
 }
 
+_s2_prepare_stage2_log() {
+  TRUST_ERR=""
+  if [ -z "$STAGE2_LOG" ]; then
+    TRUST_ERR="empty stage2 log path"
+    return 1
+  fi
+  _s2_log_dir=$(dirname "$STAGE2_LOG")
+  if [ ! -e "$_s2_log_dir" ] && [ ! -L "$_s2_log_dir" ]; then
+    _s2_log_parent=$(dirname "$_s2_log_dir")
+    if ! _s2_verify_trusted_dir "$_s2_log_parent" 0; then
+      TRUST_ERR="stage2 log dir parent $TRUST_ERR"
+      return 1
+    fi
+    mkdir -p "$_s2_log_dir" 2>/dev/null && chmod 700 "$_s2_log_dir" 2>/dev/null || true
+  fi
+  _s2_verify_trusted_dir "$_s2_log_dir" 0 || return 1
+  if [ -L "$STAGE2_LOG" ]; then
+    TRUST_ERR="file $STAGE2_LOG is a symlink"
+    return 1
+  fi
+  if [ -e "$STAGE2_LOG" ]; then
+    _s2_verify_trusted_file "$STAGE2_LOG" 0 || return 1
+  fi
+  return 0
+}
+
 _s2_prepare_deck_log() {
   TRUST_ERR=""
   if [ -z "$DECK_LOG_DIR" ]; then
@@ -492,15 +518,14 @@ _s2_launch_py() {
 
 stage2_main() {
   if [ "${STAGE2_NO_EXEC_LOG:-0}" != "1" ]; then
-    if [ ! -e "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ]; then
-      mkdir -p "$EDGE_CORE_DIR" 2>/dev/null && chmod 700 "$EDGE_CORE_DIR" 2>/dev/null || true
-    fi
-
-    if [ -d "$EDGE_CORE_DIR" ] && [ ! -L "$EDGE_CORE_DIR" ] && [ ! -L "$STAGE2_LOG" ]; then
+    if _s2_prepare_stage2_log; then
+      _s2_old_umask=$(umask)
+      umask 077
       rotate_log "$STAGE2_LOG" "$STAGE2_LOG_MAX_BYTES" "$STAGE2_LOG_MAX_BACKUPS"
       exec >>"$STAGE2_LOG" 2>&1
+      umask "$_s2_old_umask"
     else
-      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG; logging to kmsg/stderr only"
+      stage2_kmsg_log "[STAGE2] WARNING: unable to prepare $STAGE2_LOG (TRUST_ERR=${TRUST_ERR:-untrusted log}); logging to kmsg/stderr only"
     fi
   fi
 

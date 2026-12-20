@@ -1212,6 +1212,307 @@ assert_contains "stage2 world-writable DECK_LOG_DIR logs untrusted warning" "dec
 chmod 700 "$WW_LOG_DIR"
 teardown_case
 
+# 12e. STAGE2_LOG trust verification (STAGE2_NO_EXEC_LOG=0): mode, parent dir, uid, symlink/non-regular, and trusted creation/rotation
+setup_stage2_full_case "stage2_boot_log_world_writable"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_STAGE2_WW_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 666 "$S2_BOOT_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 world-writable STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 world-writable STAGE2_LOG leaves file untouched" "ORIGINAL_STAGE2_WW_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 world-writable STAGE2_LOG does not rotate"
+else
+  fail "stage2 world-writable STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable STAGE2_LOG mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+chmod 600 "$S2_BOOT_LOG"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_parent_dir_world_writable"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_CUSTOM_DIR="$CASE_DIR/ww_stage2_dir"
+mkdir -p "$S2_CUSTOM_DIR"
+chmod 777 "$S2_CUSTOM_DIR"
+S2_BOOT_LOG="$S2_CUSTOM_DIR/custom-stage2.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_PARENT_WW_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 600 "$S2_BOOT_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 world-writable parent dir falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 world-writable parent dir leaves STAGE2_LOG untouched" "ORIGINAL_PARENT_WW_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 world-writable parent dir does not rotate STAGE2_LOG"
+else
+  fail "stage2 world-writable parent dir does not rotate STAGE2_LOG" "backup .1 was created"
+fi
+assert_contains "stage2 world-writable parent dir logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable parent dir mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
+assert_contains "stage2 world-writable parent dir falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+
+# Also verify missing log dir under a world-writable grandparent is not created
+S2_MISSING_SUBDIR="$S2_CUSTOM_DIR/new-sub"
+: > "$S2_KMSG"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_MISSING_SUBDIR/stage2-boot.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+KMSG_CONTENT=$(cat "$S2_KMSG")
+if [ ! -e "$S2_MISSING_SUBDIR" ]; then
+  pass "stage2 untrusted parent refuses mkdir for missing STAGE2_LOG dir"
+else
+  fail "stage2 untrusted parent refuses mkdir for missing STAGE2_LOG dir" "subdir was created"
+fi
+assert_contains "stage2 untrusted parent logs TRUST_ERR to kmsg" "stage2 log dir parent" "$KMSG_CONTENT"
+chmod 700 "$S2_CUSTOM_DIR"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_nonroot"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_NONROOT_CONTENT_LONGER_THAN_LIMIT\n' > "$S2_BOOT_LOG"
+chmod 600 "$S2_BOOT_LOG"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  if [ "\$3" = "$S2_BOOT_LOG" ]; then
+    printf '1000\n'
+  else
+    printf '0\n'
+  fi
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  exec "$REAL_STAT" -c '%a' "\$3"
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+BOOT_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_eq "stage2 non-root STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 non-root STAGE2_LOG leaves file untouched" "ORIGINAL_NONROOT_CONTENT_LONGER_THAN_LIMIT" "$BOOT_LOG_AFTER"
+if [ ! -e "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 non-root STAGE2_LOG does not rotate"
+else
+  fail "stage2 non-root STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 non-root STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
+assert_contains "stage2 non-root STAGE2_LOG mentions wrong uid in kmsg" "owned by uid 1000" "$KMSG_CONTENT"
+assert_contains "stage2 non-root STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_symlink_and_nonregular"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_DECOY="$CASE_DIR/stage2_decoy.log"
+S2_SYM_LOG="$S2_EDGE/stage2-symlink.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+printf 'ORIGINAL_SYMLINK_DECOY_LONGER_THAN_LIMIT\n' > "$S2_DECOY"
+chmod 600 "$S2_DECOY"
+ln -s "$S2_DECOY" "$S2_SYM_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_SYM_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+DECOY_AFTER=$(cat "$S2_DECOY")
+assert_eq "stage2 symlinked STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_eq "stage2 symlinked STAGE2_LOG leaves decoy untouched" "ORIGINAL_SYMLINK_DECOY_LONGER_THAN_LIMIT" "$DECOY_AFTER"
+if [ ! -e "${S2_SYM_LOG}.1" ]; then
+  pass "stage2 symlinked STAGE2_LOG does not rotate"
+else
+  fail "stage2 symlinked STAGE2_LOG does not rotate" "backup .1 was created"
+fi
+assert_contains "stage2 symlinked STAGE2_LOG logs TRUST_ERR symlink reason to kmsg" "is a symlink" "$KMSG_CONTENT"
+assert_contains "stage2 symlinked STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+
+# Non-regular file target (directory at STAGE2_LOG path)
+S2_DIR_AS_LOG="$S2_EDGE/stage2-dir-target.log"
+mkdir -p "$S2_DIR_AS_LOG"
+chmod 700 "$S2_DIR_AS_LOG"
+: > "$S2_KMSG"
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_DIR_AS_LOG" \
+  STAGE2_LOG_MAX_BYTES=10 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+KMSG_CONTENT=$(cat "$S2_KMSG")
+assert_eq "stage2 non-regular STAGE2_LOG falls back without crashing" "0" "$S2_RC"
+assert_contains "stage2 non-regular STAGE2_LOG logs not a regular file to kmsg" "not a regular file" "$KMSG_CONTENT"
+assert_contains "stage2 non-regular STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+teardown_case
+
+setup_stage2_full_case "stage2_boot_log_trusted_create_and_rotate"
+S2_EDGE="$CASE_DIR/fresh-edge-core"
+S2_BOOT_LOG="$S2_EDGE/stage2-boot.log"
+S2_KMSG="$STATE_DIR/kmsg"
+: > "$S2_KMSG"
+
+# First boot: directory and log file do not exist yet
+S2_OUT=$(
+  umask 022
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=20 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 trusted first-boot log creation exits 0" "0" "$S2_RC"
+if [ -d "$S2_EDGE" ] && [ -f "$S2_BOOT_LOG" ]; then
+  pass "stage2 trusted first-boot creates missing dir and STAGE2_LOG"
+else
+  fail "stage2 trusted first-boot creates missing dir and STAGE2_LOG" "dir or log missing"
+fi
+S2_DIR_MODE=$("$REAL_STAT" -c '%a' "$S2_EDGE")
+S2_LOG_MODE=$("$REAL_STAT" -c '%a' "$S2_BOOT_LOG")
+assert_eq "stage2 trusted first-boot creates dir with mode 700" "700" "$S2_DIR_MODE"
+assert_eq "stage2 trusted first-boot creates STAGE2_LOG with mode 600" "600" "$S2_LOG_MODE"
+S2_LOG_CONTENT=$(cat "$S2_BOOT_LOG")
+assert_contains "stage2 trusted first-boot writes startup banner to STAGE2_LOG" "==== stage2 service" "$S2_LOG_CONTENT"
+assert_eq "stage2 trusted first-boot redirects stdout away from caller" "" "$S2_OUT"
+
+# Second boot: existing trusted log exceeds max bytes and rotates to .1
+S2_OUT=$(
+  umask 022
+  STAGE2_NO_EXEC_LOG=0 \
+  STAGE2_MOUNT_ONLY=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_LOG="$S2_BOOT_LOG" \
+  STAGE2_LOG_MAX_BYTES=20 \
+  STAGE2_LOG_MAX_BACKUPS=3 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  KMSG="$S2_KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2 trusted second-boot rotation exits 0" "0" "$S2_RC"
+if [ -f "${S2_BOOT_LOG}.1" ]; then
+  pass "stage2 trusted second-boot rotates STAGE2_LOG to .1"
+else
+  fail "stage2 trusted second-boot rotates STAGE2_LOG to .1" "backup .1 missing"
+fi
+S2_BAK_MODE=$("$REAL_STAT" -c '%a' "${S2_BOOT_LOG}.1")
+assert_eq "stage2 trusted rotation creates .1 backup with mode 600" "600" "$S2_BAK_MODE"
+S2_LOG_AFTER=$(cat "$S2_BOOT_LOG")
+assert_contains "stage2 trusted second-boot writes new startup banner to rotated STAGE2_LOG" "==== stage2 service" "$S2_LOG_AFTER"
+teardown_case
+
 # ==============================================================================
 # 13. Vendor-first Wi-Fi socket selection, legacy fallback, and symlink checks
 # ==============================================================================
