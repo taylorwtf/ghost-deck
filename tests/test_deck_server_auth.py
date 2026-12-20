@@ -630,6 +630,220 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
 
+    def test_query_token_rejected_on_get_and_post_but_allowed_on_ws(self):
+        for path in (
+            f"/api/meta?deck_token={self.token}",
+            f"/api/meta?token={self.token}",
+            f"/ring/sample.pcap?deck_token={self.token}",
+            f"/api/exportfile?dir=20260101&table=wifi&deck_token={self.token}",
+        ):
+            code, _, _ = self._request("GET", path)
+            self.assertEqual(code, 401, f"Expected 401 for query-token GET {path}, got {code}")
+
+        for qparam in ("deck_token", "token"):
+            code, _, _ = self._request(
+                "POST",
+                f"/api/action?{qparam}={self.token}",
+                body={"action": "watch_add", "key": "query-tok-post"},
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(code, 401, f"Expected 401 for query-token POST ?{qparam}=, got {code}")
+
+        conn = sqlite3.connect(self.db_path)
+        rows = conn.execute("SELECT key FROM watch").fetchall()
+        conn.close()
+        self.assertEqual(rows, [])
+
+        # WebSocket upgrades explicitly opt in to allow_query_token=True
+        ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+        for qparam in ("token", "deck_token"):
+            raw = (
+                f"GET /ws?{qparam}={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"),
+                f"Expected 101 for WS ?{qparam}=, got {resp[:120]!r}",
+            )
+
+    def test_exportfile_works_via_header_and_cookie_without_query_token(self):
+        export_dir = os.path.join(self.tmpdir, "exports")
+        bundle_dir = os.path.join(export_dir, "20260101_000000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_bytes = b"bssid,ssid\nAA:BB:CC:DD:EE:FF,TESTNET\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_bytes)
+
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_loopback = deck_server.H._client_is_loopback
+        try:
+            deck_server.EXPORT_DIR = export_dir
+            deck_server.H._client_is_loopback = lambda self: False
+
+            path = "/api/exportfile?dir=20260101_000000&table=wifi"
+            for hdrs in (
+                {"Authorization": f"Bearer {self.token}"},
+                {"X-Deck-Token": self.token},
+                {"Cookie": f"deck_token={self.token}"},
+            ):
+                code, body, _ = self._request("GET", path, headers=hdrs)
+                self.assertEqual(code, 200, f"Expected 200 for {hdrs}, got {code}")
+                self.assertEqual(body, csv_bytes)
+
+            # Query token alone must be rejected
+            code, _, _ = self._request("GET", f"{path}&deck_token={self.token}")
+            self.assertEqual(code, 401)
+        finally:
+            deck_server.EXPORT_DIR = orig_export_dir
+            deck_server.H._client_is_loopback = orig_loopback
+
+    def test_cross_site_get_rejected_on_protected_api_and_ring_routes(self):
+        protected_paths = (
+            "/api/meta",
+            "/api/stage2",
+            "/ring/sample.pcap",
+            "/api/exportfile?dir=20260101&table=wifi",
+        )
+        bad_header_sets = (
+            {"Sec-Fetch-Site": "cross-site", "Authorization": f"Bearer {self.token}"},
+            {"Origin": "https://evil.example", "Authorization": f"Bearer {self.token}"},
+            {"Origin": "null", "Authorization": f"Bearer {self.token}"},
+            {"Origin": f"http://127.0.0.1:{self.port + 1}", "Authorization": f"Bearer {self.token}"},
+        )
+        for path in protected_paths:
+            for hdrs in bad_header_sets:
+                code, _, _ = self._request("GET", path, headers=hdrs)
+                self.assertEqual(code, 403, f"Expected 403 for cross-site GET {path} headers={hdrs}, got {code}")
+
+        # Same-origin GET with valid token must still succeed
+        same_origin_hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Sec-Fetch-Site": "same-origin",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        code, _, _ = self._request("GET", "/api/meta", headers=same_origin_hdrs)
+        self.assertEqual(code, 200)
+        code, body, _ = self._request("GET", "/ring/sample.pcap", headers=same_origin_hdrs)
+        self.assertEqual(code, 200)
+        self.assertEqual(body, b"PCAPDATA")
+
+    def test_portless_host_rejected_on_nonstandard_port_and_allowed_on_80_443(self):
+        for path in ("/api/meta", "/"):
+            raw = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 403") or resp.startswith(b"HTTP/1.1 403"),
+                f"Expected 403 for portless Host on {path}, got {resp[:80]!r}",
+            )
+
+        # Verify standard ports 80 and 443 allow omitted port while non-standard 8400 rejects it
+        class _DummyServer:
+            def __init__(self, port):
+                self.server_address = ("127.0.0.1", port)
+
+        class _StubHandler(deck_server.H):
+            def __init__(self, host_hdr, srv_port):
+                self.headers = {"Host": host_hdr}
+                self.server = _DummyServer(srv_port)
+                self.sent = []
+
+            def _send(self, code, body, ctype="application/json", extra_headers=None):
+                self.sent.append((code, body))
+
+        for std_port in (80, 443):
+            h = _StubHandler("127.0.0.1", std_port)
+            self.assertTrue(h._check_host(), f"Portless Host should be allowed on port {std_port}")
+            self.assertEqual(h.sent, [])
+
+        h_8400 = _StubHandler("127.0.0.1", 8400)
+        self.assertFalse(h_8400._check_host())
+        self.assertEqual(h_8400.sent[0][0], 403)
+
+        h_8400_explicit = _StubHandler("127.0.0.1:8400", 8400)
+        self.assertTrue(h_8400_explicit._check_host())
+        self.assertEqual(h_8400_explicit.sent, [])
+
+    def test_post_content_length_validation_and_size_cap(self):
+        for bad_cl in ("invalid", "", "   ", "-1", "-100", "+5", "1.5", "1_000"):
+            raw = (
+                f"POST /api/action HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Content-Length: {bad_cl}\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(
+                resp.startswith(b"HTTP/1.0 400") or resp.startswith(b"HTTP/1.1 400"),
+                f"Expected 400 for Content-Length={bad_cl!r}, got {resp[:120]!r}",
+            )
+
+        # Duplicate Content-Length headers must return 400
+        raw_dup = (
+            f"POST /api/action HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Length: 2\r\n"
+            f"Content-Length: 2\r\n"
+            f"Connection: close\r\n\r\n{{}}"
+        )
+        resp_dup = self._raw_http(raw_dup)
+        self.assertTrue(
+            resp_dup.startswith(b"HTTP/1.0 400") or resp_dup.startswith(b"HTTP/1.1 400"),
+            f"Expected 400 for duplicate Content-Length, got {resp_dup[:120]!r}",
+        )
+
+        # Oversized Content-Length exceeding MAX_POST_BODY_BYTES must return 413
+        oversized = deck_server.MAX_POST_BODY_BYTES + 1
+        raw_big = (
+            f"POST /api/action HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Length: {oversized}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp_big = self._raw_http(raw_big)
+        self.assertTrue(
+            resp_big.startswith(b"HTTP/1.0 413") or resp_big.startswith(b"HTTP/1.1 413"),
+            f"Expected 413 for Content-Length={oversized}, got {resp_big[:120]!r}",
+        )
+
+        # Omitted Content-Length on empty POST defaults to 0 and does not error on Content-Length parsing
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest("POST", "/api/verify")
+            conn.putheader("Host", f"127.0.0.1:{self.port}")
+            conn.putheader("Origin", f"http://127.0.0.1:{self.port}")
+            conn.putheader("Authorization", f"Bearer {self.token}")
+            conn.endheaders()
+            resp_empty = conn.getresponse()
+            body_empty = resp_empty.read()
+            self.assertEqual(resp_empty.status, 400)
+            self.assertEqual(json.loads(body_empty).get("err"), "invalid_name")
+        finally:
+            conn.close()
+
+    def test_index_html_export_links_omit_query_token_and_auth_sets_cookie(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertNotIn("&deck_token=", html)
+        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict"', html)
+        self.assertIn('data-export-file="1"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

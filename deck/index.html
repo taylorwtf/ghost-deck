@@ -1013,6 +1013,7 @@ function clearFieldError(inputEl,errEl){
    clearFieldError(inp,errEl);
    if(!_origFetch){
     try{sessionStorage.setItem("deck_token",v);}catch(e){}
+    try{document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";}catch(e){}
     location.reload();
     return;
    }
@@ -1026,6 +1027,7 @@ function clearFieldError(inputEl,errEl){
      btn.textContent="AUTHENTICATE";
      if(resp&&resp.ok){
       try{sessionStorage.setItem("deck_token",v);}catch(e){}
+      try{document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";}catch(e){}
       location.reload();
      }else if(resp&&resp.status===401){
       setFieldError(inp,errEl,"Invalid bearer token (HTTP 401). Check /root/deck/deck_token.");
@@ -1836,13 +1838,43 @@ function renderFx(){var s=M.state||{},i;
  for(i=0;i<ex.length;i++){var e=ex[i];
   var tabs=e.tables||{};
   var links="";
-  var _dt=window.deckToken?window.deckToken():"";
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
-   links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+(_dt?'&deck_token='+encodeURIComponent(_dt):'')+'">'+t.toUpperCase()+
+   var exportHref='/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t);
+   var exportName=esc(e.dir+'_'+t+'.csv');
+   links+='<a class="btn sm" href="'+exportHref+'" data-export-file="1" data-export-name="'+exportName+'">'+esc(t.toUpperCase())+
     ' ('+tabs[t][0]+')</a>';}}
   html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
- $("exportsList").innerHTML=html;}
+ var box=$("exportsList");
+ box.innerHTML=html;
+ if(!box._exportClickBound){
+  box._exportClickBound=true;
+  box.addEventListener("click",function(ev){
+   if(ev.defaultPrevented||ev.button!==0||ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.altKey)return;
+   var a=ev.target;
+   while(a&&a!==box&&a.tagName!=="A")a=a.parentNode;
+   if(!a||a===box||a.getAttribute("data-export-file")!=="1")return;
+   if(!window.fetch||!window.Blob||!window.URL||!URL.createObjectURL)return;
+   ev.preventDefault();
+   var href=a.getAttribute("href")||"";
+   var fname=a.getAttribute("data-export-name")||"export.csv";
+   fetch(href,{credentials:"same-origin"}).then(function(r){
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    return r.blob();
+   }).then(function(blob){
+    var objUrl=URL.createObjectURL(blob);
+    var dl=document.createElement("a");
+    dl.href=objUrl;
+    dl.download=fname;
+    dl.style.display="none";
+    document.body.appendChild(dl);
+    dl.click();
+    setTimeout(function(){try{document.body.removeChild(dl);}catch(e){}try{URL.revokeObjectURL(objUrl);}catch(e){}},1000);
+   }).catch(function(err){
+    if(typeof toast==="function")toast("EXPORT DOWNLOAD FAILED: "+(err&&err.message?err.message:err));
+   });
+  });
+ }}
 var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0;
 function loadExports(){_LAST_FETCH.exports=Date.now();fetch("/api/exports").then(function(r){return r.json()}).then(function(d){
  FXEXPORTS=(d&&d.exports)||[];

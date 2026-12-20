@@ -402,6 +402,7 @@ _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
+MAX_POST_BODY_BYTES = 1048576
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -2317,7 +2318,11 @@ class H(BaseHTTPRequestHandler):
             srv_port = self.server.server_address[1]
         except Exception:
             srv_port = DEFAULT_PORT
-        if port is not None and port != srv_port:
+        if port is None:
+            if srv_port not in (80, 443):
+                self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
+                return False
+        elif port != srv_port:
             self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
             return False
         if hostname not in self._allowed_hostnames():
@@ -2364,11 +2369,12 @@ class H(BaseHTTPRequestHandler):
                     return morsel.value.strip()
             except Exception:
                 pass
-        q = parse_qs(urlparse(self.path).query)
-        for qk in ("deck_token", "token") if allow_query_token else ("deck_token",):
-            vals = q.get(qk)
-            if vals and verify_auth_token(vals[0].strip()):
-                return vals[0].strip()
+        if allow_query_token:
+            q = parse_qs(urlparse(self.path).query)
+            for qk in ("deck_token", "token"):
+                vals = q.get(qk)
+                if vals and verify_auth_token(vals[0].strip()):
+                    return vals[0].strip()
         return None
 
     def _require_auth(self, allow_query_token=False):
@@ -2673,7 +2679,7 @@ class H(BaseHTTPRequestHandler):
         return {'ok': True, 'active': active, 'grok_ready': True}
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
-        if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
+        if self._is_protected_path(path_only):
             if not self._check_origin_and_host():
                 return
         elif not self._check_host():
@@ -2942,7 +2948,33 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            cl_vals = get_all("Content-Length") or []
+            if len(cl_vals) > 1:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            raw_cl = cl_vals[0] if cl_vals else None
+        else:
+            raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            n = 0
+        else:
+            cl_str = str(raw_cl).strip()
+            if not cl_str or not cl_str.isascii() or not cl_str.isdigit():
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            try:
+                n = int(cl_str, 10)
+            except ValueError:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            if n < 0:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            if n > MAX_POST_BODY_BYTES:
+                self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+                return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
