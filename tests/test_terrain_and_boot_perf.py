@@ -51,8 +51,8 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("while(HIST_R.length>HIST_SLICES)HIST_R.pop();", self.html)
 
     def test_hoisted_tier_styles_and_path2d_fallback(self):
-        hud_body = _extract_function_body(self.html, "function hudScopeLoop()")
-        tick_body = _extract_function_body(self.html, "function tick()")
+        hud_body = _extract_function_body(self.html, "function hudScopeLoop(")
+        tick_body = _extract_function_body(self.html, "function tick(")
 
         self.assertIn("var HUD_TIER_STROKE=[", self.html)
         self.assertNotIn("tierAl=", hud_body)
@@ -66,7 +66,7 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("bootRX[", tick_body)
 
     def test_tick_has_no_layout_reads_and_stop_anim_removes_load_listener(self):
-        tick_body = _extract_function_body(self.html, "function tick()")
+        tick_body = _extract_function_body(self.html, "function tick(")
         for forbidden in (
             "syncBootLayout",
             "clientWidth",
@@ -87,8 +87,8 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("document.fonts.ready", self.html)
 
     def test_modified_renderers_remain_strict_es5(self):
-        hud_body = _extract_function_body(self.html, "function hudScopeLoop()")
-        tick_body = _extract_function_body(self.html, "function tick()")
+        hud_body = _extract_function_body(self.html, "function hudScopeLoop(")
+        tick_body = _extract_function_body(self.html, "function tick(")
         for name, body in (("hudScopeLoop", hud_body), ("tick", tick_body)):
             self.assertNotRegex(body, r"\b(?:let|const)\s+", f"ES6 declaration in {name}")
             self.assertNotIn("=>", body, f"Arrow function in {name}")
@@ -185,19 +185,18 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                 var origRAF = window.requestAnimationFrame;
                 window.requestAnimationFrame = function(cb) {
                     return origRAF.call(window, function(ts) {
-                        if (cb && cb.name === 'tick' && window.__regStats.bootRec) {
-                            window.__regStats.curBootFills = 0;
-                            cb(ts);
+                        var recBoot = window.__regStats.bootRec;
+                        var recHud = window.__regStats.hudRec;
+                        if (recBoot) window.__regStats.curBootFills = 0;
+                        if (recHud) window.__regStats.curHudFills = 0;
+                        var res = cb(ts);
+                        if (recBoot && window.__regStats.curBootFills > 0) {
                             window.__regStats.bootFills.push(window.__regStats.curBootFills);
-                            return;
                         }
-                        if (cb && cb.name === 'hudScopeLoop' && window.__regStats.hudRec) {
-                            window.__regStats.curHudFills = 0;
-                            cb(ts);
+                        if (recHud && window.__regStats.curHudFills > 0) {
                             window.__regStats.hudFills.push(window.__regStats.curHudFills);
-                            return;
                         }
-                        return cb(ts);
+                        return res;
                     });
                 };
             })();
