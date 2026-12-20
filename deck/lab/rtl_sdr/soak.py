@@ -58,11 +58,12 @@ def run_soak(
     sample_fn: Callable[[], Dict[str, Any]] = sample_pipeline_rss,
     oom_fn: Callable[[], Dict[str, Any]] = _check_dmesg_oom,
     sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     """Run an RSS soak test (default: 21 samples @ 60s = 20 minutes elapsed)."""
     ts_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    t0 = time.monotonic()
+    t0 = monotonic_fn()
 
     oom_pre = oom_fn()
     samples: List[Dict[str, Any]] = []
@@ -90,7 +91,7 @@ def run_soak(
 
     oom_post = oom_fn()
     new_oom = [e for e in oom_post["oom_events"] if e not in oom_pre["oom_events"]]
-    elapsed_sec = round(time.monotonic() - t0, 2)
+    elapsed_sec = round(monotonic_fn() - t0, 2)
     duration_nominal_sec = round(max(0, samples_count - 1) * interval_sec, 2)
 
     passed = peak_total_mb < rss_budget_mb and len(new_oom) == 0

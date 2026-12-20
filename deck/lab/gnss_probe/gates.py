@@ -102,7 +102,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         soak_filename=DEFAULT_SOAK_REPORT_PATH.name,
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
-        use_nominal_duration=True,
+        use_nominal_duration=False,
     )
 
 

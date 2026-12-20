@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import unittest
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -30,7 +29,6 @@ from deck.lab.rtl_sdr.soak import run_soak
 from deck.lab.rtl_sdr.usb_env import (
     USB_DESC_STRUCT_FMT,
     discover_rtl_devices,
-    inspect_dev_bus_usb,
     inspect_otg_vbus_power,
     inspect_sysfs_usb,
     parse_usb_device_descriptor,
@@ -89,40 +87,50 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-class TestUsbEnv:
-    def test_parse_usb_descriptor_and_chroot_without_sysfs(self, tmp_path: Path) -> None:
+class _TempDirTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="rtl_sdr_lab_test_")
+        self.tmp_path = Path(self._tmpdir.name)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+
+class TestUsbEnv(_TempDirTestCase):
+    def test_parse_usb_descriptor_and_chroot_without_sysfs(self) -> None:
         raw = _make_usb_descriptor(0x0BDA, 0x2838)
         desc = parse_usb_device_descriptor(raw)
+        self.assertIsNotNone(desc)
         assert desc is not None
-        assert desc["vid"] == "0bda"
-        assert desc["pid"] == "2838"
+        self.assertEqual(desc["vid"], "0bda")
+        self.assertEqual(desc["pid"], "2838")
 
         # Simulate chroot where /dev/bus/usb is bind-mounted (boot/99-deck.sh:L194)
         # while /sys/bus/usb/devices is absent.
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=4, mode=0o600)
-        missing_sysfs = tmp_path / "no_sysfs"
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=4, mode=0o600)
+        missing_sysfs = self.tmp_path / "no_sysfs"
 
         devices, checks = discover_rtl_devices(
             dev_bus_usb_root=str(usbfs),
             sys_usb_root=str(missing_sysfs),
             use_libusb=False,
         )
-        assert checks["sysfs_usb"]["visible"] is False
-        assert checks["dev_bus_usb"]["rw_nodes"] == 1
-        assert len(devices) == 1
-        assert devices[0]["vid_pid"] == "0bda:2838"
-        assert devices[0]["devnode_readable"] is True
-        assert devices[0]["devnode_writable"] is True
+        self.assertIs(checks["sysfs_usb"]["visible"], False)
+        self.assertEqual(checks["dev_bus_usb"]["rw_nodes"], 1)
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["vid_pid"], "0bda:2838")
+        self.assertIs(devices[0]["devnode_readable"], True)
+        self.assertIs(devices[0]["devnode_writable"], True)
 
-    def test_sysfs_scan_and_vbus_ignores_input_current_max(self, tmp_path: Path) -> None:
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=3)
-        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=3)
+    def test_sysfs_scan_and_vbus_ignores_input_current_max(self) -> None:
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=3)
+        sysfs = _create_fake_sysfs_rtl(self.tmp_path, bus=1, dev=3)
         sys_res = inspect_sysfs_usb(sys_usb_root=str(sysfs), dev_bus_usb_root=str(usbfs))
-        assert sys_res["visible"] is True
-        assert len(sys_res["rtl_devices"]) == 1
-        assert sys_res["rtl_devices"][0]["bmax_power"] == "500mA"
+        self.assertIs(sys_res["visible"], True)
+        self.assertEqual(len(sys_res["rtl_devices"]), 1)
+        self.assertEqual(sys_res["rtl_devices"][0]["bmax_power"], "500mA")
 
-        ps_root = tmp_path / "power_supply"
+        ps_root = self.tmp_path / "power_supply"
         usb_ps = ps_root / "usb"
         usb_ps.mkdir(parents=True)
         (usb_ps / "input_current_max").write_text("1000000\n")
@@ -135,13 +143,13 @@ class TestUsbEnv:
             rtl_devices=sys_res["rtl_devices"],
             check_dmesg=False,
         )
-        assert vbus["power_mode"] == "powered-y-cable"
-        assert vbus["otg_sysfs_active"] is True
-        assert "input_current_max" not in vbus["supplies"]["usb"]
-        assert "input_current_max" in vbus["caution"]
+        self.assertEqual(vbus["power_mode"], "powered-y-cable")
+        self.assertIs(vbus["otg_sysfs_active"], True)
+        self.assertNotIn("input_current_max", vbus["supplies"]["usb"])
+        self.assertIn("input_current_max", vbus["caution"])
 
 
-class TestProbe:
+class TestProbe(_TempDirTestCase):
     def test_parse_rtl_test_healthy_and_faulty(self) -> None:
         healthy = (
             "Found 1 device(s):\n"
@@ -153,10 +161,10 @@ class TestProbe:
             "real sample rate: 2048012 current PPM: 6 cumulative PPM: 5\n"
         )
         m = parse_rtl_test_output(healthy, requested_sample_rate=2048000, elapsed_sec=60.0)
-        assert m["tuner"] == "Rafael Micro R820T"
-        assert m["ppm_offset"] == 5.0
-        assert m["total_lost_bytes"] == 0
-        assert m["fatal_usb_errors"] == []
+        self.assertEqual(m["tuner"], "Rafael Micro R820T")
+        self.assertEqual(m["ppm_offset"], 5.0)
+        self.assertEqual(m["total_lost_bytes"], 0)
+        self.assertEqual(m["fatal_usb_errors"], [])
 
         faulty = (
             "Found 1 device(s):\n"
@@ -167,32 +175,32 @@ class TestProbe:
             "LIBUSB_ERROR_NO_DEVICE\n"
         )
         m2 = parse_rtl_test_output(faulty, requested_sample_rate=2048000, elapsed_sec=5.0)
-        assert m2["total_lost_bytes"] == 131072
-        assert len(m2["fatal_usb_errors"]) >= 2
+        self.assertEqual(m2["total_lost_bytes"], 131072)
+        self.assertGreaterEqual(len(m2["fatal_usb_errors"]), 2)
 
-    def test_probe_no_dongle_reports_standby(self, tmp_path: Path) -> None:
-        empty_usbfs = tmp_path / "empty_usbfs"
+    def test_probe_no_dongle_reports_standby(self) -> None:
+        empty_usbfs = self.tmp_path / "empty_usbfs"
         empty_usbfs.mkdir()
-        out_dir = tmp_path / "out"
+        out_dir = self.tmp_path / "out"
         report = run_probe(
             power_mode="direct-otg",
             duration_sec=1.0,
             out_dir=out_dir,
             dev_bus_usb_root=str(empty_usbfs),
-            sys_usb_root=str(tmp_path / "empty_sysfs"),
-            power_supply_root=str(tmp_path / "empty_ps"),
+            sys_usb_root=str(self.tmp_path / "empty_sysfs"),
+            power_supply_root=str(self.tmp_path / "empty_ps"),
             use_libusb=False,
             check_dmesg=False,
         )
-        assert report["overall_status"] == STATE_STANDBY
-        assert report["rtl_devices"] == []
-        assert (out_dir / "latest_probe.json").is_file()
+        self.assertEqual(report["overall_status"], STATE_STANDBY)
+        self.assertEqual(report["rtl_devices"], [])
+        self.assertTrue((out_dir / "latest_probe.json").is_file())
 
-    def test_probe_with_stub_rtl_test_passes(self, tmp_path: Path) -> None:
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
-        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+    def test_probe_with_stub_rtl_test_passes(self) -> None:
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(self.tmp_path, bus=1, dev=2)
         stub = _write_exec_script(
-            tmp_path / "fake_rtl_test.py",
+            self.tmp_path / "fake_rtl_test.py",
             """
 import signal, sys, time
 running = True
@@ -210,94 +218,96 @@ while running:
 print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
 """,
         )
-        out_dir = tmp_path / "out"
+        out_dir = self.tmp_path / "out"
         report = run_probe(
             power_mode="powered-y-cable",
             duration_sec=0.5,
             out_dir=out_dir,
             dev_bus_usb_root=str(usbfs),
             sys_usb_root=str(sysfs),
-            power_supply_root=str(tmp_path / "no_ps"),
+            power_supply_root=str(self.tmp_path / "no_ps"),
             rtl_test_bin=str(stub),
             use_libusb=False,
             check_dmesg=False,
         )
-        assert report["overall_status"] == "PASS"
-        assert report["checks"]["rtl_test"]["status"] == "PASS"
-        assert report["checks"]["rtl_test"]["metrics"]["tuner"] == "Rafael Micro R820T"
-        assert report["checks"]["rtl_test"]["metrics"]["ppm_offset"] == 4.0
-        assert report["checks"]["otg_vbus"]["status"] == "PASS"
+        self.assertEqual(report["overall_status"], "PASS")
+        self.assertEqual(report["checks"]["rtl_test"]["status"], "PASS")
+        self.assertEqual(report["checks"]["rtl_test"]["metrics"]["tuner"], "Rafael Micro R820T")
+        self.assertEqual(report["checks"]["rtl_test"]["metrics"]["ppm_offset"], 4.0)
+        self.assertEqual(report["checks"]["otg_vbus"]["status"], "PASS")
 
-    def test_probe_permission_denied_fails_closed(self, tmp_path: Path) -> None:
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o400)  # read-only, not writable
-        out_dir = tmp_path / "out"
+    def test_probe_permission_denied_fails_closed(self) -> None:
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=2, mode=0o400)  # read-only, not writable
+        out_dir = self.tmp_path / "out"
         report = run_probe(
             power_mode="direct-otg",
             duration_sec=0.5,
             out_dir=out_dir,
             dev_bus_usb_root=str(usbfs),
-            sys_usb_root=str(tmp_path / "no_sys"),
-            power_supply_root=str(tmp_path / "no_ps"),
+            sys_usb_root=str(self.tmp_path / "no_sys"),
+            power_supply_root=str(self.tmp_path / "no_ps"),
             use_libusb=False,
             check_dmesg=False,
         )
-        assert report["overall_status"] == "FAIL"
-        assert report["checks"]["dev_bus_usb_permissions"]["status"] == "FAIL"
+        self.assertEqual(report["overall_status"], "FAIL")
+        self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL")
 
 
-class TestCapture:
+class TestCapture(_TempDirTestCase):
     def test_parsers_and_offline_commands(self) -> None:
         ism_line = '{"time":"2026-12-17 12:00:00","model":"Acurite-Tower","id":1234,"channel":"A","temperature_C":21.5,"rssi":-12.3}'
         ism = parse_ism433_line(ism_line)
+        self.assertIsNotNone(ism)
         assert ism is not None
-        assert ism["mode"] == "ism433"
-        assert ism["source"] == "rtl_433"
-        assert ism["model"] == "Acurite-Tower"
-        assert parse_ism433_line("not json") is None
+        self.assertEqual(ism["mode"], "ism433")
+        self.assertEqual(ism["source"], "rtl_433")
+        self.assertEqual(ism["model"], "Acurite-Tower")
+        self.assertIsNone(parse_ism433_line("not json"))
 
         # Valid 112-bit DF17 ADS-B Extended Squitter AVR line
         avr_line = "*8D4840D6202CC371C32CE0576098;"
         adsb = parse_adsb1090_avr_line(avr_line)
+        self.assertIsNotNone(adsb)
         assert adsb is not None
-        assert adsb["mode"] == "adsb1090"
-        assert adsb["df"] == 17
-        assert adsb["icao"] == "4840D6"
-        assert adsb["bits"] == 112
-        assert parse_adsb1090_avr_line("garbage") is None
+        self.assertEqual(adsb["mode"], "adsb1090")
+        self.assertEqual(adsb["df"], 17)
+        self.assertEqual(adsb["icao"], "4840D6")
+        self.assertEqual(adsb["bits"], 112)
+        self.assertIsNone(parse_adsb1090_avr_line("garbage"))
 
         cmd_adsb = build_capture_command("adsb1090", "/usr/bin/dump1090")
-        assert "--net" not in cmd_adsb
-        assert "--raw" in cmd_adsb
+        self.assertNotIn("--net", cmd_adsb)
+        self.assertIn("--raw", cmd_adsb)
 
     def test_backoff_capped_exponential(self) -> None:
         seq = [compute_backoff_delay(i, base_sec=2.0, cap_sec=10.0) for i in range(1, 6)]
-        assert seq == [2.0, 4.0, 8.0, 10.0, 10.0]
+        self.assertEqual(seq, [2.0, 4.0, 8.0, 10.0, 10.0])
 
-    def test_capture_no_dongle_reports_standby_zero_frames(self, tmp_path: Path) -> None:
-        empty_usbfs = tmp_path / "empty_usbfs"
+    def test_capture_no_dongle_reports_standby_zero_frames(self) -> None:
+        empty_usbfs = self.tmp_path / "empty_usbfs"
         empty_usbfs.mkdir()
-        out_dir = tmp_path / "out"
+        out_dir = self.tmp_path / "out"
         runner = RtlCaptureRunner(
             mode="ism433",
             out_dir=out_dir,
             dev_bus_usb_root=str(empty_usbfs),
-            sys_usb_root=str(tmp_path / "no_sys"),
+            sys_usb_root=str(self.tmp_path / "no_sys"),
             use_libusb=False,
         )
         res = runner.run(once=True)
-        assert res["state"] == STATE_STANDBY
-        assert res["reason"] == "NO_DONGLE_ATTACHED"
-        assert res["frames_captured"] == 0
-        assert list(out_dir.glob("capture_*.jsonl")) == []
+        self.assertEqual(res["state"], STATE_STANDBY)
+        self.assertEqual(res["reason"], "NO_DONGLE_ATTACHED")
+        self.assertEqual(res["frames_captured"], 0)
+        self.assertEqual(list(out_dir.glob("capture_*.jsonl")), [])
         status = json.loads((out_dir / "status.json").read_text())
-        assert status["state"] == STATE_STANDBY
-        assert status["frames_captured"] == 0
+        self.assertEqual(status["state"], STATE_STANDBY)
+        self.assertEqual(status["frames_captured"], 0)
 
-    def test_capture_ism433_and_self_healing_disconnect_backoff(self, tmp_path: Path) -> None:
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+    def test_capture_ism433_and_self_healing_disconnect_backoff(self) -> None:
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=2, mode=0o600)
         # Stub emits one authentic JSON line then simulates USB disconnect via stderr + non-zero exit
         stub = _write_exec_script(
-            tmp_path / "fake_rtl_433.py",
+            self.tmp_path / "fake_rtl_433.py",
             """
 import sys
 print('{"time":"2026-12-17 12:00:01","model":"Oregon-THGR122N","id":42,"rssi":-9.5}', flush=True)
@@ -305,7 +315,7 @@ print("LIBUSB_ERROR_NO_DEVICE: USB device disconnected", file=sys.stderr, flush=
 sys.exit(1)
 """,
         )
-        out_dir = tmp_path / "out"
+        out_dir = self.tmp_path / "out"
         sleeps = []
         runner = RtlCaptureRunner(
             mode="ism433",
@@ -314,54 +324,57 @@ sys.exit(1)
             backoff_base_sec=1.0,
             backoff_cap_sec=3.0,
             dev_bus_usb_root=str(usbfs),
-            sys_usb_root=str(tmp_path / "no_sys"),
+            sys_usb_root=str(self.tmp_path / "no_sys"),
             use_libusb=False,
             sleep_fn=lambda s: sleeps.append(s),
         )
         res = runner.run(max_cycles=3)
-        assert res["state"] == STATE_STANDBY
-        assert res["disconnect_count"] == 3
-        assert res["frames_captured"] == 3
-        assert res["backoff_history"] == [1.0, 2.0, 3.0]
-        assert sleeps == [1.0, 2.0]
+        self.assertEqual(res["state"], STATE_STANDBY)
+        self.assertEqual(res["disconnect_count"], 3)
+        self.assertEqual(res["frames_captured"], 3)
+        self.assertEqual(res["backoff_history"], [1.0, 2.0, 3.0])
+        self.assertEqual(sleeps, [1.0, 2.0])
 
         # Disconnect events logged separately from RF frame JSONL
-        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text().splitlines()]
-        assert len(events) == 3
-        assert all(e["event"] == "usb_disconnect" for e in events)
+        events = [json.loads(line) for line in (out_dir / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(len(events), 3)
+        self.assertTrue(all(e["event"] == "usb_disconnect" for e in events))
 
         capture_files = list(out_dir.glob("capture_ism433_*.jsonl"))
-        assert len(capture_files) >= 1
+        self.assertGreaterEqual(len(capture_files), 1)
 
-    def test_capture_rss_ceiling_blocks_launch(self, tmp_path: Path) -> None:
-        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
-        stub = _write_exec_script(tmp_path / "fake_dump1090.py", "print('*8D4840D6202CC371C32CE0576098;')\n")
-        out_dir = tmp_path / "out"
+    def test_capture_rss_ceiling_blocks_launch(self) -> None:
+        usbfs = _create_fake_usbfs_rtl(self.tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(
+            self.tmp_path / "fake_dump1090.py",
+            "print('*8D4840D6202CC371C32CE0576098;')\n",
+        )
+        out_dir = self.tmp_path / "out"
         runner = RtlCaptureRunner(
             mode="adsb1090",
             out_dir=out_dir,
             binary=str(stub),
             rss_ceiling_mb=340.0,
             dev_bus_usb_root=str(usbfs),
-            sys_usb_root=str(tmp_path / "no_sys"),
+            sys_usb_root=str(self.tmp_path / "no_sys"),
             use_libusb=False,
             rss_fn=lambda _pids: {"total_rss_mb": 345.0},
         )
         res = runner.run(once=True)
-        assert res["state"] == STATE_STANDBY
-        assert res["reason"].startswith("RSS_BUDGET_EXCEEDED")
-        assert res["frames_captured"] == 0
+        self.assertEqual(res["state"], STATE_STANDBY)
+        self.assertTrue(res["reason"].startswith("RSS_BUDGET_EXCEEDED"))
+        self.assertEqual(res["frames_captured"], 0)
 
 
-class TestSoakAndGates:
-    def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:
-        out_dir = tmp_path / "out"
+class TestSoakAndGates(_TempDirTestCase):
+    def test_gates_block_production_until_all_three_pass(self) -> None:
+        out_dir = self.tmp_path / "out"
         out_dir.mkdir()
 
         # Initially all pending -> Gate 4 blocked
         res0 = evaluate_all_gates(out_dir)
-        assert res0["graduation_ready"] is False
-        assert res0["gates"][3]["status"] == "BLOCKED"
+        self.assertIs(res0["graduation_ready"], False)
+        self.assertEqual(res0["gates"][3]["status"], "BLOCKED")
 
         # Write passing Gate 1 (>= 60s), Gate 2 (>= 1 real frame), Gate 3 (20m soak < 350 MB, 0 OOM)
         (out_dir / "latest_probe.json").write_text(
@@ -389,6 +402,11 @@ class TestSoakAndGates:
                 "raw_hex": "8D4840D6202CC371C32CE0576098",
             }) + "\n"
         )
+        sim_clock = [1000.0]
+
+        def _fake_sleep(dt: float) -> None:
+            sim_clock[0] += dt
+
         soak_report = run_soak(
             samples_count=21,
             interval_sec=60.0,
@@ -402,16 +420,18 @@ class TestSoakAndGates:
                 "process_count": 6,
             },
             oom_fn=lambda: {"accessible": True, "oom_events": []},
-            sleep_fn=lambda _s: None,
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: sim_clock[0],
         )
-        assert soak_report["status"] == "PASS"
+        self.assertEqual(soak_report["status"], "PASS")
+        self.assertEqual(soak_report["elapsed_sec"], 1200.0)
 
         res1 = evaluate_all_gates(out_dir)
-        assert res1["graduation_ready"] is True
-        assert [g["status"] for g in res1["gates"]] == ["PASS", "PASS", "PASS", "READY"]
+        self.assertIs(res1["graduation_ready"], True)
+        self.assertEqual([g["status"] for g in res1["gates"]], ["PASS", "PASS", "PASS", "READY"])
 
-    def test_gate1_rejects_short_probe_and_gate3_rejects_rss_breach(self, tmp_path: Path) -> None:
-        out_dir = tmp_path / "out"
+    def test_gate1_rejects_short_probe_and_gate3_rejects_rss_breach(self) -> None:
+        out_dir = self.tmp_path / "out"
         out_dir.mkdir()
         (out_dir / "latest_probe.json").write_text(
             json.dumps({
@@ -427,28 +447,29 @@ class TestSoakAndGates:
         (out_dir / "latest_soak.json").write_text(
             json.dumps({
                 "status": "FAIL",
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 362.0,
                 "duration_nominal_sec": 1200.0,
                 "new_oom_events": [],
             })
         )
         res = evaluate_all_gates(out_dir)
-        assert res["graduation_ready"] is False
-        assert res["gates"][0]["status"] == "FAIL"
-        assert res["gates"][2]["status"] == "FAIL"
-        assert res["gates"][3]["status"] == "BLOCKED"
+        self.assertIs(res["graduation_ready"], False)
+        self.assertEqual(res["gates"][0]["status"], "FAIL")
+        self.assertEqual(res["gates"][2]["status"], "FAIL")
+        self.assertEqual(res["gates"][3]["status"], "BLOCKED")
 
 
-class TestIsolationAndDirectCli:
+class TestIsolationAndDirectCli(_TempDirTestCase):
     def test_production_supervisors_untouched(self) -> None:
         watchdog = (REPO_ROOT / "deck" / "deck_watchdog.sh").read_text(encoding="utf-8")
         boot_sh = (REPO_ROOT / "boot" / "99-deck.sh").read_text(encoding="utf-8")
-        assert "rtl_sdr" not in watchdog
-        assert "deck/lab" not in watchdog
-        assert "rtl_sdr" not in boot_sh
+        self.assertNotIn("rtl_sdr", watchdog)
+        self.assertNotIn("deck/lab", watchdog)
+        self.assertNotIn("rtl_sdr", boot_sh)
 
-    def test_direct_script_execution_chroot_style(self, tmp_path: Path) -> None:
-        out_dir = tmp_path / "cli_out"
+    def test_direct_script_execution_chroot_style(self) -> None:
+        out_dir = self.tmp_path / "cli_out"
         for script_args in (
             [str(LAB_DIR / "probe.py"), "--out-dir", str(out_dir)],
             [str(LAB_DIR / "capture.py"), "--mode", "ism433", "--once", "--out-dir", str(out_dir)],
@@ -461,7 +482,7 @@ class TestIsolationAndDirectCli:
                 timeout=15,
                 check=False,
             )
-            assert proc.returncode == 0, f"{script_args} failed: {proc.stderr}"
+            self.assertEqual(proc.returncode, 0, f"{script_args} failed: {proc.stderr}")
 
         # gates.py returns exit code 1 while graduation gates are not yet passed
         proc_gates = subprocess.run(
@@ -471,5 +492,9 @@ class TestIsolationAndDirectCli:
             timeout=15,
             check=False,
         )
-        assert proc_gates.returncode == 1
-        assert "BLOCKED" in proc_gates.stdout
+        self.assertEqual(proc_gates.returncode, 1)
+        self.assertIn("BLOCKED", proc_gates.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

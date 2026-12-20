@@ -512,6 +512,7 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 out_dir / "latest_soak.json",
                 {
                     "status": "PASS",
+                    "elapsed_sec": 1200.0,
                     "duration_nominal_sec": 1200,
                     "peak_total_rss_mb": 355.2,
                     "new_oom_events": [],
@@ -526,6 +527,7 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                 out_dir / "latest_soak.json",
                 {
                     "status": "PASS",
+                    "elapsed_sec": 1200.0,
                     "duration_nominal_sec": 1200,
                     "peak_total_rss_mb": 212.4,
                     "new_oom_events": [],

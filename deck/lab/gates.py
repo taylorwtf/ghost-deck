@@ -17,10 +17,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 try:
     from deck.lab.runtime import load_json_opt
@@ -34,6 +35,29 @@ DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
 
 
+def _parse_number(data: Mapping[str, Any], key: str) -> Optional[float]:
+    """Return a finite float for ``key`` if explicitly present and numeric (rejecting bools)."""
+    if key not in data:
+        return None
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+def _parse_int(data: Mapping[str, Any], key: str) -> Optional[int]:
+    """Return an explicit int for ``key`` (rejecting bools and floats)."""
+    if key not in data:
+        return None
+    val = data[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
 def evaluate_soak_gate(
     out_dir: Union[str, Path],
     *,
@@ -42,7 +66,7 @@ def evaluate_soak_gate(
     soak_filename: str = "latest_soak.json",
     min_duration_sec: float = DEFAULT_MIN_SOAK_DURATION_SEC,
     rss_budget_mb: float = DEFAULT_RSS_BUDGET_MB,
-    use_nominal_duration: bool = True,
+    use_nominal_duration: bool = False,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
 ) -> Dict[str, Any]:
@@ -57,56 +81,75 @@ def evaluate_soak_gate(
             "reason": f"no soak report found at {soak_path}",
         }
 
-    elapsed = float(soak.get("elapsed_sec") or 0.0)
-    duration = (
-        max(float(soak.get("duration_nominal_sec") or 0.0), elapsed)
-        if use_nominal_duration
-        else elapsed
-    )
-    peak_rss = float(soak.get("peak_total_rss_mb") or 0.0)
-    oom_events = soak.get("new_oom_events") or []
-
     failures: List[str] = []
     if soak.get("status") != "PASS":
         failures.append(f"soak status={soak.get('status')}")
-    if duration < min_duration_sec:
-        failures.append(
-            f"soak duration {duration}s < required {min_duration_sec}s (20 min)"
-        )
+
+    elapsed = _parse_number(soak, "elapsed_sec")
+    duration: Optional[float] = None
+    if elapsed is None:
+        failures.append("missing or non-numeric required field: elapsed_sec")
+    else:
+        if use_nominal_duration:
+            nominal = _parse_number(soak, "duration_nominal_sec")
+            duration = max(nominal, elapsed) if nominal is not None else elapsed
+        else:
+            duration = elapsed
+        if duration < min_duration_sec:
+            failures.append(
+                f"soak duration {duration}s < required {min_duration_sec}s (20 min)"
+            )
+
+    peak_rss = _parse_number(soak, "peak_total_rss_mb")
+    if peak_rss is None:
+        failures.append("missing or non-numeric required field: peak_total_rss_mb")
+    elif peak_rss >= rss_budget_mb:
+        failures.append(f"peak total RSS {peak_rss} MB >= {rss_budget_mb} MB budget")
 
     cpu_pct: Optional[float] = None
     if max_cpu_pct is not None:
-        cpu_pct = float(soak.get("lab_cpu_pct") or 0.0)
-        if cpu_pct >= max_cpu_pct:
+        cpu_pct = _parse_number(soak, "lab_cpu_pct")
+        if cpu_pct is None:
+            failures.append("missing or non-numeric required field: lab_cpu_pct")
+        elif cpu_pct >= max_cpu_pct:
             failures.append(
                 f"lab CPU overhead {cpu_pct}% >= {max_cpu_pct}% budget"
             )
 
-    if peak_rss >= rss_budget_mb:
-        failures.append(f"peak total RSS {peak_rss} MB >= {rss_budget_mb} MB budget")
-
     remaining_tp: Optional[int] = None
     if require_zero_tracepoints:
-        remaining_tp = int(soak.get("enabled_after_teardown") or 0)
-        if remaining_tp != 0:
+        remaining_tp = _parse_int(soak, "enabled_after_teardown")
+        if remaining_tp is None:
+            failures.append(
+                "missing or non-integer required field: enabled_after_teardown"
+            )
+        elif remaining_tp != 0:
             failures.append(
                 f"{remaining_tp} tracepoint(s) still enabled after teardown"
             )
 
-    if oom_events:
-        failures.append(f"{len(oom_events)} OOM event(s) detected")
+    if "new_oom_events" not in soak or not isinstance(soak["new_oom_events"], list):
+        failures.append("missing or non-list required field: new_oom_events")
+    else:
+        oom_events = soak["new_oom_events"]
+        if oom_events:
+            failures.append(f"{len(oom_events)} OOM event(s) detected")
 
     extended = max_cpu_pct is not None or require_zero_tracepoints
     metrics: Dict[str, Any]
     if extended:
         metrics = {
             "elapsed_sec": duration,
-            "lab_cpu_pct": cpu_pct if cpu_pct is not None else float(soak.get("lab_cpu_pct") or 0.0),
+            "lab_cpu_pct": (
+                cpu_pct
+                if max_cpu_pct is not None
+                else _parse_number(soak, "lab_cpu_pct")
+            ),
             "peak_total_rss_mb": peak_rss,
             "enabled_after_teardown": (
                 remaining_tp
-                if remaining_tp is not None
-                else int(soak.get("enabled_after_teardown") or 0)
+                if require_zero_tracepoints
+                else _parse_int(soak, "enabled_after_teardown")
             ),
         }
     else:

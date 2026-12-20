@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -23,18 +24,23 @@ if str(REPO_ROOT) not in sys.path:
 
 from deck.lab import (
     acoustic_probe,
+    chronometer,
     gates as lab_gates,
     gnss_probe,
     lte_phy_tap,
     modem_ctrl_probe,
+    power_profile,
     rtl_sdr,
     runtime,
     sensor_probe,
     standalone_diag_probe,
+    vault_sentinel,
     wifi_motion_lab,
     wifi_phy_probe,
 )
+from deck.lab.gnss_probe import gates as gnss_gates
 from deck.lab.power_profile import io_utils as power_io_utils
+from deck.lab.rtl_sdr import gates as rtl_gates
 from deck.lab.rtl_sdr.capture import RtlCaptureRunner
 from deck.lab.sensor_probe.fusion_daemon import LabFusionDaemon
 
@@ -367,40 +373,118 @@ class TestDuplicateInstanceStandbyGuards(unittest.TestCase):
             self.assertFalse(discover_called)
 
 
-class TestLabPathAuditAndDirectExecution(unittest.TestCase):
-    def test_all_nine_lab_modules_default_under_data_local_lab(self) -> None:
-        audited_paths = {
-            "wifi_phy_probe.DEFAULT_DB": wifi_phy_probe.DEFAULT_DB,
-            "wifi_phy_probe.DEFAULT_LOCKFILE": wifi_phy_probe.DEFAULT_LOCKFILE,
-            "wifi_motion_lab.DEFAULT_STATE_FILE": wifi_motion_lab.DEFAULT_STATE_FILE,
-            "wifi_motion_lab.DEFAULT_EVENTS_FILE": wifi_motion_lab.DEFAULT_EVENTS_FILE,
-            "wifi_motion_lab.DEFAULT_LOCKFILE": wifi_motion_lab.DEFAULT_LOCKFILE,
-            "lte_phy_tap.DEFAULT_OUT_DIR": lte_phy_tap.DEFAULT_OUT_DIR,
-            "lte_phy_tap.DEFAULT_STATE_FILE": lte_phy_tap.DEFAULT_STATE_FILE,
-            "lte_phy_tap.DEFAULT_LOCKFILE": lte_phy_tap.DEFAULT_LOCKFILE,
-            "standalone_diag_probe.DEFAULT_LOCKFILE": standalone_diag_probe.DEFAULT_LOCKFILE,
-            "standalone_diag_probe.DEFAULT_REPORT_PATH": standalone_diag_probe.DEFAULT_REPORT_PATH,
-            "standalone_diag_probe.DEFAULT_RING_DIR": standalone_diag_probe.DEFAULT_RING_DIR,
-            "modem_ctrl_probe.DEFAULT_LOCKFILE": modem_ctrl_probe.DEFAULT_LOCKFILE,
-            "modem_ctrl_probe.DEFAULT_REPORT_PATH": modem_ctrl_probe.DEFAULT_REPORT_PATH,
-            "sensor_probe.DEFAULT_LAB_DIR": sensor_probe.DEFAULT_LAB_DIR,
-            "sensor_probe.DEFAULT_STATE_FILE": sensor_probe.DEFAULT_STATE_FILE,
-            "sensor_probe.DEFAULT_JSONL_FILE": sensor_probe.DEFAULT_JSONL_FILE,
-            "sensor_probe.DEFAULT_LOCK_FILE": sensor_probe.DEFAULT_LOCK_FILE,
-            "gnss_probe.DEFAULT_OUT_DIR": str(gnss_probe.DEFAULT_OUT_DIR),
-            "gnss_probe.DEFAULT_LOCK_PATH": str(gnss_probe.DEFAULT_LOCK_PATH),
-            "rtl_sdr.DEFAULT_OUT_DIR": str(rtl_sdr.DEFAULT_OUT_DIR),
-            "rtl_sdr.DEFAULT_LOCK_FILE": str(rtl_sdr.DEFAULT_LOCK_FILE),
-            "acoustic_probe.OUT_PATH": acoustic_probe.OUT_PATH,
-        }
+_OUTPUT_AND_LOCK_ATTR_SUFFIXES = (
+    "_OUT_DIR",
+    "_RUNTIME_DIR",
+    "_LAB_DIR",
+    "_LOCK_PATH",
+    "_LOCK_FILE",
+    "_LOCKFILE",
+    "_STATUS_PATH",
+    "_STATE_FILE",
+    "_JSONL_PATH",
+    "_JSONL_FILE",
+    "_REPORT_PATH",
+    "_CAPABILITY_REPORT",
+    "_HISTORY_PATH",
+    "_LEDGER_PATH",
+    "_KEY_PATH",
+    "_KEY_DIR",
+    "_ANOMALIES_PATH",
+    "_EVENTS_PATH",
+    "_EVENTS_JSONL_PATH",
+    "_SOAK_REPORT_PATH",
+    "_TAMPER_REPORT_PATH",
+    "_PROBE_REPORT_PATH",
+    "_MODEM_AUDIT_PATH",
+    "_CAPABILITIES_PATH",
+    "_MANIFEST_PATH",
+    "_BENCHMARK_LOG_PATH",
+    "_SNAPSHOT_PATH",
+    "_PROFILE_LOG_PATH",
+    "_GUARD_LOG_PATH",
+    "_SWEEP_REPORT_PATH",
+    "_SAMPLES_JSONL",
+    "_WITNESS_JSONL",
+    "_DB",
+)
 
+
+class TestLabPathAuditAndDirectExecution(unittest.TestCase):
+    def test_all_lab_packages_and_modules_default_under_data_local_lab(self) -> None:
+        lab_root = REPO_ROOT / "deck" / "lab"
+        discovered_packages = sorted(
+            p.name
+            for p in lab_root.iterdir()
+            if p.is_dir() and (p / "__init__.py").is_file()
+        )
+        self.assertGreaterEqual(
+            len(discovered_packages),
+            12,
+            f"Expected at least 12 lab packages under deck/lab/, found {discovered_packages}",
+        )
+        for required_pkg in ("chronometer", "vault_sentinel", "power_profile", "gnss_probe", "rtl_sdr"):
+            self.assertIn(required_pkg, discovered_packages)
+
+        audited_paths: dict[str, str] = {}
+        for pkg_name in discovered_packages:
+            mod = importlib.import_module(f"deck.lab.{pkg_name}")
+            pkg_paths: dict[str, str] = {}
+            for attr in sorted(dir(mod)):
+                if not attr.startswith("DEFAULT_"):
+                    continue
+                if not attr.endswith(_OUTPUT_AND_LOCK_ATTR_SUFFIXES):
+                    continue
+                val = getattr(mod, attr)
+                if isinstance(val, (str, Path)):
+                    pkg_paths[f"{pkg_name}.{attr}"] = str(val)
+            if not pkg_paths and hasattr(mod, "lab_runtime_dir") and hasattr(mod, "MODULE_NAME"):
+                pkg_paths[f"{pkg_name}.lab_runtime_dir(MODULE_NAME)"] = str(
+                    mod.lab_runtime_dir(mod.MODULE_NAME)
+                )
+            self.assertTrue(
+                pkg_paths,
+                f"Lab package deck.lab.{pkg_name} exposed no auditable default runtime/output/lock paths",
+            )
+            audited_paths.update(pkg_paths)
+
+        # Also audit standalone top-level lab modules under deck/lab/*.py
+        audited_paths.update(
+            {
+                "wifi_phy_probe.DEFAULT_DB": wifi_phy_probe.DEFAULT_DB,
+                "wifi_phy_probe.DEFAULT_LOCKFILE": wifi_phy_probe.DEFAULT_LOCKFILE,
+                "wifi_motion_lab.DEFAULT_STATE_FILE": wifi_motion_lab.DEFAULT_STATE_FILE,
+                "wifi_motion_lab.DEFAULT_EVENTS_FILE": wifi_motion_lab.DEFAULT_EVENTS_FILE,
+                "wifi_motion_lab.DEFAULT_LOCKFILE": wifi_motion_lab.DEFAULT_LOCKFILE,
+                "lte_phy_tap.DEFAULT_OUT_DIR": lte_phy_tap.DEFAULT_OUT_DIR,
+                "lte_phy_tap.DEFAULT_STATE_FILE": lte_phy_tap.DEFAULT_STATE_FILE,
+                "lte_phy_tap.DEFAULT_LOCKFILE": lte_phy_tap.DEFAULT_LOCKFILE,
+                "standalone_diag_probe.DEFAULT_LOCKFILE": standalone_diag_probe.DEFAULT_LOCKFILE,
+                "standalone_diag_probe.DEFAULT_REPORT_PATH": standalone_diag_probe.DEFAULT_REPORT_PATH,
+                "standalone_diag_probe.DEFAULT_RING_DIR": standalone_diag_probe.DEFAULT_RING_DIR,
+                "acoustic_probe.OUT_PATH": acoustic_probe.OUT_PATH,
+            }
+        )
+
+        repo_prefix = str(REPO_ROOT)
         for label, path_val in audited_paths.items():
             self.assertTrue(
                 path_val.startswith("/data/local/lab/"),
                 f"{label} expected under /data/local/lab/, got {path_val!r}",
             )
+            self.assertFalse(
+                path_val.startswith(repo_prefix),
+                f"{label} leaked inside repository tree: {path_val!r}",
+            )
             self.assertNotIn("/root/deck/lab", path_val, f"{label} leaked into /root/deck/lab")
             self.assertNotIn("/data/adb/edge-core", path_val, f"{label} leaked into /data/adb/edge-core")
+
+        # chronometer GNSS reference must match gnss_probe.DEFAULT_OUT_DIR
+        self.assertEqual(chronometer.DEFAULT_GNSS_OUT_DIR, gnss_probe.DEFAULT_OUT_DIR)
+        self.assertEqual(str(chronometer.DEFAULT_GNSS_OUT_DIR), "/data/local/lab/gnss_probe")
+        self.assertEqual(str(chronometer.DEFAULT_OUT_DIR), "/data/local/lab/chronometer")
+        self.assertEqual(str(vault_sentinel.DEFAULT_OUT_DIR), "/data/local/lab/vault_sentinel")
+        self.assertEqual(str(power_profile.DEFAULT_OUT_DIR), "/data/local/lab/power_profile")
 
         # Shared hardware ALSA arbitration lock must remain untouched for talk_ptt.py coordination
         self.assertEqual(acoustic_probe.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
@@ -630,6 +714,7 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             out_dir / "latest_soak.json",
             {
                 "status": "PASS",
+                "elapsed_sec": 1200.0,
                 "duration_nominal_sec": 1200.0,
                 "peak_total_rss_mb": 180.0,
                 "new_oom_events": [],
@@ -647,6 +732,101 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
+
+    def test_evaluate_soak_gate_fails_closed_on_missing_invalid_or_short_metrics(self) -> None:
+        out_dir = Path(self.tmpdir) / "soak_fail_closed"
+        out_dir.mkdir()
+
+        # Short elapsed_sec with large duration_nominal_sec and missing required metrics
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 0.5,
+                "duration_nominal_sec": 1200.0,
+            },
+        )
+        res = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=2,
+            gate_name="soak_strict",
+            max_cpu_pct=2.0,
+            require_zero_tracepoints=True,
+        )
+        self.assertEqual(res["status"], "FAIL")
+        self.assertIn("0.5s", res["reason"])
+        self.assertIn("peak_total_rss_mb", res["reason"])
+        self.assertIn("lab_cpu_pct", res["reason"])
+        self.assertIn("enabled_after_teardown", res["reason"])
+        self.assertIn("new_oom_events", res["reason"])
+        self.assertIsNone(res["peak_total_rss_mb"])
+        self.assertIsNone(res["lab_cpu_pct"])
+        self.assertIsNone(res["enabled_after_teardown"])
+
+        # gnss_probe and rtl_sdr gates must reject short elapsed_sec despite duration_nominal_sec
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 0.5,
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 180.0,
+                "new_oom_events": [],
+            },
+        )
+        self.assertEqual(gnss_gates.evaluate_gate_2(out_dir)["status"], "FAIL")
+        self.assertEqual(rtl_gates.evaluate_gate_3(out_dir)["status"], "FAIL")
+
+        # Booleans and non-int / non-list values must be rejected with FAIL
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": True,
+                "peak_total_rss_mb": False,
+                "lab_cpu_pct": False,
+                "enabled_after_teardown": False,
+                "new_oom_events": None,
+            },
+        )
+        res_bool = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=2,
+            gate_name="soak_bool",
+            max_cpu_pct=2.0,
+            require_zero_tracepoints=True,
+        )
+        self.assertEqual(res_bool["status"], "FAIL")
+        for field in (
+            "elapsed_sec",
+            "peak_total_rss_mb",
+            "lab_cpu_pct",
+            "enabled_after_teardown",
+            "new_oom_events",
+        ):
+            self.assertIn(field, res_bool["reason"])
+
+        # Float for enabled_after_teardown must also be rejected (explicit int required)
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1200.0,
+                "peak_total_rss_mb": 180.0,
+                "lab_cpu_pct": 0.5,
+                "enabled_after_teardown": 0.0,
+                "new_oom_events": [],
+            },
+        )
+        res_float_tp = lab_gates.evaluate_soak_gate(
+            out_dir,
+            gate_number=2,
+            gate_name="soak_float_tp",
+            max_cpu_pct=2.0,
+            require_zero_tracepoints=True,
+        )
+        self.assertEqual(res_float_tp["status"], "FAIL")
+        self.assertIn("enabled_after_teardown", res_float_tp["reason"])
 
 
 class TestLabStructuralDriftGuard(unittest.TestCase):

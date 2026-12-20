@@ -9,7 +9,16 @@ Production files (``deck/deck_server.py``, ``boot/99-deck.sh``,
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+try:
+    from deck.lab.runtime import lab_runtime_dir
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import lab_runtime_dir  # type: ignore
 
 ENV_OPT_IN = "DECK_LAB_POWER_PROFILE"
 
@@ -34,7 +43,7 @@ VERIFY_UNVERIFIED = "unverified"
 
 # Default paths
 PACKAGE_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = str(PACKAGE_DIR / "out")
+DEFAULT_OUT_DIR = str(lab_runtime_dir("power_profile"))
 DEFAULT_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
