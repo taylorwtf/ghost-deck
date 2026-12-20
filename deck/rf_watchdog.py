@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -214,7 +214,7 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
-    db = sqlite3.connect(DB)
+    db = sqlite3.connect(DB, timeout=10)
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
@@ -312,37 +312,50 @@ def run_cycle(base, alerts, dirty=False):
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
+        mob = None
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-            fp = mob.get("last")
-            if fp:
-                prev = base.get("mib")
-                if prev is None:
-                    base["mib"] = fp
-                    dirty = True
-                    alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                   "key": "MIB",
-                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                       fp.get("dl_bw"), fp.get("phich"),
-                                       fp.get("part_earfcn"))})
-                elif prev != fp:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                          "key": "MIB",
-                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                              prev.get("dl_bw"), fp.get("dl_bw"),
-                              prev.get("phich"), fp.get("phich"),
-                              prev.get("part_earfcn"), fp.get("part_earfcn"))}
-                    if fresh("CELL_RECONFIG", _d.get("data", "")):
-                        alerts.append(_d)
-                    db2 = sqlite3.connect(DB, timeout=10)
-                    db2.execute("insert into events values(?,?,?,?)",
-                                (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                    db2.commit(); db2.close()
-                    base["mib"] = fp
-                    dirty = True
-        except Exception:
+        except FileNotFoundError:
             pass
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"[rf_watchdog] MIB_OBS read/parse error ({MIB_OBS}): {e}", file=sys.stderr)
+        if isinstance(mob, dict):
+            try:
+                fp = mob.get("last")
+                if fp:
+                    if not isinstance(fp, dict):
+                        print(f"[rf_watchdog] malformed MIB_OBS 'last' field ({MIB_OBS}): expected dict",
+                              file=sys.stderr)
+                    else:
+                        prev = base.get("mib")
+                        if prev is None:
+                            base["mib"] = fp
+                            dirty = True
+                            alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                           "key": "MIB",
+                                           "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                               fp.get("dl_bw"), fp.get("phich"),
+                                               fp.get("part_earfcn"))})
+                        elif prev != fp:
+                            _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                                  "key": "MIB",
+                                  "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                                      prev.get("dl_bw"), fp.get("dl_bw"),
+                                      prev.get("phich"), fp.get("phich"),
+                                      prev.get("part_earfcn"), fp.get("part_earfcn"))}
+                            if fresh("CELL_RECONFIG", _d.get("data", "")):
+                                alerts.append(_d)
+                            db.execute("insert into events values(?,?,?,?)",
+                                       (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                            base["mib"] = fp
+                            dirty = True
+            except sqlite3.Error as e:
+                print(f"[rf_watchdog] sqlite3 error recording CELL_RECONFIG: {e}", file=sys.stderr)
+            except Exception as e:
+                print(f"[rf_watchdog] unexpected error processing MIB_OBS: {e}", file=sys.stderr)
+        elif mob is not None:
+            print(f"[rf_watchdog] malformed MIB_OBS ({MIB_OBS}): expected JSON object", file=sys.stderr)
         # --- paging volume: attach/paging traffic evidence per window
         try:
             with open(PAGING_OBS) as f:

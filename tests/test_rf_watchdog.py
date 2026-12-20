@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for deck/rf_watchdog.py deduplication, migration, watchlist fix, and dirty-gated writes."""
 
+import io
 import json
 import os
 import shutil
@@ -381,6 +382,132 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertTrue(wrote)
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+
+    def test_concurrent_new_bssid_and_cell_reconfig_reuses_db_without_lock_stall(self):
+        now_ts = time.time()
+        old_mib = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_mib = {"dl_bw": 100, "phich": 2, "part_earfcn": 2050}
+
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:99", "ConcurrentNet", 6, 2437, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_mib}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(old_mib)}
+        connect_calls = []
+        orig_connect = sqlite3.connect
+
+        def tracking_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            return orig_connect(*args, **kwargs)
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracking_connect):
+            t0 = time.monotonic()
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 1.0, f"run_cycle stalled for {elapsed:.3f}s")
+        self.assertEqual(len(connect_calls), 1)
+        self.assertEqual(connect_calls[0][1].get("timeout"), 10)
+        self.assertTrue(wrote)
+
+        new_bssid_events = self._fetch_events("NEW_BSSID")
+        reconfig_events = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(new_bssid_events), 1)
+        self.assertEqual(new_bssid_events[0][3], "aa:bb:cc:dd:ee:99")
+        self.assertEqual(len(reconfig_events), 1)
+        self.assertEqual(reconfig_events[0][1], "watchdog")
+        self.assertEqual(json.loads(reconfig_events[0][3]), new_mib)
+
+        self.assertTrue(any(a.get("rule") == "NEW_BSSID" for a in alerts))
+        self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+        self.assertEqual(base["mib"], new_mib)
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(persisted["mib"], new_mib)
+
+    def test_mib_obs_missing_or_malformed_skips_without_aborting_cycle(self):
+        now_ts = time.time()
+        old_mib = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(old_mib)}
+
+        # Missing MIB_OBS: silent skip, NEW_BSSID still committed.
+        self._insert_wifi([
+            ("aa:bb:cc:dd:00:01", "MissingMibNet", 1, 2412, -55, "WPA2", "V", now_ts, now_ts),
+        ])
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(base["mib"], old_mib)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 1)
+
+        # Invalid JSON in MIB_OBS: logged to stderr, cycle and commit still succeed.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            f.write("{invalid json")
+        self._insert_wifi([
+            ("aa:bb:cc:dd:00:02", "BadJsonNet", 6, 2437, -55, "WPA2", "V", now_ts, now_ts),
+        ])
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertIn("MIB_OBS", stderr_buf.getvalue())
+        self.assertEqual(base["mib"], old_mib)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 2)
+
+        # Non-dict JSON and non-dict "last" field: logged to stderr, no crash.
+        for bad_payload in ("[1, 2, 3]", '{"last": "not-a-dict"}'):
+            with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+                f.write(bad_payload)
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertIn("malformed MIB_OBS", stderr_buf.getvalue())
+            self.assertEqual(base["mib"], old_mib)
+
+    def test_cell_reconfig_sqlite_error_logs_and_keeps_mib_baseline_unchanged(self):
+        now_ts = time.time()
+        old_mib = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_mib = {"dl_bw": 100, "phich": 2, "part_earfcn": 2050}
+
+        self._insert_wifi([
+            ("aa:bb:cc:dd:00:03", "DbErrNet", 1, 2412, -55, "WPA2", "V", now_ts, now_ts),
+        ])
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_mib}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(old_mib)}
+        orig_connect = sqlite3.connect
+
+        class FailingReconfigConn:
+            def __init__(self, real_conn):
+                self._real = real_conn
+
+            def execute(self, sql, params=()):
+                if len(params) >= 3 and params[2] == "CELL_RECONFIG":
+                    raise sqlite3.OperationalError("simulated write failure")
+                return self._real.execute(sql, params)
+
+            def commit(self):
+                return self._real.commit()
+
+            def close(self):
+                return self._real.close()
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingReconfigConn(orig_connect(*a, **kw))), \
+             mock.patch("sys.stderr", stderr_buf):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)  # dirty from NEW_BSSID
+        self.assertIn("sqlite3 error recording CELL_RECONFIG", stderr_buf.getvalue())
+        self.assertIn("simulated write failure", stderr_buf.getvalue())
+        self.assertEqual(base["mib"], old_mib)
+        self.assertEqual(len(self._fetch_events("NEW_BSSID")), 1)
+        self.assertEqual(self._fetch_events("CELL_RECONFIG"), [])
 
 
 class TestRfWatchdogHaPush(unittest.TestCase):
