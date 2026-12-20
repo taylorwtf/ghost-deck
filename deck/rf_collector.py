@@ -250,6 +250,8 @@ def wifiscan_poll(db, oui, st):
         ts = float(ts_raw)
         if not math.isfinite(ts):
             continue
+        if ts > 1e12:
+            ts /= 1000.0
         rows = doc.get("rows")
         if not isinstance(rows, list) or not rows:
             continue
@@ -258,9 +260,11 @@ def wifiscan_poll(db, oui, st):
             continue
         cached = WIFISCAN_LAST.get(path)
         if cached is not None and ts <= cached[0]:
+            band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
             st["wifi"] = "LIVE"
             st["wifi_networks"] = cached[1]
             st["wifi_src"] = "wifiscan"
+            st["wifi_5ghz_seen"] = band5
             return True
         sample_ts = min(ts, now)
         n = 0
@@ -311,9 +315,11 @@ def wifiscan_poll(db, oui, st):
         if n:
             db.commit()
             WIFISCAN_LAST[path] = (ts, n)
+            band5 = any(x for x in db.execute("SELECT 1 FROM wifi WHERE mhz>2500 LIMIT 1"))
             st["wifi"] = "LIVE"
             st["wifi_networks"] = n
             st["wifi_src"] = "wifiscan"
+            st["wifi_5ghz_seen"] = band5
             return True
     return False
 

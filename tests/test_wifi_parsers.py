@@ -380,6 +380,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
         self.assertEqual(st["wifi"], "LIVE")
         self.assertEqual(st["wifi_networks"], 1)
         self.assertEqual(st["wifi_src"], "wifiscan")
+        self.assertTrue(st["wifi_5ghz_seen"])
 
         wifi_row = self.db.execute(
             "SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last FROM wifi WHERE bssid=?",
@@ -436,6 +437,7 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
             self.assertEqual(st["wifi"], "LIVE")
             self.assertEqual(st["wifi_networks"], 2)
             self.assertEqual(st["wifi_src"], "wifiscan")
+            self.assertTrue(st["wifi_5ghz_seen"])
 
         wifi_rows = self.db.execute(
             "SELECT bssid, first, last FROM wifi ORDER BY bssid"
@@ -592,7 +594,163 @@ class TestRfCollectorWifiscanPoll(unittest.TestCase):
             self._write_scan(payload)
             with mock.patch.object(rf_collector.time, "time", return_value=1_750_000_000.0):
                 self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, {}))
+        for raw_text in (
+            "{corrupt json",
+            '{"ts": NaN, "rows": [["AP", "aa:bb:cc:00:00:01", -50, 1, 2412, "[ESS]"]]}',
+            '{"ts": Infinity, "rows": [["AP", "aa:bb:cc:00:00:01", -50, 1, 2412, "[ESS]"]]}',
+        ):
+            with open(self.scan_path, "w", encoding="utf-8") as fh:
+                fh.write(raw_text)
+            with mock.patch.object(rf_collector.time, "time", return_value=1_750_000_000.0):
+                self.assertFalse(rf_collector.wifiscan_poll(self.db, self.oui, {}))
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+
+    def test_millisecond_ts_fresh_normalized_and_deduplicated(self):
+        scan_ts_s = 1_750_000_000.0
+        scan_ts_ms = int(scan_ts_s * 1000)
+        now = scan_ts_s + 10.0
+        self._write_scan(
+            {
+                "ts": scan_ts_ms,
+                "rows": [
+                    ["MilliAP", "aa:bb:cc:dd:ee:30", -58, 6, 2437, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            }
+        )
+        st1 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=now):
+            ok1 = rf_collector.wifiscan_poll(self.db, self.oui, st1)
+
+        self.assertTrue(ok1)
+        self.assertEqual(st1["wifi"], "LIVE")
+        self.assertEqual(st1["wifi_src"], "wifiscan")
+        self.assertEqual(st1["wifi_networks"], 1)
+        self.assertFalse(st1["wifi_5ghz_seen"])
+
+        wifi_row = self.db.execute(
+            "SELECT first, last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:30",)
+        ).fetchone()
+        self.assertEqual(wifi_row, (scan_ts_s, scan_ts_s))
+        event_ts = self.db.execute("SELECT ts FROM events").fetchone()[0]
+        self.assertEqual(event_ts, scan_ts_s)
+        hist_rows = self.db.execute("SELECT key, ts, v FROM rssi_hist").fetchall()
+        self.assertEqual(hist_rows, [("w:aa:bb:cc:dd:ee:30", scan_ts_s, -58.0)])
+
+        # Repeating the same millisecond snapshot within 120s must deduplicate
+        st2 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=scan_ts_s + 75.0):
+            ok2 = rf_collector.wifiscan_poll(self.db, self.oui, st2)
+        self.assertTrue(ok2)
+        self.assertEqual(st2["wifi"], "LIVE")
+        self.assertEqual(st2["wifi_src"], "wifiscan")
+        self.assertEqual(st2["wifi_networks"], 1)
+        self.assertFalse(st2["wifi_5ghz_seen"])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
+        self.assertEqual(
+            self.db.execute("SELECT last FROM wifi WHERE bssid=?", ("aa:bb:cc:dd:ee:30",)).fetchone()[0],
+            scan_ts_s,
+        )
+
+    def test_millisecond_ts_stale_rejected(self):
+        now = 1_750_000_000.0
+        for age_s in (121.0, 86400.0):
+            stale_ms = int((now - age_s) * 1000)
+            self._write_scan(
+                {
+                    "ts": stale_ms,
+                    "rows": [
+                        ["StaleMilliAP", "aa:bb:cc:dd:ee:31", -62, 1, 2412, "[ESS]"],
+                    ],
+                }
+            )
+            st = {}
+            with mock.patch.object(rf_collector.time, "time", return_value=now):
+                ok = rf_collector.wifiscan_poll(self.db, self.oui, st)
+            self.assertFalse(ok)
+            self.assertEqual(st, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0)
+
+    def test_wifi_5ghz_seen_tracks_5ghz_presence_on_ingest_and_cache_hit(self):
+        t0 = 1_750_000_000.0
+        self._write_scan(
+            {
+                "ts": t0,
+                "rows": [
+                    ["TwoFourAP", "aa:bb:cc:dd:ee:40", -60, 6, 2437, "[ESS]"],
+                ],
+            }
+        )
+        st1 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 2.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st1))
+        self.assertFalse(st1["wifi_5ghz_seen"])
+
+        # Deduplicated cache hit still reports wifi_5ghz_seen=False
+        st2 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t0 + 20.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st2))
+        self.assertFalse(st2["wifi_5ghz_seen"])
+
+        # Newer scan adds a 5 GHz AP -> wifi_5ghz_seen flips to True
+        t1 = t0 + 30.0
+        self._write_scan(
+            {
+                "ts": t1,
+                "rows": [
+                    ["TwoFourAP", "aa:bb:cc:dd:ee:40", -60, 6, 2437, "[ESS]"],
+                    ["FiveGhzAP", "aa:bb:cc:dd:ee:41", -52, 36, 5180, "[WPA2-PSK-CCMP][ESS]"],
+                ],
+            }
+        )
+        st3 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 2.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st3))
+        self.assertTrue(st3["wifi_5ghz_seen"])
+
+        # Deduplicated cache hit preserves wifi_5ghz_seen=True
+        st4 = {}
+        with mock.patch.object(rf_collector.time, "time", return_value=t1 + 20.0):
+            self.assertTrue(rf_collector.wifiscan_poll(self.db, self.oui, st4))
+        self.assertTrue(st4["wifi_5ghz_seen"])
+
+    def test_stale_or_invalid_wifiscan_falls_back_to_wpa_ctrl(self):
+        now = 1_750_000_000.0
+        wpa_scan = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:50\t5180\t-51\t[WPA2-PSK-CCMP][ESS]\tWpaFallbackAP\n"
+        )
+        # Case 1: stale millisecond wifiscan.json
+        self._write_scan(
+            {
+                "ts": int((now - 300.0) * 1000),
+                "rows": [["OldScanAP", "aa:bb:cc:dd:ee:51", -70, 1, 2412, "[ESS]"]],
+            }
+        )
+        st1 = {}
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=now),
+            mock.patch.object(rf_collector, "wpa", return_value=wpa_scan) as mock_wpa,
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st1)
+        mock_wpa.assert_called_once_with("SCAN_RESULTS")
+        self.assertEqual(st1["wifi"], "LIVE")
+        self.assertEqual(st1["wifi_networks"], 1)
+        self.assertTrue(st1["wifi_5ghz_seen"])
+        self.assertNotIn("wifi_src", st1)
+
+        # Case 2: invalid (non-dict) wifiscan.json
+        self._write_scan(["invalid", "root"])
+        st2 = {}
+        with (
+            mock.patch.object(rf_collector.time, "time", return_value=now + 5.0),
+            mock.patch.object(rf_collector, "wpa", return_value=wpa_scan) as mock_wpa2,
+        ):
+            rf_collector.wifi_poll(self.db, self.oui, st2)
+        mock_wpa2.assert_called_once_with("SCAN_RESULTS")
+        self.assertEqual(st2["wifi"], "LIVE")
+        self.assertEqual(st2["wifi_networks"], 1)
+        self.assertTrue(st2["wifi_5ghz_seen"])
 
 
 class TestRfCollectorWpaChunking(unittest.TestCase):
