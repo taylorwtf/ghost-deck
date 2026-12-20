@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+_DECK_MOD_DIR = os.path.dirname(os.path.abspath(__file__))
+if _DECK_MOD_DIR not in sys.path:
+    sys.path.insert(0, _DECK_MOD_DIR)
+import state_io
+import trusted_io
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -43,9 +49,15 @@ def _is_loopback(addr):
 
 def _read_ha_token():
     try:
-        with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
-            return f.read().strip()
-    except OSError:
+        return trusted_io.read_trusted_text(
+            HA_TOKEN_FILE,
+            max_bytes=4096,
+            reject_group_world_read=True,
+        ).strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError) as exc:
+        LOGGER.warning("Refusing untrusted or unreadable HA token file %s: %s", HA_TOKEN_FILE, exc)
         return ""
 
 
@@ -222,12 +234,16 @@ def init_auth_token(bind_host=None, token_file=None):
         if env_tok:
             AUTH_TOKEN = env_tok
             return AUTH_TOKEN
-        if os.path.exists(tf):
+        if os.path.lexists(tf):
             try:
-                with open(tf, "r", encoding="utf-8") as fh:
-                    tok = fh.read().strip()
-            except OSError as e:
-                raise RuntimeError(f"Deck auth token file {tf} is unreadable: {e}") from e
+                tok = trusted_io.read_trusted_text(
+                    tf,
+                    max_bytes=4096,
+                    reject_group_world_read=True,
+                ).strip()
+            except (OSError, ValueError) as e:
+                LOGGER.error("Deck auth token file %s failed trust check: %s", tf, e)
+                raise RuntimeError(f"Deck auth token file {tf} is untrusted or unreadable: {e}") from e
             if not tok:
                 raise RuntimeError(f"Deck auth token file {tf} is empty")
             AUTH_TOKEN = tok
@@ -237,18 +253,7 @@ def init_auth_token(bind_host=None, token_file=None):
                 f"Refusing to bind non-loopback host {host!r} without DECK_AUTH_TOKEN or readable token file {tf}"
             )
         tok = secrets.token_urlsafe(32)
-        parent = os.path.dirname(tf)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd = os.open(tf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, (tok + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
-        try:
-            os.chmod(tf, 0o600)
-        except OSError:
-            pass
+        state_io.atomic_write_text(tf, tok + "\n", mode=0o600)
         AUTH_TOKEN = tok
         return AUTH_TOKEN
 
@@ -260,13 +265,19 @@ def get_active_auth_token():
     if env_tok:
         return env_tok
     tf = os.environ.get("DECK_TOKEN_FILE", DECK_TOKEN_FILE)
-    if os.path.isfile(tf):
+    if os.path.lexists(tf):
         try:
-            with open(tf, "r", encoding="utf-8") as fh:
-                tok = fh.read().strip()
+            tok = trusted_io.read_trusted_text(
+                tf,
+                max_bytes=4096,
+                reject_group_world_read=True,
+            ).strip()
             if tok:
                 return tok
-        except OSError:
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
+            LOGGER.warning("Refusing untrusted or unreadable deck auth token file %s: %s", tf, exc)
             return None
     return None
 
@@ -403,9 +414,13 @@ _TELEMETRY_WAKE = threading.Event()
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
 ACKS_MAX_BODY_BYTES = 4096
+ACKS_MAX_READ_BYTES = 256 * 1024
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
 ACKS_ALLOWED_STATES = frozenset(("ACK", "DIS"))
+STAGE2_SERVICE_SH = "/data/adb/modules/tb-x704v-stage2/service.sh"
+SERVICE_SH_MAX_BYTES = 256 * 1024
+_PERSIST_DECODE_LOCK = threading.Lock()
 GNSS_JSONL = "/data/local/gnss.jsonl"
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ACTLOG_JSONL = "/data/local/actlog.jsonl"
@@ -419,17 +434,11 @@ ESTATE_MAC_FILE = "/data/local/estate_mac.json"
 
 def append_actlog(record, path=None, max_bytes=None, backup_count=None):
     """Append one action record to actlog.jsonl with bounded rotation."""
-    import sys
-    for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
-        if _p and _p not in sys.path:
-            sys.path.insert(0, _p)
-    from state_io import RotatingJsonlWriter
-
     target = ACTLOG_JSONL if path is None else path
     limit = ACTLOG_MAX_BYTES if max_bytes is None else max_bytes
     backups = ACTLOG_BACKUPS if backup_count is None else backup_count
     with _ACTLOG_LOCK:
-        writer = RotatingJsonlWriter(
+        writer = state_io.RotatingJsonlWriter(
             target,
             max_bytes=limit,
             backup_count=backups,
@@ -439,10 +448,16 @@ def append_actlog(record, path=None, max_bytes=None, backup_count=None):
 
 def _acks_read_unlocked():
     try:
-        with open(ACKS_FILE, "r", encoding="utf-8") as f:
-            data = json.loads(f.read())
+        data = trusted_io.read_trusted_json(
+            ACKS_FILE,
+            max_bytes=ACKS_MAX_READ_BYTES,
+            check_parent_owner=False,
+        )
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        LOGGER.warning("Ignoring untrusted or unreadable acks file %s: %s", ACKS_FILE, exc)
         return {}
 
 def _acks_write_unlocked(data):
@@ -1347,16 +1362,23 @@ def do_action(p, auth_token=None):
     if a == "persist_decode":
         # idempotently add lte_decode loop launch to module service.sh
         try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
+            sp = STAGE2_SERVICE_SH
+            with _PERSIST_DECODE_LOCK:
+                src = trusted_io.read_trusted_text(sp, max_bytes=SERVICE_SH_MAX_BYTES)
+                if "lte_decode" not in src:
+                    try:
+                        orig_mode = stat.S_IMODE(os.lstat(sp).st_mode)
+                        if (orig_mode & 0o100) == 0:
+                            orig_mode = 0o755
+                    except OSError:
+                        orig_mode = 0o755
+                    src += ('\npgrep -f lte_decode >/dev/null || {\n'
+                            "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
+                            '  echo "lte_decode launched pid=$!"\n}\n')
+                    state_io.atomic_write_text(sp, src, mode=orig_mode)
+                    evt("CTRL", "service.sh updated: lte_decode boot-launch added")
+                    return {"ok": True, "updated": True}
+                return {"ok": True, "updated": False}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
@@ -2604,9 +2626,18 @@ class H(BaseHTTPRequestHandler):
                 })
         key_file = os.path.join(DECK_DIR, 'xai.key')
         key_text = ''
-        if os.path.isfile(key_file):
-            with open(key_file, 'r', encoding='utf-8') as kf:
-                key_text = kf.read().strip()
+        if os.path.lexists(key_file):
+            try:
+                key_text = trusted_io.read_trusted_text(
+                    key_file,
+                    max_bytes=4096,
+                    reject_group_world_read=True,
+                ).strip()
+            except FileNotFoundError:
+                key_text = ''
+            except (OSError, ValueError) as exc:
+                LOGGER.warning("Refusing untrusted or unreadable xAI key file %s: %s", key_file, exc)
+                key_text = ''
         grok_ready = bool(os.environ.get('XAI_API_KEY') or key_text)
         return {'active': self._op_active(), 'items': items, 'grok_ready': grok_ready}
     def _op_generate(self, p):
@@ -2618,14 +2649,23 @@ class H(BaseHTTPRequestHandler):
         api_key = (p.get('api_key') or '').strip()
         if api_key and p.get('save_key', True):
             try:
-                with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                os.chmod(key_file, 0o600)
-            except Exception:
-                pass
+                state_io.atomic_write_text(key_file, api_key + '\n', mode=0o600)
+            except Exception as exc:
+                LOGGER.warning("Failed to persist xAI key file %s: %s", key_file, exc)
         if not api_key:
             api_key = os.environ.get('XAI_API_KEY', '').strip()
-        if not api_key and os.path.isfile(key_file):
-            api_key = open(key_file).read().strip()
+        if not api_key and os.path.lexists(key_file):
+            try:
+                api_key = trusted_io.read_trusted_text(
+                    key_file,
+                    max_bytes=4096,
+                    reject_group_world_read=True,
+                ).strip()
+            except FileNotFoundError:
+                api_key = ''
+            except (OSError, ValueError) as exc:
+                LOGGER.warning("Refusing untrusted or unreadable xAI key file %s: %s", key_file, exc)
+                api_key = ''
         if not api_key:
             return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
         styled = (
@@ -3048,8 +3088,8 @@ class H(BaseHTTPRequestHandler):
                                "action": p.get("action"),
                                "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
                                "result": res})
-            except Exception:
-                pass
+            except Exception as exc:
+                LOGGER.warning("Failed to append actlog %s: %s", ACTLOG_JSONL, exc)
             self._send(200, json.dumps(res))
         except Exception as e:
             self._send(400, json.dumps({"ok": False, "err": str(e)}))

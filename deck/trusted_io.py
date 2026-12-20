@@ -24,7 +24,7 @@ ALLOWED_SIM_STATES = frozenset(
 )
 
 
-def _validate_parent_dir(path, require_root_owner):
+def _validate_parent_dir(path, require_root_owner, check_parent_owner=True):
     parent_dir = os.path.dirname(os.path.abspath(path))
     parent_st = os.lstat(parent_dir)
     if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
@@ -36,22 +36,29 @@ def _validate_parent_dir(path, require_root_owner):
             "Refusing sidecar in group/world-writable directory: %s (mode %04o)"
             % (parent_dir, stat.S_IMODE(parent_st.st_mode))
         )
-    if require_root_owner and parent_st.st_uid != 0:
+    if check_parent_owner and require_root_owner and parent_st.st_uid != 0:
         raise PermissionError(
             "Refusing sidecar in non-root-owned directory: %s (uid %d)"
             % (parent_dir, parent_st.st_uid)
         )
 
 
-def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
-    """Open and parse a trusted local JSON file without following symlinks.
+def read_trusted_text(
+    path,
+    max_bytes=DEFAULT_MAX_BYTES,
+    require_root_owner=None,
+    reject_group_world_read=False,
+    check_parent_owner=True,
+):
+    """Open and read a trusted local UTF-8 text file without following symlinks.
 
     Validates parent directory (via lstat) and opened file descriptor (via fstat):
     - Parent directory must be a real directory (not a symlink), not group/world-writable,
-      and owned by root when require_root_owner is enabled.
+      and owned by root when require_root_owner and check_parent_owner are enabled.
     - Target file is opened with O_RDONLY | O_NOFOLLOW (and O_NONBLOCK/O_CLOEXEC),
-      must be a regular file, must not be group/world-writable, must be owned by root
-      when require_root_owner is enabled, and must not exceed max_bytes.
+      must be a regular file, must not be group/world-writable, must not be
+      group/world-readable when reject_group_world_read is enabled, must be owned by
+      root when require_root_owner is enabled, and must not exceed max_bytes.
     """
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
@@ -62,7 +69,9 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
     if require_root_owner is None:
         require_root_owner = os.geteuid() == 0
 
-    _validate_parent_dir(path_str, require_root_owner)
+    _validate_parent_dir(
+        path_str, require_root_owner, check_parent_owner=check_parent_owner
+    )
 
     flags = os.O_RDONLY | os.O_NOFOLLOW
     if hasattr(os, "O_NONBLOCK"):
@@ -82,6 +91,11 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
         if (st.st_mode & 0o022) != 0:
             raise PermissionError(
                 "Refusing group/world-writable file: %s (mode %04o)"
+                % (path_str, stat.S_IMODE(st.st_mode))
+            )
+        if reject_group_world_read and (st.st_mode & 0o044) != 0:
+            raise PermissionError(
+                "Refusing group/world-readable file: %s (mode %04o)"
                 % (path_str, stat.S_IMODE(st.st_mode))
             )
         if st.st_size > max_bytes:
@@ -107,7 +121,25 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
     finally:
         os.close(fd)
 
-    return json.loads(raw.decode("utf-8"))
+    return raw.decode("utf-8")
+
+
+def read_trusted_json(
+    path,
+    max_bytes=DEFAULT_MAX_BYTES,
+    require_root_owner=None,
+    reject_group_world_read=False,
+    check_parent_owner=True,
+):
+    """Open and parse a trusted local JSON file without following symlinks."""
+    text = read_trusted_text(
+        path,
+        max_bytes=max_bytes,
+        require_root_owner=require_root_owner,
+        reject_group_world_read=reject_group_world_read,
+        check_parent_owner=check_parent_owner,
+    )
+    return json.loads(text)
 
 
 def parse_sim_state(data, default="ABSENT"):

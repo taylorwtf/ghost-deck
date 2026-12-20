@@ -174,6 +174,7 @@ class TestMapStateProjectionServer(unittest.TestCase):
         self.token_file = os.path.join(self.tmpdir, "ha_token")
         with open(self.token_file, "w", encoding="utf-8") as f:
             f.write("TEST_HA_TOKEN_PROJ\n")
+        os.chmod(self.token_file, 0o600)
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL

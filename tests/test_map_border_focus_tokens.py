@@ -132,6 +132,7 @@ class TestMapBorderAndFocusTokensBrowser(unittest.TestCase):
         cls.token_file = os.path.join(cls.tmpdir, "ha_token")
         with open(cls.token_file, "w", encoding="utf-8") as f:
             f.write("TEST_HA_TOKEN\n")
+        os.chmod(cls.token_file, 0o600)
 
         cls.orig_token_file = deck_server.HA_TOKEN_FILE
         cls.orig_ha_url = deck_server.HA_URL

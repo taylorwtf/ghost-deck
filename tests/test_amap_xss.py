@@ -256,6 +256,7 @@ assert.strictEqual(safeImageUrl(null), null);
         ha_token_file = os.path.join(tmpdir, "ha_token")
         with open(ha_token_file, "w", encoding="utf-8") as f:
             f.write("TEST_HA_TOKEN\n")
+        os.chmod(ha_token_file, 0o600)
 
         orig_ha_token_file = deck_server.HA_TOKEN_FILE
         orig_ha_url = deck_server.HA_URL

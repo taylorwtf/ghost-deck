@@ -76,6 +76,7 @@ class TestHAProxySecurity(unittest.TestCase):
         self.marker_token = "AUDIT_MARKER_TOKEN_001"
         with open(self.token_file, "w", encoding="utf-8") as f:
             f.write(self.marker_token + "\n")
+        os.chmod(self.token_file, 0o600)
 
         self.orig_token_file = deck_server.HA_TOKEN_FILE
         self.orig_ha_url = deck_server.HA_URL

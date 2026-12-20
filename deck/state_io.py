@@ -4,7 +4,53 @@
 import fcntl
 import json
 import os
+import secrets
+import stat
 import threading
+
+
+def atomic_write_text(path, content, mode=0o600):
+    """Atomically write UTF-8 text to path with O_EXCL|O_NOFOLLOW, fchmod, fsync, and os.replace."""
+    abs_path = os.path.abspath(os.fspath(path))
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(abs_path)
+    tmp_path = os.path.join(
+        parent,
+        ".%s.%d.%d.%s.tmp" % (base, os.getpid(), threading.get_ident(), secrets.token_hex(4)),
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
+    raw = content.encode("utf-8") if isinstance(content, str) else str(content).encode("utf-8")
+    fd = os.open(tmp_path, flags, mode)
+    fd_closed = False
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write while persisting %s" % abs_path)
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd_closed = True
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_json(path, data, **dump_kwargs):
@@ -89,6 +135,7 @@ class RotatingJsonlWriter:
         max_total_bytes=None,
         keep_open=True,
         compact=False,
+        mode=0o600,
     ):
         if backup_count < 0:
             raise ValueError("backup_count must be non-negative")
@@ -96,6 +143,7 @@ class RotatingJsonlWriter:
         self.backup_count = int(backup_count)
         self.keep_open = bool(keep_open)
         self.compact = bool(compact)
+        self.mode = int(mode)
 
         if max_file_bytes is not None:
             seg = int(max_file_bytes)
@@ -136,10 +184,35 @@ class RotatingJsonlWriter:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
+    def _open_append_unlocked(self):
+        self._ensure_parent()
+        try:
+            lst = os.lstat(self.path)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise PermissionError("Refusing non-regular or symlink log file: %s" % self.path)
+        except FileNotFoundError:
+            pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(self.path, flags, self.mode)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError("Refusing non-regular log file: %s" % self.path)
+            return os.fdopen(fd, "a", encoding="utf-8")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
     def _ensure_open_unlocked(self):
         if self._fh is None or self._fh.closed:
-            self._ensure_parent()
-            self._fh = open(self.path, "a", encoding="utf-8")
+            self._fh = self._open_append_unlocked()
 
     def _current_size_unlocked(self):
         if self._fh is not None and not self._fh.closed:
@@ -149,9 +222,14 @@ class RotatingJsonlWriter:
             except OSError:
                 pass
         try:
-            return os.path.getsize(self.path)
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return 0
         except OSError:
             return 0
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise PermissionError("Refusing non-regular or symlink log file: %s" % self.path)
+        return st.st_size
 
     def _close_unlocked(self):
         if self._fh is not None and not self._fh.closed:
@@ -163,8 +241,12 @@ class RotatingJsonlWriter:
 
     def _rotate_unlocked(self):
         self._close_unlocked()
-        if os.path.islink(self.path):
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
             return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise PermissionError("Refusing to rotate non-regular or symlink log file: %s" % self.path)
         if self.backup_count == 0:
             try:
                 os.unlink(self.path)
@@ -176,8 +258,7 @@ class RotatingJsonlWriter:
             dst = "%s.%d" % (self.path, idx + 1)
             if os.path.isfile(src) and not os.path.islink(src):
                 os.replace(src, dst)
-        if os.path.isfile(self.path) and not os.path.islink(self.path):
-            os.replace(self.path, "%s.1" % self.path)
+        os.replace(self.path, "%s.1" % self.path)
 
     def _total_bytes_unlocked(self):
         total = 0
@@ -226,7 +307,7 @@ class RotatingJsonlWriter:
                 cur_size = self._current_size_unlocked()
                 if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
                     self._rotate_unlocked()
-                with open(self.path, "a", encoding="utf-8") as fh:
+                with self._open_append_unlocked() as fh:
                     fh.write(text)
                     fh.flush()
             if self._total_bytes_unlocked() > self.max_total_bytes:
