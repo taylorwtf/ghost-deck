@@ -1204,6 +1204,46 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+GOVERNOR_PRESETS = ("powersave", "interactive", "performance")
+CPU0_GOVERNOR_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+CPU_GOVERNOR_GLOB = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"
+BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
+BACKLIGHT_MAX_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/max_brightness"
+BRIGHTNESS_MIN = 10
+GUARD_SCRIPT = "/data/adb/modules/tb-x704v-edge/guard.sh"
+SELFPULL_BASE_URL = "http://127.0.0.1:8099"
+SELFPULL_DEST_DIR = "/root/deck"
+SELFPULL_FILES = (
+    "lte_decode.py",
+    "deck_server.py",
+    "usb_pull.py",
+    "rf_collector.py",
+    "rf_watchdog.py",
+    "lte_watch.py",
+    "index.html",
+)
+
+
+def _pid_is_alive(pid_str):
+    if not pid_str:
+        return None
+    try:
+        pid = int(str(pid_str).strip())
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+        return pid
+    except PermissionError:
+        return pid
+    except ProcessLookupError:
+        return None
+    except OSError:
+        return None
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1227,28 +1267,110 @@ def do_action(p, auth_token=None):
         return {"ok": True}
     a = p.get("action")
     if a == "governor":
-        g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        raw_g = p.get("value")
+        if raw_g is None or raw_g == "" or raw_g == "cycle":
+            try:
+                with open(CPU0_GOVERNOR_PATH, "r") as fh:
+                    cur = fh.read().strip()
+            except OSError as e:
+                return {"ok": False, "err": str(e), "msg": f"governor read failed: {e}"}
+            if cur in GOVERNOR_PRESETS:
+                g = GOVERNOR_PRESETS[(GOVERNOR_PRESETS.index(cur) + 1) % len(GOVERNOR_PRESETS)]
+            else:
+                g = GOVERNOR_PRESETS[0]
+        else:
+            if not isinstance(raw_g, str) or raw_g not in GOVERNOR_PRESETS:
+                err = f"invalid governor: {raw_g}"
+                return {"ok": False, "err": err, "msg": err}
+            g = raw_g
+        cores = sorted(glob.glob(CPU_GOVERNOR_GLOB))
+        if not cores:
+            return {"ok": False, "err": "no cpufreq governor sysfs files found", "msg": "governor unavailable"}
+        try:
+            for c in cores:
+                with open(c, "w") as fh:
+                    fh.write(g)
+        except OSError as e:
+            return {"ok": False, "err": str(e), "msg": f"governor write failed: {e}"}
+        msg = f"governor -> {g}"
+        evt("CTRL", msg)
+        return {"ok": True, "gov": g, "msg": msg}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
+        try:
+            with open(BACKLIGHT_MAX_BRIGHTNESS_PATH, "r") as fh:
+                mx = int(fh.read().strip())
+        except (OSError, ValueError) as e:
+            return {"ok": False, "err": str(e), "msg": f"max_brightness read failed: {e}"}
+        if mx < 1:
+            err = f"invalid max_brightness: {mx}"
+            return {"ok": False, "err": err, "msg": err}
+        lo = min(BRIGHTNESS_MIN, mx)
+        raw_v = p.get("value")
+        if raw_v is None or raw_v == "" or raw_v == "step":
+            try:
+                with open(BACKLIGHT_BRIGHTNESS_PATH, "r") as fh:
+                    cur = int(fh.read().strip())
+            except (OSError, ValueError) as e:
+                return {"ok": False, "err": str(e), "msg": f"brightness read failed: {e}"}
+            floor = min(mx, max(lo, round(mx * 0.1)))
+            step = max(1, round(mx / 5))
+            if cur >= mx:
+                v = floor
+            else:
+                v = min(mx, max(lo, cur + step))
+        else:
+            if isinstance(raw_v, bool):
+                err = f"invalid brightness: {raw_v}"
+                return {"ok": False, "err": err, "msg": err}
+            try:
+                v = int(raw_v)
+            except (TypeError, ValueError):
+                err = f"invalid brightness: {raw_v}"
+                return {"ok": False, "err": err, "msg": err}
+            v = max(lo, min(mx, v))
+        try:
+            with open(BACKLIGHT_BRIGHTNESS_PATH, "w") as fh:
+                fh.write(str(v))
+        except OSError as e:
+            return {"ok": False, "err": str(e), "msg": f"brightness write failed: {e}"}
         evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        return {"ok": True, "v": v, "max": mx, "msg": f"brightness {v}/{mx}"}
     if a == "guard_toggle":
         pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        alive_pid = _pid_is_alive(rd(pidf))
+        raw_v = p.get("value")
+        norm_v = raw_v.strip().lower() if isinstance(raw_v, str) else raw_v
+        if norm_v is None or norm_v == "" or norm_v == "toggle":
+            target = "off" if alive_pid is not None else "on"
+        elif norm_v in ("off", "on"):
+            target = norm_v
+        else:
+            err = f"invalid guard_toggle value: {raw_v}"
+            return {"ok": False, "err": err, "msg": err}
+        if target == "off":
+            try:
+                if alive_pid is not None:
+                    proc = subprocess.run(["kill", str(alive_pid)])
+                    if proc.returncode != 0 and _pid_is_alive(alive_pid) is not None:
+                        err = f"kill {alive_pid} failed (rc={proc.returncode})"
+                        return {"ok": False, "err": err, "msg": err}
+                with open(pidf, "w") as f:
+                    f.write("")
+                with open(f"{SENT}/guard.state", "w") as f:
+                    f.write("off 0 now")
+            except OSError as e:
+                return {"ok": False, "err": str(e), "msg": f"guard stop failed: {e}"}
+            evt("CTRL", "guard OFF")
+            return {"ok": True, "guard": "off", "msg": "guard OFF"}
+        try:
+            proc = subprocess.run(["sh", GUARD_SCRIPT], start_new_session=True)
+            if proc.returncode != 0:
+                err = f"guard.sh exited {proc.returncode}"
+                return {"ok": False, "err": err, "msg": err}
+        except OSError as e:
+            return {"ok": False, "err": str(e), "msg": f"guard start failed: {e}"}
+        evt("CTRL", "guard ON")
+        return {"ok": True, "guard": "on", "msg": "guard ON"}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
@@ -1362,18 +1484,46 @@ def do_action(p, auth_token=None):
     if a == "selfpull":
         import urllib.request
         out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
+        succeeded = []
+        failed = []
+        base_url = SELFPULL_BASE_URL.rstrip("/")
+        for name in SELFPULL_FILES:
             try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
+                with urllib.request.urlopen(base_url + "/" + name, timeout=20) as resp:
+                    d = resp.read()
+                with open(os.path.join(SELFPULL_DEST_DIR, name), "wb") as fh:
+                    fh.write(d)
                 out.append([name, len(d)])
+                succeeded.append(name)
             except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+                err_s = str(e)[:80]
+                out.append([name, err_s])
+                failed.append([name, err_s])
+        total = len(SELFPULL_FILES)
+        ok_count = len(succeeded)
+        fail_count = len(failed)
+        if fail_count == 0:
+            msg = f"pulled {ok_count}/{total} files"
+            evt("CTRL", f"selfpull ok: {msg}")
+            return {"ok": True, "pulled": out, "succeeded": ok_count, "failed": 0, "msg": msg}
+        if ok_count == 0:
+            err = f"0/{total} files pulled ({failed[0][1]})"
+            msg = f"selfpull failed: 0/{total} pulled"
+        else:
+            failed_names = ", ".join(f[0] for f in failed[:3])
+            if fail_count > 3:
+                failed_names += f" +{fail_count - 3} more"
+            err = f"{fail_count}/{total} files failed ({failed_names})"
+            msg = f"selfpull partial failure: {ok_count}/{total} pulled, {fail_count} failed"
+        evt("CTRL", f"selfpull fail: {err}"[:180])
+        return {
+            "ok": False,
+            "pulled": out,
+            "succeeded": ok_count,
+            "failed": fail_count,
+            "err": err,
+            "msg": msg,
+        }
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))

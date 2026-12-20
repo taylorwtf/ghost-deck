@@ -1863,7 +1863,7 @@ function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type"
  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
  var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
  var ok=d&&d.ok!==false;
- var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
+ var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&(d.err||d.msg))||"unknown"));
  toast(label+": "+msg);
  if(typeof drawACTLog==="function")drawACTLog();
  if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
