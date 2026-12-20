@@ -34,6 +34,7 @@ from deck.lab.power_profile import (
 )
 from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
+    default_baseline_path,
     evaluate_hysteresis,
     format_guard_state,
 )
@@ -601,10 +602,6 @@ class TestBatteryGuard(unittest.TestCase):
                     os.chmod(cap_file, 0o644)
                     cap_file.write_text("38\n", encoding="utf-8")
                     os.chmod(cap_file, 0o444)
-                    # Restore baseline before second --once only for constant_charge_current_max
-                    # (in continuous mode baseline is retained in memory; here simulate continuous)
-                    if attr == "constant_charge_current_max":
-                        ctrl_file.write_text(init_val, encoding="utf-8")
                     res_low = guard.run(once=True)
                     self.assertEqual(res_low["status"], STATUS_OK)
                     self.assertEqual(res_low["final_mode"], "charging")
@@ -730,6 +727,200 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+    def test_constant_charge_current_max_persists_and_restores_across_once_instances(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="2000000",
+                pmic_mode=0o644,
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            baseline_path = default_baseline_path(state_path)
+            ctrl_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+
+            # Instance 1 at 85% -> persists baseline and pauses charging ("0")
+            guard1 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res1 = guard1.run(once=True)
+            self.assertEqual(res1["status"], STATUS_OK)
+            self.assertEqual(res1["final_mode"], "paused")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertTrue(os.path.isfile(baseline_path))
+            saved = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+            self.assertEqual(saved["key"], "battery/constant_charge_current_max")
+            self.assertEqual(saved["path"], str(ctrl_file))
+            self.assertEqual(saved["baseline_value"], "2000000")
+
+            # Instance 2 at 60% (hysteresis mid-band) -> stays paused and keeps baseline
+            os.chmod(cap_file, 0o644)
+            cap_file.write_text("60\n", encoding="utf-8")
+            os.chmod(cap_file, 0o444)
+            guard2 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res2 = guard2.run(once=True)
+            self.assertEqual(res2["status"], STATUS_OK)
+            self.assertEqual(res2["final_mode"], "paused")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+            self.assertTrue(os.path.isfile(baseline_path))
+
+            # Instance 3 at 35% -> restores saved positive limit and removes baseline file
+            os.chmod(cap_file, 0o644)
+            cap_file.write_text("35\n", encoding="utf-8")
+            os.chmod(cap_file, 0o444)
+            guard3 = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res3 = guard3.run(once=True)
+            self.assertEqual(res3["status"], STATUS_OK)
+            self.assertEqual(res3["final_mode"], "charging")
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "2000000")
+            self.assertFalse(os.path.exists(baseline_path))
+
+    def test_constant_charge_current_max_zero_missing_or_corrupt_baseline_standby(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="0",
+                pmic_mode=0o644,
+                capacity="35",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            baseline_path = os.path.join(tmp, "custom.baseline.json")
+            ctrl_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+
+            # 1. Missing baseline file -> STANDBY_NO_WRITABLE_PMIC
+            guard_missing = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                baseline_path=baseline_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res_missing = guard_missing.run(once=True)
+            self.assertEqual(res_missing["status"], STATUS_STANDBY)
+            self.assertEqual(res_missing["reason"], STANDBY_NO_WRITABLE_PMIC)
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+            # 2. Corrupt JSON baseline -> STANDBY_NO_WRITABLE_PMIC
+            Path(baseline_path).write_text("{not valid json", encoding="utf-8")
+            res_corrupt = guard_missing.run(once=True)
+            self.assertEqual(res_corrupt["status"], STATUS_STANDBY)
+            self.assertEqual(res_corrupt["reason"], STANDBY_NO_WRITABLE_PMIC)
+
+            # 3. Mismatched path in baseline -> STANDBY_NO_WRITABLE_PMIC
+            Path(baseline_path).write_text(
+                json.dumps(
+                    {
+                        "key": "battery/constant_charge_current_max",
+                        "path": "/some/other/path/constant_charge_current_max",
+                        "baseline_value": "2000000",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_mismatch = guard_missing.run(once=True)
+            self.assertEqual(res_mismatch["status"], STATUS_STANDBY)
+            self.assertEqual(res_mismatch["reason"], STANDBY_NO_WRITABLE_PMIC)
+
+            # 4. Non-positive baseline value -> STANDBY_NO_WRITABLE_PMIC
+            Path(baseline_path).write_text(
+                json.dumps(
+                    {
+                        "key": "battery/constant_charge_current_max",
+                        "path": str(ctrl_file),
+                        "baseline_value": "0",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res_zero = guard_missing.run(once=True)
+            self.assertEqual(res_zero["status"], STATUS_STANDBY)
+            self.assertEqual(res_zero["reason"], STANDBY_NO_WRITABLE_PMIC)
+
+    def test_constant_charge_current_max_baseline_write_failure_aborts_before_pause(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="constant_charge_current_max",
+                pmic_supply="battery",
+                pmic_value="2000000",
+                pmic_mode=0o644,
+                capacity="85",
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            ctrl_file = (
+                sys_root / "class/power_supply/battery/constant_charge_current_max"
+            )
+            # Parent path is a regular file so atomic_write_json raises OSError
+            blocker_file = Path(tmp) / "not_a_dir"
+            blocker_file.write_text("blocker", encoding="utf-8")
+            unwritable_baseline = str(blocker_file / "baseline.json")
+
+            write_calls = []
+
+            def tracking_write(path: str, value: str):
+                write_calls.append((path, value))
+                Path(path).write_text(value, encoding="utf-8")
+                return True, None
+
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                baseline_path=unwritable_baseline,
+                env={ENV_OPT_IN: "1"},
+                write_fn=tracking_write,
+                install_signals=False,
+            )
+            res = guard.run(once=True)
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(write_calls, [])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "2000000")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
 
 
 if __name__ == "__main__":
