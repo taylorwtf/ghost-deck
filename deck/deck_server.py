@@ -2897,15 +2897,22 @@ class H(BaseHTTPRequestHandler):
                 r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
+            cutoff_7d = time.time() - 7 * 86400
+            days = set()
+            with contextlib.closing(
+                c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC", (key,))
+            ) as cur:
+                for ts, v in cur:
+                    if len(out["hist"]) < 720:
+                        out["hist"].append([round(ts), v])
+                    if ts > cutoff_7d:
+                        days.add(time.strftime("%Y%m%d", time.localtime(ts)))
+                    elif len(out["hist"]) >= 720:
+                        break
             out["hist"].reverse()
             n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone(): out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
             out["active_days_7d"] = len(days)
         self._send(200, json.dumps(out))
 
@@ -2921,9 +2928,14 @@ class H(BaseHTTPRequestHandler):
         with contextlib.closing(s2_db()) as c:
             keys = [r[0] for r in c.execute(
                 "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-            for k in keys:
-                out[k] = [[round(ts), v] for ts, v in c.execute(
-                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
+            if keys:
+                out = {k: [] for k in keys}
+                placeholders = ",".join("?" for _ in keys)
+                for k, ts, v in c.execute(
+                    f"SELECT key,ts,v FROM rssi_hist WHERE key IN ({placeholders}) AND ts>=? ORDER BY key, ts",
+                    (*keys, t0),
+                ):
+                    out[k].append([round(ts), v])
         self._send(200, json.dumps(out))
 
     def meta_api(self):

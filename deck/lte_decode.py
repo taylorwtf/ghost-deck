@@ -299,6 +299,11 @@ _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
     "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
     "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts_path ON ring_manifest(ts, path)",
+    "CREATE INDEX IF NOT EXISTS idx_sib1_ts ON sib1(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_phy_ts ON phy(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_mib_ts ON mib(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_paging_ts ON paging(ts)",
 )
 
 def _open_rfdb():

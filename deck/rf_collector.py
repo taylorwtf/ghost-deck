@@ -59,7 +59,13 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events(kind, ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
+    CREATE INDEX IF NOT EXISTS idx_wifi_mhz ON wifi(mhz);
+    CREATE INDEX IF NOT EXISTS idx_watch_key ON watch(key);
+    CREATE INDEX IF NOT EXISTS idx_notes_key ON notes(key);
+    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
     """)
     c.commit()
     return c
