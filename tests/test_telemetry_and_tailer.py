@@ -583,6 +583,107 @@ class TestTelemetryAndTailer(unittest.TestCase):
         med_ms = statistics.median(totals_ms)
         self.assertLess(med_ms, 5.0, f"Combined steady-state median latency {med_ms:.3f} ms >= 5.0 ms")
 
+    def test_unified_rf_watchdog_and_ptt_alerts_count_export_and_rotation(self):
+        import rf_watchdog
+        import talk_ptt
+        from state_io import RotatingJsonlWriter
+
+        wd_db = os.path.join(self.tmpdir, "wd_rf.db")
+        conn = sqlite3.connect(wd_db)
+        conn.execute(
+            "CREATE TABLE wifi (bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz INT, rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+        )
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        now_ts = time.time()
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                ("aa:77:00:00:00:01", "UnifiedNet", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
+                ("aa:77:00:00:00:02", "UnifiedNet", 6, 2437, -47, "WPA2", "V", now_ts, now_ts),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        wd_state = os.path.join(self.tmpdir, "wd_deck_state.json")
+        with open(wd_state, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        orig_wd = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+            "_hb": rf_watchdog._hb,
+        }
+        orig_alert_t = dict(rf_watchdog.ALERT_T)
+        try:
+            rf_watchdog.DB = wd_db
+            rf_watchdog.STATE = wd_state
+            rf_watchdog.BASE = os.path.join(self.tmpdir, "wd_base.json")
+            rf_watchdog.OUT = os.path.join(self.tmpdir, "wd_out.json")
+            rf_watchdog.ALERTS_JSONL = self.alerts_path
+            rf_watchdog.WD_RESET = os.path.join(self.tmpdir, "wd_reset")
+            rf_watchdog.LTE_STATE = os.path.join(self.tmpdir, "wd_lte.json")
+            rf_watchdog.MIB_OBS = os.path.join(self.tmpdir, "wd_mib.json")
+            rf_watchdog.PAGING_OBS = os.path.join(self.tmpdir, "wd_paging.json")
+            rf_watchdog.ha_push = lambda *args, **kwargs: None
+            rf_watchdog._hb = 0
+            rf_watchdog.ALERT_T.clear()
+
+            # 1. RF watchdog emits 2 NEW_BSSID + 1 EVIL_TWIN into shared alerts.jsonl.
+            rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+            # 2. PTT daemon appends a push-to-talk release into the same alerts.jsonl.
+            ok = talk_ptt.append_alerts_jsonl(
+                {"ts": now_ts, "type": "talk", "detail": "ptt release (ts-up) dur=1.2 wav=/data/local/talk/talk_1.wav bytes=3200"},
+                path=self.alerts_path,
+            )
+            self.assertTrue(ok)
+
+            # 3. Verify combined counts in alerts_count() and field_prov().
+            self.assertEqual(deck_server.alerts_count(), 4)
+            self.assertEqual(deck_server.field_prov()["alerts_n"], 4)
+
+            # 4. Pair EVIL_TWIN alert with its ts|rule ack in acks.json and verify export + sha256.
+            exp_pre = deck_server.alerts_export()
+            evil = next(a for a in exp_pre["alerts"] if a.get("rule") == "EVIL_TWIN")
+            ptt = next(a for a in exp_pre["alerts"] if a.get("type") == "talk")
+            self.assertEqual(evil["source"], "rf_watchdog")
+            self.assertEqual(evil["ack_id"], f"{evil['ts']}|EVIL_TWIN")
+            self.assertEqual(ptt["source"], "talk_ptt")
+            self.assertEqual(ptt["sev"], "INFO")
+
+            with open(self.acks_path, "w", encoding="utf-8") as f:
+                json.dump({evil["ack_id"]: "ACK"}, f)
+
+            exp = deck_server.alerts_export()
+            self.assertEqual(exp, _fresh_alerts_export(self.alerts_path, self.acks_path))
+            self.assertEqual(exp["acks"][evil["ack_id"]], "ACK")
+            self.assertEqual(len(exp["alerts"]), 4)
+
+            # 5. Rotate alerts.jsonl via locked RotatingJsonlWriter and verify tailer resets cleanly.
+            rot = RotatingJsonlWriter(
+                self.alerts_path, max_bytes=200, backup_count=1, keep_open=False, file_lock=True
+            )
+            rot.write_record({"source": "rf_watchdog", "ts": "2026-12-20T12:00:00+0000", "sev": "HIGH", "rule": "CELL_RECONFIG", "data": "post-rot", "detail": "post-rot", "ack_id": "2026-12-20T12:00:00+0000|CELL_RECONFIG"})
+            self.assertEqual(deck_server.alerts_count(), 1)
+            exp_rot = deck_server.alerts_export()
+            self.assertEqual(exp_rot, _fresh_alerts_export(self.alerts_path, self.acks_path))
+            self.assertEqual(exp_rot["alerts"][0]["rule"], "CELL_RECONFIG")
+        finally:
+            for k, v in orig_wd.items():
+                setattr(rf_watchdog, k, v)
+            rf_watchdog.ALERT_T.clear()
+            rf_watchdog.ALERT_T.update(orig_alert_t)
+
 
 if __name__ == "__main__":
     unittest.main()

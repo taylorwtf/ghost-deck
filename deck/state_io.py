@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Stdlib-only atomic JSON state I/O and bounded rotating JSONL logging."""
 
+import contextlib
+import errno
 import fcntl
 import json
 import os
 import threading
+import time
 
 
 def atomic_write_json(path, data, **dump_kwargs):
@@ -89,13 +92,25 @@ class RotatingJsonlWriter:
         max_total_bytes=None,
         keep_open=True,
         compact=False,
+        file_lock=False,
+        lock_path=None,
+        lock_timeout=None,
     ):
         if backup_count < 0:
             raise ValueError("backup_count must be non-negative")
+        if lock_timeout is not None and float(lock_timeout) < 0:
+            raise ValueError("lock_timeout must be non-negative")
         self.path = os.fspath(path)
         self.backup_count = int(backup_count)
         self.keep_open = bool(keep_open)
         self.compact = bool(compact)
+        self.file_lock = bool(file_lock) or (lock_path is not None)
+        self.lock_path = (
+            os.fspath(lock_path)
+            if lock_path is not None
+            else (os.path.abspath(self.path) + ".lock" if self.file_lock else None)
+        )
+        self.lock_timeout = None if lock_timeout is None else float(lock_timeout)
 
         if max_file_bytes is not None:
             seg = int(max_file_bytes)
@@ -136,7 +151,46 @@ class RotatingJsonlWriter:
         if parent:
             os.makedirs(parent, exist_ok=True)
 
+    @contextlib.contextmanager
+    def _file_lock_ctx(self):
+        if not self.file_lock or not self.lock_path:
+            yield
+            return
+        lk_parent = os.path.dirname(os.path.abspath(self.lock_path))
+        if lk_parent:
+            os.makedirs(lk_parent, exist_ok=True)
+        with open(self.lock_path, "a+", encoding="utf-8") as lock_fh:
+            fd = lock_fh.fileno()
+            if self.lock_timeout is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + self.lock_timeout
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                "Timed out acquiring lock %s" % self.lock_path
+                            ) from exc
+                        time.sleep(0.005)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
     def _ensure_open_unlocked(self):
+        if self._fh is not None and not self._fh.closed:
+            try:
+                fd_st = os.fstat(self._fh.fileno())
+                path_st = os.stat(self.path)
+                if (fd_st.st_dev, fd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                    self._close_unlocked()
+            except OSError:
+                self._close_unlocked()
         if self._fh is None or self._fh.closed:
             self._ensure_parent()
             self._fh = open(self.path, "a", encoding="utf-8")
@@ -213,25 +267,26 @@ class RotatingJsonlWriter:
             text = str(text)
         encoded_len = len(text.encode("utf-8"))
         with self._lock:
-            if self.keep_open:
-                self._ensure_open_unlocked()
-                cur_size = self._current_size_unlocked()
-                if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
-                    self._rotate_unlocked()
+            with self._file_lock_ctx():
+                if self.keep_open:
                     self._ensure_open_unlocked()
-                self._fh.write(text)
-                self._fh.flush()
-            else:
-                self._ensure_parent()
-                cur_size = self._current_size_unlocked()
-                if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
-                    self._rotate_unlocked()
-                with open(self.path, "a", encoding="utf-8") as fh:
-                    fh.write(text)
-                    fh.flush()
-            if self._total_bytes_unlocked() > self.max_total_bytes:
-                self._enforce_total_cap_unlocked()
-            return len(text)
+                    cur_size = self._current_size_unlocked()
+                    if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                        self._rotate_unlocked()
+                        self._ensure_open_unlocked()
+                    self._fh.write(text)
+                    self._fh.flush()
+                else:
+                    self._ensure_parent()
+                    cur_size = self._current_size_unlocked()
+                    if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                        self._rotate_unlocked()
+                    with open(self.path, "a", encoding="utf-8") as fh:
+                        fh.write(text)
+                        fh.flush()
+                if self._total_bytes_unlocked() > self.max_total_bytes:
+                    self._enforce_total_cap_unlocked()
+                return len(text)
 
     def write_record(self, rec):
         if self.compact:

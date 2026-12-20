@@ -25,6 +25,7 @@ TALK_LOG_MAX_BYTES = int(os.environ.get("TALK_LOG_MAX_BYTES", str(5 * 1024 * 102
 TALK_LOG_BACKUPS = int(os.environ.get("TALK_LOG_BACKUPS", "1"))
 ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
+ALERTS_LOCK_TIMEOUT = float(os.environ.get("ALERTS_LOCK_TIMEOUT", "2.0"))
 TALK_MAX_BYTES = int(os.environ.get("TALK_MAX_BYTES", str(50 * 1024 * 1024)))
 TALK_MAX_FILES = int(os.environ.get("TALK_MAX_FILES", "200"))
 GAP = 1.5          # seconds of silence that count as release (fp source)
@@ -111,14 +112,28 @@ def append_talk_jsonl(rec, path=None, max_bytes=None, backup_count=None):
     writer.write_record(rec)
 
 
-def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None):
-    writer = RotatingJsonlWriter(
-        path or ALERTS,
-        max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
-        backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
-        keep_open=False,
-    )
-    writer.write_record(rec)
+def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None, lock_timeout=None):
+    target = path or ALERTS
+    normalized = {k: v for k, v in rec.items() if not str(k).startswith("_")}
+    normalized.setdefault("source", "talk_ptt")
+    normalized.setdefault("sev", "INFO")
+    try:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
+            backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
+            keep_open=False,
+            file_lock=True,
+            lock_timeout=ALERTS_LOCK_TIMEOUT if lock_timeout is None else lock_timeout,
+        )
+        writer.write_record(normalized)
+        return True
+    except OSError as exc:
+        try:
+            sys.stderr.write(f"talk_ptt: alerts ledger write failed ({target}): {exc}\n")
+        except Exception:
+            pass
+        return False
 
 
 def prune_talk_wavs(talk_dir=None, max_bytes=None, max_files=None, active_path=None):
@@ -206,7 +221,7 @@ def stop_rec(now, why):
         append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
                            "dur": dur, "events": n_events, "wav": rec_path,
                            "wav_bytes": size, "why": why})
-        append_alerts_jsonl({"ts": now, "type": "talk",
+        append_alerts_jsonl({"source": "talk_ptt", "ts": now, "sev": "INFO", "type": "talk",
                              "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
                              % (why, dur, rec_path, size)})
         prune_talk_wavs(active_path=None)

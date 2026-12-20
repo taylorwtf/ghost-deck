@@ -40,6 +40,7 @@ class TestRfWatchdog(unittest.TestCase):
         self.state_path = os.path.join(self.tmpdir, "deck_state.json")
         self.base_path = os.path.join(self.tmpdir, "watchdog.json")
         self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
         self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
         self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
         self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
@@ -54,6 +55,8 @@ class TestRfWatchdog(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
+            "ALERTS_LOCK_TIMEOUT": rf_watchdog.ALERTS_LOCK_TIMEOUT,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
@@ -67,6 +70,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = self.alerts_path
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
@@ -382,6 +386,95 @@ class TestRfWatchdog(unittest.TestCase):
             self.assertIn(self.base_path, replaces)
             self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
 
+    def test_run_cycle_appends_normalized_alerts_once_to_ledger(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:55:00:00:00:01", "TwinNet", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
+            ("aa:55:00:00:00:02", "TwinNet", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+        ])
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        with open(self.alerts_path, "r", encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+
+        # Expect 2 NEW_BSSID + 1 EVIL_TWIN + 1 MIB_BASELINE
+        self.assertEqual(len(rows), len(alerts))
+        rules = [r["rule"] for r in rows]
+        self.assertIn("EVIL_TWIN", rules)
+        self.assertIn("NEW_BSSID", rules)
+        self.assertIn("MIB_BASELINE", rules)
+        for rec in rows:
+            self.assertEqual(rec["source"], "rf_watchdog")
+            self.assertIn("ts", rec)
+            self.assertIn("sev", rec)
+            self.assertIn("rule", rec)
+            self.assertIn("data", rec)
+            self.assertIn("detail", rec)
+            self.assertEqual(rec["ack_id"], f"{rec['ts']}|{rec['rule']}")
+            self.assertNotIn("_pushed", rec)
+
+        # Running another identical cycle must NOT duplicate ledger entries.
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        with open(self.alerts_path, "r", encoding="utf-8") as f:
+            rows_after = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows_after), len(rows))
+
+        # Triggering CELL_RECONFIG appends exactly one new line.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 100, "phich": 1, "part_earfcn": 1950}}, f)
+        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        with open(self.alerts_path, "r", encoding="utf-8") as f:
+            rows_reconfig = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows_reconfig), len(rows) + 1)
+        self.assertEqual(rows_reconfig[-1]["rule"], "CELL_RECONFIG")
+        self.assertEqual(rows_reconfig[-1]["sev"], "HIGH")
+        self.assertEqual(rows_reconfig[-1]["ack_id"], f"{rows_reconfig[-1]['ts']}|CELL_RECONFIG")
+
+    def test_alerts_persist_in_ledger_across_restart_and_past_50_window(self):
+        now_ts = time.time()
+        # Emit 60 NEW_CELL alerts so live watchdog_state.json truncates to 50.
+        cells = [{"pci": 100 + i, "tac": 200, "earfcn": 1950, "t": now_ts} for i in range(60)]
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": cells}, f)
+
+        base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            wd_state = json.load(f)
+        self.assertEqual(len(wd_state["alerts"]), 50)
+
+        # Simulate watchdog daemon restart (fresh empty alerts list) and emit 1 more alert.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}}, f)
+        base, alerts_after_restart, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertEqual(len(alerts_after_restart), 1)
+
+        with open(self.alerts_path, "r", encoding="utf-8") as f:
+            ledger_rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(ledger_rows), 61)
+        self.assertEqual(ledger_rows[0]["rule"], "NEW_CELL")
+        self.assertEqual(ledger_rows[-1]["rule"], "MIB_BASELINE")
+
+    def test_unavailable_ledger_path_does_not_block_or_crash_run_cycle(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:66:00:00:00:01", "FailPathNet", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        # Point ALERTS_JSONL under a regular file so parent creation raises OSError.
+        blocker = os.path.join(self.tmpdir, "not_a_dir")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("x")
+        rf_watchdog.ALERTS_JSONL = os.path.join(blocker, "alerts.jsonl")
+
+        base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(len(alerts), 1)
+        self.assertTrue(os.path.isfile(self.out_path))
+        self.assertTrue(os.path.isfile(self.base_path))
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -391,6 +484,7 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         self.state_path = os.path.join(self.tmpdir, "deck_state.json")
         self.base_path = os.path.join(self.tmpdir, "watchdog.json")
         self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
         self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
         self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
         self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
@@ -408,6 +502,7 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
@@ -426,6 +521,7 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = self.alerts_path
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path

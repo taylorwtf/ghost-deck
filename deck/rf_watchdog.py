@@ -3,12 +3,21 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import json, os, queue, sqlite3, threading, time, urllib.request
+import json, os, queue, sqlite3, sys, threading, time, urllib.request
+
+for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
+    if _p and _p not in sys.path:
+        sys.path.insert(0, _p)
+from state_io import RotatingJsonlWriter
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
+ALERTS_JSONL = "/data/local/alerts.jsonl"
+ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
+ALERTS_LOCK_TIMEOUT = float(os.environ.get("ALERTS_LOCK_TIMEOUT", "2.0"))
 WD_RESET = "/data/adb/edge-core/wd_reset"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
@@ -40,6 +49,64 @@ def fresh(rule, key, cool=900):
     return True
 
 def now(): return time.strftime("%FT%T%z")
+
+
+def format_ledger_alert(alert):
+    """Normalize an RF watchdog alert dict for /data/local/alerts.jsonl."""
+    ts_val = alert.get("ts")
+    if not ts_val:
+        ts_val = now()
+    rule = alert.get("rule") or ""
+    detail = alert.get("data")
+    if detail is None:
+        detail = alert.get("msg", "")
+    rec = {
+        "source": "rf_watchdog",
+        "ts": ts_val,
+        "sev": alert.get("sev", "INFO"),
+        "rule": rule,
+        "data": detail,
+        "detail": detail,
+        "ack_id": f"{ts_val}|{rule}",
+    }
+    if alert.get("key"):
+        rec["key"] = alert["key"]
+    return rec
+
+
+def append_alerts_jsonl(records, path=None, max_bytes=None, backup_count=None, lock_timeout=None):
+    """Append normalized alert record(s) to the shared rotating alerts ledger.
+
+    Best-effort: logs and returns False on OSError/TimeoutError so live RF
+    monitoring continues even if /data/local is temporarily unavailable.
+    """
+    if not records:
+        return True
+    items = [records] if isinstance(records, dict) else list(records)
+    if not items:
+        return True
+    target = ALERTS_JSONL if path is None else path
+    cap = ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes
+    backups = ALERTS_LOG_BACKUPS if backup_count is None else backup_count
+    timeout = ALERTS_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
+    try:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=cap,
+            backup_count=backups,
+            keep_open=False,
+            file_lock=True,
+            lock_timeout=timeout,
+        )
+        for rec in items:
+            writer.write_record(rec)
+        return True
+    except OSError as exc:
+        try:
+            sys.stderr.write(f"rf_watchdog: alerts ledger write failed ({target}): {exc}\n")
+        except Exception:
+            pass
+        return False
 
 def _read_ha_token():
     try:
@@ -362,11 +429,13 @@ def run_cycle(base, alerts, dirty=False):
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
+    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
     pending_pushes = []
+    new_ledger_alerts = []
     for a in alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
+            new_ledger_alerts.append(format_ledger_alert(a))
             pending_pushes.append((
                 "sensor.rfdeck_alert",
                 a.get("rule"),
@@ -390,6 +459,8 @@ def run_cycle(base, alerts, dirty=False):
         with open(tmp, "w") as f:
             json.dump(base, f)
         os.replace(tmp, BASE)
+    if new_ledger_alerts:
+        append_alerts_jsonl(new_ledger_alerts)
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
     return base, alerts, dirty
