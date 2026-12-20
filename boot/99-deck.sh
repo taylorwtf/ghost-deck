@@ -1084,7 +1084,7 @@ main_loop() {
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
-  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
+  run_bcb_hygiene_once >/dev/null </dev/null &
 
   # --- battery governor (graceful load shedding instead of brownout) ---
   if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
