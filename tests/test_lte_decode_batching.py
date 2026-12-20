@@ -51,7 +51,7 @@ def _fake_adec(cls_name, data, maxoff=3):
         return {
             "message": (
                 "c1",
-                ("paging", {"paging-RecordList": [{"ue": 1}, {"ue": 2}]}),
+                ("paging", {"pagingRecordList": [{"ue": 1}, {"ue": 2}]}),
             )
         }
     if cls_name == "BCCH_DL_SCH_Message" and data.startswith(b"SIB1"):

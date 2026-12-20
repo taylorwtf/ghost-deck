@@ -127,17 +127,14 @@ def mib_facts(val):
             "part_earfcn": str(pe_s)}
 
 def page_count(val):
-    try:
-        p = val["message"][1][1]
-    except Exception:
-        try:
-            p = val["message"]["c1"][1]
-        except Exception:
-            return 0
-    try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
-    except Exception:
+    if not isinstance(val, dict):
         return 0
+    c1 = _choice_get(val.get("message"), "c1")
+    p = _choice_get(c1, "paging")
+    if not isinstance(p, dict):
+        return 0
+    recs = p.get("pagingRecordList")
+    return len(recs) if isinstance(recs, list) else 0
 
 def parse_ext(payload):
     if len(payload) < 6:

@@ -571,9 +571,10 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         def dec_pcch(obj, raw):
             if raw.startswith(b"PCCH"):
                 obj._val = {
-                    "message": {
-                        "c1": ("paging", {"paging-RecordList": [{"ue": 1}]})
-                    }
+                    "message": (
+                        "c1",
+                        ("paging", {"pagingRecordList": [{"ue": 1}]}),
+                    )
                 }
             else:
                 raise ValueError("not pcch")
@@ -644,6 +645,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         self.assertEqual(by_pci[104]["ch"], "CCCH")
         self.assertEqual(by_pci[105]["ch"], "DL_DCCH")
         self.assertEqual(by_pci[103]["cell_id"], 4242)
+        self.assertEqual(by_pci[102]["paging_recs"], 1)
 
         with open(self.lte_state) as fh:
             state = json.load(fh)
@@ -999,6 +1001,89 @@ class TestQcTimestampAndChoiceDecoding(unittest.TestCase):
         self.assertEqual(lte_decode.dl_sch_facts(b"SI_RAW"), {"si_types": ["sib2", "sib3"]})
         self.assertIsNone(lte_decode.dl_sch_facts(b"GARBAGE"))
         self.assertIsNone(lte_decode.sib1_facts({"message": ("messageClassExtension", {})}))
+
+    def test_page_count_unwraps_pcch_choice_tuples_and_reads_paging_record_list(self):
+        # Shared alias between lte_decode and ld_test
+        self.assertIs(ld_test.page_count, lte_decode.page_count)
+
+        # Standard PCCH_Message with pagingRecordList and sibling nonCriticalExtension
+        paging_with_ext = {
+            "message": (
+                "c1",
+                (
+                    "paging",
+                    {
+                        "pagingRecordList": [
+                            {"ue-Identity": ("s-TMSI", {"mmec": (1, 8), "m-TMSI": (2, 32)}), "cn-Domain": "ps"},
+                            {"ue-Identity": ("s-TMSI", {"mmec": (3, 8), "m-TMSI": (4, 32)}), "cn-Domain": "cs"},
+                        ],
+                        "nonCriticalExtension": {
+                            "lateNonCriticalExtension": b"\x00",
+                            "pagingRecordList": [{"ue": 99}],
+                        },
+                    },
+                ),
+            )
+        }
+        self.assertEqual(lte_decode.page_count(paging_with_ext), 2)
+
+        # Empty or absent pagingRecordList (e.g. systemInfoModification / etws-Indication)
+        self.assertEqual(
+            lte_decode.page_count({"message": ("c1", ("paging", {"pagingRecordList": []}))}),
+            0,
+        )
+        self.assertEqual(
+            lte_decode.page_count({
+                "message": (
+                    "c1",
+                    (
+                        "paging",
+                        {
+                            "systemInfoModification": "true",
+                            "nonCriticalExtension": {"lateNonCriticalExtension": b"\x01"},
+                        },
+                    ),
+                )
+            }),
+            0,
+        )
+        # Hyphenated legacy key must not be matched
+        self.assertEqual(
+            lte_decode.page_count({
+                "message": ("c1", ("paging", {"paging-RecordList": [{"ue": 1}]}))
+            }),
+            0,
+        )
+
+        # messageClassExtension and unknown c1 choice
+        self.assertEqual(
+            lte_decode.page_count({"message": ("messageClassExtension", {})}),
+            0,
+        )
+        self.assertEqual(
+            lte_decode.page_count({
+                "message": ("c1", ("otherChoice", {"pagingRecordList": [{"ue": 1}]}))
+            }),
+            0,
+        )
+
+        # Malformed inputs and non-list pagingRecordList
+        for bad in (
+            None,
+            [],
+            "pcch",
+            {},
+            {"message": None},
+            {"message": ("c1",)},
+            {"message": ("c1", "not-a-tuple")},
+            {"message": ("c1", ("paging", None))},
+            {"message": ("c1", ("paging", []))},
+            {"message": ("c1", ("paging", {"pagingRecordList": None}))},
+            {"message": ("c1", ("paging", {"pagingRecordList": "not-a-list"}))},
+            {"message": ("c1", ("paging", {"pagingRecordList": {"ue": 1}}))},
+            {"message": ("c1", ("paging", {"pagingRecordList": 3}))},
+        ):
+            self.assertEqual(lte_decode.page_count(bad), 0)
 
     def test_decode_sib_removed_from_lte_decode_and_ld_test(self):
         self.assertFalse(hasattr(lte_decode, "decode_sib"))
