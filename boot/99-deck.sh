@@ -204,6 +204,34 @@ get_size() {
   printf '%s\n' "$_out"
 }
 
+_rotate_log_locked() {
+  _rl_log="$1"
+  _rl_max_bytes="$2"
+  _rl_max_backups="$3"
+
+  [ ! -L "$_rl_log" ] && [ -f "$_rl_log" ] || return 0
+  _rl_size=$(get_size "$_rl_log") || return 0
+  if [ "$_rl_size" -lt "$_rl_max_bytes" ]; then
+    return 0
+  fi
+
+  if [ "$_rl_max_backups" -gt 0 ]; then
+    rm -f "${_rl_log}.${_rl_max_backups}" 2>/dev/null
+    _rl_i=$((_rl_max_backups - 1))
+    while [ "$_rl_i" -ge 1 ]; do
+      _rl_next=$((_rl_i + 1))
+      if [ -f "${_rl_log}.${_rl_i}" ] && [ ! -L "${_rl_log}.${_rl_i}" ]; then
+        mv -f "${_rl_log}.${_rl_i}" "${_rl_log}.${_rl_next}" 2>/dev/null || true
+      fi
+      _rl_i=$((_rl_i - 1))
+    done
+    rm -f "${_rl_log}.1" 2>/dev/null
+    cp "${_rl_log}" "${_rl_log}.1" 2>/dev/null && chmod 600 "${_rl_log}.1" 2>/dev/null || true
+  fi
+  : > "${_rl_log}" 2>/dev/null || true
+  return 0
+}
+
 rotate_log() {
   _log="$1"
   _max_bytes="${2:-$LOG_MAX_BYTES}"
@@ -224,20 +252,68 @@ rotate_log() {
     return 0
   fi
 
-  if [ "$_max_backups" -gt 0 ]; then
-    rm -f "${_log}.${_max_backups}" 2>/dev/null
-    _i=$((_max_backups - 1))
-    while [ "$_i" -ge 1 ]; do
-      _next=$((_i + 1))
-      if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-        mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
-      fi
-      _i=$((_i - 1))
-    done
-    rm -f "${_log}.1" 2>/dev/null
-    cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+  if command -v flock >/dev/null 2>&1; then
+    _lock="${_log}.lock"
+    [ ! -L "$_lock" ] || return 0
+    if [ -e "$_lock" ] && [ ! -f "$_lock" ]; then
+      return 0
+    fi
+    (
+      umask 077
+      [ ! -L "$_lock" ] || exit 0
+      exec 9>>"$_lock" 2>/dev/null || exit 0
+      chmod 600 "$_lock" 2>/dev/null || true
+      flock -n 9 2>/dev/null || exit 0
+      _rotate_log_locked "$_log" "$_max_bytes" "$_max_backups"
+    ) || true
+    return 0
   fi
-  : > "${_log}" 2>/dev/null || true
+
+  _lockdir="${_log}.lock.d"
+  _stale_sec="${LOG_LOCK_STALE_SEC:-60}"
+  case "$_stale_sec" in
+    ''|*[!0-9]*) _stale_sec=60 ;;
+  esac
+  [ ! -L "$_lockdir" ] || return 0
+  if [ -e "$_lockdir" ] && [ ! -d "$_lockdir" ]; then
+    return 0
+  fi
+  (
+    umask 077
+    if ! mkdir "$_lockdir" 2>/dev/null; then
+      [ ! -L "$_lockdir" ] && [ -d "$_lockdir" ] || exit 0
+      _stale=0
+      if [ -f "${_lockdir}/pid" ] && [ ! -L "${_lockdir}/pid" ]; then
+        _holder_pid=$(cat "${_lockdir}/pid" 2>/dev/null | tr -d '[:space:]')
+        case "$_holder_pid" in
+          ''|*[!0-9]*) ;;
+          *)
+            if ! kill -0 "$_holder_pid" 2>/dev/null && [ ! -d "/proc/$_holder_pid" ]; then
+              _stale=1
+            fi
+            ;;
+        esac
+      fi
+      if [ "$_stale" -eq 0 ]; then
+        _lock_mtime=$(stat -c '%Y' "$_lockdir" 2>/dev/null) || _lock_mtime=$(stat -f '%m' "$_lockdir" 2>/dev/null) || _lock_mtime=""
+        _now=$(date +%s 2>/dev/null) || _now=""
+        case "$_lock_mtime:$_now" in
+          [0-9]*:[0-9]*)
+            if [ $((_now - _lock_mtime)) -ge "$_stale_sec" ]; then
+              _stale=1
+            fi
+            ;;
+        esac
+      fi
+      [ "$_stale" -eq 1 ] || exit 0
+      rm -f "${_lockdir}/pid" 2>/dev/null || true
+      rmdir "$_lockdir" 2>/dev/null || true
+      mkdir "$_lockdir" 2>/dev/null || exit 0
+    fi
+    trap 'rm -f "${_lockdir}/pid" 2>/dev/null; rmdir "$_lockdir" 2>/dev/null || true' EXIT INT TERM
+    printf '%s\n' "$$" > "${_lockdir}/pid" 2>/dev/null || true
+    _rotate_log_locked "$_log" "$_max_bytes" "$_max_backups"
+  ) || true
   return 0
 }
 

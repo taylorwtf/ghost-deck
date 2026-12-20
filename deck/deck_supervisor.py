@@ -4,7 +4,7 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, socket, stat, struct, subprocess, sys, time
+import errno, fcntl, json, math, os, shutil, socket, stat, struct, subprocess, sys, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
@@ -219,7 +219,12 @@ def _open_log_append(path):
 
 
 def rotate_log(log_path=None, max_bytes=None, max_backups=None):
-    """Copy-truncate rotation so open daemon append FDs keep writing to the same inode."""
+    """Copy-truncate rotation serialized with a non-blocking cross-process flock.
+
+    Preserves the deck.log inode so open daemon append FDs keep writing to it.
+    Returns True if rotation occurred, False if skipped (below limit, locked,
+    symlinked, or already rotated by another process).
+    """
     path = log_path or LOG
     limit = LOG_MAX_BYTES if max_bytes is None else max_bytes
     backups = LOG_MAX_BACKUPS if max_backups is None else max_backups
@@ -235,28 +240,92 @@ def rotate_log(log_path=None, max_bytes=None, max_backups=None):
     if size < limit:
         return False
 
-    if backups > 0:
-        oldest = "%s.%d" % (path, backups)
-        if os.path.lexists(oldest):
-            os.unlink(oldest)
-        for i in range(backups - 1, 0, -1):
-            src = "%s.%d" % (path, i)
-            dst = "%s.%d" % (path, i + 1)
-            if os.path.isfile(src) and not os.path.islink(src):
-                if os.path.lexists(dst):
-                    os.unlink(dst)
-                os.replace(src, dst)
-        first = "%s.1" % path
-        if os.path.lexists(first):
-            os.unlink(first)
-        shutil.copyfile(path, first)
+    lock_path = "%s.lock" % path
+    if os.path.islink(lock_path):
+        return False
+
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, lock_flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return False
+        raise
+
+    try:
         try:
-            os.chmod(first, 0o600)
+            lock_st = os.fstat(lock_fd)
+        except OSError:
+            return False
+        if not stat.S_ISREG(lock_st.st_mode):
+            return False
+        try:
+            os.fchmod(lock_fd, 0o600)
         except OSError:
             pass
 
-    os.truncate(path, 0)
-    return True
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return False
+            raise
+
+        # Re-check target file and size after acquiring the lock in case a
+        # sibling process already rotated and truncated deck.log.
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return False
+        if size < limit:
+            return False
+
+        if backups > 0:
+            oldest = "%s.%d" % (path, backups)
+            try:
+                os.unlink(oldest)
+            except FileNotFoundError:
+                pass
+            for i in range(backups - 1, 0, -1):
+                src = "%s.%d" % (path, i)
+                dst = "%s.%d" % (path, i + 1)
+                if os.path.isfile(src) and not os.path.islink(src):
+                    try:
+                        os.unlink(dst)
+                    except FileNotFoundError:
+                        pass
+                    try:
+                        os.replace(src, dst)
+                    except FileNotFoundError:
+                        pass
+            first = "%s.1" % path
+            try:
+                os.unlink(first)
+            except FileNotFoundError:
+                pass
+            dst_flags = (
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            )
+            dst_fd = os.open(first, dst_flags, 0o600)
+            try:
+                try:
+                    os.fchmod(dst_fd, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(dst_fd, "wb") as dst_fh:
+                    dst_fd = -1
+                    with open(path, "rb") as src_fh:
+                        shutil.copyfileobj(src_fh, dst_fh)
+            finally:
+                if dst_fd >= 0:
+                    os.close(dst_fd)
+
+        os.truncate(path, 0)
+        return True
+    finally:
+        os.close(lock_fd)
 
 
 def kmsg_fallback(msg, kmsg_path=None):
@@ -291,7 +360,13 @@ def write_log(
     line = msg if msg.endswith("\n") else msg + "\n"
     try:
         path = ensure_log_dir(log_path, expected_uid=expected_uid)
-        rotate_log(path, max_bytes=max_bytes, max_backups=max_backups)
+        try:
+            rotate_log(path, max_bytes=max_bytes, max_backups=max_backups)
+        except OSError as exc:
+            kmsg_fallback(
+                "[SUP] log rotation failed for %s: %s" % (path, exc),
+                kmsg_path=kmsg_path,
+            )
         with _open_log_append(path) as lf:
             lf.write(line)
             lf.flush()
@@ -315,7 +390,20 @@ def open_daemon_log(
     """Open the unified log file for a spawned daemon, or fall back gracefully."""
     try:
         path = ensure_log_dir(log_path, expected_uid=expected_uid)
+    except OSError as exc:
+        kmsg_fallback(
+            "[SUP] failed to open log %s: %s" % (log_path or LOG, exc),
+            kmsg_path=kmsg_path,
+        )
+        return None
+    try:
         rotate_log(path, max_bytes=max_bytes, max_backups=max_backups)
+    except OSError as exc:
+        kmsg_fallback(
+            "[SUP] log rotation failed for %s: %s" % (path, exc),
+            kmsg_path=kmsg_path,
+        )
+    try:
         return _open_log_append(path)
     except OSError as exc:
         kmsg_fallback(
