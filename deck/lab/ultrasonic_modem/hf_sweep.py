@@ -1,0 +1,971 @@
+#!/usr/bin/python3
+"""Stage 1: On-device 16-22 kHz stepped-tone HF sweep and ALSA duplex characterization.
+
+Probes speaker-to-mic transfer response from 16 kHz to 22 kHz in 500 Hz increments at
+48 kHz and 96 kHz sample rates, measuring per-frequency SNR, noise floor, and harmonic
+distortion using the radix-2 FFT and WAV helpers in ``deck/lab/acoustic_probe.py``.
+Explicitly tests sequential half-duplex versus concurrent ``tinyplay`` and ``tinycap``
+execution under ``LabInstanceLock`` and non-blocking ``/root/deck/alsa_pcm0c8.lock``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+try:
+    from deck.lab import acoustic_probe
+    from deck.lab.runtime import (
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+    from deck.lab.ultrasonic_modem import (
+        ALSA_LOCK,
+        DEFAULT_EVENTS_JSONL_PATH,
+        DEFAULT_LOCK_FILE,
+        DEFAULT_STORAGE_CAP_BYTES,
+        DEFAULT_SWEEP_REPORT_PATH,
+        DEFAULT_WINDOW_S,
+        ENV_OPT_IN,
+        MAX_WINDOW_S,
+        MIN_WINDOW_S,
+        MODULE_NAME,
+        STANDBY,
+        STANDBY_ALSA_BUSY,
+        STANDBY_HF_UNUSABLE,
+        STANDBY_NO_BINARY,
+        STANDBY_OPT_IN_REQUIRED,
+        STANDBY_UNSUPPORTED_RATE,
+        TINYCAP,
+        TINYPLAY,
+        UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        is_opt_in_enabled,
+        standby_report,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    _lab_dir = os.path.dirname(_pkg_dir)
+    _repo_root = os.path.dirname(os.path.dirname(_lab_dir))
+    for _p in (_repo_root, _lab_dir):
+        if _p not in sys.path:
+            sys.path.append(_p)
+    from deck.lab import acoustic_probe  # type: ignore
+    from deck.lab.runtime import (  # type: ignore
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+    )
+    from deck.lab.ultrasonic_modem import (  # type: ignore
+        ALSA_LOCK,
+        DEFAULT_EVENTS_JSONL_PATH,
+        DEFAULT_LOCK_FILE,
+        DEFAULT_STORAGE_CAP_BYTES,
+        DEFAULT_SWEEP_REPORT_PATH,
+        DEFAULT_WINDOW_S,
+        ENV_OPT_IN,
+        MAX_WINDOW_S,
+        MIN_WINDOW_S,
+        MODULE_NAME,
+        STANDBY,
+        STANDBY_ALSA_BUSY,
+        STANDBY_HF_UNUSABLE,
+        STANDBY_NO_BINARY,
+        STANDBY_OPT_IN_REQUIRED,
+        STANDBY_UNSUPPORTED_RATE,
+        TINYCAP,
+        TINYPLAY,
+        UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        is_opt_in_enabled,
+        standby_report,
+    )
+
+SWEEP_START_HZ = 16000.0
+SWEEP_END_HZ = 22000.0
+SWEEP_STEP_HZ = 500.0
+DEFAULT_SWEEP_FREQS_HZ: Tuple[float, ...] = tuple(
+    float(f) for f in range(int(SWEEP_START_HZ), int(SWEEP_END_HZ) + 1, int(SWEEP_STEP_HZ))
+)
+DEFAULT_SWEEP_RATES: Tuple[int, ...] = (48000, 96000)
+
+MODEM_PASSBAND_MIN_HZ = 18500.0
+MODEM_PASSBAND_MAX_HZ = 21500.0
+MIN_USABLE_SNR_DB = 10.0
+MIN_CARRIER_SPACING_HZ = 500.0
+DEFAULT_TONE_AMPLITUDE = 0.4
+
+
+def _fold_frequency(freq_hz: float, sample_rate: float) -> Tuple[float, bool]:
+    """Return (observed_freq_hz, is_aliased) folded into [0, sample_rate/2]."""
+    nyquist = sample_rate / 2.0
+    if freq_hz <= nyquist:
+        return freq_hz, False
+    rem = freq_hz % sample_rate
+    if rem > nyquist:
+        return sample_rate - rem, True
+    return rem, True
+
+
+def _peak_bin_power(
+    freqs: Sequence[float],
+    psd: Sequence[float],
+    target_hz: float,
+    half_bw_hz: float,
+) -> Tuple[float, float]:
+    """Return (peak_hz, peak_power) within target_hz +/- half_bw_hz."""
+    candidates = [i for i, f in enumerate(freqs) if abs(f - target_hz) <= half_bw_hz]
+    if not candidates:
+        nearest = min(range(len(freqs)), key=lambda i: abs(freqs[i] - target_hz))
+        candidates = [nearest]
+    best = max(candidates, key=lambda i: psd[i])
+    return freqs[best], psd[best]
+
+
+def analyze_tone_response(
+    samples: Sequence[float],
+    sample_rate: int,
+    tone_hz: float,
+    *,
+    noise_inner_hz: float = 200.0,
+    noise_outer_hz: float = 1000.0,
+) -> Optional[Dict[str, Any]]:
+    """Measure tone SNR, noise floor, and 2nd/3rd harmonic distortion using radix-2 FFT.
+
+    Reuses ``acoustic_probe.compute_psd`` and ``acoustic_probe._median``.
+    Returns None if sample_rate Nyquist or sample length is insufficient.
+    """
+    nyquist = sample_rate / 2.0
+    if tone_hz <= 0.0 or tone_hz >= nyquist - 25.0:
+        return None
+
+    freqs, psd, n_fft, n_avg = acoustic_probe.compute_psd(list(samples), sample_rate)
+    if not freqs:
+        return None
+
+    df = float(sample_rate) / float(n_fft)
+    half_bw = max(20.0, df * 2.0)
+
+    peak_hz, fund_power = _peak_bin_power(freqs, psd, tone_hz, half_bw)
+
+    noise_lo_1 = max(df, tone_hz - noise_outer_hz)
+    noise_hi_1 = max(df, tone_hz - noise_inner_hz)
+    noise_lo_2 = tone_hz + noise_inner_hz
+    noise_hi_2 = min(nyquist - df, tone_hz + noise_outer_hz)
+
+    noise_powers = [
+        psd[i]
+        for i, f in enumerate(freqs)
+        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
+    ]
+    eps = 1e-20
+    noise_floor_power = max(acoustic_probe._median(noise_powers), eps)
+    noise_floor_db = 10.0 * math.log10(noise_floor_power)
+    snr_db = 10.0 * math.log10(max(fund_power, eps) / noise_floor_power)
+
+    harmonics: List[Dict[str, Any]] = []
+    harmonic_power_sum = 0.0
+    for order in (2, 3):
+        raw_h_hz = tone_hz * order
+        obs_hz, aliased = _fold_frequency(raw_h_hz, float(sample_rate))
+        if abs(obs_hz - tone_hz) <= half_bw * 1.5 or obs_hz <= df:
+            continue
+        h_peak_hz, h_power = _peak_bin_power(freqs, psd, obs_hz, half_bw)
+        excess_power = max(0.0, h_power - noise_floor_power)
+        harmonic_power_sum += excess_power
+        h_rel_db = 10.0 * math.log10(max(h_power, eps) / max(fund_power, eps))
+        harmonics.append(
+            {
+                "order": order,
+                "nominal_hz": round(raw_h_hz, 2),
+                "observed_hz": round(h_peak_hz, 2),
+                "aliased": aliased,
+                "power": h_power,
+                "relative_db": round(h_rel_db, 2),
+            }
+        )
+
+    thd_ratio = math.sqrt(harmonic_power_sum / max(fund_power, eps))
+    thd_db = 20.0 * math.log10(max(thd_ratio, 1e-10))
+
+    return {
+        "tone_hz": float(tone_hz),
+        "sample_rate_hz": int(sample_rate),
+        "fft_size": n_fft,
+        "frames_averaged": n_avg,
+        "bin_width_hz": round(df, 3),
+        "peak_hz": round(peak_hz, 2),
+        "fundamental_power": fund_power,
+        "noise_floor_power": noise_floor_power,
+        "noise_floor_db": round(noise_floor_db, 2),
+        "snr_db": round(snr_db, 2),
+        "thd_ratio": round(thd_ratio, 6),
+        "thd_db": round(thd_db, 2),
+        "harmonics": harmonics,
+    }
+
+
+def select_passband_carriers(
+    bin_results: Sequence[Dict[str, Any]],
+    *,
+    min_hz: float = MODEM_PASSBAND_MIN_HZ,
+    max_hz: float = MODEM_PASSBAND_MAX_HZ,
+    min_snr_db: float = MIN_USABLE_SNR_DB,
+    min_spacing_hz: float = MIN_CARRIER_SPACING_HZ,
+) -> Dict[str, Any]:
+    """Select highest-SNR usable carriers in [min_hz, max_hz] for BFSK and 4-FSK.
+
+    Prefers non-overlapping carriers spaced by at least ``min_spacing_hz`` that meet
+    ``min_snr_db``. Returns structured passband recommendation and usability flag.
+    """
+    candidates: List[Tuple[float, float]] = []
+    for entry in bin_results:
+        if entry.get("status") != "OK":
+            continue
+        metrics = entry.get("metrics") or {}
+        snr = metrics.get("snr_db")
+        freq = entry.get("tone_hz")
+        if freq is None or snr is None:
+            continue
+        f_val = float(freq)
+        if min_hz <= f_val <= max_hz and float(snr) >= min_snr_db:
+            candidates.append((f_val, float(snr)))
+
+    # Deduplicate by frequency, keeping best measured SNR across rates
+    best_by_freq: Dict[float, float] = {}
+    for f_val, snr in candidates:
+        if f_val not in best_by_freq or snr > best_by_freq[f_val]:
+            best_by_freq[f_val] = snr
+
+    ranked = sorted(best_by_freq.items(), key=lambda kv: (-kv[1], kv[0]))
+
+    def _pick_spaced(count: int, spacing: float) -> List[float]:
+        chosen: List[float] = []
+        for f_val, _snr in ranked:
+            if all(abs(f_val - c) >= spacing for c in chosen):
+                chosen.append(f_val)
+                if len(chosen) == count:
+                    break
+        return sorted(chosen) if len(chosen) == count else []
+
+    # BFSK prefers 1000 Hz spacing when available, falling back to min_spacing_hz
+    bfsk_carriers = _pick_spaced(2, max(1000.0, min_spacing_hz))
+    if not bfsk_carriers:
+        bfsk_carriers = _pick_spaced(2, min_spacing_hz)
+
+    mfsk4_carriers = _pick_spaced(4, min_spacing_hz)
+
+    usable_bins = [
+        {"tone_hz": f, "snr_db": round(s, 2)}
+        for f, s in sorted(best_by_freq.items(), key=lambda kv: kv[0])
+    ]
+    usable = len(bfsk_carriers) >= 2
+    return {
+        "usable": usable,
+        "passband_hz": [min_hz, max_hz],
+        "min_snr_db": min_snr_db,
+        "usable_bins": usable_bins,
+        "recommended_bfsk_hz": bfsk_carriers,
+        "recommended_4fsk_hz": mfsk4_carriers,
+    }
+
+
+def _bound_window(window_s: float) -> float:
+    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, float(window_s)))
+
+
+def run_sequential_half_duplex_probe(
+    *,
+    rate: int,
+    tone_hz: float = 19000.0,
+    window_s: float = DEFAULT_WINDOW_S,
+    tinycap_bin: str = TINYCAP,
+    tinyplay_bin: str = TINYPLAY,
+    alsa_lock: str = ALSA_LOCK,
+    card: int = acoustic_probe.ALSA_CARD,
+    capture_dev: int = acoustic_probe.ALSA_CAPTURE_DEV,
+    play_dev: Optional[int] = None,
+    amplitude: float = DEFAULT_TONE_AMPLITUDE,
+) -> Dict[str, Any]:
+    """Explicitly probe sequential half-duplex: tinyplay finishes before tinycap starts."""
+    win = _bound_window(window_s)
+    result: Dict[str, Any] = {
+        "mode": "sequential_half_duplex",
+        "rate_hz": int(rate),
+        "tone_hz": float(tone_hz),
+        "window_s": win,
+        "status": None,
+        "play_returncode": None,
+        "capture_returncode": None,
+        "clean_sigint_exit": False,
+        "n_frames": 0,
+        "non_zero_frames": 0,
+        "metrics": None,
+    }
+
+    if not acoustic_probe.is_executable(tinycap_bin):
+        result["status"] = STANDBY_NO_BINARY
+        result["detail"] = f"missing executable: {tinycap_bin}"
+        return result
+    if not acoustic_probe.is_executable(tinyplay_bin):
+        result["status"] = STANDBY_NO_BINARY
+        result["detail"] = f"missing executable: {tinyplay_bin}"
+        return result
+    if acoustic_probe.stop_requested():
+        result["status"] = STANDBY_ALSA_BUSY
+        result["detail"] = "yielded on stop signal"
+        return result
+
+    lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+    if lock_fh is None:
+        result["status"] = STANDBY_ALSA_BUSY
+        result["detail"] = f"lock held: {alsa_lock}"
+        return result
+
+    play_proc = None
+    cap_proc = None
+    stim_wav = None
+    cap_wav = None
+    try:
+        fd_stim, stim_wav = tempfile.mkstemp(prefix="lab_hf_seq_tx_", suffix=".wav")
+        os.close(fd_stim)
+        fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_hf_seq_rx_", suffix=".wav")
+        os.close(fd_cap)
+
+        acoustic_probe.generate_stimulus_wav(
+            stim_wav,
+            sample_rate=rate,
+            duration_s=min(0.5, win * 0.5),
+            waveform="sine",
+            freq_start_hz=tone_hz,
+            amplitude=amplitude,
+        )
+
+        # Turn 1: transmit via tinyplay and wait for completion
+        play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
+        if play_dev is not None:
+            play_cmd.extend(["-d", str(play_dev)])
+        play_proc = subprocess.Popen(
+            play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        play_deadline = time.monotonic() + win + 1.0
+        while time.monotonic() < play_deadline:
+            if acoustic_probe.stop_requested():
+                break
+            if play_proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        play_proc = None
+        result["play_returncode"] = play_rc
+
+        if acoustic_probe.stop_requested():
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = "yielded on stop signal during sequential playback"
+            return result
+        if play_rc != 0:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"tinyplay exited with code {play_rc}"
+            return result
+
+        # Turn 2: capture via tinycap in bounded window
+        cap_cmd = [
+            tinycap_bin,
+            cap_wav,
+            "-D",
+            str(card),
+            "-d",
+            str(capture_dev),
+            "-c",
+            "1",
+            "-b",
+            str(acoustic_probe.DEFAULT_BITS),
+            "-r",
+            str(rate),
+        ]
+        cap_proc = subprocess.Popen(
+            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        cap_deadline = time.monotonic() + win
+        while time.monotonic() < cap_deadline:
+            if acoustic_probe.stop_requested():
+                break
+            if cap_proc.poll() is not None:
+                break
+            time.sleep(min(0.05, max(0.0, cap_deadline - time.monotonic())))
+
+        cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
+        result["capture_returncode"] = cap_rc
+        result["clean_sigint_exit"] = cap_rc == 0
+
+        if acoustic_probe.stop_requested():
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = "yielded on stop signal during sequential capture"
+            return result
+        if cap_rc != 0:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"tinycap exited with code {cap_rc}"
+            return result
+
+        try:
+            pcm = acoustic_probe.read_wav_pcm16(cap_wav)
+        except Exception as exc:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"invalid wav output: {exc}"
+            return result
+
+        result["n_frames"] = pcm["n_frames"]
+        result["non_zero_frames"] = pcm["non_zero_frames"]
+        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = "empty or all-zero PCM capture"
+            return result
+
+        result["metrics"] = analyze_tone_response(
+            pcm["channel_samples"][0], pcm["sample_rate"], tone_hz
+        )
+        result["status"] = "OK"
+        return result
+    finally:
+        acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
+        acoustic_probe.release_alsa_lock(lock_fh)
+        for path in (stim_wav, cap_wav):
+            if path and os.path.exists(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def run_concurrent_duplex_probe(
+    *,
+    rate: int,
+    tone_hz: float,
+    window_s: float = DEFAULT_WINDOW_S,
+    tinycap_bin: str = TINYCAP,
+    tinyplay_bin: str = TINYPLAY,
+    alsa_lock: str = ALSA_LOCK,
+    card: int = acoustic_probe.ALSA_CARD,
+    capture_dev: int = acoustic_probe.ALSA_CAPTURE_DEV,
+    play_dev: Optional[int] = None,
+    amplitude: float = DEFAULT_TONE_AMPLITUDE,
+) -> Dict[str, Any]:
+    """Run concurrent tinyplay + tinycap for a single stepped tone under ALSA_LOCK."""
+    win = _bound_window(window_s)
+    result: Dict[str, Any] = {
+        "mode": "concurrent_duplex",
+        "rate_hz": int(rate),
+        "tone_hz": float(tone_hz),
+        "window_s": win,
+        "status": None,
+        "play_returncode": None,
+        "capture_returncode": None,
+        "clean_sigint_exit": False,
+        "n_frames": 0,
+        "non_zero_frames": 0,
+        "metrics": None,
+    }
+
+    if not acoustic_probe.is_executable(tinycap_bin):
+        result["status"] = STANDBY_NO_BINARY
+        result["detail"] = f"missing executable: {tinycap_bin}"
+        return result
+    if not acoustic_probe.is_executable(tinyplay_bin):
+        result["status"] = STANDBY_NO_BINARY
+        result["detail"] = f"missing executable: {tinyplay_bin}"
+        return result
+    if acoustic_probe.stop_requested():
+        result["status"] = STANDBY_ALSA_BUSY
+        result["detail"] = "yielded on stop signal"
+        return result
+
+    lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+    if lock_fh is None:
+        result["status"] = STANDBY_ALSA_BUSY
+        result["detail"] = f"lock held: {alsa_lock}"
+        return result
+
+    play_proc = None
+    cap_proc = None
+    stim_wav = None
+    cap_wav = None
+    try:
+        fd_stim, stim_wav = tempfile.mkstemp(prefix="lab_hf_tx_", suffix=".wav")
+        os.close(fd_stim)
+        fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_hf_rx_", suffix=".wav")
+        os.close(fd_cap)
+
+        acoustic_probe.generate_stimulus_wav(
+            stim_wav,
+            sample_rate=rate,
+            duration_s=win + 0.25,
+            waveform="sine",
+            freq_start_hz=tone_hz,
+            amplitude=amplitude,
+        )
+
+        cap_cmd = [
+            tinycap_bin,
+            cap_wav,
+            "-D",
+            str(card),
+            "-d",
+            str(capture_dev),
+            "-c",
+            "1",
+            "-b",
+            str(acoustic_probe.DEFAULT_BITS),
+            "-r",
+            str(rate),
+        ]
+        cap_proc = subprocess.Popen(
+            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
+        if play_dev is not None:
+            play_cmd.extend(["-d", str(play_dev)])
+        play_proc = subprocess.Popen(
+            play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        deadline = time.monotonic() + win
+        while time.monotonic() < deadline:
+            if acoustic_probe.stop_requested():
+                break
+            if cap_proc.poll() is not None:
+                break
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+        cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
+        play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        play_proc = None
+        result["capture_returncode"] = cap_rc
+        result["play_returncode"] = play_rc
+        result["clean_sigint_exit"] = cap_rc == 0
+
+        if acoustic_probe.stop_requested():
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = "yielded on stop signal"
+            return result
+        if cap_rc != 0:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"tinycap exited with code {cap_rc}"
+            return result
+
+        try:
+            pcm = acoustic_probe.read_wav_pcm16(cap_wav)
+        except Exception as exc:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"invalid wav output: {exc}"
+            return result
+
+        result["n_frames"] = pcm["n_frames"]
+        result["non_zero_frames"] = pcm["non_zero_frames"]
+        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = "empty or all-zero PCM capture"
+            return result
+
+        result["metrics"] = analyze_tone_response(
+            pcm["channel_samples"][0], pcm["sample_rate"], tone_hz
+        )
+        result["status"] = "OK"
+        return result
+    finally:
+        acoustic_probe._stop_child(play_proc, prefer_sigint=False)
+        acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
+        acoustic_probe.release_alsa_lock(lock_fh)
+        for path in (stim_wav, cap_wav):
+            if path and os.path.exists(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+
+
+def _evaluate_hardware_assumptions(
+    bin_results: Sequence[Dict[str, Any]],
+    duplex_matrix: Dict[str, Any],
+    passband: Dict[str, Any],
+) -> Dict[str, str]:
+    assumptions = dict(UNVERIFIED_HARDWARE_ASSUMPTIONS)
+    ok_rates = sorted({int(r["rate_hz"]) for r in bin_results if r.get("status") == "OK"})
+    if ok_rates:
+        assumptions["codec_48khz_96khz_support"] = (
+            "VERIFIED_48K_96K"
+            if (48000 in ok_rates and 96000 in ok_rates)
+            else f"VERIFIED_PARTIAL_{'_'.join(str(r) for r in ok_rates)}"
+        )
+
+    above_18k = [
+        r for r in bin_results if r.get("status") == "OK" and float(r.get("tone_hz", 0.0)) > 18000.0
+    ]
+    if above_18k:
+        if passband.get("usable"):
+            assumptions["microphone_rolloff_above_18khz"] = "VERIFIED_USABLE_PASSBAND"
+            assumptions["speaker_rolloff_above_18khz"] = "VERIFIED_USABLE_PASSBAND"
+        else:
+            assumptions["microphone_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
+            assumptions["speaker_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
+
+    conc = duplex_matrix.get("concurrent_duplex") or {}
+    if conc.get("status") == "OK":
+        assumptions["concurrent_tinyplay_capture_duplex"] = "VERIFIED_CONCURRENT_OK"
+    elif conc.get("status") == STANDBY_UNSUPPORTED_RATE:
+        assumptions["concurrent_tinyplay_capture_duplex"] = "FAILED_USE_HALF_DUPLEX"
+
+    return assumptions
+
+
+def evaluate_stage1_graduation_gates(
+    passband: Dict[str, Any],
+    duplex_matrix: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Evaluate Stage 1 readiness while keeping production graduation false until Stage 2 & soak."""
+    return {
+        "stage_1_passband_above_18khz": {
+            "requirement": "At least two 500 Hz-spaced carriers in 18.5-21.5 kHz exceed 10 dB SNR on TB-X704V.",
+            "status": "PASS" if passband.get("usable") else "FAIL",
+        },
+        "stage_1_duplex_characterization": {
+            "requirement": "Sequential half-duplex and concurrent tinyplay/tinycap behavior measured on TB-X704V.",
+            "status": (
+                "PASS"
+                if (duplex_matrix.get("sequential_half_duplex") or {}).get("status") == "OK"
+                else "FAIL"
+            ),
+        },
+        "stage_2_airgap_100_packet_ber_per": {
+            "requirement": "100-packet real air-gap test (0.3-1.0 m) with BER < 1e-3 and PER < 5%.",
+            "status": "UNVERIFIED_ON_DEVICE",
+        },
+        "stage_3_ptt_30min_soak": {
+            "requirement": "30-minute soak test with zero missed talk_ptt.py triggers and zero orphaned processes.",
+            "status": "UNVERIFIED_ON_DEVICE",
+        },
+        "ready_for_production_graduation": False,
+    }
+
+
+def run_hf_sweep(
+    *,
+    rates: Sequence[int] = DEFAULT_SWEEP_RATES,
+    freqs_hz: Sequence[float] = DEFAULT_SWEEP_FREQS_HZ,
+    window_s: float = DEFAULT_WINDOW_S,
+    tinycap_bin: str = TINYCAP,
+    tinyplay_bin: str = TINYPLAY,
+    alsa_lock: str = ALSA_LOCK,
+    lock_file: Optional[str] = None,
+    report_path: Optional[str] = None,
+    jsonl_path: Optional[str] = None,
+    max_jsonl_bytes: int = DEFAULT_STORAGE_CAP_BYTES,
+    card: int = acoustic_probe.ALSA_CARD,
+    capture_dev: int = acoustic_probe.ALSA_CAPTURE_DEV,
+    play_dev: Optional[int] = None,
+    amplitude: float = DEFAULT_TONE_AMPLITUDE,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Run Stage 1 stepped-tone HF sweep (16-22 kHz @ 500 Hz, 48/96 kHz) + duplex probe."""
+    resolved_lock = lock_file or str(lab_runtime_path(MODULE_NAME, "ultrasonic_modem.lock", env=env))
+    resolved_report = report_path or str(
+        lab_runtime_path(MODULE_NAME, "hf_sweep_report.json", env=env)
+    )
+    resolved_jsonl = jsonl_path or str(
+        lab_runtime_path(MODULE_NAME, "ultrasonic_modem.jsonl", env=env)
+    )
+
+    def _emit_standby(status: str, reason: str, detail: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        payload = standby_report(
+            stage="stage1_hf_sweep",
+            status=status,
+            reason=reason,
+            detail=detail,
+            extra=extra,
+        )
+        return payload
+
+    if not is_opt_in_enabled(env=env):
+        return _emit_standby(
+            STANDBY,
+            STANDBY_OPT_IN_REQUIRED,
+            f"Set {ENV_OPT_IN}=1 to enable ultrasonic HF sweep.",
+        )
+
+    if not acoustic_probe.is_executable(tinycap_bin):
+        return _emit_standby(
+            STANDBY_NO_BINARY,
+            STANDBY_NO_BINARY,
+            f"missing executable: {tinycap_bin}",
+        )
+    if not acoustic_probe.is_executable(tinyplay_bin):
+        return _emit_standby(
+            STANDBY_NO_BINARY,
+            STANDBY_NO_BINARY,
+            f"missing executable: {tinyplay_bin}",
+        )
+
+    instance_lock = LabInstanceLock(resolved_lock)
+    lock_res = instance_lock.try_acquire()
+    if not lock_res.acquired:
+        return _emit_standby(
+            STANDBY_LOCK_CONTENDED,
+            lock_res.reason,
+            f"instance lock busy: {resolved_lock}",
+            extra={"lock": lock_res.to_dict()},
+        )
+
+    try:
+        # Check ALSA lock up-front so we yield immediately with zero spawned processes
+        alsa_probe_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if alsa_probe_fh is None:
+            return _emit_standby(
+                STANDBY_ALSA_BUSY,
+                STANDBY_ALSA_BUSY,
+                f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+            )
+        acoustic_probe.release_alsa_lock(alsa_probe_fh)
+
+        win = _bound_window(window_s)
+        probe_rate = int(rates[0]) if rates else 48000
+        probe_tone = 19000.0
+
+        seq_probe = run_sequential_half_duplex_probe(
+            rate=probe_rate,
+            tone_hz=probe_tone,
+            window_s=win,
+            tinycap_bin=tinycap_bin,
+            tinyplay_bin=tinyplay_bin,
+            alsa_lock=alsa_lock,
+            card=card,
+            capture_dev=capture_dev,
+            play_dev=play_dev,
+            amplitude=amplitude,
+        )
+        if seq_probe["status"] == STANDBY_ALSA_BUSY:
+            return _emit_standby(
+                STANDBY_ALSA_BUSY,
+                STANDBY_ALSA_BUSY,
+                seq_probe.get("detail", "ALSA lock contended during sequential probe"),
+            )
+
+        conc_probe = run_concurrent_duplex_probe(
+            rate=probe_rate,
+            tone_hz=probe_tone,
+            window_s=win,
+            tinycap_bin=tinycap_bin,
+            tinyplay_bin=tinyplay_bin,
+            alsa_lock=alsa_lock,
+            card=card,
+            capture_dev=capture_dev,
+            play_dev=play_dev,
+            amplitude=amplitude,
+        )
+        if conc_probe["status"] == STANDBY_ALSA_BUSY:
+            return _emit_standby(
+                STANDBY_ALSA_BUSY,
+                STANDBY_ALSA_BUSY,
+                conc_probe.get("detail", "ALSA lock contended during concurrent probe"),
+            )
+
+        duplex_matrix = {
+            "sequential_half_duplex": seq_probe,
+            "concurrent_duplex": conc_probe,
+            "recommended_mode": (
+                "half_duplex"
+                if conc_probe["status"] != "OK"
+                else "half_duplex_default_duplex_capable"
+            ),
+        }
+
+        bin_results: List[Dict[str, Any]] = []
+        aborted_busy = False
+        for rate in rates:
+            for tone_hz in freqs_hz:
+                if acoustic_probe.stop_requested():
+                    aborted_busy = True
+                    break
+                step_res = run_concurrent_duplex_probe(
+                    rate=int(rate),
+                    tone_hz=float(tone_hz),
+                    window_s=win,
+                    tinycap_bin=tinycap_bin,
+                    tinyplay_bin=tinyplay_bin,
+                    alsa_lock=alsa_lock,
+                    card=card,
+                    capture_dev=capture_dev,
+                    play_dev=play_dev,
+                    amplitude=amplitude,
+                )
+                bin_results.append(step_res)
+                if step_res["status"] == STANDBY_ALSA_BUSY:
+                    aborted_busy = True
+                    break
+            if aborted_busy:
+                break
+
+        if aborted_busy:
+            return _emit_standby(
+                STANDBY_ALSA_BUSY,
+                STANDBY_ALSA_BUSY,
+                "Yielded immediately on ALSA lock contention or stop signal during sweep.",
+                extra={"partial_bins": len(bin_results)},
+            )
+
+        passband = select_passband_carriers(bin_results)
+        any_ok = any(r.get("status") == "OK" for r in bin_results)
+        if not any_ok:
+            overall_status = STANDBY_UNSUPPORTED_RATE
+            standby_flag = True
+            reason = STANDBY_UNSUPPORTED_RATE
+        elif not passband["usable"]:
+            overall_status = STANDBY_HF_UNUSABLE
+            standby_flag = True
+            reason = STANDBY_HF_UNUSABLE
+        else:
+            overall_status = "OK"
+            standby_flag = False
+            reason = "PASSBAND_VERIFIED"
+
+        payload: Dict[str, Any] = {
+            "ts": time.strftime("%FT%T%z"),
+            "module": MODULE_NAME,
+            "stage": "stage1_hf_sweep",
+            "status": overall_status,
+            "standby": standby_flag,
+            "reason": reason,
+            "rates_hz": [int(r) for r in rates],
+            "freqs_hz": [float(f) for f in freqs_hz],
+            "window_s": win,
+            "alsa_device": {"card": card, "capture_dev": capture_dev, "lock": alsa_lock},
+            "duplex_probe": duplex_matrix,
+            "sweep_bins": bin_results,
+            "passband": passband,
+            "unverified_hardware_assumptions": _evaluate_hardware_assumptions(
+                bin_results, duplex_matrix, passband
+            ),
+            "graduation_gates": evaluate_stage1_graduation_gates(passband, duplex_matrix),
+        }
+
+        if resolved_report:
+            acoustic_probe.atomic_write_json(resolved_report, payload)
+        if resolved_jsonl:
+            writer = RotatingJsonlWriter(
+                resolved_jsonl, max_total_bytes=max_jsonl_bytes
+            )
+            writer.append(
+                {
+                    "ts": payload["ts"],
+                    "event": "stage1_hf_sweep",
+                    "status": payload["status"],
+                    "reason": payload["reason"],
+                    "passband": passband,
+                    "duplex_recommended_mode": duplex_matrix["recommended_mode"],
+                }
+            )
+        return payload
+    finally:
+        instance_lock.release()
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Stage 1 ultrasonic HF characterization sweep (16-22 kHz @ 500 Hz, 48/96 kHz). "
+            f"Requires {ENV_OPT_IN}=1."
+        )
+    )
+    parser.add_argument(
+        "--rates",
+        default="48000,96000",
+        help="Comma-separated sample rates in Hz (default: 48000,96000)",
+    )
+    parser.add_argument(
+        "--start-hz",
+        type=float,
+        default=SWEEP_START_HZ,
+        help="Sweep start frequency in Hz (default: 16000)",
+    )
+    parser.add_argument(
+        "--end-hz",
+        type=float,
+        default=SWEEP_END_HZ,
+        help="Sweep end frequency in Hz (default: 22000)",
+    )
+    parser.add_argument(
+        "--step-hz",
+        type=float,
+        default=SWEEP_STEP_HZ,
+        help="Sweep step size in Hz (default: 500)",
+    )
+    parser.add_argument(
+        "--window",
+        type=float,
+        default=DEFAULT_WINDOW_S,
+        help="Bounded capture window in seconds (1.0-2.0, default: 1.5)",
+    )
+    parser.add_argument("--tinycap", default=TINYCAP, help="Path to tinycap binary")
+    parser.add_argument("--tinyplay", default=TINYPLAY, help="Path to tinyplay binary")
+    parser.add_argument("--alsa-lock", default=ALSA_LOCK, help="Shared ALSA lock path")
+    parser.add_argument("--lockfile", default=DEFAULT_LOCK_FILE, help="Lab instance lock path")
+    parser.add_argument(
+        "--report",
+        default=DEFAULT_SWEEP_REPORT_PATH,
+        help=f"Output sweep report JSON path (default: {DEFAULT_SWEEP_REPORT_PATH})",
+    )
+    parser.add_argument(
+        "--jsonl",
+        default=DEFAULT_EVENTS_JSONL_PATH,
+        help=f"Rotating JSONL log path (default: {DEFAULT_EVENTS_JSONL_PATH})",
+    )
+    parser.add_argument(
+        "--max-jsonl-bytes",
+        type=int,
+        default=DEFAULT_STORAGE_CAP_BYTES,
+        help=f"Rotating JSONL byte cap (default: {DEFAULT_STORAGE_CAP_BYTES})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    acoustic_probe.install_signal_handlers()
+    acoustic_probe.reset_stop_flag()
+    args = parse_args(argv)
+
+    rates = tuple(int(x.strip()) for x in args.rates.split(",") if x.strip())
+    step = max(100.0, float(args.step_hz))
+    freqs: List[float] = []
+    cur = float(args.start_hz)
+    while cur <= float(args.end_hz) + 1e-6:
+        freqs.append(cur)
+        cur += step
+
+    result = run_hf_sweep(
+        rates=rates,
+        freqs_hz=freqs,
+        window_s=args.window,
+        tinycap_bin=args.tinycap,
+        tinyplay_bin=args.tinyplay,
+        alsa_lock=args.alsa_lock,
+        lock_file=args.lockfile,
+        report_path=args.report,
+        jsonl_path=args.jsonl,
+        max_jsonl_bytes=args.max_jsonl_bytes,
+    )
+    sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
