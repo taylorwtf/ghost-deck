@@ -8,6 +8,7 @@ Secondary trigger: fingerprint node (/dev/input/event2, gf3206); any event
 On release: finalize the tinycap wav, append a talk.jsonl line and an
   alerts.jsonl line. Single instance via flock.
 """
+import errno
 import os
 import sys
 import struct
@@ -85,11 +86,16 @@ def _acquire_alsa_lock():
     lock_dir = os.path.dirname(ALSA_LOCK)
     if lock_dir:
         os.makedirs(lock_dir, exist_ok=True)
-    fh = open(ALSA_LOCK, "a+")
+    fd = os.open(ALSA_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fh = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
     try:
         fcntl.flock(fh, fcntl.LOCK_EX)
         fh.seek(0)
-        fh.truncate()
+        fh.truncate(0)
         fh.write("talk_ptt:%d\n" % os.getpid())
         fh.flush()
     except Exception:
@@ -253,17 +259,43 @@ def check_timeouts(now=None):
         stop_rec(now, "fp-gap")
 
 
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
+    lf.write(str(os.getpid()))
+    lf.flush()
+    return lf
+
+
 def main():
     global n_events, cur_slot, touch_last
-    os.makedirs(TALK_DIR, exist_ok=True)
-
-    lock = open(LOCK, "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        lock = acquire_lock(LOCK)
+    except OSError as e:
+        print("[talk_ptt] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock is None:
+        print("[talk_ptt] another instance holds %s — exiting" % LOCK, flush=True)
         sys.exit(0)
-    lock.write(str(os.getpid()))
-    lock.flush()
+
+    os.makedirs(TALK_DIR, exist_ok=True)
 
     nodes = {}
     for path in ("/dev/input/event1", "/dev/input/event2"):

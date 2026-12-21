@@ -608,6 +608,105 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(qmi_denied["status"], pkg.STANDBY_PERMISSION_DENIED)
         self.assertFalse(qmi_denied["parsed_telemetry"]["verified"])
 
+    # 9. qmuxd-held qmux_socket is connectable while rild-held smdcntl0 stays STANDBY_NODE_BUSY
+    def test_qmuxd_held_qmux_socket_connectable_while_rild_smdcntl_is_busy(self):
+        sock_path = os.path.join(self.qmux_dir, "qmux_client_socket")
+        smdcntl0 = os.path.join(self.dev_dir, "smdcntl0")
+        with open(smdcntl0, "wb") as fh:
+            fh.write(b"")
+
+        srv_thread, stop_flag, state = _start_mock_qmux_server(sock_path)
+        self._add_fake_proc(2101, "qmuxd", ["/vendor/bin/qmuxd"], [sock_path])
+        self._add_fake_proc(2102, "rild", ["/vendor/bin/hw/rild"], [smdcntl0])
+
+        try:
+            cfg = self._base_config()
+            with mock.patch.object(
+                probe,
+                "probe_qmi_endpoint",
+                wraps=probe.probe_qmi_endpoint,
+            ) as spy_probe_qmi:
+                runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+                code, report = runner.run()
+        finally:
+            stop_flag.set()
+            srv_thread.join(timeout=2.0)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["stage2_status"], "VERIFIED")
+        self.assertEqual(report["verified_channels"], [sock_path])
+        self.assertEqual(report["synthetic_values"], 0)
+
+        inv_by_path = {entry["path"]: entry for entry in report["inventory"]}
+        self.assertTrue(inv_by_path[sock_path]["shared_socket"])
+        self.assertTrue(inv_by_path[sock_path]["listener_present"])
+        self.assertFalse(inv_by_path[sock_path]["busy"])
+        self.assertEqual(inv_by_path[sock_path]["holders"][0]["comm"], "qmuxd")
+
+        self.assertFalse(inv_by_path[smdcntl0]["shared_socket"])
+        self.assertTrue(inv_by_path[smdcntl0]["busy"])
+        self.assertEqual(inv_by_path[smdcntl0]["holders"][0]["comm"], "rild")
+
+        spy_probe_qmi.assert_called_once()
+        call_kwargs = spy_probe_qmi.call_args.kwargs
+        self.assertEqual(call_kwargs["path"], sock_path)
+        self.assertTrue(call_kwargs["is_unix_socket"])
+
+        res_by_path = {res["path"]: res for res in report["stage2_results"]}
+        self.assertEqual(res_by_path[sock_path]["status"], "VERIFIED")
+        self.assertEqual(res_by_path[sock_path]["protocol"], "QMI_QMUX")
+        self.assertEqual(res_by_path[smdcntl0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(set(state["allocated"]), set(state["released"]))
+        self.assertEqual(len(state["allocated"]), 2)
+
+    # 10. Non-qmuxd socket holder is busy; stale socket with no listener -> STANDBY_NO_LISTENER
+    def test_qmux_socket_non_qmuxd_holder_busy_and_stale_socket_no_listener(self):
+        # A. Non-qmuxd holder on a qmux_socket must still be treated as busy.
+        busy_sock = os.path.join(self.qmux_dir, "qmux_busy_socket")
+        s_busy = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_busy.bind(busy_sock)
+        s_busy.close()
+        self._add_fake_proc(2201, "rild", ["/vendor/bin/hw/rild"], [busy_sock])
+
+        cfg = self._base_config()
+        with mock.patch.object(
+            probe, "probe_qmi_endpoint", side_effect=AssertionError("Busy socket must not be probed")
+        ):
+            runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        self.assertTrue(report["inventory"][0]["shared_socket"])
+        self.assertTrue(report["inventory"][0]["listener_present"])
+        self.assertTrue(report["inventory"][0]["busy"])
+        self.assertEqual(report["stage2_results"][0]["status"], pkg.STANDBY_NODE_BUSY)
+
+        # Clean up busy_sock and proc entry before testing stale socket with no listener.
+        os.unlink(busy_sock)
+        shutil.rmtree(os.path.join(self.proc_root, "2201"))
+
+        # B. Stale socket with exists=True and no listener -> ECONNREFUSED -> STANDBY_NO_LISTENER.
+        stale_sock = os.path.join(self.qmux_dir, "qmux_stale_socket")
+        s_stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_stale.bind(stale_sock)
+        s_stale.close()
+
+        runner2 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+        code2, report2 = runner2.run()
+
+        self.assertEqual(code2, 0)
+        self.assertEqual(report2["status"], pkg.STANDBY_NO_LISTENER)
+        self.assertEqual(report2["stage2_status"], pkg.STANDBY_NO_LISTENER)
+        self.assertEqual(report2["synthetic_values"], 0)
+        self.assertTrue(report2["inventory"][0]["shared_socket"])
+        self.assertFalse(report2["inventory"][0]["listener_present"])
+        self.assertFalse(report2["inventory"][0]["busy"])
+        self.assertEqual(report2["stage2_results"][0]["status"], pkg.STANDBY_NO_LISTENER)
+        self.assertFalse(report2["stage2_results"][0]["parsed_telemetry"]["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

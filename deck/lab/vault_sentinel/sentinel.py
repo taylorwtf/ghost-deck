@@ -15,9 +15,11 @@ Enforces:
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
+import select
 import signal
 import time
 from collections import deque
@@ -127,6 +129,7 @@ def probe_debugfs_tracing(
             "curated_available": {},
             "curated_controllable_count": 0,
             "trace_readable": False,
+            "trace_pipe_readable": False,
             "state": STATE_STANDBY_NO_DEBUGFS,
             "reason": "tracing_events_dir_missing",
         }
@@ -163,10 +166,16 @@ def probe_debugfs_tracing(
             )
         curated_available[subsys] = entries
 
+    trace_pipe_path = resolved / "trace_pipe"
+    trace_pipe_readable = bool(
+        trace_pipe_path.exists()
+        and not trace_pipe_path.is_dir()
+        and os.access(str(trace_pipe_path), os.R_OK)
+    )
     trace_path = resolved / "trace"
     trace_readable = bool(trace_path.is_file() and os.access(str(trace_path), os.R_OK))
 
-    ready = controllable > 0 and trace_readable
+    ready = controllable > 0 and (trace_pipe_readable or trace_readable)
     reason = (
         "debugfs_tracing_ready"
         if ready
@@ -185,6 +194,7 @@ def probe_debugfs_tracing(
         "curated_available": curated_available,
         "curated_controllable_count": controllable,
         "trace_readable": trace_readable,
+        "trace_pipe_readable": trace_pipe_readable,
         "state": "DEBUGFS_READY" if ready else STATE_STANDBY_NO_DEBUGFS,
         "reason": reason,
     }
@@ -323,6 +333,7 @@ class TracepointSentinel:
         max_out_bytes: int = DEFAULT_OUT_CAP_BYTES,
         max_file_bytes: int = 1024 * 1024,
         detector: Optional[RollingRateDetector] = None,
+        truncate_trace_fallback: bool = False,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.tracing_dir_override = tracing_dir
@@ -334,6 +345,7 @@ class TracepointSentinel:
         self.max_out_bytes = int(max_out_bytes)
         self.max_file_bytes = int(max_file_bytes)
         self.detector = detector or RollingRateDetector()
+        self.truncate_trace_fallback = bool(truncate_trace_fallback)
 
         self._enabled_paths: List[Path] = []
         self._monitored_events: List[str] = []
@@ -391,19 +403,74 @@ class TracepointSentinel:
             "enabled_after_teardown": len(remaining_enabled),
         }
 
+    def _read_nonblocking_fd(self, fd: int, timeout: float = 0.0) -> bytes:
+        """Read up to ``max_trace_read_bytes`` from a non-blocking fd via ``select``."""
+        chunks: List[bytes] = []
+        remaining = self.max_trace_read_bytes
+        while remaining > 0:
+            try:
+                readable, _, _ = select.select([fd], [], [], timeout)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                break
+            try:
+                chunk = os.read(fd, min(65536, remaining))
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            timeout = 0.0
+        return b"".join(chunks)
+
     def _read_and_clear_trace(self, trace_path: Path) -> str:
-        """Read up to ``max_trace_read_bytes`` from ``trace`` and clear buffer best-effort."""
+        """Consume up to ``max_trace_read_bytes`` from ``trace_pipe`` (or ``trace`` fallback)."""
+        if trace_path.name == "trace_pipe":
+            pipe_path = trace_path
+            fallback_path = trace_path.parent / "trace"
+        elif trace_path.is_dir():
+            pipe_path = trace_path / "trace_pipe"
+            fallback_path = trace_path / "trace"
+        else:
+            pipe_path = trace_path.parent / "trace_pipe"
+            fallback_path = trace_path
+
+        # Prefer non-blocking trace_pipe so the kernel atomically consumes events
+        # without a read-then-truncate race window.
+        if pipe_path.exists() and not pipe_path.is_dir():
+            fd: Optional[int] = None
+            try:
+                fd = os.open(str(pipe_path), os.O_RDONLY | os.O_NONBLOCK)
+                raw = self._read_nonblocking_fd(fd)
+                return raw.decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        # Fallback for synthetic temp-dir fixtures without trace_pipe: read trace
+        # without truncating unless explicitly configured for fixture mode.
         try:
-            with open(trace_path, "rb") as fh:
+            with open(fallback_path, "rb") as fh:
                 raw = fh.read(self.max_trace_read_bytes)
         except OSError:
             return ""
-        # Clear trace buffer so the next poll observes only fresh events
-        try:
-            fd = os.open(str(trace_path), os.O_WRONLY | os.O_TRUNC)
-            os.close(fd)
-        except OSError:
-            pass
+        if self.truncate_trace_fallback:
+            try:
+                trunc_fd = os.open(str(fallback_path), os.O_WRONLY | os.O_TRUNC)
+                os.close(trunc_fd)
+            except OSError:
+                pass
         return raw.decode("utf-8", errors="replace")
 
     def run(
@@ -417,7 +484,17 @@ class TracepointSentinel:
         soak_path = self.out_dir / DEFAULT_SOAK_REPORT_PATH.name
 
         resolved = resolve_tracing_dir(self.tracing_dir_override)
-        if resolved is None or not (resolved / "trace").is_file():
+        has_trace_source = bool(
+            resolved is not None
+            and (
+                (
+                    (resolved / "trace_pipe").exists()
+                    and not (resolved / "trace_pipe").is_dir()
+                )
+                or (resolved / "trace").is_file()
+            )
+        )
+        if resolved is None or not has_trace_source:
             report = {
                 "ts": utc_iso(),
                 "state": STATE_STANDBY_NO_DEBUGFS,

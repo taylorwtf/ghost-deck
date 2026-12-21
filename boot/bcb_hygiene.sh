@@ -25,6 +25,7 @@ BCB_LOG_FILE="${BCB_LOG_FILE:-}"
 BCB_LOG_MAX_BYTES="${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}"
 BCB_LOG_MAX_BACKUPS="${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+BCB_MISC_EXPECTED_UIDS="${BCB_MISC_EXPECTED_UIDS-0 1000}"
 BCB_MIN_PART_BYTES="${BCB_MIN_PART_BYTES:-2048}"
 BCB_MAX_PART_BYTES="${BCB_MAX_PART_BYTES:-8388608}"
 BCB_BOOT_TIMEOUT_SECS="${BCB_BOOT_TIMEOUT_SECS:-120}"
@@ -369,10 +370,35 @@ wait_for_boot_completed() {
   done
 }
 
-# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify root-owned block device.
+# Check whether a numeric UID is present in a whitespace-separated allowlist
+# of numeric UIDs. Fails closed on empty, whitespace-only, or non-numeric lists.
+bcb_uid_in_list() {
+  _uil_uid="$1"
+  _uil_allowed="$2"
+  case "$_uil_uid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$_uil_allowed" in
+    ''|*[!0-9[:space:]]*) return 1 ;;
+  esac
+  _uil_seen=0
+  _uil_matched=0
+  for _uil_cand in $_uil_allowed; do
+    case "$_uil_cand" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    _uil_seen=1
+    if [ "$_uil_uid" = "$_uil_cand" ]; then
+      _uil_matched=1
+    fi
+  done
+  [ "$_uil_seen" -eq 1 ] && [ "$_uil_matched" -eq 1 ]
+}
+
+# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify trusted block device.
 resolve_and_verify_misc_device() {
   _link="${1:-$BCB_MISC_LINK}"
-  _expected_uid="${2:-$BCB_EXPECTED_UID}"
+  _expected_uids="${2-$BCB_MISC_EXPECTED_UIDS}"
   _alt_link="${3:-$BCB_MISC_ALT_LINK}"
   BCB_ERR=""
   BCB_RESOLVED_DEV=""
@@ -420,8 +446,8 @@ resolve_and_verify_misc_device() {
     BCB_ERR="failed to stat uid for misc target $_target"
     return 1
   }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    BCB_ERR="misc target $_target owned by uid $_uid (expected $_expected_uid)"
+  if ! bcb_uid_in_list "$_uid" "$_expected_uids"; then
+    BCB_ERR="misc target $_target owned by uid $_uid (expected ${_expected_uids:-<empty>})"
     return 1
   fi
 
@@ -785,7 +811,7 @@ bcb_hygiene_run() {
     return 1
   fi
 
-  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_EXPECTED_UID" "$BCB_MISC_ALT_LINK"; then
+  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_MISC_EXPECTED_UIDS" "$BCB_MISC_ALT_LINK"; then
     bcb_log "REFUSED: $BCB_ERR"
     return 1
   fi

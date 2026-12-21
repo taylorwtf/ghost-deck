@@ -40,7 +40,9 @@ try:
     )
     from .usb_env import discover_rtl_devices, sample_pipeline_rss
     from ..runtime import (
+        DEFAULT_JSONL_BACKUPS,
         LabInstanceLock,
+        RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         append_jsonl as _runtime_append_jsonl,
         write_json_atomic as _runtime_write_json_atomic,
@@ -63,7 +65,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     )
     from usb_env import discover_rtl_devices, sample_pipeline_rss  # type: ignore
     from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
         LabInstanceLock,
+        RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         append_jsonl as _runtime_append_jsonl,
         write_json_atomic as _runtime_write_json_atomic,
@@ -422,6 +426,11 @@ class RtlCaptureRunner:
         self.reason = "LIVE"
         output_path = self._open_capture_output_path()
         self.active_output_file = output_path
+        output_writer = RotatingJsonlWriter(
+            output_path,
+            max_total_bytes=self.max_output_bytes,
+            backup_count=DEFAULT_JSONL_BACKUPS,
+        )
         self._write_status(devices=devices, extra={"pid": proc.pid, "cmd": cmd})
 
         exit_reason = "PROCESS_EXITED"
@@ -436,9 +445,8 @@ class RtlCaptureRunner:
         def _handle_stdout_line(line: str) -> None:
             rec = self._parse_line(line)
             if rec is not None:
-                if not output_path.exists() or output_path.stat().st_size < self.max_output_bytes:
-                    _append_jsonl(output_path, rec)
-                    self.frames_captured += 1
+                output_writer.append(rec)
+                self.frames_captured += 1
 
         def _handle_stderr_line(line: str) -> bool:
             nonlocal exit_reason, exit_detail

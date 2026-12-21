@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Camera2 Optical Bridge</string>
+    <string name="notif_channel_name">Optical Probe Bridge</string>
+    <string name="notif_title">Camera2 Optical Bridge</string>
+    <string name="notif_text">Capturing 1 Hz 16x12 luminance grid (no photos stored)</string>
+</resources>

@@ -63,6 +63,59 @@ Mirrors the `com.local.wifiscan` bind-mount pattern in `boot/99-deck.sh:L627-L63
 
 Alternatively, the helper may provide pre-computed scalar `mean_luma` (and optional `motion_energy`). Stale (`> 30s` by default), missing, or malformed files transition Stage B cleanly to `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_MISSING`, or `STANDBY_BRIDGE_INVALID`.
 
+### Android Camera2 Bridge Helper (`android_helper/`)
+
+An isolated, offline-first Android helper lives under `deck/lab/optical_probe/android_helper/` (`com.local.camera2bridge`). It uses `CameraManager` and `ImageReader` (`YUV_420_888`) to read **only** the Y (luminance) plane at 1 Hz, box-averages it to a `16x12` integer grid, and atomically writes `optical_frame.json` without requesting `INTERNET` permission or persisting raw photographs.
+
+#### 1. Build the APK offline (host with Android SDK)
+
+```sh
+bash deck/lab/optical_probe/android_helper/build.sh
+# Output: deck/lab/optical_probe/android_helper/build/camera2-bridge-debug.apk
+```
+
+#### 2. Install and grant camera permission on TB-X704V
+
+```sh
+adb install -r deck/lab/optical_probe/android_helper/build/camera2-bridge-debug.apk
+adb shell pm grant com.local.camera2bridge android.permission.CAMERA
+```
+
+#### 3. Manual bind-mount setup (do **not** modify `boot/99-deck.sh` until graduation)
+
+Mirror the `com.local.wifiscan` bind-mount pattern manually from a root Android shell:
+
+```sh
+adb shell su -c '
+  APP_UID=$(stat -c %u /data/data/com.local.camera2bridge)
+  mkdir -p /data/data/com.local.camera2bridge/files
+  chown "$APP_UID:$APP_UID" /data/data/com.local.camera2bridge/files
+  chmod 755 /data/data/com.local.camera2bridge/files
+  mkdir -p /data/local/linux/data/adb/edge-core/camera2_bridge
+  mount -o bind /data/data/com.local.camera2bridge/files /data/local/linux/data/adb/edge-core/camera2_bridge
+'
+```
+
+#### 4. Launch and stop the 1 Hz Camera2 producer manually
+
+```sh
+# Start 1 Hz capture (optional extras: --es camera_id 0 --el interval_ms 1000)
+adb shell am start-foreground-service \
+  -n com.local.camera2bridge/.Camera2BridgeService \
+  -a com.local.camera2bridge.START
+
+# Verify optical_frame.json is updating inside the chroot
+adb shell su -c 'cat /data/local/linux/data/adb/edge-core/camera2_bridge/optical_frame.json'
+
+# Stop cleanly and release the Camera2 session
+adb shell am startservice \
+  -n com.local.camera2bridge/.Camera2BridgeService \
+  -a com.local.camera2bridge.STOP
+
+# Unmount manual bind-mount when finished with lab testing
+adb shell su -c 'umount /data/local/linux/data/adb/edge-core/camera2_bridge'
+```
+
 ### Real-Signal Verification (Offline)
 
 1. Run Stage B in a lit room, cover the lens briefly (dark), uncover (lit), and wave a hand in front of the lens while an RF alert (`WATCHLIST_SEEN`, `NEW_BSSID`, `EVIL_TWIN`, `NEW_CELL`, `CELL_RECONFIG`, or `PAGING_SPIKE`) is active or replayed in `watchdog_state.json`.
