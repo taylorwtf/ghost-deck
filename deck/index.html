@@ -2450,9 +2450,72 @@ var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Arr
 var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr[_hb2]=0;HUD_R.push(_rr);}
-function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
- if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
- return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
+var SPEC_PROJ=(function(){
+ var BINS=120;
+ var BANDS=[
+  {id:"A",radio:"lte",divStart:0,divEnd:30,padMin:2,padMax:28,minMhz:700,maxMhz:2690,label:"BAND A · LTE 700-2690 MHz",compactLabel:"LTE 700-2690"},
+  {id:"B",radio:"wifi",divStart:30,divEnd:70,padMin:32,padMax:68,minMhz:2400,maxMhz:2485,label:"BAND B · ISM 2.40-2.48 GHz",compactLabel:"ISM 2.4G"},
+  {id:"C",radio:"wifi",divStart:70,divEnd:120,padMin:72,padMax:116,minMhz:5150,maxMhz:5885,label:"BAND C · U-NII 5.15-5.88 GHz",compactLabel:"U-NII 5G"}
+ ];
+ function normRadio(radio){
+  if(radio==null||radio==="")return "";
+  var r=String(radio).toLowerCase();
+  if(r==="lte"||r==="lte cell"||r.indexOf("lte")===0)return "lte";
+  if(r==="wifi"||r==="wifi bss"||r.indexOf("wifi")===0)return "wifi";
+  return "";
+ }
+ function bandFor(mhz,radio){
+  var rt=normRadio(radio);
+  if(rt==="lte")return BANDS[0];
+  if(rt==="wifi")return (mhz>=3000)?BANDS[2]:BANDS[1];
+  if(mhz<2380)return BANDS[0];
+  if(mhz<=2500)return BANDS[1];
+  return BANDS[2];
+ }
+ function bandForBin(bin){
+  var bi=(typeof bin==="number"&&isFinite(bin))?bin:0;
+  for(var i=0;i<BANDS.length;i++){
+   if(bi<BANDS[i].divEnd||i===BANDS.length-1)return BANDS[i];
+  }
+  return BANDS[0];
+ }
+ function mapBin(mhz,radio){
+  var b=bandFor(mhz,radio);
+  var span=b.maxMhz-b.minMhz;
+  var padSpan=b.padMax-b.padMin;
+  var u=(typeof mhz==="number"&&isFinite(mhz)&&span>0)?((mhz-b.minMhz)/span):0;
+  var bin=Math.round(u*padSpan)+b.padMin;
+  return Math.max(b.padMin,Math.min(b.padMax,bin));
+ }
+ function binToMhz(bin){
+  var bi=(typeof bin==="number"&&isFinite(bin))?bin:0;
+  var b=bandForBin(bi);
+  var clamped=Math.max(b.padMin,Math.min(b.padMax,bi));
+  var padSpan=b.padMax-b.padMin;
+  var u=padSpan>0?((clamped-b.padMin)/padSpan):0;
+  return b.minMhz+u*(b.maxMhz-b.minMhz);
+ }
+ function calloutTag(rawTag,isDup,opts){
+  if(!isDup)return rawTag;
+  var o=opts||{};
+  var rt=normRadio(o.radio!=null?o.radio:o.type);
+  if(!rt&&typeof o.bin==="number"&&isFinite(o.bin))rt=bandForBin(o.bin).radio;
+  if(!rt&&typeof o.mhz==="number"&&isFinite(o.mhz))rt=bandFor(o.mhz).radio;
+  if(rt==="lte"){
+   var bd="";
+   if(o.band&&o.band!=="?")bd=String(o.band);
+   else if(o.freq){var fm=/^(B\d+)\b/.exec(String(o.freq));if(fm)bd=fm[1];}
+   return rawTag+" "+(bd||"LTE");
+  }
+  if(rt==="wifi"){
+   var wb=(typeof o.bin==="number"&&isFinite(o.bin))?bandForBin(o.bin):((typeof o.mhz==="number"&&isFinite(o.mhz))?bandFor(o.mhz,"wifi"):BANDS[1]);
+   return rawTag+(wb.id==="C"?" 5G":" 2G");
+  }
+  return rawTag;
+ }
+ return {BINS:BINS,BANDS:BANDS,normRadio:normRadio,bandFor:bandFor,bandForBin:bandForBin,mapBin:mapBin,binToMhz:binToMhz,calloutTag:calloutTag};
+})();
+function hudMapBin(mhz,radio){return SPEC_PROJ.mapBin(mhz,radio);}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  var c=$("hudScopeC");if(!c){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  HUD_FRM++;var x=c.getContext("2d"),W=1818,H=404,SH=332,WH=H-SH-2,nowMs=Date.now(),now=nowMs*0.001;
@@ -2471,7 +2534,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=SH-28,baseFar=74,peakH=236;
  for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
-  var bn=hudMapBin(c0.mhz||2437),amp=Math.max(4,Math.min(100,c0.sig+110));
+  var bn=hudMapBin(c0.mhz||2437,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
   var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey);
@@ -2538,8 +2601,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(66,p2.y),ty=30;
   var rawTag=String(p2.c.id).slice(0,12);
-  var bandTag=p2.c.mhz>=5000?" 5G":(p2.c.mhz>=2400?" 2G":"");
-  var baseTag=usedTag[rawTag]?(rawTag+bandTag):rawTag;
+  var baseTag=SPEC_PROJ.calloutTag(rawTag,!!usedTag[rawTag],{radio:p2.c.type,mhz:p2.c.mhz,bin:p2.bn,freq:p2.c.freq});
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
   var tw=p2.hot?160:136;
   var flipL=(p2.x+12+tw>pR-24);
@@ -2578,15 +2640,15 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   x.fillStyle=p2.hot?"#ffffff":"#2dccd3";x.fillText(p2.sig+" dBm",tx+7,ty+24);}
  // Sweeping frequency cursor anchored directly to its frequency chip
  var su=(now*0.07)%1,sx=pL+su*pW,sBin=Math.round(su*(HUD_BINS-1));
- var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+ var sMhz=SPEC_PROJ.binToMhz(sBin);
  var mTxt=(sMhz>=3000?(sMhz/1000).toFixed(2)+" GHz":Math.round(sMhz)+" MHz"),mxB=Math.max(pL+4,Math.min(pR-90,sx-42));
  x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,25);x.lineTo(sx+0.5,SH-20);x.stroke();
  x.fillStyle="#0b1120";x.fillRect(mxB,10,84,15);x.strokeStyle="#2dccd3";x.strokeRect(mxB+0.5,10.5,83,14);
  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,20);
  x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle="#b4bfd4";
- x.fillText("BAND A · LTE 700-2600 MHz",pL+10,SH-7);
- x.fillText("BAND B · ISM 2.40-2.48 GHz",bd1+10,SH-7);
- x.fillText("BAND C · U-NII 5.15-5.88 GHz",bd2+10,SH-7);
+ x.fillText(SPEC_PROJ.BANDS[0].label,pL+10,SH-7);
+ x.fillText(SPEC_PROJ.BANDS[1].label,bd1+10,SH-7);
+ x.fillText(SPEC_PROJ.BANDS[2].label,bd2+10,SH-7);
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
  var wx=HUD_WF.getContext("2d");
  var stepMs=10000/WH,elapsed=nowMs-HUD_WF_TS;
@@ -3280,9 +3342,7 @@ var BOOT_RAF=0;
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
  function arm(){armed=true;eb.className="go";}
- function mapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
-  if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
-  return Math.max(72,Math.min(BINS-4,Math.round((mhz-5150)/750*(BINS-76))+72));}
+ function mapBin(mhz){return SPEC_PROJ.mapBin(mhz,arguments[1]);}
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
@@ -3422,7 +3482,7 @@ var BOOT_RAF=0;
      var ex=pL+(e2.bin/(BINS-1))*pW,ey=baseNear-(binVal[e2.bin]*peakH/100);
      var ov=false;for(var pj=0;pj<placed.length;pj++)if(Math.abs(placed[pj]-ex)<220){ov=true;break;}
      if(ov)continue;placed.push(ex);
-     var lbl2=usedLbl[e2.lbl]?(e2.lbl+(e2.bin>=70?" 5G":" 2G")):e2.lbl;usedLbl[e2.lbl]=1;
+     var lbl2=SPEC_PROJ.calloutTag(e2.lbl,!!usedLbl[e2.lbl],{bin:e2.bin});usedLbl[e2.lbl]=1;
      var tw2=136,flip2=(ex+12+tw2>pR-28);
      var tx2=flip2?(ex-tw2-12):(ex+12);
      tx2=Math.max(pL+16,Math.min(pR-tw2-28,tx2));
@@ -3440,12 +3500,12 @@ var BOOT_RAF=0;
    if(frameP>0.2&&!morphing){
     x.font="700 11px 'JetBrains Mono',monospace";x.fillStyle="rgba(180,191,212,"+frameP.toFixed(2)+")";
     var compactBand=(pW<760);
-    x.fillText(compactBand?"LTE 700-2600":"BAND A · LTE 700-2600 MHz",pL+12,pBot-10);
-    x.fillText(compactBand?"ISM 2.4G":"BAND B · ISM 2.40-2.48 GHz",bd1+12,pBot-10);
-    x.fillText(compactBand?"U-NII 5G":"BAND C · U-NII 5.15-5.88 GHz",bd2+12,pBot-10);
+    x.fillText(compactBand?SPEC_PROJ.BANDS[0].compactLabel:SPEC_PROJ.BANDS[0].label,pL+12,pBot-10);
+    x.fillText(compactBand?SPEC_PROJ.BANDS[1].compactLabel:SPEC_PROJ.BANDS[1].label,bd1+12,pBot-10);
+    x.fillText(compactBand?SPEC_PROJ.BANDS[2].compactLabel:SPEC_PROJ.BANDS[2].label,bd2+12,pBot-10);
     if(t>=0.42){
      var sx=pL+su*pW;
-     var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+     var sMhz=SPEC_PROJ.binToMhz(sBin);
      var fastMode=(t<1.48);
      x.strokeStyle=fastMode?"rgba(255,255,255,0.68)":"rgba(45,204,211,0.34)";x.lineWidth=fastMode?1.5:1;
      x.beginPath();x.moveTo(sx+0.5,pTop+44);x.lineTo(sx+0.5,pBot-24);x.stroke();
@@ -3472,7 +3532,7 @@ var BOOT_RAF=0;
   var raw=[],wf=d.wifi||[];
   for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
-   raw.push({bin:mapBin(wf[i].mhz||2437),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
+   raw.push({bin:mapBin(wf[i].mhz||2437,"wifi"),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
   for(i=0;i<lc.length;i++){
    var c=lc[i];if(!c)continue;
@@ -3483,7 +3543,7 @@ var BOOT_RAF=0;
    var fr=bandFreq(bandOf(earfcn),earfcn);
    var lmhz=fr?parseFloat(fr.dl):NaN;
    if(!isFinite(lmhz))continue;
-   raw.push({bin:mapBin(lmhz),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
+   raw.push({bin:mapBin(lmhz,"lte"),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
   EMIT=raw;
   if(bootLoaded)return;
