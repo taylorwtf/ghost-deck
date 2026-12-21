@@ -29,17 +29,51 @@ import deck_server  # noqa: E402
 import usb_pull  # noqa: E402
 
 
-def _make_valid_pcap(total_size, fill_byte=b"\x00"):
-    hdr = b"\xd4\xc3\xb2\xa1" + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
-    return hdr + (fill_byte * max(0, total_size - len(hdr)))
+def _make_valid_pcap(total_size, fill_byte=b"\x00", magic=b"\xd4\xc3\xb2\xa1"):
+    endian = "<" if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    hdr = magic + struct.pack(endian + "HHlIII", 2, 4, 0, 0, 65535, 1)
+    if total_size <= len(hdr):
+        return hdr
+    rem = total_size - len(hdr)
+    assert rem >= 16, "PCAP with packet data requires total_size >= 40"
+    payload_len = rem - 16
+    pkt_hdr = struct.pack(endian + "IIII", 1, 0, payload_len, payload_len)
+    return hdr + pkt_hdr + (fill_byte * payload_len)
 
 
-def _make_valid_dlf(total_size, fill_byte=None):
-    rec_len = min(total_size, 65535)
-    hdr = struct.pack("<HHQ", rec_len, 0xB0C0, 1)
-    rem = max(0, total_size - len(hdr))
-    body = os.urandom(rem) if fill_byte is None else (fill_byte * rem)
-    return hdr + body
+def _make_valid_pcapng(total_size=64, big_endian=False):
+    endian = ">" if big_endian else "<"
+    shb = struct.pack(endian + "IIIHHqI", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0, -1, 28)
+    assert len(shb) == 28
+    if total_size <= len(shb):
+        return shb
+    rem = total_size - len(shb)
+    assert rem >= 12 and rem % 4 == 0
+    idb = (
+        struct.pack(endian + "II", 0x00000001, rem)
+        + (b"\x00" * (rem - 12))
+        + struct.pack(endian + "I", rem)
+    )
+    return shb + idb
+
+
+def _make_valid_dlf(total_size, fill_byte=None, log_code=0xB0C0):
+    assert total_size >= 12
+    parts = []
+    rem = total_size
+    seq = 1
+    while rem > 0:
+        if rem > 65535:
+            rec_len = rem - 12 if (rem - 65535) < 12 else 65535
+        else:
+            rec_len = rem
+        body_len = rec_len - 12
+        hdr = struct.pack("<HHQ", rec_len, log_code, seq)
+        body = os.urandom(body_len) if fill_byte is None else (fill_byte * body_len)
+        parts.append(hdr + body)
+        rem -= rec_len
+        seq += 1
+    return b"".join(parts)
 
 
 def _resp_hmac(token, path, nonce):
@@ -81,6 +115,9 @@ class TestUsbPull(unittest.TestCase):
 
         self.remote_files = {}
         self.streaming_files = {}
+        self.truncated_files = {}
+        self.truncated_listing = None
+        self.omit_content_length_files = set()
         self.custom_listing_html = None
         self.download_counts = {}
         self.server_enabled = True
@@ -104,12 +141,24 @@ class TestUsbPull(unittest.TestCase):
                     self.end_headers()
                     return
                 if self.path == "/":
+                    if test_case.truncated_listing is not None:
+                        declared_len, partial_body = test_case.truncated_listing
+                        self.send_response(200)
+                        self._send_auth_header()
+                        self.send_header("Content-Type", "text/html")
+                        self.send_header("Content-Length", str(declared_len))
+                        self.end_headers()
+                        self.wfile.write(partial_body)
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
                     if test_case.custom_listing_html is not None:
                         body = test_case.custom_listing_html.encode("utf-8")
                     else:
                         all_names = sorted(
                             set(test_case.remote_files.keys())
                             | set(test_case.streaming_files.keys())
+                            | set(test_case.truncated_files.keys())
                         )
                         links = "\n".join(
                             f'<a href="{name}">{name}</a>' for name in all_names
@@ -123,6 +172,19 @@ class TestUsbPull(unittest.TestCase):
                     self.wfile.write(body)
                     return
                 name = self.path.lstrip("/")
+                if name in test_case.truncated_files:
+                    test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
+                    declared_len, partial_data = test_case.truncated_files[name]
+                    self.send_response(200)
+                    self._send_auth_header()
+                    self.send_header("Content-Type", "application/octet-stream")
+                    if declared_len is not None:
+                        self.send_header("Content-Length", str(declared_len))
+                    self.end_headers()
+                    self.wfile.write(partial_data)
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 if name in test_case.streaming_files:
                     test_case.download_counts[name] = test_case.download_counts.get(name, 0) + 1
                     total_len, chunk_iter = test_case.streaming_files[name]
@@ -140,9 +202,13 @@ class TestUsbPull(unittest.TestCase):
                     self.send_response(200)
                     self._send_auth_header()
                     self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(data)))
+                    if name not in test_case.omit_content_length_files:
+                        self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
+                    self.wfile.flush()
+                    if name in test_case.omit_content_length_files:
+                        self.close_connection = True
                     return
                 self.send_response(404)
                 self.end_headers()
@@ -392,7 +458,13 @@ class TestUsbPull(unittest.TestCase):
         total_bytes = 16 * 1024 * 1024
         chunk_size = 64 * 1024
         pcap_hdr = b"\xd4\xc3\xb2\xa1" + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
-        first_chunk = pcap_hdr + (b"\x5a" * (chunk_size - len(pcap_hdr)))
+        pkt_payload_len = total_bytes - len(pcap_hdr) - 16
+        pkt_hdr = struct.pack("<IIII", 1, 0, pkt_payload_len, pkt_payload_len)
+        first_chunk = (
+            pcap_hdr
+            + pkt_hdr
+            + (b"\x5a" * (chunk_size - len(pcap_hdr) - len(pkt_hdr)))
+        )
         body_chunk = bytes(range(256)) * (chunk_size // 256)
         num_chunks = total_bytes // chunk_size
 
@@ -544,6 +616,186 @@ class TestUsbPull(unittest.TestCase):
             self.assertTrue(res["ok"], f"Expected ok=True for {key}, got {res}")
             self.assertEqual(res["head"], payload)
             self.assertEqual(res["len"], len(payload))
+
+    def test_truncated_content_length_pcap_rejected_logged_and_retried_next_cycle(self):
+        full_pcap = _make_valid_pcap(4096, b"P")
+        # Simulate USB tunnel drop after 124 bytes of a 4096-byte .pcap
+        self.truncated_files["drop.pcap"] = (len(full_pcap), full_pcap[:124])
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got1 = usb_pull.sync()
+        self.assertEqual(got1, 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        self.assertTrue(
+            any("drop.pcap" in msg and "Truncated" in msg for msg in cm.output),
+            cm.output,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st1 = json.load(fh)
+        self.assertEqual(st1["status"], "ok")
+        self.assertEqual(st1["pulled"], 0)
+        self.assertEqual(st1["files"], 0)
+        self.assertEqual(st1["errors"], 1)
+        self.assertIn("drop.pcap", st1["last_error"])
+        self.assertIn("124", st1["last_error"])
+        self.assertIn("4096", st1["last_error"])
+
+        # Next cycle serves the complete file -> must retry and commit it
+        self.truncated_files.pop("drop.pcap")
+        self.remote_files["drop.pcap"] = full_pcap
+        got2 = usb_pull.sync()
+        self.assertEqual(got2, 1)
+        self.assertEqual(self.download_counts["drop.pcap"], 2)
+        dst = os.path.join(self.out_dir, "drop.pcap")
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), full_pcap)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertEqual(st2["status"], "ok")
+        self.assertEqual(st2["pulled"], 1)
+        self.assertEqual(st2["files"], 1)
+        self.assertEqual(st2["errors"], 0)
+        self.assertIsNone(st2["last_error"])
+
+    def test_truncated_content_length_dlf_rejected_and_reported(self):
+        full_dlf = _make_valid_dlf(2048, b"D")
+        self.truncated_files["drop.dlf"] = (len(full_dlf), full_dlf[:128])
+
+        with self.assertLogs("usb_pull", level="WARNING"):
+            got = usb_pull.sync()
+        self.assertEqual(got, 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["errors"], 1)
+        self.assertIn("drop.dlf", st["last_error"])
+
+    def test_truncated_content_length_listing_returns_none_and_channel_down(self):
+        partial_html = b'<html><body><a href="a.pcap">a.pcap</a>'
+        self.truncated_listing = (len(partial_html) + 500, partial_html)
+
+        self.assertIsNone(usb_pull.listing())
+        res = usb_pull.sync()
+        self.assertEqual(res, "channel_down")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "channel_down")
+
+    def test_omitted_content_length_truncation_caught_by_framing_validation(self):
+        full_pcap = _make_valid_pcap(1024, b"A")
+        full_pcapng = _make_valid_pcapng(128)
+        full_dlf = _make_valid_dlf(1024, b"B")
+        self.truncated_files["trunc_pcap.pcap"] = (None, full_pcap[:100])
+        self.truncated_files["trunc_ng.pcap"] = (None, full_pcapng[:80])
+        self.truncated_files["trunc_dlf.dlf"] = (None, full_dlf[:100])
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+        self.assertEqual(got, 0)
+        self.assertEqual(os.listdir(self.out_dir), [])
+        self.assertEqual(len(cm.output), 3)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["errors"], 3)
+        self.assertIsNotNone(st["last_error"])
+
+    def test_excess_bytes_beyond_content_length_aborts_mid_stream(self):
+        class _OverstreamingResp:
+            def __init__(self, cl, chunks):
+                self.headers = {"Content-Length": str(cl)}
+                self._chunks = list(chunks)
+                self.reads = 0
+
+            def read(self, _amt=-1):
+                self.reads += 1
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # _read_bounded fails fast on chunk 2 (10 + 10 > 15) without reading chunk 3
+        resp1 = _OverstreamingResp(15, [b"a" * 10, b"b" * 10, b"c" * 10])
+        with self.assertRaisesRegex(ValueError, "exceeds Content-Length"):
+            usb_pull._read_bounded(resp1, max_bytes=1024, chunk_size=10)
+        self.assertEqual(resp1.reads, 2)
+
+        # _download_file fails fast on chunk 2 before flush/fsync
+        resp2 = _OverstreamingResp(15, [b"a" * 10, b"b" * 10, b"c" * 10])
+        tmp_path = os.path.join(self.tmpdir, "overstream.pcap.part")
+        with mock.patch("usb_pull._open_authenticated", return_value=resp2):
+            with self.assertRaisesRegex(ValueError, "exceeds Content-Length"):
+                usb_pull._download_file("over.pcap", tmp_path, self.test_token, 1024)
+        self.assertEqual(resp2.reads, 2)
+
+    def test_validate_capture_file_framing_edge_cases(self):
+        def _check(filename, data):
+            p = os.path.join(self.tmpdir, filename)
+            with open(p, "wb") as fh:
+                fh.write(data)
+            return usb_pull.validate_capture_file(p, filename)
+
+        # Header-only 24-byte PCAP (zero packets) is valid for LE and BE magics
+        for magic in (
+            b"\xd4\xc3\xb2\xa1",
+            b"\xa1\xb2\xc3\xd4",
+            b"\x4d\x3c\xb2\xa1",
+            b"\xa1\xb2\x3c\x4d",
+        ):
+            self.assertTrue(_check("hdr_only.pcap", _make_valid_pcap(24, magic=magic)))
+
+        # Multi-packet LE and BE PCAPs are valid
+        le_multi = (
+            b"\xd4\xc3\xb2\xa1"
+            + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
+            + struct.pack("<IIII", 1, 0, 5, 5)
+            + b"hello"
+            + struct.pack("<IIII", 2, 0, 3, 3)
+            + b"bye"
+        )
+        self.assertTrue(_check("le_multi.pcap", le_multi))
+        self.assertFalse(_check("le_trunc_pkt.pcap", le_multi[:-1]))
+        self.assertFalse(_check("le_trunc_hdr.pcap", le_multi + b"\x00" * 8))
+        self.assertFalse(_check("le_trailing.pcap", le_multi + b"\x00"))
+
+        be_multi = (
+            b"\xa1\xb2\xc3\xd4"
+            + struct.pack(">HHlIII", 2, 4, 0, 0, 65535, 1)
+            + struct.pack(">IIII", 1, 0, 4, 4)
+            + b"abcd"
+        )
+        self.assertTrue(_check("be_multi.pcap", be_multi))
+        self.assertFalse(_check("be_trunc.pcap", be_multi[:-2]))
+
+        # PCAPNG valid LE & BE, single SHB & multi-block, plus malformed cases
+        self.assertTrue(_check("ng_shb.pcap", _make_valid_pcapng(28)))
+        self.assertTrue(_check("ng_le.pcap", _make_valid_pcapng(128, big_endian=False)))
+        self.assertTrue(_check("ng_be.pcap", _make_valid_pcapng(128, big_endian=True)))
+        bad_ng_trail = bytearray(_make_valid_pcapng(128))
+        bad_ng_trail[-4:] = struct.pack("<I", 96)  # mismatches leading 100
+        self.assertFalse(_check("ng_bad_trail.pcap", bytes(bad_ng_trail)))
+        self.assertFalse(_check("ng_trunc.pcap", _make_valid_pcapng(128)[:-4]))
+
+        # Multi-record DLF valid & invalid second record
+        dlf_multi = _make_valid_dlf(32, b"A") + _make_valid_dlf(48, b"B")
+        self.assertTrue(_check("dlf_multi.dlf", dlf_multi))
+        self.assertFalse(_check("dlf_trunc2.dlf", dlf_multi[:-1]))
+        bad_second_zero = _make_valid_dlf(32, b"A") + struct.pack("<HHQ", 16, 0, 2) + b"\x00" * 4
+        self.assertFalse(_check("dlf_zero2.dlf", bad_second_zero))
+        bad_second_short_ln = _make_valid_dlf(32, b"A") + struct.pack("<HHQ", 8, 0xB0C0, 2)
+        self.assertFalse(_check("dlf_short_ln2.dlf", bad_second_short_ln))
 
 
 if __name__ == "__main__":

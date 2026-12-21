@@ -67,17 +67,26 @@ HEADER_TOKEN = "X-USB-Pull-Token"
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
 
-_PCAP_MAGICS = frozenset(
+_PCAP_LE_MAGICS = frozenset(
     (
         b"\xd4\xc3\xb2\xa1",  # little-endian microsecond
-        b"\xa1\xb2\xc3\xd4",  # big-endian microsecond
         b"\x4d\x3c\xb2\xa1",  # little-endian nanosecond
+    )
+)
+_PCAP_BE_MAGICS = frozenset(
+    (
+        b"\xa1\xb2\xc3\xd4",  # big-endian microsecond
         b"\xa1\xb2\x3c\x4d",  # big-endian nanosecond
     )
 )
+_PCAP_MAGICS = _PCAP_LE_MAGICS | _PCAP_BE_MAGICS
 _PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+_PCAPNG_BOM_LE = b"\x4d\x3c\x2b\x1a"
+_PCAPNG_BOM_BE = b"\x1a\x2b\x3c\x4d"
 _MIN_PCAP_BYTES = 24
+_PCAP_PKT_HDR_BYTES = 16
 _MIN_PCAPNG_BYTES = 28
+_MIN_PCAPNG_BLOCK_BYTES = 12
 _MIN_DLF_BYTES = 12
 
 
@@ -278,7 +287,15 @@ def _read_bounded(resp, max_bytes, chunk_size=CHUNK_SIZE):
         total += len(chunk)
         if total > max_bytes:
             raise ValueError(f"Response body exceeds limit {max_bytes}")
+        if cl is not None and total > cl:
+            raise ValueError(
+                f"Response body exceeds Content-Length ({total} > {cl})"
+            )
         chunks.append(chunk)
+    if cl is not None and total != cl:
+        raise ValueError(
+            f"Truncated response body: received {total} of {cl} bytes"
+        )
     return b"".join(chunks)
 
 
@@ -306,36 +323,124 @@ def _resolve_within_dir(out_dir, filename):
     return candidate
 
 
+def _validate_pcap_stream(fh, size, endian):
+    if size < _MIN_PCAP_BYTES:
+        return False
+    pkt_fmt = endian + "IIII"
+    offset = _MIN_PCAP_BYTES
+    fh.seek(offset)
+    while offset < size:
+        if size - offset < _PCAP_PKT_HDR_BYTES:
+            return False
+        pkt_hdr = fh.read(_PCAP_PKT_HDR_BYTES)
+        if len(pkt_hdr) != _PCAP_PKT_HDR_BYTES:
+            return False
+        _ts_sec, _ts_subsec, incl_len, _orig_len = struct.unpack(pkt_fmt, pkt_hdr)
+        offset += _PCAP_PKT_HDR_BYTES
+        if incl_len > size - offset:
+            return False
+        offset += incl_len
+        if incl_len:
+            fh.seek(offset)
+    return offset == size
+
+
+def _validate_pcapng_stream(fh, size):
+    if size < _MIN_PCAPNG_BYTES:
+        return False
+    offset = 0
+    endian = None
+    fh.seek(0)
+    while offset < size:
+        if size - offset < _MIN_PCAPNG_BLOCK_BYTES:
+            return False
+        hdr = fh.read(8)
+        if len(hdr) != 8:
+            return False
+        block_type_bytes = hdr[:4]
+        block_len_bytes = hdr[4:8]
+        if block_type_bytes == _PCAPNG_MAGIC:
+            if size - offset < _MIN_PCAPNG_BYTES:
+                return False
+            bom = fh.read(4)
+            if bom == _PCAPNG_BOM_LE:
+                endian = "<"
+            elif bom == _PCAPNG_BOM_BE:
+                endian = ">"
+            else:
+                return False
+            min_block_len = _MIN_PCAPNG_BYTES
+        else:
+            if endian is None:
+                return False
+            min_block_len = _MIN_PCAPNG_BLOCK_BYTES
+        block_len = struct.unpack(endian + "I", block_len_bytes)[0]
+        if (
+            block_len < min_block_len
+            or (block_len % 4) != 0
+            or block_len > size - offset
+        ):
+            return False
+        fh.seek(offset + block_len - 4)
+        trail = fh.read(4)
+        if len(trail) != 4:
+            return False
+        trailing_len = struct.unpack(endian + "I", trail)[0]
+        if trailing_len != block_len:
+            return False
+        offset += block_len
+    return offset == size and endian is not None
+
+
+def _validate_dlf_stream(fh, size):
+    if size < _MIN_DLF_BYTES:
+        return False
+    offset = 0
+    fh.seek(0)
+    while offset < size:
+        if size - offset < _MIN_DLF_BYTES:
+            return False
+        hdr = fh.read(_MIN_DLF_BYTES)
+        if len(hdr) != _MIN_DLF_BYTES:
+            return False
+        ln, log_code, _qc_time = struct.unpack("<HHQ", hdr)
+        if ln < _MIN_DLF_BYTES or ln > 65535 or ln > size - offset:
+            return False
+        if log_code == 0:
+            return False
+        offset += ln
+        if ln > _MIN_DLF_BYTES:
+            fh.seek(offset)
+    return offset == size
+
+
 def validate_capture_file(path, filename):
-    """Validate basic magic bytes / framing for `.pcap` and `.dlf` captures."""
+    """Validate full capture record/block framing to EOF for `.pcap` and `.dlf`."""
     try:
         st = os.stat(path)
     except OSError:
         return False
     size = st.st_size
-    if filename.endswith(".pcap"):
-        if size < _MIN_PCAP_BYTES:
+    try:
+        if filename.endswith(".pcap"):
+            if size < _MIN_PCAP_BYTES:
+                return False
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+                if magic in _PCAP_LE_MAGICS:
+                    return _validate_pcap_stream(fh, size, "<")
+                if magic in _PCAP_BE_MAGICS:
+                    return _validate_pcap_stream(fh, size, ">")
+                if magic == _PCAPNG_MAGIC:
+                    return _validate_pcapng_stream(fh, size)
             return False
-        with open(path, "rb") as fh:
-            magic = fh.read(4)
-        if magic in _PCAP_MAGICS:
-            return True
-        if magic == _PCAPNG_MAGIC and size >= _MIN_PCAPNG_BYTES:
-            return True
+        if filename.endswith(".dlf"):
+            if size < _MIN_DLF_BYTES:
+                return False
+            with open(path, "rb") as fh:
+                return _validate_dlf_stream(fh, size)
+    except OSError:
         return False
-    if filename.endswith(".dlf"):
-        if size < _MIN_DLF_BYTES:
-            return False
-        with open(path, "rb") as fh:
-            hdr = fh.read(_MIN_DLF_BYTES)
-        if len(hdr) < _MIN_DLF_BYTES:
-            return False
-        ln, log_code, _qc_time = struct.unpack("<HHQ", hdr)
-        if ln < _MIN_DLF_BYTES or ln > 65535 or ln > size:
-            return False
-        if log_code == 0:
-            return False
-        return True
     return False
 
 
@@ -430,7 +535,16 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
                     raise ValueError(
                         f"Capture {filename} stream exceeds limit {max_bytes}"
                     )
+                if cl is not None and written > cl:
+                    raise ValueError(
+                        f"Capture {filename} stream exceeds Content-Length "
+                        f"({written} > {cl})"
+                    )
                 fh.write(chunk)
+            if cl is not None and written != cl:
+                raise ValueError(
+                    f"Truncated capture {filename}: received {written} of {cl} bytes"
+                )
             fh.flush()
             os.fsync(fh.fileno())
     return written
@@ -498,7 +612,9 @@ def _update_state_channel_down(state_path=None, out_dir=None):
         LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
 
 
-def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
+def _update_state_ok(
+    pulled, evicted, state_path=None, out_dir=None, errors=0, last_error=None
+):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
@@ -511,6 +627,8 @@ def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
             "pulled": pulled,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": bounded_evicted,
+            "errors": errors,
+            "last_error": last_error,
         }
 
     try:
@@ -551,6 +669,8 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
     attempts = 0
+    errors = 0
+    last_error = None
 
     for fname in files:
         if attempts >= MAX_FILES_PER_SYNC:
@@ -576,7 +696,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         try:
             written = _download_file(fname, tmp, tok, effective_max, base=base)
             if not validate_capture_file(tmp, fname):
-                raise ValueError(f"Invalid capture header for {fname}")
+                raise ValueError(f"Invalid capture framing for {fname}")
             newly_evicted = []
             _kept, fits = enforce_cap(
                 target_out, target_cap, reserve=written, evicted_out=newly_evicted
@@ -588,7 +708,10 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
                 raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
             got += 1
-        except Exception:
+        except Exception as exc:
+            errors += 1
+            last_error = f"{fname}: {exc}"
+            LOGGER.warning("Failed to pull capture %s: %s", fname, exc)
             try:
                 os.unlink(tmp)
             except OSError:
@@ -597,7 +720,14 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     newly_evicted = []
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted, state_path=target_state, out_dir=target_out)
+    _update_state_ok(
+        got,
+        evicted,
+        state_path=target_state,
+        out_dir=target_out,
+        errors=errors,
+        last_error=last_error,
+    )
     _last_sync_status = "ok"
     return got
 

@@ -25,29 +25,51 @@ import usb_pull
 
 
 def _make_valid_pcap(total_size=64, magic=b"\xd4\xc3\xb2\xa1"):
-    hdr = magic + struct.pack("<HHlIII", 2, 4, 0, 0, 65535, 1)
+    endian = "<" if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+    hdr = magic + struct.pack(endian + "HHlIII", 2, 4, 0, 0, 65535, 1)
     assert len(hdr) == 24
     if total_size <= len(hdr):
         return hdr
-    return hdr + (b"\x00" * (total_size - len(hdr)))
+    rem = total_size - len(hdr)
+    assert rem >= 16, "PCAP with packet data requires total_size >= 40"
+    payload_len = rem - 16
+    pkt_hdr = struct.pack(endian + "IIII", 1, 0, payload_len, payload_len)
+    return hdr + pkt_hdr + (b"\x00" * payload_len)
 
 
 def _make_valid_pcapng(total_size=64):
-    hdr = b"\x0a\x0d\x0d\x0a" + (b"\x1c\x00\x00\x00" * 6)
-    assert len(hdr) == 28
-    if total_size <= len(hdr):
-        return hdr
-    return hdr + (b"\x00" * (total_size - len(hdr)))
+    shb = struct.pack("<IIIHHqI", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0, -1, 28)
+    assert len(shb) == 28
+    if total_size <= len(shb):
+        return shb
+    rem = total_size - len(shb)
+    assert rem >= 12 and rem % 4 == 0
+    idb = (
+        struct.pack("<II", 0x00000001, rem)
+        + (b"\x00" * (rem - 12))
+        + struct.pack("<I", rem)
+    )
+    return shb + idb
 
 
 def _make_valid_dlf(total_size=64, log_code=0xB0C0):
     assert total_size >= 12
-    rec_len = min(total_size, 65535)
-    body_len = rec_len - 12
-    rec = struct.pack("<HHQ", rec_len, log_code, 0x1000000000) + (b"\xaa" * body_len)
-    if total_size > len(rec):
-        rec += b"\x00" * (total_size - len(rec))
-    return rec
+    parts = []
+    rem = total_size
+    seq = 1
+    while rem > 0:
+        if rem > 65535:
+            rec_len = rem - 12 if (rem - 65535) < 12 else 65535
+        else:
+            rec_len = rem
+        body_len = rec_len - 12
+        rec = struct.pack("<HHQ", rec_len, log_code, 0x1000000000 + seq) + (
+            b"\xaa" * body_len
+        )
+        parts.append(rec)
+        rem -= rec_len
+        seq += 1
+    return b"".join(parts)
 
 
 def _compute_hmac(token, direction, path, nonce):
