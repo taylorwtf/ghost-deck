@@ -215,6 +215,7 @@ DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+_DECODE_LOCK = threading.Lock()
 
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
@@ -1647,14 +1648,27 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "decode":
+        if not _DECODE_LOCK.acquire(blocking=False):
+            evt("LTE", "dlf decode skipped: already in progress")
+            return {"ok": False, "busy": True, "err": "decode already in progress"}
         try:
             out = subprocess.run(
                 ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
                 capture_output=True, text=True, timeout=300)
-            evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
-            return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
+            stdout_txt = out.stdout or ""
+            stderr_txt = out.stderr or ""
+            if out.returncode == 2:
+                evt("LTE", "dlf decode skipped: already in progress")
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            evt("LTE", "dlf decode: " + (stdout_txt or stderr_txt).strip()[:200])
+            if out.returncode == 0:
+                return {"ok": True, "out": stdout_txt[:500], "err": stderr_txt[:300]}
+            err_msg = stderr_txt.strip()[:300] or f"decode failed (exit {out.returncode})"
+            return {"ok": False, "returncode": out.returncode, "out": stdout_txt[:500], "err": err_msg}
         except Exception as e:
             return {"ok": False, "err": str(e)}
+        finally:
+            _DECODE_LOCK.release()
     if a == "export":
         try:
             import hashlib, csv as _csv

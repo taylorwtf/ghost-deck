@@ -192,6 +192,88 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("connection refused", res["err"])
 
+    def test_decode_action_success_busy_and_error_exit_codes(self):
+        ok_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=0,
+            stdout='{"rrc_parsed": 3, "cells": 1, "mibs": 1, "pages": 0}\n',
+            stderr="",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=ok_proc) as mock_run:
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertTrue(res["ok"])
+        self.assertIn('"rrc_parsed": 3', res["out"])
+        mock_run.assert_called_once()
+
+        busy_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=2,
+            stdout="",
+            stderr="decode_busy\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=busy_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertEqual(
+            res,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+
+        err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="db_err database is locked\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=err_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["returncode"], 1)
+        self.assertIn("db_err database is locked", res["err"])
+
+        silent_err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", return_value=silent_err_proc):
+            res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["err"], "decode failed (exit 1)")
+
+    def test_decode_action_in_process_lock_rejects_overlapping_request(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_run(*args, **kwargs):
+            calls.append(args)
+            entered.set()
+            release.wait(timeout=5)
+            return subprocess.CompletedProcess(
+                args=args[0], returncode=0, stdout='{"rrc_parsed": 0}\n', stderr=""
+            )
+
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=slow_run):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut1 = pool.submit(deck_server.do_action, {"action": "decode"}, self.token)
+                self.assertTrue(entered.wait(timeout=5), "first decode did not enter subprocess.run")
+                res2 = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+                self.assertEqual(
+                    res2,
+                    {"ok": False, "busy": True, "err": "decode already in progress"},
+                )
+                release.set()
+                res1 = fut1.result(timeout=5)
+                self.assertTrue(res1["ok"])
+
+            # Lock must be released after first call finishes
+            release.set()
+            res3 = deck_server.do_action({"action": "decode"}, auth_token=self.token)
+            self.assertTrue(res3["ok"])
+
+        self.assertEqual(len(calls), 2)
+
 
 class TestDoPostSafety(unittest.TestCase):
     def setUp(self):
@@ -338,6 +420,43 @@ class TestDoPostSafety(unittest.TestCase):
         parsed = [json.loads(ln) for ln in lines]
         indices = sorted(int(rec["params"]["idx"]) for rec in parsed)
         self.assertEqual(indices, list(range(count)))
+
+    def test_api_action_decode_error_and_busy_logged_in_actlog(self):
+        err_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=1,
+            stdout="",
+            stderr="db_err commit failed\n",
+        )
+        busy_proc = subprocess.CompletedProcess(
+            args=["lte_decode.py", "--once"],
+            returncode=2,
+            stdout="",
+            stderr="decode_busy\n",
+        )
+        with mock.patch.object(deck_server.subprocess, "run", side_effect=[err_proc, busy_proc]):
+            code1, body1 = self._post_json("/api/action", {"action": "decode"})
+            code2, body2 = self._post_json("/api/action", {"action": "decode"})
+
+        self.assertEqual(code1, 200)
+        self.assertFalse(body1["ok"])
+        self.assertIn("db_err commit failed", body1["err"])
+
+        self.assertEqual(code2, 200)
+        self.assertEqual(
+            body2,
+            {"ok": False, "busy": True, "err": "decode already in progress"},
+        )
+
+        with open(self.actlog_file, "r", encoding="utf-8") as f:
+            recs = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["action"], "decode")
+        self.assertFalse(recs[0]["result"]["ok"])
+        self.assertIn("db_err commit failed", recs[0]["result"]["err"])
+        self.assertEqual(recs[1]["action"], "decode")
+        self.assertFalse(recs[1]["result"]["ok"])
+        self.assertTrue(recs[1]["result"]["busy"])
 
 
 if __name__ == "__main__":
