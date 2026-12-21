@@ -8,8 +8,9 @@ Stage 1 (always passive, zero device writes):
   ``lte_watch.py``, or other processes).
 
 Stage 2 (opt-in only, gated by ``DECK_LAB_MODEM_PROBE=1`` and exclusive ``flock``):
-- Skips any node held by ``rild``, ``qmuxd``, ``lte_watch.py``, or any other
-  process with ``STANDBY_NODE_BUSY``.
+- Skips any exclusive character device held by ``rild``, ``qmuxd``, ``lte_watch.py``,
+  or any other process with ``STANDBY_NODE_BUSY``; allows client connects to shared
+  ``qmuxd``-held Unix domain sockets (``qmux_socket``).
 - Probes uncontested serial nodes using the strict read-only AT allowlist
   (``AT``, ``ATI``, ``AT+CGMR``, ``AT+CSQ``, ``AT+CFUN?``) bounded to 1.5s via
   ``select``.
@@ -42,6 +43,7 @@ from . import (
     STANDBY_LOCK_CONTENDED,
     STANDBY_NODE_ABSENT,
     STANDBY_NODE_BUSY,
+    STANDBY_NO_LISTENER,
     STANDBY_OPT_IN_REQUIRED,
     STANDBY_PERMISSION_DENIED,
     STANDBY_UNSUPPORTED,
@@ -144,6 +146,8 @@ def _aggregate_stage2_status(
     statuses = [str(r.get("status", STANDBY_UNSUPPORTED)) for r in stage2_results]
     if statuses and all(s == STANDBY_NODE_BUSY for s in statuses):
         return STANDBY_NODE_BUSY, STANDBY_NODE_BUSY
+    if statuses and all(s == STANDBY_NO_LISTENER for s in statuses):
+        return STANDBY_NO_LISTENER, STANDBY_NO_LISTENER
     if statuses and all(s == STANDBY_PERMISSION_DENIED for s in statuses):
         return STANDBY_PERMISSION_DENIED, STANDBY_PERMISSION_DENIED
     if statuses and all(s == STANDBY_NODE_ABSENT for s in statuses):
@@ -227,8 +231,13 @@ class ModemCtrlProbe:
                 path = str(node["path"])
                 kind = str(node["kind"])
                 holders = list(node.get("holders", []))  # type: ignore[arg-type]
+                is_shared_socket = bool(
+                    node.get("shared_socket")
+                    or kind == "qmux_socket"
+                    or node.get("file_type") == "socket"
+                )
 
-                if node.get("busy") or holders:
+                if node.get("busy") or (not is_shared_socket and holders):
                     stage2_results.append(
                         {
                             "path": path,
