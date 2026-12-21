@@ -530,6 +530,16 @@ def run_probe(
             }
             if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
                 htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
+            if (
+                loopback_mode
+                and htb_target == config.wg_iface
+                and isinstance(wg_result, dict)
+                and wg_result.get("peer_netns")
+            ):
+                if _runner_accepts_kwarg(htb_runner, "peer_iface"):
+                    htb_kwargs["peer_iface"] = config.wg_peer_iface
+                if _runner_accepts_kwarg(htb_runner, "peer_netns"):
+                    htb_kwargs["peer_netns"] = str(wg_result["peer_netns"])
 
             htb_result = htb_runner(**htb_kwargs)
             if isinstance(htb_result, dict) and isinstance(htb_result.get("pre_qdisc"), dict):
