@@ -8,6 +8,10 @@ _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+try:
+    from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
+except ImportError:  # pragma: no cover - package import path
+    from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -31,6 +35,21 @@ PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
+_DEFAULT_RF_DB_MAX_BYTES = 250 * 1024 * 1024
+
+
+def _parse_max_bytes_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+RF_DB_MAX_BYTES = _parse_max_bytes_env("DECK_RF_DB_MAX_BYTES", _DEFAULT_RF_DB_MAX_BYTES)
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -39,8 +58,14 @@ TABLE_RETENTION_S = {
     "sib1": RETENTION_S,
     "mib": RETENTION_S,
     "paging": RETENTION_S,
+    "gnss": RETENTION_S,
+    "wifi": 30 * 86400,
+    "ring_manifest": 30 * 86400,
 }
-LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
+TABLE_TS_COL = {
+    "wifi": "last",
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -113,6 +138,8 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
     _migrate_watch_and_notes_uniqueness(c)
     c.commit()
@@ -164,12 +191,23 @@ def wpa(cmd):
 _LAST_DUMPSYS_DISCONNECTED = False
 
 
+def _sanitize_mwifiinfo_ssid(raw_ssid):
+    ssid = raw_ssid.strip()
+    if len(ssid) >= 2 and ssid[0] == '"' and ssid[-1] == '"':
+        ssid = ssid[1:-1]
+    return ssid.strip() or "<hidden>"
+
+
 def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
     """Validate Wi-Fi BSS attributes before inserting into rf.db (ZERO-MOCK)."""
     if not isinstance(bssid, str):
         return False
     bssid_clean = bssid.strip().lower()
-    if not bssid_clean or ":" not in bssid_clean or bssid_clean == "00:00:00:00:00:00":
+    if (
+        not bssid_clean
+        or ":" not in bssid_clean
+        or bssid_clean in ("00:00:00:00:00:00", "02:00:00:00:00:00")
+    ):
         return False
     try:
         rssi_val = int(rssi)
@@ -178,7 +216,7 @@ def is_valid_wifi_row(bssid, mhz, rssi, ssid=None, supplicant_state=None):
         return False
     if rssi_val < -120 or rssi_val > -1:
         return False
-    if not ((2412 <= mhz_val <= 2484) or (5160 <= mhz_val <= 5900)):
+    if not ((2400 <= mhz_val <= 2500) or (4900 <= mhz_val <= 7125)):
         return False
     if ssid is not None:
         ssid_clean = str(ssid).strip().strip('"').strip().lower()
@@ -217,14 +255,14 @@ def parse_dumpsys_wifi(out):
         for ln in out.splitlines():
             if "mWifiInfo " not in ln:
                 continue
-            m_ssid = re.search(r"SSID:\s*([^,]+)", ln)
+            m_ssid = re.search(r"SSID:\s*(.*?),\s*BSSID:", ln)
             m_bssid = re.search(r"BSSID:\s*([0-9a-fA-F:]{17})", ln)
             m_state = re.search(r"Supplicant state:\s*([^,]+)", ln)
             m_rssi = re.search(r"RSSI:\s*(-?\d+)", ln)
             m_freq = re.search(r"Frequency:\s*(-?\d+)MHz", ln)
             sup_state = m_state.group(1).strip().upper() if m_state else ""
             if m_ssid and m_bssid and m_rssi and m_freq:
-                ssid = m_ssid.group(1).strip()
+                ssid = _sanitize_mwifiinfo_ssid(m_ssid.group(1))
                 bssid = m_bssid.group(1).strip()
                 rssi = int(m_rssi.group(1))
                 mhz = int(m_freq.group(1))
@@ -256,30 +294,6 @@ def hist_add(db, key, v, now):
     if now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
-
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
-    if now < RETENTION_S:
-        return 0
-    cutoff = now - RETENTION_S
-    total_deleted = 0
-    for _ in range(max_batches):
-        cur = db.execute(
-            "DELETE FROM rssi_hist WHERE rowid IN ("
-            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
-            ")",
-            (cutoff, batch_size),
-        )
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        db.commit()
-        total_deleted += deleted
-        if deleted < batch_size:
-            break
-    if total_deleted > 0:
-        try:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
-    return total_deleted
 
 WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifiscan/wifi_scan.json",
@@ -402,8 +416,8 @@ def wifi_poll(db, oui, st):
             vend = oui.get(b6, "")
             row = db.execute("SELECT first FROM wifi WHERE bssid=?", (bssid,)).fetchone()
             if row:
-                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,last=? WHERE bssid=?",
-                           (ssid, chan, mhz, lvl, now, bssid))
+                db.execute("UPDATE wifi SET ssid=?,chan=?,mhz=?,rssi=?,vendor=?,last=? WHERE bssid=?",
+                           (ssid, chan, mhz, lvl, vend, now, bssid))
                 hist_add(db, "w:" + bssid, lvl, now)
             else:
                 db.execute("INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
@@ -536,7 +550,15 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def prune_db(db, now=None):
+def prune_db(
+    db,
+    now=None,
+    *,
+    batch_size=PRUNE_BATCH,
+    max_batches=PRUNE_MAX_BATCHES,
+    max_db_bytes=None,
+    db_path=None,
+):
     if now is None:
         now = time.time()
     try:
@@ -546,14 +568,26 @@ def prune_db(db, now=None):
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        for table in LAZY_LTE_TABLES:
+        for table in TABLE_RETENTION_S:
             if table in existing:
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
-        for table, window_s in TABLE_RETENTION_S.items():
-            if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
-        db.commit()
-        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                col = TABLE_TS_COL.get(table, "ts")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table}({col})")
+        specs = [
+            (table, TABLE_TS_COL.get(table, "ts"), window_s)
+            for table, window_s in TABLE_RETENTION_S.items()
+        ]
+        prune_sqlite_tables(
+            db,
+            specs,
+            now=now,
+            max_db_bytes=RF_DB_MAX_BYTES if max_db_bytes is None else max_db_bytes,
+            db_path=db_path,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            min_valid_epoch=MIN_SYNCED_EPOCH_S,
+            skip_missing_tables=True,
+            always_checkpoint=True,
+        )
         return True
     except sqlite3.OperationalError as e:
         try:

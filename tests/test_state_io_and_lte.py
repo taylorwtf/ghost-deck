@@ -251,6 +251,127 @@ class TestStateIoAndLte(unittest.TestCase):
             for k, v in orig_attrs.items():
                 setattr(lte_decode, k, v)
 
+    def test_lte_watch_preserves_fresh_diag_silent_and_drops_stale(self):
+        state_path = os.path.join(self.tmpdir, "lte_state.json")
+        orig_state = lte_watch.STATE
+        lte_watch.STATE = state_path
+        try:
+            now = time.time()
+            # 1. Fresh DIAG_SILENT with empty cells must be preserved
+            fresh_silent = {
+                "state": "DIAG_SILENT",
+                "cells": [],
+                "diag_decode_ts": now,
+                "rrc_logs_total": 0,
+            }
+            state_io.atomic_write_json(state_path, fresh_silent)
+
+            watch_st = {
+                "started": "2026-12-18T00:00:00+0000",
+                "status": "CAPTURE_STANDBY_NO_SIM",
+                "bytes": 2048,
+                "sim": "ABSENT",
+                "diag_open": True,
+            }
+            lte_watch.write_state(watch_st)
+
+            with open(state_path, "r", encoding="utf-8") as fh:
+                merged = json.load(fh)
+
+            self.assertEqual(merged["state"], "DIAG_SILENT")
+            self.assertEqual(merged["cells"], [])
+            self.assertEqual(merged["diag_decode_ts"], now)
+            self.assertEqual(merged["rrc_logs_total"], 0)
+            self.assertEqual(merged["bytes"], 2048)
+            self.assertTrue(merged["diag_open"])
+
+            # 2. Fresh DIAG_SILENT must not overwrite a newer DIAG_SIB_LIVE with cells
+            live_watch_st = dict(
+                watch_st,
+                state="DIAG_SIB_LIVE",
+                cells=[{"pci": 42, "earfcn": 2050, "t": now}],
+            )
+            lte_watch.write_state(live_watch_st)
+
+            with open(state_path, "r", encoding="utf-8") as fh:
+                live_merged = json.load(fh)
+
+            self.assertEqual(live_merged["state"], "DIAG_SIB_LIVE")
+            self.assertEqual(live_merged["cells"], live_watch_st["cells"])
+
+            # 3. Stale DIAG_SILENT (> 900s old) must be dropped
+            stale_silent = {
+                "state": "DIAG_SILENT",
+                "cells": [],
+                "diag_decode_ts": now - 901,
+                "rrc_logs_total": 0,
+            }
+            state_io.atomic_write_json(state_path, stale_silent)
+            lte_watch.write_state(watch_st)
+
+            with open(state_path, "r", encoding="utf-8") as fh:
+                stale_merged = json.load(fh)
+
+            self.assertNotIn("state", stale_merged)
+            self.assertNotIn("cells", stale_merged)
+            self.assertNotIn("diag_decode_ts", stale_merged)
+            self.assertEqual(stale_merged["bytes"], 2048)
+        finally:
+            lte_watch.STATE = orig_state
+
+    def test_lte_watch_write_state_concurrent_dict_mutation_with_lock(self):
+        state_path = os.path.join(self.tmpdir, "lte_state.json")
+        orig_state = lte_watch.STATE
+        lte_watch.STATE = state_path
+        state_lock = threading.Lock()
+        st = {
+            "started": "2026-12-18T00:00:00+0000",
+            "status": "CAPTURE_STANDBY_NO_SIM",
+            "bytes": 0,
+            "sim": "ABSENT",
+            "diag_open": True,
+        }
+        stop = threading.Event()
+        errors = []
+
+        def mutator():
+            try:
+                i = 0
+                while not stop.is_set():
+                    key = "dyn_%d" % (i % 64)
+                    with state_lock:
+                        st[key] = i
+                        st["bytes"] = i
+                        if i >= 64:
+                            st.pop("dyn_%d" % ((i - 32) % 64), None)
+                    i += 1
+            except Exception as exc:
+                errors.append(exc)
+
+        def writer():
+            try:
+                for _ in range(120):
+                    lte_watch.write_state(st, state_lock=state_lock)
+            except Exception as exc:
+                errors.append(exc)
+
+        try:
+            mt = threading.Thread(target=mutator)
+            wt = threading.Thread(target=writer)
+            mt.start()
+            wt.start()
+            wt.join()
+            stop.set()
+            mt.join()
+
+            self.assertEqual(errors, [])
+            with open(state_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["status"], "CAPTURE_STANDBY_NO_SIM")
+            self.assertTrue(saved["diag_open"])
+        finally:
+            lte_watch.STATE = orig_state
+
 
 if __name__ == "__main__":
     unittest.main()
