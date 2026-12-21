@@ -373,7 +373,17 @@ def read_modem_qc_offset(
         return None
 
     now = time.time() if now_ts is None else float(now_ts)
-    age_s = now - st.st_mtime
+    raw_ts = data.get("qc_offset_ts")
+    if "qc_offset_ts" in data and raw_ts is not None:
+        if not _is_finite_number(raw_ts):
+            return None
+        ref_mtime = float(raw_ts)
+        ts_source = "qc_offset_ts"
+    else:
+        ref_mtime = float(st.st_mtime)
+        ts_source = "file_mtime"
+
+    age_s = now - ref_mtime
     if age_s > max_age_s or age_s < -MAX_FUTURE_SKEW_S:
         return None
 
@@ -382,6 +392,17 @@ def read_modem_qc_offset(
         return None
     offset_s = float(raw_offset)
     ref_epoch = now + offset_s
+
+    meta: Dict[str, Any] = {
+        "decode_state_path": str(path),
+        "mtime": round(st.st_mtime, 3),
+        "freshness_source": ts_source,
+    }
+    if ts_source == "qc_offset_ts":
+        meta["qc_offset_ts"] = round(ref_mtime, 3)
+    qc_src = data.get("qc_offset_source")
+    if isinstance(qc_src, str) and qc_src:
+        meta["qc_offset_source"] = qc_src
 
     return TimeSample(
         source="modem_qc",
@@ -393,10 +414,7 @@ def read_modem_qc_offset(
         offset_s=offset_s,
         utc_time=utc_iso(ref_epoch),
         age_s=max(0.0, age_s),
-        metadata={
-            "decode_state_path": str(path),
-            "mtime": round(st.st_mtime, 3),
-        },
+        metadata=meta,
     )
 
 

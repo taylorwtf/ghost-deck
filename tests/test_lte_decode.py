@@ -1434,5 +1434,376 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertEqual(results["ld_test"], expected)
 
 
+class TestCrossRingPartitioning(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="lte_cross_ring_")
+        self.usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        self.local_ring = os.path.join(self.tmpdir, "ring")
+        os.makedirs(self.usb_ring, exist_ok=True)
+        os.makedirs(self.local_ring, exist_ok=True)
+        self.rfdb = os.path.join(self.tmpdir, "rf.db")
+        self.rf_state = os.path.join(self.tmpdir, "rf_state.json")
+        self.lte_state = os.path.join(self.tmpdir, "lte_state.json")
+        self.state_f = os.path.join(self.tmpdir, "decode_state.json")
+        self.cells_f = os.path.join(self.tmpdir, "decoded_cells.json")
+        self.mib_f = os.path.join(self.tmpdir, "mib_obs.json")
+        self.page_f = os.path.join(self.tmpdir, "paging_obs.json")
+        self.phy_f = os.path.join(self.tmpdir, "phy_rssi.json")
+        self._saved = {
+            "RING": lte_decode.RING,
+            "RINGS": list(lte_decode.RINGS),
+            "RFDB": lte_decode.RFDB,
+            "RF_STATE_F": lte_decode.RF_STATE_F,
+            "LTE_STATE": lte_decode.LTE_STATE,
+            "STATE_F": lte_decode.STATE_F,
+            "CELLS_F": lte_decode.CELLS_F,
+            "MIB_F": lte_decode.MIB_F,
+            "PAGE_F": lte_decode.PAGE_F,
+            "PHY_F": lte_decode.PHY_F,
+            "_rspec": lte_decode._rspec,
+        }
+        self._saved_cache = dict(lte_decode._rrc_cache)
+        self._saved_sha_cache = dict(lte_decode._sha_cache)
+        lte_decode._rrc_cache.clear()
+        lte_decode._sha_cache.clear()
+
+        lte_decode.RING = self.local_ring
+        lte_decode.RINGS = [self.usb_ring, self.local_ring]
+        lte_decode.RFDB = self.rfdb
+        lte_decode.RF_STATE_F = self.rf_state
+        lte_decode.LTE_STATE = self.lte_state
+        lte_decode.STATE_F = self.state_f
+        lte_decode.CELLS_F = self.cells_f
+        lte_decode.MIB_F = self.mib_f
+        lte_decode.PAGE_F = self.page_f
+        lte_decode.PHY_F = self.phy_f
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(lte_decode, k, v)
+        lte_decode._rrc_cache.clear()
+        lte_decode._rrc_cache.update(self._saved_cache)
+        lte_decode._sha_cache.clear()
+        lte_decode._sha_cache.update(self._saved_sha_cache)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _epoch_to_qc(epoch_s):
+        return int(round((epoch_s - lte_decode.QC_EPOCH) * 50.0)) << 20
+
+    @staticmethod
+    def _fake_adec(cls_name, data, maxoff=3):
+        if cls_name == "BCCH_BCH_Message" and data.startswith(b"MIB_SCOUT"):
+            return {
+                "message": {
+                    "dl-Bandwidth": "n100",
+                    "phich-Config": {"phich-Resource": "oneSixth"},
+                    "schedulingInfoSIB1-BR-r13": 0,
+                    "systemInfoUnchanged-BR-r15": False,
+                    "partEARFCN-r17": ("n0", 0),
+                }
+            }
+        if cls_name == "PCCH_Message" and data.startswith(b"PCCH"):
+            return {
+                "message": (
+                    "c1",
+                    ("paging", {"pagingRecordList": [{"ue": 1}, {"ue": 2}, {"ue": 3}]}),
+                )
+            }
+        if cls_name == "BCCH_DL_SCH_Message" and data.startswith(b"SIB1_"):
+            cid = int(data.decode("ascii").split("_")[1])
+            return {
+                "message": (
+                    "c1",
+                    (
+                        "systemInformationBlockType1",
+                        {
+                            "cellAccessRelatedInfo": {
+                                "cellIdentity": (cid, 28),
+                                "trackingAreaCode": (100, 16),
+                                "plmn-IdentityList": [
+                                    {
+                                        "plmn-Identity": {
+                                            "mcc": [3, 1, 0],
+                                            "mnc": [4, 1, 0],
+                                        },
+                                        "cellReservedForOperatorUse": "notReserved",
+                                    }
+                                ],
+                            }
+                        },
+                    ),
+                )
+            }
+        return None
+
+    def test_cross_ring_qc_offset_anchors_to_own_file_mtime(self):
+        now = 1766000000.0
+        local_mtime = now - 3600.0
+        usb_mtime = now
+
+        local_dlf = os.path.join(self.local_ring, "0001_local.dlf")
+        with open(local_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PHY_SERING,
+                _pack_phy_sering(-95),
+                qc_time=self._epoch_to_qc(local_mtime + 0.4),
+            ))
+        os.utime(local_dlf, (local_mtime, local_mtime))
+
+        usb_dlf = os.path.join(self.usb_ring, "0001_scout.dlf")
+        with open(usb_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PHY_SERING,
+                _pack_phy_sering(-78),
+                qc_time=self._epoch_to_qc(usb_mtime - 1.2),
+            ))
+        os.utime(usb_dlf, (usb_mtime, usb_mtime))
+
+        lte_decode._rspec = False
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.state_f, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+
+        self.assertAlmostEqual(st["qc_offset"], 0.4, delta=1.0)
+        self.assertEqual(st["qc_offset_source"], "local")
+        self.assertAlmostEqual(st["qc_offset_ts"], local_mtime, delta=1e-3)
+        self.assertIn("rings", st)
+        self.assertAlmostEqual(st["rings"]["local"]["qc_offset"], 0.4, delta=1.0)
+        self.assertAlmostEqual(st["rings"]["local"]["qc_offset_ts"], local_mtime, delta=1e-3)
+        self.assertAlmostEqual(st["rings"]["usb"]["qc_offset"], -1.2, delta=1.0)
+        self.assertAlmostEqual(st["rings"]["usb"]["qc_offset_ts"], usb_mtime, delta=1e-3)
+
+        # A second fresh usb_ring capture must NOT skew top-level local qc_offset
+        usb_dlf2 = os.path.join(self.usb_ring, "0002_scout.dlf")
+        usb_mtime2 = now + 120.0
+        with open(usb_dlf2, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PHY_SERING,
+                _pack_phy_sering(-76),
+                qc_time=self._epoch_to_qc(usb_mtime2 + 2.5),
+            ))
+        os.utime(usb_dlf2, (usb_mtime2, usb_mtime2))
+
+        res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+        with open(self.state_f, "r", encoding="utf-8") as fh:
+            st2 = json.load(fh)
+        self.assertAlmostEqual(st2["qc_offset"], 0.4, delta=1.0)
+        self.assertAlmostEqual(st2["qc_offset_ts"], local_mtime, delta=1e-3)
+        self.assertAlmostEqual(st2["rings"]["usb"]["qc_offset"], 2.5, delta=1.0)
+
+    def test_empty_local_ring_with_fresh_usb_ring_omits_top_level_qc_offset(self):
+        from lab.chronometer.sources import read_modem_qc_offset
+
+        now = 1766000000.0
+        usb_dlf = os.path.join(self.usb_ring, "0001_scout.dlf")
+        with open(usb_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PHY_SERING,
+                _pack_phy_sering(-80),
+                qc_time=self._epoch_to_qc(now + 0.5),
+            ))
+        os.utime(usb_dlf, (now, now))
+
+        lte_decode._rspec = False
+        res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.state_f, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertNotIn("qc_offset", st)
+        self.assertNotIn("qc_offset_ts", st)
+        self.assertAlmostEqual(st["rings"]["usb"]["qc_offset"], 0.5, delta=1.0)
+        self.assertIsNone(read_modem_qc_offset(self.state_f, now_ts=now, max_age_s=120.0))
+
+    def test_idle_decode_rewrite_does_not_extend_expired_qc_offset(self):
+        from lab.chronometer.sources import read_modem_qc_offset
+
+        old_mtime = 1766000000.0
+        local_dlf = os.path.join(self.local_ring, "0001_local.dlf")
+        with open(local_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PHY_SERING,
+                _pack_phy_sering(-90),
+                qc_time=self._epoch_to_qc(old_mtime - 0.8),
+            ))
+        os.utime(local_dlf, (old_mtime, old_mtime))
+
+        lte_decode._rspec = False
+        self.assertTrue(lte_decode.decode_once()["ok"])
+
+        # Fresh right after capture
+        sample_fresh = read_modem_qc_offset(self.state_f, now_ts=old_mtime + 10.0, max_age_s=120.0)
+        self.assertIsNotNone(sample_fresh)
+        self.assertAlmostEqual(sample_fresh.offset_s, -0.8, delta=0.2)
+
+        # Idle decode pass 300s later rewrites decode_state.json with a brand-new mtime
+        later = old_mtime + 300.0
+        self.assertTrue(lte_decode.decode_once()["ok"])
+        os.utime(self.state_f, (later, later))
+
+        # Must still be rejected as expired because qc_offset_ts stayed at old_mtime
+        self.assertIsNone(read_modem_qc_offset(self.state_f, now_ts=later, max_age_s=120.0))
+
+    def test_cross_ring_mib_paging_isolation_and_hud_merge(self):
+        import deck_server
+
+        # Local ring: cell (local, 101, 5230) and cell (local, 281, 66786) with SIB1 only
+        local_dlf = os.path.join(self.local_ring, "0001_local.dlf")
+        with open(local_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 5230, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_101", ev=8),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(281, 66786, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1_2810", ev=8),
+            ))
+
+        # USB ring: Scout B66 cell (usb, 281, 66786) with MIB, 0xB0C0 PCCH, 0xB0CB LOG_PCCH_V9, and SIB1
+        usb_dlf = os.path.join(self.usb_ring, "0001_scout.dlf")
+        with open(usb_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(281, 66786, 10, lte_decode.CH_BCCH_BCH, b"MIB_SCOUT", ev=8),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(281, 66786, 11, lte_decode.CH_PCCH, b"PCCH_SCOUT", ev=8),
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_PCCH_V9,
+                b"PCCH_V9_SCOUT",
+            ))
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(281, 66786, 12, lte_decode.CH_BCCH_DLSCH, b"SIB1_2811", ev=8),
+            ))
+
+        with mock.patch.object(lte_decode, "_adec", side_effect=self._fake_adec):
+            res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.cells_f, "r", encoding="utf-8") as fh:
+            cells = json.load(fh)
+        by_key = {(c["source"], c["pci"], c["earfcn"]): c for c in cells}
+        self.assertEqual(
+            set(by_key.keys()),
+            {("local", 101, 5230), ("local", 281, 66786), ("usb", 281, 66786)},
+        )
+
+        # Scout cell has MIB and paging (1 from 0xB0C0 PCCH + 1 from usb 0xB0CB LOG_PCCH_V9)
+        scout_cell = by_key[("usb", 281, 66786)]
+        self.assertEqual(scout_cell["mib"]["dl_bw"], "n100")
+        self.assertEqual(scout_cell["paging_win"], 2)
+        self.assertEqual(scout_cell["paging_recs"], 6)
+        self.assertEqual(scout_cell["cell_id"], 2811)
+
+        # Local cells are completely untouched by Scout MIB and paging
+        for local_key in (("local", 101, 5230), ("local", 281, 66786)):
+            lc = by_key[local_key]
+            self.assertNotIn("mib", lc)
+            self.assertNotIn("paging_win", lc)
+            self.assertNotIn("paging_recs", lc)
+
+        # Verify summary files retain top-level keys and add by_source attribution
+        with open(self.mib_f, "r", encoding="utf-8") as fh:
+            mib_j = json.load(fh)
+        self.assertEqual(mib_j["last"]["dl_bw"], "n100")
+        self.assertIn("usb", mib_j["by_source"])
+        self.assertNotIn("local", mib_j["by_source"])
+
+        with open(self.page_f, "r", encoding="utf-8") as fh:
+            page_j = json.load(fh)
+        self.assertEqual(page_j["pages"], 2)
+        self.assertEqual(page_j["recs"], 6)
+        self.assertEqual(page_j["by_source"], {"usb": {"pages": 2, "recs": 6}})
+
+        # Verify deck_server.s2_bundle() HUD merge keeps local (281, 66786) separate from usb (281, 66786)
+        sent_dir = self.tmpdir
+        with open(os.path.join(sent_dir, "deck_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({
+                "lte_cells": [
+                    {"source": "local", "pci": 101, "earfcn": 5230, "cell_id": 101},
+                    {"pci": 281, "earfcn": 66786, "cell_id": 2810},  # implicit local cell
+                ]
+            }, fh)
+        with mock.patch.object(deck_server, "SENT", sent_dir), \
+             mock.patch.object(deck_server, "USB_RING", self.usb_ring), \
+             mock.patch.object(deck_server, "s2_db", side_effect=OSError("no db")):
+            bundle = deck_server.s2_bundle()
+        hud_cells = bundle["state"]["lte_cells"]
+        hud_by_key = {(c.get("source") or "local", c["pci"], c["earfcn"]): c for c in hud_cells}
+        self.assertEqual(
+            set(hud_by_key.keys()),
+            {("local", 101, 5230), ("local", 281, 66786), ("usb", 281, 66786)},
+        )
+        self.assertNotIn("mib", hud_by_key[("local", 101, 5230)])
+        self.assertNotIn("mib", hud_by_key[("local", 281, 66786)])
+        self.assertNotIn("paging_win", hud_by_key[("local", 281, 66786)])
+        self.assertEqual(hud_by_key[("local", 281, 66786)]["cell_id"], 2810)
+        self.assertEqual(hud_by_key[("usb", 281, 66786)]["mib"]["dl_bw"], "n100")
+        self.assertEqual(hud_by_key[("usb", 281, 66786)]["paging_win"], 2)
+
+    def test_sim_state_preserved_and_remote_never_hardcodes_absent(self):
+        # Seed lte_state.json as written by lte_watch.py with SIM READY
+        with open(self.lte_state, "w", encoding="utf-8") as fh:
+            json.dump({"sim": "READY", "status": "LIVE"}, fh)
+
+        local_dlf = os.path.join(self.local_ring, "0001_local.dlf")
+        with open(local_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(101, 5230, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_101", ev=8),
+            ))
+
+        usb_dlf = os.path.join(self.usb_ring, "0001_scout.dlf")
+        with open(usb_dlf, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(281, 66786, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1_281", ev=8),
+            ))
+
+        with mock.patch.object(lte_decode, "_adec", side_effect=self._fake_adec):
+            res = lte_decode.decode_once()
+        self.assertTrue(res["ok"])
+
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            ls = json.load(fh)
+        self.assertEqual(ls["sim"], "READY")
+        self.assertEqual(ls["sim_by_source"], {"local": "READY", "usb": "UNKNOWN"})
+
+        conn = sqlite3.connect(self.rfdb)
+        try:
+            rows = conn.execute("SELECT sim, data FROM cells").fetchall()
+        finally:
+            conn.close()
+        sim_by_src = {}
+        for sim_val, raw_data in rows:
+            parsed = json.loads(raw_data)
+            self.assertTrue(parsed)
+            sim_by_src[parsed[0]["source"]] = sim_val
+        self.assertEqual(sim_by_src, {"local": "READY", "usb": "UNKNOWN"})
+
+        # Explicit remote source_meta.json overrides UNKNOWN for remote ring
+        with open(os.path.join(self.usb_ring, "source_meta.json"), "w", encoding="utf-8") as fh:
+            json.dump({"sim": "READY"}, fh)
+        usb_dlf2 = os.path.join(self.usb_ring, "0002_scout.dlf")
+        with open(usb_dlf2, "wb") as fh:
+            fh.write(_pack_dlf_record(
+                lte_decode.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(282, 66786, 3, lte_decode.CH_BCCH_DLSCH, b"SIB1_282", ev=8),
+            ))
+        with mock.patch.object(lte_decode, "_adec", side_effect=self._fake_adec):
+            res2 = lte_decode.decode_once()
+        self.assertTrue(res2["ok"])
+        with open(self.lte_state, "r", encoding="utf-8") as fh:
+            ls2 = json.load(fh)
+        self.assertEqual(ls2["sim_by_source"]["usb"], "READY")
+
+
 if __name__ == "__main__":
     unittest.main()

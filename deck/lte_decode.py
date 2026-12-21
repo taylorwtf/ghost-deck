@@ -10,9 +10,52 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
         sys.path.insert(0, p)
 
 from state_io import atomic_update_json, atomic_write_json
+import trusted_io
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
+RF_STATE_F = "/data/adb/edge-core/rf_state.json"
+
+
+def _ring_source(ring):
+    base = os.path.basename(os.path.normpath(ring))
+    if base == "ring":
+        return "local"
+    if base == "usb_ring":
+        return "usb"
+    return base or "local"
+
+
+def _read_existing_lte_state():
+    try:
+        with open(LTE_STATE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _source_sim_state(ring, source, existing_lte_state=None):
+    if source == "local":
+        trusted_sim = trusted_io.read_sim_state(RF_STATE_F, default=None)
+        if trusted_sim is not None:
+            return trusted_sim
+        if isinstance(existing_lte_state, dict):
+            ls_sim = existing_lte_state.get("sim")
+            if isinstance(ls_sim, str) and ls_sim in trusted_io.ALLOWED_SIM_STATES:
+                return ls_sim
+        return "ABSENT"
+    if ring:
+        meta_path = os.path.join(ring, "source_meta.json")
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            sim = trusted_io.parse_sim_state(meta, default=None)
+            if sim is not None:
+                return sim
+        except Exception:
+            pass
+    return "UNKNOWN"
 
 
 def _manifest_name(ring, path):
@@ -526,21 +569,38 @@ def _decode_once_locked():
     latest = []
     db_err = None
     decode_err = None
+    sim_by_source = {}
     try:
         st = load_state()
+        existing_lte_state = _read_existing_lte_state()
         known = {}
         try:
             with open(CELLS_F, "r", encoding="utf-8") as fh:
                 for r in json.load(fh):
-                    known[(r.get("pci"), r.get("earfcn"))] = r
+                    if not isinstance(r, dict):
+                        continue
+                    src = r.get("source") or "local"
+                    r["source"] = src
+                    known[(src, r.get("pci"), r.get("earfcn"))] = r
         except Exception:
             pass
-        cells = {}
+        fresh_cells = {}
+        ring_fresh_cells = {}
+        ring_dirs_by_source = {}
+        ring_has_dlf = {}
         n_parsed = 0
-        phy_samples = collections.deque(maxlen=6000)
+        ring_phy = {}
+        ring_phy_mtime = {}
         mibs = []
+        ring_mibs = {}
+        cell_mibs = {}
         pages = 0
         page_recs = 0
+        ring_pages = {}
+        ring_page_recs = {}
+        ring_pcch_v9_pages = {}
+        ring_pcch_v9_recs = {}
+        cell_pages = {}
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
@@ -551,23 +611,29 @@ def _decode_once_locked():
         cells_rows = []
         ring_files = []
         for ring in RINGS:
+            src = _ring_source(ring)
+            ring_dirs_by_source[src] = ring
+            ring_has_dlf.setdefault(src, False)
             try:
                 names = sorted(os.listdir(ring))
             except OSError:
                 continue
             for path in names:
-                ring_files.append((ring, path))
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+                ring_files.append((ring, src, path))
+                if path.endswith(".dlf"):
+                    ring_has_dlf[src] = True
+        ring_set = {ring + ":" + path for ring, _, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
-        for ring, path in ring_files:
+        for ring, source, path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(ring, path)
             st_stat = os.stat(p)
             sz = st_stat.st_size
             ino = st_stat.st_ino
+            file_mtime = st_stat.st_mtime
             off = st["offsets"].get(ring + ":" + path, 0)
             if off >= sz:
                 continue
@@ -582,6 +648,13 @@ def _decode_once_locked():
                 else:
                     hasher = None
                     hashed_off = -1
+            src_phy = ring_phy.setdefault(source, collections.deque(maxlen=6000))
+            src_mibs = ring_mibs.setdefault(source, [])
+            src_fresh = ring_fresh_cells.setdefault(source, {})
+            ring_pages.setdefault(source, 0)
+            ring_page_recs.setdefault(source, 0)
+            ring_pcch_v9_pages.setdefault(source, 0)
+            ring_pcch_v9_recs.setdefault(source, 0)
             with open(p, "rb") as f:
                 f.seek(off)
                 while True:
@@ -604,22 +677,50 @@ def _decode_once_locked():
                         q = struct.unpack("<Q", h[4:12])[0]
                         rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
                         if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi))
+                            src_phy.append((qc_ts(q), rssi))
+                            ring_phy_mtime[source] = file_mtime
                     if lt == LOG_PCCH_V9:
                         v = _adec("PCCH_Message", body, 2)
                         if v:
+                            n_recs = page_count(v)
                             pages += 1
-                            page_recs += page_count(v)
+                            page_recs += n_recs
+                            ring_pages[source] += 1
+                            ring_page_recs[source] += n_recs
+                            ring_pcch_v9_pages[source] += 1
+                            ring_pcch_v9_recs[source] += n_recs
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
                         dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
                         if dispatched:
+                            cell_key = (source, dispatched["phy"], dispatched["freq"])
+                            rec = dict(dispatched["rec"])
+                            rec["source"] = source
+                            prev = src_fresh.get(cell_key)
+                            if prev is None:
+                                prev = known.get(cell_key)
+                            if isinstance(prev, dict):
+                                merged = dict(prev)
+                                merged.update(rec)
+                                rec = merged
+                            src_fresh[cell_key] = rec
+                            fresh_cells[cell_key] = rec
                             if dispatched["mib"] is not None:
-                                mibs.append(dispatched["mib"])
-                            pages += dispatched["pages"]
-                            page_recs += dispatched["page_recs"]
+                                mib_item = dispatched["mib"]
+                                mibs.append(mib_item)
+                                src_mibs.append(mib_item)
+                                cell_mibs[cell_key] = mib_item
+                            if dispatched["pages"]:
+                                p_cnt = dispatched["pages"]
+                                p_recs = dispatched["page_recs"]
+                                pages += p_cnt
+                                page_recs += p_recs
+                                ring_pages[source] += p_cnt
+                                ring_page_recs[source] += p_recs
+                                cp = cell_pages.setdefault(cell_key, [0, 0])
+                                cp[0] += p_cnt
+                                cp[1] += p_recs
                             if dispatched["sib1_row"] is not None:
                                 sib1_rows.append(dispatched["sib1_row"])
-                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
             ring_key = ring + ":" + path
             if hasher is not None:
@@ -637,51 +738,121 @@ def _decode_once_locked():
                     manifest_shas[ring_key] = sz
                 except Exception:
                     pass
-        fresh_cells = cells
         if n_parsed > 0:
             known.update(fresh_cells)
         cells = known
-        if phy_samples:
-            samples = list(phy_samples)
-            try:
-                st["qc_offset"] = round(
-                    samples[-1][0] - os.path.getmtime(
-                        os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
-            except Exception:
-                pass
+        rings_state = st.get("rings")
+        if not isinstance(rings_state, dict):
+            rings_state = {}
+            st["rings"] = rings_state
+        phy_by_source = {}
+        for source, dq in ring_phy.items():
+            if not dq:
+                continue
+            samples = list(dq)
+            anchor_mtime = ring_phy_mtime.get(source)
+            if anchor_mtime is not None:
+                offset_val = round(samples[-1][0] - anchor_mtime, 1)
+                rings_state[source] = {
+                    "qc_offset": offset_val,
+                    "qc_offset_ts": anchor_mtime,
+                }
             step = max(1, len(samples) // 240)
-            phy_rows = samples[::step][-240:]
+            phy_rows.extend(samples[::step][-240:])
+            tail = samples[::step][-180:]
+            phy_by_source[source] = {
+                "vals": [v for _, v in tail],
+                "last_rssi": samples[-1][1],
+                "n": len(samples),
+            }
+        if ring_phy.get("local"):
+            local_ring_info = rings_state["local"]
+            st["qc_offset"] = local_ring_info["qc_offset"]
+            st["qc_offset_ts"] = local_ring_info["qc_offset_ts"]
+            st["qc_offset_source"] = "local"
+        elif not ring_has_dlf.get("local", False) or st.get("qc_offset_source") != "local" or "qc_offset_ts" not in st:
+            st.pop("qc_offset", None)
+            st.pop("qc_offset_ts", None)
+            st.pop("qc_offset_source", None)
+        if phy_by_source:
+            primary_src = "local" if "local" in phy_by_source else next(reversed(phy_by_source))
+            primary_phy = phy_by_source[primary_src]
             try:
-                tail = samples[::step][-180:]
-                atomic_write_json(PHY_F, {"ts": time.time(), "vals": [v for _, v in tail],
-                                          "last_rssi": samples[-1][1],
-                                          "n": len(samples)})
+                atomic_write_json(PHY_F, {
+                    "ts": time.time(),
+                    "vals": primary_phy["vals"],
+                    "last_rssi": primary_phy["last_rssi"],
+                    "n": primary_phy["n"],
+                    "by_source": phy_by_source,
+                })
             except Exception:
                 pass
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
             fp = mibs[-1][1]
-            atomic_write_json(MIB_F, {"ts": time.time(), "last": fp,
-                                      "fps": [f for _, f in mibs][-20:]})
-            for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+            mib_by_source = {
+                src: {
+                    "last": src_m[-1][1],
+                    "fps": [f for _, f in src_m][-20:],
+                    "n": len(src_m),
+                }
+                for src, src_m in ring_mibs.items() if src_m
+            }
+            atomic_write_json(MIB_F, {
+                "ts": time.time(),
+                "last": fp,
+                "fps": [f for _, f in mibs][-20:],
+                "by_source": mib_by_source,
+            })
+            for cell_key, (mib_ts, mib_fp) in cell_mibs.items():
+                cell = known.get(cell_key)
+                if cell is not None:
+                    cell["mib"] = mib_fp
+                    cell["mib_t"] = mib_ts
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
-            atomic_write_json(PAGE_F, {"ts": time.time(), "pages": pages, "recs": page_recs})
-            for r in known.values():
-                r["paging_win"] = pages
-                r["paging_recs"] = page_recs
+            paging_by_source = {
+                src: {"pages": ring_pages[src], "recs": ring_page_recs[src]}
+                for src in ring_pages if ring_pages[src] > 0
+            }
+            atomic_write_json(PAGE_F, {
+                "ts": time.time(),
+                "pages": pages,
+                "recs": page_recs,
+                "by_source": paging_by_source,
+            })
+            for cell_key, cell in known.items():
+                src = cell_key[0]
+                v9_p = ring_pcch_v9_pages.get(src, 0)
+                v9_r = ring_pcch_v9_recs.get(src, 0)
+                cp = cell_pages.get(cell_key)
+                c_p = cp[0] if cp else 0
+                c_r = cp[1] if cp else 0
+                tot_p = v9_p + c_p
+                tot_r = v9_r + c_r
+                if tot_p > 0:
+                    cell["paging_win"] = tot_p
+                    cell["paging_recs"] = tot_r
         if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
             try:
                 atomic_write_json(CELLS_F, list(known.values())[-200:])
             except Exception:
                 pass
+        active_sources = set(ring_dirs_by_source.keys()) | {k[0] for k in known.keys()}
+        for src in sorted(active_sources):
+            sim_by_source[src] = _source_sim_state(
+                ring_dirs_by_source.get(src), src, existing_lte_state
+            )
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
         if n_parsed > 0 and fresh_cells:
-            fresh_latest = sorted(fresh_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(fresh_latest))]
+            now_db = time.time()
+            for src, src_fresh in ring_fresh_cells.items():
+                if not src_fresh:
+                    continue
+                src_latest = sorted(src_fresh.values(), key=lambda r: r["t"], reverse=True)[:40]
+                src_sim = sim_by_source.get(src, "UNKNOWN" if src != "local" else "ABSENT")
+                cells_rows.append((now_db, src_sim, json.dumps(src_latest)))
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
@@ -703,14 +874,18 @@ def _decode_once_locked():
         pages = 0
         print("decode_err", e, file=sys.stderr)
     if cells:
-        upd = {"state": "DIAG_SIB_LIVE", "sim": "ABSENT", "cells": latest,
+        upd = {"state": "DIAG_SIB_LIVE", "cells": latest,
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "mib_obs": len(mibs), "paging_win": pages,
                "diag_decode_ts": time.time()}
+        if sim_by_source:
+            upd["sim_by_source"] = sim_by_source
     else:
         upd = {"state": "DIAG_SILENT", "cells": [],
                "ts": time.strftime("%FT%T%z"), "rrc_logs_total": n_parsed,
                "diag_decode_ts": time.time()}
+        if sim_by_source:
+            upd["sim_by_source"] = sim_by_source
     # merge into lte_state.json written by lte_watch; do not clobber its fields
     def _merge_lte_state(ls):
         if not isinstance(ls, dict):

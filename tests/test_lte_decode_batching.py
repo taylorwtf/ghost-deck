@@ -247,10 +247,17 @@ class TestLteDecodeBatching(unittest.TestCase):
             self.assertEqual(cells_rows[0][0], "ABSENT")
             stored_cells = json.loads(cells_rows[0][1])
             self.assertEqual(len(stored_cells), 2)
+            by_pci = {cell["pci"]: cell for cell in stored_cells}
+            self.assertEqual(set(by_pci.keys()), {101, 102})
             for cell in stored_cells:
                 self.assertIn("mib", cell)
-                self.assertEqual(cell["paging_win"], 2)
-                self.assertEqual(cell["paging_recs"], 4)
+                self.assertEqual(cell["source"], "local")
+            # PCI 101 received ring-scoped LOG_PCCH_V9 (1 page, 2 recs);
+            # PCI 102 also received its own 0xB0C0 PCCH_2 (+1 page, +2 recs).
+            self.assertEqual(by_pci[101]["paging_win"], 1)
+            self.assertEqual(by_pci[101]["paging_recs"], 2)
+            self.assertEqual(by_pci[102]["paging_win"], 2)
+            self.assertEqual(by_pci[102]["paging_recs"], 4)
         finally:
             conn.close()
 

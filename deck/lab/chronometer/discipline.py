@@ -68,7 +68,10 @@ class ClockDiscipliner:
         """Build a stable deduplication key for ``sample``."""
         if sample.source == "modem_qc":
             meta = sample.metadata or {}
-            return (sample.source, meta.get("mtime"), float(sample.offset_s))
+            ts_key = meta.get("qc_offset_ts")
+            if ts_key is None:
+                ts_key = meta.get("mtime")
+            return (sample.source, ts_key, float(sample.offset_s))
         return (sample.source, float(sample.local_ts), float(sample.ref_epoch))
 
     @property

@@ -2138,19 +2138,36 @@ def s2_bundle():
             dec = json.load(fh)
         if isinstance(dec, list):
             cur = b.get("state") or {}
-            have = set((c.get("pci"), c.get("earfcn")) for c in (cur.get("lte_cells") or []))
-            by_key = {}
+            by_src_key = {}
+            by_legacy_key = {}
             lst = cur.setdefault("lte_cells", [])
             for c in lst:
-                by_key[(c.get("pci"), c.get("earfcn"))] = c
+                if not isinstance(c, dict):
+                    continue
+                pci_earfcn = (c.get("pci"), c.get("earfcn"))
+                src = c.get("source") or "local"
+                by_src_key[(src, pci_earfcn[0], pci_earfcn[1])] = c
+                if pci_earfcn not in by_legacy_key:
+                    by_legacy_key[pci_earfcn] = c
             for c in dec:
-                k = (c.get("pci"), c.get("earfcn"))
-                if k not in have:
-                    lst.append(c)
+                if not isinstance(c, dict):
+                    continue
+                src = c.get("source")
+                pci_earfcn = (c.get("pci"), c.get("earfcn"))
+                if src:
+                    k = (src, pci_earfcn[0], pci_earfcn[1])
+                    tgt = by_src_key.get(k)
                 else:
-                    tgt = by_key[k]
+                    tgt = by_legacy_key.get(pci_earfcn)
+                if tgt is None:
+                    lst.append(c)
+                    eff_src = src or "local"
+                    by_src_key[(eff_src, pci_earfcn[0], pci_earfcn[1])] = c
+                    if pci_earfcn not in by_legacy_key:
+                        by_legacy_key[pci_earfcn] = c
+                else:
                     for fld in ("mib", "mib_t", "paging_win", "paging_recs",
-                                "tac", "cell_id", "mcc", "mnc"):
+                                "tac", "cell_id", "mcc", "mnc", "source"):
                         if fld in c and c[fld] is not None:
                             tgt[fld] = c[fld]
             b["state"] = cur

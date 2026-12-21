@@ -863,6 +863,55 @@ class TestChronometerLab(unittest.TestCase):
         self.assertIsNone(ingest_gnss_stream_bytes(malformed, local_ts=ref_epoch))
         self.assertLessEqual(len(malformed), MAX_GNSS_STREAM_BUF_BYTES)
 
+    def test_modem_qc_offset_uses_qc_offset_ts_over_file_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            decode_state = Path(tmp) / "decode_state.json"
+            now = parse_utc_iso("2026-12-18T12:35:00Z")
+            assert now is not None
+
+            # Fresh file mtime (now - 1s), but stale qc_offset_ts (now - 300s) -> rejected
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.5,
+                    "qc_offset_ts": now - 300.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            self.assertIsNone(
+                read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0)
+            )
+
+            # Fresh qc_offset_ts (now - 10s) -> accepted with qc_offset_ts metadata
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.5,
+                    "qc_offset_ts": now - 10.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            sample = read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0)
+            self.assertIsNotNone(sample)
+            assert sample is not None
+            self.assertAlmostEqual(sample.age_s, 10.0, places=3)
+            self.assertEqual(sample.metadata.get("freshness_source"), "qc_offset_ts")
+            self.assertEqual(sample.metadata.get("qc_offset_source"), "local")
+
+            # Idle rewrite advances file mtime, but ClockDiscipliner deduplicates on qc_offset_ts
+            os.utime(decode_state, (now, now))
+            sample2 = read_modem_qc_offset(decode_state, now_ts=now + 1.0, max_age_s=120.0)
+            self.assertIsNotNone(sample2)
+            assert sample2 is not None
+            self.assertEqual(
+                ClockDiscipliner._sample_key(sample),
+                ClockDiscipliner._sample_key(sample2),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
