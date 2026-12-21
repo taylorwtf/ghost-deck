@@ -1040,6 +1040,44 @@ def estate():
     except Exception: d["battery_pct"] = -1
     try: d["usb_online"] = rd("/sys/class/power_supply/usb/online", "0").strip()
     except Exception: d["usb_online"] = "0"
+    try:
+        zones = thermal_zones() or []
+        peak_zone = max(zones, key=lambda z: z["c"]) if zones else None
+        d["temp_c"] = round(float(peak_zone["c"]), 1) if peak_zone else None
+        d["temp_zone"] = peak_zone["zone"] if peak_zone else None
+    except Exception:
+        d["temp_c"] = None
+        d["temp_zone"] = None
+    try:
+        bat = battery() or {}
+    except Exception:
+        bat = {}
+    try:
+        raw_bt = bat.get("temp")
+        d["battery_temp_c"] = round(int(raw_bt) / 10.0, 1) if raw_bt is not None and str(raw_bt).strip().lstrip("-").isdigit() else None
+    except Exception:
+        d["battery_temp_c"] = None
+    raw_mw = bat.get("mW")
+    d["power_mw"] = int(raw_mw) if isinstance(raw_mw, (int, float)) and not isinstance(raw_mw, bool) else None
+    raw_status = bat.get("status")
+    d["battery_status"] = raw_status.strip() if isinstance(raw_status, str) and raw_status.strip() else None
+    raw_guard = bat.get("guard")
+    if isinstance(raw_guard, str) and raw_guard.strip() and raw_guard.strip().lower() != "unknown":
+        d["guard"] = raw_guard.strip()
+    else:
+        d["guard"] = None
+    raw_gov = rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    d["gov"] = raw_gov.strip() if isinstance(raw_gov, str) and raw_gov.strip() else None
+    try:
+        raw_br = rd("/sys/class/leds/lcd-backlight/brightness")
+        d["brightness"] = int(raw_br) if raw_br is not None and str(raw_br).strip().isdigit() else None
+    except Exception:
+        d["brightness"] = None
+    try:
+        raw_mbr = rd("/sys/class/leds/lcd-backlight/max_brightness")
+        d["max_brightness"] = int(raw_mbr) if raw_mbr is not None and str(raw_mbr).strip().isdigit() else None
+    except Exception:
+        d["max_brightness"] = None
     alive = _get_daemons()
     d["daemons"] = alive
     d["daemons_up"] = sum(1 for v in alive.values() if v > 0)
