@@ -1,3 +1,17 @@
+## 2026.12.21.1 (2026-12-21 11:59 MST)
+- #561 fix(kernel_tier1): inspect uncompressed ramdisk and pair magiskboot -n flags 
+- #560 Remove stale KMSG_PATH assignments in Section 15 tests 
+- #556 Merge remote-tracking branch 'origin/main' into stitch/fix-usb-pull-max-files-after-filter
+- #555 test(boot): remove stale KMSG_PATH assignments in Stage 2 probe tests 
+- #554 Separate WebSocket slot pool and guard 503 responses 
+- #552 Add shared stdlib terminal layout utility with tiered fallbacks 
+- #550 Normalize README ASCII diagrams to 80 columns and align tree comments 
+- #549 Align README architecture box rows to 68 columns and add regression test 
+- #548 Decode VHT CCFS0 and CCFS1 fields in wifi_phy_probe.parse_ies 
+- #547 Merge remote-tracking branch 'origin/main' into stitch/fix-motion-detector-baseline-std-jm
+- #546 Fail closed on empty cpufreq glob and roll back partial governor writes 
+- #545 Serialize lte_decode with flock, propagate errors, and guard DECODE NOW 
+
 ## 2026.12.20.3 (2026-12-20 22:35 MST)
 - #363 Merge branch 'main' into stitch/fix-qcsuper-dlf-length-bounds-jm1-c6d895d0-a79d-49fc-a3cb-
 - #543 Merge remote-tracking branch 'origin/main' into stitch/fix-parse-bss-beacon-ie-dbm-bounds-

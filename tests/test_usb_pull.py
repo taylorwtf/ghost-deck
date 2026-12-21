@@ -158,6 +158,7 @@ class TestUsbPull(unittest.TestCase):
         self._orig_token_file = usb_pull.TOKEN_FILE
         self._orig_cap = usb_pull.CAP
         self._orig_max_evicted = usb_pull.MAX_EVICTED
+        self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
         self._orig_last_sync_status = usb_pull._last_sync_status
         self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
@@ -179,6 +180,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.TOKEN_FILE = self._orig_token_file
         usb_pull.CAP = self._orig_cap
         usb_pull.MAX_EVICTED = self._orig_max_evicted
+        usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
         usb_pull._last_sync_status = self._orig_last_sync_status
         if self._orig_env_token is None:
             os.environ.pop("USB_PULL_TOKEN", None)
@@ -247,6 +249,40 @@ class TestUsbPull(unittest.TestCase):
         self.assertEqual(got2, 0)
         self.assertEqual(self.download_counts["a_old.dlf"], 1)
         self.assertEqual(self.download_counts["b_new.dlf"], 1)
+
+    def test_evicted_files_exceeding_max_files_per_sync_do_not_starve_new_captures(self):
+        usb_pull.MAX_FILES_PER_SYNC = 2
+        usb_pull.CAP = 180 * 1024
+        names = [f"cap_{idx:02d}.dlf" for idx in range(1, 6)]
+        for idx, name in enumerate(names):
+            self.remote_files[name] = _make_valid_dlf(120 * 1024, bytes([idx + 1]))
+
+        # listing() must return all 5 safe capture names despite MAX_FILES_PER_SYNC = 2
+        self.assertEqual(usb_pull.listing(), names)
+
+        # Cycle 1: pulls cap_01 and cap_02; cap_01 is evicted
+        self.assertEqual(usb_pull.sync(), 2)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_02.dlf"])
+
+        # Cycle 2: skips evicted cap_01 and existing cap_02, pulls cap_03 and cap_04
+        self.assertEqual(usb_pull.sync(), 2)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_04.dlf"])
+
+        # Cycle 3: skips 3 evicted files (> MAX_FILES_PER_SYNC) and existing cap_04, pulls cap_05
+        self.assertEqual(usb_pull.sync(), 1)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_05.dlf"])
+
+        # Cycle 4: nothing left to pull and no evicted files are re-downloaded
+        self.assertEqual(usb_pull.sync(), 0)
+        for name in names:
+            self.assertEqual(self.download_counts.get(name), 1, f"{name} download count")
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["pulled"], 0)
+        self.assertEqual(st["files"], 1)
+        self.assertEqual(st["evicted"], names[:4])
 
     def test_evicted_history_is_bounded(self):
         usb_pull.CAP = 50 * 1024

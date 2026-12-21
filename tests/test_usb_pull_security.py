@@ -558,9 +558,67 @@ class TestUsbPullSecurity(unittest.TestCase):
         )
         try:
             usb_pull.BASE = srv.base_url
-            got = usb_pull.sync()
-            self.assertEqual(got, 2)
+            got1 = usb_pull.sync()
+            self.assertEqual(got1, 2)
             self.assertEqual(sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap"])
+
+            got2 = usb_pull.sync()
+            self.assertEqual(got2, 1)
+            self.assertEqual(
+                sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap", "f3.pcap"]
+            )
+
+            got3 = usb_pull.sync()
+            self.assertEqual(got3, 0)
+        finally:
+            srv.close()
+
+    def test_max_files_per_sync_zero_downloads_nothing(self):
+        self._write_token()
+        usb_pull.MAX_FILES_PER_SYNC = 0
+        pcap = _make_valid_pcap(64)
+        srv = _MockCaptureServer(
+            {
+                "/": b'<a href="f1.pcap">f1.pcap</a>',
+                "/f1.pcap": pcap,
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            self.assertEqual(usb_pull.sync(), 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+            requested_paths = [path for path, _hdrs in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/"])
+        finally:
+            srv.close()
+
+    def test_failed_downloads_count_toward_max_files_per_sync(self):
+        self._write_token()
+        usb_pull.MAX_FILES_PER_SYNC = 2
+        html = (
+            b'<a href="bad1.pcap">bad1.pcap</a>'
+            b'<a href="bad2.pcap">bad2.pcap</a>'
+            b'<a href="good3.pcap">good3.pcap</a>'
+        )
+        srv = _MockCaptureServer(
+            {
+                "/": html,
+                "/bad1.pcap": b"not-a-valid-pcap",
+                "/bad2.pcap": b"still-not-valid",
+                "/good3.pcap": _make_valid_pcap(64),
+            },
+            auth_mode="hmac",
+            token=self.token,
+        )
+        try:
+            usb_pull.BASE = srv.base_url
+            got = usb_pull.sync()
+            self.assertEqual(got, 0)
+            self.assertEqual(os.listdir(self.out_dir), [])
+            requested_paths = [path for path, _hdrs in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/", "/bad1.pcap", "/bad2.pcap"])
         finally:
             srv.close()
 
