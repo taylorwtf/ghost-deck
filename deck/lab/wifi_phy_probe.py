@@ -101,6 +101,11 @@ def _safe_int(val):
         return None
 
 
+def is_valid_dbm(val):
+    """Return True if val is a physically plausible Wi-Fi dBm reading in [-120, -1]."""
+    return isinstance(val, int) and not isinstance(val, bool) and -120 <= val <= -1
+
+
 def wpa_cmd(
     cmd,
     sock_path=None,
@@ -312,22 +317,39 @@ def parse_bss(raw, fallback_bssid=None):
     if not kv:
         return None
     ie_hex = kv.get("ie") or None
+    beacon_ie_hex = kv.get("beacon_ie") or None
     ie_info = parse_ies(ie_hex)
-    width = kv.get("width") or kv.get("WIDTH") or ie_info["width"]
+    beacon_info = parse_ies(beacon_ie_hex)
+    ie_width = ie_info["width"] if ie_info["width"] is not None else beacon_info["width"]
+    ftm_responder = (
+        ie_info["ftm_responder"]
+        if ie_info["ftm_responder"] is not None
+        else beacon_info["ftm_responder"]
+    )
+    ftm_initiator = (
+        ie_info["ftm_initiator"]
+        if ie_info["ftm_initiator"] is not None
+        else beacon_info["ftm_initiator"]
+    )
+    width = kv.get("width") or kv.get("WIDTH") or ie_width
     bssid = kv.get("bssid") or fallback_bssid
+    raw_rssi = _safe_int(kv.get("level"))
+    rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
+    raw_noise = _safe_int(kv.get("noise"))
+    noise = raw_noise if is_valid_dbm(raw_noise) else None
     return {
         "bssid": bssid,
         "ssid": kv.get("ssid") or "<hidden>",
         "freq": _safe_int(kv.get("freq")),
-        "rssi": _safe_int(kv.get("level")),
-        "noise": _safe_int(kv.get("noise")),
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("snr")),
         "age": _safe_int(kv.get("age")),
         "tsf": _safe_int(kv.get("tsf")),
         "width": width,
-        "ie": ie_hex,
-        "ftm_responder": ie_info["ftm_responder"],
-        "ftm_initiator": ie_info["ftm_initiator"],
+        "ie": ie_hex or beacon_ie_hex,
+        "ftm_responder": ftm_responder,
+        "ftm_initiator": ftm_initiator,
         "raw_keys": sorted(kv.keys()),
     }
 
