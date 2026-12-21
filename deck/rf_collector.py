@@ -121,6 +121,146 @@ def _migrate_watch_and_notes_uniqueness(conn):
         raise
 
 
+def _normalize_wifi_key(key):
+    if isinstance(key, str) and key.startswith("w:"):
+        return "w:" + key[2:].strip().lower()
+    return key
+
+
+def _migrate_wifi_bssid_case(conn):
+    need_wifi = conn.execute(
+        "SELECT 1 FROM wifi WHERE bssid IS NOT NULL AND bssid != LOWER(TRIM(bssid)) LIMIT 1"
+    ).fetchone() is not None
+    need_rssi = conn.execute(
+        "SELECT 1 FROM rssi_hist "
+        "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3)))) LIMIT 1"
+    ).fetchone() is not None
+    need_watch = conn.execute(
+        "SELECT 1 FROM watch "
+        "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3)))) LIMIT 1"
+    ).fetchone() is not None
+    need_notes = conn.execute(
+        "SELECT 1 FROM notes "
+        "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3)))) LIMIT 1"
+    ).fetchone() is not None
+    if not (need_wifi or need_rssi or need_watch or need_notes):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if need_wifi:
+            dirty_bssids = sorted({
+                r[0].strip().lower()
+                for r in conn.execute(
+                    "SELECT bssid FROM wifi WHERE bssid IS NOT NULL AND bssid != LOWER(TRIM(bssid))"
+                ).fetchall()
+            })
+            for b_norm in dirty_bssids:
+                rows = conn.execute(
+                    "SELECT rowid, bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last "
+                    "FROM wifi WHERE LOWER(TRIM(bssid)) = ?",
+                    (b_norm,),
+                ).fetchall()
+                if not rows:
+                    continue
+                rows.sort(
+                    key=lambda r: (
+                        r[9] is not None,
+                        r[9] if r[9] is not None else float("-inf"),
+                        r[0],
+                    ),
+                    reverse=True,
+                )
+                newest = rows[0]
+                firsts = [r[8] for r in rows if r[8] is not None]
+                lasts = [r[9] for r in rows if r[9] is not None]
+                merged_first = min(firsts) if firsts else None
+                merged_last = max(lasts) if lasts else None
+                ssid = newest[2]
+                if not ssid:
+                    for r in rows[1:]:
+                        if r[2]:
+                            ssid = r[2]
+                            break
+                cipher = newest[6]
+                if not cipher:
+                    for r in rows[1:]:
+                        if r[6]:
+                            cipher = r[6]
+                            break
+                vendor = newest[7]
+                if not vendor:
+                    for r in rows[1:]:
+                        if r[7]:
+                            vendor = r[7]
+                            break
+                rowids = [(r[0],) for r in rows]
+                conn.executemany("DELETE FROM wifi WHERE rowid = ?", rowids)
+                conn.execute(
+                    "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (b_norm, ssid, newest[3], newest[4], newest[5], cipher, vendor, merged_first, merged_last),
+                )
+
+        if need_rssi:
+            conn.execute(
+                "UPDATE rssi_hist "
+                "SET key = 'w:' || LOWER(TRIM(SUBSTR(key, 3))) "
+                "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3))))"
+            )
+
+        if need_watch:
+            dirty_watch = sorted({
+                _normalize_wifi_key(r[0])
+                for r in conn.execute(
+                    "SELECT key FROM watch "
+                    "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3))))"
+                ).fetchall()
+            })
+            for k_norm in dirty_watch:
+                rows = conn.execute(
+                    "SELECT rowid, key, ts FROM watch "
+                    "WHERE SUBSTR(key, 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(key, 3)))) = ?",
+                    (k_norm,),
+                ).fetchall()
+                if not rows:
+                    continue
+                winner = max(
+                    rows,
+                    key=lambda r: (
+                        r[2] is not None,
+                        r[2] if r[2] is not None else float("-inf"),
+                        r[0],
+                    ),
+                )
+                conn.executemany("DELETE FROM watch WHERE rowid = ?", [(r[0],) for r in rows])
+                conn.execute("INSERT INTO watch(key, ts) VALUES(?, ?)", (k_norm, winner[2]))
+
+        if need_notes:
+            dirty_notes = sorted({
+                _normalize_wifi_key(r[0])
+                for r in conn.execute(
+                    "SELECT key FROM notes "
+                    "WHERE SUBSTR(key, 1, 2) = 'w:' AND key != ('w:' || LOWER(TRIM(SUBSTR(key, 3))))"
+                ).fetchall()
+            })
+            for k_norm in dirty_notes:
+                rows = conn.execute(
+                    "SELECT rowid, key, txt FROM notes "
+                    "WHERE SUBSTR(key, 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(key, 3)))) = ?",
+                    (k_norm,),
+                ).fetchall()
+                if not rows:
+                    continue
+                winner = max(rows, key=lambda r: r[0])
+                conn.executemany("DELETE FROM notes WHERE rowid = ?", [(r[0],) for r in rows])
+                conn.execute("INSERT INTO notes(key, txt) VALUES(?, ?)", (k_norm, winner[2]))
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA journal_mode=WAL")
@@ -141,6 +281,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
     _migrate_watch_and_notes_uniqueness(c)
+    _migrate_wifi_bssid_case(c)
     c.commit()
     return c
 
