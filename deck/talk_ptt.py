@@ -32,6 +32,15 @@ GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
 TRACKING_ID = 57   # ABS_MT_TRACKING_ID on goodix-ts (0x39)
+INPUT_DEVICES = "/proc/bus/input/devices"
+DEFAULT_INPUT_NODES = {
+    "touch": "/dev/input/event1",
+    "fp": "/dev/input/event2",
+}
+INPUT_ROLE_NAMES = {
+    "touch": ("goodix-ts",),
+    "fp": ("gf3206",),
+}
 
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
@@ -52,6 +61,49 @@ def read_ev(f):
 def open_node(path):
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     return os.fdopen(fd, "rb", buffering=0)
+
+
+def input_map(devices_path=None):
+    """Map device name -> /dev/input/eventX from /proc/bus/input/devices."""
+    m = {}
+    cur = None
+    with open(devices_path or INPUT_DEVICES) as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("N: Name="):
+                cur = line[8:].strip('"')
+            elif line.startswith("H: Handlers=") and cur:
+                for tok in line.split("=", 1)[1].split():
+                    if tok.startswith("event"):
+                        m[cur] = "/dev/input/" + tok
+                        cur = None
+                        break
+    return m
+
+
+def resolve_input_nodes(devices_path=None):
+    """Resolve logical input roles ('touch', 'fp') to /dev/input/event* paths.
+
+    Parses /proc/bus/input/devices for goodix-ts and gf3206 and falls back to
+    DEFAULT_INPUT_NODES when the proc file is unreadable or omits a device.
+    """
+    resolved = dict(DEFAULT_INPUT_NODES)
+    try:
+        m = input_map(devices_path)
+    except OSError:
+        return resolved
+
+    matched = set()
+    for name, path in m.items():
+        lowered = name.lower()
+        for role, keys in INPUT_ROLE_NAMES.items():
+            if role in matched:
+                continue
+            if any(k in lowered for k in keys):
+                resolved[role] = path
+                matched.add(role)
+                break
+    return resolved
 
 
 rec_proc = None
@@ -198,15 +250,16 @@ def stop_rec(now, why):
         _release_alsa_lock()
         return
     try:
-        try:
-            rec_proc.send_signal(signal.SIGINT)
-            rec_proc.wait(timeout=5)
-        except Exception:
+        if rec_proc.poll() is None:
             try:
-                rec_proc.kill()
-                rec_proc.wait(timeout=2)
+                rec_proc.send_signal(signal.SIGINT)
+                rec_proc.wait(timeout=5)
             except Exception:
-                pass
+                try:
+                    rec_proc.kill()
+                    rec_proc.wait(timeout=2)
+                except Exception:
+                    pass
         dur = round(now - rec_start, 2) if rec_start else 0
         size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
         append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
@@ -253,6 +306,11 @@ def check_timeouts(now=None):
         return
     if now is None:
         now = time.time()
+    if rec_proc is not None:
+        rc = rec_proc.poll()
+        if rc is not None:
+            stop_rec(now, "tinycap-exit-%d" % rc)
+            return
     if rec_start is not None and (now - rec_start) >= MAX_DUR:
         stop_rec(now, "max-dur")
     elif not slots and (now - touch_last) >= GAP:
@@ -284,8 +342,56 @@ def acquire_lock(lock_path=None):
     return lf
 
 
-def main():
+def _log_start_error(now, role, err):
+    msg = "ptt start failed (%s): %s" % (role, err)
+    print("[talk_ptt] %s" % msg, file=sys.stderr, flush=True)
+    append_talk_jsonl({
+        "ts": now,
+        "type": "error",
+        "role": role,
+        "error": type(err).__name__,
+        "detail": str(err),
+    })
+    append_alerts_jsonl({
+        "ts": now,
+        "type": "talk",
+        "detail": msg,
+    })
+
+
+def handle_event(role, ev, now=None):
     global n_events, cur_slot, touch_last
+    if now is None:
+        now = time.time()
+    typ, code, val = ev
+    n_events += 1
+    if role == "touch":
+        if typ == 3:
+            if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
+                cur_slot = val
+            elif code == TRACKING_ID:
+                if val != -1:
+                    slots.add(cur_slot)
+                    if not active:
+                        try:
+                            start_rec(now)
+                        except OSError as e:
+                            slots.discard(cur_slot)
+                            _log_start_error(now, role, e)
+                else:
+                    slots.discard(cur_slot)
+                    if not slots and active:
+                        stop_rec(now, "ts-up")
+    else:
+        touch_last = now
+        if not active:
+            try:
+                start_rec(now)
+            except OSError as e:
+                _log_start_error(now, role, e)
+
+
+def main():
     try:
         lock = acquire_lock(LOCK)
     except OSError as e:
@@ -297,40 +403,50 @@ def main():
 
     os.makedirs(TALK_DIR, exist_ok=True)
 
+    resolved = resolve_input_nodes()
     nodes = {}
-    for path in ("/dev/input/event1", "/dev/input/event2"):
+    opened_paths = {}
+    for role, path in resolved.items():
         try:
-            nodes[path] = open_node(path)
+            nodes[role] = open_node(path)
+            opened_paths[role] = path
         except OSError:
             pass
 
-    append_talk_jsonl({"ts": time.time(), "type": "init",
-                       "nodes": list(nodes), "gap": GAP})
+    if not nodes:
+        now = time.time()
+        msg = "no input nodes opened (resolved=%s)" % (resolved,)
+        print("[talk_ptt] %s — exiting" % msg, file=sys.stderr, flush=True)
+        append_talk_jsonl({
+            "ts": now,
+            "type": "error",
+            "error": "no-input-nodes",
+            "detail": msg,
+            "resolved": resolved,
+        })
+        append_alerts_jsonl({
+            "ts": now,
+            "type": "talk",
+            "detail": "ptt init failed: %s" % msg,
+        })
+        lock.close()
+        sys.exit(1)
+
+    append_talk_jsonl({
+        "ts": time.time(),
+        "type": "init",
+        "nodes": list(opened_paths.values()),
+        "roles": opened_paths,
+        "resolved": resolved,
+        "gap": GAP,
+    })
 
     while True:
         now = time.time()
-        for path, f in nodes.items():
+        for role, f in nodes.items():
             ev = read_ev(f)
             while ev is not None:
-                typ, code, val = ev
-                n_events += 1
-                if path == "/dev/input/event1":
-                    if typ == 3:
-                        if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
-                            cur_slot = val
-                        elif code == TRACKING_ID:
-                            if val != -1:
-                                slots.add(cur_slot)
-                                if not active:
-                                    start_rec(now)
-                            else:
-                                slots.discard(cur_slot)
-                                if not slots and active:
-                                    stop_rec(now, "ts-up")
-                else:
-                    touch_last = time.time()
-                    if not active:
-                        start_rec(time.time())
+                handle_event(role, ev, now)
                 ev = read_ev(f)
         # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
         check_timeouts()

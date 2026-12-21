@@ -185,6 +185,166 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         self.assertIsNotNone(lab_fh)
         acoustic_probe.release_alsa_lock(lab_fh)
 
+    def test_resolve_input_nodes_from_proc_fixture(self):
+        proc_devices = os.path.join(self.tmpdir, "devices")
+        with open(proc_devices, "w", encoding="utf-8") as fh:
+            fh.write(
+                'I: Bus=0019 Vendor=0000 Product=0000 Version=0000\n'
+                'N: Name="qpnp_pon"\n'
+                'H: Handlers=kbd event0\n'
+                '\n'
+                'I: Bus=0018 Vendor=0000 Product=0000 Version=0000\n'
+                'N: Name="goodix-ts"\n'
+                'H: Handlers=event5\n'
+                '\n'
+                'I: Bus=0019 Vendor=0000 Product=0000 Version=0000\n'
+                'N: Name="gf3206"\n'
+                'H: Handlers=kbd event7\n'
+            )
+        resolved = talk_ptt.resolve_input_nodes(proc_devices)
+        self.assertEqual(
+            resolved,
+            {"touch": "/dev/input/event5", "fp": "/dev/input/event7"},
+        )
+
+    def test_resolve_input_nodes_fallback_when_missing_or_partial(self):
+        missing = os.path.join(self.tmpdir, "no_such_devices")
+        self.assertEqual(
+            talk_ptt.resolve_input_nodes(missing),
+            {"touch": "/dev/input/event1", "fp": "/dev/input/event2"},
+        )
+
+        partial = os.path.join(self.tmpdir, "partial_devices")
+        with open(partial, "w", encoding="utf-8") as fh:
+            fh.write(
+                'I: Bus=0018 Vendor=0000 Product=0000 Version=0000\n'
+                'N: Name="goodix-ts"\n'
+                'H: Handlers=event5\n'
+            )
+        self.assertEqual(
+            talk_ptt.resolve_input_nodes(partial),
+            {"touch": "/dev/input/event5", "fp": "/dev/input/event2"},
+        )
+
+    def test_check_timeouts_detects_early_tinycap_exit_and_frees_alsa_lock(self):
+        fail_cap = _write_executable(
+            os.path.join(self.tmpdir, "fail_tinycap.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n",
+        )
+        talk_ptt.TINYCAP = fail_cap
+        talk_ptt.slots.add(0)
+        talk_ptt.start_rec(4000.0)
+        self.assertTrue(talk_ptt.active)
+
+        # Wait for the stub child to exit with status 1
+        deadline = time.monotonic() + 2.0
+        while talk_ptt.rec_proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(talk_ptt.rec_proc.poll(), 1)
+
+        # Next 50 ms tick detects child exit immediately (well before MAX_DUR)
+        talk_ptt.check_timeouts(now=4000.05)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.rec_proc)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            rec = json.loads(fh.readline())
+        self.assertEqual(rec["type"], "talk")
+        self.assertEqual(rec["why"], "tinycap-exit-1")
+
+        with open(talk_ptt.ALERTS, "r", encoding="utf-8") as fh:
+            alert = json.loads(fh.readline())
+        self.assertEqual(alert["type"], "talk")
+        self.assertIn("tinycap-exit-1", alert["detail"])
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+    def test_stop_rec_skips_sigint_when_child_already_exited(self):
+        from unittest import mock
+
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 1
+        talk_ptt._acquire_alsa_lock()
+        talk_ptt.rec_proc = fake_proc
+        talk_ptt.rec_start = 4100.0
+        talk_ptt.rec_path = os.path.join(self.tmpdir, "exited.wav")
+        talk_ptt.active = True
+
+        talk_ptt.stop_rec(4100.1, "tinycap-exit-1")
+
+        fake_proc.send_signal.assert_not_called()
+        fake_proc.kill.assert_not_called()
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.rec_proc)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
+        self.assertIsNotNone(lab_fh)
+        acoustic_probe.release_alsa_lock(lab_fh)
+
+    def test_handle_event_missing_tinycap_logs_error_and_stays_alive(self):
+        talk_ptt.TINYCAP = os.path.join(self.tmpdir, "does_not_exist_tinycap")
+        talk_ptt.cur_slot = 0
+
+        # Touch down event with missing TINYCAP must not raise and must discard slot
+        talk_ptt.handle_event("touch", (3, talk_ptt.TRACKING_ID, 42), now=5000.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertEqual(talk_ptt.slots, set())
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        # Fingerprint event with missing TINYCAP must not raise either
+        talk_ptt.handle_event("fp", (1, 102, 1), now=5001.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["type"], "error")
+        self.assertEqual(recs[0]["role"], "touch")
+        self.assertEqual(recs[0]["error"], "FileNotFoundError")
+        self.assertEqual(recs[1]["type"], "error")
+        self.assertEqual(recs[1]["role"], "fp")
+        self.assertEqual(recs[1]["error"], "FileNotFoundError")
+
+        with open(talk_ptt.ALERTS, "r", encoding="utf-8") as fh:
+            alerts = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("ptt start failed (touch)", alerts[0]["detail"])
+        self.assertIn("ptt start failed (fp)", alerts[1]["detail"])
+
+    def test_main_exits_nonzero_when_no_input_nodes_open(self):
+        from unittest import mock
+
+        orig_lock = talk_ptt.LOCK
+        orig_devices = talk_ptt.INPUT_DEVICES
+        try:
+            talk_ptt.LOCK = os.path.join(self.tmpdir, "talk_ptt.lock")
+            talk_ptt.INPUT_DEVICES = os.path.join(self.tmpdir, "no_devices")
+            with mock.patch.object(
+                talk_ptt, "open_node", side_effect=FileNotFoundError("no device")
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    talk_ptt.main()
+            self.assertEqual(ctx.exception.code, 1)
+            with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+                rec = json.loads(fh.readline())
+            self.assertEqual(rec["type"], "error")
+            self.assertEqual(rec["error"], "no-input-nodes")
+            self.assertEqual(
+                rec["resolved"],
+                {"touch": "/dev/input/event1", "fp": "/dev/input/event2"},
+            )
+            with open(talk_ptt.ALERTS, "r", encoding="utf-8") as fh:
+                alert = json.loads(fh.readline())
+            self.assertIn("no input nodes opened", alert["detail"])
+        finally:
+            talk_ptt.LOCK = orig_lock
+            talk_ptt.INPUT_DEVICES = orig_devices
+
 
 class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
     def setUp(self):
