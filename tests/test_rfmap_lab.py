@@ -485,6 +485,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 "elapsed_sec": 1205.0,
                 "peak_total_rss_mb": 195.0,
                 "new_oom_events": [],
+                "production_restarts": 0,
             },
         )
 
@@ -523,6 +524,267 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertIn("ZERO-MOCK", fail_report["gates"][1]["reason"])
         self.assertEqual(fail_report["gates"][2]["status"], "FAIL")
         self.assertEqual(fail_report["gates"][3]["status"], "BLOCKED")
+
+    def test_gate_1_parses_amap_es56_js_and_rejects_geometry_drift(self) -> None:
+        out_dir = self.tmpdir / "g1_out"
+        out_dir.mkdir()
+
+        # 1. Unmodified repo deck/amap_es56.js passes (including 1e3 scientific notation)
+        g1_pass = rfmap_gates.evaluate_gate_1(out_dir, repo_root=REPO_ROOT)
+        self.assertEqual(g1_pass["status"], "PASS")
+        self.assertEqual(g1_pass["rooms_verified"], 8)
+
+        orig_js = (REPO_ROOT / "deck" / "amap_es56.js").read_text(encoding="utf-8")
+
+        # 2. Missing room in temporary repo_root fails Gate 1
+        repo_missing = self.tmpdir / "repo_missing_room"
+        (repo_missing / "deck").mkdir(parents=True)
+        mutated_missing = re.sub(
+            r'\s*\{\s*id:\s*"patio".*?\}\s*\n',
+            "\n",
+            orig_js,
+            count=1,
+        )
+        (repo_missing / "deck" / "amap_es56.js").write_text(mutated_missing, encoding="utf-8")
+        g1_missing = rfmap_gates.evaluate_gate_1(out_dir, repo_root=repo_missing)
+        self.assertEqual(g1_missing["status"], "FAIL")
+        self.assertIn("room count mismatch", g1_missing["reason"])
+
+        # 3. Altered polygon vertex in temporary repo_root fails Gate 1
+        repo_vertex = self.tmpdir / "repo_bad_vertex"
+        (repo_vertex / "deck").mkdir(parents=True)
+        mutated_vertex = orig_js.replace("[1e3, 0], [1e3, 250]", "[1050, 0], [1e3, 250]", 1)
+        self.assertNotEqual(mutated_vertex, orig_js)
+        (repo_vertex / "deck" / "amap_es56.js").write_text(mutated_vertex, encoding="utf-8")
+        g1_vertex = rfmap_gates.evaluate_gate_1(out_dir, repo_root=repo_vertex)
+        self.assertEqual(g1_vertex["status"], "FAIL")
+        self.assertIn("kitchen", g1_vertex["reason"])
+        self.assertIn("vertex", g1_vertex["reason"])
+
+        # 4. Missing deck/amap_es56.js file fails Gate 1
+        repo_empty = self.tmpdir / "repo_no_amap"
+        repo_empty.mkdir()
+        g1_no_file = rfmap_gates.evaluate_gate_1(out_dir, repo_root=repo_empty)
+        self.assertEqual(g1_no_file["status"], "FAIL")
+        self.assertIn("amap_es56.js", g1_no_file["reason"])
+
+    def test_gate_2_rejects_standby_stale_duplicate_and_unscored_states(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 2.0,
+            now=now,
+        )
+
+        def _eval_case(name: str, cal_obj: Dict[str, Any], state_obj: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"g2_{name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal_obj)
+            write_json_atomic(d / "occupancy_state.json", state_obj)
+            return rfmap_gates.evaluate_gate_2(d)
+
+        # 1. Valid partially calibrated live state -> PASS
+        partial_cal = dict(cal)
+        partial_cal["rooms"] = {"living_room": cal["rooms"]["living_room"]}
+        partial_scorer = RoomOccupancyScorer(floorplan=fp, calibration=partial_cal)
+        partial_live = partial_scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        res_partial = _eval_case("partial_pass", partial_cal, partial_live)
+        self.assertEqual(res_partial["status"], "PASS", res_partial)
+        self.assertEqual(res_partial["calibrated_rooms"], 1)
+
+        # 2. STANDBY / NO_RF_INPUT -> FAIL
+        standby_state = scorer.score(None, sample_ts=None, now=now)
+        res_standby = _eval_case("standby_no_rf", cal, standby_state)
+        self.assertEqual(res_standby["status"], "FAIL")
+        self.assertIn("STANDBY", res_standby["reason"])
+        self.assertIn("NO_RF_INPUT", res_standby["reason"])
+
+        # 3. Wrong schema_version -> FAIL
+        bad_ver = dict(live_quiet, schema_version=99)
+        res_ver = _eval_case("bad_schema", cal, bad_ver)
+        self.assertEqual(res_ver["status"], "FAIL")
+        self.assertIn("schema_version", res_ver["reason"])
+
+        # 4. sample_ts == None -> FAIL
+        null_ts = dict(live_quiet, sample_ts=None)
+        res_null_ts = _eval_case("null_sample_ts", cal, null_ts)
+        self.assertEqual(res_null_ts["status"], "FAIL")
+        self.assertIn("sample_ts", res_null_ts["reason"])
+
+        # 5. Stale sample_ts (> 30.0s) -> FAIL
+        stale_ts = dict(live_quiet, sample_ts=now - 31.0, ts=now)
+        res_stale = _eval_case("stale_sample_ts", cal, stale_ts)
+        self.assertEqual(res_stale["status"], "FAIL")
+        self.assertIn("stale", res_stale["reason"])
+
+        # 6. Future sample_ts (sample_ts > ts) -> FAIL
+        future_ts = dict(live_quiet, sample_ts=now + 5.0, ts=now)
+        res_future = _eval_case("future_sample_ts", cal, future_ts)
+        self.assertEqual(res_future["status"], "FAIL")
+        self.assertIn("future", res_future["reason"])
+
+        # 7. Duplicate room_id (replacing 'patio' with a second 'closet') -> FAIL
+        dup_rooms = [dict(r) for r in live_quiet["rooms"]]
+        dup_rooms[-1]["room_id"] = "closet"
+        dup_state = dict(live_quiet, rooms=dup_rooms)
+        res_dup = _eval_case("duplicate_room", cal, dup_state)
+        self.assertEqual(res_dup["status"], "FAIL")
+        self.assertIn("duplicate room_id", res_dup["reason"])
+        self.assertIn("missing room_id", res_dup["reason"])
+
+        # 8. Calibrated room stuck in STANDBY -> FAIL
+        cal_standby_rooms = [dict(r) for r in live_quiet["rooms"]]
+        cal_standby_rooms[0]["state"] = STATE_STANDBY
+        cal_standby_state = dict(live_quiet, rooms=cal_standby_rooms)
+        res_cal_standby = _eval_case("cal_room_standby", cal, cal_standby_state)
+        self.assertEqual(res_cal_standby["status"], "FAIL")
+        self.assertIn("calibrated room", res_cal_standby["reason"])
+
+        # 9. Calibrated room with null probability -> FAIL
+        null_prob_rooms = [dict(r) for r in live_quiet["rooms"]]
+        null_prob_rooms[0]["probability"] = None
+        null_prob_state = dict(live_quiet, rooms=null_prob_rooms)
+        res_null_prob = _eval_case("cal_null_prob", cal, null_prob_state)
+        self.assertEqual(res_null_prob["status"], "FAIL")
+        self.assertIn("non-numeric probability", res_null_prob["reason"])
+
+        # 10. Uncalibrated room with non-null probability -> FAIL
+        uncal_prob_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_prob_rooms:
+            if r["room_id"] == "closet":
+                r["probability"] = 0.25
+        uncal_prob_state = dict(partial_live, rooms=uncal_prob_rooms)
+        res_uncal_prob = _eval_case("uncal_nonnull_prob", partial_cal, uncal_prob_state)
+        self.assertEqual(res_uncal_prob["status"], "FAIL")
+        self.assertIn("ZERO-MOCK", res_uncal_prob["reason"])
+
+    def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
+        def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"g3_{name}"
+            d.mkdir()
+            write_json_atomic(d / "latest_soak.json", payload)
+            return rfmap_gates.evaluate_gate_3(d)
+
+        # 1. 1.0s elapsed with 1200.0s nominal -> FAIL
+        res_short = _eval_soak(
+            "short_elapsed",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+        self.assertEqual(res_short["status"], "FAIL")
+        self.assertIn("1.0s", res_short["reason"])
+
+        # 2. peak_total_rss_mb == 0.0 -> FAIL
+        res_zero_rss = _eval_soak(
+            "zero_rss",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 0.0,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            },
+        )
+        self.assertEqual(res_zero_rss["status"], "FAIL")
+        self.assertIn("> 0.0 MB", res_zero_rss["reason"])
+
+        # 3. Missing restart telemetry -> FAIL
+        res_no_restarts = _eval_soak(
+            "missing_restarts",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+            },
+        )
+        self.assertEqual(res_no_restarts["status"], "FAIL")
+        self.assertIn("restart telemetry is missing", res_no_restarts["reason"])
+
+        # 4. Non-zero production restarts -> FAIL
+        res_restarts = _eval_soak(
+            "nonzero_restarts",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+                "production_restarts": 5,
+            },
+        )
+        self.assertEqual(res_restarts["status"], "FAIL")
+        self.assertIn("production restarts 5 > allowed 0", res_restarts["reason"])
+
+        # 5. Restarted process list with non-empty entry -> FAIL
+        res_restarted_list = _eval_soak(
+            "restarted_list",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+                "restarted_processes": ["deck_server.py"],
+            },
+        )
+        self.assertEqual(res_restarted_list["status"], "FAIL")
+        self.assertIn("production restarts 1 > allowed 0", res_restarted_list["reason"])
+
+        # 6. Per-process dict missing lte_watch.py -> FAIL
+        res_partial_dict = _eval_soak(
+            "partial_dict",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 190.0,
+                "new_oom_events": [],
+                "production_restarts": {
+                    "deck_server.py": 0,
+                    "rf_collector.py": 0,
+                },
+            },
+        )
+        self.assertEqual(res_partial_dict["status"], "FAIL")
+        self.assertIn("lte_watch.py", res_partial_dict["reason"])
+
+        # 7. Valid soak with 0 restarts (integer, empty list, and full per-process dict) -> PASS
+        for label, restart_field in (
+            ("pass_int", {"production_restarts": 0}),
+            ("pass_list", {"restarted_processes": []}),
+            (
+                "pass_dict",
+                {
+                    "production_restarts": {
+                        "deck_server.py": 0,
+                        "rf_collector.py": 0,
+                        "lte_watch.py": 0,
+                    }
+                },
+            ),
+        ):
+            res_ok = _eval_soak(
+                label,
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1200.0,
+                    "peak_total_rss_mb": 185.5,
+                    "new_oom_events": [],
+                    **restart_field,
+                },
+            )
+            self.assertEqual(res_ok["status"], "PASS", f"{label}: {res_ok}")
+            self.assertEqual(res_ok["production_restarts"], 0)
 
 
 if __name__ == "__main__":
