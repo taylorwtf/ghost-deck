@@ -352,6 +352,138 @@ sys.exit(1)
         assert res["reason"].startswith("RSS_BUDGET_EXCEEDED")
         assert res["frames_captured"] == 0
 
+    def test_capture_live_rotation_within_budget(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Emit frames steadily while the child stays alive so the live select loop writes them.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_live_rotate.py",
+            """
+import json, time
+for seq in range(1, 21):
+    frame = {
+        "time": "2026-12-17 12:00:00",
+        "model": "Acurite-Tower",
+        "id": seq,
+        "channel": "A",
+        "rssi": -10.0,
+        "pad": "x" * 60,
+    }
+    print(json.dumps(frame), flush=True)
+    time.sleep(0.015)
+time.sleep(0.1)
+""",
+        )
+        out_dir = tmp_path / "out"
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["frames_captured"] == 20
+        assert res["output_file"] is not None
+
+        output_path = Path(res["output_file"])
+        backup_1 = Path(f"{output_path}.1")
+        backup_2 = Path(f"{output_path}.2")
+        backup_3 = Path(f"{output_path}.3")
+        assert output_path.is_file()
+        assert backup_1.is_file()
+        assert not backup_3.exists()
+
+        retained_files = [p for p in (output_path, backup_1, backup_2) if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in retained_files)
+        assert total_bytes <= budget
+
+        active_records = [json.loads(l) for l in output_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        all_retained_ids = [
+            json.loads(l)["id"]
+            for p in retained_files
+            for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        ]
+        # Newest frame must be preserved in active file; oldest frame must have been rotated out.
+        assert active_records[-1]["id"] == 20
+        assert 1 not in all_retained_ids
+
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["frames_captured"] == 20
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(events) == 1
+        assert events[0]["event"] == "process_exited"
+
+    def test_capture_post_exit_drain_rotation_within_budget(self, tmp_path: Path) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        # Write a full burst exceeding budget and exit immediately so post-exit drain processes the backlog.
+        stub = _write_exec_script(
+            tmp_path / "fake_rtl_433_drain_rotate.py",
+            """
+import json, sys
+lines = []
+for seq in range(1, 26):
+    frame = {
+        "time": "2026-12-17 12:00:00",
+        "model": "Oregon-THGR122N",
+        "id": seq,
+        "channel": "B",
+        "rssi": -11.5,
+        "pad": "y" * 60,
+    }
+    lines.append(json.dumps(frame) + "\\n")
+sys.stdout.write("".join(lines))
+sys.stdout.flush()
+sys.exit(0)
+""",
+        )
+        out_dir = tmp_path / "out"
+        budget = 1500
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            max_output_bytes=budget,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["frames_captured"] == 25
+        assert res["output_file"] is not None
+
+        output_path = Path(res["output_file"])
+        backup_1 = Path(f"{output_path}.1")
+        backup_2 = Path(f"{output_path}.2")
+        backup_3 = Path(f"{output_path}.3")
+        assert output_path.is_file()
+        assert backup_1.is_file()
+        assert not backup_3.exists()
+
+        retained_files = [p for p in (output_path, backup_1, backup_2) if p.is_file()]
+        total_bytes = sum(p.stat().st_size for p in retained_files)
+        assert total_bytes <= budget
+
+        active_records = [json.loads(l) for l in output_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        all_retained_ids = [
+            json.loads(l)["id"]
+            for p in retained_files
+            for l in p.read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        ]
+        # Newest drained frame must be preserved; oldest frames must have been rotated out.
+        assert active_records[-1]["id"] == 25
+        assert 1 not in all_retained_ids
+
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["frames_captured"] == 25
+        events = [json.loads(l) for l in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(events) == 1
+        assert events[0]["event"] == "process_exited"
+
 
 class TestSoakAndGates:
     def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:

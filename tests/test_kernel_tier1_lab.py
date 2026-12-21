@@ -74,8 +74,37 @@ class TestKconfigValidation(unittest.TestCase):
         self.assertEqual(res["missing_or_disabled"], [])
         self.assertEqual(res["forbidden_enabled"], [])
         self.assertEqual(res["malformed_lines"], [])
+        self.assertEqual(len(kernel_tier1.REQUIRED_TIER1_FLAGS), 11)
+        self.assertIn("CONFIG_MODULE_UNLOAD", kernel_tier1.REQUIRED_TIER1_FLAGS)
         for flag in kernel_tier1.REQUIRED_TIER1_FLAGS:
             self.assertEqual(res["required_flags"][flag], "y")
+
+    def test_missing_module_unload_fails(self) -> None:
+        base = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
+
+        disabled_frag = self.tmpdir / "disabled_module_unload.fragment"
+        disabled_frag.write_text(
+            base.replace("CONFIG_MODULE_UNLOAD=y", "# CONFIG_MODULE_UNLOAD is not set"),
+            encoding="utf-8",
+        )
+        res_disabled = kconfig.validate_kconfig_file(disabled_frag)
+        self.assertFalse(res_disabled["ok"])
+        self.assertEqual(res_disabled["status"], "FAIL")
+        self.assertIn("CONFIG_MODULE_UNLOAD=n", res_disabled["missing_or_disabled"])
+        self.assertFalse(res_disabled["feature_groups"]["modules"]["ok"])
+
+        absent_frag = self.tmpdir / "absent_module_unload.fragment"
+        absent_frag.write_text(
+            "\n".join(
+                line for line in base.splitlines() if line.strip() != "CONFIG_MODULE_UNLOAD=y"
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        res_absent = kconfig.validate_kconfig_file(absent_frag)
+        self.assertFalse(res_absent["ok"])
+        self.assertEqual(res_absent["status"], "FAIL")
+        self.assertIn("CONFIG_MODULE_UNLOAD=ABSENT", res_absent["missing_or_disabled"])
 
     def test_missing_required_flag_fails(self) -> None:
         frag = self.tmpdir / "missing_vxlan.fragment"
@@ -314,6 +343,27 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         lines = [json.loads(l) for l in history.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["status"], "PASS")
+
+    def test_audit_probe_fails_when_module_unload_missing(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        frag_text = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
+        cfg_gz.write_bytes(
+            gzip.compress(
+                frag_text.replace(
+                    "CONFIG_MODULE_UNLOAD=y", "# CONFIG_MODULE_UNLOAD is not set"
+                ).encode("utf-8")
+            )
+        )
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("KCONFIG_TIER1_VALIDATION_FAILED", report["failures"])
+        self.assertIn("CONFIG_MODULE_UNLOAD=n", report["kconfig"]["missing_or_disabled"])
 
     def test_pstore_crash_artifact_and_vermagic_mismatch_fail(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()

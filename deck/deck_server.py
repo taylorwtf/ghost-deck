@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 LOGGER = logging.getLogger("deck_server")
@@ -23,6 +25,8 @@ READF_ALLOWED_FILENAMES = (
     "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
+GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -130,8 +134,84 @@ def _etag_matches(if_none_match, etag):
     return False
 
 
+HA_PROXY_ALLOWED_SERVICE_DOMAINS = frozenset(("light", "switch", "script"))
+HA_PROXY_MAX_BYTES = 1024 * 1024
+HA_PROXY_MAX_ERROR_BYTES = 64 * 1024
+_HA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_HA_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.[a-z0-9_]{1,128}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic HTTP 3xx redirect following to prevent token leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HA_PROXY_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+class _UpstreamResponseTooLarge(Exception):
+    pass
+
+
+def _read_bounded(stream, max_bytes):
+    """Read at most max_bytes + 1 bytes from stream; raise if limit exceeded."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _UpstreamResponseTooLarge(f"upstream response exceeded {max_bytes} bytes")
+    return data
+
+
+def _validate_ha_proxy_request(method, raw_target):
+    """Validate and canonicalize a /ham/ proxy request.
+
+    Returns (upstream_path, is_map_scope, error_status, error_message).
+    """
+    if not isinstance(raw_target, str) or not raw_target:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    for ch in raw_target:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch.isspace() or ch in ("\\", "#"):
+            return None, False, 400, "invalid Home Assistant proxy path"
+    parsed = urlparse(raw_target)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/ham/"):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    raw_path = parsed.path
+    if "%" in raw_path:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    ha_path = raw_path[4:]
+    segments = ha_path.split("/")
+    if not ha_path.startswith("/") or any(seg in ("", ".", "..") for seg in segments[1:]):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    parts = segments[1:]
+    if method == "GET":
+        if parts == ["api", "states"]:
+            qs = parse_qs(parsed.query)
+            is_map_scope = "map" in qs.get("scope", [])
+            return "/api/states", is_map_scope, None, None
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "states":
+            entity_id = parts[2]
+            if not _HA_ENTITY_ID_RE.match(entity_id):
+                return None, False, 400, "invalid Home Assistant entity id"
+            return f"/api/states/{entity_id}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    if method == "POST":
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "services":
+            domain, service = parts[2], parts[3]
+            if domain not in HA_PROXY_ALLOWED_SERVICE_DOMAINS:
+                return None, False, 403, "forbidden Home Assistant service domain"
+            if not _HA_IDENT_RE.match(service):
+                return None, False, 400, "invalid Home Assistant service name"
+            return f"/api/services/{domain}/{service}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    return None, False, 403, "forbidden Home Assistant proxy method"
+
+
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
+DEFAULT_REQUEST_TIMEOUT = 15.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
@@ -326,6 +406,32 @@ def get_bind_port():
         return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
     except ValueError:
         return DEFAULT_PORT
+
+
+def get_request_timeout():
+    raw = os.environ.get("DECK_HTTP_TIMEOUT")
+    if raw is None:
+        return DEFAULT_REQUEST_TIMEOUT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REQUEST_TIMEOUT
+    if not math.isfinite(val) or val <= 0:
+        return DEFAULT_REQUEST_TIMEOUT
+    return val
+
+
+def get_max_concurrent_requests():
+    raw = os.environ.get("DECK_MAX_CONCURRENT_REQUESTS")
+    if raw is None:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    if val <= 0:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return val
 
 
 def init_auth_token(bind_host=None, token_file=None):
@@ -1330,6 +1436,132 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+def _parse_guard_pid(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text.isdigit():
+        return None
+    pid = int(text)
+    return pid if pid > 0 else None
+
+
+def _is_guard_pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    # Non-blocking reap in case the guard was spawned by this process and already exited
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Check /proc/<pid>/stat to avoid treating a zombie process as live
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 1:].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _import_write_guard_state():
+    try:
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+
+
+def _read_battery_capacity():
+    raw = rd(f"{B}/capacity")
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _handle_guard_toggle(value):
+    pidf = f"{SENT}/guard-daemon.pid"
+    statef = f"{SENT}/guard.state"
+    pid = _parse_guard_pid(rd(pidf))
+
+    if value == "off":
+        stopped_live = False
+        if pid is not None and _is_guard_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped_live = True
+            except ProcessLookupError:
+                stopped_live = False
+            except PermissionError as exc:
+                return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+        try:
+            _write_op_file_atomic(pidf, b"")
+        except OSError as exc:
+            LOGGER.warning("failed to clear %s: %s", pidf, exc)
+        if not stopped_live:
+            write_guard_state = _import_write_guard_state()
+            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            if not ok:
+                return {"ok": False, "err": err or "failed to write guard.state"}
+        evt("CTRL", "guard OFF")
+        return {"ok": True}
+
+    if pid is not None and _is_guard_pid_alive(pid):
+        evt("CTRL", f"guard already running (pid {pid})")
+        return {"ok": True, "pid": pid, "already_running": True}
+
+    child_env = os.environ.copy()
+    child_env["DECK_LAB_POWER_PROFILE"] = "1"
+    cmd = [
+        sys.executable or "/usr/bin/python3",
+        GUARD_SCRIPT,
+        "--guard-state-path",
+        statef,
+        *GUARD_EXTRA_ARGS,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return {"ok": False, "err": str(exc)}
+    try:
+        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+    except OSError as exc:
+        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+    evt("CTRL", f"guard ON (pid {proc.pid})")
+    return {"ok": True, "pid": proc.pid}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1378,26 +1610,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
-        try:
-            pidf = f"{SENT}/guard-daemon.pid"
-            pid = rd(pidf)
-            if p.get("value") == "off" and pid:
-                subprocess.run(["kill", pid], timeout=5)
-                with open(pidf, "w") as f:
-                    f.write("")
-                with open(f"{SENT}/guard.state", "w") as f:
-                    f.write("off 0 now")
-                evt("CTRL", "guard OFF"); return {"ok": True}
-            subprocess.Popen(
-                ["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "guard ON"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
         try:
@@ -2498,7 +2711,11 @@ def field_bundle():
     evts = []
     prev_fp = {}
     import re as _re
-    with contextlib.closing(s2_db()) as c:
+    try:
+        conn = s2_db()
+    except sqlite3.OperationalError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
+    with contextlib.closing(conn) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if b and mhz:
                 b_norm = str(b).strip().lower()
@@ -2571,6 +2788,13 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    timeout = DEFAULT_REQUEST_TIMEOUT
+
+    def setup(self):
+        if self.timeout == DEFAULT_REQUEST_TIMEOUT or "DECK_HTTP_TIMEOUT" in os.environ:
+            self.timeout = get_request_timeout()
+        super().setup()
+
     def _is_ha_authorized(self, authed_tok=None):
         if self._client_is_loopback():
             return True
@@ -2724,30 +2948,30 @@ class H(BaseHTTPRequestHandler):
         )
     def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
         if not self._is_ha_authorized(authed_tok=authed_tok):
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        upstream_path, is_map_scope, err_status, err_msg = _validate_ha_proxy_request(
+            self.command, self.path
+        )
+        if err_status is not None:
+            self._send(err_status, json.dumps({"ok": False, "err": err_msg}))
             return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        parsed = urlparse(self.path)
-        ha_path = parsed.path[4:]
-        qs = parse_qs(parsed.query)
-        is_map_scope = (
-            self.command == "GET"
-            and ha_path == "/api/states"
-            and "map" in qs.get("scope", [])
-        )
-        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
+        url = HA_URL + upstream_path
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                raw = r.read()
+            with _HA_PROXY_OPENER.open(req, timeout=10) as r:
+                if 300 <= r.status < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                raw = _read_bounded(r, HA_PROXY_MAX_BYTES)
                 ctype = r.headers.get("Content-Type", "application/json")
                 if is_map_scope and r.status == 200:
                     try:
@@ -2765,7 +2989,22 @@ class H(BaseHTTPRequestHandler):
                         return
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            try:
+                if 300 <= e.code < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                err_body = _read_bounded(e, HA_PROXY_MAX_ERROR_BYTES)
+                ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+                self._send(e.code, err_body, ctype)
+            except _UpstreamResponseTooLarge:
+                self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
@@ -2915,7 +3154,8 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    self.close_connection = True
                     break
                 rem -= len(chunk)
     def _op_active(self):
@@ -3178,7 +3418,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
-            self._send(200, json.dumps(field_prov()))
+            try:
+                self._send(200, json.dumps(field_prov()))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
             name = os.path.basename(path_only)
             if name.startswith("usb__"):
@@ -3540,6 +3784,51 @@ def kiosk_watch_loop():
         last = m
         time.sleep(20)
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 16
+    _overload_write_timeout = 1.0
+    _OVERLOAD_BODY = b'{"ok":false,"err":"server_busy"}'
+    _OVERLOAD_RESPONSE = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(_OVERLOAD_BODY)}\r\n\r\n".encode("ascii")
+        + _OVERLOAD_BODY
+    )
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None):
+        if max_workers is None:
+            max_workers = get_max_concurrent_requests()
+        elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
+        self.max_workers = max_workers
+        self._sem = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.settimeout(self._overload_write_timeout)
+                request.sendall(self._OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 if __name__ == "__main__":
     import sys
     try:
@@ -3556,4 +3845,4 @@ if __name__ == "__main__":
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
-    ThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
+    BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

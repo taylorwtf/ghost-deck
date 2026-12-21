@@ -1741,8 +1741,8 @@ else
   fail "boot/power-governor.sh is retired" "file still exists"
 fi
 
-# 14a. prep() bind-mounts battery sysfs idempotently using mount_with_retry
-setup_case "battery_sysfs_mount_and_idempotent"
+# 14a. prep() mounts full sysfs at $CH/sys idempotently without battery bind fallback
+setup_case "full_sysfs_mount_and_idempotent"
 BAT_SRC="$CASE_DIR/host_battery_sysfs"
 BAT_DST="$CH/sys/class/power_supply/battery"
 mkdir -p "$BAT_SRC"
@@ -1753,32 +1753,75 @@ cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
-printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+else
+  printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+fi
 exit 0
 EOF
 chmod 755 "$MOCK_BIN/mount"
 
 if prep; then
-  pass "prep() mounts battery sysfs into chroot"
+  pass "prep() mounts full sysfs into chroot"
 else
-  fail "prep() mounts battery sysfs into chroot" "returned non-zero: $MOUNT_ERR"
+  fail "prep() mounts full sysfs into chroot" "returned non-zero: $MOUNT_ERR"
 fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
-assert_contains "prep() bind-mounts BATTERY_SYSFS_SRC to BATTERY_SYSFS_DST" "-o bind $BAT_SRC $BAT_DST" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() mounts full sysfs at \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() skips battery bind fallback when full sysfs succeeds" "$BAT_DST" "$MOUNT_LOG_CONTENT"
+PROC_MOUNTS_CONTENT=$(cat "$PROC_MOUNTS")
+assert_contains "proc mounts contains sysfs entry at \$CH/sys" "sysfs $CH/sys sysfs" "$PROC_MOUNTS_CONTENT"
 
 # Second prep() call must be idempotent (0 additional mount calls)
 : > "$STATE_DIR/mount.log"
 if prep; then
-  pass "prep() is idempotent when battery sysfs and other mounts are present"
+  pass "prep() is idempotent when full sysfs and other mounts are present"
 else
-  fail "prep() is idempotent when battery sysfs and other mounts are present" "returned non-zero: $MOUNT_ERR"
+  fail "prep() is idempotent when full sysfs and other mounts are present" "returned non-zero: $MOUNT_ERR"
 fi
 assert_eq "second prep() invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
-# 14b. Optional battery sysfs mount failure degrades gracefully (prep() returns 0)
+# 14b. When full sysfs mount fails, prep() falls back to battery bind mount and stays healthy
+setup_case "full_sysfs_fails_battery_fallback"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
+printf '50\n' > "$BAT_SRC/capacity"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount blocked\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() falls back to battery bind mount when full sysfs fails"
+else
+  fail "prep() falls back to battery bind mount when full sysfs fails" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() attempts full sysfs mount first" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() falls back to binding BATTERY_SYSFS_SRC to BATTERY_SYSFS_DST" "-o bind $BAT_SRC $BAT_DST" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "full sysfs failure logs optional mount degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "full sysfs failure logs stderr" "sysfs mount blocked" "$LOG_CONTENT"
+BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+BATTERY_SYSFS_DST=""
+teardown_case
+
+# 14c. Optional full sysfs + battery fallback failure both degrade gracefully (prep() returns 0)
 setup_case "battery_sysfs_optional_degraded"
 BAT_SRC="$CASE_DIR/missing_battery_sysfs"
 BAT_DST="$CH/sys/class/power_supply/battery"
@@ -1788,6 +1831,10 @@ cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount unavailable\n' >&2
+  exit 32
+fi
 if [ "\$_tgt" = "$BAT_DST" ]; then
   printf 'ENOENT: battery sysfs unavailable\n' >&2
   exit 2
@@ -1798,9 +1845,9 @@ EOF
 chmod 755 "$MOCK_BIN/mount"
 
 if prep; then
-  pass "prep() returns 0 when optional battery sysfs mount fails"
+  pass "prep() returns 0 when both optional full sysfs and battery fallback fail"
 else
-  fail "prep() returns 0 when optional battery sysfs mount fails" "returned non-zero: $MOUNT_ERR"
+  fail "prep() returns 0 when both optional full sysfs and battery fallback fail" "returned non-zero: $MOUNT_ERR"
 fi
 LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "battery sysfs failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
@@ -1809,7 +1856,33 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
-# 14c. Symlink battery sysfs target is refused without mounting
+# 14d. Symlink at $CH/sys is refused without mounting full sysfs or traversing into battery fallback
+setup_case "full_sysfs_symlink_target"
+SYS_REAL="$CASE_DIR/real_sys"
+mkdir -p "$SYS_REAL"
+ln -s "$SYS_REAL" "$CH/sys"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when \$CH/sys symlink is refused"
+else
+  fail "prep() stays healthy when \$CH/sys symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "prep() does not mount over symlink \$CH/sys" "-t sysfs sysfs $CH/sys" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not fall back through symlink \$CH/sys" "$CH/sys/class/power_supply/battery" "$MOUNT_LOG_CONTENT"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs \$CH/sys symlink refusal" "sysfs target $CH/sys is a symlink" "$LOG_CONTENT"
+teardown_case
+
+# 14e. Symlink battery sysfs fallback target is refused without mounting when full sysfs fails
 setup_case "battery_sysfs_symlink_target"
 BAT_SRC="$CASE_DIR/host_battery_sysfs"
 BAT_REAL="$CASE_DIR/real_target"
@@ -1822,6 +1895,10 @@ cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
 printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs mount unavailable\n' >&2
+  exit 32
+fi
 printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
 exit 0
 EOF
@@ -1841,12 +1918,77 @@ BATTERY_SYSFS_DST=""
 teardown_case
 
 # ==============================================================================
-# 15. boot/99-deck.sh Wi-Fi scan bind mount hardening
+# 15. boot/99-deck.sh prep() rejects symlinked mount targets before mkdir/mount
+# ==============================================================================
+for _sym_rel in proc dev dev/pts; do
+  _sym_safe=$(printf '%s' "$_sym_rel" | tr '/' '_')
+  setup_case "prep_symlink_req_${_sym_safe}"
+  ESCAPE_DIR="$CASE_DIR/escape_${_sym_safe}"
+  mkdir -p "$ESCAPE_DIR"
+  if [ "$_sym_rel" = "dev/pts" ]; then
+    mkdir -p "$CH/dev"
+  fi
+  ln -s "$ESCAPE_DIR" "$CH/$_sym_rel"
+
+  cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/mount"
+
+  if prep; then
+    fail "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel" "returned 0"
+  else
+    pass "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel"
+  fi
+  MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+  assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/$_sym_rel" "$CH/$_sym_rel" "$MOUNT_LOG_CONTENT"
+  assert_contains "99-deck.sh prep() sets MOUNT_ERR for symlinked \$CH/$_sym_rel" "symlink" "$MOUNT_ERR"
+  teardown_case
+done
+
+setup_case "prep_symlink_wifi_sockets"
+ESCAPE_WIFI="$CASE_DIR/escape_wifi"
+mkdir -p "$ESCAPE_WIFI" "$CH/data/misc/wifi"
+ln -s "$ESCAPE_WIFI" "$CH/data/misc/wifi/sockets"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/no_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/real_legacy_wifi"
+mkdir -p "$WIFI_SOCKETS_LEGACY_SRC"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() continues when optional wifi sockets target is a symlink"
+else
+  fail "99-deck.sh prep() continues when optional wifi sockets target is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/data/misc/wifi/sockets" "$CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "99-deck.sh prep() logs optional mount refusal for symlinked wifi sockets target" "optional mount refused" "$LOG_CONTENT"
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
+# ==============================================================================
+# 16. boot/99-deck.sh Wi-Fi scan bind mount hardening
 # ==============================================================================
 BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
 assert_not_contains "99-deck.sh has no hardcoded uid 10154" "10154" "$BOOT_99_CONTENT"
 
-# 15a. get_gid() returns numeric gid and fails closed on missing/invalid paths
+# 16a. get_gid() returns numeric gid and fails closed on missing/invalid paths
 _gid_actual=$(get_gid "$TMPDIR_ROOT") || _gid_actual=""
 case "$_gid_actual" in
   ''|*[!0-9]*) fail "get_gid returns numeric gid for existing dir" "got '$_gid_actual'" ;;
@@ -1858,7 +2000,7 @@ else
   pass "get_gid fails closed for missing path"
 fi
 
-# 15b. Normal bind mount (absent files dir) uses dynamic UID/GID and is idempotent
+# 16b. Normal bind mount (absent files dir) uses dynamic UID/GID and is idempotent
 setup_case "wifiscan_mount_dynamic_uid_and_idempotent"
 WS_PKG="$CASE_DIR/pkg_wifiscan"
 WS_SRC="$WS_PKG/files"
@@ -1949,7 +2091,7 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
-# 15c. Existing files dir: matching UID skips chown; mismatched UID repairs with chown -h
+# 16c. Existing files dir: matching UID skips chown; mismatched UID repairs with chown -h
 setup_case "wifiscan_existing_files_matching_uid"
 WS_PKG="$CASE_DIR/pkg_wifiscan"
 WS_SRC="$WS_PKG/files"
@@ -2093,7 +2235,7 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
-# 15d. Absent package dir skips mount cleanly without creating directories
+# 16d. Absent package dir skips mount cleanly without creating directories
 setup_case "wifiscan_absent_pkg"
 WS_PKG="$CASE_DIR/not_installed_pkg"
 WS_DST="$CH/data/adb/edge-core/wifiscan"
@@ -2133,7 +2275,7 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
-# 15e. Symlink refusal on package dir, source dir, and target dir
+# 16e. Symlink refusal on package dir, source dir, and target dir
 setup_case "wifiscan_symlink_pkg"
 WS_REAL="$CASE_DIR/real_pkg"
 WS_PKG="$CASE_DIR/link_pkg"
@@ -2258,7 +2400,7 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
-# 15f. Refuses wifiscan mount when package dir is owned by uid 0 or stat fails
+# 16f. Refuses wifiscan mount when package dir is owned by uid 0 or stat fails
 setup_case "wifiscan_uid_zero_refused"
 WS_PKG="$CASE_DIR/pkg_wifiscan"
 WS_DST="$CH/data/adb/edge-core/wifiscan"
@@ -2364,7 +2506,7 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
-# 15g. mkdir -p error on wifiscan destination logs degraded warning with stderr
+# 16g. mkdir -p error on wifiscan destination logs degraded warning with stderr
 setup_case "wifiscan_dst_mkdir_failure"
 WS_PKG="$CASE_DIR/pkg_wifiscan"
 WS_SRC="$WS_PKG/files"
