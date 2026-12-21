@@ -2700,17 +2700,70 @@ def insights_bundle():
             key=lambda k: out["contacts"][k]["slope"])[:50]
         return out
 
+_FIELD_MAC_RE = re.compile(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+_FIELD_LTE_KEY_RE = re.compile(r"(?:^|\b)L:(\d+):(\d+)(?:\b|$)")
+_FIELD_EARFCN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9_])(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})\b")
+_FIELD_LTE_PCI_KEY_RE = re.compile(r"^c:(\d+)$")
+_FIELD_LEGACY_CELL_RE = re.compile(r"^(\d+):(?:\d+|\?)$")
+
+
+def _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz):
+    if not data:
+        return None
+    s = str(data).strip()
+    if not s:
+        return None
+    m = _FIELD_MAC_RE.search(s)
+    if m:
+        mhz = mhz_map.get("w:" + m.group(0).lower())
+        if mhz is not None:
+            return mhz
+    m_lte = _FIELD_LTE_KEY_RE.search(s)
+    if m_lte:
+        tok = "L:%s:%s" % (m_lte.group(1), m_lte.group(2))
+        mhz = mhz_map.get(tok)
+        if mhz is not None:
+            return mhz
+        return earfcn_mhz(int(m_lte.group(2)))
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict):
+            if "earfcn" in obj and obj["earfcn"] is not None:
+                ev = obj["earfcn"]
+                if isinstance(ev, str) and ev.strip().isdigit():
+                    ev = int(ev.strip())
+                return earfcn_mhz(ev)
+            if "pci" in obj and obj["pci"] is not None:
+                cand = pci_mhz.get(str(obj["pci"]))
+                return next(iter(cand)) if cand and len(cand) == 1 else None
+            if kind == "CELL_RECONFIG" and len(all_lte_mhz) == 1:
+                return next(iter(all_lte_mhz))
+            return None
+    m_earfcn = _FIELD_EARFCN_TEXT_RE.search(s)
+    if m_earfcn:
+        return earfcn_mhz(int(m_earfcn.group(1)))
+    m_pci = _FIELD_LTE_PCI_KEY_RE.match(s) or _FIELD_LEGACY_CELL_RE.match(s)
+    if m_pci:
+        cand = pci_mhz.get(m_pci.group(1))
+        return next(iter(cand)) if cand and len(cand) == 1 else None
+    return None
+
+
 def field_bundle():
     import time as _t
     now = _t.time()
     mins = 1440
     t0 = now - mins * 60
     mhz_map = {}
+    pci_mhz = {}
+    all_lte_mhz = set()
     labels = {}
     rows = {}
     evts = []
     prev_fp = {}
-    import re as _re
     try:
         conn = s2_db()
     except sqlite3.OperationalError:
@@ -2741,6 +2794,8 @@ def field_bundle():
                     continue
                 k = "L:%s:%s" % (pci, e)
                 mhz_map[k] = mhz
+                pci_mhz.setdefault(str(pci), set()).add(mhz)
+                all_lte_mhz.add(mhz)
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
@@ -2753,15 +2808,7 @@ def field_bundle():
         for ts, kind, data in c.execute(
                 "select ts,kind,data from events where ts>=? and kind in "
                 "('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN') order by ts", (t0,)):
-            mhz = None
-            if data:
-                m = _re.search(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", data)
-                if m:
-                    mhz = mhz_map.get("w:" + m.group(0).lower())
-                if mhz is None:
-                    m2 = _re.search(r"(?:earfcn|EARFCN)[^0-9]{0,3}([0-9]{1,5})", str(data))
-                    if m2:
-                        mhz = earfcn_mhz(int(m2.group(1)))
+            mhz = _resolve_event_mhz(kind, data, mhz_map, pci_mhz, all_lte_mhz)
             if mhz is None:
                 continue
             evts.append({"t": ts, "mhz": mhz, "rule": kind})
