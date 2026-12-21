@@ -132,6 +132,86 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         self.assertNotIn("/data/local/deck.log", src)
         self.assertIn("/data/local/linux/root/deck/logs/deck.log", src)
 
+    def test_rotate_log_creates_backup_with_0600_mode_via_o_nofollow(self):
+        log_dir = os.path.join(self.tmpdir.name, "logs_0600")
+        log_path = os.path.join(log_dir, "deck.log")
+        deck_supervisor.ensure_log_dir(log_path)
+        payload = "CRITICAL_EVENT_" + ("A" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.chmod(log_path, 0o600)
+
+        opened_calls = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            opened_calls.append((path, flags, mode))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=spy_open):
+            rotated = deck_supervisor.rotate_log(log_path, max_bytes=64, max_backups=3)
+
+        self.assertTrue(rotated)
+        backup1 = log_path + ".1"
+        self.assertTrue(os.path.isfile(backup1))
+        self.assertEqual(stat.S_IMODE(os.lstat(backup1).st_mode), 0o600)
+        with open(backup1, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+
+        tmp_opens = [c for c in opened_calls if ".1.tmp." in c[0]]
+        self.assertEqual(len(tmp_opens), 1)
+        _p, flags, mode = tmp_opens[0]
+        self.assertEqual(mode, 0o600)
+        self.assertTrue(flags & os.O_CREAT)
+        self.assertTrue(flags & os.O_EXCL)
+        if hasattr(os, "O_NOFOLLOW"):
+            self.assertTrue(flags & os.O_NOFOLLOW)
+
+    def test_rotate_log_refuses_symlinked_backup1_and_leaves_log_untruncated(self):
+        log_dir = os.path.join(self.tmpdir.name, "logs_sym_b1")
+        log_path = os.path.join(log_dir, "deck.log")
+        deck_supervisor.ensure_log_dir(log_path)
+        canary = os.path.join(self.tmpdir.name, "canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("CANARY_DO_NOT_CLOBBER\n")
+        payload = "LIVE_LOG_" + ("B" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.symlink(canary, log_path + ".1")
+
+        rotated = deck_supervisor.rotate_log(log_path, max_bytes=64, max_backups=3)
+        self.assertFalse(rotated)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "CANARY_DO_NOT_CLOBBER\n")
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
+    def test_rotate_log_copy_failure_leaves_deck_log_untruncated(self):
+        log_dir = os.path.join(self.tmpdir.name, "logs_enospc")
+        log_path = os.path.join(log_dir, "deck.log")
+        deck_supervisor.ensure_log_dir(log_path)
+        payload = "PRESERVE_ON_ENOSPC_" + ("C" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        with open(log_path + ".1", "w", encoding="utf-8") as fh:
+            fh.write("EXISTING_BACKUP_1\n")
+
+        with mock.patch.object(
+            deck_supervisor,
+            "_copy_file_nofollow_0600",
+            side_effect=OSError(28, "No space left on device"),
+        ):
+            rotated = deck_supervisor.rotate_log(log_path, max_bytes=64, max_backups=3)
+
+        self.assertFalse(rotated)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(log_path + ".1", "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "EXISTING_BACKUP_1\n")
+        self.assertFalse(os.path.exists(log_path + ".2"))
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
 
 if __name__ == "__main__":
     unittest.main()

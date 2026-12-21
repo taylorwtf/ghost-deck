@@ -6,6 +6,7 @@ as exposed by this silicon) and writes one JSONL tick per second to
 /data/local/sensors.jsonl (chroot view; host path /data/local/linux/data/local/
 sensors.jsonl so the Mac export can pull it). Single instance via flock.
 """
+import errno
 import os
 import sys
 import struct
@@ -73,14 +74,40 @@ def open_node(path):
     return os.fdopen(fd, "rb", buffering=0)
 
 
-def main():
-    lock = open(LOCK, "w")
+def acquire_lock(lock_path=None):
+    path = LOCK if lock_path is None else lock_path
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        raise OSError(errno.ENOENT, "Lockfile directory does not exist", parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+        lf = os.fdopen(fd, "r+")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        lf.close()
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
+    lf.seek(0)
+    lf.truncate(0)
+    lf.write(str(os.getpid()))
+    lf.flush()
+    return lf
+
+
+def main():
+    try:
+        lock = acquire_lock(LOCK)
+    except OSError as e:
+        print("[sensor_daemon] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        sys.exit(1)
+    if lock is None:
+        print("[sensor_daemon] another instance holds %s — exiting" % LOCK, flush=True)
         sys.exit(0)
-    lock.write(str(os.getpid()))
-    lock.flush()
 
     m = input_map()
     want = {"accel": ("accel",), "gyro": ("gyro",), "light": ("light", "als"),
