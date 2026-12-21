@@ -41,6 +41,9 @@ BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
+SENSOR_BRIDGE_PKG_DIR="${SENSOR_BRIDGE_PKG_DIR:-/data/data/com.local.sensorbridge}"
+SENSOR_BRIDGE_SRC="${SENSOR_BRIDGE_SRC:-}"
+SENSOR_BRIDGE_DST="${SENSOR_BRIDGE_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1214,6 +1217,83 @@ prep() {
           boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
         else
           mount_with_retry "$_wifiscan_dst" optional -o bind "$_wifiscan_src" "$_wifiscan_dst" || true
+        fi
+      fi
+    fi
+  fi
+
+  # 7b. Android SensorManager bridge output (optional; com.local.sensorbridge writes its private dir, chroot reads via bind)
+  _sb_pkg="${SENSOR_BRIDGE_PKG_DIR:-/data/data/com.local.sensorbridge}"
+  _sb_src="${SENSOR_BRIDGE_SRC:-$_sb_pkg/files}"
+  _sb_dst="${SENSOR_BRIDGE_DST:-$CH/data/adb/edge-core/sensor_bridge}"
+  if [ -L "$_sb_pkg" ]; then
+    boot_log "[BOOT] WARN optional mount refused: sensor_bridge package dir $_sb_pkg is a symlink"
+  elif [ ! -d "$_sb_pkg" ]; then
+    : # com.local.sensorbridge not installed; skip optional mount cleanly
+  elif [ -L "$_sb_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: sensor_bridge source $_sb_src is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$_sb_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: sensor_bridge target $_sb_dst ($TRUST_ERR)"
+  elif ! is_mounted "$_sb_dst"; then
+    _sb_uid=$(get_uid "$_sb_pkg") || _sb_uid=""
+    _sb_gid=$(get_gid "$_sb_pkg") || _sb_gid=""
+    if [ -z "$_sb_uid" ] || [ -z "$_sb_gid" ]; then
+      boot_log "[BOOT] WARN optional mount refused: failed to stat uid/gid for sensor_bridge package dir $_sb_pkg"
+    elif [ "$_sb_uid" -eq 0 ]; then
+      boot_log "[BOOT] WARN optional mount refused: sensor_bridge package dir $_sb_pkg is owned by uid 0"
+    else
+      _sb_src_ok=1
+      if [ ! -e "$_sb_src" ]; then
+        _prep_mkdir_err=$(mkdir "$_sb_src" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_sb_src (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          _sb_src_ok=0
+        else
+          _sb_err=$(chown -h "$_sb_uid:$_sb_gid" "$_sb_src" 2>&1)
+          _sb_rc=$?
+          if [ "$_sb_rc" -ne 0 ]; then
+            _sb_err=$(printf '%s' "$_sb_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to chown $_sb_src (rc=$_sb_rc: ${_sb_err:-no stderr})"
+            _sb_src_ok=0
+          else
+            _sb_err=$(chmod 755 "$_sb_src" 2>&1)
+            _sb_rc=$?
+            if [ "$_sb_rc" -ne 0 ]; then
+              _sb_err=$(printf '%s' "$_sb_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional mount degraded: failed to chmod $_sb_src (rc=$_sb_rc: ${_sb_err:-no stderr})"
+              _sb_src_ok=0
+            fi
+          fi
+        fi
+      elif [ -d "$_sb_src" ]; then
+        _sb_src_uid=$(get_uid "$_sb_src") || _sb_src_uid=""
+        if [ -z "$_sb_src_uid" ]; then
+          boot_log "[BOOT] WARN optional mount refused: failed to stat uid for sensor_bridge source $_sb_src"
+          _sb_src_ok=0
+        elif [ "$_sb_src_uid" != "$_sb_uid" ]; then
+          _sb_err=$(chown -h "$_sb_uid:$_sb_gid" "$_sb_src" 2>&1)
+          _sb_rc=$?
+          if [ "$_sb_rc" -ne 0 ]; then
+            _sb_err=$(printf '%s' "$_sb_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to repair ownership on $_sb_src (rc=$_sb_rc: ${_sb_err:-no stderr})"
+            _sb_src_ok=0
+          fi
+        fi
+      else
+        boot_log "[BOOT] WARN optional mount refused: sensor_bridge source $_sb_src is not a directory"
+        _sb_src_ok=0
+      fi
+
+      if [ "$_sb_src_ok" -eq 1 ]; then
+        _prep_mkdir_err=$(mkdir -p "$_sb_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_sb_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        else
+          mount_with_retry "$_sb_dst" optional -o bind "$_sb_src" "$_sb_dst" || true
         fi
       fi
     fi

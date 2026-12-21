@@ -32,31 +32,44 @@ DEFAULT_JSONL_FILE = f"{DEFAULT_LAB_DIR}/sensor_fusion.jsonl"
 DEFAULT_LOCK_FILE = f"{DEFAULT_LAB_DIR}/sensor_probe.lock"
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 
-# Android SensorManager bind-mount bridge contract (mirrors com.local.wifiscan)
-ENV_BRIDGE_DIR = "DECK_LAB_SENSOR_BRIDGE_DIR"
-DEFAULT_BRIDGE_DIR = "/data/adb/edge-core/sensor_bridge"
-DEFAULT_BRIDGE_FILENAME = "sensor_bridge.json"
-MAX_BRIDGE_FILE_BYTES = 64 * 1024  # 64 KiB strict ceiling
-DEFAULT_BRIDGE_STALE_SEC = 5.0
+try:
+    from deck.sensor_bridge import (
+        DEFAULT_BRIDGE_DIR,
+        DEFAULT_BRIDGE_FILENAME,
+        DEFAULT_BRIDGE_STALE_SEC,
+        ENV_LAB_SENSOR_BRIDGE_DIR as ENV_BRIDGE_DIR,
+        MAX_BRIDGE_FILE_BYTES,
+        SENSOR_TYPES,
+        STATUS_LIVE,
+        STATUS_STANDBY_BRIDGE_INVALID,
+        STATUS_STANDBY_BRIDGE_MISSING,
+        STATUS_STANDBY_BRIDGE_STALE,
+        STATUS_STANDBY_NO_HARDWARE,
+        get_bridge_dir,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _deck_dir not in sys.path:
+        sys.path.append(_deck_dir)
+    from sensor_bridge import (  # type: ignore
+        DEFAULT_BRIDGE_DIR,
+        DEFAULT_BRIDGE_FILENAME,
+        DEFAULT_BRIDGE_STALE_SEC,
+        ENV_LAB_SENSOR_BRIDGE_DIR as ENV_BRIDGE_DIR,
+        MAX_BRIDGE_FILE_BYTES,
+        SENSOR_TYPES,
+        STATUS_LIVE,
+        STATUS_STANDBY_BRIDGE_INVALID,
+        STATUS_STANDBY_BRIDGE_MISSING,
+        STATUS_STANDBY_BRIDGE_STALE,
+        STATUS_STANDBY_NO_HARDWARE,
+        get_bridge_dir,
+    )
 
-SENSOR_TYPES = ("accel", "gyro", "mag", "baro")
-
-# Explicit ZERO-MOCK status codes
-STATUS_LIVE = "LIVE"
+# Additional lab-specific ZERO-MOCK status codes
 STATUS_READY = "READY"
-STATUS_STANDBY_NO_HARDWARE = "STANDBY_NO_HARDWARE"
 STATUS_STANDBY_SYSFS_UNAVAILABLE = "STANDBY_SYSFS_UNAVAILABLE"
 STATUS_STANDBY_ENABLE_FAILED = "STANDBY_ENABLE_FAILED"
 STATUS_STANDBY_NO_DATA = "STANDBY_NO_DATA"
 STATUS_STANDBY_READ_ERROR = "STANDBY_READ_ERROR"
-STATUS_STANDBY_BRIDGE_MISSING = "STANDBY_BRIDGE_MISSING"
-STATUS_STANDBY_BRIDGE_STALE = "STANDBY_BRIDGE_STALE"
-STATUS_STANDBY_BRIDGE_INVALID = "STANDBY_BRIDGE_INVALID"
 STATUS_STOPPED = "STOPPED"
-
-
-def get_bridge_dir(env: Optional[Mapping[str, str]] = None) -> str:
-    """Resolve Android SensorManager bridge directory, honoring env override."""
-    source = os.environ if env is None else env
-    raw = source.get(ENV_BRIDGE_DIR, "").strip()
-    return raw if raw else DEFAULT_BRIDGE_DIR

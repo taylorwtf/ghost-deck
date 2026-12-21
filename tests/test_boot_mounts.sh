@@ -2562,5 +2562,173 @@ WIFISCAN_SRC=""
 WIFISCAN_DST=""
 teardown_case
 
+# ==============================================================================
+# 17. Optional com.local.sensorbridge bind-mount (dynamic UID, idempotent, symlink-safe)
+# ==============================================================================
+setup_case "sensor_bridge_mount_dynamic_uid_and_idempotent"
+SB_PKG="$CASE_DIR/pkg_sensorbridge"
+SB_SRC="$SB_PKG/files"
+SB_DST="$CH/data/adb/edge-core/sensor_bridge"
+mkdir -p "$SB_PKG"
+SENSOR_BRIDGE_PKG_DIR="$SB_PKG"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$SB_PKG" ] || [ "\$3" = "$SB_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10241\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10241\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+hash -r
+
+if prep; then
+  pass "prep() mounts sensor_bridge dir when package is present"
+else
+  fail "prep() mounts sensor_bridge dir when package is present" "returned non-zero: $MOUNT_ERR"
+fi
+if [ -d "$SB_SRC" ]; then
+  pass "prep() creates absent sensor_bridge files dir"
+else
+  fail "prep() creates absent sensor_bridge files dir" "directory missing"
+fi
+assert_contains "prep() chowns new sensor_bridge files dir with -h and dynamic uid:gid" "-h 10241:10241 $SB_SRC" "$(cat "$STATE_DIR/chown.log")"
+assert_contains "prep() chmods new sensor_bridge files dir to 755" "755 $SB_SRC" "$(cat "$STATE_DIR/chmod.log")"
+assert_contains "prep() bind-mounts sensor_bridge source to chroot destination" "-o bind $SB_SRC $SB_DST" "$(cat "$STATE_DIR/mount.log")"
+
+: > "$STATE_DIR/mount.log"
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+if prep; then
+  pass "prep() is idempotent when sensor_bridge mount is already present"
+else
+  fail "prep() is idempotent when sensor_bridge mount is already present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "second prep() does not remount sensor_bridge" "$SB_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "second prep() invokes chown 0 times for sensor_bridge" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "second prep() invokes chmod 0 times for sensor_bridge" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+SENSOR_BRIDGE_PKG_DIR="/data/data/com.local.sensorbridge"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+teardown_case
+
+setup_case "sensor_bridge_absent_package_clean_skip"
+SB_PKG="$CASE_DIR/missing_pkg_sensorbridge"
+SB_DST="$CH/data/adb/edge-core/sensor_bridge"
+SENSOR_BRIDGE_PKG_DIR="$SB_PKG"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+hash -r
+
+if prep; then
+  pass "prep() skips absent sensor_bridge package cleanly"
+else
+  fail "prep() skips absent sensor_bridge package cleanly" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "absent sensor_bridge package is not mounted" "$SB_DST" "$(cat "$STATE_DIR/mount.log")"
+if [ ! -e "$SB_DST" ]; then
+  pass "absent sensor_bridge package does not create target dir"
+else
+  fail "absent sensor_bridge package does not create target dir" "target dir was created"
+fi
+SENSOR_BRIDGE_PKG_DIR="/data/data/com.local.sensorbridge"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+teardown_case
+
+setup_case "sensor_bridge_symlink_refusals"
+SB_PKG_REAL="$CASE_DIR/real_pkg_sb"
+SB_PKG_LINK="$CASE_DIR/link_pkg_sb"
+SB_DST="$CH/data/adb/edge-core/sensor_bridge"
+mkdir -p "$SB_PKG_REAL/files"
+ln -s "$SB_PKG_REAL" "$SB_PKG_LINK"
+SENSOR_BRIDGE_PKG_DIR="$SB_PKG_LINK"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+hash -r
+
+if prep; then
+  pass "prep() stays healthy when sensor_bridge package symlink is refused"
+else
+  fail "prep() stays healthy when sensor_bridge package symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink sensor_bridge package is not mounted" "$SB_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "symlink sensor_bridge package logs refusal warning" "sensor_bridge package dir" "$(cat "$HOST_LOG")"
+
+# Now test symlinked target under chroot
+: > "$STATE_DIR/mount.log"
+: > "$HOST_LOG"
+SB_VICTIM="$CASE_DIR/victim_sb_dst"
+mkdir -p "$SB_VICTIM" "$(dirname "$SB_DST")"
+ln -s "$SB_VICTIM" "$SB_DST"
+SENSOR_BRIDGE_PKG_DIR="$SB_PKG_REAL"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+if prep; then
+  pass "prep() stays healthy when sensor_bridge target symlink is refused"
+else
+  fail "prep() stays healthy when sensor_bridge target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink sensor_bridge target is not mounted" "$SB_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "symlink sensor_bridge target logs refusal warning" "sensor_bridge target" "$(cat "$HOST_LOG")"
+SENSOR_BRIDGE_PKG_DIR="/data/data/com.local.sensorbridge"
+SENSOR_BRIDGE_SRC=""
+SENSOR_BRIDGE_DST=""
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
