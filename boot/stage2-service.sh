@@ -4,6 +4,7 @@
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
 STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
@@ -584,6 +585,108 @@ _s2_port_8400_listening() {
   return 1
 }
 
+_s2_generate_hex_secret_32() {
+  _ghs_val=""
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    _ghs_val=$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && [ -r /dev/urandom ] && command -v hexdump >/dev/null 2>&1; then
+    _ghs_val=$(hexdump -vn32 -e '1/1 "%02x"' /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v openssl >/dev/null 2>&1; then
+    _ghs_val=$(openssl rand -hex 32 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v python3 >/dev/null 2>&1; then
+    _ghs_val=$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  case "$_ghs_val" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  if [ "${#_ghs_val}" -ne 64 ]; then
+    return 1
+  fi
+  printf '%s\n' "$_ghs_val"
+  return 0
+}
+
+_s2_provision_usb_pull_token() {
+  _tok_file="${1:-${USB_PULL_TOKEN_FILE:-}}"
+  _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+
+  if [ -z "$_tok_file" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: empty token path"
+    return 1
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+
+  if [ -e "$_tok_file" ]; then
+    if [ ! -f "$_tok_file" ]; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): not a regular file"
+      return 1
+    fi
+    return 0
+  fi
+
+  _tok_dir=$(dirname "$_tok_file")
+  if [ ! -e "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
+    mkdir -p "$_tok_dir" 2>/dev/null && chmod 700 "$_tok_dir" 2>/dev/null || true
+  fi
+
+  if ! _s2_verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+    return 1
+  fi
+
+  _tok_val=$(_s2_generate_hex_secret_32) || {
+    _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+    return 1
+  }
+
+  _tok_tmp="${_tok_file}.tmp.$$"
+  if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    printf '%s\n' "$_tok_val" > "$_tok_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_tok_tmp" 2>/dev/null || {
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to chmod 0600 on $_tok_tmp"
+    return 1
+  }
+
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+    chown 0:0 "$_tok_tmp" 2>/dev/null || true
+  fi
+
+  if [ -e "$_tok_file" ] || [ -L "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    return 0
+  fi
+
+  if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to install usb_pull_token $_tok_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  stage2_log "provisioned usb_pull_token (0600)"
+  return 0
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
@@ -877,6 +980,7 @@ stage2_main() {
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
     fi
   fi
+  _s2_provision_usb_pull_token || true
   if ! pgrep -f usb_pull >/dev/null; then
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))

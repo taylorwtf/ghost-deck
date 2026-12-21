@@ -445,6 +445,36 @@ def _record_evicted(names, evicted, evicted_set):
             evicted_set.add(name)
 
 
+_last_sync_status = None
+
+
+def _update_state_auth_unconfigured(state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
+        return
+
+    def _mark_unconfigured(prev):
+        prev = prev if isinstance(prev, dict) else {}
+        evicted = (
+            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
+        )
+        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
+        return {
+            "ts": time.strftime("%FT%T%z"),
+            "status": "auth_unconfigured",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=out_dir)),
+            "evicted": evicted,
+        }
+
+    try:
+        atomic_update_json(target_state, _mark_unconfigured, default=dict)
+    except OSError as exc:
+        LOGGER.warning(
+            "Failed to write auth_unconfigured state to %s: %s", target_state, exc
+        )
+
+
 def _update_state_channel_down(state_path=None, out_dir=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
@@ -492,18 +522,30 @@ def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    tok = token if token is not None else load_token()
-    if not tok:
-        return "auth_unconfigured"
-
+    global _last_sync_status
     target_out = OUT if out_dir is None else out_dir
     target_state = _state_path() if state_file is None else state_file
     target_cap = CAP if cap is None else cap
+
+    tok = token if token is not None else load_token()
+    if not tok:
+        _update_state_auth_unconfigured(
+            state_path=target_state, out_dir=target_out
+        )
+        if _last_sync_status != "auth_unconfigured":
+            sys.stderr.write(
+                f"usb_pull: auth_unconfigured: missing or untrusted token "
+                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+            )
+            sys.stderr.flush()
+        _last_sync_status = "auth_unconfigured"
+        return "auth_unconfigured"
 
     os.makedirs(target_out, exist_ok=True)
     files = listing(token=tok, base=base)
     if files is None:
         _update_state_channel_down(state_path=target_state, out_dir=target_out)
+        _last_sync_status = "channel_down"
         return "channel_down"
 
     evicted = _load_evicted(state_path=target_state)
@@ -554,6 +596,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
     _update_state_ok(got, evicted, state_path=target_state, out_dir=target_out)
+    _last_sync_status = "ok"
     return got
 
 
