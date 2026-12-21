@@ -36,8 +36,15 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+SYSTEM_BIND_SRC="${SYSTEM_BIND_SRC:-/system}"
+SYSTEM_BIND_DST="${SYSTEM_BIND_DST:-}"
+APEX_RUNTIME_SRC="${APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
+APEX_RUNTIME_DST="${APEX_RUNTIME_DST:-}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-/data/data/com.local.wifiscan/files}"
+WIFISCAN_DST="${WIFISCAN_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+OPTIONAL_MOUNT_ABSENT_KEYS=""
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -938,6 +945,76 @@ mount_with_retry() {
   return 1
 }
 
+# Clear a mount key from the per-boot absent-source suppression list (POSIX sh).
+_optional_mount_clear_absent() {
+  _omca_key="$1"
+  case " ${OPTIONAL_MOUNT_ABSENT_KEYS:-} " in
+    *" $_omca_key "*)
+      _omca_new=""
+      for _omca_item in ${OPTIONAL_MOUNT_ABSENT_KEYS:-}; do
+        if [ "$_omca_item" != "$_omca_key" ]; then
+          _omca_new="${_omca_new:+$_omca_new }$_omca_item"
+        fi
+      done
+      OPTIONAL_MOUNT_ABSENT_KEYS="$_omca_new"
+      ;;
+  esac
+}
+
+# Mount an optional bind mount with idempotency, symlink refusal, absent-source
+# fast path with per-boot warning deduplication, and safe target creation.
+# Usage: mount_optional_bind <key> <label> <src> <dst>
+mount_optional_bind() {
+  _mob_key="${1:-}"
+  _mob_label="${2:-$_mob_key}"
+  _mob_src="${3:-}"
+  _mob_dst="${4:-}"
+
+  if [ -z "$_mob_key" ] || [ -z "$_mob_src" ] || [ -z "$_mob_dst" ]; then
+    return 0
+  fi
+
+  if is_mounted "$_mob_dst"; then
+    _optional_mount_clear_absent "$_mob_key"
+    return 0
+  fi
+
+  if [ -L "$_mob_src" ]; then
+    _optional_mount_clear_absent "$_mob_key"
+    boot_log "[BOOT] WARN optional mount refused: $_mob_label source $_mob_src is a symlink"
+    return 0
+  fi
+
+  if [ -L "$_mob_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: $_mob_label target $_mob_dst is a symlink"
+    return 0
+  fi
+
+  if [ ! -d "$_mob_src" ]; then
+    case " ${OPTIONAL_MOUNT_ABSENT_KEYS:-} " in
+      *" $_mob_key "*) ;;
+      *)
+        OPTIONAL_MOUNT_ABSENT_KEYS="${OPTIONAL_MOUNT_ABSENT_KEYS:+$OPTIONAL_MOUNT_ABSENT_KEYS }$_mob_key"
+        boot_log "[BOOT] INFO optional mount skipped: $_mob_label source $_mob_src absent"
+        ;;
+    esac
+    return 0
+  fi
+
+  _optional_mount_clear_absent "$_mob_key"
+
+  _mob_mkdir_err=$(mkdir -p "$_mob_dst" 2>&1)
+  _mob_mkdir_rc=$?
+  if [ "$_mob_mkdir_rc" -ne 0 ]; then
+    _mob_mkdir_err=$(printf '%s' "$_mob_mkdir_err" | tr '\r\n' '  ')
+    boot_log "[BOOT] WARN optional mount degraded: failed to create $_mob_dst (rc=$_mob_mkdir_rc: ${_mob_mkdir_err:-no stderr})"
+    return 0
+  fi
+
+  mount_with_retry "$_mob_dst" optional -o bind "$_mob_src" "$_mob_dst" || true
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -990,81 +1067,45 @@ prep() {
   if [ -n "${WIFI_SOCKETS_SRC:-}" ]; then
     _wifi_src="$WIFI_SOCKETS_SRC"
   elif [ -L "$WIFI_SOCKETS_VENDOR_SRC" ]; then
-    boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+    if [ "$_wifi_vendor_dst" = "$_wifi_dst" ]; then
+      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets source $WIFI_SOCKETS_VENDOR_SRC is a symlink"
+    fi
     _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
   elif [ -d "$WIFI_SOCKETS_VENDOR_SRC" ]; then
     _wifi_src="$WIFI_SOCKETS_VENDOR_SRC"
   else
     _wifi_src="$WIFI_SOCKETS_LEGACY_SRC"
   fi
-
-  if [ -L "$_wifi_src" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
-  elif [ -L "$_wifi_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst is a symlink"
-  elif ! is_mounted "$_wifi_dst"; then
-    _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-    else
-      mount_with_retry "$_wifi_dst" optional -o bind "$_wifi_src" "$_wifi_dst" || true
-    fi
-  fi
+  mount_optional_bind "wifi_sockets" "wifi sockets" "$_wifi_src" "$_wifi_dst"
 
   # 4b. Mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists (optional)
-  if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
-    if [ -L "$_wifi_vendor_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst is a symlink"
-    elif ! is_mounted "$_wifi_vendor_dst"; then
-      _prep_mkdir_err=$(mkdir -p "$_wifi_vendor_dst" 2>&1)
-      _prep_mkdir_rc=$?
-      if [ "$_prep_mkdir_rc" -ne 0 ]; then
-        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-        boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifi_vendor_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-      else
-        mount_with_retry "$_wifi_vendor_dst" optional -o bind "$WIFI_SOCKETS_VENDOR_SRC" "$_wifi_vendor_dst" || true
-      fi
-    fi
+  if [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
+    mount_optional_bind "wifi_sockets_vendor" "vendor wifi sockets" "$WIFI_SOCKETS_VENDOR_SRC" "$_wifi_vendor_dst"
   fi
 
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
-  if ! is_mounted "$CH/system"; then
-    mkdir -p "$CH/system" 2>/dev/null
-    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
-  fi
+  _sys_src="${SYSTEM_BIND_SRC:-/system}"
+  _sys_dst="${SYSTEM_BIND_DST:-$CH/system}"
+  mount_optional_bind "system" "system" "$_sys_src" "$_sys_dst"
 
   # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
-  if ! is_mounted "$CH/apex/com.android.runtime"; then
-    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
-    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
-  fi
+  _apex_src="${APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
+  _apex_dst="${APEX_RUNTIME_DST:-$CH/apex/com.android.runtime}"
+  mount_optional_bind "apex_runtime" "apex runtime" "$_apex_src" "$_apex_dst"
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _wifiscan_src="${WIFISCAN_SRC:-/data/data/com.local.wifiscan/files}"
+  _wifiscan_dst="${WIFISCAN_DST:-$CH/data/adb/edge-core/wifiscan}"
+  if [ -d "$_wifiscan_src" ] && [ ! -L "$_wifiscan_src" ] && ! is_mounted "$_wifiscan_dst"; then
+    chown 10154:10154 "$_wifiscan_src" 2>/dev/null
+    chmod 755 "$_wifiscan_src" 2>/dev/null
   fi
+  mount_optional_bind "wifiscan" "wifiscan" "$_wifiscan_src" "$_wifiscan_dst"
 
   # 8. Battery sysfs bind (optional; deck_supervisor.py reads capacity for load shedding)
   _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
   _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-  if [ -L "$_bat_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
-  elif ! is_mounted "$_bat_dst"; then
-    _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
-    _prep_mkdir_rc=$?
-    if [ "$_prep_mkdir_rc" -ne 0 ]; then
-      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
-      boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
-    else
-      mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
-    fi
-  fi
+  mount_optional_bind "battery_sysfs" "battery sysfs" "$_bat_src" "$_bat_dst"
 
   MOUNT_ERR=""
   return 0

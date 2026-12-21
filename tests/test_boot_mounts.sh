@@ -121,6 +121,20 @@ setup_case() {
   MOUNT_INITIAL_DELAY=1
   LOOP_INTERVAL=1
   BOOT_MAX_LOOPS=1
+  WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+  WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+  WIFI_SOCKETS_SRC=""
+  WIFI_SOCKETS_DST=""
+  WIFI_SOCKETS_VENDOR_DST=""
+  SYSTEM_BIND_SRC="/system"
+  SYSTEM_BIND_DST=""
+  APEX_RUNTIME_SRC="/apex/com.android.runtime"
+  APEX_RUNTIME_DST=""
+  WIFISCAN_SRC="/data/data/com.local.wifiscan/files"
+  WIFISCAN_DST=""
+  BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+  BATTERY_SYSFS_DST=""
+  OPTIONAL_MOUNT_ABSENT_KEYS=""
   TRUST_ERR=""
   MOUNT_ERR=""
 
@@ -309,6 +323,8 @@ teardown_case
 # 6. Optional wifi/sockets degradation: prep() returns 0 and logs warning
 # ==============================================================================
 setup_case "optional_wifi_degraded"
+WIFI_SOCKETS_SRC="$CASE_DIR/host_wifi_sockets"
+mkdir -p "$WIFI_SOCKETS_SRC"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
@@ -344,6 +360,11 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+tmpfs $CH/data/vendor/wifi/wpa/sockets tmpfs rw 0 0
+tmpfs $CH/system tmpfs rw 0 0
+tmpfs $CH/apex/com.android.runtime tmpfs rw 0 0
+tmpfs $CH/data/adb/edge-core/wifiscan tmpfs rw 0 0
+tmpfs $CH/sys/class/power_supply/battery tmpfs rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -1780,8 +1801,9 @@ teardown_case
 
 # 14b. Optional battery sysfs mount failure degrades gracefully (prep() returns 0)
 setup_case "battery_sysfs_optional_degraded"
-BAT_SRC="$CASE_DIR/missing_battery_sysfs"
+BAT_SRC="$CASE_DIR/host_battery_sysfs"
 BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
 BATTERY_SYSFS_SRC="$BAT_SRC"
 BATTERY_SYSFS_DST="$BAT_DST"
 cat > "$MOCK_BIN/mount" <<EOF
@@ -1838,6 +1860,167 @@ LOG_CONTENT=$(cat "$HOST_LOG")
 assert_contains "prep() logs battery sysfs symlink refusal" "battery sysfs target" "$LOG_CONTENT"
 BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
+teardown_case
+
+# ==============================================================================
+# 15. mount_optional_bind: absent-source fast path, deduplication, late arrival,
+#     symlink refusal, and degraded retry behavior
+# ==============================================================================
+# 15a. All six optional host directories absent: 0 optional mounts, 0 sleeps, 1 notice per boot
+setup_case "optional_all_absent_fast_path"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_wifi_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_wifi_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/absent_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFISCAN_SRC="$CASE_DIR/absent_wifiscan"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 99
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when all six optional host directories are absent"
+else
+  fail "prep() returns 0 when all six optional host directories are absent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "all-absent prep() cycle 1 invokes mount 0 times for optional mounts" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "all-absent prep() cycle 1 invokes sleep 0 times" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
+if [ ! -d "$WIFISCAN_SRC" ]; then
+  pass "all-absent prep() does not create absent wifiscan host directory"
+else
+  fail "all-absent prep() does not create absent wifiscan host directory" "directory was created"
+fi
+
+# Second consecutive prep() cycle must suppress duplicate absent-source notices
+if prep; then
+  pass "prep() cycle 2 returns 0 when all six optional host directories remain absent"
+else
+  fail "prep() cycle 2 returns 0 when all six optional host directories remain absent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "all-absent prep() cycle 2 invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "all-absent prep() cycle 2 invokes sleep 0 times" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
+
+for _lbl in "wifi sockets" "vendor wifi sockets" "system" "apex runtime" "wifiscan" "battery sysfs"; do
+  _cnt=$(grep -cF "optional mount skipped: $_lbl source " "$HOST_LOG" 2>/dev/null || true)
+  assert_eq "per-boot deduplication logs absent notice once for $_lbl across 2 cycles" "1" "$_cnt"
+done
+teardown_case
+
+# 15b. Late-arriving optional host directory mounts on next cycle and resets suppression state
+setup_case "optional_late_arrival_resets_suppression"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_wifi_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_wifi_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/late_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFISCAN_SRC="$CASE_DIR/absent_wifiscan"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+prep
+assert_eq "late-arrival cycle 1 skips absent system source" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "late-arrival cycle 1 logs 1 absent notice for system" "1" "$(grep -cF "optional mount skipped: system source " "$HOST_LOG" 2>/dev/null || true)"
+
+mkdir -p "$SYSTEM_BIND_SRC"
+prep
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "late-arrival cycle 2 mounts system once directory appears" "-o bind $SYSTEM_BIND_SRC $CH/system" "$MOUNT_LOG_CONTENT"
+
+# Simulate unmount + source disappearing again -> suppression state was cleared so notice logs again
+grep -vF " $CH/system " "$PROC_MOUNTS" > "$PROC_MOUNTS.tmp" && mv "$PROC_MOUNTS.tmp" "$PROC_MOUNTS"
+rmdir "$SYSTEM_BIND_SRC"
+prep
+assert_eq "late-arrival cycle 3 logs absent notice again after state reset" "2" "$(grep -cF "optional mount skipped: system source " "$HOST_LOG" 2>/dev/null || true)"
+teardown_case
+
+# 15c. Symlink refusal on $CH/system, $CH/apex/com.android.runtime, and symlink host sources
+setup_case "optional_symlink_refusal_system_and_apex"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_wifi_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_wifi_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/host_system"
+APEX_RUNTIME_SRC="$CASE_DIR/host_apex"
+WIFISCAN_SRC="$CASE_DIR/sym_wifiscan_src"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
+DECOY_DIR="$CASE_DIR/decoy_dir"
+mkdir -p "$SYSTEM_BIND_SRC" "$APEX_RUNTIME_SRC" "$DECOY_DIR" "$CH/apex"
+ln -s "$DECOY_DIR" "$CH/system"
+ln -s "$DECOY_DIR" "$CH/apex/com.android.runtime"
+ln -s "$DECOY_DIR" "$WIFISCAN_SRC"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional symlink targets/sources are refused"
+else
+  fail "prep() returns 0 when optional symlink targets/sources are refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "symlink refusal invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "prep() logs symlink target refusal for /system" "WARN optional mount refused: system target $CH/system is a symlink" "$LOG_CONTENT"
+assert_contains "prep() logs symlink target refusal for /apex/com.android.runtime" "WARN optional mount refused: apex runtime target $CH/apex/com.android.runtime is a symlink" "$LOG_CONTENT"
+assert_contains "prep() logs symlink source refusal for wifiscan" "WARN optional mount refused: wifiscan source $WIFISCAN_SRC is a symlink" "$LOG_CONTENT"
+teardown_case
+
+# 15d. Existing optional host directory failing mount still retries with bounded backoff (1 2 4)
+setup_case "optional_existing_source_retry_backoff"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_wifi_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_wifi_legacy"
+SYSTEM_BIND_SRC="$CASE_DIR/host_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFISCAN_SRC="$CASE_DIR/absent_wifiscan"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
+mkdir -p "$SYSTEM_BIND_SRC"
+cat > "$PROC_MOUNTS" <<EOF
+proc $CH/proc proc rw 0 0
+tmpfs $CH/dev tmpfs rw 0 0
+devpts $CH/dev/pts devpts rw 0 0
+EOF
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'EBUSY: system bind temporarily busy\n' >&2
+exit 16
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when existing optional /system mount fails all retries"
+else
+  fail "prep() returns 0 when existing optional /system mount fails all retries" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "existing optional /system failure invokes mount 4 times" "4" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "existing optional /system failure retries with bounded backoff (1 2 4)" "1 2 4" "$SLEEP_SEQ"
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "existing optional /system failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
