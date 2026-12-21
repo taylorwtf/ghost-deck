@@ -735,6 +735,160 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertNotIn("&deck_token=", html)
         self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
 
+    def test_bearer_header_export_and_non_loopback_query_token_bootstrap(self):
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_loopback = deck_server.H._client_is_loopback
+        export_dir = os.path.join(self.tmpdir, "export_bearer")
+        bundle_dir = os.path.join(export_dir, "20261220_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\naa:bb:cc:dd:ee:ff,ghost\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32]}, fh)
+
+        deck_server.EXPORT_DIR = export_dir
+        deck_server.H._client_is_loopback = lambda _self: False
+        try:
+            # Non-loopback GET /?deck_token=... must not set cookie or inject meta token
+            code, body, hdrs = self._request("GET", f"/?deck_token={self.token}")
+            self.assertEqual(code, 200)
+            self.assertNotIn("Set-Cookie", hdrs)
+            self.assertNotIn(b'meta name="deck-token"', body)
+
+            # Bearer-authenticated GET /api/exports and /api/exportfile must succeed
+            auth_hdr = {"Authorization": f"Bearer {self.token}"}
+            code, body, _ = self._request("GET", "/api/exports", headers=auth_hdr)
+            self.assertEqual(code, 200)
+            listing = json.loads(body.decode("utf-8"))
+            self.assertEqual([item["dir"] for item in listing["exports"]], ["20261220_120000"])
+
+            code, body, _ = self._request(
+                "GET",
+                "/api/exportfile?dir=20261220_120000&table=wifi",
+                headers=auth_hdr,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body, csv_payload)
+
+            # Unauthenticated /api/exportfile must return 401
+            code, _, _ = self._request("GET", "/api/exportfile?dir=20261220_120000&table=wifi")
+            self.assertEqual(code, 401)
+
+            # Missing CSV file with valid bearer auth must return 404
+            code, _, _ = self._request(
+                "GET",
+                "/api/exportfile?dir=20261220_120000&table=missing",
+                headers=auth_hdr,
+            )
+            self.assertEqual(code, 404)
+        finally:
+            deck_server.EXPORT_DIR = orig_export_dir
+            deck_server.H._client_is_loopback = orig_loopback
+
+    def test_index_html_exports_list_uses_authenticated_fetch_and_blob_download(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('document.getElementById("exportsList")', html)
+        self.assertIn("ev.preventDefault()", html)
+        self.assertIn("downloadExportFile(href)", html)
+        self.assertIn("URL.createObjectURL(blob)", html)
+        self.assertIn("URL.revokeObjectURL(objUrl)", html)
+        self.assertNotIn("&deck_token=", html)
+
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_loopback = deck_server.H._client_is_loopback
+        export_dir = os.path.join(self.tmpdir, "export_pw")
+        bundle_dir = os.path.join(export_dir, "20261220_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\naa:bb:cc:dd:ee:ff,ghost\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32], "missing_tbl": [1, "0" * 32]}, fh)
+
+        deck_server.EXPORT_DIR = export_dir
+        deck_server.H._client_is_loopback = lambda _self: False
+        pw = sync_playwright().start()
+        browser = None
+        try:
+            browser = pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                accept_downloads=True,
+            )
+            page = context.new_page()
+            page_errors = []
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.add_init_script(
+                """
+                window._revokedUrls = [];
+                var _origRevoke = URL.revokeObjectURL;
+                URL.revokeObjectURL = function(u) {
+                    window._revokedUrls.push(u);
+                    return _origRevoke.call(URL, u);
+                };
+                """
+            )
+
+            # 1. Remote query-token arrival without cookie or meta token
+            page.goto(f"{self.base_url}/?deck_token={self.token}", wait_until="domcontentloaded")
+            page.wait_for_function("() => !!sessionStorage.getItem('deck_token')", timeout=10000)
+            self.assertNotIn("deck_token=", page.evaluate("() => document.cookie"))
+            self.assertNotIn("deck_token=", page.evaluate("() => location.search"))
+
+            # Switch to Forensics view and wait for export links
+            page.evaluate("() => { VIEW = 'fx'; loadExports(); }")
+            wifi_sel = '#exportsList a[href="/api/exportfile?dir=20261220_120000&table=wifi"]'
+            missing_sel = '#exportsList a[href="/api/exportfile?dir=20261220_120000&table=missing_tbl"]'
+            page.wait_for_selector(wifi_sel, state="attached", timeout=10000)
+            hrefs = page.eval_on_selector_all("#exportsList a", "els => els.map(e => e.getAttribute('href'))")
+            self.assertTrue(len(hrefs) >= 2)
+            for h in hrefs:
+                self.assertNotIn("deck_token=", h)
+
+            # 2. Clicking valid export link triggers authenticated fetch + Blob download
+            with page.expect_download(timeout=10000) as dl_info:
+                page.eval_on_selector(wifi_sel, "el => el.click()")
+            download = dl_info.value
+            self.assertEqual(download.suggested_filename, "20261220_120000_wifi.csv")
+            dl_path = download.path()
+            with open(dl_path, "rb") as fh:
+                self.assertEqual(fh.read(), csv_payload)
+            page.wait_for_function("() => window._revokedUrls.length >= 1", timeout=5000)
+            self.assertNotIn("/api/exportfile", page.url)
+
+            # 3. Clicking missing export file shows toast error and keeps dashboard open
+            page.eval_on_selector(missing_sel, "el => el.click()")
+            page.wait_for_function(
+                "() => { var t = document.getElementById('toast'); return t && t.style.display === 'block' && t.textContent.indexOf('404') >= 0; }",
+                timeout=10000,
+            )
+            self.assertNotIn("/api/exportfile", page.url)
+            self.assertIsNone(page.query_selector("#deckAuthOverlay"))
+
+            # 4. Clicking export link with stale/expired token opens auth prompt without leaving page
+            page.evaluate("() => sessionStorage.setItem('deck_token', 'stale-expired-token')")
+            page.eval_on_selector(wifi_sel, "el => el.click()")
+            page.wait_for_selector("#deckAuthOverlay", state="visible", timeout=10000)
+            self.assertNotIn("/api/exportfile", page.url)
+            self.assertEqual(page_errors, [])
+            context.close()
+        finally:
+            if browser is not None:
+                browser.close()
+            pw.stop()
+            deck_server.EXPORT_DIR = orig_export_dir
+            deck_server.H._client_is_loopback = orig_loopback
+
 
 if __name__ == "__main__":
     unittest.main()

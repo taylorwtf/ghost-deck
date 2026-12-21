@@ -1907,6 +1907,45 @@ function loadExports(){_LAST_FETCH.exports=Date.now();fetch("/api/exports").then
  FXEXPORTS_RETURNED=(d&&typeof d.returned==="number")?d.returned:FXEXPORTS.length;
  FXEXPORTS_TOTAL=(d&&typeof d.total==="number")?d.total:FXEXPORTS.length;
  FXLOADED=true;if(VIEW==="fx")renderFx();else DIRTY.fx=true;}).catch(function(){});}
+function downloadExportFile(href){
+ var dm=href.match(/[?&]dir=([^&]+)/);
+ var tm=href.match(/[?&]table=([^&]+)/);
+ var fname=(dm?decodeURIComponent(dm[1]):"export")+"_"+(tm?decodeURIComponent(tm[1]):"table")+".csv";
+ return fetch(href).then(function(r){
+  if(!r||r.status!==200){
+   var st=r?r.status:"error";
+   if(st===401)toast("EXPORT: unauthorized (HTTP 401)");
+   else if(st===404)toast("EXPORT: file not found (HTTP 404)");
+   else toast("EXPORT: failed (HTTP "+st+")");
+   return null;
+  }
+  return r.blob();
+ }).then(function(blob){
+  if(!blob)return;
+  var objUrl=URL.createObjectURL(blob);
+  var a=document.createElement("a");
+  a.href=objUrl;
+  a.download=fname;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(function(){try{URL.revokeObjectURL(objUrl);}catch(e){}},0);
+ }).catch(function(){toast("EXPORT: network error");});
+}
+(function(){
+ var el=document.getElementById("exportsList");
+ if(!el)return;
+ el.addEventListener("click",function(ev){
+  if(ev.defaultPrevented)return;
+  var node=ev.target;
+  while(node&&node!==el&&node.nodeName!=="A"){node=node.parentNode;}
+  if(!node||node.nodeName!=="A")return;
+  var href=node.getAttribute("href")||"";
+  if(href.indexOf("/api/exportfile?")!==0)return;
+  ev.preventDefault();
+  downloadExportFile(href);
+ });
+})();
 var ACTS=[
  ["baseline","BASELINE","re-arm the watchdog contact baseline (clears NEW flags)"],
  ["decode","DECODE NOW","force a decode pass over the ring"],
