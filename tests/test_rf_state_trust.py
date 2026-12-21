@@ -320,6 +320,132 @@ class TestRfStateTrust(unittest.TestCase):
             self.assertEqual(lte_watch.sim_state(), token)
             self.assertEqual(lte_phy_tap.read_sim_state(path), token)
 
+    def test_allowlisted_scout_metadata_preserved_and_unknown_keys_stripped(self):
+        path = os.path.join(self.tmpdir, "scout_b66.json")
+        scout_cell = {
+            "pci": 281,
+            "earfcn": 66786,
+            "rsrp": -94.5,
+            "rsrq": -11.2,
+            "rssi": -68,
+            "sinr": 12.5,
+            "mcc": 310,
+            "mnc": 410,
+            "tac": 12345,
+            "cell_id": 146800641,
+            "band": "B66",
+            "node_id": "scout-node-01",
+            "source": "scout-lte",
+            "ts": 1735000000.5,
+            "extra": "ignored",
+            "nested": {"drop": True},
+        }
+        second_cell = {
+            "pci": 102,
+            "earfcn": 5110,
+            "band": 12,
+            "rsrp": -102,
+            "unknown_flag": 999,
+        }
+        _write_json(
+            path,
+            {"sim": "READY", "cells": [scout_cell, second_cell]},
+            mode=0o600,
+        )
+
+        sim, cells = trusted_io.read_rf_state(path, require_root_owner=False)
+        self.assertEqual(sim, "READY")
+        expected_first = {
+            "pci": 281,
+            "earfcn": 66786,
+            "rsrp": -94.5,
+            "rsrq": -11.2,
+            "rssi": -68,
+            "sinr": 12.5,
+            "mcc": 310,
+            "mnc": 410,
+            "tac": 12345,
+            "cell_id": 146800641,
+            "band": "B66",
+            "node_id": "scout-node-01",
+            "source": "scout-lte",
+            "ts": 1735000000.5,
+        }
+        expected_second = {
+            "pci": 102,
+            "earfcn": 5110,
+            "band": 12,
+            "rsrp": -102,
+        }
+        self.assertEqual(cells, [expected_first, expected_second])
+
+        db = _make_cells_db()
+        try:
+            rf_collector.SIDE = path
+            rf_collector.lte_poll(db, {})
+            rows = db.execute("SELECT sim, data FROM cells").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][0], "READY")
+            self.assertEqual(json.loads(rows[0][1]), [expected_first, expected_second])
+        finally:
+            db.close()
+
+    def test_invalid_allowlisted_optional_fields_rejected(self):
+        invalid_entries = [
+            {"pci": 281, "earfcn": 66786, "rsrp": True},
+            {"pci": 281, "earfcn": 66786, "rsrq": False},
+            {"pci": 281, "earfcn": 66786, "rsrp": -200},
+            {"pci": 281, "earfcn": 66786, "rsrp": 5},
+            {"pci": 281, "earfcn": 66786, "rsrp": None},
+            {"pci": 281, "earfcn": 66786, "rsrp": "-95"},
+            {"pci": 281, "earfcn": 66786, "rsrq": -60},
+            {"pci": 281, "earfcn": 66786, "rssi": 50},
+            {"pci": 281, "earfcn": 66786, "sinr": 100},
+            {"pci": 281, "earfcn": 66786, "mcc": True},
+            {"pci": 281, "earfcn": 66786, "mcc": "310"},
+            {"pci": 281, "earfcn": 66786, "mcc": 1000},
+            {"pci": 281, "earfcn": 66786, "mnc": -1},
+            {"pci": 281, "earfcn": 66786, "tac": 0x1000000},
+            {"pci": 281, "earfcn": 66786, "cell_id": -5},
+            {"pci": 281, "earfcn": 66786, "band": True},
+            {"pci": 281, "earfcn": 66786, "band": 0},
+            {"pci": 281, "earfcn": 66786, "band": 513},
+            {"pci": 281, "earfcn": 66786, "band": 66.5},
+            {"pci": 281, "earfcn": 66786, "band": ""},
+            {"pci": 281, "earfcn": 66786, "band": "B66\n"},
+            {"pci": 281, "earfcn": 66786, "band": "B" * 33},
+            {"pci": 281, "earfcn": 66786, "node_id": "scout\x00node"},
+            {"pci": 281, "earfcn": 66786, "node_id": "scout\tnode"},
+            {"pci": 281, "earfcn": 66786, "node_id": "   "},
+            {"pci": 281, "earfcn": 66786, "node_id": "n" * 65},
+            {"pci": 281, "earfcn": 66786, "node_id": 42},
+            {"pci": 281, "earfcn": 66786, "source": "src\r\n"},
+            {"pci": 281, "earfcn": 66786, "ts": True},
+            {"pci": 281, "earfcn": 66786, "ts": 0},
+            {"pci": 281, "earfcn": 66786, "ts": -100},
+            {"pci": 281, "earfcn": 66786, "ts": 1700000000000},
+            {"pci": 281, "earfcn": 66786, "ts": float("nan")},
+            {"pci": 281, "earfcn": 66786, "ts": float("inf")},
+            {"pci": 281, "earfcn": 66786, "rsrp": float("nan")},
+        ]
+        for idx, bad_cell in enumerate(invalid_entries):
+            with self.assertRaises(ValueError, msg="Expected ValueError for %r" % (bad_cell,)):
+                trusted_io.validate_cells([bad_cell])
+
+            path = os.path.join(self.tmpdir, "bad_opt_%d.json" % idx)
+            _write_json(path, {"sim": "READY", "cells": [bad_cell]}, mode=0o600)
+            db = _make_cells_db()
+            try:
+                rf_collector.SIDE = path
+                rf_collector.lte_poll(db, {})
+                self.assertEqual(
+                    db.execute("SELECT sim, data FROM cells").fetchall(),
+                    [],
+                    msg="Expected 0 rows inserted for %r" % (bad_cell,),
+                )
+            finally:
+                db.close()
+
     def test_index_html_escapes_d_sim_in_lte_truth_sinks(self):
         index_path = os.path.join(DECK_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as fh:

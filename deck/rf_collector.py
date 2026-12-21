@@ -535,6 +535,8 @@ def _normalize_sidecar_cells(payload):
             return [payload]
     return []
 
+RF_STATE_LAST = {}
+
 def lte_poll(db, st):
     try:
         d = json.load(open(LTE_STATE))
@@ -552,14 +554,25 @@ def lte_poll(db, st):
         st["lte"] = "UNAVAILABLE"
         st["lte_cells"] = []
     try:
-        sim, side_cells = trusted_io.read_rf_state(SIDE)
+        side_path = os.fspath(SIDE)
+        sim, side_cells, file_sig, payload_hash = trusted_io.read_rf_state_with_meta(
+            side_path
+        )
         side_cells = _normalize_sidecar_cells(side_cells)
-        if side_cells:
-            db.execute(
-                "INSERT INTO cells VALUES(?,?,?)",
-                (time.time(), sim, json.dumps(side_cells)),
-            )
-            db.commit()
+        if not side_cells:
+            RF_STATE_LAST.pop(side_path, None)
+            return
+        cached = RF_STATE_LAST.get(side_path)
+        if cached is not None and cached[1] == payload_hash:
+            if cached[0] != file_sig:
+                RF_STATE_LAST[side_path] = (file_sig, payload_hash)
+            return
+        db.execute(
+            "INSERT INTO cells VALUES(?,?,?)",
+            (time.time(), sim, json.dumps(side_cells)),
+        )
+        db.commit()
+        RF_STATE_LAST[side_path] = (file_sig, payload_hash)
     except Exception:
         pass
 

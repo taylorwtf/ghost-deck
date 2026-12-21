@@ -2,10 +2,12 @@
 """Trusted local JSON sidecar reader for root-owned ghost-deck daemons.
 
 Enforces the Android shell-to-root trust boundary for rf_state.json using
-Python 3 standard library modules only (json, os, stat).
+Python 3 standard library modules only (hashlib, json, math, os, stat).
 """
 
+import hashlib
 import json
+import math
 import os
 import stat
 
@@ -22,6 +24,27 @@ ALLOWED_SIM_STATES = frozenset(
         "NETWORK_LOCKED",
     )
 )
+
+# Typed allowlist bounds for optional sidecar cell metadata fields.
+_CELL_FLOAT_RANGES = {
+    "rsrp": (-160.0, 0.0),
+    "rsrq": (-50.0, 20.0),
+    "rssi": (-160.0, 20.0),
+    "sinr": (-40.0, 60.0),
+}
+_CELL_INT_RANGES = {
+    "mcc": (0, 999),
+    "mnc": (0, 999),
+    "tac": (0, 0xFFFFFF),
+    "cell_id": (0, 0xFFFFFFFFF),
+}
+_CELL_STR_MAX_LEN = {
+    "node_id": 64,
+    "source": 64,
+}
+_CELL_BAND_INT_RANGE = (1, 512)
+_CELL_BAND_STR_MAX_LEN = 32
+_CELL_TS_MAX_EPOCH_S = 4102444800.0  # 2100-01-01T00:00:00Z
 
 
 def _validate_parent_dir(path, require_root_owner):
@@ -43,16 +66,8 @@ def _validate_parent_dir(path, require_root_owner):
         )
 
 
-def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
-    """Open and parse a trusted local JSON file without following symlinks.
-
-    Validates parent directory (via lstat) and opened file descriptor (via fstat):
-    - Parent directory must be a real directory (not a symlink), not group/world-writable,
-      and owned by root when require_root_owner is enabled.
-    - Target file is opened with O_RDONLY | O_NOFOLLOW (and O_NONBLOCK/O_CLOEXEC),
-      must be a regular file, must not be group/world-writable, must be owned by root
-      when require_root_owner is enabled, and must not exceed max_bytes.
-    """
+def _read_trusted_json_with_meta(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
+    """Open and parse a trusted local JSON file, returning (data, (st_mtime_ns, st_size))."""
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
     path_str = os.fspath(path)
@@ -104,10 +119,27 @@ def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None
                 "Refusing oversized file stream: %s (> %d bytes)" % (path_str, max_bytes)
             )
         raw = b"".join(chunks)
+        file_sig = (st.st_mtime_ns, st.st_size)
     finally:
         os.close(fd)
 
-    return json.loads(raw.decode("utf-8"))
+    return json.loads(raw.decode("utf-8")), file_sig
+
+
+def read_trusted_json(path, max_bytes=DEFAULT_MAX_BYTES, require_root_owner=None):
+    """Open and parse a trusted local JSON file without following symlinks.
+
+    Validates parent directory (via lstat) and opened file descriptor (via fstat):
+    - Parent directory must be a real directory (not a symlink), not group/world-writable,
+      and owned by root when require_root_owner is enabled.
+    - Target file is opened with O_RDONLY | O_NOFOLLOW (and O_NONBLOCK/O_CLOEXEC),
+      must be a regular file, must not be group/world-writable, must be owned by root
+      when require_root_owner is enabled, and must not exceed max_bytes.
+    """
+    data, _ = _read_trusted_json_with_meta(
+        path, max_bytes=max_bytes, require_root_owner=require_root_owner
+    )
+    return data
 
 
 def parse_sim_state(data, default="ABSENT"):
@@ -136,8 +168,31 @@ def read_sim_state(
     return parse_sim_state(data, default=default)
 
 
+def _is_non_bool_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_number(val):
+    return (
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+    )
+
+
+def _validate_bounded_str(field, val, max_len):
+    if (
+        not isinstance(val, str)
+        or not val.strip()
+        or len(val) > max_len
+        or not val.isprintable()
+    ):
+        raise ValueError("Invalid string for cell field %s" % field)
+    return val
+
+
 def validate_cells(raw_cells):
-    """Validate sidecar cell observations as a list of dicts with integer pci and earfcn."""
+    """Validate sidecar cell observations with required pci/earfcn and allowlisted metadata."""
     if not isinstance(raw_cells, list):
         raise ValueError("Sidecar cells must be a list")
     validated = []
@@ -146,15 +201,81 @@ def validate_cells(raw_cells):
             raise ValueError("Cell entry must be a dict")
         pci = entry.get("pci")
         earfcn = entry.get("earfcn")
-        if (
-            not isinstance(pci, int)
-            or isinstance(pci, bool)
-            or not isinstance(earfcn, int)
-            or isinstance(earfcn, bool)
-        ):
+        if not _is_non_bool_int(pci) or not _is_non_bool_int(earfcn):
             raise ValueError("Cell entry requires integer pci and earfcn")
-        validated.append({"pci": pci, "earfcn": earfcn})
+        cell = {"pci": pci, "earfcn": earfcn}
+
+        for key, (lo, hi) in _CELL_FLOAT_RANGES.items():
+            if key in entry:
+                val = entry[key]
+                if not _is_finite_number(val) or val < lo or val > hi:
+                    raise ValueError("Invalid numeric value for cell field %s" % key)
+                cell[key] = val
+
+        for key, (lo, hi) in _CELL_INT_RANGES.items():
+            if key in entry:
+                val = entry[key]
+                if not _is_non_bool_int(val) or val < lo or val > hi:
+                    raise ValueError("Invalid integer value for cell field %s" % key)
+                cell[key] = val
+
+        if "band" in entry:
+            band = entry["band"]
+            if _is_non_bool_int(band):
+                lo, hi = _CELL_BAND_INT_RANGE
+                if band < lo or band > hi:
+                    raise ValueError("Out-of-range integer band: %r" % (band,))
+                cell["band"] = band
+            elif isinstance(band, str):
+                cell["band"] = _validate_bounded_str(
+                    "band", band, _CELL_BAND_STR_MAX_LEN
+                )
+            else:
+                raise ValueError("Invalid band type: %r" % (band,))
+
+        for key, max_len in _CELL_STR_MAX_LEN.items():
+            if key in entry:
+                cell[key] = _validate_bounded_str(key, entry[key], max_len)
+
+        if "ts" in entry:
+            ts = entry["ts"]
+            if not _is_finite_number(ts) or ts <= 0 or ts > _CELL_TS_MAX_EPOCH_S:
+                raise ValueError("Invalid timestamp for cell field ts: %r" % (ts,))
+            cell["ts"] = ts
+
+        validated.append(cell)
     return validated
+
+
+def _parse_rf_state_payload(data):
+    if not isinstance(data, dict):
+        raise ValueError("Sidecar JSON root must be an object")
+    sim = data.get("sim")
+    if not isinstance(sim, str) or sim not in ALLOWED_SIM_STATES:
+        raise ValueError("Invalid or non-allowlisted SIM state: %r" % (sim,))
+    cells = validate_cells(data.get("cells"))
+    return sim, cells
+
+
+def _hash_rf_state(sim, cells):
+    canonical = json.dumps(
+        {"sim": sim, "cells": cells}, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def read_rf_state_with_meta(
+    path=DEFAULT_RF_STATE_PATH,
+    max_bytes=DEFAULT_MAX_BYTES,
+    require_root_owner=None,
+):
+    """Read and validate (sim, cells, file_sig, payload_hash) from a trusted rf_state.json."""
+    data, file_sig = _read_trusted_json_with_meta(
+        path, max_bytes=max_bytes, require_root_owner=require_root_owner
+    )
+    sim, cells = _parse_rf_state_payload(data)
+    payload_hash = _hash_rf_state(sim, cells)
+    return sim, cells, file_sig, payload_hash
 
 
 def read_rf_state(
@@ -163,13 +284,7 @@ def read_rf_state(
     require_root_owner=None,
 ):
     """Read and validate (sim, cells) from a trusted rf_state.json sidecar."""
-    data = read_trusted_json(
+    sim, cells, _, _ = read_rf_state_with_meta(
         path, max_bytes=max_bytes, require_root_owner=require_root_owner
     )
-    if not isinstance(data, dict):
-        raise ValueError("Sidecar JSON root must be an object")
-    sim = data.get("sim")
-    if not isinstance(sim, str) or sim not in ALLOWED_SIM_STATES:
-        raise ValueError("Invalid or non-allowlisted SIM state: %r" % (sim,))
-    cells = validate_cells(data.get("cells"))
     return sim, cells

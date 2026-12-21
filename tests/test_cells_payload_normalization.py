@@ -218,6 +218,80 @@ class TestRfCollectorLtePoll(unittest.TestCase):
         count = self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0]
         self.assertEqual(count, 0)
 
+    def test_lte_poll_deduplicates_unchanged_sidecar_across_repeated_polls(self):
+        scout_cell = {
+            "pci": 281,
+            "earfcn": 66786,
+            "rsrp": -95,
+            "rsrq": -10,
+            "mcc": 310,
+            "mnc": 410,
+            "tac": 4096,
+            "cell_id": 12345678,
+            "band": "B66",
+            "node_id": "scout-01",
+            "ts": 1735000001,
+        }
+        self._write_sidecar({"sim": "READY", "cells": [scout_cell]})
+
+        for _ in range(3):
+            rf_collector.lte_poll(self.db, {})
+
+        rows = self.db.execute("SELECT sim, data FROM cells").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "READY")
+        self.assertEqual(json.loads(rows[0][1]), [scout_cell])
+
+        # Touching mtime without changing content should still skip duplicate insert
+        st_before = os.stat(self.side_path)
+        os.utime(
+            self.side_path,
+            ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 5_000_000_000),
+        )
+        rf_collector.lte_poll(self.db, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+
+        # Adding/changing only an unknown key does not change canonical payload
+        self._write_sidecar(
+            {"sim": "READY", "cells": [dict(scout_cell, extra="ignored-change")]}
+        )
+        rf_collector.lte_poll(self.db, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+
+    def test_lte_poll_inserts_on_content_change_even_with_same_mtime_and_size(self):
+        base_cell = {
+            "pci": 281,
+            "earfcn": 66786,
+            "rsrp": -95,
+            "rsrq": -10,
+            "band": "B66",
+            "node_id": "scout-01",
+            "ts": 1735000001,
+        }
+        self._write_sidecar({"sim": "READY", "cells": [base_cell]})
+        rf_collector.lte_poll(self.db, {})
+        orig_st = os.stat(self.side_path)
+
+        # Change rsrp (-95 -> -96) with identical byte size and identical mtime_ns
+        updated_cell = dict(base_cell, rsrp=-96)
+        self._write_sidecar({"sim": "READY", "cells": [updated_cell]})
+        os.utime(self.side_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        new_st = os.stat(self.side_path)
+        self.assertEqual((new_st.st_mtime_ns, new_st.st_size), (orig_st.st_mtime_ns, orig_st.st_size))
+
+        rf_collector.lte_poll(self.db, {})
+        rows = self.db.execute("SELECT sim, data FROM cells ORDER BY rowid").fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(json.loads(rows[0][1])[0]["rsrp"], -95)
+        self.assertEqual(json.loads(rows[1][1])[0]["rsrp"], -96)
+
+        # Changing the cells list inserts a third row
+        self._write_sidecar(
+            {"sim": "READY", "cells": [updated_cell, {"pci": 102, "earfcn": 5110}]}
+        )
+        rf_collector.lte_poll(self.db, {})
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 3)
+
 
 class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
     """Loopback HTTP regression tests for /api/field, /api/lte_truth, and /api/hist."""
