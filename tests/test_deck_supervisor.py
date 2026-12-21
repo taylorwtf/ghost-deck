@@ -1,5 +1,6 @@
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -417,12 +418,11 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "boot", "stage2-service.sh"), "r", encoding="utf-8") as fh:
             stage2 = fh.read()
 
-        # Single entry point: the boot hook launches deck_watchdog.sh, which
-        # launches deck_supervisor.py. The hook must never launch the
-        # supervisor directly (that was the dual-launch bug).
-        self.assertIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
-        self.assertNotIn("setsid /usr/bin/python3", boot_99)
-        self.assertNotIn("setsid python3", boot_99)
+        # Single entry point: boot/99-deck.sh launches deck_supervisor.py
+        # directly (not deck_watchdog.sh), and stage2-service.sh delegates
+        # supervisor ownership to boot/99-deck.sh.
+        self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
+        self.assertNotIn("deck_watchdog.sh", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
 
 
@@ -536,9 +536,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         refusal_state = {}
         shed_state = {}
         calls = []
+        timeouts = []
 
         def fake_call(cmd, **kwargs):
             calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
             return 0
 
         with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
@@ -550,10 +552,15 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ["/system/bin/input", "keyevent", "26"],
+                ["/system/bin/input", "keyevent", "223"],
                 ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
             ],
         )
+        self.assertEqual(
+            timeouts,
+            [deck_supervisor.ANDROID_CMD_TIMEOUT, deck_supervisor.ANDROID_CMD_TIMEOUT],
+        )
+        self.assertTrue(all(isinstance(t, (int, float)) and t > 0 for t in timeouts))
         self.assertEqual(m_popen.call_count, 0)
 
         # Kiosk is now stopped in /proc; subsequent cycles at 14% must NOT relaunch kiosk
@@ -861,6 +868,122 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
+
+    def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
+        default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT
+        self.assertGreater(default, 0)
+        self.assertEqual(deck_supervisor._parse_positive_timeout("4.5", default), 4.5)
+        self.assertEqual(deck_supervisor._parse_positive_timeout(" 12 ", default), 12.0)
+        for bad in (None, "", "   ", "abc", "nan", "inf", "-inf", "0", "-1", "-0.25"):
+            self.assertEqual(
+                deck_supervisor._parse_positive_timeout(bad, default),
+                default,
+                "expected default fallback for %r" % (bad,),
+            )
+
+    def test_shed_ui_timeout_still_force_stops_kiosk_and_supervises_core_daemons(self):
+        self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=True)
+        self._set_capacity("14\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+        spawned = []
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            if cmd == ["/system/bin/input", "keyevent", "223"]:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+            return 0
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9101
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "223"],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            ],
+        )
+        self.assertEqual(
+            timeouts,
+            [deck_supervisor.ANDROID_CMD_TIMEOUT, deck_supervisor.ANDROID_CMD_TIMEOUT],
+        )
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("battery shed_ui command failed (/system/bin/input keyevent 223)", log_text)
+        self.assertIn("timed out", log_text)
+
+    def test_kiosk_am_start_timeout_records_deduped_refusal_and_keeps_supervising(self):
+        self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=False)
+        self._set_capacity("80\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+        spawned = []
+
+        def fake_call_timeout(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9201
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_timeout):
+            self._run_once(refusal_state, shed_state)
+            # Subsequent cycles with deck_server running still time out on am start
+            self._populate_procs(include_kiosk=False)
+            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+        self.assertEqual(
+            calls,
+            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]] * 3,
+        )
+        self.assertEqual(timeouts, [deck_supervisor.ANDROID_CMD_TIMEOUT] * 3)
+        self.assertIn("kiosk", refusal_state)
+        self.assertIn("timed out", refusal_state["kiosk"])
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        kiosk_refusals = [ln for ln in lines if "REFUSED /system/bin/am: kiosk launch failed:" in ln]
+        self.assertEqual(
+            len(kiosk_refusals),
+            1,
+            "kiosk timeout refusal must be deduplicated across cycles, got: %r" % lines,
+        )
+
+        # Once am start succeeds, the kiosk refusal state clears
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            self._run_once(refusal_state, shed_state)
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 1)
+        self.assertNotIn("kiosk", refusal_state)
 
 
 if __name__ == "__main__":

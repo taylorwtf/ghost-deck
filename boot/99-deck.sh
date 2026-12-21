@@ -38,6 +38,9 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-}"
+WIFISCAN_DST="${WIFISCAN_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -46,6 +49,15 @@ MOUNT_ERR=""
 get_uid() {
   _path="$1"
   _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+get_gid() {
+  _path="$1"
+  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -229,10 +241,22 @@ get_mtime() {
   printf '%s\n' "$_out"
 }
 
+_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
 _rotate_lock_is_stale() {
   _rl_dir="$1"
   _rl_stale_secs="$2"
   _rl_now="$3"
+
+  case "$_rl_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
 
   _rl_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
@@ -290,24 +314,18 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
-  case "$_start_ts" in
-    ''|*[!0-9]*) _start_ts=0 ;;
-  esac
+  _start_ts=$(_rotate_now_epoch)
   _deadline=$((_start_ts + _wait_secs))
+  _max_steps=$((_wait_secs * 20))
+  _wait_steps=0
   _attempt=0
-  _polls=0
-  _max_polls=$((_wait_secs * 20 + 1))
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      case "$_now_ts" in
-        ''|*[!0-9]*) _now_ts=0 ;;
-      esac
+      _now_ts=$(_rotate_now_epoch)
       ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
@@ -317,10 +335,7 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    case "$_now_ts" in
-      ''|*[!0-9]*) _now_ts=0 ;;
-    esac
+    _now_ts=$(_rotate_now_epoch)
     if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
@@ -330,14 +345,18 @@ rotate_log() {
       fi
     fi
 
-    _polls=$((_polls + 1))
-    if [ "$_wait_secs" -eq 0 ] || [ "$_polls" -ge "$_max_polls" ]; then
+    if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
     if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
       return 0
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    if sleep 0.05 2>/dev/null; then
+      _wait_steps=$((_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _wait_steps=$((_wait_steps + 20))
+    fi
   done
 
   if [ "$_acquired" -ne 1 ]; then
@@ -1124,12 +1143,80 @@ prep() {
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _wifiscan_pkg="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+  _wifiscan_src="${WIFISCAN_SRC:-$_wifiscan_pkg/files}"
+  _wifiscan_dst="${WIFISCAN_DST:-$CH/data/adb/edge-core/wifiscan}"
+  if [ -L "$_wifiscan_pkg" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is a symlink"
+  elif [ ! -d "$_wifiscan_pkg" ]; then
+    : # com.local.wifiscan not installed; skip optional mount cleanly
+  elif [ -L "$_wifiscan_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is a symlink"
+  elif [ -L "$_wifiscan_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan target $_wifiscan_dst is a symlink"
+  elif ! is_mounted "$_wifiscan_dst"; then
+    _wifiscan_uid=$(get_uid "$_wifiscan_pkg") || _wifiscan_uid=""
+    _wifiscan_gid=$(get_gid "$_wifiscan_pkg") || _wifiscan_gid=""
+    if [ -z "$_wifiscan_uid" ] || [ -z "$_wifiscan_gid" ]; then
+      boot_log "[BOOT] WARN optional mount refused: failed to stat uid/gid for wifiscan package dir $_wifiscan_pkg"
+    elif [ "$_wifiscan_uid" -eq 0 ]; then
+      boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is owned by uid 0"
+    else
+      _wifiscan_src_ok=1
+      if [ ! -e "$_wifiscan_src" ]; then
+        _prep_mkdir_err=$(mkdir "$_wifiscan_src" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_src (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          _wifiscan_src_ok=0
+        else
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to chown $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          else
+            _wifiscan_err=$(chmod 755 "$_wifiscan_src" 2>&1)
+            _wifiscan_rc=$?
+            if [ "$_wifiscan_rc" -ne 0 ]; then
+              _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional mount degraded: failed to chmod $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+              _wifiscan_src_ok=0
+            fi
+          fi
+        fi
+      elif [ -d "$_wifiscan_src" ]; then
+        _wifiscan_src_uid=$(get_uid "$_wifiscan_src") || _wifiscan_src_uid=""
+        if [ -z "$_wifiscan_src_uid" ]; then
+          boot_log "[BOOT] WARN optional mount refused: failed to stat uid for wifiscan source $_wifiscan_src"
+          _wifiscan_src_ok=0
+        elif [ "$_wifiscan_src_uid" != "$_wifiscan_uid" ]; then
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to repair ownership on $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          fi
+        fi
+      else
+        boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is not a directory"
+        _wifiscan_src_ok=0
+      fi
+
+      if [ "$_wifiscan_src_ok" -eq 1 ]; then
+        _prep_mkdir_err=$(mkdir -p "$_wifiscan_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        else
+          mount_with_retry "$_wifiscan_dst" optional -o bind "$_wifiscan_src" "$_wifiscan_dst" || true
+        fi
+      fi
+    fi
   fi
 
   # 8. Full sysfs mount (optional; enables power_profile probing, cpufreq, backlight, and battery_guard)
@@ -1292,10 +1379,10 @@ main_loop() {
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

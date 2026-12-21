@@ -628,5 +628,141 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
         )
 
 
+class TestAcousticProbeHardeningAndCli(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_probe_hardening_")
+        self.lock_path = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        acoustic_probe.reset_stop_flag()
+
+    def tearDown(self):
+        acoustic_probe.reset_stop_flag()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_stub_cap_valid(self, name="stub_cap_valid.py"):
+        return _write_executable(
+            os.path.join(self.tmpdir, name),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "args = sys.argv[1:]\n"
+            "out = args[0]\n"
+            "rate = int(args[args.index('-r') + 1])\n"
+            "ch = int(args[args.index('-c') + 1])\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = 4096\n"
+            "vals = [int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+
+    def test_active_mode_fails_when_tinyplay_exits_nonzero(self):
+        stub_cap = self._make_stub_cap_valid()
+        fail_play = _write_executable(
+            os.path.join(self.tmpdir, "fail_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n",
+        )
+        res = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.3,
+            tinycap_bin=stub_cap,
+            tinyplay_bin=fail_play,
+            alsa_lock=self.lock_path,
+            active_mode=True,
+        )
+        self.assertEqual(res["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(res["play_returncode"], 1)
+        self.assertIn("tinyplay exited with code 1", res.get("detail", ""))
+        self.assertIsNone(res["spectrum"])
+
+    def test_alsa_lock_free_during_wav_synthesis_and_dsp_in_capture_probe(self):
+        from unittest import mock
+
+        stub_cap = self._make_stub_cap_valid()
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_sleep.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        lock_states = {}
+
+        def _is_lock_free():
+            fh = acoustic_probe.acquire_alsa_lock_nb(self.lock_path)
+            if fh is None:
+                return False
+            acoustic_probe.release_alsa_lock(fh)
+            return True
+
+        orig_gen = acoustic_probe.generate_stimulus_wav
+        orig_read = acoustic_probe.read_wav_pcm16
+        orig_spec = acoustic_probe.analyze_spectrum
+
+        def wrapped_gen(*args, **kwargs):
+            lock_states["generate_stimulus_wav"] = _is_lock_free()
+            return orig_gen(*args, **kwargs)
+
+        def wrapped_read(*args, **kwargs):
+            lock_states["read_wav_pcm16"] = _is_lock_free()
+            return orig_read(*args, **kwargs)
+
+        def wrapped_spec(*args, **kwargs):
+            lock_states["analyze_spectrum"] = _is_lock_free()
+            return orig_spec(*args, **kwargs)
+
+        with (
+            mock.patch.object(acoustic_probe, "generate_stimulus_wav", side_effect=wrapped_gen),
+            mock.patch.object(acoustic_probe, "read_wav_pcm16", side_effect=wrapped_read),
+            mock.patch.object(acoustic_probe, "analyze_spectrum", side_effect=wrapped_spec),
+        ):
+            res = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=0.1,
+                tinycap_bin=stub_cap,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.lock_path,
+                active_mode=True,
+            )
+
+        self.assertEqual(res["status"], "OK")
+        self.assertTrue(lock_states.get("generate_stimulus_wav"))
+        self.assertTrue(lock_states.get("read_wav_pcm16"))
+        self.assertTrue(lock_states.get("analyze_spectrum"))
+
+    def test_cli_forwards_card_capture_dev_and_play_dev(self):
+        from unittest import mock
+
+        args = acoustic_probe.parse_args(
+            ["--card", "2", "--capture-dev", "5", "--play-dev", "3", "--active"]
+        )
+        self.assertEqual(args.card, 2)
+        self.assertEqual(args.capture_dev, 5)
+        self.assertEqual(args.play_dev, 3)
+
+        captured = {}
+
+        def fake_suite(**kwargs):
+            captured.update(kwargs)
+            return {"status": "OK"}
+
+        with (
+            mock.patch.object(acoustic_probe, "run_probe_suite", side_effect=fake_suite),
+            mock.patch.object(acoustic_probe, "install_signal_handlers"),
+        ):
+            rc = acoustic_probe.main(
+                ["--card", "2", "--capture-dev", "5", "--play-dev", "3", "--active"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["card"], 2)
+        self.assertEqual(captured["capture_dev"], 5)
+        self.assertEqual(captured["play_dev"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

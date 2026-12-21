@@ -219,7 +219,10 @@ def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
     _runtime_append_jsonl(path, record)
 
 
-def _reap_subprocess_cleanly(proc: subprocess.Popen[str], grace_sec: float = 3.0) -> int:
+_MAX_LINE_BYTES = 65536
+
+
+def _reap_subprocess_cleanly(proc: subprocess.Popen[Any], grace_sec: float = 3.0) -> int:
     """Terminate capture worker cleanly so libusb device handles are released."""
     if proc.poll() is not None:
         return proc.returncode
@@ -300,7 +303,7 @@ class RtlCaptureRunner:
         self.backoff_history: List[float] = []
         self.active_output_file: Optional[Path] = None
         self.last_rss_mb: Optional[float] = None
-        self.active_proc: Optional[subprocess.Popen[str]] = None
+        self.active_proc: Optional[subprocess.Popen[Any]] = None
 
     @property
     def status_file(self) -> Path:
@@ -360,8 +363,12 @@ class RtlCaptureRunner:
         _append_jsonl(self.events_file, rec)
 
     def _preflight(self) -> Tuple[bool, str, List[Dict[str, Any]], Optional[str]]:
-        devices, _ = self._discover()
+        devices, env_checks = self._discover()
         if not devices:
+            dev_usb = (env_checks or {}).get("dev_bus_usb") or {}
+            sysfs_usb = (env_checks or {}).get("sysfs_usb") or {}
+            if not sysfs_usb.get("visible") and dev_usb.get("inaccessible_nodes", 0) > 0:
+                return False, "USB_PERMISSION_DENIED:/dev/bus/usb", [], None
             return False, "NO_DONGLE_ATTACHED", [], None
 
         if self.device_index >= len(devices):
@@ -410,8 +417,6 @@ class RtlCaptureRunner:
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
             )
         except OSError as exc:
             return "ERROR", f"failed to launch {binary}: {exc}"
@@ -430,8 +435,105 @@ class RtlCaptureRunner:
 
         exit_reason = "PROCESS_EXITED"
         exit_detail = ""
+        stream_map: Dict[int, Tuple[str, Any, bytearray]] = {}
+        for kind, fh in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if fh is not None:
+                fd = fh.fileno()
+                os.set_blocking(fd, False)
+                stream_map[fd] = (kind, fh, bytearray())
+
+        def _handle_stdout_line(line: str) -> None:
+            rec = self._parse_line(line)
+            if rec is not None:
+                output_writer.append(rec)
+                self.frames_captured += 1
+
+        def _handle_stderr_line(line: str) -> bool:
+            nonlocal exit_reason, exit_detail
+            stripped = line.strip()
+            if stripped:
+                stderr_tail.append(stripped)
+                if len(stderr_tail) > 20:
+                    del stderr_tail[:-20]
+                if _DISCONNECT_PATTERNS.search(stripped):
+                    exit_reason = "USB_DISCONNECT"
+                    exit_detail = stripped
+                    return True
+            return False
+
+        def _dispatch_line(kind: str, line: str) -> bool:
+            if kind == "stdout":
+                _handle_stdout_line(line)
+                return False
+            return _handle_stderr_line(line)
+
+        def _close_stream(fd: int) -> None:
+            entry = stream_map.pop(fd, None)
+            if entry is not None:
+                _, fh, _ = entry
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+        def _drain_stream(fd: int, force_flush: bool = False) -> Tuple[bool, bool]:
+            entry = stream_map.get(fd)
+            if entry is None:
+                return True, False
+            kind, _, buf = entry
+            eof = False
+            disconnect_hit = False
+            while True:
+                try:
+                    chunk = os.read(fd, 8192)
+                except InterruptedError:
+                    continue
+                except BlockingIOError:
+                    break
+                except OSError:
+                    eof = True
+                    break
+
+                if chunk == b"":
+                    eof = True
+                    break
+
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        break
+                    line_bytes = bytes(buf[:nl]).rstrip(b"\r")
+                    del buf[: nl + 1]
+                    if _dispatch_line(kind, line_bytes.decode("utf-8", errors="replace")):
+                        disconnect_hit = True
+                        break
+
+                if disconnect_hit:
+                    break
+
+                while len(buf) > _MAX_LINE_BYTES:
+                    part = bytes(buf[:_MAX_LINE_BYTES]).rstrip(b"\r")
+                    del buf[:_MAX_LINE_BYTES]
+                    if _dispatch_line(kind, part.decode("utf-8", errors="replace")):
+                        disconnect_hit = True
+                        break
+
+                if disconnect_hit:
+                    break
+
+            if eof or force_flush:
+                if buf and not disconnect_hit:
+                    trailing = bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace")
+                    buf.clear()
+                    if _dispatch_line(kind, trailing):
+                        disconnect_hit = True
+                if eof or force_flush:
+                    _close_stream(fd)
+
+            return eof, disconnect_hit
+
         try:
-            fds = [fh for fh in (proc.stdout, proc.stderr) if fh is not None]
             while not self.stop_requested:
                 now = time.monotonic()
                 if max_runtime_sec is not None and (now - session_start) >= max_runtime_sec:
@@ -449,56 +551,38 @@ class RtlCaptureRunner:
                         break
                     self._write_status(devices=devices, extra={"pid": proc.pid})
 
-                ready, _, _ = select.select(fds, [], [], 0.25)
-                got_eof = False
-                for stream in ready:
-                    line = stream.readline()
-                    if line == "":
-                        got_eof = True
-                        continue
-                    if stream is proc.stdout:
-                        rec = self._parse_line(line)
-                        if rec is not None:
-                            output_writer.append(rec)
-                            self.frames_captured += 1
-                    else:
-                        stripped = line.strip()
-                        if stripped:
-                            stderr_tail.append(stripped)
-                            stderr_tail = stderr_tail[-20:]
-                            if _DISCONNECT_PATTERNS.search(stripped):
-                                exit_reason = "USB_DISCONNECT"
-                                exit_detail = stripped
-                                break
+                if stream_map:
+                    wait_t = 0.25
+                    if max_runtime_sec is not None:
+                        wait_t = min(wait_t, max(0.01, max_runtime_sec - (now - session_start)))
+                    try:
+                        ready, _, _ = select.select(list(stream_map.keys()), [], [], wait_t)
+                    except (InterruptedError, ValueError, OSError):
+                        ready = []
+                    for fd in ready:
+                        if fd not in stream_map:
+                            continue
+                        _, disconnect_hit = _drain_stream(fd)
+                        if disconnect_hit:
+                            break
+                elif proc.poll() is None:
+                    time.sleep(0.05)
 
                 if exit_reason == "USB_DISCONNECT":
                     break
 
                 if proc.poll() is not None:
-                    # Drain any remaining lines after process exit
-                    if proc.stdout:
-                        for rem in proc.stdout.read().splitlines():
-                            rec = self._parse_line(rem)
-                            if rec is not None:
-                                output_writer.append(rec)
-                                self.frames_captured += 1
-                    if proc.stderr:
-                        for rem in proc.stderr.read().splitlines():
-                            s = rem.strip()
-                            if s:
-                                stderr_tail.append(s)
-                                if _DISCONNECT_PATTERNS.search(s):
-                                    exit_reason = "USB_DISCONNECT"
-                                    exit_detail = s
+                    # Drain any remaining buffered bytes after process exit
+                    for fd in list(stream_map.keys()):
+                        _drain_stream(fd, force_flush=True)
                     if exit_reason != "USB_DISCONNECT":
                         rc = proc.returncode
                         exit_reason = "USB_DISCONNECT" if rc != 0 else "PROCESS_EXITED"
                         exit_detail = f"exit_code={rc}" + (f" stderr={stderr_tail[-1]}" if stderr_tail else "")
                     break
-
-                if got_eof and proc.poll() is not None:
-                    break
         finally:
+            for fd in list(stream_map.keys()):
+                _close_stream(fd)
             _reap_subprocess_cleanly(proc)
             self.active_proc = None
 

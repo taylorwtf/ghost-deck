@@ -610,6 +610,8 @@ class MotionDetector:
         self.roam_count: int = 0
         self._in_roam_warmup: bool = False
         self._sensing_mode: str = "standby"
+        self._last_source: Optional[str] = None
+        self._last_roam_guard_active: Optional[bool] = None
         self._ambient_windows: Dict[str, Deque[Tuple[float, float]]] = {}
         self._ambient_ewmas: Dict[str, float] = {}
         self._last_ambient_result: Optional[Dict[str, Any]] = None
@@ -636,6 +638,8 @@ class MotionDetector:
             self.reset_window()
             self.current_bssid = None
             self._in_roam_warmup = False
+            self._last_source = None
+            self._last_roam_guard_active = None
             self._sensing_mode = "unassociated_scan"
 
         raw_bssids = reading.get("ambient_bssids") or []
@@ -842,11 +846,12 @@ class MotionDetector:
 
         if enter_motion or stay_motion:
             self._state = "MOTION"
-            self._reason = (
-                "VARIANCE_EXCEEDED"
-                if agg_var >= self.cfg.variance_threshold
-                else "ZSCORE_EXCEEDED"
-            )
+            if agg_var >= self.cfg.variance_threshold:
+                self._reason = "VARIANCE_EXCEEDED"
+            elif agg_z >= self.cfg.z_threshold:
+                self._reason = "ZSCORE_EXCEEDED"
+            else:
+                self._reason = "HYSTERESIS_HOLD"
         else:
             self._state = "STILL"
             self._reason = "OK"
@@ -894,6 +899,8 @@ class MotionDetector:
             self.reset_ambient_windows()
             self.current_bssid = None
             self._in_roam_warmup = False
+            self._last_source = None
+            self._last_roam_guard_active = None
             self._sensing_mode = "standby"
             self._link_status = "STANDBY"
             self._state = "STANDBY"
@@ -929,8 +936,11 @@ class MotionDetector:
             self.reset_window()
             self.current_bssid = None
             self._in_roam_warmup = False
+            self._last_source = None
+            self._last_roam_guard_active = None
         self._sensing_mode = "associated"
 
+        source = reading.get("source", "unknown")
         rssi = float(reading["rssi_dbm"])
         raw_bssid = reading.get("bssid")
         bssid = raw_bssid.strip().lower() if isinstance(raw_bssid, str) and raw_bssid.strip() else None
@@ -939,11 +949,15 @@ class MotionDetector:
         else:
             roam_guard_active = bssid is not None
         degraded_reason = reading.get("degraded_reason")
-        if not roam_guard_active and degraded_reason is None and reading.get("source") == "proc_wireless":
+        if not roam_guard_active and degraded_reason is None and source == "proc_wireless":
             degraded_reason = "PROC_WIRELESS_FALLBACK"
 
         reconnected = prev_link == "STANDBY"
         roamed = False
+        roam_guard_transition = (
+            self._last_roam_guard_active is not None
+            and self._last_roam_guard_active != roam_guard_active
+        )
         if reconnected:
             self.reset_window()
             self._in_roam_warmup = False
@@ -951,6 +965,10 @@ class MotionDetector:
                 self._reconnect_count += 1
             self._had_live_before = True
             self.current_bssid = bssid
+        elif roam_guard_transition:
+            self.reset_window()
+            self._in_roam_warmup = False
+            self.current_bssid = bssid if roam_guard_active else None
         elif bssid is not None:
             if self.current_bssid is not None and bssid != self.current_bssid:
                 self.reset_window()
@@ -960,6 +978,9 @@ class MotionDetector:
                 roamed = True
             elif self.current_bssid is None:
                 self.current_bssid = bssid
+
+        self._last_source = source
+        self._last_roam_guard_active = roam_guard_active
 
         self._link_status = "LIVE"
         self._window.append((mono_ts, rssi))
@@ -1071,7 +1092,12 @@ class MotionDetector:
 
         if enter_motion or stay_motion:
             self._state = "MOTION"
-            self._reason = "VARIANCE_EXCEEDED" if short_var >= self.cfg.variance_threshold else "ZSCORE_EXCEEDED"
+            if short_var >= self.cfg.variance_threshold:
+                self._reason = "VARIANCE_EXCEEDED"
+            elif abs(z_score) >= self.cfg.z_threshold:
+                self._reason = "ZSCORE_EXCEEDED"
+            else:
+                self._reason = "HYSTERESIS_HOLD"
         else:
             self._state = "STILL"
             self._reason = "OK"

@@ -21,7 +21,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from deck.lab.gnss_probe import STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX
 from deck.lab.gnss_probe.nmea_capture import (
@@ -46,6 +46,9 @@ from .io_utils import parse_utc_iso, utc_iso
 
 LIVE_GNSS_STATES = frozenset({STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX})
 MAX_FUTURE_SKEW_S = 5.0
+UBX_SYNC_PREFIX = b"\xb5\x62"
+UBX_SYNC_1_BYTE = 0xB5
+MAX_GNSS_STREAM_BUF_BYTES = 4096
 
 
 @dataclass
@@ -147,6 +150,16 @@ def ingest_ubx_nav_pvt(
     )
 
 
+def _pending_ubx_boundary(buf: bytearray) -> int:
+    """Return index of the first pending UBX sync marker (``0xB5 0x62`` or trailing ``0xB5``)."""
+    idx = buf.find(UBX_SYNC_PREFIX)
+    if idx != -1:
+        return idx
+    if buf and buf[-1] == UBX_SYNC_1_BYTE:
+        return len(buf) - 1
+    return len(buf)
+
+
 def ingest_gnss_stream_bytes(
     buf: bytearray,
     local_ts: Optional[float] = None,
@@ -177,17 +190,25 @@ def ingest_gnss_stream_bytes(
                     },
                 )
 
-    # 2. Consume complete NMEA lines
-    while b"\n" in buf:
-        nl = buf.index(b"\n")
+    # 2. Consume complete NMEA lines strictly before any pending UBX sync marker
+    nmea_limit = _pending_ubx_boundary(buf)
+    while nmea_limit > 0:
+        nl = buf.find(b"\n", 0, nmea_limit)
+        if nl == -1:
+            break
         raw_line = bytes(buf[: nl + 1])
         del buf[: nl + 1]
+        nmea_limit -= nl + 1
         line = raw_line.decode("ascii", errors="ignore").strip()
         if not line.startswith("$"):
             continue
         sample = ingest_nmea_rmc(line, local_ts=now)
         if sample is not None:
             latest = sample
+
+    # 3. Cap buffer growth on malformed or unterminated streams
+    if len(buf) > MAX_GNSS_STREAM_BUF_BYTES:
+        del buf[: len(buf) - MAX_GNSS_STREAM_BUF_BYTES]
 
     return latest
 
@@ -235,21 +256,59 @@ def _sample_from_gnss_record(
     )
 
 
+def _fresh_non_live_gnss_ts(
+    record: Any,
+    now_ts: float,
+    max_age_s: float,
+) -> Optional[float]:
+    """Return record timestamp if ``record`` is a fresh non-live GNSS status."""
+    if not isinstance(record, dict):
+        return None
+    sample_ts = record.get("ts")
+    if not _is_finite_number(sample_ts):
+        return None
+    sample_ts_f = float(sample_ts)
+    age_s = now_ts - sample_ts_f
+    if age_s > max_age_s or age_s < -MAX_FUTURE_SKEW_S:
+        return None
+    state = record.get("state")
+    is_live_state = state in LIVE_GNSS_STATES
+    fix_invalid = "fix_valid" in record and not bool(record.get("fix_valid"))
+    if (not is_live_state) or fix_invalid:
+        return sample_ts_f
+    return None
+
+
+def _read_gnss_status_record(
+    status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
+    now_ts: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
+) -> Tuple[Optional[TimeSample], Optional[float]]:
+    """Read ``gnss_probe/out/status.json`` returning ``(live_sample, fresh_non_live_ts)``."""
+    path = Path(status_path)
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    now = time.time() if now_ts is None else float(now_ts)
+    sample = _sample_from_gnss_record(data, "gnss_status", now, max_age_s)
+    if sample is not None:
+        return sample, None
+    return None, _fresh_non_live_gnss_ts(data, now, max_age_s)
+
+
 def read_gnss_status_file(
     status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
 ) -> Optional[TimeSample]:
     """Read a live GNSS UTC reference from ``gnss_probe/out/status.json``."""
-    path = Path(status_path)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    now = time.time() if now_ts is None else float(now_ts)
-    return _sample_from_gnss_record(data, "gnss_status", now, max_age_s)
+    sample, _non_live_ts = _read_gnss_status_record(
+        status_path=status_path, now_ts=now_ts, max_age_s=max_age_s
+    )
+    return sample
 
 
 def read_gnss_jsonl_tail(
@@ -286,6 +345,8 @@ def read_gnss_jsonl_tail(
         sample = _sample_from_gnss_record(rec, "gnss_jsonl", now, max_age_s)
         if sample is not None:
             return sample
+        if _fresh_non_live_gnss_ts(rec, now, max_age_s) is not None:
+            return None
     return None
 
 
@@ -456,7 +517,7 @@ class ChronometerFusion:
                     )
                 )
 
-        status_sample = read_gnss_status_file(
+        status_sample, status_non_live_ts = _read_gnss_status_record(
             self.gnss_status_path, now_ts=now_ts, max_age_s=self.max_gnss_age_s
         )
         if status_sample is not None:
@@ -465,7 +526,9 @@ class ChronometerFusion:
         jsonl_sample = read_gnss_jsonl_tail(
             self.gnss_jsonl_path, now_ts=now_ts, max_age_s=self.max_gnss_age_s
         )
-        if jsonl_sample is not None:
+        if jsonl_sample is not None and (
+            status_non_live_ts is None or jsonl_sample.local_ts > status_non_live_ts
+        ):
             candidates.append(jsonl_sample)
 
         if not candidates:

@@ -185,8 +185,7 @@ class TestRfCollectorPruning(unittest.TestCase):
                 return wpa_return
             return "OK"
 
-        with mock.patch.object(rf_collector, "ensure_socks_mount"), \
-             mock.patch.object(rf_collector, "wpa", side_effect=_fake_wpa), \
+        with mock.patch.object(rf_collector, "wpa", side_effect=_fake_wpa), \
              mock.patch.object(rf_collector, "dumpsys_bss", return_value=dumpsys_return), \
              mock.patch.object(rf_collector, "usb_poll", side_effect=lambda db, st: st.update({"rtl_sdr": "STANDBY_NOT_PRESENT", "sdcard": "STANDBY"})), \
              mock.patch.object(rf_collector, "lte_poll", side_effect=lambda db, st: st.update({"lte": "UNAVAILABLE", "lte_cells": []})), \
@@ -213,7 +212,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         )
         self.db.commit()
 
-        scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t0\t-58\t[WPA2] CorpWiFi\n"
+        scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t-58\t[WPA2]\tCorpWiFi\n"
         # Cycle 1: monotonic=4000 (>= 3600) triggers prune, sets last_prune=4001.
         # Cycle 2: monotonic=4016 (diff 15 < 3600) skips prune.
         state = self._run_main_cycles(

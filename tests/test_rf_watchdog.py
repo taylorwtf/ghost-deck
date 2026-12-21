@@ -850,6 +850,305 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(sleep_calls, [rf_watchdog.LOOP_BACKOFF_BASE, rf_watchdog.CYCLE])
         self.assertIn("database is locked", stderr_buf2.getvalue())
 
+    def test_failed_commit_leaves_state_unmodified_and_next_cycle_commits_all_events(self):
+        import copy
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", now_ts - 3600, now_ts - 10),
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "OPEN", "V", now_ts, now_ts),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", now_ts - 4000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": now_ts}]}, f)
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": now_ts - 3600}},
+            "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:01": {"last": now_ts - 2500}},
+            "mib": dict(old_fp),
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+
+        alerts = [{"ts": "t0", "sev": "INFO", "rule": "EXISTING", "data": "prior"}]
+        rf_watchdog.ALERT_T["EXISTING|seed"] = 123.0
+        rf_watchdog._hb = 5
+
+        base_before = copy.deepcopy(base)
+        alerts_before = copy.deepcopy(alerts)
+        alert_t_before = dict(rf_watchdog.ALERT_T)
+
+        pushed = []
+        rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+
+        orig_connect = sqlite3.connect
+
+        class FailingCommitConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+
+            def execute(self, sql, params=()):
+                return self._conn.execute(sql, params)
+
+            def commit(self):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                return self._conn.close()
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw))):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        # Caller inputs, module globals, disk files, DB events, and HA pushes must be untouched.
+        self.assertEqual(base, base_before)
+        self.assertEqual(alerts, alerts_before)
+        self.assertEqual(rf_watchdog.ALERT_T, alert_t_before)
+        self.assertEqual(rf_watchdog._hb, 5)
+        self.assertEqual(pushed, [])
+        self.assertEqual(self._fetch_events(), [])
+        self.assertFalse(os.path.exists(self.out_path))
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), base_before)
+
+        # Next healthy cycle must re-evaluate and commit all 6 event types and update watchdog.json.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(rf_watchdog._hb, 6)
+        self.assertTrue(len(pushed) > 0)
+
+        kinds = {row[2] for row in self._fetch_events()}
+        self.assertEqual(
+            kinds,
+            {"WATCHLIST_SEEN", "NEW_BSSID", "EVIL_TWIN", "CIPHER_OPEN", "NEW_CELL", "CELL_RECONFIG"},
+        )
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertIn("aa:00:00:00:00:01", persisted["bssids"])
+        self.assertIn("aa:00:00:00:00:02", persisted["bssids"])
+        self.assertIn("101:202", persisted["cells"])
+        self.assertEqual(persisted["mib"], new_fp)
+        self.assertAlmostEqual(persisted["watch_state"]["w:de:ad:be:ef:00:01"]["last"], now_ts - 10, places=3)
+
+    def test_failed_insert_in_watchlist_and_mid_cycle_propagates_and_rolls_back(self):
+        import copy
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("de:ad:be:ef:00:01", "WatchedNet", 1, 2412, -55, "WPA2", "V", now_ts - 3600, now_ts - 10),
+            ("aa:00:00:00:00:09", "NewNet", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:de:ad:be:ef:00:01", now_ts - 4000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {"de:ad:be:ef:00:01": {"ssid": "WatchedNet", "first": now_ts - 3600}},
+            "ssid_bss": {"WatchedNet": {"de:ad:be:ef:00:01": 2412}},
+            "watch_state": {"w:de:ad:be:ef:00:01": {"last": now_ts - 2500}},
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+
+        base_before = copy.deepcopy(base)
+        alerts = []
+        pushed = []
+        rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+        orig_connect = sqlite3.connect
+
+        class FailingInsertConn:
+            def __init__(self, real_conn, fail_kind):
+                self._conn = real_conn
+                self._fail_kind = fail_kind
+
+            def execute(self, sql, params=()):
+                if self._fail_kind in params:
+                    raise sqlite3.OperationalError("database is locked")
+                return self._conn.execute(sql, params)
+
+            def commit(self):
+                return self._conn.commit()
+
+            def close(self):
+                return self._conn.close()
+
+        # 1) OperationalError on WATCHLIST_SEEN insert must propagate (not be swallowed).
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingInsertConn(orig_connect(*a, **kw), "WATCHLIST_SEEN")):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base, base_before)
+        self.assertEqual(alerts, [])
+        self.assertEqual(rf_watchdog.ALERT_T, {})
+        self.assertEqual(rf_watchdog._hb, 0)
+        self.assertEqual(pushed, [])
+        self.assertEqual(self._fetch_events(), [])
+
+        # 2) OperationalError on NEW_BSSID insert must roll back earlier WATCHLIST_SEEN insert too (single transaction).
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingInsertConn(orig_connect(*a, **kw), "NEW_BSSID")):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base, base_before)
+        self.assertEqual(alerts, [])
+        self.assertEqual(rf_watchdog.ALERT_T, {})
+        self.assertEqual(rf_watchdog._hb, 0)
+        self.assertEqual(pushed, [])
+        self.assertEqual(self._fetch_events(), [])
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), base_before)
+
+    def test_wd_reset_survives_operational_error_and_clears_on_next_healthy_cycle(self):
+        import copy
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "ExistingNet", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        base = {
+            "bssids": {
+                "aa:bb:cc:dd:ee:01": {"ssid": "ExistingNet", "first": now_ts},
+                "aa:bb:cc:dd:ee:02": {"ssid": "OldNet", "first": now_ts - 1000},
+            },
+            "ssid_bss": {
+                "ExistingNet": {"aa:bb:cc:dd:ee:01": 2412},
+                "OldNet": {"aa:bb:cc:dd:ee:02": 2462},
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+
+        base_before = copy.deepcopy(base)
+        alerts = []
+        pushed = []
+        rf_watchdog.ha_push = lambda *args, **kwargs: pushed.append((args, kwargs))
+        orig_connect = sqlite3.connect
+
+        class FailingCommitConn:
+            def __init__(self, real_conn):
+                self._conn = real_conn
+
+            def execute(self, sql, params=()):
+                return self._conn.execute(sql, params)
+
+            def commit(self):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                return self._conn.close()
+
+        with mock.patch("rf_watchdog.sqlite3.connect", side_effect=lambda *a, **kw: FailingCommitConn(orig_connect(*a, **kw))):
+            with self.assertRaises(sqlite3.OperationalError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        # WD_RESET must remain on disk and baseline must be preserved.
+        self.assertTrue(os.path.exists(self.wd_reset_path))
+        self.assertEqual(base, base_before)
+        self.assertEqual(alerts, [])
+        self.assertEqual(rf_watchdog._hb, 0)
+        self.assertEqual(pushed, [])
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), base_before)
+
+        # Next healthy cycle applies WD_RESET, clears OldNet, persists BASE, and unlinks WD_RESET.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+        self.assertNotIn("aa:bb:cc:dd:ee:02", base["bssids"])
+        self.assertIn("aa:bb:cc:dd:ee:01", base["bssids"])
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts))
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertNotIn("aa:bb:cc:dd:ee:02", persisted["bssids"])
+
+    def test_wd_reset_replaced_mid_cycle_is_preserved_for_next_cycle(self):
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write("reset-1")
+
+        orig_replace = os.replace
+        replaced_mid_cycle = {"done": False}
+
+        def replace_with_mid_cycle_reset(src, dst):
+            res = orig_replace(src, dst)
+            if dst == self.base_path and not replaced_mid_cycle["done"]:
+                replaced_mid_cycle["done"] = True
+                tmp_reset = self.wd_reset_path + ".new"
+                with open(tmp_reset, "w", encoding="utf-8") as rf:
+                    rf.write("reset-2-newer")
+                orig_replace(tmp_reset, self.wd_reset_path)
+            return res
+
+        base = {"bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Old", "first": 1.0}}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.os.replace", side_effect=replace_with_mid_cycle_reset):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.wd_reset_path), "mid-cycle newer WD_RESET must not be unlinked")
+
+        # Next cycle consumes and unlinks the newer WD_RESET.
+        base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+
+    def test_main_recovers_from_transient_os_error_preserving_state_and_dirty(self):
+        import io
+
+        class StopLoop(Exception):
+            pass
+
+        initial_base = {"bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "Home", "first": 1.0}}, "ssid_bss": {}}
+        seen_calls = []
+        sleep_calls = []
+
+        def fake_run_cycle(base, alerts, dirty=False):
+            seen_calls.append((dict(base), list(alerts), dirty))
+            if len(seen_calls) == 1:
+                raise OSError("No space left on device")
+            if len(seen_calls) == 2:
+                next_alerts = list(alerts) + [{"ts": "t1", "sev": "INFO", "rule": "TEST_RULE", "data": "d1"}]
+                return base, next_alerts, True
+            if len(seen_calls) == 3:
+                raise OSError("temporary write failure")
+            return base, alerts, False
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 4:
+                raise StopLoop()
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.load_base", return_value=(initial_base, True)), \
+             mock.patch("rf_watchdog.run_cycle", side_effect=fake_run_cycle), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(StopLoop):
+                rf_watchdog.main()
+
+        self.assertEqual(len(seen_calls), 4)
+        # Cycle 1 failed with OSError -> dirty=True preserved for cycle 2.
+        self.assertEqual([c[2] for c in seen_calls], [True, True, False, False])
+        # Cycle 3 failed with OSError -> alerts from cycle 2 preserved for cycle 4.
+        self.assertEqual(len(seen_calls[3][1]), 1)
+        self.assertEqual(seen_calls[3][1][0]["rule"], "TEST_RULE")
+        self.assertEqual(
+            sleep_calls,
+            [rf_watchdog.LOOP_BACKOFF_BASE, rf_watchdog.CYCLE, rf_watchdog.LOOP_BACKOFF_BASE, rf_watchdog.CYCLE],
+        )
+        self.assertIn("No space left on device", stderr_buf.getvalue())
+        self.assertIn("temporary write failure", stderr_buf.getvalue())
+
+
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
         rf_watchdog.stop_ha_worker(timeout=2.0, drain=False)

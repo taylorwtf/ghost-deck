@@ -1,3 +1,28 @@
+## 2026.12.20.3 (2026-12-20 22:35 MST)
+- #363 Merge branch 'main' into stitch/fix-qcsuper-dlf-length-bounds-jm1-c6d895d0-a79d-49fc-a3cb-
+- #543 Merge remote-tracking branch 'origin/main' into stitch/fix-parse-bss-beacon-ie-dbm-bounds-
+- #541 Merge remote-tracking branch 'origin/main' into stitch/harden-wifiscan-bind-mount-jm1-2a21
+- #540 Run VACUUM at most once after batched SQLite size pruning 
+- #539 Restore deck_supervisor.py launch in Stage 1 boot hook 
+- #532 Decouple HUD scope peak decay and ridge shifts from frame rate 
+- #530 Merge branch 'main' into stitch/provision-usb-pull-token-and-auth-state-jm1-7dba6940-c82d-
+- #528 Add ADB-safe zero-rebuild con_mode=4 prima monitor probe to kernel_tier1 
+- #527 Merge remote-tracking branch 'origin/main' into stitch/fix-keycode-sleep-binder-timeouts-j
+- #526 Merge remote-tracking branch 'origin/main' into stitch/harden-boot-rotate-log-jm1-e639c273
+- #525 Align flash-modem.sh remote verification with early-boot PIL rules 
+- #524 Merge remote-tracking branch 'origin/main' into stitch/fix-watchdog-stage-cycle-mutations-
+- #523 Merge remote-tracking branch 'origin/main' into stitch/fix-wifiscan-clock-and-row-validati
+- #522 Merge remote-tracking branch 'origin/main' into stitch/remove-collector-bind-mount-vendor-
+- #520 vault_sentinel: use append-only ledger with signed epoch checkpoints 
+- #519 Harden optical probe parser, V4L2 discovery, and bridge validation 
+- #518 chronometer: use single-shot kernel slew with safe fusion, locking, and UBX framing 
+- #517 Merge remote-tracking branch 'origin/main' into stitch/harden-probes-alsa-lock-tx-duration
+
+## 2026.12.20.2 (2026-12-20 22:03 MST)
+- #516 Merge remote-tracking branch 'origin/main' into stitch/fix-rtl-sdr-pipe-io-rss-usb-checks-
+- #509 Isolate fallback windows and fix hysteresis reasons in MotionDetector 
+- #505 Add isolated 3D rfmap room occupancy model and Gate 1-4 graduation harness 
+
 ## 2026.12.20.1 (2026-12-20 21:02 MST)
 - #503 Add isolated prima con_mode=4 radiotap capture probe 
 - #501 Redirect QCSuper logs, protect active capture files, and bind adb_bridge loopback 
