@@ -142,6 +142,52 @@ Location Manager State:
         self.assertAlmostEqual(fixes[0]["accuracy_m"], 4.0)
 
 
+class TestDeriveFixTs(unittest.TestCase):
+    def test_elapsed_realtime_duration_against_uptime(self):
+        # now=1700000065.0, uptime=3665.0 => boot_ts=1699996400.0
+        # et=+1h0m0s0ms (3600s) => fix_ts=1700000000.0 (65s ago)
+        ts = gnss_log.derive_fix_ts("+1h0m0s0ms", now=1700000065.0, uptime_s=3665.0)
+        self.assertAlmostEqual(ts, 1700000000.0)
+
+        # Full d/h/m/s/ms format
+        ts2 = gnss_log.derive_fix_ts("+1d2h3m4s567ms", now=1700100000.0, uptime_s=100000.0)
+        self.assertAlmostEqual(ts2, 1700000000.0 + 93784.567)
+
+        # Milliseconds-only format
+        ts3 = gnss_log.derive_fix_ts("+500ms", now=1700000010.0, uptime_s=10.0)
+        self.assertAlmostEqual(ts3, 1700000000.5)
+
+    def test_explicit_time_strings_utc_and_offset(self):
+        # 2026-12-11 10:00:00 UTC == 1796983200.0
+        ts_utc = gnss_log.derive_fix_ts("2026-12-11 10:00:00 GMT+0000", now=1796983260.0)
+        self.assertAlmostEqual(ts_utc, 1796983200.0)
+
+        # 2026-12-11 05:00:00 GMT-0500 == 2026-12-11 10:00:00 UTC
+        ts_off = gnss_log.derive_fix_ts("2026-12-11 05:00:00 GMT-0500", now=1796983260.0)
+        self.assertAlmostEqual(ts_off, 1796983200.0)
+
+        # Naive time string treated as UTC
+        ts_naive = gnss_log.derive_fix_ts("2026-12-11 10:00:00", now=1796983260.0)
+        self.assertAlmostEqual(ts_naive, 1796983200.0)
+
+    def test_future_timestamps_clamped_to_now(self):
+        # et slightly ahead of uptime
+        ts_et = gnss_log.derive_fix_ts("+120s", now=1700000000.0, uptime_s=100.0)
+        self.assertAlmostEqual(ts_et, 1700000000.0)
+
+        # explicit time in the future
+        ts_time = gnss_log.derive_fix_ts("2026-12-11 10:05:00 GMT+0000", now=1796983200.0)
+        self.assertAlmostEqual(ts_time, 1796983200.0)
+
+    def test_absent_unparseable_and_unsynced_clock_fallback_to_now(self):
+        self.assertEqual(gnss_log.derive_fix_ts(None, now=1700000000.0), 1700000000.0)
+        self.assertEqual(gnss_log.derive_fix_ts("", now=1700000000.0), 1700000000.0)
+        self.assertEqual(gnss_log.derive_fix_ts("?!?", now=1700000000.0, uptime_s=500.0), 1700000000.0)
+        self.assertEqual(gnss_log.derive_fix_ts("-10s", now=1700000000.0, uptime_s=500.0), 1700000000.0)
+        # Unsynced boot clock where now < uptime_s (boot_ts < 0)
+        self.assertEqual(gnss_log.derive_fix_ts("+10s", now=1000.0, uptime_s=5000.0), 1000.0)
+
+
 class TestMainDeduplicationAndNofix(unittest.TestCase):
     def _run_cycles(self, dumpsys_outputs, step_s=10.0):
         writer = _MemoryWriter()
@@ -198,15 +244,75 @@ class TestMainDeduplicationAndNofix(unittest.TestCase):
     gps: Location[gps 37.421998,-122.084000 hAcc=5 et=+10s alt=10.5 vel=1.2]
     network: Location[network 37.422100,-122.084200 acc=20.0 et=+8s]
 """
-        # 7 cycles at 10s intervals: t=1000 (emit 2), 1010..1050 (dedup), 1060 (keepalive emit 2).
+        # 7 cycles at 10s intervals: t=1000 (emit 2 fix + 2 db inserts),
+        # 1010..1050 (dedup), 1060 (emit 2 fix_keepalive, NO db inserts).
         records, db_inserts = self._run_cycles([dump] * 7, step_s=10.0)
         fix_recs = [r for r in records if r.get("type") == "fix"]
-        self.assertEqual(len(fix_recs), 4)
-        self.assertEqual(len(db_inserts), 4)
-        gps_ts = [r["ts"] for r in fix_recs if r["provider"] == "gps"]
-        net_ts = [r["ts"] for r in fix_recs if r["provider"] == "network"]
-        self.assertEqual(gps_ts, [1000.0, 1060.0])
-        self.assertEqual(net_ts, [1000.0, 1060.0])
+        ka_recs = [r for r in records if r.get("type") == "fix_keepalive"]
+        self.assertEqual(len(fix_recs), 2)
+        self.assertEqual(len(ka_recs), 2)
+        self.assertEqual(len(db_inserts), 2)
+        for rec in ka_recs:
+            self.assertEqual(rec["fix"], 0)
+            self.assertTrue(rec["cached"])
+            self.assertIn("fix_ts", rec)
+            self.assertEqual(rec["ts"], 1060.0)
+        self.assertEqual({r["provider"] for r in ka_recs}, {"gps", "network"})
+
+    def test_cached_fix_after_65s_uses_derived_fix_ts_and_skips_db_insert(self):
+        dump = """\
+  Last Known Locations:
+    gps: Location[gps 37.421998,-122.084000 hAcc=5 et=+1h0m0s0ms alt=10.5 vel=1.2]
+"""
+        writer = _MemoryWriter()
+        db_inserts = []
+        clock = [1700000000.0]
+        uptime = [3600.0]
+        cycle_idx = [0]
+
+        def fake_time():
+            return clock[0]
+
+        def fake_uptime():
+            return uptime[0]
+
+        def fake_dumpsys():
+            cycle_idx[0] += 1
+            return dump
+
+        def fake_db_insert(ts, f):
+            db_inserts.append((ts, dict(f)))
+            return True
+
+        def fake_sleep(_dur):
+            if cycle_idx[0] >= 2:
+                raise _StopLoop()
+            clock[0] += 65.0
+            uptime[0] += 65.0
+
+        with (
+            mock.patch.object(gnss_log, "acquire_lock", return_value=object()),
+            mock.patch.object(gnss_log, "open_log_writer", return_value=writer),
+            mock.patch.object(gnss_log, "dumpsys_location", side_effect=fake_dumpsys),
+            mock.patch.object(gnss_log, "db_insert_fix", side_effect=fake_db_insert),
+            mock.patch.object(gnss_log, "_system_uptime_s", side_effect=fake_uptime),
+            mock.patch.object(gnss_log.time, "time", side_effect=fake_time),
+            mock.patch.object(gnss_log.time, "sleep", side_effect=fake_sleep),
+            self.assertRaises(_StopLoop),
+        ):
+            gnss_log.main()
+
+        fix_recs = [r for r in writer.records if r.get("type") == "fix"]
+        ka_recs = [r for r in writer.records if r.get("type") == "fix_keepalive"]
+        self.assertEqual(len(fix_recs), 1)
+        self.assertEqual(len(ka_recs), 1)
+        self.assertEqual(len(db_inserts), 1)
+        self.assertAlmostEqual(db_inserts[0][0], 1700000000.0)
+        self.assertAlmostEqual(fix_recs[0]["fix_ts"], 1700000000.0)
+        self.assertAlmostEqual(ka_recs[0]["fix_ts"], 1700000000.0)
+        self.assertEqual(ka_recs[0]["fix"], 0)
+        self.assertTrue(ka_recs[0]["cached"])
+        self.assertAlmostEqual(ka_recs[0]["ts"], 1700000065.0)
 
     def test_provider_change_reemits_only_changed_provider(self):
         dump_1 = """\

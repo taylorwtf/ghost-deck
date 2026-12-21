@@ -27,6 +27,8 @@ SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
+GNSS_JSONL = "/data/local/gnss.jsonl"
+GNSS_FRESH_S = 120
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
@@ -563,6 +565,34 @@ def lte_poll(db, st):
     except Exception:
         pass
 
+def gnss_poll(db, st, now=None):
+    cur_now = time.time() if now is None else float(now)
+    latest_ts = None
+    if db is not None:
+        try:
+            row = db.execute("SELECT MAX(ts) FROM gnss").fetchone()
+            if row and row[0] is not None:
+                val = float(row[0])
+                if math.isfinite(val):
+                    latest_ts = val
+        except (sqlite3.Error, TypeError, ValueError):
+            latest_ts = None
+    if latest_ts is not None:
+        if (cur_now - latest_ts) <= GNSS_FRESH_S and latest_ts <= cur_now + GNSS_FRESH_S:
+            st["gnss"] = "LIVE"
+        else:
+            st["gnss"] = "STANDBY_STALE"
+        return st["gnss"]
+    try:
+        mtime = os.path.getmtime(GNSS_JSONL)
+        if math.isfinite(mtime) and (cur_now - mtime) <= GNSS_FRESH_S and mtime <= cur_now + GNSS_FRESH_S:
+            st["gnss"] = "STANDBY_NO_FIX"
+            return st["gnss"]
+    except OSError:
+        pass
+    st["gnss"] = "STANDBY_NO_CLIENT_PATH"
+    return st["gnss"]
+
 def prune_db(
     db,
     now=None,
@@ -627,7 +657,7 @@ def main():
                 prune_db(db, time.time())
                 last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-            st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+            gnss_poll(db, st, now=t0)
             tmp = OUT + ".tmp"
             with open(tmp, "w") as f:
                 json.dump(st, f)
