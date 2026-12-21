@@ -268,6 +268,7 @@ canvas{display:block;max-width:100%;height:auto}
 .btn:hover{border-color:var(--ui-border-active);color:#2dccd3}
 .btn.warn{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot);background:#05080f}.btn.warn:hover{background:#e21b79;color:#ffffff}
 .btn.sm{padding:6px 12px;font-size:11px;margin:0 8px 8px 0}
+.btn.busy,.btn[aria-disabled="true"]{opacity:.55;cursor:not-allowed;border-color:var(--ui-border-active);color:#2dccd3}
 .tb{display:inline-block;padding:6px 11px;border:1px solid var(--ui-border-default);border-radius:2px;background:#0a0e1a;color:#737e96;font-size:11px;font-weight:700;letter-spacing:1px;cursor:pointer;user-select:none}
 .tb:hover{border-color:var(--ui-border-hover);color:#e8ecf4}
 .tb.on{background:#161c2c;color:#2dccd3;border-color:var(--ui-border-active)}
@@ -1861,27 +1862,60 @@ var ACTS=[
  ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset"],
  ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
-function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
- var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
- var ok=d&&d.ok!==false;
- var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
- toast(label+": "+msg);
- if(typeof drawACTLog==="function")drawACTLog();
- if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
-}).catch(function(e){toast(label+": network error "+e);});}
+var ACT_INFLIGHT={};
+function setActBusy(a,busy){
+ var g=$("actGrid");
+ if(!g)return;
+ var el=g.querySelector('[data-a="'+a+'"]');
+ if(!el)return;
+ var orig=el.getAttribute("data-label")||el.textContent;
+ if(busy){
+  el.classList.add("busy");
+  el.setAttribute("aria-disabled","true");
+  if(a==="decode")el.textContent="DECODING...";
+ }else{
+  el.classList.remove("busy");
+  el.removeAttribute("aria-disabled");
+  el.textContent=orig;
+ }
+}
+function act(a,label){
+ if(a==="decode"&&ACT_INFLIGHT[a])return;
+ if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
+ function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+  finish();
+  var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
+  var ok=d&&d.ok!==false;
+  var msg;
+  if(d&&d.busy){
+   msg="BUSY - "+(d.err||"already in progress");
+  }else if(ok){
+   msg=(d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
+  }else{
+   msg="ERR "+((d&&d.err)||"unknown");
+  }
+  toast(label+": "+msg);
+  if(typeof drawACTLog==="function")drawACTLog();
+  if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
+ }).catch(function(e){finish();toast(label+": network error "+e);});}
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  setTimeout(function(){el.style.display="none";},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'">'+ACTS[i][1]+'</span>'+
+  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</span>'+
    '<div class="legend">'+ACTS[i][2]+'</div></div>';}
  $("actGrid").innerHTML=h;
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
-  if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent);};
+  if(t&&t.getAttribute("data-a")){
+   var actName=t.getAttribute("data-a");
+   if(t.getAttribute("aria-disabled")==="true"||ACT_INFLIGHT[actName])return;
+   act(actName,t.getAttribute("data-label")||t.textContent);
+  }};
  $("btnExport").onclick=function(){act("export","EXPORT");};}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
