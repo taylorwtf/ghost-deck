@@ -107,6 +107,9 @@ DEFAULT_MAX_FRAMES = 64
 MONITOR_CON_MODE = 4
 STA_CON_MODE = 0
 ETH_P_ALL = 0x0003
+ARPHRD_IEEE80211_RADIOTAP = 803
+MIN_80211_PAYLOAD_BYTES = 10
+DEFAULT_SYS_NET_ROOT = Path("/sys/class/net")
 
 _SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
 _TCP_SERIAL_RE = re.compile(r"^[0-9a-fA-F.:]+:\d+$")
@@ -293,6 +296,36 @@ def _parse_adb_usb_devices(stdout: str) -> List[str]:
     return usb_serials
 
 
+def _detect_wireless_tcp_adb(
+    env: Mapping[str, str],
+    command_runner: CommandRunner,
+) -> Optional[Dict[str, Any]]:
+    """Detect wireless TCP ADB via ``ANDROID_SERIAL`` or ``service.adb.tcp.port``."""
+    android_serial = env.get("ANDROID_SERIAL", "").strip()
+    if android_serial and _TCP_SERIAL_RE.match(android_serial):
+        return {
+            "tcp_adb_detected": True,
+            "tcp_adb_source": "android_serial",
+            "android_serial": android_serial,
+        }
+
+    tcp_port_res = command_runner(["getprop", "service.adb.tcp.port"], 3.0)
+    if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
+        raw_port = tcp_port_res.stdout.strip()
+        if raw_port:
+            try:
+                port_val = int(raw_port, 10)
+            except ValueError:
+                port_val = 0
+            if port_val > 0:
+                return {
+                    "tcp_adb_detected": True,
+                    "tcp_adb_source": "service.adb.tcp.port",
+                    "adb_tcp_port": port_val,
+                }
+    return None
+
+
 def check_transport_safety(
     *,
     env: Mapping[str, str],
@@ -300,7 +333,7 @@ def check_transport_safety(
     usb_functions_path: Path = Path(DEFAULT_USB_FUNCTIONS_PATH),
     command_runner: CommandRunner = default_command_runner,
 ) -> Dict[str, Any]:
-    """Verify session is NOT over Wi-Fi SSH and USB ADB connectivity is active."""
+    """Verify session is NOT over Wi-Fi SSH or wireless TCP ADB and USB ADB is active."""
     ssh_vars_present = [var for var in _SSH_ENV_VARS if env.get(var, "").strip()]
     if ssh_vars_present:
         return {
@@ -313,6 +346,19 @@ def check_transport_safety(
             "reason": REASON_WIFI_TRANSPORT_REFUSED,
         }
 
+    tcp_adb_info = _detect_wireless_tcp_adb(env, command_runner)
+    if tcp_adb_info is not None:
+        return {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_adb_devices": [],
+            "reason": REASON_WIFI_TRANSPORT_REFUSED,
+            **tcp_adb_info,
+        }
+
     # Method 1: On-device Android USB gadget sysfs state + functions
     state_raw, state_err = _read_text_no_symlink(usb_state_path)
     if state_err is None and state_raw is not None:
@@ -323,7 +369,7 @@ def check_transport_safety(
             if func_err is None and func_raw is not None
             else []
         )
-        if state_val == "CONFIGURED" and (not functions or "adb" in functions):
+        if state_val == "CONFIGURED" and func_err is None and "adb" in functions:
             return {
                 "safe": True,
                 "ssh_detected": False,
@@ -443,20 +489,51 @@ def _capture_with_tcpdump(
 
 
 def _is_plausible_radiotap_frame(packet: bytes) -> bool:
-    """Validate minimal 8-byte IEEE 802.11 radiotap header (version == 0, valid length)."""
-    if len(packet) < 8:
+    """Validate IEEE 802.11 radiotap header, extended presence chain, and payload size."""
+    if len(packet) < 8 + MIN_80211_PAYLOAD_BYTES:
         return False
-    it_version, _it_pad, it_len = struct.unpack_from("<BBH", packet, 0)
-    return it_version == 0 and 8 <= it_len <= len(packet)
+    it_version, it_pad, it_len = struct.unpack_from("<BBH", packet, 0)
+    if it_version != 0 or it_pad != 0:
+        return False
+    if it_len < 8 or it_len > len(packet):
+        return False
+    if len(packet) - it_len < MIN_80211_PAYLOAD_BYTES:
+        return False
+
+    offset = 4
+    while True:
+        if offset + 4 > it_len:
+            return False
+        (present,) = struct.unpack_from("<I", packet, offset)
+        offset += 4
+        if not (present & 0x80000000):
+            break
+    return True
 
 
 def _capture_with_af_packet(
     interface: str,
     duration_s: float,
     max_frames: int,
+    *,
+    sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
 ) -> Tuple[Optional[int], Optional[str]]:
     if not hasattr(socket, "AF_PACKET"):
         return None, "AF_PACKET_UNSUPPORTED"
+
+    iface_type_path = Path(sys_net_root) / interface / "type"
+    type_raw, type_err = _read_text_no_symlink(iface_type_path)
+    if type_err is not None or type_raw is None:
+        return None, f"AF_PACKET_IFACE_TYPE_ERROR:{type_err}"
+    try:
+        iface_type = int(type_raw.strip(), 0)
+    except ValueError:
+        return None, f"AF_PACKET_IFACE_TYPE_INVALID:{type_raw.strip()!r}"
+    if iface_type != ARPHRD_IEEE80211_RADIOTAP:
+        return (
+            None,
+            f"AF_PACKET_NOT_RADIOTAP:type={iface_type}:expected={ARPHRD_IEEE80211_RADIOTAP}",
+        )
 
     sock: Optional[socket.socket] = None
     try:
@@ -544,6 +621,7 @@ def run_probe(
     con_mode_path: Path = Path(DEFAULT_CON_MODE_PATH),
     usb_state_path: Path = Path(DEFAULT_USB_STATE_PATH),
     usb_functions_path: Path = Path(DEFAULT_USB_FUNCTIONS_PATH),
+    sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
     command_runner: CommandRunner = default_command_runner,
     which_fn: WhichFn = shutil.which,
     capture_fn: Optional[CaptureFn] = None,
@@ -763,6 +841,7 @@ def run_probe(
                                 interface,
                                 bounded_duration,
                                 max_frames,
+                                sys_net_root=sys_net_root,
                             )
                         else:
                             frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
@@ -770,6 +849,8 @@ def run_probe(
                         radiotap_frames_observed = frames
                         if cap_err is not None:
                             failures.append(f"CAPTURE_ERROR:{cap_err}")
+                        elif frames is None or frames <= 0:
+                            failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
         except _ProbeInterrupted as exc:
             failures.append(f"SIGNAL_INTERRUPTED:{exc.signum}")
         except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
