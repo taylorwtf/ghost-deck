@@ -6,10 +6,12 @@ import errno
 import json
 import os
 import pty
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -537,6 +539,119 @@ class TestOptInLockAndPreflight(unittest.TestCase):
             finally:
                 release_exclusive_lock(fd)
 
+    def test_default_zero_capture_seconds_exits_after_preflight_with_usable_device(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_root = root / "dev"
+            proc_root = root / "proc"
+            sys_root = root / "sys"
+            out_dir = root / "out"
+            lock_path = out_dir / "gnss_probe.lock"
+            for d in (dev_root, proc_root, sys_root):
+                d.mkdir(parents=True, exist_ok=True)
+            tty_dev = dev_root / "ttyACM0"
+            tty_dev.write_bytes(b"")
+
+            reader_factory_calls = 0
+
+            def _unexpected_reader_factory(dev: str, baud: int) -> Any:
+                nonlocal reader_factory_calls
+                reader_factory_calls += 1
+                raise AssertionError("live capture must not start when capture_seconds == 0.0")
+
+            code, report = run_probe(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                dev_root=str(dev_root),
+                usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                proc_root=str(proc_root),
+                sys_root=str(sys_root),
+                diag_path=str(dev_root / "diag"),
+                qmux_paths=(),
+                lock_path=lock_path,
+                reader_factory=_unexpected_reader_factory,
+            )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(report["state"], "USB_SERIAL_READY")
+            self.assertEqual(report["synthetic_rows"], 0)
+            self.assertEqual(reader_factory_calls, 0)
+            status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], "USB_SERIAL_READY")
+            self.assertEqual(status["device"], str(tty_dev))
+            written_report = json.loads((out_dir / "latest_probe.json").read_text(encoding="utf-8"))
+            self.assertEqual(written_report["state"], "USB_SERIAL_READY")
+
+            # Verify gnss_probe.lock was released cleanly
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            release_exclusive_lock(fd)
+
+    def test_unbounded_capture_seconds_negative_and_none_run_until_signal(self) -> None:
+        for capture_seconds in (-1.0, None):
+            with self.subTest(capture_seconds=capture_seconds):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    dev_root = root / "dev"
+                    proc_root = root / "proc"
+                    sys_root = root / "sys"
+                    out_dir = root / "out"
+                    lock_path = out_dir / "gnss_probe.lock"
+                    for d in (dev_root, proc_root, sys_root):
+                        d.mkdir(parents=True, exist_ok=True)
+                    tty_dev = dev_root / "ttyACM0"
+                    tty_dev.write_bytes(b"")
+
+                    read_calls = 0
+                    created_readers: List[Any] = []
+
+                    class _SignalStoppingReader:
+                        def __init__(self) -> None:
+                            self.closed = False
+
+                        def open(self) -> None:
+                            self.closed = False
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            nonlocal read_calls
+                            read_calls += 1
+                            if read_calls >= 3:
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            return b""
+
+                        def close(self) -> None:
+                            self.closed = True
+
+                    def _factory(_dev: str, _baud: int) -> _SignalStoppingReader:
+                        r = _SignalStoppingReader()
+                        created_readers.append(r)
+                        return r
+
+                    code, report = run_probe(
+                        out_dir=out_dir,
+                        env={ENV_OPT_IN: "1"},
+                        dev_root=str(dev_root),
+                        usb_bus_root=str(root / "dev" / "bus" / "usb"),
+                        proc_root=str(proc_root),
+                        sys_root=str(sys_root),
+                        diag_path=str(dev_root / "diag"),
+                        qmux_paths=(),
+                        lock_path=lock_path,
+                        capture_seconds=capture_seconds,
+                        reader_factory=_factory,
+                    )
+
+                    self.assertEqual(code, 0)
+                    self.assertEqual(read_calls, 3)
+                    self.assertEqual(len(created_readers), 1)
+                    self.assertTrue(created_readers[0].closed)
+                    self.assertEqual(report["state"], STATE_STANDBY_NO_FIX)
+
+                    # Lock must be released after signal-driven exit
+                    fd = acquire_exclusive_lock(lock_path)
+                    self.assertIsNotNone(fd)
+                    release_exclusive_lock(fd)
+
 
 class TestReadOnlyModemAudit(unittest.TestCase):
     def test_detects_lte_watch_and_diag_fd_holder_skips_safely(self) -> None:
@@ -865,6 +980,162 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     os.close(fd)
                 except OSError:
                     pass
+
+    def test_zero_duration_capture_bounds_connected_reader_to_one_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            read_calls = 0
+            readers: List[Any] = []
+
+            class _CountingReader:
+                def __init__(self, chunk: bytes) -> None:
+                    self._chunk = chunk
+                    self.opened = False
+                    self.closed = False
+
+                def open(self) -> None:
+                    self.opened = True
+                    self.closed = False
+
+                def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                    nonlocal read_calls
+                    read_calls += 1
+                    return self._chunk
+
+                def close(self) -> None:
+                    self.closed = True
+
+            burst = self._nmea_fix_burst(1, start_sec=10)
+
+            def _factory(_dev: str, _baud: int) -> _CountingReader:
+                r = _CountingReader(burst)
+                readers.append(r)
+                return r
+
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                reader_factory=_factory,
+                sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("unexpected backoff sleep")),
+            )
+            snap = cap.run(duration_seconds=0.0)
+
+            self.assertEqual(read_calls, 1)
+            self.assertEqual(len(readers), 1)
+            self.assertTrue(readers[0].opened)
+            self.assertTrue(readers[0].closed)
+            self.assertEqual(cap.fix_count, 1)
+            self.assertEqual(cap.backoff_history, [])
+            self.assertEqual(snap["state"], STATE_LIVE_USB_NMEA)
+
+    def test_zero_duration_capture_error_paths_exit_without_backoff_or_fd_leak(self) -> None:
+        cases = [
+            ("open_permission_error", PermissionError("denied"), None, STATE_STANDBY_USB_PERM_DENIED),
+            ("open_os_error", OSError(errno.EBUSY, "busy"), None, STATE_STANDBY_NO_USB_SERIAL),
+            (
+                "read_disconnect_error",
+                None,
+                SerialDisconnectError(errno.EIO, "unplugged"),
+                STATE_STANDBY_NO_USB_SERIAL,
+            ),
+        ]
+        for label, open_err, read_err, expected_state in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    readers: List[Any] = []
+
+                    class _FailingReader:
+                        def __init__(self) -> None:
+                            self.closed = False
+
+                        def open(self) -> None:
+                            if open_err is not None:
+                                raise open_err
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            if read_err is not None:
+                                raise read_err
+                            return b""
+
+                        def close(self) -> None:
+                            self.closed = True
+
+                    def _factory(_dev: str, _baud: int) -> _FailingReader:
+                        r = _FailingReader()
+                        readers.append(r)
+                        return r
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=_factory,
+                        sleep_fn=lambda _s: (_ for _ in ()).throw(AssertionError("unexpected backoff sleep")),
+                    )
+                    snap = cap.run(duration_seconds=0.0)
+
+                    self.assertEqual(len(readers), 1)
+                    self.assertTrue(readers[0].closed)
+                    self.assertEqual(cap.backoff_history, [])
+                    self.assertEqual(snap["state"], expected_state)
+
+    def test_capture_unbounded_for_none_and_negative_duration_until_request_stop(self) -> None:
+        for duration in (None, -1.0):
+            with self.subTest(duration=duration):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    read_calls = 0
+                    reached_multiple_reads = threading.Event()
+                    readers: List[Any] = []
+
+                    class _LoopingReader:
+                        def __init__(self) -> None:
+                            self.closed = False
+
+                        def open(self) -> None:
+                            self.closed = False
+
+                        def read_chunk(self, timeout: float = 0.1, max_bytes: int = 4096) -> bytes:
+                            nonlocal read_calls
+                            read_calls += 1
+                            if read_calls >= 3:
+                                reached_multiple_reads.set()
+                            return b""
+
+                        def close(self) -> None:
+                            self.closed = True
+
+                    def _factory(_dev: str, _baud: int) -> _LoopingReader:
+                        r = _LoopingReader()
+                        readers.append(r)
+                        return r
+
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                        reader_factory=_factory,
+                        sleep_fn=lambda _s: None,
+                    )
+
+                    result: Dict[str, Any] = {}
+
+                    def _runner() -> None:
+                        result["snap"] = cap.run(duration_seconds=duration, install_signals=False)
+
+                    worker = threading.Thread(target=_runner, daemon=True)
+                    worker.start()
+                    self.assertTrue(
+                        reached_multiple_reads.wait(timeout=2.0),
+                        "expected unbounded capture to perform multiple read_chunk calls",
+                    )
+                    self.assertTrue(worker.is_alive())
+                    cap.request_stop()
+                    worker.join(timeout=2.0)
+                    self.assertFalse(worker.is_alive())
+                    self.assertGreaterEqual(read_calls, 3)
+                    self.assertEqual(len(readers), 1)
+                    self.assertTrue(readers[0].closed)
+                    self.assertEqual(result["snap"]["state"], STATE_STANDBY_NO_FIX)
 
 
 if __name__ == "__main__":
