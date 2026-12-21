@@ -87,6 +87,7 @@ CORE_DAEMON_REL = (
     "usb_pull.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
 )
 
@@ -94,6 +95,7 @@ SHED_DAEMON_REL = (
     "lte_decode.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
     "lab/wifi_motion_lab.py",
 )
