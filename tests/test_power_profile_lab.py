@@ -17,7 +17,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.power_profile import (
+    DEFAULT_BATTERY_GUARD_LOCK_NAME,
+    DEFAULT_BATTERY_GUARD_LOCK_PATH,
+    DEFAULT_OUT_DIR,
+    DEFAULT_PROFILES_LOCK_NAME,
+    DEFAULT_PROFILES_LOCK_PATH,
     ENV_OPT_IN,
+    PACKAGE_DIR,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_CONTROLS,
     STANDBY_NO_WRITABLE_PMIC,
@@ -32,6 +38,7 @@ from deck.lab.power_profile import (
     VERIFY_UNVERIFIED,
     VERIFY_WRITABLE,
 )
+from deck.lab.runtime import ENV_RUNTIME_ROOT, is_lock_held
 from deck.lab.power_profile.battery_guard import (
     BatteryGuard,
     evaluate_hysteresis,
@@ -730,6 +737,321 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+
+class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
+    def test_defaults_resolve_under_lab_runtime_dir_and_split_locks(self) -> None:
+        self.assertEqual(DEFAULT_PROFILES_LOCK_NAME, "profiles.lock")
+        self.assertEqual(DEFAULT_BATTERY_GUARD_LOCK_NAME, "battery_guard.lock")
+        self.assertNotEqual(DEFAULT_PROFILES_LOCK_NAME, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+        self.assertNotEqual(DEFAULT_PROFILES_LOCK_PATH, DEFAULT_BATTERY_GUARD_LOCK_PATH)
+
+        # When runtime root env is unset, defaults live under /data/local/lab/power_profile
+        # rather than inside the source tree.
+        if not os.environ.get(ENV_RUNTIME_ROOT):
+            self.assertEqual(DEFAULT_OUT_DIR, "/data/local/lab/power_profile")
+            self.assertEqual(
+                DEFAULT_PROFILES_LOCK_PATH,
+                "/data/local/lab/power_profile/profiles.lock",
+            )
+            self.assertEqual(
+                DEFAULT_BATTERY_GUARD_LOCK_PATH,
+                "/data/local/lab/power_profile/battery_guard.lock",
+            )
+            self.assertFalse(DEFAULT_OUT_DIR.startswith(str(PACKAGE_DIR)))
+
+        # Unset env dict resolves to /data/local/lab/power_profile
+        session_default = PowerProfileSession(
+            profile="balanced",
+            deadman_seconds=5.0,
+            env={ENV_OPT_IN: "1"},
+            install_signals=False,
+        )
+        guard_default = BatteryGuard(
+            env={ENV_OPT_IN: "1"},
+            install_signals=False,
+        )
+        self.assertEqual(session_default.out_dir, "/data/local/lab/power_profile")
+        self.assertEqual(
+            session_default.lock_path, "/data/local/lab/power_profile/profiles.lock"
+        )
+        self.assertEqual(guard_default.out_dir, "/data/local/lab/power_profile")
+        self.assertEqual(
+            guard_default.lock_path, "/data/local/lab/power_profile/battery_guard.lock"
+        )
+
+        # Setting ENV_RUNTIME_ROOT redirects default outputs and lockfiles
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_env = {ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: tmp}
+            expected_dir = os.path.join(tmp, "power_profile")
+            session_env = PowerProfileSession(
+                profile="balanced",
+                deadman_seconds=5.0,
+                env=custom_env,
+                install_signals=False,
+            )
+            guard_env = BatteryGuard(
+                env=custom_env,
+                install_signals=False,
+            )
+            self.assertEqual(session_env.out_dir, expected_dir)
+            self.assertEqual(
+                session_env.lock_path,
+                os.path.join(expected_dir, DEFAULT_PROFILES_LOCK_NAME),
+            )
+            self.assertEqual(
+                session_env.snapshot_path,
+                os.path.join(expected_dir, "baseline_snapshot.json"),
+            )
+            self.assertEqual(
+                session_env.log_path,
+                os.path.join(expected_dir, "profile_session.jsonl"),
+            )
+            self.assertEqual(guard_env.out_dir, expected_dir)
+            self.assertEqual(
+                guard_env.lock_path,
+                os.path.join(expected_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME),
+            )
+            self.assertEqual(
+                guard_env.log_path,
+                os.path.join(expected_dir, "battery_guard.jsonl"),
+            )
+
+    def test_profiles_and_battery_guard_run_concurrently_while_duplicates_contend(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            runtime_root = os.path.join(tmp, "runtime_root")
+            expected_out_dir = os.path.join(runtime_root, "power_profile")
+            profiles_lock = os.path.join(expected_out_dir, DEFAULT_PROFILES_LOCK_NAME)
+            guard_lock = os.path.join(
+                expected_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME
+            )
+            state_path = os.path.join(tmp, "guard.state")
+            cpu0_gov = sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor"
+            pmic_ctrl = sys_root / "class/power_supply/battery/charging_enabled"
+
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+            env[ENV_RUNTIME_ROOT] = runtime_root
+
+            prof_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "30",
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            guard_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--interval",
+                    "0.1",
+                    "--sys-root",
+                    str(sys_root),
+                    "--guard-state-path",
+                    state_path,
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                # Wait until both daemons have applied their controls and hold separate locks
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if (
+                        cpu0_gov.read_text(encoding="utf-8").strip() == "powersave"
+                        and pmic_ctrl.read_text(encoding="utf-8").strip() == "0"
+                        and is_lock_held(profiles_lock)
+                        and is_lock_held(guard_lock)
+                    ):
+                        break
+                    time.sleep(0.05)
+
+                self.assertTrue(
+                    os.path.isdir(expected_out_dir),
+                    "lab_runtime_dir should be created on demand",
+                )
+                self.assertTrue(is_lock_held(profiles_lock))
+                self.assertTrue(is_lock_held(guard_lock))
+                self.assertEqual(
+                    cpu0_gov.read_text(encoding="utf-8").strip(), "powersave"
+                )
+                self.assertEqual(pmic_ctrl.read_text(encoding="utf-8").strip(), "0")
+
+                # A second profiles.py instance must still contend on profiles.lock
+                dup_prof = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                        "--profile",
+                        "balanced",
+                        "--deadman-seconds",
+                        "5",
+                        "--sys-root",
+                        str(sys_root),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                self.assertEqual(dup_prof.returncode, 0)
+                dup_prof_payload = json.loads(dup_prof.stdout)
+                self.assertEqual(dup_prof_payload["status"], STATUS_STANDBY)
+                self.assertEqual(dup_prof_payload["reason"], STANDBY_LOCK_CONTENTION)
+
+                # A second battery_guard.py instance must still contend on battery_guard.lock
+                dup_guard = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                        "--once",
+                        "--sys-root",
+                        str(sys_root),
+                        "--guard-state-path",
+                        state_path,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                self.assertEqual(dup_guard.returncode, 0)
+                dup_guard_payload = json.loads(dup_guard.stdout)
+                self.assertEqual(dup_guard_payload["status"], STATUS_STANDBY)
+                self.assertEqual(dup_guard_payload["reason"], STANDBY_LOCK_CONTENTION)
+
+                # Terminate both cleanly and verify both succeeded without lock contention
+                prof_proc.send_signal(signal.SIGTERM)
+                guard_proc.send_signal(signal.SIGTERM)
+                prof_out, _ = prof_proc.communicate(timeout=5.0)
+                guard_out, _ = guard_proc.communicate(timeout=5.0)
+
+                self.assertEqual(prof_proc.returncode, 0)
+                self.assertEqual(guard_proc.returncode, 0)
+                prof_payload = json.loads(prof_out)
+                guard_payload = json.loads(guard_out)
+                self.assertEqual(prof_payload["status"], STATUS_OK)
+                self.assertEqual(guard_payload["status"], STATUS_OK)
+                self.assertEqual(
+                    prof_payload["snapshot_path"],
+                    os.path.join(expected_out_dir, "baseline_snapshot.json"),
+                )
+                self.assertEqual(
+                    prof_payload["log_path"],
+                    os.path.join(expected_out_dir, "profile_session.jsonl"),
+                )
+                self.assertTrue(
+                    os.path.isfile(
+                        os.path.join(expected_out_dir, "battery_guard.jsonl")
+                    )
+                )
+            finally:
+                for p in (prof_proc, guard_proc):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+
+    def test_cli_out_dir_and_lock_path_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys", capacity="82")
+            custom_out = os.path.join(tmp, "custom_out")
+            explicit_lock = os.path.join(tmp, "explicit.lock")
+            state_path = os.path.join(tmp, "guard.state")
+            env = dict(os.environ)
+            env[ENV_OPT_IN] = "1"
+
+            # profiles.py --out-dir places snapshot, log, and profiles.lock in custom_out
+            prof_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/profiles.py"),
+                    "--profile",
+                    "recon_low_heat",
+                    "--deadman-seconds",
+                    "5",
+                    "--duration-seconds",
+                    "0.05",
+                    "--interval",
+                    "0.05",
+                    "--sys-root",
+                    str(sys_root),
+                    "--out-dir",
+                    custom_out,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(prof_proc.returncode, 0)
+            prof_payload = json.loads(prof_proc.stdout)
+            self.assertEqual(prof_payload["status"], STATUS_OK)
+            self.assertTrue(
+                os.path.isfile(os.path.join(custom_out, DEFAULT_PROFILES_LOCK_NAME))
+            )
+            self.assertEqual(
+                prof_payload["snapshot_path"],
+                os.path.join(custom_out, "baseline_snapshot.json"),
+            )
+
+            # battery_guard.py --out-dir + explicit --lock-path honors explicit lock
+            guard_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/battery_guard.py"),
+                    "--once",
+                    "--sys-root",
+                    str(sys_root),
+                    "--out-dir",
+                    custom_out,
+                    "--lock-path",
+                    explicit_lock,
+                    "--guard-state-path",
+                    state_path,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(guard_proc.returncode, 0)
+            guard_payload = json.loads(guard_proc.stdout)
+            self.assertEqual(guard_payload["status"], STATUS_OK)
+            self.assertTrue(os.path.isfile(explicit_lock))
+            self.assertFalse(
+                os.path.exists(
+                    os.path.join(custom_out, DEFAULT_BATTERY_GUARD_LOCK_NAME)
+                )
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(custom_out, "battery_guard.jsonl"))
+            )
 
 
 if __name__ == "__main__":
