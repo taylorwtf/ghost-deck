@@ -51,6 +51,7 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     rtl = checks.get("rtl_test") or {}
     vbus = checks.get("otg_vbus") or {}
     perm = checks.get("dev_bus_usb_permissions") or {}
+    rss_budget = checks.get("rss_budget")
     elapsed = float(rtl.get("elapsed_sec") or 0.0)
     usb_reset = bool(vbus.get("usb_reset_detected"))
 
@@ -71,6 +72,10 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         failures.append(f"rtl_test elapsed {elapsed}s < required {MIN_PROBE_DURATION_SEC}s")
     if usb_reset or vbus.get("status") != "PASS":
         failures.append(f"OTG VBUS check status={vbus.get('status')} usb_reset={usb_reset}")
+    if isinstance(rss_budget, dict) and rss_budget.get("status") == "FAIL":
+        peak = rss_budget.get("peak_total_rss_mb")
+        budget = rss_budget.get("budget_mb", RSS_BUDGET_MB)
+        failures.append(f"RSS budget exceeded: peak={peak} MB / {budget} MB")
 
     if failures:
         return {

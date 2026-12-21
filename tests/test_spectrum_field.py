@@ -305,6 +305,15 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertNotIn("L:99:99999", by_key)
         self.assertNotIn("L:98:bad", by_key)
 
+    def test_field_bundle_missing_rfdb_returns_empty_bundle(self):
+        deck_server.RFDB = os.path.join(self.tmpdir, "missing_rf.db")
+        bundle = deck_server.field_bundle()
+        self.assertEqual(bundle["keys"], [])
+        self.assertEqual(bundle["evts"], [])
+        self.assertEqual(bundle["watch"], [])
+        self.assertEqual(bundle["mins"], 1440)
+        self.assertLess(bundle["t0"], bundle["t1"])
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""
@@ -381,11 +390,11 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
 
     def test_field_loop_dedup_and_visibility_guards(self):
         self.assertIn(
-            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}}",
+            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}}",
             self.field_js,
         )
         self.assertIn(
-            'function fieldLoop(){stopFieldLoop();if(VIEW!=="field"||!FIMG||document.hidden){FRAF=0;return;}',
+            'function fieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="field"||!FIMG||document.hidden){stopFieldLoop();return;}',
             self.field_js,
         )
         self.assertIn(
@@ -424,7 +433,14 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         )
         self.assertIn("#fieldWrap{flex:1 1 0;min-height:0;", css_block)
 
-        combined = self.tm_js + "\n" + self.field_js
+        prov_start = self.html.index("function _fpProvErr(")
+        prov_end = self.html.index("var HUD_CONS=", prov_start)
+        prov_js = self.html[prov_start:prov_end]
+        refresh_start = self.html.index("function refreshStaleEndpoints(")
+        refresh_end = self.html.index("function setView(", refresh_start)
+        refresh_js = self.html[refresh_start:refresh_end]
+
+        combined = self.tm_js + "\n" + self.field_js + "\n" + prov_js + "\n" + refresh_js
         # Disallow ES6+ constructs and ResizeObserver in edited blocks.
         es6_patterns = [
             (r"\blet\s+", "let declaration"),
@@ -442,6 +458,25 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
                 re.search(pattern, combined),
                 f"Non-ES5 construct ({label}) found in Spectrum Field / tmSet JS",
             )
+
+    def test_field_periodic_refresh_and_provenance_guards_static(self):
+        self.assertIn("Array.isArray(d.keys)", self.field_js)
+        self.assertIn("scheduleFieldRetry()", self.field_js)
+        self.assertIn("FLOAD_INFLIGHT", self.field_js)
+        self.assertIn(
+            'setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);',
+            self.field_js,
+        )
+        refresh_start = self.html.index("function refreshStaleEndpoints(")
+        refresh_end = self.html.index("function setView(", refresh_start)
+        refresh_js = self.html[refresh_start:refresh_end]
+        self.assertIn("loadField();", refresh_js)
+        prov_start = self.html.index("function _fpProvErr(")
+        prov_end = self.html.index("var HUD_CONS=", prov_start)
+        prov_js = self.html[prov_start:prov_end]
+        self.assertIn("!r.ok", prov_js)
+        self.assertIn('typeof d.fix_n!=="number"', prov_js)
+        self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
 
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
@@ -1034,6 +1069,224 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
                 page.wait_for_timeout(20)
             page.wait_for_timeout(300)
             self.assertEqual(page.evaluate("window._bfCalls"), 1)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_load_field_retry_recovery_without_lockout_and_clears_timer_on_leave(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        state = {"field_calls": 0, "fail_field": True}
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                state["field_calls"] += 1
+                if state["fail_field"]:
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body=json.dumps({"error": "internal server error"}),
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(field_payload),
+                    )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fstat').textContent.indexOf('FIELD ERR:') === 0"
+            )
+
+            failed_state = page.evaluate(
+                """() => ({
+                    fnext: FNEXT,
+                    fretry: FRETRY_T,
+                    inflight: FLOAD_INFLIGHT,
+                    fstat: document.getElementById('fstat').textContent
+                })"""
+            )
+            self.assertEqual(failed_state["fnext"], 0)
+            self.assertNotEqual(failed_state["fretry"], 0)
+            self.assertFalse(failed_state["inflight"])
+            self.assertIn("internal server error", failed_state["fstat"])
+            self.assertEqual(state["field_calls"], 1)
+
+            # Switching away from FIELD must clear the pending retry timer
+            left_state = page.evaluate("setView('hud'); ({fretry: FRETRY_T})")
+            self.assertEqual(left_state["fretry"], 0)
+
+            # Switching back to FIELD is NOT locked out for 60s and retries immediately
+            state["fail_field"] = False
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null && FNEXT > 0"
+            )
+            recovered = page.evaluate(
+                """() => ({
+                    fnext: FNEXT,
+                    fretry: FRETRY_T,
+                    fretryN: FRETRY_N,
+                    keysLen: F.keys.length,
+                    fstat: document.getElementById('fstat').textContent
+                })"""
+            )
+            self.assertGreater(recovered["fnext"], 0)
+            self.assertEqual(recovered["fretry"], 0)
+            self.assertEqual(recovered["fretryN"], 0)
+            self.assertEqual(recovered["keysLen"], len(field_payload["keys"]))
+            self.assertIn("EMITTERS", recovered["fstat"])
+            self.assertGreaterEqual(state["field_calls"], 2)
+
+            # Verify document.hidden clears a pending retry timer
+            state["fail_field"] = True
+            page.evaluate(
+                """() => {
+                    window._hiddenFlag = false;
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() { return window._hiddenFlag; }
+                    });
+                    FNEXT = 0;
+                    loadField();
+                }"""
+            )
+            page.wait_for_function("FRETRY_T !== 0")
+            after_hide = page.evaluate(
+                """() => {
+                    window._hiddenFlag = true;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {fretry: FRETRY_T};
+                }"""
+            )
+            self.assertEqual(after_hide["fretry"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_draw_fp_prov_http_401_and_500_guards(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        prov_mode = {"mode": "401"}
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                if prov_mode["mode"] == "401":
+                    route.fulfill(
+                        status=401,
+                        content_type="application/json",
+                        body=json.dumps({"error": "unauthorized"}),
+                    )
+                elif prov_mode["mode"] == "500":
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body=json.dumps({"error": "internal server error"}),
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(prov_payload),
+                    )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "document.getElementById('fpProvMeta').textContent.indexOf('401') >= 0"
+            )
+
+            # 1. Initial HTTP 401: never renders literal 'undefined', resets _LAST_FETCH.fpProv
+            s401 = page.evaluate(
+                """() => ({
+                    provText: document.getElementById('fpProv').textContent,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertNotIn("undefined", s401["provText"].lower())
+            self.assertIn("UNAVAILABLE", s401["provText"])
+            self.assertIn("401", s401["metaText"])
+            self.assertNotIn("NO GPS FIX EVER", s401["metaText"])
+            self.assertEqual(s401["lastFetch"], 0)
+
+            # 2. Recovery on HTTP 200 renders real provenance counts
+            prov_mode["mode"] = "200"
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProv').textContent.indexOf('NOFIX STREAK') >= 0"
+            )
+            s200 = page.evaluate(
+                """() => ({
+                    provHtml: document.getElementById('fpProv').innerHTML,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertIn("42", s200["provHtml"])
+            self.assertIn("NO GPS FIX EVER", s200["metaText"])
+            self.assertGreater(s200["lastFetch"], 0)
+
+            # 3. Subsequent HTTP 500 preserves previous #fpProv content and never writes 'undefined'
+            prov_mode["mode"] = "500"
+            page.evaluate("drawFPProv();")
+            page.wait_for_function(
+                "document.getElementById('fpProvMeta').textContent.indexOf('500') >= 0"
+            )
+            s500 = page.evaluate(
+                """() => ({
+                    provHtml: document.getElementById('fpProv').innerHTML,
+                    metaText: document.getElementById('fpProvMeta').textContent,
+                    lastFetch: _LAST_FETCH.fpProv
+                })"""
+            )
+            self.assertEqual(s500["provHtml"], s200["provHtml"])
+            self.assertNotIn("undefined", s500["provHtml"].lower())
+            self.assertIn("500", s500["metaText"])
+            self.assertNotIn("NO GPS FIX EVER", s500["metaText"])
+            self.assertEqual(s500["lastFetch"], 0)
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

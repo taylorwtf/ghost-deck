@@ -83,6 +83,57 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
         self.assertEqual(entries[0]["action"], "validate")
         self.assertEqual(entries[0]["status"], pkg.STATUS_OK)
 
+    def test_missing_qmi_observation_returns_structured_fail_and_logs(self) -> None:
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        missing_path = os.path.join(self.tmpdir, "nonexistent_qmi.json")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["parity", "--qmi-observation", missing_path], env=env)
+        self.assertEqual(rc, 1)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+        self.assertIn("not found", data["detail"].lower())
+
+        log_file = Path(self.runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        self.assertTrue(log_file.is_file())
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["action"], "parity")
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+
+    def test_malformed_qmi_observation_returns_structured_fail_in_parity_and_status(self) -> None:
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        bad_json = Path(self.tmpdir) / "malformed.json"
+        bad_json.write_text("{not valid json", encoding="utf-8")
+
+        res_parity = probe.execute_probe(
+            "parity",
+            env=env,
+            qmi_observation_path=str(bad_json),
+        )
+        self.assertEqual(res_parity["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_parity["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+
+        non_obj = Path(self.tmpdir) / "list.json"
+        non_obj.write_text("[1, 2, 3]", encoding="utf-8")
+        res_status = probe.execute_probe(
+            "status",
+            env=env,
+            qmi_observation_path=str(non_obj),
+        )
+        self.assertEqual(res_status["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_status["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+
+        log_file = Path(self.runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual([e["reason"] for e in entries], [
+            pkg.FAIL_QMI_OBSERVATION_INVALID,
+            pkg.FAIL_QMI_OBSERVATION_INVALID,
+        ])
+
 
 class TestOfflineDtsAndManifestValidation(unittest.TestCase):
     def setUp(self) -> None:
@@ -122,6 +173,133 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         res = artifacts.validate_panel_manifest(bad_manifest)
         self.assertFalse(res["valid"])
         self.assertTrue(any("ZERO-MOCK" in e for e in res["errors"]))
+
+    def _build_verified_manifest(self) -> dict:
+        data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        data["panel"]["verification_status"] = "VERIFIED"
+        data["extraction_provenance"] = {
+            "source_dtb_sha256": "a" * 64,
+            "extracted_at_utc": "2026-12-20T12:00:00Z",
+            "device_model": "Lenovo Tab 4 10 Plus (TB-X704V)",
+        }
+        data["timings"].update(
+            {
+                "hfront_porch": 80,
+                "hsync_len": 32,
+                "hback_porch": 48,
+                "vfront_porch": 10,
+                "vsync_len": 6,
+                "vback_porch": 14,
+                "clock_khz": 154000,
+                "verified": True,
+            }
+        )
+        data["init_sequence_placeholders"].update(
+            {
+                "on_commands": ["0x11", "0x29"],
+                "off_commands": ["0x28", "0x10"],
+                "verified": True,
+            }
+        )
+        data["unverified_hardware_assumptions"] = []
+        return data
+
+    def test_verified_panel_manifest_with_provenance_passes(self) -> None:
+        manifest_path = Path(self.tmpdir) / "verified_manifest.json"
+        manifest_path.write_text(
+            json.dumps(self._build_verified_manifest()), encoding="utf-8"
+        )
+        res = artifacts.validate_panel_manifest(manifest_path)
+        self.assertTrue(res["valid"], msg=f"Unexpected errors: {res['errors']}")
+
+    def test_verified_panel_manifest_without_provenance_fails(self) -> None:
+        data = self._build_verified_manifest()
+        del data["extraction_provenance"]
+        manifest_path = Path(self.tmpdir) / "verified_no_prov.json"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(manifest_path)
+        self.assertFalse(res["valid"])
+        self.assertTrue(any("extraction_provenance" in e for e in res["errors"]))
+
+    def test_verified_panel_manifest_rejects_bad_timings_and_empty_commands(self) -> None:
+        data = self._build_verified_manifest()
+        data["timings"]["clock_khz"] = 0
+        data["timings"]["hfront_porch"] = True
+        data["init_sequence_placeholders"]["on_commands"] = []
+        manifest_path = Path(self.tmpdir) / "verified_bad_values.json"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(manifest_path)
+        self.assertFalse(res["valid"])
+        joined = " ".join(res["errors"])
+        self.assertIn("clock_khz", joined)
+        self.assertIn("hfront_porch", joined)
+        self.assertIn("on_commands", joined)
+
+    def test_verified_status_rejected_when_section_unverified(self) -> None:
+        data = self._build_verified_manifest()
+        data["init_sequence_placeholders"]["verified"] = False
+        data["init_sequence_placeholders"]["on_commands"] = []
+        data["init_sequence_placeholders"]["off_commands"] = []
+        data["unverified_hardware_assumptions"] = ["assumption 1", "assumption 2"]
+        manifest_path = Path(self.tmpdir) / "partial_bad_status.json"
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(manifest_path)
+        self.assertFalse(res["valid"])
+        self.assertTrue(any("UNVERIFIED" in e for e in res["errors"]))
+
+    def test_dts_with_zero_unverified_and_two_verified_markers_passes(self) -> None:
+        graduated_dts = Path(self.tmpdir) / "graduated.dts"
+        graduated_dts.write_text(
+            """// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * VERIFIED: Adreno 506 a506_zap PIL firmware segments confirmed on device.
+ * VERIFIED: Goodix touchscreen, NT51021B panel, and WCN3680 bindings extracted from DTB.
+ */
+/dts-v1/;
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+
+/ {
+    model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+    compatible = "lenovo,tb-x704v", "qcom,msm8953";
+    a506_zap_ref = "a506_zap";
+    touch = "goodix";
+    panel = "nt51021b";
+    wifi = "wcn3680";
+};
+""",
+            encoding="utf-8",
+        )
+        res = artifacts.validate_dts_draft(graduated_dts)
+        self.assertTrue(res["valid"], msg=f"Unexpected DTS errors: {res['errors']}")
+        self.assertEqual(res["warnings"], [])
+        self.assertEqual(res["metrics"]["unverified_markers"], 0)
+        self.assertEqual(res["metrics"]["verified_markers"], 2)
+
+    def test_dts_with_fewer_than_two_verified_markers_fails(self) -> None:
+        insufficient_dts = Path(self.tmpdir) / "insufficient.dts"
+        insufficient_dts.write_text(
+            """// SPDX-License-Identifier: GPL-2.0-only
+/* VERIFIED: only one marker present */
+/dts-v1/;
+#include "msm8953.dtsi"
+#include "pm8953.dtsi"
+#include "pmi8950.dtsi"
+
+/ {
+    compatible = "lenovo,tb-x704v", "qcom,msm8953";
+    a506_zap_ref = "a506_zap";
+    touch = "goodix";
+    panel = "nt51021b";
+    wifi = "wcn3680";
+};
+""",
+            encoding="utf-8",
+        )
+        res = artifacts.validate_dts_draft(insufficient_dts)
+        self.assertFalse(res["valid"])
+        self.assertTrue(any("VERIFIED" in e for e in res["errors"]))
 
 
 class TestRamBootHarnessSafety(unittest.TestCase):

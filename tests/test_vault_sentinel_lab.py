@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -645,6 +647,142 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(counts, {"sched_switch": 2, "cpu_frequency": 1, "netif_rx": 0})
         self.assertTrue(collect_cpufreq_snapshot(self.sys_root)["available"])
         self.assertTrue(collect_devfreq_snapshot(self.sys_root)["available"])
+
+    def test_trace_pipe_fifo_nonblocking_read_and_eagain_empty_handling(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        # Put stale data in trace to prove trace_pipe is preferred and empty pipe
+        # does not fall back to trace.
+        (self.tracing / "trace").write_text(
+            "  stale-1 [000] d..1 1.000: sched_switch: prev=x next=y\n",
+            encoding="ascii",
+        )
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+        )
+
+        # Open FIFO with O_RDWR | O_NONBLOCK to simulate an active kernel writer
+        # without blocking in a single-threaded test.
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            # Empty pipe must return "" immediately without blocking or falling back
+            self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+
+            burst = (
+                "\n".join(
+                    f"  kworker/0:1-12 [000] d.h1 200.000{i:03d}: irq_handler_entry: irq=42 name=msm_smd"
+                    for i in range(10)
+                )
+                + "\n"
+            )
+            os.write(writer_fd, burst.encode("ascii"))
+
+            consumed = sentinel._read_and_clear_trace(self.tracing / "trace")
+            counts = parse_trace_event_counts(consumed, ("irq_handler_entry", "sched_switch"))
+            self.assertEqual(counts, {"irq_handler_entry": 10, "sched_switch": 0})
+
+            # Subsequent poll sees an empty pipe (kernel-style atomic consumption)
+            self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+        finally:
+            os.close(writer_fd)
+
+    def test_sentinel_run_consumes_trace_pipe_fifo_and_detects_anomaly(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        # Remove trace file to verify sentinel.run() works with trace_pipe alone
+        (self.tracing / "trace").unlink()
+
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=2,
+            z_threshold=2.0,
+            min_anomaly_rate_hz=10.0,
+        )
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        burst = (
+            "\n".join(
+                f"  kworker/0:1-12 [000] d.h1 300.000{i:03d}: irq_handler_entry: irq=42 name=msm_smd"
+                for i in range(40)
+            )
+            + "\n"
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer_fd, burst.encode("ascii"))
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                detector=detector,
+            )
+            report = sentinel.run(duration_seconds=0.12, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertGreaterEqual(report["anomalies_detected"], 1)
+        self.assertEqual(report["total_events_observed"], 40)
+
+    def test_nonblocking_fd_handles_eagain_and_bounds_read_size(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            max_trace_read_bytes=1024,
+        )
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(r_fd, False)
+            # Empty POSIX pipe returns b"" without blocking
+            self.assertEqual(sentinel._read_nonblocking_fd(r_fd), b"")
+
+            # Explicit EAGAIN from os.read even if select reports readable
+            with mock.patch("select.select", return_value=([r_fd], [], [])), mock.patch(
+                "os.read",
+                side_effect=BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ):
+                self.assertEqual(sentinel._read_nonblocking_fd(r_fd), b"")
+
+            # Bounded read respects max_trace_read_bytes
+            os.write(w_fd, b"A" * 2500)
+            chunk = sentinel._read_nonblocking_fd(r_fd)
+            self.assertEqual(len(chunk), 1024)
+            self.assertEqual(chunk, b"A" * 1024)
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_trace_fallback_preserves_file_unless_fixture_truncate_enabled(self) -> None:
+        trace_file = self.tracing / "trace"
+        payload = "  kworker-1 [000] d..1 1.001: sched_switch: prev=a next=b\n"
+        trace_file.write_text(payload, encoding="ascii")
+
+        # Default fallback reads trace without truncating
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), payload)
+        self.assertEqual(trace_file.read_text(encoding="ascii"), payload)
+
+        # Explicit fixture mode truncates fallback trace file
+        fixture_sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            truncate_trace_fallback=True,
+        )
+        self.assertEqual(fixture_sentinel._read_and_clear_trace(trace_file), payload)
+        self.assertEqual(trace_file.read_text(encoding="ascii"), "")
 
 
 class TestGraduationGates(unittest.TestCase):

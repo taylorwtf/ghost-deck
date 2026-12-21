@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import inspect
 import json
 import os
 import shutil
@@ -94,7 +95,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         snapshot_deck_server,
     )
     from deck.lab.net_mesh_probe.teardown import TeardownManager, TeardownPlan
-    from deck.lab.net_mesh_probe.wireguard import run_wireguard_stage2
+    from deck.lab.net_mesh_probe.wireguard import default_peer_netns_name, run_wireguard_stage2
 else:
     from . import (
         DEFAULT_DURATION_S,
@@ -146,7 +147,7 @@ else:
         snapshot_deck_server,
     )
     from .teardown import TeardownManager, TeardownPlan
-    from .wireguard import run_wireguard_stage2
+    from .wireguard import default_peer_netns_name, run_wireguard_stage2
 
 
 def _utc_iso() -> str:
@@ -187,7 +188,7 @@ class ProbeConfig:
     peer_public_key: Optional[str] = None
     htb_iface: Optional[str] = None
     allow_rndis_qdisc: bool = False
-    control_url: str = f"http://{EXPECTED_DECK_HOST}:{EXPECTED_DECK_PORT}/api/meta"
+    control_url: Optional[str] = None
     bulk_url: Optional[str] = None
     benchmark_samples: int = 10
     tun_path: str = DEFAULT_TUN_PATH
@@ -216,6 +217,33 @@ class ProbeConfig:
             "key_dir": self.key_dir
             or str(lab_runtime_path(MODULE_NAME, "keys", env=env)),
         }
+
+
+def resolve_control_url(config: ProbeConfig) -> str:
+    """Resolve effective Stage 2B control-plane URL for the target interface.
+
+    When ``config.control_url`` is omitted and HTB targets the WireGuard
+    interface, default to the peer tunnel IP (e.g. ``10.99.77.2:8400``) so
+    control traffic traverses ``wg-lab0`` rather than bypassing it via ``lo``.
+    """
+    if config.control_url:
+        return config.control_url
+    htb_target = config.htb_iface or config.wg_iface
+    if htb_target == config.wg_iface:
+        peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+        return f"http://{peer_ip}:{config.deck_port}/api/meta"
+    return f"http://{config.deck_host}:{config.deck_port}/api/meta"
+
+
+def _runner_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
 
 
 def _write_json_atomic(path: str, payload: Dict[str, Any]) -> None:
@@ -379,8 +407,12 @@ def run_probe(
         # Build pre-armed teardown plan so even crash/SIGKILL cleans up everything.
         loopback_mode = not (config.peer_endpoint and config.peer_public_key)
         planned_ifaces: List[str] = [config.wg_iface]
+        planned_netns: List[str] = []
+        planned_peer_netns: Optional[str] = None
         planned_files: List[str] = [os.path.join(paths["key_dir"], f"{config.wg_iface}.key")]
         if loopback_mode:
+            planned_peer_netns = default_peer_netns_name()
+            planned_netns.append(planned_peer_netns)
             planned_ifaces.append(config.wg_peer_iface)
             planned_files.append(os.path.join(paths["key_dir"], f"{config.wg_peer_iface}.key"))
 
@@ -390,6 +422,7 @@ def run_probe(
         )
         teardown_plan = TeardownPlan(
             wg_interfaces=planned_ifaces,
+            wg_netns=planned_netns,
             htb_interface=htb_target if htb_allowed else None,
             htb_restore_kind=None,
             ephemeral_files=planned_files,
@@ -422,27 +455,43 @@ def run_probe(
                 peer_port=config.wg_peer_port,
                 peer_endpoint=config.peer_endpoint,
                 peer_public_key=config.peer_public_key,
+                peer_netns=planned_peer_netns,
                 key_dir=paths["key_dir"],
                 handshake_timeout_s=min(8.0, float(config.duration_s)),
                 which_fn=which_fn,
                 run_cmd=run_cmd,
                 registered_interfaces=teardown_plan.wg_interfaces,
+                registered_netns=teardown_plan.wg_netns,
                 registered_files=teardown_plan.ephemeral_files,
             )
+            teardown_mgr.sync_plan()
 
             # Stage 2B: HTB QoS verification.
-            htb_result = htb_runner(
-                target_iface=htb_target,
-                allow_rndis_qdisc=config.allow_rndis_qdisc,
-                control_url=config.control_url,
-                bulk_url=config.bulk_url,
-                samples=config.benchmark_samples,
-                which_fn=which_fn,
-                run_cmd=run_cmd,
-                phase_runner=htb_phase_runner,
-            )
+            effective_control_url = resolve_control_url(config)
+
+            def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
+                teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
+                teardown_mgr.sync_plan()
+
+            htb_kwargs: Dict[str, Any] = {
+                "target_iface": htb_target,
+                "allow_rndis_qdisc": config.allow_rndis_qdisc,
+                "control_url": effective_control_url,
+                "bulk_url": config.bulk_url,
+                "samples": config.benchmark_samples,
+                "which_fn": which_fn,
+                "run_cmd": run_cmd,
+                "phase_runner": htb_phase_runner,
+            }
+            if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
+                htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
+
+            htb_result = htb_runner(**htb_kwargs)
             if isinstance(htb_result, dict) and isinstance(htb_result.get("pre_qdisc"), dict):
-                teardown_plan.htb_restore_kind = htb_result["pre_qdisc"].get("root_kind")
+                root_kind = htb_result["pre_qdisc"].get("root_kind")
+                if root_kind != teardown_plan.htb_restore_kind:
+                    teardown_plan.htb_restore_kind = root_kind
+                    teardown_mgr.sync_plan()
         finally:
             teardown_res = teardown_mgr.teardown()
 
@@ -571,13 +620,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--control-url",
-        default=f"http://{EXPECTED_DECK_HOST}:{EXPECTED_DECK_PORT}/api/meta",
-        help="Local control-plane URL for RTT benchmarking.",
+        default=None,
+        help=(
+            "Control-plane URL for RTT benchmarking. Defaults to the peer tunnel IP "
+            "(http://<wg-peer-ip>:8400/api/meta) when targeting --wg-iface so traffic "
+            "traverses the target interface instead of lo."
+        ),
     )
     parser.add_argument(
         "--bulk-url",
         default=None,
-        help="Optional local bulk download URL (e.g. http://127.0.0.1:8400/api/export/wifi).",
+        help=(
+            "Optional bulk download URL routed over the target interface "
+            "(e.g. http://10.99.77.2:8401/bulk; use a separate port from :8400 so "
+            "bulk replies stay in class 1:20)."
+        ),
     )
     parser.add_argument(
         "--samples",
@@ -615,7 +672,7 @@ def main(
         peer_public_key=args.peer_public_key,
         htb_iface=args.htb_iface,
         allow_rndis_qdisc=bool(args.allow_rndis_qdisc),
-        control_url=str(args.control_url),
+        control_url=args.control_url,
         bulk_url=args.bulk_url,
         benchmark_samples=max(1, int(args.samples)),
         lockfile=args.lockfile,
