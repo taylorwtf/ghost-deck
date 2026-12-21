@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, fcntl, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1436,6 +1436,15 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+GUARD_STARTUP_WAIT_S = 0.25
+GUARD_LOCK_GRACE_S = 2.0
+GUARD_STOP_REAP_WAIT_S = 2.0
+GUARD_STARTUP_LOG_MAX_BYTES = 16384
+_GUARD_PROC = None
+_GUARD_PROC_STARTED_AT = 0.0
+_RETIRED_GUARD_PROCS = []
+
+
 def _parse_guard_pid(raw):
     if not raw:
         return None
@@ -1446,24 +1455,149 @@ def _parse_guard_pid(raw):
     return pid if pid > 0 else None
 
 
+def _reap_guard_procs():
+    global _GUARD_PROC, _GUARD_PROC_STARTED_AT
+    if _GUARD_PROC is not None:
+        try:
+            if _GUARD_PROC.poll() is not None:
+                _GUARD_PROC = None
+                _GUARD_PROC_STARTED_AT = 0.0
+        except Exception:
+            _GUARD_PROC = None
+            _GUARD_PROC_STARTED_AT = 0.0
+    if _RETIRED_GUARD_PROCS:
+        still_running = []
+        for proc in _RETIRED_GUARD_PROCS:
+            try:
+                if proc.poll() is None:
+                    still_running.append(proc)
+            except Exception:
+                pass
+        _RETIRED_GUARD_PROCS[:] = still_running
+
+
+def _is_within_guard_startup_grace(pid):
+    if _GUARD_PROC is None or _GUARD_PROC.pid != pid:
+        return False
+    return (time.monotonic() - _GUARD_PROC_STARTED_AT) < GUARD_LOCK_GRACE_S
+
+
+def _is_guard_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    if not args:
+        return False
+    norm_guard = os.path.normpath(GUARD_SCRIPT)
+    real_guard = os.path.realpath(GUARD_SCRIPT)
+    for arg in args:
+        if os.path.basename(arg) != "battery_guard.py":
+            continue
+        if os.path.normpath(arg) == norm_guard or os.path.realpath(arg) == real_guard:
+            return True
+    return False
+
+
+def _resolve_guard_lock_path():
+    args = tuple(GUARD_EXTRA_ARGS or ())
+    lock_path = None
+    out_dir = None
+    idx = 0
+    while idx < len(args):
+        tok = str(args[idx])
+        if tok == "--lock-path" and idx + 1 < len(args):
+            lock_path = str(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--lock-path="):
+            lock_path = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        if tok == "--out-dir" and idx + 1 < len(args):
+            out_dir = str(args[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--out-dir="):
+            out_dir = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        idx += 1
+    if lock_path:
+        return lock_path
+    if out_dir:
+        return os.path.join(out_dir, "battery_guard.lock")
+    try:
+        from deck.lab.power_profile import DEFAULT_BATTERY_GUARD_LOCK_NAME, MODULE_NAME, lab_runtime_dir
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile import DEFAULT_BATTERY_GUARD_LOCK_NAME, MODULE_NAME, lab_runtime_dir
+    return os.path.join(str(lab_runtime_dir(MODULE_NAME)), DEFAULT_BATTERY_GUARD_LOCK_NAME)
+
+
+def _probe_guard_lock(lock_path):
+    if not lock_path or not os.path.exists(lock_path):
+        return "missing", None
+    if os.path.islink(lock_path):
+        return "unavailable", None
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError:
+        return "unavailable", None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                owner_pid = None
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    owner_pid = _parse_guard_pid(os.read(fd, 64).decode("ascii", errors="replace"))
+                except OSError:
+                    owner_pid = None
+                return "held", owner_pid
+            return "unavailable", None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return "unlocked", None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _is_guard_pid_alive(pid):
     if not isinstance(pid, int) or pid <= 0:
         return False
-    # Non-blocking reap in case the guard was spawned by this process and already exited
-    try:
-        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-        if waited_pid == pid:
-            return False
-    except ChildProcessError:
-        pass
-    except OSError:
-        pass
+    _reap_guard_procs()
+    # Non-blocking reap in case an untracked guard was spawned by this process and already exited
+    if _GUARD_PROC is None or _GUARD_PROC.pid != pid:
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return False
+        except ChildProcessError:
+            pass
+        except OSError:
+            pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
     # Check /proc/<pid>/stat to avoid treating a zombie process as live
@@ -1473,11 +1607,72 @@ def _is_guard_pid_alive(pid):
         rparen = stat_txt.rfind(")")
         if rparen != -1:
             fields = stat_txt[rparen + 1:].split()
-            if fields and fields[0] == "Z":
+            if fields and fields[0] in ("Z", "X"):
                 return False
     except OSError:
-        pass
+        return False
+    if not _is_guard_cmdline(pid):
+        return False
+    lock_state, lock_owner = _probe_guard_lock(_resolve_guard_lock_path())
+    if lock_state == "held":
+        if lock_owner is not None and lock_owner != pid:
+            return False
+    elif lock_state == "unlocked":
+        if not _is_within_guard_startup_grace(pid):
+            return False
     return True
+
+
+def _read_guard_startup_diagnostic(log_path, exit_code):
+    raw_text = ""
+    if log_path:
+        try:
+            with open(log_path, "rb") as fh:
+                raw_text = fh.read(GUARD_STARTUP_LOG_MAX_BYTES).decode("utf-8", errors="replace").strip()
+        except OSError:
+            raw_text = ""
+    if raw_text:
+        try:
+            payload = json.loads(raw_text)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            status = payload.get("status")
+            reason = payload.get("reason") or status or f"exit_code_{exit_code}"
+            sysfs_info = payload.get("sysfs") if isinstance(payload.get("sysfs"), dict) else {}
+            sub_reason = sysfs_info.get("reason")
+            diagnostic = (
+                sysfs_info.get("diagnostic")
+                or payload.get("message")
+                or payload.get("error")
+            )
+            detail = f"{reason}: {sub_reason}" if sub_reason else str(reason)
+            err = f"guard exited immediately ({detail})"
+            out = {
+                "ok": False,
+                "err": err,
+                "exit_code": exit_code,
+                "reason": str(reason),
+            }
+            if status:
+                out["status"] = str(status)
+            if sub_reason:
+                out["sysfs_reason"] = str(sub_reason)
+            if diagnostic:
+                out["diagnostic"] = str(diagnostic)
+            return out
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        snippet = lines[-1][:200] if lines else raw_text[:200]
+        return {
+            "ok": False,
+            "err": f"guard exited immediately (code {exit_code}): {snippet}",
+            "exit_code": exit_code,
+        }
+    return {
+        "ok": False,
+        "err": f"guard exited immediately (code {exit_code})",
+        "exit_code": exit_code,
+    }
 
 
 def _import_write_guard_state():
@@ -1503,6 +1698,8 @@ def _read_battery_capacity():
 
 
 def _handle_guard_toggle(value):
+    global _GUARD_PROC, _GUARD_PROC_STARTED_AT
+    _reap_guard_procs()
     pidf = f"{SENT}/guard-daemon.pid"
     statef = f"{SENT}/guard.state"
     pid = _parse_guard_pid(rd(pidf))
@@ -1517,6 +1714,19 @@ def _handle_guard_toggle(value):
                 stopped_live = False
             except PermissionError as exc:
                 return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+            if stopped_live and _GUARD_PROC is not None and _GUARD_PROC.pid == pid:
+                proc = _GUARD_PROC
+                try:
+                    proc.wait(timeout=GUARD_STOP_REAP_WAIT_S)
+                    _GUARD_PROC = None
+                    _GUARD_PROC_STARTED_AT = 0.0
+                except subprocess.TimeoutExpired:
+                    _RETIRED_GUARD_PROCS.append(proc)
+                    _GUARD_PROC = None
+                    _GUARD_PROC_STARTED_AT = 0.0
+                except Exception:
+                    _GUARD_PROC = None
+                    _GUARD_PROC_STARTED_AT = 0.0
         try:
             _write_op_file_atomic(pidf, b"")
         except OSError as exc:
@@ -1540,24 +1750,71 @@ def _handle_guard_toggle(value):
         GUARD_SCRIPT,
         "--guard-state-path",
         statef,
+        "--pid-file",
+        pidf,
         *GUARD_EXTRA_ARGS,
     ]
+    startup_log = f"{SENT}/guard-startup.log"
+    startup_fd = None
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    try:
+        startup_fd = os.open(startup_log, open_flags, 0o600)
+    except OSError as exc:
+        LOGGER.warning("failed to open guard startup log %s: %s", startup_log, exc)
+        startup_log = None
+        startup_fd = None
+
+    started_at = time.monotonic()
     try:
         proc = subprocess.Popen(
             cmd,
             env=child_env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=startup_fd if startup_fd is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if startup_fd is not None else subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
         )
     except OSError as exc:
         return {"ok": False, "err": str(exc)}
+    finally:
+        if startup_fd is not None:
+            try:
+                os.close(startup_fd)
+            except OSError:
+                pass
+
     try:
         _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
     except OSError as exc:
         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+
+    deadline = time.monotonic() + GUARD_STARTUP_WAIT_S
+    exit_code = proc.poll()
+    while exit_code is None and time.monotonic() < deadline:
+        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+        exit_code = proc.poll()
+
+    if exit_code is not None:
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+        if _parse_guard_pid(rd(pidf)) in (None, proc.pid):
+            try:
+                _write_op_file_atomic(pidf, b"")
+            except OSError as exc:
+                LOGGER.warning("failed to clear %s after early guard exit: %s", pidf, exc)
+        diag = _read_guard_startup_diagnostic(startup_log, exit_code)
+        evt("CTRL", f"guard ON failed: {diag['err']}")
+        return diag
+
+    if _GUARD_PROC is not None and _GUARD_PROC is not proc:
+        _RETIRED_GUARD_PROCS.append(_GUARD_PROC)
+    _GUARD_PROC = proc
+    _GUARD_PROC_STARTED_AT = started_at
     evt("CTRL", f"guard ON (pid {proc.pid})")
     return {"ok": True, "pid": proc.pid}
 

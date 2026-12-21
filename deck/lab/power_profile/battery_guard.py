@@ -186,6 +186,7 @@ class BatteryGuard:
         lock_path: Optional[str] = None,
         guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
         log_path: Optional[str] = None,
+        pid_file: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
@@ -215,6 +216,7 @@ class BatteryGuard:
             if log_path is not None
             else os.path.join(resolved_out_dir, "battery_guard.jsonl")
         )
+        self.pid_file = pid_file
         self.env = env
         self.access_fn = access_fn
         self.write_fn = write_fn
@@ -258,6 +260,20 @@ class BatteryGuard:
             return "paused"
         return "charging"
 
+    def _clear_pid_file_if_owned(self) -> None:
+        if not self.pid_file:
+            return
+        raw = safe_read_text(self.pid_file)
+        if raw is None:
+            return
+        text = raw.strip()
+        if not text.isdigit() or int(text) != os.getpid():
+            return
+        try:
+            atomic_write_text(self.pid_file, "")
+        except OSError:
+            pass
+
     def run(
         self,
         *,
@@ -269,6 +285,7 @@ class BatteryGuard:
         """Run the battery guard loop (or single cycle when ``once=True``)."""
         now = utc_iso()
         if not is_opt_in_enabled(self.env):
+            self._clear_pid_file_if_owned()
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -281,6 +298,8 @@ class BatteryGuard:
             sys_root=self.sys_root, proc_root=self.proc_root
         )
         if not sysfs_status["available"]:
+            write_guard_state(self.guard_state_path, "standby", None)
+            self._clear_pid_file_if_owned()
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -293,6 +312,7 @@ class BatteryGuard:
         try:
             lock.acquire()
         except LockBusyError as exc:
+            # Another live guard owns the lock; leave guard.state and pid_file untouched.
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -301,6 +321,7 @@ class BatteryGuard:
                 "utc": now,
             }
         except OSError as exc:
+            self._clear_pid_file_if_owned()
             return {
                 "stage": "battery_guard",
                 "status": STATUS_STANDBY,
@@ -343,10 +364,13 @@ class BatteryGuard:
                 access_fn=self.access_fn,
             )
             if manifest.get("status") != STATUS_OK:
+                reason = manifest.get("reason", STANDBY_SYSFS_UNAVAILABLE)
+                if reason == STANDBY_SYSFS_UNAVAILABLE:
+                    write_guard_state(self.guard_state_path, "standby", None)
                 return {
                     "stage": "battery_guard",
                     "status": STATUS_STANDBY,
-                    "reason": manifest.get("reason", STANDBY_SYSFS_UNAVAILABLE),
+                    "reason": reason,
                     "utc": utc_iso(),
                 }
 
@@ -504,6 +528,7 @@ class BatteryGuard:
                 except Exception:
                     pass
             self._unregister_signals()
+            self._clear_pid_file_if_owned()
             lock.release()
 
 
@@ -574,6 +599,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"JSONL log path (default: {default_log_path}).",
     )
+    parser.add_argument(
+        "--pid-file",
+        default=None,
+        help="Optional PID file to clear on exit when it matches this process PID.",
+    )
     return parser
 
 
@@ -589,6 +619,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock_path=args.lock_path,
         guard_state_path=args.guard_state_path,
         log_path=args.log_path,
+        pid_file=args.pid_file,
     )
     result = guard.run(
         once=args.once,

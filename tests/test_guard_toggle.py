@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+import json
 import os
 import shutil
 import signal
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -72,8 +75,34 @@ class TestGuardToggle(unittest.TestCase):
         deck_server.evt = lambda kind, msg: self.events.append((kind, msg))
 
         self._spawned_pids = []
+        self._extra_procs = []
 
     def tearDown(self) -> None:
+        for proc in self._extra_procs:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+            except OSError:
+                pass
+        if deck_server._GUARD_PROC is not None:
+            proc = deck_server._GUARD_PROC
+            if isinstance(proc, subprocess.Popen) and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except OSError:
+                    pass
+        for proc in list(deck_server._RETIRED_GUARD_PROCS):
+            if isinstance(proc, subprocess.Popen) and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except OSError:
+                    pass
+        deck_server._GUARD_PROC = None
+        deck_server._GUARD_PROC_STARTED_AT = 0.0
+        deck_server._RETIRED_GUARD_PROCS.clear()
         for pid in self._spawned_pids:
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -89,6 +118,29 @@ class TestGuardToggle(unittest.TestCase):
         deck_server.GUARD_EXTRA_ARGS = self._orig_extra
         deck_server.evt = self._orig_evt
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _child_zombies(self) -> list[int]:
+        my_pid = os.getpid()
+        zombies = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return zombies
+        for name in entries:
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                    stat_txt = fh.read()
+                rparen = stat_txt.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_txt[rparen + 1:].split()
+                if len(fields) >= 2 and fields[0] == "Z" and int(fields[1]) == my_pid:
+                    zombies.append(int(name))
+            except (OSError, ValueError):
+                continue
+        return zombies
 
     def test_end_to_end_guard_toggle_on_duplicate_and_off(self) -> None:
         deck_server.GUARD_EXTRA_ARGS = (
@@ -167,6 +219,7 @@ class TestGuardToggle(unittest.TestCase):
     def test_guard_toggle_on_sets_opt_in_env_and_detached_flags(self) -> None:
         fake_proc = mock.MagicMock()
         fake_proc.pid = 424242
+        fake_proc.poll.return_value = None
 
         with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as popen_mock:
             res = deck_server.do_action(
@@ -181,11 +234,13 @@ class TestGuardToggle(unittest.TestCase):
         self.assertEqual(cmd[1], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", cmd)
         self.assertEqual(cmd[cmd.index("--guard-state-path") + 1], f"{self.sent_dir}/guard.state")
+        self.assertIn("--pid-file", cmd)
+        self.assertEqual(cmd[cmd.index("--pid-file") + 1], f"{self.sent_dir}/guard-daemon.pid")
         self.assertEqual(kwargs["env"]["DECK_LAB_POWER_PROFILE"], "1")
         self.assertTrue(kwargs["start_new_session"])
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertNotEqual(kwargs["stdout"], subprocess.PIPE)
+        self.assertNotEqual(kwargs["stderr"], subprocess.PIPE)
         self.assertEqual(
             (Path(self.sent_dir) / "guard-daemon.pid").read_text(encoding="utf-8").strip(),
             "424242",
@@ -244,6 +299,7 @@ class TestGuardToggle(unittest.TestCase):
 
         fake_proc = mock.MagicMock()
         fake_proc.pid = 515151
+        fake_proc.poll.return_value = None
         with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as popen_mock:
             res = deck_server.do_action(
                 {"action": "guard_toggle", "value": "on"}, auth_token=self.token
@@ -253,6 +309,251 @@ class TestGuardToggle(unittest.TestCase):
         self.assertEqual(res["pid"], 515151)
         popen_mock.assert_called_once()
         self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "515151")
+
+    def test_reused_pid_on_off_does_not_kill_unrelated_process_and_resets_state(self) -> None:
+        unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self._extra_procs.append(unrelated)
+
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        pid_file.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+        state_file.write_text("paused 85 1700000000\n", encoding="utf-8")
+
+        self.assertFalse(deck_server._is_guard_pid_alive(unrelated.pid))
+
+        res = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertTrue(res["ok"])
+        # Unrelated process must still be alive (never received SIGTERM)
+        self.assertIsNone(unrelated.poll())
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        parts = state_file.read_text(encoding="utf-8").strip().split()
+        self.assertEqual(parts[0], "off")
+        self.assertEqual(parts[1], "85")
+
+    def test_reused_pid_on_on_launches_real_guard_instead_of_already_running(self) -> None:
+        unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self._extra_procs.append(unrelated)
+
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        pid_file.write_text(f"{unrelated.pid}\n", encoding="utf-8")
+
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            os.path.join(self.tmpdir, "guard.lock"),
+            "--log-path",
+            os.path.join(self.tmpdir, "guard.jsonl"),
+        )
+
+        res = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res.get("already_running", False))
+        self.assertNotEqual(res["pid"], unrelated.pid)
+        self._spawned_pids.append(res["pid"])
+        self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), res["pid"])
+        self.assertIsNone(unrelated.poll())
+
+        res_off = deck_server.do_action(
+            {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+        )
+        self.assertTrue(res_off["ok"])
+        self.assertIsNone(unrelated.poll())
+
+    def test_immediate_standby_sysfs_partial_mount_only_surfaced_and_reaped(self) -> None:
+        bat_subpath = f"{self.sys_root}/class/power_supply/battery"
+        (self.proc_root / "mounts").write_text(
+            f"proc /proc proc rw,relatime 0 0\n"
+            f"sysfs {bat_subpath} sysfs rw,relatime 0 0\n",
+            encoding="utf-8",
+        )
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            os.path.join(self.tmpdir, "guard.lock"),
+            "--log-path",
+            os.path.join(self.tmpdir, "guard.jsonl"),
+        )
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+            gc.collect()
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("status"), "STANDBY")
+        self.assertEqual(res.get("reason"), "STANDBY_SYSFS_UNAVAILABLE")
+        self.assertEqual(res.get("sysfs_reason"), "sysfs_partial_mount_only")
+        self.assertEqual(res.get("exit_code"), 0)
+        self.assertIn("STANDBY_SYSFS_UNAVAILABLE", res.get("err", ""))
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertTrue(state_file.is_file())
+        self.assertEqual(state_file.read_text(encoding="utf-8").strip().split()[0], "standby")
+        self.assertEqual(self._child_zombies(), [])
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
+
+    def test_battery_guard_pid_file_cleanup_and_lock_contention_preservation(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        log_path = os.path.join(self.tmpdir, "guard.jsonl")
+        state_file = Path(self.sent_dir) / "guard.state"
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+
+        # 1. Start a live guard via guard_toggle ON
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            lock_path,
+            "--log-path",
+            log_path,
+        )
+        res_on = deck_server.do_action(
+            {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+        )
+        self.assertTrue(res_on["ok"])
+        live_pid = res_on["pid"]
+        self._spawned_pids.append(live_pid)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file() and state_file.read_text(encoding="utf-8").startswith("paused "):
+                break
+            time.sleep(0.05)
+        self.assertTrue(state_file.read_text(encoding="utf-8").startswith("paused "))
+        state_before = state_file.read_text(encoding="utf-8")
+
+        # 2. A second battery_guard.py with --pid-file hits STANDBY_LOCK_CONTENTION:
+        #    must exit 0 and leave guard.state and guard-daemon.pid untouched.
+        env = os.environ.copy()
+        env["DECK_LAB_POWER_PROFILE"] = "1"
+        contender = subprocess.run(
+            [
+                sys.executable,
+                deck_server.GUARD_SCRIPT,
+                "--once",
+                "--sys-root",
+                str(self.sys_root),
+                "--proc-root",
+                str(self.proc_root),
+                "--lock-path",
+                lock_path,
+                "--log-path",
+                log_path,
+                "--guard-state-path",
+                str(state_file),
+                "--pid-file",
+                str(pid_file),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        self.assertEqual(contender.returncode, 0)
+        payload = json.loads(contender.stdout)
+        self.assertEqual(payload["status"], "STANDBY")
+        self.assertEqual(payload["reason"], "STANDBY_LOCK_CONTENTION")
+        self.assertEqual(int(pid_file.read_text(encoding="utf-8").strip()), live_pid)
+        self.assertEqual(state_file.read_text(encoding="utf-8"), state_before)
+
+        # 3. Stop live guard via SIGTERM directly -> battery_guard.py clears its own pid_file on exit
+        os.kill(live_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not deck_server._is_guard_pid_alive(live_pid) and pid_file.read_text(encoding="utf-8") == "":
+                break
+            time.sleep(0.05)
+        self.assertFalse(deck_server._is_guard_pid_alive(live_pid))
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+
+    def test_full_lifecycle_emits_no_resource_warnings_or_zombies(self) -> None:
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            os.path.join(self.tmpdir, "guard.lock"),
+            "--log-path",
+            os.path.join(self.tmpdir, "guard.jsonl"),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            res_on = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+            self.assertTrue(res_on["ok"])
+            self._spawned_pids.append(res_on["pid"])
+
+            res_dup = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+            self.assertTrue(res_dup["ok"])
+            self.assertTrue(res_dup.get("already_running"))
+
+            res_off = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+            self.assertTrue(res_off["ok"])
+            gc.collect()
+
+        self.assertEqual(self._child_zombies(), [])
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
+
+    def test_is_guard_pid_alive_enforces_lock_holder_and_grace_window(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "guard.lock")
+        Path(lock_path).write_text("999999\n", encoding="utf-8")
+        deck_server.GUARD_EXTRA_ARGS = ("--lock-path", lock_path)
+
+        my_pid = os.getpid()
+        with mock.patch.object(deck_server, "_is_guard_cmdline", return_value=True):
+            # Unlocked lockfile outside grace window -> rejected
+            self.assertFalse(deck_server._is_guard_pid_alive(my_pid))
+
+            # Unlocked lockfile within grace window -> allowed
+            fake_proc = mock.Mock(pid=my_pid)
+            fake_proc.poll.return_value = None
+            deck_server._GUARD_PROC = fake_proc
+            deck_server._GUARD_PROC_STARTED_AT = time.monotonic()
+            self.assertTrue(deck_server._is_guard_pid_alive(my_pid))
+
+            # Held lockfile with mismatched owner PID -> rejected even within grace window
+            with mock.patch.object(
+                deck_server, "_probe_guard_lock", return_value=("held", my_pid + 1)
+            ):
+                self.assertFalse(deck_server._is_guard_pid_alive(my_pid))
+
+            # Held lockfile with matching owner PID -> accepted
+            with mock.patch.object(
+                deck_server, "_probe_guard_lock", return_value=("held", my_pid)
+            ):
+                self.assertTrue(deck_server._is_guard_pid_alive(my_pid))
 
 
 if __name__ == "__main__":

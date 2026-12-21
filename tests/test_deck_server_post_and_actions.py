@@ -36,6 +36,9 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.WEBHOOK_URL = ""
 
     def tearDown(self):
+        deck_server._GUARD_PROC = None
+        deck_server._GUARD_PROC_STARTED_AT = 0.0
+        deck_server._RETIRED_GUARD_PROCS.clear()
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.SENT = self._orig_sent
         deck_server.WEBHOOK_URL = self._orig_webhook
@@ -81,6 +84,7 @@ class TestDoActionHardening(unittest.TestCase):
 
     def test_guard_toggle_on_uses_detached_popen(self):
         fake_proc = mock.Mock(pid=5432)
+        fake_proc.poll.return_value = None
         with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
              mock.patch.object(deck_server.subprocess, "run") as mock_run:
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
@@ -91,11 +95,13 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", args[0])
         self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
+        self.assertIn("--pid-file", args[0])
+        self.assertIn(os.path.join(self.tmpdir, "guard-daemon.pid"), args[0])
         self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")
         self.assertTrue(kwargs.get("start_new_session"))
         self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
+        self.assertNotEqual(kwargs.get("stdout"), subprocess.PIPE)
+        self.assertNotEqual(kwargs.get("stderr"), subprocess.PIPE)
 
     def test_guard_toggle_off_kills_and_clears_pid_file(self):
         pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
