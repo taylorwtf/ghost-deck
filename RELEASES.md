@@ -1,3 +1,8 @@
+## 2026.12.20.2 (2026-12-20 22:03 MST)
+- #516 Merge remote-tracking branch 'origin/main' into stitch/fix-rtl-sdr-pipe-io-rss-usb-checks-
+- #509 Isolate fallback windows and fix hysteresis reasons in MotionDetector 
+- #505 Add isolated 3D rfmap room occupancy model and Gate 1-4 graduation harness 
+
 ## 2026.12.20.1 (2026-12-20 21:02 MST)
 - #503 Add isolated prima con_mode=4 radiotap capture probe 
 - #501 Redirect QCSuper logs, protect active capture files, and bind adb_bridge loopback 
