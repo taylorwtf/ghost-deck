@@ -206,7 +206,7 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amapIntent)")
         if wait_live:
             page.wait_for_function(
-                "() => window.amap.bridge && !window.amap.bridge.sim && Object.keys(window.amap.core.states).length >= 17"
+                "() => window.amap.bridge && window.amap.bridge.connected && Object.keys(window.amap.core.states).length >= 17"
             )
         return context, page
 
@@ -264,28 +264,28 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         self.mock_ha_store.reset_states(all_on=False)
         context, page = self._open_map_page(wait_live=True)
         try:
-            # Switch bridge into offline simulation mode and test room All on
-            page.evaluate("() => { window.amap.bridge.sim = true; }")
+            # Disconnected bridge must NOT fabricate lamp states when room All on is tapped
+            page.evaluate("() => { window.amap.bridge.connected = false; window.amap.bridge.lastError = 'Home Assistant offline (HTTP 502)'; }")
             page.evaluate('() => window.amap.core.openRoomSheet("kitchen")')
             page.locator('#sheet button[data-act="on"]').click()
 
             page.wait_for_function(
-                '() => document.querySelector("#toast").textContent.includes("Kitchen")'
+                '() => document.querySelector("#toast").textContent.includes("offline")'
             )
-            self.assertEqual(page.locator("#toast").text_content(), "Kitchen \u00b7 100% \u00b7 4 lamps")
+            self.assertIn("offline", page.locator("#toast").text_content().lower())
 
-            kitchen_states = page.evaluate(
+            kitchen_states_offline = page.evaluate(
                 """() => ["light.kitchen_ki1","light.kitchen_ki2","light.kitchen_ki3","light.kitchen_ki4"].map((id) => {
                     const s = window.amap.core.states[id];
-                    return { id, state: s.state, brightness: s.attributes.brightness, finite: Number.isFinite(s.attributes.brightness) };
+                    return { id, state: s.state, brightness: s.attributes.brightness };
                 })"""
             )
-            for st in kitchen_states:
-                self.assertEqual(st["state"], "on")
-                self.assertTrue(st["finite"], f"brightness not finite for {st}")
-                self.assertEqual(st["brightness"], 255)
+            for st in kitchen_states_offline:
+                self.assertEqual(st["state"], "off")
+                self.assertIsNone(st["brightness"])
 
-            # Direct turnOn edge cases: non-finite values default to 100 (255), >100 clamps to 100, <=0 turns off
+            # Reconnect and verify direct turnOn edge cases: non-finite values default to 100 (255), >100 clamps to 100, <=0 turns off
+            page.evaluate("() => { window.amap.bridge.connected = true; window.amap.bridge.lastError = null; }")
             results = page.evaluate(
                 """async () => {
                     const core = window.amap.core;

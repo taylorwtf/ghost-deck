@@ -58,6 +58,9 @@ class TestRfCollectorPruning(unittest.TestCase):
         cols = [(r[1], r[2]) for r in self.db.execute("PRAGMA table_info(rssi_hist)")]
         self.assertEqual(cols, [("key", "TEXT"), ("ts", "REAL"), ("v", "REAL")])
 
+    def test_prune_rssi_hist_removed(self):
+        self.assertFalse(hasattr(rf_collector, "prune_rssi_hist"))
+
     def test_seven_day_cutoff_accuracy(self):
         now = 1_750_000_000.0
         cutoff = now - rf_collector.RETENTION_S
@@ -71,8 +74,8 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", rows)
         self.db.commit()
 
-        deleted = rf_collector.prune_rssi_hist(self.db, now)
-        self.assertEqual(deleted, 2)
+        ok = rf_collector.prune_db(self.db, now)
+        self.assertTrue(ok)
 
         remaining = [r[0] for r in self.db.execute("SELECT key FROM rssi_hist ORDER BY ts")]
         self.assertEqual(remaining, ["w:exact", "w:recent", "w:now"])
@@ -85,8 +88,8 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.executemany("INSERT INTO rssi_hist VALUES(?,?,?)", rows)
         self.db.commit()
 
-        deleted = rf_collector.prune_rssi_hist(self.db, rf_collector.RETENTION_S - 1)
-        self.assertEqual(deleted, 0)
+        ok = rf_collector.prune_db(self.db, rf_collector.MIN_SYNCED_EPOCH_S - 1)
+        self.assertTrue(ok)
         count = self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
         self.assertEqual(count, 2)
 
@@ -101,18 +104,19 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.commit()
 
         # First call capped at 3 batches * 5 rows = 15 rows deleted
-        deleted_1 = rf_collector.prune_rssi_hist(self.db, now, batch_size=5, max_batches=3)
-        self.assertEqual(deleted_1, 15)
+        ok_1 = rf_collector.prune_db(self.db, now, batch_size=5, max_batches=3)
+        self.assertTrue(ok_1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 14)
 
         # Second call clears the remaining 10 expired rows
-        deleted_2 = rf_collector.prune_rssi_hist(self.db, now, batch_size=5, max_batches=3)
-        self.assertEqual(deleted_2, 10)
+        ok_2 = rf_collector.prune_db(self.db, now, batch_size=5, max_batches=3)
+        self.assertTrue(ok_2)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 4)
 
         # Third call is a no-op
-        deleted_3 = rf_collector.prune_rssi_hist(self.db, now, batch_size=5, max_batches=3)
-        self.assertEqual(deleted_3, 0)
+        ok_3 = rf_collector.prune_db(self.db, now, batch_size=5, max_batches=3)
+        self.assertTrue(ok_3)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 4)
 
     def test_wal_checkpoint_operational_error_is_caught(self):
         now = 1_750_000_000.0
@@ -133,9 +137,12 @@ class TestRfCollectorPruning(unittest.TestCase):
             def commit(self):
                 return self._inner.commit()
 
+            def rollback(self):
+                return self._inner.rollback()
+
         wrapped = _BusyCheckpointDB(self.db)
-        deleted = rf_collector.prune_rssi_hist(wrapped, now)
-        self.assertEqual(deleted, 1)
+        ok = rf_collector.prune_db(wrapped, now)
+        self.assertTrue(ok)
         self.assertTrue(wrapped.checkpoint_called)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 0)
 

@@ -20,6 +20,7 @@ READF_ALLOWED_FILENAMES = (
     "decoded_cells.json",
     "decode_state.json",
     "watchdog_state.json",
+    "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -138,6 +139,7 @@ _AUTH_LOCK = threading.Lock()
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
+OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -243,6 +245,39 @@ def _upsert_op_roster(adir, entry):
         _write_op_roster(adir, roster)
 
 
+def _write_op_key(key_file, api_key):
+    parent = os.path.dirname(key_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent or ".",
+        f".xai.key.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+    )
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            kf = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with kf:
+            kf.write(api_key + "\n")
+            kf.flush()
+            os.fsync(kf.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, key_file)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_op_file_atomic(fp, raw_bytes):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
@@ -260,6 +295,10 @@ def _write_op_file_atomic(fp, raw_bytes):
         except OSError:
             pass
         raise
+
+
+def _write_op_image(adir, fn, raw):
+    _write_op_file_atomic(os.path.join(adir, fn), raw)
 
 
 def is_loopback_host(host):
@@ -479,6 +518,7 @@ _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
+MAX_POST_BYTES = 1_048_576
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -718,6 +758,7 @@ def actlog_recent():
 
 DAEMON_NAMES = {
     "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
+    "rf_watchdog": "rf_watchdog.py",
     "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
     "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
@@ -1314,36 +1355,78 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        try:
+            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+                with open(c, "w") as f:
+                    f.write(g)
+            evt("CTRL", f"governor -> {g}")
+            return {"ok": True, "gov": g}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
-        evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        try:
+            raw_val = p.get("value", 128)
+            if isinstance(raw_val, bool):
+                raise ValueError("invalid brightness value")
+            v = int(raw_val)
+            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+            v = max(10, min(mx, v))
+            with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+                f.write(str(v))
+            evt("CTRL", f"brightness -> {v}/{mx}")
+            return {"ok": True, "v": v}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        try:
+            pidf = f"{SENT}/guard-daemon.pid"
+            pid = rd(pidf)
+            if p.get("value") == "off" and pid:
+                subprocess.run(["kill", pid], timeout=5)
+                with open(pidf, "w") as f:
+                    f.write("")
+                with open(f"{SENT}/guard.state", "w") as f:
+                    f.write("off 0 now")
+                evt("CTRL", "guard OFF"); return {"ok": True}
+            subprocess.Popen(
+                ["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "guard ON"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        try:
+            subprocess.Popen(
+                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
-        evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        try:
+            try:
+                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+            except Exception:
+                pass
+            subprocess.Popen(
+                ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
@@ -1383,15 +1466,27 @@ def do_action(p, auth_token=None):
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                        rows = c.execute("select * from %s" % t).fetchall()
+                        cur = c.execute("select * from %s" % t)
                         fp = os.path.join(d, t + ".csv")
+                        row_count = 0
                         with open(fp, "w", newline="") as fh:
                             w = _csv.writer(fh)
                             w.writerow(cols)
-                            w.writerows(rows)
+                            while True:
+                                batch = cur.fetchmany(EXPORT_BATCH_ROWS)
+                                if not batch:
+                                    break
+                                w.writerows(batch)
+                                row_count += len(batch)
+                        hasher = hashlib.sha256()
                         with open(fp, "rb") as fh:
-                            digest = hashlib.sha256(fh.read()).hexdigest()[:32]
-                        man[t] = [len(rows), digest]
+                            while True:
+                                chunk = fh.read(EXPORT_HASH_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                        digest = hasher.hexdigest()[:32]
+                        man[t] = [row_count, digest]
                     except Exception as te:
                         errors[t] = str(te)
             man_path = os.path.join(d, "manifest.json")
@@ -1465,8 +1560,17 @@ def do_action(p, auth_token=None):
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
-        urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
-        evt("CTRL", "webhook fired"); return {"ok": True}
+        try:
+            req = urllib.request.Request(
+                WEBHOOK_URL,
+                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            evt("CTRL", "webhook fired"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     return {"ok": False}
 
 
@@ -1476,6 +1580,8 @@ USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
 _DEFAULT_EXPORT_MAX_BUNDLES = 20
 _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
+EXPORT_BATCH_ROWS = 1000
+EXPORT_HASH_CHUNK_BYTES = 65536
 _EXPORT_BUNDLE_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(\d+))?$")
 
 
@@ -1594,6 +1700,84 @@ def s2_db():
 
 def wr_db():
     return sqlite3.connect(RFDB)
+
+
+HISTS_KEY_LIMIT = 60
+HISTS_FULL_RES_MINS = 40
+HISTS_MAX_BUCKETS = 288
+HISTS_MAX_BUCKET_S = 300
+
+_HISTS_FULL_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT r.key, r.ts, r.v
+FROM top_keys tk
+JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+ORDER BY r.key, r.ts
+"""
+
+_HISTS_BUCKETED_SQL = """
+WITH bucketed AS (
+    SELECT
+        key,
+        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(ts) AS ts,
+        ROUND(AVG(v), 1) AS v,
+        MAX(ts) AS max_ts
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY bkt, +key
+)
+SELECT key, ts, v
+FROM bucketed
+WHERE key IN (
+    SELECT key
+    FROM bucketed
+    GROUP BY key
+    ORDER BY MAX(max_ts) DESC
+    LIMIT ?
+)
+ORDER BY key, bkt
+"""
+
+
+def _hists_bucket_params(mins):
+    """Return (bucket_s, max_buckets) for a clamped history window in minutes."""
+    if mins <= HISTS_FULL_RES_MINS:
+        return 0, 0
+    window_s = mins * 60
+    bucket_s = min(HISTS_MAX_BUCKET_S, max(60, int(math.ceil(window_s / float(HISTS_MAX_BUCKETS)))))
+    max_buckets = min(HISTS_MAX_BUCKETS, max(1, int(math.ceil(window_s / float(bucket_s)))))
+    return bucket_s, max_buckets
+
+
+def _hists_query_spec(mins, t0):
+    """Return (sql, params) for a single indexed /api/hists query."""
+    bucket_s, max_buckets = _hists_bucket_params(mins)
+    if bucket_s <= 0:
+        return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
+    return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
+
+
+def query_hists(conn, mins=40, now=None):
+    """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
+    mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
+    t0 = (time.time() if now is None else float(now)) - mins * 60
+    sql, params = _hists_query_spec(mins, t0)
+    out = {}
+    for k, ts, v in conn.execute(sql, params):
+        pts = out.get(k)
+        if pts is None:
+            out[k] = [[round(ts), v]]
+        else:
+            pts.append([round(ts), v])
+    return out
 
 def wifi_rows(n=24, conn=None):
     own = conn is None
@@ -2068,29 +2252,77 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
-def csv_export(table):
+def iter_csv_export(table, batch_size=None):
+    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
             cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
-            lines = [",".join(cols)]
-            for r in cur:
-                lines.append(",".join(str(x).replace(",", ";") for x in r))
-            return "\n".join(lines)
+            yield ",".join(cols)
+            while True:
+                batch = cur.fetchmany(limit)
+                if not batch:
+                    break
+                yield "".join(
+                    "\n" + ",".join(str(x).replace(",", ";") for x in r)
+                    for r in batch
+                )
     except Exception as e:
-        return "# export unavailable: %s" % e
+        yield "# export unavailable: %s" % e
 
-def geojson_export():
+
+def csv_export(table):
+    return "".join(iter_csv_export(table))
+
+
+def iter_geojson_export(batch_size=None):
+    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
-            feats = []
-            for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
-                feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                              "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
-            return json.dumps({"type": "FeatureCollection", "features": feats,
-                               "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
+            cur = c.execute("select * from gnss")
+            first_batch = cur.fetchmany(limit)
+            first_parts = [
+                json.dumps(
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                        "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
+                    }
+                )
+                for ts, lat, lon, alt, sats, cn0 in first_batch
+            ]
+            yield '{"type": "FeatureCollection", "features": ['
+            first = True
+            if first_parts:
+                yield ", ".join(first_parts)
+                first = False
+            while first_batch:
+                batch = cur.fetchmany(limit)
+                if not batch:
+                    break
+                parts = []
+                for ts, lat, lon, alt, sats, cn0 in batch:
+                    feat = json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                            "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
+                        }
+                    )
+                    if first:
+                        parts.append(feat)
+                        first = False
+                    else:
+                        parts.append(", " + feat)
+                if parts:
+                    yield "".join(parts)
+            yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
     except Exception as e:
-        return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+        yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+
+
+def geojson_export():
+    return "".join(iter_geojson_export())
 
 
 
@@ -2164,6 +2396,7 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
+        cur_h = int(now // 3600)
         arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
@@ -2177,7 +2410,14 @@ def insights_bundle():
             m60 = 0
             first60 = None
             last60 = None
+            hours = [0] * 24
             for ts, v in pts:
+                idx = 23 - (cur_h - int(ts // 3600))
+                if idx < 0:
+                    idx = 0
+                elif idx > 23:
+                    idx = 23
+                hours[idx] += 1
                 if ts >= now - 3600:
                     if first60 is None:
                         first60 = ts
@@ -2202,6 +2442,7 @@ def insights_bundle():
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
                 "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "hours": hours,
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
                 "note": note,
                 "labeled": bool(note),
@@ -2259,10 +2500,13 @@ def field_bundle():
     import re as _re
     with contextlib.closing(s2_db()) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if mhz:
-                mhz_map["w:" + b] = float(mhz)
-                labels["w:" + b] = ssid or b
+            if b and mhz:
+                b_norm = str(b).strip().lower()
+                mhz_map["w:" + b_norm] = float(mhz)
+                labels["w:" + b_norm] = ssid or b_norm
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
+            if isinstance(k, str) and k.startswith("w:"):
+                k = "w:" + k[2:].strip().lower()
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 d = rows.setdefault(k, {})
@@ -2592,6 +2836,33 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        try:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                data = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            close_fn = getattr(chunks, "close", None)
+            if callable(close_fn):
+                close_fn()
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
@@ -2685,12 +2956,13 @@ class H(BaseHTTPRequestHandler):
         os.makedirs(adir, exist_ok=True)
         active = self._op_active()
         roster = _read_op_roster(adir)
+        has_splash = os.path.isfile(os.path.join(adir, 'operator_splash.mp4'))
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 portrait = '/assets/' + fn
                 name = os.path.splitext(fn)[0].upper()
-                video = '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''
+                video = '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else ''
                 source = 'grok' if fn.lower().startswith('grok_') else 'local'
                 prompt = None
                 meta = roster.get(portrait)
@@ -2710,7 +2982,10 @@ class H(BaseHTTPRequestHandler):
                     if isinstance(active.get('name'), str) and active['name'].strip():
                         name = active['name'].strip()
                     if 'video' in active and isinstance(active.get('video'), str):
-                        video = active['video']
+                        try:
+                            video = _validate_op_asset(active['video'], 'video', adir)
+                        except ValueError:
+                            pass
                     if isinstance(active.get('source'), str) and active['source'] in ALLOWED_OP_SOURCES:
                         source = active['source']
                     if isinstance(active.get('prompt'), str) and active['prompt'].strip():
@@ -2736,21 +3011,23 @@ class H(BaseHTTPRequestHandler):
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
-            prompt = (p.get('prompt') or '').strip()
+            raw_prompt = p.get('prompt')
+            prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ''
             if not prompt:
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
-            api_key = (p.get('api_key') or '').strip()
+            raw_key = p.get('api_key')
+            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
             if api_key and p.get('save_key', True):
                 try:
-                    with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                    os.chmod(key_file, 0o600)
+                    _write_op_key(key_file, api_key)
                 except Exception:
                     pass
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
-                api_key = open(key_file).read().strip()
+                with open(key_file, 'r', encoding='utf-8') as kf:
+                    api_key = kf.read().strip()
             if not api_key:
                 return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
             styled = (
@@ -2775,26 +3052,45 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
             data_list = res.get('data') or []
-            if not data_list:
+            if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
             item = data_list[0]
             raw = None
             if item.get('b64_json'):
-                raw = base64.b64decode(item['b64_json'])
+                try:
+                    raw = base64.b64decode(item['b64_json'])
+                except Exception:
+                    return {'ok': False, 'err': 'invalid image data'}
+                if len(raw) > OP_IMAGE_MAX_BYTES:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             elif item.get('url'):
-                with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                    raw = ir.read()
+                img_url = item['url']
+                if not isinstance(img_url, str):
+                    return {'ok': False, 'err': 'invalid image url'}
+                parsed_url = urlparse(img_url)
+                if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
+                    return {'ok': False, 'err': 'invalid image url'}
+                try:
+                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                        final_url = ir.geturl() if hasattr(ir, 'geturl') else None
+                        if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
+                            return {'ok': False, 'err': 'invalid image url'}
+                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                except Exception:
+                    return {'ok': False, 'err': 'failed to download generated image'}
+                if len(raw) > OP_IMAGE_MAX_BYTES:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
-            suffix = secrets.token_hex(4)
-            fn = f'grok_{ts}_{suffix}.png'
-            fp = os.path.join(adir, fn)
-            _write_op_file_atomic(fp, raw)
-            codename = ((p.get('name') or '').strip() or f'GROK-{str(ts)[-4:]}').upper()
-            active = {'id': f'grok_{ts}_{suffix}', 'name': codename, 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
+            op_id = f'grok_{ts}_{secrets.token_hex(4)}'
+            fn = f'{op_id}.png'
+            _write_op_image(adir, fn, raw)
+            raw_name = p.get('name')
+            op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
+            active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
             return {'ok': True, 'active': active, 'grok_ready': True}
@@ -2896,9 +3192,9 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
-                self._send(200, geojson_export(), "application/geo+json")
+                self._send_stream(200, iter_geojson_export(), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+                self._send_stream(200, iter_csv_export(kind), "text/csv")
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -3046,15 +3342,9 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        t0 = time.time() - mins * 60
-        out = {}
         with contextlib.closing(s2_db()) as c:
-            keys = [r[0] for r in c.execute(
-                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-            for k in keys:
-                out[k] = [[round(ts), v] for ts, v in c.execute(
-                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
-        self._send(200, json.dumps(out))
+            out = query_hists(c, mins)
+        self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
@@ -3072,7 +3362,21 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_cl)
+            except (TypeError, ValueError):
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            if n < 0:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+        if n > MAX_POST_BYTES:
+            self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
@@ -3103,7 +3407,7 @@ class H(BaseHTTPRequestHandler):
                     if not isinstance(p['name'], str) or not p['name'].strip():
                         raise ValueError('invalid name')
                     cur['name'] = p['name']
-                src = p.get('source', 'local')
+                src = p.get('source', cur.get('source', 'local'))
                 if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
                     raise ValueError('invalid source')
                 cur['source'] = src
@@ -3116,11 +3420,19 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            try:
                 res = self._op_generate(p)
                 status = 409 if (isinstance(res, dict) and not res.get('ok') and res.get('err') == 'generation already in progress') else 200
                 self._send(status, json.dumps(res))
-            except Exception as e:
-                self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception:
+                LOGGER.exception("POST /api/operator/generate failed")
+                self._send(500, json.dumps({'ok': False, 'err': 'operator generation failed'}))
             return
         if path_only == '/api/ack':
             if n < 0:
@@ -3176,19 +3488,25 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
-        try:
-            p = json.loads(self.rfile.read(n))
-            res = do_action(p, auth_token=authed_tok)
+        if path_only == "/api/action":
             try:
-                append_actlog({"ts": time.time(),
-                               "action": p.get("action"),
-                               "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
-                               "result": res})
-            except Exception:
-                pass
-            self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+                p = json.loads(self.rfile.read(n) if n else b"{}")
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({"ok": False, "err": "invalid payload"}))
+                    return
+                res = do_action(p, auth_token=authed_tok)
+                try:
+                    append_actlog({"ts": time.time(),
+                                   "action": p.get("action"),
+                                   "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
+                                   "result": res})
+                except Exception:
+                    pass
+                self._send(200, json.dumps(res))
+            except Exception as e:
+                self._send(400, json.dumps({"ok": False, "err": str(e)}))
+            return
+        self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
 
