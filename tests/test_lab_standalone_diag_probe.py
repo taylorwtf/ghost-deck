@@ -659,6 +659,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         with open(fake_iptables, "w", encoding="utf-8") as fh:
             fh.write("#!/bin/sh\necho 'iptables: permission denied' >&2\nexit 1\n")
         os.chmod(fake_iptables, 0o700)
+        os.symlink(fake_iptables, os.path.join(fake_bin, "iptables-legacy"))
 
         canary_file = os.path.join(self.tmpdir, "bridge_canary")
         inert_bridge = os.path.join(self.tmpdir, "inert_bridge.sh")
@@ -749,14 +750,48 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             self.assertFalse(guard.active)
             self.assertIn("exec format error", guard.last_error or "")
 
+    @staticmethod
+    def _write_stateful_iptables_mock(
+        path: str, log_path: str, state_path: str, initial_count: int = 0
+    ) -> None:
+        with open(state_path, "w", encoding="utf-8") as sf:
+            sf.write(str(initial_count))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"log_path = {log_path!r}\n"
+                f"state_path = {state_path!r}\n"
+                "args = sys.argv[1:]\n"
+                "with open(log_path, 'a', encoding='utf-8') as lf:\n"
+                "    lf.write(' '.join(args) + '\\n')\n"
+                "with open(state_path, 'r', encoding='utf-8') as sf:\n"
+                "    count = int(sf.read().strip() or '0')\n"
+                "if args and args[0] == '-C':\n"
+                "    sys.exit(0 if count > 0 else 1)\n"
+                "if args and args[0] == '-I':\n"
+                "    count += 1\n"
+                "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
+                "        sf.write(str(count))\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == '-D':\n"
+                "    if count <= 0:\n"
+                "        sys.exit(1)\n"
+                "    count -= 1\n"
+                "    with open(state_path, 'w', encoding='utf-8') as sf:\n"
+                "        sf.write(str(count))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+        os.chmod(path, 0o700)
+
     def test_iptables_guard_succeeds_and_cleans_up_rule(self):
         fake_bin = os.path.join(self.tmpdir, "fake_bin_ok")
         os.makedirs(fake_bin, exist_ok=True)
         iptables_log = os.path.join(self.tmpdir, "iptables.log")
+        iptables_state = os.path.join(self.tmpdir, "iptables.state")
         fake_iptables = os.path.join(fake_bin, "iptables")
-        with open(fake_iptables, "w", encoding="utf-8") as fh:
-            fh.write(f"#!/bin/sh\necho \"$*\" >> {iptables_log!r}\nexit 0\n")
-        os.chmod(fake_iptables, 0o700)
+        self._write_stateful_iptables_mock(fake_iptables, iptables_log, iptables_state)
 
         mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_guard_ok.sh")
         with open(mock_bridge, "w", encoding="utf-8") as fh:
@@ -802,9 +837,193 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertNotIn("iptables_guard_error", report["exposure_guard"])
         with open(iptables_log, "r", encoding="utf-8") as fh:
             lines = [line.strip() for line in fh if line.strip()]
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[0].startswith("-I INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
-        self.assertTrue(lines[1].startswith("-D INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
+        self.assertEqual(
+            lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+
+    def test_iptables_guard_falls_back_to_iptables_legacy_on_nf_tables_error(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_legacy_fallback")
+        os.makedirs(fake_bin, exist_ok=True)
+        nft_log = os.path.join(self.tmpdir, "nft.log")
+        legacy_log = os.path.join(self.tmpdir, "legacy.log")
+        legacy_state = os.path.join(self.tmpdir, "legacy.state")
+
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        with open(fake_iptables, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\n"
+                f"echo \"$*\" >> {nft_log!r}\n"
+                "echo 'iptables v1.8.7 (nf_tables): Could not fetch rule set generation id: Protocol not supported' >&2\n"
+                "exit 4\n"
+            )
+        os.chmod(fake_iptables, 0o700)
+
+        fake_legacy = os.path.join(fake_bin, "iptables-legacy")
+        self._write_stateful_iptables_mock(fake_legacy, legacy_log, legacy_state)
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertTrue(guard.active)
+            self.assertIsNone(guard.last_error)
+            self.assertEqual(guard._binary, fake_legacy)
+
+            guard.remove()
+            self.assertFalse(guard.active)
+            self.assertIsNone(guard._binary)
+
+        with open(nft_log, "r", encoding="utf-8") as fh:
+            nft_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            nft_lines,
+            ["-C INPUT ! -i lo -p tcp --dport 43555 -j DROP"],
+            "iptables should not be retried with -I or -D after nf_tables exit code 4",
+        )
+
+        with open(legacy_log, "r", encoding="utf-8") as fh:
+            legacy_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            legacy_lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-I INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+        with open(legacy_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+
+    def test_iptables_guard_uses_iptables_legacy_when_iptables_missing(self):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_legacy_only")
+        os.makedirs(fake_bin, exist_ok=True)
+        legacy_log = os.path.join(self.tmpdir, "legacy_only.log")
+        legacy_state = os.path.join(self.tmpdir, "legacy_only.state")
+        fake_legacy = os.path.join(fake_bin, "iptables-legacy")
+        self._write_stateful_iptables_mock(fake_legacy, legacy_log, legacy_state)
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertEqual(guard._binary, fake_legacy)
+            guard.remove()
+
+        with open(legacy_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+
+    def test_iptables_guard_idempotent_install_skips_duplicate_and_remove_cleans_duplicates(
+        self,
+    ):
+        fake_bin = os.path.join(self.tmpdir, "fake_bin_idempotent")
+        os.makedirs(fake_bin, exist_ok=True)
+        iptables_log = os.path.join(self.tmpdir, "idempotent.log")
+        iptables_state = os.path.join(self.tmpdir, "idempotent.state")
+        fake_iptables = os.path.join(fake_bin, "iptables")
+        # Simulate 2 stale duplicate rules left behind by earlier SIGKILL'd runs.
+        self._write_stateful_iptables_mock(
+            fake_iptables, iptables_log, iptables_state, initial_count=2
+        )
+
+        guard = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard.install())
+            self.assertTrue(guard.active)
+            # No duplicate -I should have been inserted; rule count stays at 2.
+            with open(iptables_state, "r", encoding="utf-8") as sf:
+                self.assertEqual(sf.read().strip(), "2")
+
+            guard.remove()
+            self.assertFalse(guard.active)
+
+        with open(iptables_state, "r", encoding="utf-8") as sf:
+            self.assertEqual(sf.read().strip(), "0")
+        with open(iptables_log, "r", encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(
+            lines,
+            [
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-D INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+                "-C INPUT ! -i lo -p tcp --dport 43555 -j DROP",
+            ],
+        )
+
+        # Verify remove() terminates cleanly at _MAX_REMOVE_ATTEMPTS if -C always succeeds.
+        always_zero_log = os.path.join(self.tmpdir, "always_zero.log")
+        always_zero = os.path.join(fake_bin, "iptables")
+        with open(always_zero, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$*\" >> {always_zero_log!r}\nexit 0\n")
+        os.chmod(always_zero, 0o700)
+
+        guard2 = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin}):
+            self.assertTrue(guard2.install())
+            guard2.remove()
+            self.assertFalse(guard2.active)
+
+        with open(always_zero_log, "r", encoding="utf-8") as fh:
+            capped_lines = [line.strip() for line in fh if line.strip()]
+        delete_count = sum(1 for line in capped_lines if line.startswith("-D "))
+        self.assertEqual(delete_count, probe_mod._IptablesLoopbackGuard._MAX_REMOVE_ATTEMPTS)
+
+    def test_iptables_guard_deduplicates_symlinked_binaries_and_records_per_binary_errors(
+        self,
+    ):
+        # Case 1: iptables symlinks to iptables-legacy -> should only run once.
+        fake_bin_sym = os.path.join(self.tmpdir, "fake_bin_symlink")
+        os.makedirs(fake_bin_sym, exist_ok=True)
+        sym_log = os.path.join(self.tmpdir, "sym.log")
+        target_bin = os.path.join(fake_bin_sym, "iptables-legacy")
+        with open(target_bin, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\necho \"$*\" >> {sym_log!r}\necho 'nf_tables: Protocol not supported' >&2\nexit 4\n"
+            )
+        os.chmod(target_bin, 0o700)
+        os.symlink(target_bin, os.path.join(fake_bin_sym, "iptables"))
+
+        guard_sym = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_sym}):
+            self.assertFalse(guard_sym.install())
+            self.assertFalse(guard_sym.active)
+            self.assertIn("exited with code 4", guard_sym.last_error or "")
+
+        with open(sym_log, "r", encoding="utf-8") as fh:
+            sym_lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(sym_lines), 1)
+
+        # Case 2: distinct iptables and iptables-legacy both fail -> both errors recorded.
+        fake_bin_both = os.path.join(self.tmpdir, "fake_bin_both_fail")
+        os.makedirs(fake_bin_both, exist_ok=True)
+        bin_nft = os.path.join(fake_bin_both, "iptables")
+        with open(bin_nft, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'nf_tables: Protocol not supported' >&2\nexit 4\n")
+        os.chmod(bin_nft, 0o700)
+
+        bin_leg = os.path.join(fake_bin_both, "iptables-legacy")
+        with open(bin_leg, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Permission denied (you must be root)' >&2\nexit 3\n")
+        os.chmod(bin_leg, 0o700)
+
+        guard_both = probe_mod._IptablesLoopbackGuard(port=43555, enabled=True)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin_both}):
+            self.assertFalse(guard_both.install())
+            self.assertFalse(guard_both.active)
+            err = guard_both.last_error or ""
+            self.assertIn(bin_nft, err)
+            self.assertIn("Protocol not supported", err)
+            self.assertIn(bin_leg, err)
+            self.assertIn("Permission denied", err)
 
     def test_capture_window_does_not_stall_on_large_stdout_output(self):
         mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_noisy.py")

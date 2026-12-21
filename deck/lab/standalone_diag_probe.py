@@ -654,15 +654,34 @@ class _IptablesLoopbackGuard:
     this guard drops non-loopback ingress to that port for the lifetime of the probe.
     """
 
+    _CANDIDATE_BINARIES: Tuple[str, ...] = ("iptables", "iptables-legacy")
+    _MAX_REMOVE_ATTEMPTS: int = 16
+
     def __init__(self, port: int, enabled: bool = True) -> None:
         self.port = port
         self.enabled = enabled
         self.active = False
         self.last_error: Optional[str] = None
+        self._binary: Optional[str] = None
 
-    def _rule_args(self, action: str) -> List[str]:
+    def _resolve_candidates(self) -> List[str]:
+        candidates: List[str] = []
+        seen_realpaths: Set[str] = set()
+        for name in self._CANDIDATE_BINARIES:
+            resolved = shutil.which(name)
+            if not resolved:
+                continue
+            real = os.path.realpath(resolved)
+            if real in seen_realpaths:
+                continue
+            seen_realpaths.add(real)
+            candidates.append(resolved)
+        return candidates
+
+    def _rule_args(self, action: str, binary: Optional[str] = None) -> List[str]:
+        exe = binary or self._binary or "iptables"
         return [
-            "iptables",
+            exe,
             action,
             "INPUT",
             "!",
@@ -676,56 +695,108 @@ class _IptablesLoopbackGuard:
             "DROP",
         ]
 
+    @staticmethod
+    def _format_cmd_error(binary: str, res: subprocess.CompletedProcess) -> str:
+        stderr_text = (res.stderr or b"").decode("utf-8", "replace").strip()
+        if stderr_text:
+            return f"{binary} exited with code {res.returncode}: {stderr_text[:256]}"
+        return f"{binary} exited with code {res.returncode}"
+
     def install(self) -> bool:
         self.active = False
         self.last_error = None
+        self._binary = None
         if not self.enabled:
             return False
-        if shutil.which("iptables") is None:
-            self.last_error = "iptables binary not found in PATH"
+
+        candidates = self._resolve_candidates()
+        if not candidates:
+            self.last_error = "iptables / iptables-legacy binary not found in PATH"
             return False
-        try:
-            res = subprocess.run(
-                self._rule_args("-I"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=5,
-                check=False,
-            )
-            if res.returncode == 0:
+
+        errors: List[str] = []
+        for candidate in candidates:
+            try:
+                check_res = subprocess.run(
+                    self._rule_args("-C", binary=candidate),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                errors.append(f"{candidate} timed out after {exc.timeout}s")
+                continue
+            except OSError as exc:
+                errors.append(f"{candidate} execution failed: {exc}")
+                continue
+
+            if check_res.returncode == 0:
+                self._binary = candidate
                 self.active = True
-            else:
-                stderr_text = (res.stderr or b"").decode("utf-8", "replace").strip()
-                if stderr_text:
-                    self.last_error = (
-                        f"iptables exited with code {res.returncode}: {stderr_text[:256]}"
-                    )
-                else:
-                    self.last_error = f"iptables exited with code {res.returncode}"
-                self.active = False
-        except subprocess.TimeoutExpired as exc:
-            self.active = False
-            self.last_error = f"iptables timed out after {exc.timeout}s"
-        except OSError as exc:
-            self.active = False
-            self.last_error = f"iptables execution failed: {exc}"
-        return self.active
+                return True
+
+            if check_res.returncode != 1:
+                errors.append(self._format_cmd_error(candidate, check_res))
+                continue
+
+            try:
+                ins_res = subprocess.run(
+                    self._rule_args("-I", binary=candidate),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                errors.append(f"{candidate} timed out after {exc.timeout}s")
+                continue
+            except OSError as exc:
+                errors.append(f"{candidate} execution failed: {exc}")
+                continue
+
+            if ins_res.returncode == 0:
+                self._binary = candidate
+                self.active = True
+                return True
+
+            errors.append(self._format_cmd_error(candidate, ins_res))
+
+        self.last_error = (
+            "; ".join(errors) if errors else "iptables guard installation failed"
+        )
+        return False
 
     def remove(self) -> None:
         if not self.active:
             return
+        binary = self._binary
         try:
-            subprocess.run(
-                self._rule_args("-D"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
+            if binary:
+                for _ in range(self._MAX_REMOVE_ATTEMPTS):
+                    check_res = subprocess.run(
+                        self._rule_args("-C", binary=binary),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                    if check_res.returncode != 0:
+                        break
+                    del_res = subprocess.run(
+                        self._rule_args("-D", binary=binary),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                    if del_res.returncode != 0:
+                        break
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
             self.active = False
+            self._binary = None
 
 
 class StandaloneDiagProbe:
