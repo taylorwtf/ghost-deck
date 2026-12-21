@@ -727,6 +727,17 @@ def _sqlite_live_bytes(
     return live_bytes
 
 
+def _sqlite_freelist_count(conn: sqlite3.Connection) -> int:
+    """Return the current SQLite freelist page count, or 0 if unavailable."""
+    try:
+        row = conn.execute("PRAGMA freelist_count").fetchone()
+    except sqlite3.Error:
+        return 0
+    if not row or row[0] is None:
+        return 0
+    return max(0, int(row[0]))
+
+
 def prune_sqlite_tables(
     conn: sqlite3.Connection,
     tables: Sequence[Union[str, Tuple[str, str], Tuple[str, str, float]]],
@@ -754,8 +765,9 @@ def prune_sqlite_tables(
     2. Delete expired rows (``<ts_col> < now - table_retention``) in bounded batches per table.
     3. Run ``PRAGMA wal_checkpoint(TRUNCATE)`` when rows were deleted (or ``always_checkpoint``).
     4. If ``max_db_bytes`` is set and total DB bytes exceed the ceiling, delete
-       oldest rows in bounded batches across active ``tables``, checkpoint WAL, and
-       ``VACUUM`` if needed to reclaim disk pages.
+       oldest rows in bounded batches from the largest active table per round,
+       checkpoint WAL, and ``VACUUM`` once if needed to reclaim disk pages
+       (including pre-existing freelist pages).
     """
     ts_now = time.time() if now is None else float(now)
     default_retention = max(0.0, float(retention_s))
@@ -847,11 +859,25 @@ def prune_sqlite_tables(
             except sqlite3.OperationalError:
                 pass
         if sqlite_db_bytes(resolved_path) > ceiling:
-            for _ in range(rounds_lim):
-                if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
-                    break
-                round_deleted = 0
-                for tbl, col, _ in active:
+            if _sqlite_live_bytes(conn, resolved_path) > ceiling:
+                remaining_counts: list[int] = []
+                for tbl, _, _ in active:
+                    row = conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()
+                    remaining_counts.append(
+                        int(row[0]) if row and row[0] is not None else 0
+                    )
+                for round_idx in range(rounds_lim):
+                    if round_idx > 0 and _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+                        break
+                    best_idx = -1
+                    best_count = 0
+                    for idx, count in enumerate(remaining_counts):
+                        if count > best_count:
+                            best_count = count
+                            best_idx = idx
+                    if best_idx < 0:
+                        break
+                    tbl, col, _ = active[best_idx]
                     cur = conn.execute(
                         f"DELETE FROM {tbl} WHERE rowid IN ("
                         f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
@@ -863,15 +889,21 @@ def prune_sqlite_tables(
                     per_table[tbl] += deleted
                     total_deleted += deleted
                     size_pruned += deleted
-                    round_deleted += deleted
-                if round_deleted == 0:
-                    break
+                    if deleted < batch_lim:
+                        remaining_counts[best_idx] = 0
+                    else:
+                        remaining_counts[best_idx] = max(
+                            0, remaining_counts[best_idx] - deleted
+                        )
             if size_pruned > 0:
                 try:
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:
                     pass
-            if (size_pruned > 0 or total_deleted > 0) and sqlite_db_bytes(resolved_path) > ceiling:
+            freelist_pages = _sqlite_freelist_count(conn)
+            if (
+                size_pruned > 0 or total_deleted > 0 or freelist_pages > 0
+            ) and sqlite_db_bytes(resolved_path) > ceiling:
                 try:
                     conn.execute("VACUUM")
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

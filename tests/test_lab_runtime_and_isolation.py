@@ -323,6 +323,178 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertEqual(runtime._sqlite_live_bytes(_ErrorConn(), db_path), expected)
         self.assertEqual(runtime._sqlite_live_bytes(_EmptyConn(), db_path), expected)
 
+    def test_sqlite_pruner_largest_table_first_preserves_low_volume_tables_and_tie_breaks(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "largest_first.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE small_a (ts REAL, payload TEXT)")
+        conn.execute("CREATE TABLE small_b (ts REAL, payload TEXT)")
+        conn.execute("CREATE TABLE huge (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO small_a VALUES(?, ?)",
+            [(now - 100.0 + i, "a" * 64) for i in range(20)],
+        )
+        conn.executemany(
+            "INSERT INTO small_b VALUES(?, ?)",
+            [(now - 100.0 + i, "b" * 64) for i in range(25)],
+        )
+        conn.executemany(
+            "INSERT INTO huge VALUES(?, ?)",
+            [(now - 500.0 + i, "H" * 2048) for i in range(400)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 131072
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling * 4)
+
+        res = runtime.prune_sqlite_tables(
+            conn,
+            ["small_a", "small_b", "huge"],
+            now=now,
+            retention_s=86400.0,
+            max_db_bytes=ceiling,
+            db_path=db_path,
+            batch_size=50,
+            max_batches=20,
+        )
+        self.assertEqual(res["per_table"]["small_a"], 0)
+        self.assertEqual(res["per_table"]["small_b"], 0)
+        self.assertGreater(res["per_table"]["huge"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM small_a").fetchone()[0], 20)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM small_b").fetchone()[0], 25)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        conn.close()
+
+        # Deterministic tie-breaking: equal row counts prune the earlier table first.
+        tie_path = os.path.join(self.tmpdir, "tie_break.db")
+        tie_conn = sqlite3.connect(tie_path)
+        tie_conn.execute("PRAGMA journal_mode=WAL")
+        tie_conn.execute("CREATE TABLE first_t (ts REAL, payload TEXT)")
+        tie_conn.execute("CREATE TABLE second_t (ts REAL, payload TEXT)")
+        tie_conn.executemany(
+            "INSERT INTO first_t VALUES(?, ?)",
+            [(now - 200.0 + i, "F" * 2048) for i in range(100)],
+        )
+        tie_conn.executemany(
+            "INSERT INTO second_t VALUES(?, ?)",
+            [(now - 200.0 + i, "S" * 2048) for i in range(100)],
+        )
+        tie_conn.commit()
+        tie_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        tie_res = runtime.prune_sqlite_tables(
+            tie_conn,
+            ["first_t", "second_t"],
+            now=now,
+            retention_s=86400.0,
+            max_db_bytes=65536,
+            db_path=tie_path,
+            batch_size=25,
+            max_batches=1,
+        )
+        self.assertEqual(tie_res["per_table"]["first_t"], 25)
+        self.assertEqual(tie_res["per_table"]["second_t"], 0)
+        self.assertEqual(tie_conn.execute("SELECT COUNT(*) FROM first_t").fetchone()[0], 75)
+        self.assertEqual(tie_conn.execute("SELECT COUNT(*) FROM second_t").fetchone()[0], 100)
+        tie_conn.close()
+
+    def test_sqlite_pruner_preexisting_freelist_vacuums_once_with_zero_deletes(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "preexisting_freelist.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO events VALUES(?, ?)",
+            [(now - 1000.0 + i, "F" * 3500) for i in range(1000)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        # Delete 80% of rows directly without VACUUM to simulate a prior locked VACUUM.
+        conn.execute("DELETE FROM events WHERE rowid <= 800")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        before_bytes = runtime.sqlite_db_bytes(db_path)
+        live_bytes = runtime._sqlite_live_bytes(conn, db_path)
+        freelist_before = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        ceiling = (before_bytes + live_bytes) // 2
+        self.assertGreater(freelist_before, 0)
+        self.assertGreater(before_bytes, ceiling)
+        self.assertLessEqual(live_bytes, ceiling)
+
+        traced_sql: list[str] = []
+        conn.set_trace_callback(traced_sql.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=100,
+                max_batches=10,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        vacuum_calls = [s for s in traced_sql if s.strip().upper().startswith("VACUUM")]
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 200)
+        self.assertEqual(len(vacuum_calls), 1)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertLessEqual(res["db_bytes"], ceiling)
+        conn.close()
+
+    def test_sqlite_pruner_skips_vacuum_when_no_freelist_and_no_deletes(self) -> None:
+        db_path = os.path.join(self.tmpdir, "non_reclaimable.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE managed (ts REAL, payload TEXT)")
+        conn.execute("CREATE TABLE unmanaged (payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO unmanaged VALUES(?)",
+            [("U" * 2048,) for _ in range(100)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 65536
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertEqual(conn.execute("PRAGMA freelist_count").fetchone()[0], 0)
+
+        traced_sql: list[str] = []
+        conn.set_trace_callback(traced_sql.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["managed"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=50,
+                max_batches=5,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        vacuum_calls = [s for s in traced_sql if s.strip().upper().startswith("VACUUM")]
+        self.assertEqual(res["deleted"], 0)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(len(vacuum_calls), 0)
+        conn.close()
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -403,6 +575,66 @@ class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
             )
         self.assertLessEqual(writer.total_bytes(), 2048)
         self.assertTrue(os.path.exists(f"{jsonl_path}.1"))
+        conn.close()
+
+    def test_wifi_phy_probe_size_cap_preserves_probe_cycles_and_signal_poll(self) -> None:
+        db_path = os.path.join(self.tmpdir, "wifi_phy_size_cap.db")
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        now = 1_750_000_000.0
+
+        conn.executemany(
+            "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
+            [(now - 600 + i, "OK", 1.0, 30, "{}", "{}") for i in range(100)],
+        )
+        conn.executemany(
+            "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
+            [(now - 600 + i, "OK", -55, -90, 72.0, 2412, None, None, "{}") for i in range(100)],
+        )
+        conn.executemany(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    now - 3600 + i,
+                    f"aa:bb:cc:dd:{(i // 256) % 256:02x}:{i % 256:02x}",
+                    "LabAP",
+                    2412,
+                    -60,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "[" + ("k" * 120) + "]",
+                )
+                for i in range(3000)
+            ],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        before_bytes = runtime.sqlite_db_bytes(db_path)
+        ceiling = before_bytes // 2
+        self.assertGreater(before_bytes, ceiling)
+
+        res = wifi_phy_probe.prune_lab_db(
+            conn,
+            now=now,
+            retention_s=7 * 86400,
+            max_db_bytes=ceiling,
+            db_path=db_path,
+            batch_size=1000,
+            max_batches=20,
+        )
+        self.assertEqual(res["per_table"]["probe_cycles"], 0)
+        self.assertEqual(res["per_table"]["signal_poll"], 0)
+        self.assertGreater(res["per_table"]["bss_phy"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 100)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 100)
+        self.assertLess(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 3000)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
         conn.close()
 
     def test_sensor_fusion_daemon_rotates_jsonl_under_cap(self) -> None:

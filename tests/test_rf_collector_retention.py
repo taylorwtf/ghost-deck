@@ -233,6 +233,127 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertTrue(ok)
         self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
 
+    def test_prune_db_size_cap_preserves_low_volume_tables_when_rssi_hist_dominates(self):
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [(f"w:{i % 200:02x}", now - 30000 + i, -65.0) for i in range(25000)],
+        )
+        self.db.executemany(
+            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"aa:bb:cc:dd:ee:{i:02x}",
+                    f"AP-{i}",
+                    6,
+                    2437,
+                    -60,
+                    "WPA2",
+                    "Vendor",
+                    now - 3600,
+                    now - 60 + i,
+                )
+                for i in range(50)
+            ],
+        )
+        self.db.executemany(
+            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            [(now - 600 + i, "wifi", "audit", f"detail-{i}") for i in range(100)],
+        )
+        self.db.executemany(
+            "INSERT INTO ring_manifest VALUES(?, ?, ?, ?)",
+            [(f"/tmp/ring_{i}.pcap", 4096, f"sha{i:04x}", now - 600 + i) for i in range(50)],
+        )
+        self.db.executemany(
+            "INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)",
+            [(now - 600 + i, 37.7, -122.4, 10.0, 8, 35.0) for i in range(20)],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        from lab import runtime as lab_runtime
+
+        before = lab_runtime.sqlite_db_bytes(self.db_path)
+        ceiling = before // 2
+        self.assertGreater(before, ceiling)
+
+        ok = rf_collector.prune_db(
+            self.db,
+            now=now + 10,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 50)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 100)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 50)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM gnss").fetchone()[0], 20)
+        self.assertLess(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 25000)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+    def test_prune_db_reclaims_preexisting_freelist_without_deleting_rows(self):
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+
+        self.db.executemany(
+            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            [(f"w:{i % 100:02x}", now - 25000 + i, -62.0) for i in range(20000)],
+        )
+        self.db.executemany(
+            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"aa:bb:cc:dd:ee:{i:02x}",
+                    f"AP-{i}",
+                    6,
+                    2437,
+                    -60,
+                    "WPA2",
+                    "Vendor",
+                    now - 3600,
+                    now - 60 + i,
+                )
+                for i in range(50)
+            ],
+        )
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        # Leave pre-existing freelist pages without running VACUUM.
+        self.db.execute("DELETE FROM rssi_hist WHERE rowid <= 16000")
+        self.db.commit()
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        from lab import runtime as lab_runtime
+
+        before = lab_runtime.sqlite_db_bytes(self.db_path)
+        live = lab_runtime._sqlite_live_bytes(self.db, self.db_path)
+        ceiling = (before + live) // 2
+        self.assertGreater(self.db.execute("PRAGMA freelist_count").fetchone()[0], 0)
+        self.assertGreater(before, ceiling)
+        self.assertLessEqual(live, ceiling)
+
+        traced_sql = []
+        self.db.set_trace_callback(traced_sql.append)
+        try:
+            ok = rf_collector.prune_db(
+                self.db,
+                now=now + 10,
+                max_db_bytes=ceiling,
+                db_path=self.db_path,
+            )
+        finally:
+            self.db.set_trace_callback(None)
+
+        vacuum_calls = [s for s in traced_sql if s.strip().upper().startswith("VACUUM")]
+        self.assertTrue(ok)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 4000)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 50)
+        self.assertEqual(len(vacuum_calls), 1)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
     def test_explain_query_plan_uses_indexes_for_all_rf_db_tables(self):
         self._create_lazy_lte_tables()
         now = 1_750_000_000.0
