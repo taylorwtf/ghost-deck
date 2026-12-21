@@ -24,6 +24,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from deck.lab.sensor_probe import (
+    DEFAULT_BRIDGE_STALE_SEC,
     DEFAULT_JSONL_BACKUPS,
     DEFAULT_JSONL_FILE,
     DEFAULT_JSONL_MAX_BYTES,
@@ -32,16 +33,22 @@ from deck.lab.sensor_probe import (
     SENSOR_TYPES,
     STATUS_LIVE,
     STATUS_READY,
+    STATUS_STANDBY_BRIDGE_INVALID,
+    STATUS_STANDBY_BRIDGE_MISSING,
+    STATUS_STANDBY_BRIDGE_STALE,
     STATUS_STANDBY_ENABLE_FAILED,
     STATUS_STANDBY_NO_DATA,
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_READ_ERROR,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
+    get_bridge_dir,
 )
 from deck.lab.sensor_probe.discovery import (
+    BridgeSnapshot,
     HardwareInventory,
     SensorActivator,
+    SensorBridgeBackend,
     SensorDescriptor,
     probe_hardware,
     read_iio_sample,
@@ -62,7 +69,7 @@ from deck.lab.sensor_probe.io_utils import (
 
 
 class SensorHandle:
-    """Manages an active evdev fd or IIO reader for one sensor type."""
+    """Manages an active evdev fd, IIO reader, or Android bridge reader for one sensor type."""
 
     def __init__(self, desc: SensorDescriptor) -> None:
         self.desc = desc
@@ -70,6 +77,8 @@ class SensorHandle:
         self.status: str = desc.status
         self.last_error: Optional[str] = None
         self.last_sample_ts: Optional[float] = None
+        self.last_bridge_ts: Optional[float] = None
+        self.last_accuracy: Optional[int] = None
         self.last_sample: Optional[Dict[str, Any]] = None
         self.sample_count: int = 0
         self.vec_assembler: Optional[EvdevVectorAssembler] = None
@@ -132,10 +141,25 @@ class LabFusionDaemon:
         scale_overrides: Optional[Dict[str, float]] = None,
         jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
         jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
+        bridge_dir: Optional[str] = None,
+        bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        backend_mode: str = "auto",
     ) -> None:
+        mode = (backend_mode or "auto").strip().lower()
+        if mode not in ("auto", "sysfs", "bridge"):
+            raise ValueError(f"Unsupported backend_mode: {backend_mode!r}")
+
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.dev_root = dev_root
+        self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
+        self.bridge_stale_sec = max(0.1, float(bridge_stale_sec))
+        self.backend_mode = mode
+        self.bridge_backend = SensorBridgeBackend(
+            bridge_dir=self.bridge_dir,
+            stale_sec=self.bridge_stale_sec,
+        )
+        self.last_bridge_snapshot: Optional[BridgeSnapshot] = None
         self.state_file = state_file
         self.jsonl_file = jsonl_file
         self.lock_file = lock_file
@@ -172,6 +196,8 @@ class LabFusionDaemon:
 
     def _attach_inventory(self, inventory: HardwareInventory) -> None:
         self.inventory = inventory
+        if inventory.bridge is not None:
+            self.last_bridge_snapshot = inventory.bridge
         for stype in SENSOR_TYPES:
             desc = inventory.sensors[stype]
             existing = self.handles.get(stype)
@@ -182,6 +208,7 @@ class LabFusionDaemon:
                 and existing.status in (STATUS_LIVE, STATUS_STANDBY_NO_DATA)
                 and existing.desc.source_kind == desc.source_kind
                 and existing.desc.evdev_path == desc.evdev_path
+                and existing.desc.bridge_path == desc.bridge_path
                 and (
                     existing.desc.source_kind != "evdev"
                     or existing.fd is not None
@@ -203,8 +230,13 @@ class LabFusionDaemon:
                         continue
                 if desc.source_kind == "evdev":
                     handle.open_evdev()
-                elif desc.source_kind == "iio":
+                elif desc.source_kind in ("iio", "android_bridge"):
                     handle.status = STATUS_STANDBY_NO_DATA
+            elif desc.source_kind == "android_bridge" and inventory.bridge is not None:
+                reading = inventory.bridge.sensors.get(stype)
+                handle.last_error = (
+                    reading.error if reading is not None else inventory.bridge.error
+                )
             self.handles[stype] = handle
 
     def rescan(self) -> HardwareInventory:
@@ -216,16 +248,95 @@ class LabFusionDaemon:
             proc_root=self.proc_root,
             dev_root=self.dev_root,
             scale_overrides=self.scale_overrides,
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=self.bridge_stale_sec,
+            backend_mode=self.backend_mode,
         )
         self._attach_inventory(inv)
         return inv
 
-    def poll_once(self) -> int:
-        """Poll all active evdev and IIO sensors once. Returns number of new samples."""
+    def _poll_bridge(self, now: Optional[float] = None) -> int:
+        """Poll Android SensorManager bridge once for all bridge-backed handles."""
+        bridge_handles = [
+            (stype, h)
+            for stype, h in self.handles.items()
+            if h.desc.source_kind == "android_bridge"
+        ]
+        if not bridge_handles:
+            return 0
+
+        snap = self.bridge_backend.read_snapshot(now=now)
+        self.last_bridge_snapshot = snap
+
+        if snap.status in (
+            STATUS_STANDBY_BRIDGE_MISSING,
+            STATUS_STANDBY_BRIDGE_STALE,
+            STATUS_STANDBY_BRIDGE_INVALID,
+        ):
+            for _stype, handle in bridge_handles:
+                handle.status = snap.status
+                handle.last_error = snap.error
+            return 0
+
         new_samples = 0
+        for stype, handle in bridge_handles:
+            reading = snap.sensors.get(stype)
+            if reading is None:
+                handle.status = STATUS_STANDBY_NO_HARDWARE
+                handle.last_error = "sensor_absent_in_bridge"
+                continue
+            if reading.status != STATUS_LIVE or reading.values is None or reading.ts is None:
+                handle.status = reading.status
+                handle.last_error = reading.error
+                handle.last_accuracy = reading.accuracy
+                continue
+
+            handle.status = STATUS_LIVE
+            handle.last_error = None
+            handle.last_accuracy = reading.accuracy
+            if reading.sensor_name and not handle.desc.device_name:
+                handle.desc.device_name = reading.sensor_name
+
+            # Deduplicate unchanged snapshots so gyro integration dt is never double-counted
+            if handle.last_bridge_ts is not None and reading.ts == handle.last_bridge_ts:
+                continue
+
+            handle.last_bridge_ts = reading.ts
+            handle.last_sample_ts = reading.ts
+            handle.sample_count += 1
+            new_samples += 1
+
+            if stype == "baro":
+                pressure = reading.values["pressure_hpa"]
+                handle.last_sample = {
+                    "pressure_hpa": round(pressure, 3),
+                    "unit": reading.unit,
+                    "accuracy": reading.accuracy,
+                    "stale": False,
+                }
+                self.fusion.update_pressure(pressure)
+            else:
+                x = reading.values["x"]
+                y = reading.values["y"]
+                z = reading.values["z"]
+                handle.last_sample = {
+                    "x": round(x, 5),
+                    "y": round(y, 5),
+                    "z": round(z, 5),
+                    "unit": reading.unit,
+                    "accuracy": reading.accuracy,
+                    "stale": False,
+                }
+                self._feed_fusion_vector(stype, x, y, z, reading.ts)
+
+        return new_samples
+
+    def poll_once(self, now: Optional[float] = None) -> int:
+        """Poll all active evdev, IIO, and Android bridge sensors once."""
+        new_samples = self._poll_bridge(now=now)
         for stype in SENSOR_TYPES:
             handle = self.handles.get(stype)
-            if handle is None:
+            if handle is None or handle.desc.source_kind == "android_bridge":
                 continue
 
             if handle.desc.source_kind == "evdev" and handle.fd is not None:
@@ -343,25 +454,45 @@ class LabFusionDaemon:
                     "source_kind": h.desc.source_kind,
                     "device_name": h.desc.device_name,
                     "evdev_path": h.desc.evdev_path,
+                    "bridge_path": h.desc.bridge_path,
                     "sysfs_enable_path": h.desc.sysfs_enable_path,
                     "scale": h.desc.scale,
                     "scale_source": h.desc.scale_source,
+                    "accuracy": h.last_accuracy,
                     "sample_count": h.sample_count,
                     "last_sample": h.last_sample,
                     "last_sample_ts": h.last_sample_ts,
                     "error": h.last_error,
                 }
 
+        bridge_summary: Optional[Dict[str, Any]] = None
+        if self.last_bridge_snapshot is not None:
+            bridge_summary = {
+                "status": self.last_bridge_snapshot.status,
+                "bridge_dir": self.last_bridge_snapshot.bridge_dir,
+                "bridge_path": self.last_bridge_snapshot.bridge_path,
+                "ts": self.last_bridge_snapshot.ts,
+                "age_s": (
+                    round(self.last_bridge_snapshot.age_s, 4)
+                    if self.last_bridge_snapshot.age_s is not None
+                    else None
+                ),
+                "source": self.last_bridge_snapshot.source,
+                "error": self.last_bridge_snapshot.error,
+            }
+
         return {
             "ts": now,
             "pid": os.getpid(),
             "daemon_status": daemon_status,
+            "backend_mode": self.backend_mode,
             "sysfs_mounted": (
                 self.inventory.sysfs.mounted if self.inventory else False
             ),
             "sysfs_reason": (
                 self.inventory.sysfs.reason if self.inventory else "not_probed"
             ),
+            "android_bridge": bridge_summary,
             "orientation": {
                 "pitch_deg": fused.pitch_deg,
                 "roll_deg": fused.roll_deg,
@@ -459,7 +590,11 @@ class LabFusionDaemon:
                 if duration_s is not None and (now_mono - start_mono) >= duration_s:
                     break
 
-                if self._need_rescan and (
+                all_standby = all(
+                    h.status.startswith("STANDBY")
+                    for h in self.handles.values()
+                )
+                if (self._need_rescan or all_standby) and (
                     now_mono - self._last_rescan_ts >= self.rescan_interval_s
                 ):
                     self.rescan()
@@ -530,6 +665,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sys-root", default="/sys")
     parser.add_argument("--proc-root", default="/proc")
     parser.add_argument("--dev-root", default="/dev")
+    parser.add_argument("--bridge-dir", default=get_bridge_dir())
+    parser.add_argument("--bridge-stale-sec", type=float, default=DEFAULT_BRIDGE_STALE_SEC)
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "sysfs", "bridge"),
+        default="auto",
+        help="Sensor backend mode: auto (sysfs/evdev + bridge), sysfs, or bridge.",
+    )
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--jsonl-file", default=DEFAULT_JSONL_FILE)
     parser.add_argument("--jsonl-max-bytes", type=int, default=DEFAULT_JSONL_MAX_BYTES)
@@ -570,6 +713,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         scale_overrides=overrides,
         jsonl_max_bytes=args.jsonl_max_bytes,
         jsonl_backups=args.jsonl_backups,
+        bridge_dir=args.bridge_dir,
+        bridge_stale_sec=args.bridge_stale_sec,
+        backend_mode=args.backend,
     )
     return daemon.run(duration_s=args.duration)
 
