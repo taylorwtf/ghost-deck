@@ -3382,6 +3382,10 @@ class H(BaseHTTPRequestHandler):
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
+        elif path_only == "/api/version":
+            try: v=open(os.path.join(DECK_DIR,'VERSION')).read().strip()
+            except Exception: v='unknown'
+            self._send(200, json.dumps({'version': v}))
         elif path_only.startswith('/assets/'):
             name = os.path.basename(path_only)
             self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
