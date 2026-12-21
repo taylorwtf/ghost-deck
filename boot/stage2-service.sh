@@ -264,7 +264,7 @@ stage2_log() {
 _s2_log() {
   stage2_log "$1"
   if [ "${_s2_lib_loaded:-0}" -eq 1 ] && prepare_host_log; then
-    printf '%s\n' "$1" >> "$HOST_LOG"
+    ( umask 077 && printf '%s\n' "$1" >> "$HOST_LOG" )
   fi
 }
 
@@ -697,6 +697,9 @@ _s2_launch_py() {
   fi
   if _s2_prepare_deck_log; then
     _lp_log="$STAGE2_DECK_LOG"
+    if [ ! -e "$_lp_log" ]; then
+      ( umask 077 && : >> "$_lp_log" )
+    fi
   else
     _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); launching $_lp_name without log file"
     _lp_log="/dev/null"
