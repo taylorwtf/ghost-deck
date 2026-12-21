@@ -212,7 +212,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         )
         self.db.commit()
 
-        scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t0\t-58\t[WPA2] CorpWiFi\n"
+        scan_output = "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t2437\t-58\t[WPA2]\tCorpWiFi\n"
         # Cycle 1: monotonic=4000 (>= 3600) triggers prune, sets last_prune=4001.
         # Cycle 2: monotonic=4016 (diff 15 < 3600) skips prune.
         state = self._run_main_cycles(
