@@ -254,6 +254,66 @@ class TestGuardToggle(unittest.TestCase):
         popen_mock.assert_called_once()
         self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), "515151")
 
+    def test_end_to_end_guard_toggle_mode_starts_and_stops_cleanly(self) -> None:
+        deck_server.GUARD_EXTRA_ARGS = (
+            "--interval",
+            "0.1",
+            "--sys-root",
+            str(self.sys_root),
+            "--proc-root",
+            str(self.proc_root),
+            "--lock-path",
+            os.path.join(self.tmpdir, "guard_toggle_mode.lock"),
+            "--log-path",
+            os.path.join(self.tmpdir, "guard_toggle_mode.jsonl"),
+        )
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        ctrl_file = self.sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+
+        # 1. Toggle with value="toggle" when stopped starts the guard
+        res_start = deck_server.do_action(
+            {"action": "guard_toggle", "value": "toggle"}, auth_token=self.token
+        )
+        self.assertTrue(res_start["ok"])
+        self.assertNotIn("already_running", res_start)
+        pid = res_start["pid"]
+        self._spawned_pids.append(pid)
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if state_file.is_file() and ctrl_file.read_text(encoding="utf-8").strip() == "0":
+                break
+            time.sleep(0.05)
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
+
+        # 2. Toggle with omitted value when running stops the guard
+        res_stop = deck_server.do_action(
+            {"action": "guard_toggle"}, auth_token=self.token
+        )
+        self.assertEqual(res_stop, {"ok": True})
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not deck_server._is_guard_pid_alive(pid) and ctrl_file.read_text(encoding="utf-8").strip() == "1":
+                break
+            time.sleep(0.05)
+
+        self.assertFalse(deck_server._is_guard_pid_alive(pid))
+        self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+
+    def test_guard_toggle_rejects_unknown_values(self) -> None:
+        for bad_val in ("restart", "yes", "", 0, True):
+            with self.subTest(value=bad_val):
+                with mock.patch.object(deck_server.subprocess, "Popen") as popen_mock:
+                    res = deck_server.do_action(
+                        {"action": "guard_toggle", "value": bad_val}, auth_token=self.token
+                    )
+                self.assertFalse(res["ok"])
+                self.assertIn("err", res)
+                popen_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

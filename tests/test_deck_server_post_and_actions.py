@@ -31,6 +31,7 @@ class TestDoActionHardening(unittest.TestCase):
         self._orig_token = deck_server.AUTH_TOKEN
         self._orig_sent = deck_server.SENT
         self._orig_webhook = deck_server.WEBHOOK_URL
+        self._orig_gov = deck_server.STATE.get("gov")
         deck_server.AUTH_TOKEN = self.token
         deck_server.SENT = self.tmpdir
         deck_server.WEBHOOK_URL = ""
@@ -39,6 +40,7 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.AUTH_TOKEN = self._orig_token
         deck_server.SENT = self._orig_sent
         deck_server.WEBHOOK_URL = self._orig_webhook
+        deck_server.STATE["gov"] = self._orig_gov
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_restart_chroot_uses_detached_popen(self):
@@ -153,6 +155,135 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(res, {"ok": True, "v": 200})
         with open(bright_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "200")
+
+    def test_guard_toggle_omitted_and_toggle_modes_and_invalid_value(self):
+        pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
+        fake_proc = mock.Mock(pid=6543)
+
+        # Stopped -> omitted value starts guard
+        with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen:
+            res = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True, "pid": 6543})
+        mock_popen.assert_called_once()
+
+        # Live -> "toggle" stops guard
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill") as mock_kill, \
+             mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
+            res = deck_server.do_action({"action": "guard_toggle", "value": "toggle"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        mock_kill.assert_called_once_with(6543, signal.SIGTERM)
+        mock_popen.assert_not_called()
+        with open(pidf, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "")
+
+        # Live -> omitted value also stops guard
+        with open(pidf, "w", encoding="utf-8") as f:
+            f.write("7777\n")
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill") as mock_kill:
+            res = deck_server.do_action({"action": "guard_toggle"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True})
+        mock_kill.assert_called_once_with(7777, signal.SIGTERM)
+
+        # Unknown values are rejected with error dict
+        for bad_val in ("invalid", "", 123, True):
+            res = deck_server.do_action({"action": "guard_toggle", "value": bad_val}, auth_token=self.token)
+            self.assertFalse(res["ok"], f"Expected failure for guard_toggle={bad_val!r}")
+            self.assertIn("err", res)
+
+    def test_governor_cycle_and_omitted_modes_and_fallbacks(self):
+        gov_file = os.path.join(self.tmpdir, "scaling_governor")
+        with open(gov_file, "w", encoding="utf-8") as f:
+            f.write("powersave")
+
+        # Omitted value -> interactive
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+            res1 = deck_server.do_action({"action": "governor"}, auth_token=self.token)
+        self.assertEqual(res1, {"ok": True, "gov": "interactive"})
+        self.assertEqual(deck_server.STATE["gov"], "interactive")
+
+        # Explicit "cycle" -> performance
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+            res2 = deck_server.do_action({"action": "governor", "value": "cycle"}, auth_token=self.token)
+        self.assertEqual(res2, {"ok": True, "gov": "performance"})
+        self.assertEqual(deck_server.STATE["gov"], "performance")
+
+        # Explicit None -> wraps to powersave
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+            res3 = deck_server.do_action({"action": "governor", "value": None}, auth_token=self.token)
+        self.assertEqual(res3, {"ok": True, "gov": "powersave"})
+        self.assertEqual(deck_server.STATE["gov"], "powersave")
+
+        # Unreadable sysfs falls back to STATE["gov"]
+        deck_server.STATE["gov"] = "interactive"
+        with mock.patch.object(deck_server.glob, "glob", return_value=[]), \
+             mock.patch.object(deck_server, "rd", return_value=None):
+            res_fb = deck_server.do_action({"action": "governor", "value": "cycle"}, auth_token=self.token)
+        self.assertEqual(res_fb, {"ok": True, "gov": "performance"})
+        self.assertEqual(deck_server.STATE["gov"], "performance")
+
+        # Unknown sysfs governor falls back to powersave
+        with open(gov_file, "w", encoding="utf-8") as f:
+            f.write("schedutil")
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+            res_unk = deck_server.do_action({"action": "governor", "value": "cycle"}, auth_token=self.token)
+        self.assertEqual(res_unk, {"ok": True, "gov": "powersave"})
+        self.assertEqual(deck_server.STATE["gov"], "powersave")
+
+        # Invalid explicit governor still returns {"ok": False}
+        res_bad = deck_server.do_action({"action": "governor", "value": "ondemand"}, auth_token=self.token)
+        self.assertEqual(res_bad, {"ok": False})
+
+    def test_brightness_step_omitted_wrap_fallback_and_low_max(self):
+        bright_file = os.path.join(self.tmpdir, "brightness")
+        max_file = os.path.join(self.tmpdir, "max_brightness")
+        real_open = open
+
+        def _fake_open(path, *args, **kwargs):
+            if path == "/sys/class/leds/lcd-backlight/brightness":
+                return real_open(bright_file, *args, **kwargs)
+            if path == "/sys/class/leds/lcd-backlight/max_brightness":
+                return real_open(max_file, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
+
+        with open(max_file, "w", encoding="utf-8") as f:
+            f.write("255")
+        with open(bright_file, "w", encoding="utf-8") as f:
+            f.write("200")
+
+        with mock.patch("builtins.open", side_effect=_fake_open):
+            # Omitted value steps from 200 -> 251 (step = round(255/5) = 51)
+            res1 = deck_server.do_action({"action": "brightness"}, auth_token=self.token)
+            self.assertEqual(res1, {"ok": True, "v": 251})
+            # Explicit "step" clamps at max_brightness (255)
+            res2 = deck_server.do_action({"action": "brightness", "value": "step"}, auth_token=self.token)
+            self.assertEqual(res2, {"ok": True, "v": 255})
+            # At max_brightness wraps back to 10
+            res3 = deck_server.do_action({"action": "brightness", "value": "step"}, auth_token=self.token)
+            self.assertEqual(res3, {"ok": True, "v": 10})
+            # Steps up cleanly from 10 -> 61
+            res4 = deck_server.do_action({"action": "brightness"}, auth_token=self.token)
+            self.assertEqual(res4, {"ok": True, "v": 61})
+
+        # Unreadable current brightness falls back to 128
+        os.unlink(bright_file)
+        with mock.patch("builtins.open", side_effect=_fake_open):
+            res_fb = deck_server.do_action({"action": "brightness", "value": "step"}, auth_token=self.token)
+        self.assertEqual(res_fb, {"ok": True, "v": 128})
+
+        # Panel with max_brightness < 10 never exceeds mx
+        with open(max_file, "w", encoding="utf-8") as f:
+            f.write("5")
+        with open(bright_file, "w", encoding="utf-8") as f:
+            f.write("4")
+        with mock.patch("builtins.open", side_effect=_fake_open):
+            res_low1 = deck_server.do_action({"action": "brightness", "value": "step"}, auth_token=self.token)
+            self.assertEqual(res_low1, {"ok": True, "v": 5})
+            res_low2 = deck_server.do_action({"action": "brightness", "value": "step"}, auth_token=self.token)
+            self.assertEqual(res_low2, {"ok": True, "v": 1})
+            res_low_exp = deck_server.do_action({"action": "brightness", "value": 99}, auth_token=self.token)
+            self.assertEqual(res_low_exp, {"ok": True, "v": 5})
 
     def test_webhook_closes_response_and_handles_url_error(self):
         deck_server.WEBHOOK_URL = "http://127.0.0.1:1/hook"

@@ -1502,10 +1502,18 @@ def _read_battery_capacity():
         return None
 
 
+GOVERNOR_CYCLE = ("powersave", "interactive", "performance")
+
+
 def _handle_guard_toggle(value):
     pidf = f"{SENT}/guard-daemon.pid"
     statef = f"{SENT}/guard.state"
     pid = _parse_guard_pid(rd(pidf))
+
+    if value in (None, "toggle"):
+        value = "off" if (pid is not None and _is_guard_pid_alive(pid)) else "on"
+    elif value not in ("on", "off"):
+        return {"ok": False, "err": f"invalid guard_toggle value: {value!r}"}
 
     if value == "off":
         stopped_live = False
@@ -1586,23 +1594,59 @@ def do_action(p, auth_token=None):
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
+        gov_paths = None
+        if g in (None, "cycle"):
+            gov_paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
+            cur = rd(gov_paths[0]) if gov_paths else rd("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+            if not cur:
+                with LOCK:
+                    cur = STATE.get("gov")
+            if cur in GOVERNOR_CYCLE:
+                g = GOVERNOR_CYCLE[(GOVERNOR_CYCLE.index(cur) + 1) % len(GOVERNOR_CYCLE)]
+            else:
+                g = GOVERNOR_CYCLE[0]
+        if g not in GOVERNOR_CYCLE:
+            return {"ok": False}
         try:
-            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            paths = gov_paths if gov_paths is not None else glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor")
+            for c in paths:
                 with open(c, "w") as f:
                     f.write(g)
+            with LOCK:
+                STATE["gov"] = g
             evt("CTRL", f"governor -> {g}")
             return {"ok": True, "gov": g}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "brightness":
         try:
-            raw_val = p.get("value", 128)
-            if isinstance(raw_val, bool):
-                raise ValueError("invalid brightness value")
-            v = int(raw_val)
-            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-            v = max(10, min(mx, v))
+            raw_mx = rd("/sys/class/leds/lcd-backlight/max_brightness", 255)
+            try:
+                mx = int(raw_mx)
+            except (TypeError, ValueError):
+                mx = 255
+            if mx < 1:
+                mx = 255
+            min_v = 10 if mx >= 10 else 1
+            if "value" not in p or p.get("value") == "step":
+                raw_cur = rd("/sys/class/leds/lcd-backlight/brightness")
+                try:
+                    cur = int(raw_cur)
+                except (TypeError, ValueError):
+                    cur = None
+                if cur is None:
+                    v = min(mx, max(min_v, 128))
+                elif cur >= mx:
+                    v = min_v
+                else:
+                    step = max(1, round(mx / 5))
+                    v = min(mx, max(min_v, cur + step))
+            else:
+                raw_val = p["value"]
+                if isinstance(raw_val, bool):
+                    raise ValueError("invalid brightness value")
+                v = int(raw_val)
+                v = min(mx, max(min_v, v))
             with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
                 f.write(str(v))
             evt("CTRL", f"brightness -> {v}/{mx}")

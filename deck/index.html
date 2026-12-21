@@ -1913,15 +1913,19 @@ var ACTS=[
  ["selfpull","SELF-PULL","tablet fetches latest captures from i9"],
  ["export","EXPORT","snapshot CSV bundle + hash manifest"],
  ["reload_kiosk","RELOAD KIOSK","refresh the kiosk webview"],
- ["brightness","BRIGHTNESS +","raise screen brightness one step"],
- ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset"],
- ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
+ ["brightness","BRIGHTNESS +","raise screen brightness one step","step"],
+ ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset","cycle"],
+ ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard","toggle"],
  ["webhook","TEST WEBHOOK","fire a test event to the HA webhook"]];
-function act(a,label){fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
- body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+function act(a,label,val){
+ var payload={action:a};
+ if(val!==undefined)payload.value=val;
+ fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
+ body:JSON.stringify(payload)}).then(function(r){return r.json()}).then(function(d){
  var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
  var ok=d&&d.ok!==false;
- var msg=ok?((d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
+ var detail=d?(d.msg||d.dir||(d.gov!==undefined?String(d.gov):null)||(d.v!==undefined?String(d.v):null)||(d.pid!==undefined?("pid "+d.pid):null)||"ok"):"ok";
+ var msg=ok?(detail+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"")):("ERR "+((d&&d.err)||"unknown"));
  toast(label+": "+msg);
  if(typeof drawACTLog==="function")drawACTLog();
  if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
@@ -1931,13 +1935,17 @@ function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'">'+ACTS[i][1]+'</span>'+
+  var vattr=(ACTS[i].length>3&&ACTS[i][3]!==undefined&&ACTS[i][3]!==null)?(' data-val="'+ACTS[i][3]+'"'):"";
+  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'"'+vattr+'>'+ACTS[i][1]+'</span>'+
    '<div class="legend">'+ACTS[i][2]+'</div></div>';}
  $("actGrid").innerHTML=h;
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
-  if(t&&t.getAttribute("data-a"))act(t.getAttribute("data-a"),t.textContent);};
+  if(t&&t.getAttribute("data-a")){
+   var v=t.getAttribute("data-val");
+   act(t.getAttribute("data-a"),t.textContent,v!==null?v:undefined);
+  }};
  $("btnExport").onclick=function(){act("export","EXPORT");};}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
