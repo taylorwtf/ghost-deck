@@ -17,6 +17,7 @@ Reuses ``deck/lab/gates.py`` to evaluate Gates 1-4:
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -191,6 +192,171 @@ def _run_offline_self_check() -> Dict[str, Any]:
                 f"room attribution failed for {room.room_id}: "
                 f"got state={res['overall_state']} active={res['active_room']}"
             )
+
+    # 7. Verify Fresnel anchor weight polarity (intersecting room never penalized on equal residuals)
+    living_room = fp.get_room("living_room")
+    assert living_room is not None
+    fresnel_bssid = "aa:bb:cc:dd:ff:01"
+    fresnel_quiet = {
+        fresnel_bssid: {
+            "mean_rssi_dbm": -60.0,
+            "variance_dbm2": 1.0,
+            "std_dbm": 1.0,
+            "sample_count": 6,
+        }
+    }
+    identical_prof = {
+        "calibrated": True,
+        "sample_count": 6,
+        "bssid_profiles": {
+            fresnel_bssid: {
+                "mean_rssi_dbm": -66.0,
+                "variance_dbm2": 1.0,
+                "std_dbm": 1.0,
+                "delta_rssi_dbm": -6.0,
+                "variance_ratio": 1.0,
+                "perturbation_score": 6.0,
+                "sample_count": 6,
+            }
+        },
+    }
+    fresnel_fp = FloorplanConfig.default(
+        ap_anchors={
+            fresnel_bssid: APAnchor(
+                bssid=fresnel_bssid,
+                position=Point3D(
+                    x=living_room.centroid_m.x,
+                    y=living_room.centroid_m.y,
+                    z=2.2,
+                ),
+                freq_mhz=2437.0,
+                label="living_room",
+            )
+        }
+    )
+    fresnel_scorer = RoomOccupancyScorer(
+        floorplan=fresnel_fp,
+        calibration={
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fresnel_fp.to_dict(),
+            "quiet_baseline": fresnel_quiet,
+            "rooms": {
+                "living_room": dict(identical_prof, room_id="living_room"),
+                "patio": dict(identical_prof, room_id="patio"),
+            },
+        },
+    )
+    fresnel_res = fresnel_scorer.score(
+        {fresnel_bssid: {"rssi_dbm": -64.5, "variance_dbm2": 1.0}},
+        sample_ts=now,
+        now=now,
+    )
+    fresnel_by_id = {r["room_id"]: r for r in fresnel_res["rooms"]}
+    lr_post = fresnel_by_id["living_room"]["bayesian_posterior"]
+    patio_post = fresnel_by_id["patio"]["bayesian_posterior"]
+    if lr_post is None or patio_post is None or lr_post < patio_post:
+        failures.append(
+            f"Fresnel weight polarity inverted: living_room={lr_post} < patio={patio_post}"
+        )
+
+    # 8. Verify 20-AP ambient dilution does not collapse occupancy to QUIET (narrow & wide profiles)
+    twenty_bssids = [f"20:20:30:40:50:{i + 1:02x}" for i in range(20)]
+    twenty_quiet = {
+        b: {
+            "mean_rssi_dbm": -60.0,
+            "variance_dbm2": 1.0,
+            "std_dbm": 1.0,
+            "sample_count": 6,
+        }
+        for b in twenty_bssids
+    }
+    twenty_live = {
+        b: (
+            {"rssi_dbm": -62.5, "variance_dbm2": 1.0}
+            if i < 2
+            else {"rssi_dbm": -60.0, "variance_dbm2": 1.0}
+        )
+        for i, b in enumerate(twenty_bssids)
+    }
+    for profile_label, profile_bssids in (
+        ("2-BSSID", twenty_bssids[:2]),
+        ("20-BSSID", twenty_bssids),
+    ):
+        bssid_profs = {
+            b: {
+                "mean_rssi_dbm": -62.5 if i < 2 else -60.0,
+                "variance_dbm2": 1.0,
+                "std_dbm": 1.0,
+                "delta_rssi_dbm": -2.5 if i < 2 else 0.0,
+                "variance_ratio": 1.0,
+                "perturbation_score": 2.5 if i < 2 else 0.0,
+                "sample_count": 6,
+            }
+            for i, b in enumerate(profile_bssids)
+        }
+        dil_scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": twenty_quiet,
+                "rooms": {
+                    "living_room": {
+                        "room_id": "living_room",
+                        "calibrated": True,
+                        "sample_count": 6,
+                        "bssid_profiles": bssid_profs,
+                    }
+                },
+            },
+        )
+        dil_res = dil_scorer.score(twenty_live, sample_ts=now, now=now)
+        if dil_res["overall_state"] != STATE_OCCUPIED or dil_res["active_room"] != "living_room":
+            failures.append(
+                f"20-AP ambient dilution failed ({profile_label}): "
+                f"state={dil_res['overall_state']} active={dil_res['active_room']}"
+            )
+
+    # 9. Verify opposite-sign RSSI rejection (-6 dB shadowing vs +6 dB reflection)
+    shadow_res = fresnel_scorer.score(
+        {fresnel_bssid: {"rssi_dbm": -66.0, "variance_dbm2": 1.0}},
+        sample_ts=now,
+        now=now,
+    )
+    reflect_res = fresnel_scorer.score(
+        {fresnel_bssid: {"rssi_dbm": -54.0, "variance_dbm2": 1.0}},
+        sample_ts=now,
+        now=now,
+    )
+    shadow_lr = {r["room_id"]: r for r in shadow_res["rooms"]}["living_room"]
+    reflect_lr = {r["room_id"]: r for r in reflect_res["rooms"]}["living_room"]
+    if (
+        reflect_lr["probability"] is None
+        or shadow_lr["probability"] is None
+        or reflect_lr["probability"] >= shadow_lr["probability"]
+        or reflect_lr["cosine_similarity"] >= shadow_lr["cosine_similarity"]
+    ):
+        failures.append(
+            "opposite-sign RSSI reflection was not rejected relative to calibrated shadowing"
+        )
+
+    # 10. Verify non-finite timestamps return STANDBY with sample_ts=None and strict JSON
+    for bad_ts in (float("nan"), float("inf")):
+        bad_res = scorer.score(
+            {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=bad_ts,
+            now=now,
+        )
+        if (
+            bad_res["overall_state"] != STATE_STANDBY
+            or bad_res["active_room"] is not None
+            or bad_res["sample_ts"] is not None
+        ):
+            failures.append(f"non-finite sample_ts={bad_ts} did not return STANDBY with sample_ts=None")
+        try:
+            json.dumps(bad_res, allow_nan=False)
+        except ValueError:
+            failures.append(f"non-finite sample_ts={bad_ts} failed strict JSON serialization")
 
     return {
         "passed": len(failures) == 0,

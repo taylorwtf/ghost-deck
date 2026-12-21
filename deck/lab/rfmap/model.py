@@ -83,6 +83,62 @@ def _mean_and_variance(values: Sequence[float]) -> Tuple[float, float]:
     return mean, var
 
 
+FeatureVec = Tuple[float, float]
+
+
+def _as_channels(value: Union[float, FeatureVec]) -> FeatureVec:
+    """Normalize a scalar or 2-channel perturbation value to ``(delta_z, var_z)``."""
+    if isinstance(value, tuple) and len(value) == 2:
+        return float(value[0]), float(value[1])
+    return float(value), 0.0
+
+
+def _channel_magnitude(value: Union[float, FeatureVec]) -> float:
+    """Return Euclidean magnitude ``hypot(delta_z, var_z)`` of a perturbation feature."""
+    d, v = _as_channels(value)
+    return math.hypot(d, v)
+
+
+def _finite_float_opt(value: Any) -> Optional[float]:
+    """Convert ``value`` to a finite float, rejecting booleans and NaN/Inf."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def compute_bssid_perturbation_channels(
+    *,
+    live_rssi_dbm: Optional[float],
+    live_variance_dbm2: Optional[float],
+    quiet_mean_dbm: float,
+    quiet_variance_dbm2: float,
+    quiet_std_dbm: float,
+    min_std_dbm: float = DEFAULT_MIN_STD_DBM,
+) -> FeatureVec:
+    """Compute signed RSSI delta and excess multipath variance channels for one BSSID.
+
+    Returns ``(delta_term, var_term)`` where:
+    - ``delta_term = (live_rssi_dbm - quiet_mean_dbm) / eff_std`` (signed)
+    - ``var_term = sqrt(max(0, live_var - quiet_var)) / eff_std`` (non-negative)
+    """
+    eff_std = max(float(quiet_std_dbm), float(min_std_dbm))
+    delta_term = 0.0
+    if live_rssi_dbm is not None and is_valid_rssi(live_rssi_dbm):
+        delta_term = (float(live_rssi_dbm) - float(quiet_mean_dbm)) / eff_std
+
+    var_term = 0.0
+    live_var_f = _finite_float_opt(live_variance_dbm2)
+    if live_var_f is not None:
+        excess_var = max(0.0, live_var_f - float(quiet_variance_dbm2))
+        var_term = math.sqrt(excess_var) / eff_std
+
+    return round(delta_term, 6), round(var_term, 6)
+
+
 def compute_bssid_perturbation(
     *,
     live_rssi_dbm: Optional[float],
@@ -97,16 +153,14 @@ def compute_bssid_perturbation(
     Combines normalized RSSI level shift ``|live - quiet_mean| / std`` and
     excess multipath variance ``sqrt(max(0, live_var - quiet_var)) / std``.
     """
-    eff_std = max(float(quiet_std_dbm), float(min_std_dbm))
-    delta_term = 0.0
-    if live_rssi_dbm is not None and is_valid_rssi(live_rssi_dbm):
-        delta_term = abs(float(live_rssi_dbm) - float(quiet_mean_dbm)) / eff_std
-
-    var_term = 0.0
-    if live_variance_dbm2 is not None and math.isfinite(float(live_variance_dbm2)):
-        excess_var = max(0.0, float(live_variance_dbm2) - float(quiet_variance_dbm2))
-        var_term = math.sqrt(excess_var) / eff_std
-
+    delta_term, var_term = compute_bssid_perturbation_channels(
+        live_rssi_dbm=live_rssi_dbm,
+        live_variance_dbm2=live_variance_dbm2,
+        quiet_mean_dbm=quiet_mean_dbm,
+        quiet_variance_dbm2=quiet_variance_dbm2,
+        quiet_std_dbm=quiet_std_dbm,
+        min_std_dbm=min_std_dbm,
+    )
     return round(math.hypot(delta_term, var_term), 6)
 
 
@@ -289,8 +343,8 @@ class ScorerConfig:
 
 
 def _weighted_cosine_similarity(
-    live_vec: Mapping[str, float],
-    room_vec: Mapping[str, float],
+    live_vec: Mapping[str, Union[float, FeatureVec]],
+    room_vec: Mapping[str, Union[float, FeatureVec]],
     weights: Mapping[str, float],
 ) -> float:
     dot = 0.0
@@ -299,19 +353,20 @@ def _weighted_cosine_similarity(
     for bssid, lv in live_vec.items():
         if bssid not in room_vec:
             continue
-        rv = room_vec[bssid]
+        ld, lvar = _as_channels(lv)
+        rd, rvar = _as_channels(room_vec[bssid])
         w = max(1e-6, float(weights.get(bssid, 1.0)))
-        dot += w * lv * rv
-        norm_a += w * lv * lv
-        norm_b += w * rv * rv
+        dot += w * (ld * rd + lvar * rvar)
+        norm_a += w * (ld * ld + lvar * lvar)
+        norm_b += w * (rd * rd + rvar * rvar)
     if norm_a <= 1e-12 or norm_b <= 1e-12:
         return 0.0
     return max(0.0, min(1.0, dot / math.sqrt(norm_a * norm_b)))
 
 
 def _room_log_likelihood(
-    live_vec: Mapping[str, float],
-    room_vec: Mapping[str, float],
+    live_vec: Mapping[str, Union[float, FeatureVec]],
+    room_vec: Mapping[str, Union[float, FeatureVec]],
     weights: Mapping[str, float],
     sigma: float,
 ) -> float:
@@ -320,15 +375,17 @@ def _room_log_likelihood(
     for bssid, lv in live_vec.items():
         if bssid not in room_vec:
             continue
-        rv = room_vec[bssid]
+        ld, lvar = _as_channels(lv)
+        rd, rvar = _as_channels(room_vec[bssid])
         w = max(1e-6, float(weights.get(bssid, 1.0)))
-        diff = lv - rv
-        total -= w * (diff * diff) * inv_2var
+        diff_d = ld - rd
+        diff_v = lvar - rvar
+        total -= w * (diff_d * diff_d + diff_v * diff_v) * inv_2var
     return total
 
 
 def _quiet_log_likelihood(
-    live_vec: Mapping[str, float],
+    live_vec: Mapping[str, Union[float, FeatureVec]],
     bssids: Sequence[str],
     weights: Mapping[str, float],
     sigma: float,
@@ -336,9 +393,9 @@ def _quiet_log_likelihood(
     inv_2var = 0.5 / max(1e-6, sigma * sigma)
     total = 0.0
     for bssid in bssids:
-        lv = live_vec.get(bssid, 0.0)
+        ld, lvar = _as_channels(live_vec.get(bssid, (0.0, 0.0)))
         w = max(1e-6, float(weights.get(bssid, 1.0)))
-        total -= w * (lv * lv) * inv_2var
+        total -= w * (ld * ld + lvar * lvar) * inv_2var
     return total
 
 
@@ -412,9 +469,21 @@ class RoomOccupancyScorer:
         ``live_observations`` maps ``bssid -> {"rssi_dbm": float, "variance_dbm2": float}``
         (either field may be provided; variance defaults to 0.0 if omitted).
         """
-        ts_now = time.time() if now is None else float(now)
+        now_invalid = False
+        if now is None:
+            ts_now = time.time()
+        else:
+            parsed_now = _finite_float_opt(now)
+            if parsed_now is None:
+                now_invalid = True
+                ts_now = time.time()
+            else:
+                ts_now = parsed_now
 
-        # 1. Strict ZERO-MOCK: missing or stale RF inputs -> all rooms STANDBY
+        parsed_sample_ts = _finite_float_opt(sample_ts)
+        sample_ts_invalid = sample_ts is not None and parsed_sample_ts is None
+
+        # 1. Strict ZERO-MOCK: missing, non-finite, or stale RF inputs -> all rooms STANDBY
         if not live_observations or sample_ts is None:
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_NO_RF_INPUT)
@@ -423,15 +492,14 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_NO_RF_INPUT,
-                sample_ts=sample_ts,
+                sample_ts=parsed_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
             )
 
-        age_sec = ts_now - float(sample_ts)
-        if age_sec > self.cfg.max_stale_sec or age_sec < -self.cfg.max_stale_sec:
+        if sample_ts_invalid or now_invalid:
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_STALE_RF_INPUT)
                 for r in self.floorplan.rooms
@@ -439,7 +507,28 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_STALE_RF_INPUT,
-                sample_ts=float(sample_ts),
+                sample_ts=None,
+                now=ts_now,
+                rooms_out=rooms_out,
+                active_room=None,
+                perturbation_energy=None,
+            )
+
+        assert parsed_sample_ts is not None
+        age_sec = ts_now - parsed_sample_ts
+        if (
+            not math.isfinite(age_sec)
+            or age_sec > self.cfg.max_stale_sec
+            or age_sec < -self.cfg.max_stale_sec
+        ):
+            rooms_out = [
+                self._standby_room_entry(r.room_id, REASON_STALE_RF_INPUT)
+                for r in self.floorplan.rooms
+            ]
+            return self._wrap_result(
+                overall_state=STATE_STANDBY,
+                reason=REASON_STALE_RF_INPUT,
+                sample_ts=parsed_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
@@ -480,8 +569,8 @@ class RoomOccupancyScorer:
                 perturbation_energy=None,
             )
 
-        # 3. Compute live perturbation vector relative to quiet baseline
-        live_perturbations: Dict[str, float] = {}
+        # 3. Compute live two-channel perturbation vector relative to quiet baseline
+        live_perturbations: Dict[str, FeatureVec] = {}
         for raw_bssid, obs in live_observations.items():
             bssid = normalize_bssid(raw_bssid)
             if not bssid or bssid not in quiet_baseline or not isinstance(obs, Mapping):
@@ -496,9 +585,11 @@ class RoomOccupancyScorer:
             q_mean = float(q["mean_rssi_dbm"])
             q_var = float(q.get("variance_dbm2", 0.0))
             q_std = float(q.get("std_dbm", math.sqrt(max(0.0, q_var))))
-            live_perturbations[bssid] = compute_bssid_perturbation(
+            live_perturbations[bssid] = compute_bssid_perturbation_channels(
                 live_rssi_dbm=float(live_rssi) if live_rssi is not None else None,
-                live_variance_dbm2=float(live_var) if live_var is not None else 0.0,
+                live_variance_dbm2=_finite_float_opt(live_var)
+                if live_var is not None
+                else 0.0,
                 quiet_mean_dbm=q_mean,
                 quiet_variance_dbm2=q_var,
                 quiet_std_dbm=q_std,
@@ -511,7 +602,7 @@ class RoomOccupancyScorer:
 
         # 4. Prepare per-room candidate vectors and identify uncalibrated/standby rooms
         standby_reasons: Dict[str, str] = {}
-        room_vectors: Dict[str, Dict[str, float]] = {}
+        room_vectors: Dict[str, Dict[str, FeatureVec]] = {}
         room_weights: Dict[str, Dict[str, float]] = {}
         room_fresnel_scores: Dict[str, float] = {}
         room_sample_counts: Dict[str, int] = {}
@@ -533,11 +624,36 @@ class RoomOccupancyScorer:
                 standby_reasons[rid] = REASON_UNCALIBRATED
                 continue
 
-            overlap = {
-                b: float(p.get("perturbation_score", 0.0))
-                for b, p in bssid_profs.items()
-                if b in live_perturbations and isinstance(p, Mapping)
-            }
+            overlap: Dict[str, FeatureVec] = {}
+            for b, p in bssid_profs.items():
+                if b not in live_perturbations or not isinstance(p, Mapping):
+                    continue
+                q = quiet_baseline[b]
+                q_mean = float(q["mean_rssi_dbm"])
+                q_var = float(q.get("variance_dbm2", 0.0))
+                q_std = float(q.get("std_dbm", math.sqrt(max(0.0, q_var))))
+                eff_std = max(q_std, float(self.cfg.min_std_dbm))
+
+                delta_rssi = _finite_float_opt(p.get("delta_rssi_dbm"))
+                if delta_rssi is None:
+                    mean_rssi = p.get("mean_rssi_dbm")
+                    if mean_rssi is not None and is_valid_rssi(mean_rssi):
+                        delta_rssi = float(mean_rssi) - q_mean
+
+                if delta_rssi is not None:
+                    delta_z = round(delta_rssi / eff_std, 6)
+                    prof_var = _finite_float_opt(p.get("variance_dbm2"))
+                    if prof_var is not None:
+                        excess_var = max(0.0, prof_var - q_var)
+                        var_z = round(math.sqrt(excess_var) / eff_std, 6)
+                    else:
+                        var_z = 0.0
+                    overlap[b] = (delta_z, var_z)
+                else:
+                    # Legacy profile fallback when signed delta_rssi_dbm is omitted
+                    raw_score = _finite_float_opt(p.get("perturbation_score"))
+                    overlap[b] = (round(raw_score, 6) if raw_score is not None else 0.0, 0.0)
+
             if not overlap:
                 standby_reasons[rid] = REASON_NO_OVERLAPPING_BSSIDS
                 continue
@@ -585,16 +701,32 @@ class RoomOccupancyScorer:
                 perturbation_energy=0.0 if live_perturbations else None,
             )
 
-        # 5. Compute perturbation energy, Bayesian posteriors, and cosine similarities
-        energy = math.sqrt(
-            sum(v * v for v in live_perturbations.values())
-            / max(1, len(live_perturbations))
-        )
-        is_quiet_scene = energy < self.cfg.quiet_energy_threshold
-
+        # 5. Compute salience-weighted perturbation energy, Bayesian posteriors, and cosine similarities
         all_candidate_bssids = sorted(
             {b for vec in room_vectors.values() for b in vec}
         )
+        bssid_salience: Dict[str, float] = {}
+        for b in all_candidate_bssids:
+            bssid_salience[b] = max(
+                _channel_magnitude(vec[b])
+                for vec in room_vectors.values()
+                if b in vec
+            )
+        total_salience = sum(bssid_salience.values())
+        if total_salience > 1e-12:
+            weighted_sq_sum = 0.0
+            for b in all_candidate_bssids:
+                ld, lvar = live_perturbations[b]
+                weighted_sq_sum += bssid_salience[b] * (ld * ld + lvar * lvar)
+            energy = math.sqrt(weighted_sq_sum / total_salience)
+        else:
+            sq_sum = 0.0
+            for b in all_candidate_bssids:
+                ld, lvar = live_perturbations[b]
+                sq_sum += ld * ld + lvar * lvar
+            energy = math.sqrt(sq_sum / max(1, len(all_candidate_bssids)))
+        is_quiet_scene = energy < self.cfg.quiet_energy_threshold
+
         log_likelihoods: Dict[str, float] = {}
         cosine_scores: Dict[str, float] = {}
 
@@ -609,17 +741,25 @@ class RoomOccupancyScorer:
                 w_map,
                 sigma=self.cfg.min_perturbation_std,
             )
-            # Normalize by matched BSSID count so rooms with different BSSID counts compare fairly
-            log_likelihoods[rid] = ll / max(1, len(r_vec))
+            # Normalize by total BSSID weight sum so Fresnel/PHY weights never penalize rooms
+            w_sum = max(
+                1e-6,
+                sum(max(1e-6, float(w_map.get(b, 1.0))) for b in r_vec),
+            )
+            log_likelihoods[rid] = ll / w_sum
 
         # Quiet hypothesis log-likelihood on shared BSSIDs
         quiet_weights = {b: 1.0 for b in all_candidate_bssids}
-        quiet_ll = _quiet_log_likelihood(
-            live_perturbations,
-            all_candidate_bssids,
-            quiet_weights,
-            sigma=self.cfg.min_perturbation_std,
-        ) / max(1, len(all_candidate_bssids))
+        quiet_w_sum = max(1e-6, sum(quiet_weights.values()))
+        quiet_ll = (
+            _quiet_log_likelihood(
+                live_perturbations,
+                all_candidate_bssids,
+                quiet_weights,
+                sigma=self.cfg.min_perturbation_std,
+            )
+            / quiet_w_sum
+        )
         log_likelihoods["__quiet__"] = quiet_ll
 
         posteriors = _softmax(log_likelihoods)
@@ -729,15 +869,26 @@ class RoomOccupancyScorer:
         active_room: Optional[str],
         perturbation_energy: Optional[float],
     ) -> Dict[str, Any]:
+        safe_now = now if math.isfinite(now) else time.time()
+        safe_sample_ts = (
+            round(sample_ts, 3)
+            if (sample_ts is not None and math.isfinite(sample_ts))
+            else None
+        )
+        safe_energy = (
+            perturbation_energy
+            if (perturbation_energy is not None and math.isfinite(perturbation_energy))
+            else None
+        )
         return {
             "schema_version": SCHEMA_VERSION,
-            "ts": round(now, 3),
-            "ts_utc": utc_iso(now),
-            "sample_ts": round(sample_ts, 3) if sample_ts is not None else None,
+            "ts": round(safe_now, 3),
+            "ts_utc": utc_iso(safe_now),
+            "sample_ts": safe_sample_ts,
             "overall_state": overall_state,
             "reason": reason,
             "active_room": active_room,
-            "perturbation_energy": perturbation_energy,
+            "perturbation_energy": safe_energy,
             "floorplan_rev": self.floorplan.plan_rev,
             "ceiling_z_m": self.floorplan.ceiling_z_m,
             "tablet_anchor": self.floorplan.tablet_anchor.to_dict(),

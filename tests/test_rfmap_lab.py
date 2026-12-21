@@ -313,6 +313,308 @@ class TestRoomOccupancyModel(unittest.TestCase):
         self.assertEqual(res_disjoint["overall_state"], STATE_STANDBY)
         self.assertEqual(res_disjoint["reason"], REASON_NO_OVERLAPPING_BSSIDS)
 
+    def test_fresnel_anchor_weight_polarity_never_inverts_room_attribution(self) -> None:
+        now = 1_750_000_000.0
+        base_fp = FloorplanConfig.default()
+        living = base_fp.get_room("living_room")
+        assert living is not None
+
+        b1 = "aa:bb:cc:dd:01:01"
+        b2 = "aa:bb:cc:dd:01:02"
+        ap_anchors = {
+            b1: APAnchor(
+                bssid=b1,
+                position=Point3D(x=living.centroid_m.x, y=living.centroid_m.y, z=2.2),
+                freq_mhz=2437.0,
+                label="living_room",
+            )
+        }
+        fp = FloorplanConfig.default(ap_anchors=ap_anchors)
+        quiet = {
+            b1: {"mean_rssi_dbm": -60.0, "variance_dbm2": 1.0, "std_dbm": 1.0, "sample_count": 6},
+            b2: {"mean_rssi_dbm": -60.0, "variance_dbm2": 1.0, "std_dbm": 1.0, "sample_count": 6},
+        }
+        # Equal residuals on single Fresnel-weighted BSSID: living_room must not lose to patio
+        single_prof = {
+            "calibrated": True,
+            "sample_count": 6,
+            "bssid_profiles": {
+                b1: {
+                    "mean_rssi_dbm": -66.0,
+                    "variance_dbm2": 1.0,
+                    "std_dbm": 1.0,
+                    "delta_rssi_dbm": -6.0,
+                    "variance_ratio": 1.0,
+                    "perturbation_score": 6.0,
+                    "sample_count": 6,
+                }
+            },
+        }
+        scorer_eq = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": quiet,
+                "rooms": {
+                    "living_room": dict(single_prof, room_id="living_room"),
+                    "patio": dict(single_prof, room_id="patio"),
+                },
+            },
+        )
+        res_eq = scorer_eq.score(
+            {b1: {"rssi_dbm": -64.5, "variance_dbm2": 1.0}},
+            sample_ts=now,
+            now=now,
+        )
+        by_id = {r["room_id"]: r for r in res_eq["rooms"]}
+        self.assertGreater(by_id["living_room"]["fresnel_score"], 0.0)
+        self.assertEqual(by_id["patio"]["fresnel_score"], 0.0)
+        self.assertGreaterEqual(
+            by_id["living_room"]["bayesian_posterior"],
+            by_id["patio"]["bayesian_posterior"],
+        )
+        self.assertGreaterEqual(
+            by_id["living_room"]["probability"],
+            by_id["patio"]["probability"],
+        )
+
+        # Mixed residuals: when Fresnel-intersecting BSSID matches better than non-intersecting BSSID,
+        # living_room gets strictly higher posterior than patio.
+        two_prof = {
+            "calibrated": True,
+            "sample_count": 6,
+            "bssid_profiles": {
+                b1: {
+                    "mean_rssi_dbm": -66.0,
+                    "variance_dbm2": 1.0,
+                    "std_dbm": 1.0,
+                    "delta_rssi_dbm": -6.0,
+                    "variance_ratio": 1.0,
+                    "perturbation_score": 6.0,
+                    "sample_count": 6,
+                },
+                b2: {
+                    "mean_rssi_dbm": -66.0,
+                    "variance_dbm2": 1.0,
+                    "std_dbm": 1.0,
+                    "delta_rssi_dbm": -6.0,
+                    "variance_ratio": 1.0,
+                    "perturbation_score": 6.0,
+                    "sample_count": 6,
+                },
+            },
+        }
+        scorer_mix = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": quiet,
+                "rooms": {
+                    "living_room": dict(two_prof, room_id="living_room"),
+                    "patio": dict(two_prof, room_id="patio"),
+                },
+            },
+        )
+        res_mix = scorer_mix.score(
+            {
+                b1: {"rssi_dbm": -65.8, "variance_dbm2": 1.0},  # tiny residual on Fresnel link
+                b2: {"rssi_dbm": -63.0, "variance_dbm2": 1.0},  # larger residual on non-Fresnel link
+            },
+            sample_ts=now,
+            now=now,
+        )
+        mix_by_id = {r["room_id"]: r for r in res_mix["rooms"]}
+        self.assertGreater(
+            mix_by_id["living_room"]["bayesian_posterior"],
+            mix_by_id["patio"]["bayesian_posterior"],
+        )
+
+    def test_twenty_ap_ambient_dilution_preserves_occupancy_for_narrow_and_wide_profiles(self) -> None:
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default()
+        bssids = [f"22:33:44:55:66:{i + 1:02x}" for i in range(20)]
+        quiet = {
+            b: {
+                "mean_rssi_dbm": -60.0,
+                "variance_dbm2": 1.0,
+                "std_dbm": 1.0,
+                "sample_count": 6,
+            }
+            for b in bssids
+        }
+        live_occupied = {
+            b: (
+                {"rssi_dbm": -62.5, "variance_dbm2": 1.0}
+                if i < 2
+                else {"rssi_dbm": -60.0, "variance_dbm2": 1.0}
+            )
+            for i, b in enumerate(bssids)
+        }
+        live_quiet = {
+            b: {"rssi_dbm": -60.0, "variance_dbm2": 1.0}
+            for b in bssids
+        }
+
+        for profile_bssids in (bssids[:2], bssids):
+            bssid_profs = {
+                b: {
+                    "mean_rssi_dbm": -62.5 if i < 2 else -60.0,
+                    "variance_dbm2": 1.0,
+                    "std_dbm": 1.0,
+                    "delta_rssi_dbm": -2.5 if i < 2 else 0.0,
+                    "variance_ratio": 1.0,
+                    "perturbation_score": 2.5 if i < 2 else 0.0,
+                    "sample_count": 6,
+                }
+                for i, b in enumerate(profile_bssids)
+            }
+            scorer = RoomOccupancyScorer(
+                floorplan=fp,
+                calibration={
+                    "schema_version": SCHEMA_VERSION,
+                    "floorplan": fp.to_dict(),
+                    "quiet_baseline": quiet,
+                    "rooms": {
+                        "living_room": {
+                            "room_id": "living_room",
+                            "calibrated": True,
+                            "sample_count": 6,
+                            "bssid_profiles": bssid_profs,
+                        }
+                    },
+                },
+            )
+            res = scorer.score(live_occupied, sample_ts=now, now=now)
+            self.assertEqual(res["overall_state"], STATE_OCCUPIED)
+            self.assertEqual(res["active_room"], "living_room")
+            self.assertGreaterEqual(res["perturbation_energy"], 0.85)
+
+            res_q = scorer.score(live_quiet, sample_ts=now, now=now)
+            self.assertEqual(res_q["overall_state"], STATE_QUIET)
+            self.assertIsNone(res_q["active_room"])
+
+    def test_signed_rssi_deltas_distinguish_shadowing_from_reflection_and_legacy_fallback(self) -> None:
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default()
+        b1 = "aa:11:22:33:44:55"
+        quiet = build_quiet_baseline([{"bssids": {b1: -60.0}} for _ in range(5)])
+        living_prof = build_room_profile(
+            "living_room",
+            [{"bssids": {b1: -66.0}} for _ in range(5)],
+            quiet,
+        )
+        kitchen_prof = build_room_profile(
+            "kitchen",
+            [{"bssids": {b1: -54.0}} for _ in range(5)],
+            quiet,
+        )
+
+        # 1. Single-room shadowing profile rejects opposite-sign +6 dB reflection
+        single_scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": quiet,
+                "rooms": {"living_room": living_prof},
+            },
+        )
+        res_shadow = single_scorer.score(
+            {b1: {"rssi_dbm": -66.0, "variance_dbm2": 0.0}},
+            sample_ts=now,
+            now=now,
+        )
+        res_reflect = single_scorer.score(
+            {b1: {"rssi_dbm": -54.0, "variance_dbm2": 0.0}},
+            sample_ts=now,
+            now=now,
+        )
+        shadow_lr = {r["room_id"]: r for r in res_shadow["rooms"]}["living_room"]
+        reflect_lr = {r["room_id"]: r for r in res_reflect["rooms"]}["living_room"]
+        self.assertLess(reflect_lr["probability"], shadow_lr["probability"])
+        self.assertLess(reflect_lr["bayesian_posterior"], shadow_lr["bayesian_posterior"])
+        self.assertLess(reflect_lr["cosine_similarity"], shadow_lr["cosine_similarity"])
+        self.assertEqual(reflect_lr["cosine_similarity"], 0.0)
+
+        # 2. Two rooms with opposite-sign deltas on same BSSID attribute distinctly
+        dual_scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": quiet,
+                "rooms": {"living_room": living_prof, "kitchen": kitchen_prof},
+            },
+        )
+        res_neg = dual_scorer.score(
+            {b1: {"rssi_dbm": -66.0, "variance_dbm2": 0.0}},
+            sample_ts=now,
+            now=now,
+        )
+        res_pos = dual_scorer.score(
+            {b1: {"rssi_dbm": -54.0, "variance_dbm2": 0.0}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_neg["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_neg["active_room"], "living_room")
+        self.assertEqual(res_pos["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_pos["active_room"], "kitchen")
+
+        # 3. Legacy SCHEMA_VERSION=1 profile omitting delta_rssi_dbm and mean_rssi_dbm
+        legacy_scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration={
+                "schema_version": SCHEMA_VERSION,
+                "floorplan": fp.to_dict(),
+                "quiet_baseline": quiet,
+                "rooms": {
+                    "kitchen": {
+                        "room_id": "kitchen",
+                        "calibrated": True,
+                        "sample_count": 5,
+                        "bssid_profiles": {
+                            b1: {"perturbation_score": 17.142857, "sample_count": 5}
+                        },
+                    }
+                },
+            },
+        )
+        res_legacy = legacy_scorer.score(
+            {b1: {"rssi_dbm": -54.0, "variance_dbm2": 0.0}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_legacy["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_legacy["active_room"], "kitchen")
+
+    def test_non_finite_timestamps_return_standby_and_strict_json(self) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live = {b: {"rssi_dbm": -66.0, "variance_dbm2": 4.0} for b in bssids}
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf")):
+            res = scorer.score(live, sample_ts=bad_ts, now=now)
+            self.assertEqual(res["overall_state"], STATE_STANDBY)
+            self.assertEqual(res["reason"], REASON_STALE_RF_INPUT)
+            self.assertIsNone(res["active_room"])
+            self.assertIsNone(res["sample_ts"])
+            for r in res["rooms"]:
+                self.assertEqual(r["state"], STATE_STANDBY)
+                self.assertIsNone(r["probability"])
+            serialized = json.dumps(res, allow_nan=False)
+            self.assertIsInstance(serialized, str)
+
+        for bad_now in (float("nan"), float("inf")):
+            res_bad_now = scorer.score(live, sample_ts=now, now=bad_now)
+            self.assertEqual(res_bad_now["overall_state"], STATE_STANDBY)
+            self.assertIsNone(res_bad_now["active_room"])
+            self.assertIsNone(res_bad_now["sample_ts"])
+            json.dumps(res_bad_now, allow_nan=False)
+
 
 class TestCalibrateWorkerAndGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -523,6 +825,40 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertIn("ZERO-MOCK", fail_report["gates"][1]["reason"])
         self.assertEqual(fail_report["gates"][2]["status"], "FAIL")
         self.assertEqual(fail_report["gates"][3]["status"], "BLOCKED")
+
+    def test_worker_parse_live_snapshot_and_run_once_reject_non_finite_timestamps(self) -> None:
+        out_dir = self.tmpdir / "nan_worker"
+        out_dir.mkdir()
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        write_json_atomic(out_dir / "room_calibration.json", cal)
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        now = 1_750_000_000.0
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf")):
+            obs, parsed_ts = rfmap_worker.parse_live_snapshot(
+                {
+                    "ts": bad_ts,
+                    "bssids": {
+                        bssids[0]: {
+                            "rssi_dbm": -66.0,
+                            "variance_dbm2": float("nan"),
+                        }
+                    },
+                }
+            )
+            self.assertIsNotNone(obs)
+            assert obs is not None
+            self.assertNotIn("variance_dbm2", obs[bssids[0]])
+            self.assertIsNone(parsed_ts)
+
+            res = worker.run_once(obs, sample_ts=bad_ts, now=now)
+            self.assertEqual(res["overall_state"], STATE_STANDBY)
+            self.assertIsNone(res["active_room"])
+            self.assertIsNone(res["sample_ts"])
+            json.dumps(res, allow_nan=False)
+            saved = load_json_opt(out_dir / "occupancy_state.json")
+            self.assertIsNotNone(saved)
+            json.dumps(saved, allow_nan=False)
 
 
 if __name__ == "__main__":

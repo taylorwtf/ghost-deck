@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -76,9 +77,11 @@ def parse_live_snapshot(
         return None, None
     raw_ts = payload.get("sample_ts", payload.get("ts"))
     sample_ts: Optional[float] = None
-    if raw_ts is not None:
+    if raw_ts is not None and not isinstance(raw_ts, bool):
         try:
-            sample_ts = float(raw_ts)
+            cand = float(raw_ts)
+            if math.isfinite(cand):
+                sample_ts = cand
         except (TypeError, ValueError):
             sample_ts = None
 
@@ -94,9 +97,11 @@ def parse_live_snapshot(
                 if is_valid_rssi(rssi):
                     entry["rssi_dbm"] = float(rssi)
                 var = raw_v.get("variance_dbm2", raw_v.get("variance"))
-                if var is not None:
+                if var is not None and not isinstance(var, bool):
                     try:
-                        entry["variance_dbm2"] = max(0.0, float(var))
+                        var_f = float(var)
+                        if math.isfinite(var_f):
+                            entry["variance_dbm2"] = max(0.0, var_f)
                     except (TypeError, ValueError):
                         pass
                 if entry:
@@ -115,9 +120,11 @@ def parse_live_snapshot(
             if is_valid_rssi(rssi):
                 entry["rssi_dbm"] = float(rssi)
             var = item.get("variance_dbm2", item.get("variance"))
-            if var is not None:
+            if var is not None and not isinstance(var, bool):
                 try:
-                    entry["variance_dbm2"] = max(0.0, float(var))
+                    var_f = float(var)
+                    if math.isfinite(var_f):
+                        entry["variance_dbm2"] = max(0.0, var_f)
                 except (TypeError, ValueError):
                     pass
             if entry:
@@ -213,15 +220,28 @@ class RfmapInferenceWorker:
         acquire_lock: bool = True,
     ) -> Dict[str, Any]:
         """Score one observation snapshot and atomically write ``occupancy_state.json``."""
-        ts_now = time.time() if now is None else float(now)
+        if now is None:
+            ts_now = time.time()
+            safe_lock_now = ts_now
+        else:
+            ts_now = now
+            try:
+                cand_now = float(now)
+                safe_lock_now = (
+                    cand_now
+                    if (not isinstance(now, bool) and math.isfinite(cand_now))
+                    else time.time()
+                )
+            except (TypeError, ValueError):
+                safe_lock_now = time.time()
         lock: Optional[LabInstanceLock] = None
         if acquire_lock:
             lock = LabInstanceLock(self.lock_path)
             res = lock.try_acquire()
             if not res.acquired:
                 return {
-                    "ts": round(ts_now, 3),
-                    "ts_utc": utc_iso(ts_now),
+                    "ts": round(safe_lock_now, 3),
+                    "ts_utc": utc_iso(safe_lock_now),
                     "overall_state": STATE_STANDBY,
                     "reason": REASON_LOCK_CONTENDED,
                     "owner_pid": res.owner_pid,
@@ -329,7 +349,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         obs, sample_ts = parse_live_snapshot(raw)
         result = worker.run_once(obs, sample_ts=sample_ts)
         if args.json:
-            print(json.dumps(result, indent=2, sort_keys=True))
+            print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         else:
             print(
                 f"[RFMAP WORKER] state={result['overall_state']} "
@@ -342,7 +362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         obs, sample_ts = sampler()
         result = worker.run_once(obs, sample_ts=sample_ts)
         if args.json:
-            print(json.dumps(result, indent=2, sort_keys=True))
+            print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         else:
             print(
                 f"[RFMAP WORKER] state={result['overall_state']} "
