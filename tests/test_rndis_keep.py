@@ -1,3 +1,4 @@
+import errno
 import os
 import signal
 import stat
@@ -87,10 +88,67 @@ class TestRndisKeepLocking(unittest.TestCase):
         try:
             dir_mode = stat.S_IMODE(os.stat(self.lock_dir).st_mode)
             self.assertEqual(dir_mode, 0o700)
+            file_mode = stat.S_IMODE(os.lstat(self.lock_path).st_mode)
+            self.assertEqual(file_mode, 0o600)
             with open(self.lock_path, "r", encoding="ascii") as fh:
                 self.assertEqual(fh.read(), f"{os.getpid()}\n")
         finally:
             os.close(fd)
+
+    def test_acquire_lock_refuses_symlink_with_eloop_and_preserves_target(self):
+        os.makedirs(self.lock_dir, mode=0o700, exist_ok=True)
+        canary = os.path.join(self.tmpdir.name, "rndis_canary.txt")
+        sentinel = "CANARY-ORIGINAL\n"
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+
+        os.symlink(canary, self.lock_path)
+
+        with self.assertRaises(OSError) as ctx:
+            rndis_keep.acquire_lock(self.lock_path)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
+
+    def test_acquire_lock_refuses_dangling_symlink_with_eloop(self):
+        os.makedirs(self.lock_dir, mode=0o700, exist_ok=True)
+        nonexistent = os.path.join(self.tmpdir.name, "rndis_nonexistent.txt")
+        os.symlink(nonexistent, self.lock_path)
+
+        with self.assertRaises(OSError) as ctx:
+            rndis_keep.acquire_lock(self.lock_path)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(nonexistent))
+
+    def test_main_exits_nonzero_and_logs_on_symlink_lock(self):
+        os.makedirs(self.lock_dir, mode=0o700, exist_ok=True)
+        canary = os.path.join(self.tmpdir.name, "rndis_main_canary.txt")
+        sentinel = "RNDIS-MAIN-CANARY\n"
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write(sentinel)
+        os.symlink(canary, self.lock_path)
+
+        with self.assertLogs("rndis_keep", level="ERROR") as logs:
+            rc = rndis_keep.main(lock_path=self.lock_path)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("failed to open lockfile" in msg for msg in logs.output))
+
+        env = os.environ.copy()
+        env["RNDIS_KEEP_LOCK_PATH"] = self.lock_path
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        res = subprocess.run(
+            [sys.executable, "-u", os.path.join(DECK_DIR, "rndis_keep.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("failed to open lockfile", res.stderr)
+
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), sentinel)
 
     def test_duplicate_instance_exits_zero_without_truncating_pid(self):
         first = self._spawn_rndis_keep()

@@ -40,10 +40,15 @@ from deck.lab.vault_sentinel import (
 )
 from deck.lab.vault_sentinel.io_utils import load_json_opt, utc_iso, write_json_atomic
 from deck.lab.vault_sentinel.vault_ledger import (
+    CHECKPOINT_CORE_FIELDS,
+    CHECKPOINT_ROW_TYPE,
     KEY_ALGORITHM,
+    _is_usb_ring_dir,
+    _is_valid_vault_name,
     compute_chain_hash,
     compute_entry_signature,
     compute_key_id,
+    discover_ledger_epochs,
     hash_confined_ring_file,
 )
 
@@ -122,171 +127,306 @@ def verify_ledger_and_files(
             "synthetic_records": 0,
         }
 
+    epoch_paths = discover_ledger_epochs(l_path)
     expected_seq = 1
     expected_prev = LEDGER_GENESIS_HASH
     verified_count = 0
+    verified_checkpoints = 0
     total_rows = 0
+    prev_epoch_path: Optional[Path] = None
+    prev_epoch_last_seq = 0
 
-    with open(l_path, "r", encoding="utf-8") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            text = raw.strip()
-            if not text:
-                continue
-            total_rows += 1
-            try:
-                row = json.loads(text)
-            except ValueError as exc:
-                errors.append(
-                    {"line": line_no, "err": "malformed_row", "detail": str(exc)}
-                )
-                continue
-            if not isinstance(row, dict):
-                errors.append(
-                    {"line": line_no, "err": "malformed_row", "detail": "not an object"}
-                )
-                continue
-
-            missing = [
-                f for f in CORE_FIELDS + ("chain_hash", "signature") if f not in row
-            ]
-            if missing:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "missing_fields",
-                        "detail": ",".join(missing),
-                    }
-                )
-                continue
-
-            row_ok = True
-            if row["seq"] != expected_seq:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "sequence_gap",
-                        "detail": f"expected seq={expected_seq}, got {row['seq']}",
-                    }
-                )
-                row_ok = False
-
-            if row["prev_chain_hash"] != expected_prev:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "prev_hash_mismatch",
-                        "detail": f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
-                    }
-                )
-                row_ok = False
-
-            if row["key_id"] != key_id:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "key_id_mismatch",
-                        "detail": f"expected key_id={key_id}, got {row['key_id']}",
-                    }
-                )
-                row_ok = False
-
-            nonce_hex = row["hwrng_nonce"]
-            if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "invalid_nonce",
-                        "detail": "missing/short hwrng_nonce",
-                    }
-                )
-                row_ok = False
-            else:
+    for epoch_idx, epoch_path in enumerate(epoch_paths):
+        epoch_row_idx = 0
+        with open(epoch_path, "r", encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, start=1):
+                text = raw.strip()
+                if not text:
+                    continue
+                total_rows += 1
+                epoch_row_idx += 1
                 try:
-                    bytes.fromhex(nonce_hex)
-                except ValueError:
+                    row = json.loads(text)
+                except ValueError as exc:
                     errors.append(
                         {
+                            "file": epoch_path.name,
                             "line": line_no,
-                            "err": "invalid_nonce",
-                            "detail": "non-hex hwrng_nonce",
+                            "err": "malformed_row",
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                if not isinstance(row, dict):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "malformed_row",
+                            "detail": "not an object",
+                        }
+                    )
+                    continue
+
+                is_checkpoint = row.get("row_type") == CHECKPOINT_ROW_TYPE
+                core_fields = CHECKPOINT_CORE_FIELDS if is_checkpoint else CORE_FIELDS
+                allowed_keys = set(core_fields) | {"chain_hash", "signature"}
+
+                missing = [
+                    f for f in core_fields + ("chain_hash", "signature") if f not in row
+                ]
+                if missing:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "missing_fields",
+                            "detail": ",".join(missing),
+                        }
+                    )
+                    continue
+
+                row_ok = True
+                unexpected = sorted(set(row.keys()) - allowed_keys)
+                if unexpected:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "unexpected_keys",
+                            "detail": ",".join(unexpected),
                         }
                     )
                     row_ok = False
 
-            entry_core = {k: row[k] for k in CORE_FIELDS}
-            recomputed_chain = compute_chain_hash(entry_core)
-            if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "chain_hash_mismatch",
-                        "file_name": row.get("file_name"),
-                    }
-                )
-                row_ok = False
-
-            recomputed_sig = compute_entry_signature(
-                key_bytes, entry_core, str(row["chain_hash"])
-            )
-            if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
-                errors.append(
-                    {
-                        "line": line_no,
-                        "err": "signature_mismatch",
-                        "file_name": row.get("file_name"),
-                    }
-                )
-                row_ok = False
-
-            if check_files:
-                hashed = hash_confined_ring_file(
-                    row["file_name"],
-                    ring_dirs=ring_dirs,
-                    max_bytes=max_file_bytes,
-                )
-                if not hashed["ok"]:
+                if epoch_idx > 0 and epoch_row_idx == 1 and not is_checkpoint:
                     errors.append(
                         {
+                            "file": epoch_path.name,
                             "line": line_no,
-                            "err": f"file_{hashed.get('err', 'error')}",
-                            "file_name": row.get("file_name"),
+                            "err": "missing_checkpoint",
+                            "detail": (
+                                f"epoch {epoch_path.name} must start with a signed checkpoint row"
+                            ),
+                        }
+                    )
+                    row_ok = False
+
+                if is_checkpoint:
+                    if epoch_idx == 0 or epoch_row_idx != 1:
+                        errors.append(
+                            {
+                                "file": epoch_path.name,
+                                "line": line_no,
+                                "err": "unexpected_checkpoint",
+                                "detail": (
+                                    "checkpoint row is only allowed as first row of a rolled-over epoch"
+                                ),
+                            }
+                        )
+                        row_ok = False
+                    else:
+                        if prev_epoch_path is None or row["prev_epoch_file"] != prev_epoch_path.name:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "checkpoint_prev_epoch_mismatch",
+                                    "detail": (
+                                        f"expected prev_epoch_file={prev_epoch_path.name if prev_epoch_path else None}, "
+                                        f"got {row['prev_epoch_file']}"
+                                    ),
+                                }
+                            )
+                            row_ok = False
+                        if (
+                            isinstance(row["prev_epoch_seq"], bool)
+                            or row["prev_epoch_seq"] != prev_epoch_last_seq
+                        ):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "checkpoint_prev_seq_mismatch",
+                                    "detail": (
+                                        f"expected prev_epoch_seq={prev_epoch_last_seq}, "
+                                        f"got {row['prev_epoch_seq']}"
+                                    ),
+                                }
+                            )
+                            row_ok = False
+
+                if isinstance(row["seq"], bool) or row["seq"] != expected_seq:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "sequence_gap",
+                            "detail": f"expected seq={expected_seq}, got {row['seq']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["prev_chain_hash"] != expected_prev:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "prev_hash_mismatch",
+                            "detail": f"expected prev={expected_prev}, got {row['prev_chain_hash']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["key_id"] != key_id:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "key_id_mismatch",
+                            "detail": f"expected key_id={key_id}, got {row['key_id']}",
+                        }
+                    )
+                    row_ok = False
+
+                if row["algorithm"] != KEY_ALGORITHM:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "invalid_algorithm",
+                            "detail": (
+                                f"expected algorithm={KEY_ALGORITHM}, got {row['algorithm']}"
+                            ),
+                        }
+                    )
+                    row_ok = False
+
+                nonce_hex = row["hwrng_nonce"]
+                if not isinstance(nonce_hex, str) or len(nonce_hex) < 16:
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "invalid_nonce",
+                            "detail": "missing/short hwrng_nonce",
                         }
                     )
                     row_ok = False
                 else:
-                    if int(hashed["size"]) != int(row["size"]):
+                    try:
+                        bytes.fromhex(nonce_hex)
+                    except ValueError:
                         errors.append(
                             {
+                                "file": epoch_path.name,
                                 "line": line_no,
-                                "err": "file_size_mismatch",
-                                "file_name": row.get("file_name"),
-                                "expected": row["size"],
-                                "actual": hashed["size"],
-                            }
-                        )
-                        row_ok = False
-                    if not hmac.compare_digest(
-                        str(hashed["sha256"]), str(row["sha256"])
-                    ):
-                        errors.append(
-                            {
-                                "line": line_no,
-                                "err": "file_sha_mismatch",
-                                "file_name": row.get("file_name"),
+                                "err": "invalid_nonce",
+                                "detail": "non-hex hwrng_nonce",
                             }
                         )
                         row_ok = False
 
-            expected_seq += 1
-            expected_prev = str(row["chain_hash"])
-            if row_ok:
-                verified_count += 1
+                entry_core = {k: row[k] for k in core_fields}
+                recomputed_chain = compute_chain_hash(entry_core)
+                if not hmac.compare_digest(recomputed_chain, str(row["chain_hash"])):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "chain_hash_mismatch",
+                            "file_name": row.get("file_name"),
+                        }
+                    )
+                    row_ok = False
 
-    passed = (total_rows > 0) and (len(errors) == 0) and (verified_count == total_rows)
+                recomputed_sig = compute_entry_signature(
+                    key_bytes, entry_core, str(row["chain_hash"])
+                )
+                if not hmac.compare_digest(recomputed_sig, str(row["signature"])):
+                    errors.append(
+                        {
+                            "file": epoch_path.name,
+                            "line": line_no,
+                            "err": "signature_mismatch",
+                            "file_name": row.get("file_name"),
+                        }
+                    )
+                    row_ok = False
+
+                if check_files and not is_checkpoint:
+                    hashed = hash_confined_ring_file(
+                        row["file_name"],
+                        ring_dirs=ring_dirs,
+                        max_bytes=max_file_bytes,
+                    )
+                    if not hashed["ok"]:
+                        errors.append(
+                            {
+                                "file": epoch_path.name,
+                                "line": line_no,
+                                "err": f"file_{hashed.get('err', 'error')}",
+                                "file_name": row.get("file_name"),
+                            }
+                        )
+                        row_ok = False
+                    else:
+                        if int(hashed["size"]) != int(row["size"]):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "file_size_mismatch",
+                                    "file_name": row.get("file_name"),
+                                    "expected": row["size"],
+                                    "actual": hashed["size"],
+                                }
+                            )
+                            row_ok = False
+                        if not hmac.compare_digest(
+                            str(hashed["sha256"]), str(row["sha256"])
+                        ):
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "file_sha_mismatch",
+                                    "file_name": row.get("file_name"),
+                                }
+                            )
+                            row_ok = False
+
+                expected_seq += 1
+                expected_prev = str(row["chain_hash"])
+                if row_ok:
+                    if is_checkpoint:
+                        verified_checkpoints += 1
+                    else:
+                        verified_count += 1
+
+        if epoch_row_idx == 0:
+            errors.append(
+                {
+                    "file": epoch_path.name,
+                    "line": 0,
+                    "err": "empty_epoch",
+                    "detail": f"epoch {epoch_path.name} contains no rows",
+                }
+            )
+        prev_epoch_path = epoch_path
+        prev_epoch_last_seq = expected_seq - 1
+
+    passed = (
+        (verified_count > 0)
+        and (len(errors) == 0)
+        and ((verified_count + verified_checkpoints) == total_rows)
+    )
     return {
         "ts": utc_iso(),
         "passed": passed,
         "verified_count": verified_count,
+        "verified_checkpoints": verified_checkpoints,
+        "epochs_verified": len(epoch_paths),
         "total_rows": total_rows,
         "key_id": key_id,
         "head_chain_hash": expected_prev,
@@ -325,28 +465,57 @@ def run_tamper_detection_check(
         tmp_path = Path(tmp)
         tmp_ring = tmp_path / "ring"
         tmp_ring.mkdir()
-        tmp_ledger = tmp_path / "vault_ledger.jsonl"
+        tmp_usb_ring = tmp_path / "usb_ring"
+        tmp_usb_ring.mkdir()
+        src_ledger = Path(ledger_path)
+        tmp_ledger = tmp_path / src_ledger.name
         tmp_key = tmp_path / "vault_key.json"
-        shutil.copy2(ledger_path, tmp_ledger)
+        epoch_paths = discover_ledger_epochs(src_ledger)
+        for epoch_src in epoch_paths:
+            shutil.copy2(epoch_src, tmp_path / epoch_src.name)
         shutil.copy2(key_path, tmp_key)
 
-        rows = [
-            json.loads(line)
-            for line in tmp_ledger.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        # Copy referenced ring files into isolated temp dir
+        rows: List[Dict[str, Any]] = []
+        for epoch_src in epoch_paths:
+            copied_epoch = tmp_path / epoch_src.name
+            for line in copied_epoch.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+
+        # Copy referenced ring files into isolated temp ring / usb_ring dirs
         first_file_dst: Optional[Path] = None
         for row in rows:
+            if row.get("row_type") == CHECKPOINT_ROW_TYPE:
+                continue
             fname = row["file_name"]
-            for d in ring_dirs:
-                src = Path(d) / fname
-                if src.is_file() and not src.is_symlink():
-                    dst = tmp_ring / fname
-                    shutil.copy2(src, dst)
-                    if first_file_dst is None:
-                        first_file_dst = dst
-                    break
+            if not _is_valid_vault_name(fname):
+                continue
+            if fname.startswith("usb__"):
+                target_name = fname[5:]
+                if not _is_valid_vault_name(target_name):
+                    continue
+                for d in ring_dirs:
+                    if not d or not _is_usb_ring_dir(d):
+                        continue
+                    src = Path(d) / target_name
+                    if src.is_file() and not src.is_symlink():
+                        dst = tmp_usb_ring / target_name
+                        shutil.copy2(src, dst)
+                        if first_file_dst is None:
+                            first_file_dst = dst
+                        break
+            else:
+                for d in ring_dirs:
+                    if not d:
+                        continue
+                    src = Path(d) / fname
+                    if src.is_file() and not src.is_symlink():
+                        dst_dir = tmp_usb_ring if _is_usb_ring_dir(d) else tmp_ring
+                        dst = dst_dir / fname
+                        shutil.copy2(src, dst)
+                        if first_file_dst is None:
+                            first_file_dst = dst
+                        break
 
         # Test 1: 1-byte tamper on ring file copy
         file_tamper_detected = False
@@ -358,7 +527,7 @@ def run_tamper_detection_check(
             res = verify_ledger_and_files(
                 ledger_path=tmp_ledger,
                 key_path=tmp_key,
-                ring_dirs=(tmp_ring,),
+                ring_dirs=(tmp_ring, tmp_usb_ring),
                 check_files=True,
             )
             file_tamper_detected = not res["passed"]
@@ -382,7 +551,7 @@ def run_tamper_detection_check(
         res_ledger = verify_ledger_and_files(
             ledger_path=tmp_ledger,
             key_path=tmp_key,
-            ring_dirs=(tmp_ring,),
+            ring_dirs=(tmp_ring, tmp_usb_ring),
             check_files=True,
         )
         ledger_tamper_detected = not res_ledger["passed"]

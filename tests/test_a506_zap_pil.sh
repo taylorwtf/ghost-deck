@@ -490,6 +490,175 @@ assert_eq "flash-modem --dry-run succeeds" "0" "$DRY_RC"
 assert_str_contains "flash-modem --dry-run prints a506_zap warning" "$DRY_OUT" "a506_zap"
 assert_str_contains "flash-modem --dry-run prints fastboot flash modem" "$DRY_OUT" "flash modem $FAKE_MODEM_IMG"
 
+# Local adb + su shim executing the real remote verification payload from flash_verify_device_stage
+SHIM_BIN="$TMPDIR_ROOT/adb_su_shim_bin"
+mkdir -p "$SHIM_BIN"
+cat > "$SHIM_BIN/su" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-c" ]; then
+  shift
+  exec /bin/sh -c "$1"
+fi
+exit 1
+EOF
+chmod 755 "$SHIM_BIN/su"
+
+cat > "$SHIM_BIN/adb" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-s" ]; then
+  shift 2
+fi
+if [ "\${1:-}" = "shell" ]; then
+  shift
+  PATH="$SHIM_BIN:\$PATH" exec /bin/sh -c "\$1"
+fi
+exit 1
+EOF
+chmod 755 "$SHIM_BIN/adb"
+
+_fm_saved_stage_dir="$DEVICE_STAGE_DIR"
+_fm_saved_manifest="$DEVICE_MANIFEST_FILE"
+_fm_saved_hook="$DEVICE_HOOK_PATH"
+_fm_saved_uid="$DEVICE_EXPECTED_UID"
+_fm_saved_adb="$ADB_BIN"
+
+setup_remote_stage_fixture() {
+  _rf_root="$TMPDIR_ROOT/remote_stage_$1"
+  rm -rf "$_rf_root"
+  mkdir -p "$_rf_root/post-fs-data.d" "$_rf_root/a506_zap"
+  chmod 755 "$_rf_root" "$_rf_root/post-fs-data.d"
+  chmod 700 "$_rf_root/a506_zap"
+  printf '#!/system/bin/sh\nexit 0\n' > "$_rf_root/post-fs-data.d/10-a506-zap-pil.sh"
+  chmod 755 "$_rf_root/post-fs-data.d/10-a506-zap-pil.sh"
+  : > "$_rf_root/a506_zap/a506_zap.sha256"
+  for _rf_seg in $FLASH_SEGMENTS; do
+    printf 'verified-msm-segment-%s\n' "$_rf_seg" > "$_rf_root/a506_zap/$_rf_seg"
+    chmod 644 "$_rf_root/a506_zap/$_rf_seg"
+    _rf_h=$(pil_sha256_file "$_rf_root/a506_zap/$_rf_seg")
+    printf '%s  %s\n' "$_rf_h" "$_rf_seg" >> "$_rf_root/a506_zap/a506_zap.sha256"
+  done
+  chmod 644 "$_rf_root/a506_zap/a506_zap.sha256"
+
+  DEVICE_STAGE_DIR="$_rf_root/a506_zap"
+  DEVICE_MANIFEST_FILE="$_rf_root/a506_zap/a506_zap.sha256"
+  DEVICE_HOOK_PATH="$_rf_root/post-fs-data.d/10-a506-zap-pil.sh"
+  DEVICE_EXPECTED_UID="$CURRENT_UID"
+  ADB_BIN="$SHIM_BIN/adb"
+}
+
+# 9a. Valid 4-segment staged bundle passes real remote payload
+setup_remote_stage_fixture "valid"
+SHIM_OK_OUT=$(flash_modem_main --verify-only --serial "TBX704V" 2>&1)
+SHIM_OK_RC=$?
+assert_eq "flash-modem remote shim accepts valid 4-segment bundle" "0" "$SHIM_OK_RC"
+assert_str_contains "flash-modem remote shim prints verified message" "$SHIM_OK_OUT" "Verified on-device staged a506_zap bundle"
+
+# 9b. Group-writable stage dir (0775) is rejected
+setup_remote_stage_fixture "dir_0775"
+chmod 775 "$DEVICE_STAGE_DIR"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 0775 stage dir" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports UNTRUSTED_STAGE_DIR for 0775" "$SHIM_OUT" "UNTRUSTED_STAGE_DIR"
+assert_str_contains "flash-modem remote shim prints recovery on 0775 stage dir" "$SHIM_OUT" "[RECOVERY]"
+
+# 9c. Group-writable manifest (0664) is rejected
+setup_remote_stage_fixture "manifest_0664"
+chmod 664 "$DEVICE_MANIFEST_FILE"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 0664 manifest" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports UNTRUSTED_MANIFEST for 0664" "$SHIM_OUT" "UNTRUSTED_MANIFEST"
+assert_str_contains "flash-modem remote shim prints recovery on 0664 manifest" "$SHIM_OUT" "[RECOVERY]"
+
+# 9d. Group-writable segment (0664) is rejected
+setup_remote_stage_fixture "seg_0664"
+chmod 664 "$DEVICE_STAGE_DIR/a506_zap.b01"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 0664 segment" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports UNTRUSTED_SEGMENT for 0664" "$SHIM_OUT" "UNTRUSTED_SEGMENT"
+assert_str_contains "flash-modem remote shim prints recovery on 0664 segment" "$SHIM_OUT" "[RECOVERY]"
+
+# 9e. Group-writable hook (0775) and hook parent dir (0775) are rejected
+setup_remote_stage_fixture "hook_0775"
+chmod 775 "$DEVICE_HOOK_PATH"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 0775 hook" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports UNTRUSTED_HOOK for 0775" "$SHIM_OUT" "UNTRUSTED_HOOK"
+
+setup_remote_stage_fixture "hook_dir_0775"
+chmod 775 "$(dirname "$DEVICE_HOOK_PATH")"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 0775 hook parent dir" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports UNTRUSTED_HOOK_DIR for 0775" "$SHIM_OUT" "UNTRUSTED_HOOK_DIR"
+
+# 9f. Wrong uid is rejected
+setup_remote_stage_fixture "wrong_uid"
+DEVICE_EXPECTED_UID=$((CURRENT_UID + 1))
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects wrong uid" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports uid mismatch" "$SHIM_OUT" "uid_${CURRENT_UID}_expected_$((CURRENT_UID + 1))"
+assert_str_contains "flash-modem remote shim prints recovery on wrong uid" "$SHIM_OUT" "[RECOVERY]"
+
+# 9g. Symlinked hook is rejected
+setup_remote_stage_fixture "symlink_hook"
+REAL_HOOK="$TMPDIR_ROOT/real_hook_target.sh"
+printf '#!/system/bin/sh\nexit 0\n' > "$REAL_HOOK"
+chmod 755 "$REAL_HOOK"
+rm -f "$DEVICE_HOOK_PATH"
+ln -s "$REAL_HOOK" "$DEVICE_HOOK_PATH"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects symlinked hook" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports symlink on hook" "$SHIM_OUT" "UNTRUSTED_HOOK:"
+assert_str_contains "flash-modem remote shim mentions symlink token" "$SHIM_OUT" ":symlink"
+
+# 9h. Incomplete 1-segment manifest is rejected
+setup_remote_stage_fixture "incomplete_manifest"
+head -n 1 "$DEVICE_MANIFEST_FILE" > "$DEVICE_MANIFEST_FILE.one"
+mv -f "$DEVICE_MANIFEST_FILE.one" "$DEVICE_MANIFEST_FILE"
+chmod 644 "$DEVICE_MANIFEST_FILE"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects 1-segment manifest" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports MANIFEST_INVALID on incomplete manifest" "$SHIM_OUT" "MANIFEST_INVALID:a506_zap.b00"
+
+# 9i. Corrupted segment is rejected
+setup_remote_stage_fixture "corrupted_segment"
+printf 'corrupted-payload\n' > "$DEVICE_STAGE_DIR/a506_zap.b02"
+chmod 644 "$DEVICE_STAGE_DIR/a506_zap.b02"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem remote shim rejects corrupted segment" "1" "$SHIM_RC"
+assert_str_contains "flash-modem remote shim reports MANIFEST_VERIFY_FAILED on corrupted segment" "$SHIM_OUT" "MANIFEST_VERIFY_FAILED:a506_zap.b02"
+assert_str_contains "flash-modem remote shim prints recovery on corrupted segment" "$SHIM_OUT" "[RECOVERY]"
+
+# 9j. Shell-unsafe path fails closed without executing injected command
+setup_remote_stage_fixture "unsafe_path"
+DEVICE_STAGE_DIR="/tmp/bad'path"
+SHIM_OUT=$(flash_modem_main --verify-only 2>&1)
+SHIM_RC=$?
+assert_eq "flash-modem rejects shell-unsafe DEVICE_STAGE_DIR" "1" "$SHIM_RC"
+assert_str_contains "flash-modem reports unsafe DEVICE_STAGE_DIR" "$SHIM_OUT" "unsafe DEVICE_STAGE_DIR"
+
+# 9k. Trailing value-taking CLI options exit cleanly with code 2 (no POSIX shift error)
+for _opt in --image --manifest --serial; do
+  OPT_OUT=$(sh "$REPO_ROOT/boot/flash-modem.sh" "$_opt" 2>&1)
+  OPT_RC=$?
+  assert_eq "flash-modem trailing $_opt exits with code 2" "2" "$OPT_RC"
+  assert_str_contains "flash-modem trailing $_opt prints requires a value error" "$OPT_OUT" "Option $_opt requires a value"
+done
+
+DEVICE_STAGE_DIR="$_fm_saved_stage_dir"
+DEVICE_MANIFEST_FILE="$_fm_saved_manifest"
+DEVICE_HOOK_PATH="$_fm_saved_hook"
+DEVICE_EXPECTED_UID="$_fm_saved_uid"
+ADB_BIN="$_fm_saved_adb"
+
 # ============================================================================
 # 10. vfat / msdos best-effort chmod/chown vs strict POSIX filesystem behavior
 # ============================================================================

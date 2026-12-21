@@ -36,7 +36,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 try:
     from deck.lab.runtime import (
@@ -96,12 +96,22 @@ UNVERIFIED_HARDWARE_ASSUMPTIONS: Tuple[str, ...] = (
     "during the maintenance window.",
 )
 
+# Android NDK rebuild command for the patched loopback-only adb_bridge binary
+# (see deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/Makefile).
+ADB_BRIDGE_NDK_REBUILD_CMD = (
+    "make -C deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge "
+    "CC=<android-ndk>/toolchains/llvm/prebuilt/linux-x86_64/bin/"
+    "aarch64-linux-android21-clang"
+)
+
 # Graduation criteria required before modifying production lte_watch.py / rf_collector.py.
 GRADUATION_CRITERIA: Dict[str, object] = {
     "min_untethered_capture_minutes": 30,
     "max_eio_einval_errors": 0,
     "max_rss_mb": 350,
-    "require_loopback_bind_patch": True,  # adb_bridge.c:L763 currently binds INADDR_ANY
+    # adb_bridge.c:L763 is patched to htonl(INADDR_LOOPBACK); rebuild the vendored
+    # ARM64 binary with ADB_BRIDGE_NDK_REBUILD_CMD before production graduation.
+    "require_loopback_bind_patch": True,
     "require_cold_reboot_soak_test": True,
     "target_production_files": [
         "deck/lte/lte_watch.py",
@@ -146,6 +156,8 @@ class ProbeConfig:
     enable_iptables_guard: bool = True
     proc_root: str = "/proc"
     python_executable: str = sys.executable
+    quiet: bool = False
+    log_dir: Optional[str] = None
 
 
 def _utc_iso() -> str:
@@ -190,9 +202,11 @@ def _base_report(
         "exposure_guard": {
             "tcp_port": config.tcp_port,
             "inaddr_any_warning": (
-                "Vendored adb_bridge.c:L763 binds INADDR_ANY on port 43555; "
-                "loopback-only bind patch is required before production graduation."
+                "adb_bridge.c:L763 is patched to INADDR_LOOPBACK on port 43555; "
+                "rebuild the vendored ARM64 binary with the Android NDK before "
+                "production graduation."
             ),
+            "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
             "iptables_guard_active": False,
         },
         "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
@@ -393,13 +407,37 @@ def ring_size_bytes(ring_dir: str) -> int:
     return total
 
 
-def trim_ring(ring_dir: str, cap_bytes: int) -> int:
+def _paths_size_bytes(paths: Iterable[str]) -> int:
+    total = 0
+    for path in paths:
+        if not path or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            total += os.path.getsize(path)
+        except OSError:
+            pass
+    return total
+
+
+def trim_ring(
+    ring_dir: str,
+    cap_bytes: int,
+    exclude_paths: Optional[Iterable[str]] = None,
+) -> int:
     """Enforce ``cap_bytes`` on ``ring_dir`` by deleting oldest regular files first.
 
+    Any paths listed in ``exclude_paths`` (normalized via ``os.path.realpath``) are
+    skipped so active open capture files are never unlinked underneath a writer.
     Returns the number of files removed.
     """
     if not os.path.isdir(ring_dir) or cap_bytes < 0:
         return 0
+
+    excluded: Set[str] = (
+        {os.path.realpath(path) for path in exclude_paths if path}
+        if exclude_paths is not None
+        else set()
+    )
 
     removed = 0
     while ring_size_bytes(ring_dir) > cap_bytes:
@@ -407,6 +445,8 @@ def trim_ring(ring_dir: str, cap_bytes: int) -> int:
         for name in os.listdir(ring_dir):
             path = os.path.join(ring_dir, name)
             if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if excluded and os.path.realpath(path) in excluded:
                 continue
             try:
                 st = os.stat(path)
@@ -790,40 +830,97 @@ class StandaloneDiagProbe:
             return verify_dms_info_output("")
         return verify_dms_info_output(out_bytes.decode("utf-8", "replace"))
 
+    def _resolve_capture_log_dir(self) -> str:
+        if self.config.log_dir:
+            return os.path.abspath(self.config.log_dir)
+        if self.config.report_path:
+            return os.path.dirname(os.path.abspath(self.config.report_path))
+        return os.path.dirname(os.path.abspath(self.config.ring_dir))
+
     def _run_capture_window(self) -> Tuple[str, str, int]:
         os.makedirs(self.config.ring_dir, exist_ok=True)
-        ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
-        pcap_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}.pcap")
-        dlf_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}.dlf")
-        cmd = self._qcsuper_base_cmd() + [
-            "--pcap-dump",
-            pcap_path,
-            "--dlf-dump",
-            dlf_path,
-        ]
-        cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
-        proc = subprocess.Popen(
-            cmd,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        self._register_child(proc)
+        log_dir = self._resolve_capture_log_dir()
+        if not self.config.quiet:
+            os.makedirs(log_dir, exist_ok=True)
 
+        cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         trimmed = 0
         deadline = time.monotonic() + self.config.capture_seconds
-        while time.monotonic() < deadline:
-            if self._stop_event.is_set():
-                break
-            if proc.poll() is not None:
-                break
-            trimmed += trim_ring(self.config.ring_dir, self.config.ring_cap_bytes)
-            time.sleep(0.2)
+        window_idx = 0
+        pcap_path = ""
+        dlf_path = ""
 
-        terminate_process_group(proc)
-        trimmed += trim_ring(self.config.ring_dir, self.config.ring_cap_bytes)
+        while not self._stop_event.is_set():
+            ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+            suffix = f"_{window_idx}" if window_idx > 0 else ""
+            pcap_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}{suffix}.pcap")
+            dlf_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}{suffix}.dlf")
+            if os.path.exists(pcap_path) or os.path.exists(dlf_path):
+                window_idx += 1
+                pcap_path = os.path.join(
+                    self.config.ring_dir, f"lab_cap_{ts}_{window_idx}.pcap"
+                )
+                dlf_path = os.path.join(
+                    self.config.ring_dir, f"lab_cap_{ts}_{window_idx}.dlf"
+                )
+
+            cmd = self._qcsuper_base_cmd() + [
+                "--pcap-dump",
+                pcap_path,
+                "--dlf-dump",
+                dlf_path,
+            ]
+
+            log_fh = None
+            if self.config.quiet:
+                stdout_target: object = subprocess.DEVNULL
+            else:
+                log_path = os.path.join(log_dir, f"qcsuper_{ts}_{window_idx}.log")
+                log_fh = open(log_path, "wb")
+                stdout_target = log_fh
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    stdout=stdout_target,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            finally:
+                if log_fh is not None:
+                    log_fh.close()
+
+            self._register_child(proc)
+
+            active_paths = {pcap_path, dlf_path}
+            rotated_early = False
+            while time.monotonic() < deadline:
+                if self._stop_event.is_set():
+                    break
+                if proc.poll() is not None:
+                    break
+                trimmed += trim_ring(
+                    self.config.ring_dir,
+                    self.config.ring_cap_bytes,
+                    exclude_paths=active_paths,
+                )
+                if (
+                    self.config.ring_cap_bytes >= 0
+                    and _paths_size_bytes(active_paths) > self.config.ring_cap_bytes
+                ):
+                    rotated_early = True
+                    break
+                time.sleep(0.2)
+
+            terminate_process_group(proc)
+            trimmed += trim_ring(self.config.ring_dir, self.config.ring_cap_bytes)
+
+            if not rotated_early or time.monotonic() >= deadline:
+                break
+            window_idx += 1
+
         return pcap_path, dlf_path, trimmed
 
     def _run_readonly_efs_probe(self) -> Dict[str, object]:
@@ -1063,6 +1160,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip best-effort iptables loopback guard on port 43555.",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Redirect QCSuper capture logs to DEVNULL instead of per-window log files.",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=None,
+        help="Directory for per-window QCSuper capture logs (defaults to probe output dir).",
+    )
     return parser
 
 
@@ -1094,6 +1201,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         efs_commands=efs_commands,
         bridge_cmd_prefix=prefix,
         enable_iptables_guard=not args.no_iptables_guard,
+        quiet=args.quiet,
+        log_dir=args.log_dir,
     )
     probe = StandaloneDiagProbe(config)
     code, report = probe.run()

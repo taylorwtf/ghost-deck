@@ -232,8 +232,7 @@ class TestRfCollectorUsbPoll(unittest.TestCase):
             if cycles_done >= 3:
                 raise _StopLoop()
 
-        with mock.patch.object(rf_collector, "ensure_socks_mount"), \
-             mock.patch.object(rf_collector, "load_oui", return_value={}), \
+        with mock.patch.object(rf_collector, "load_oui", return_value={}), \
              mock.patch.object(rf_collector, "wpa", return_value="OK"), \
              mock.patch.object(rf_collector, "wifi_poll"), \
              mock.patch.object(rf_collector, "lte_poll"), \

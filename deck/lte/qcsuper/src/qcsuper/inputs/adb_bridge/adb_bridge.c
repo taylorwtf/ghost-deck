@@ -760,7 +760,7 @@ int main(void)
         .sin_family = AF_INET,
         .sin_port = htons(QCSUPER_TCP_PORT),
         .sin_addr = {
-            .s_addr = htonl(INADDR_ANY)
+            .s_addr = htonl(INADDR_LOOPBACK)
         }
     };
 

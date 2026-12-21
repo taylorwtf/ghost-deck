@@ -169,6 +169,7 @@ def run_probe(
     sentinel_seconds: float = 0.0,
     poll_interval: float = 1.0,
     max_out_bytes: int = DEFAULT_OUT_CAP_BYTES,
+    max_ledger_epoch_bytes: Optional[int] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute the opt-in vault_sentinel lab probe and return ``(exit_code, report)``."""
     out_path = Path(out_dir)
@@ -249,6 +250,7 @@ def run_probe(
                     rfdb_path=rfdb_path,
                     ring_dirs=ring_dirs,
                     hwrng_path=hwrng_path,
+                    max_epoch_bytes=max_ledger_epoch_bytes,
                 )
                 final_state = vault_seal_res["state"]
                 final_reason = vault_seal_res["reason"]
@@ -320,6 +322,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--poll-interval", type=float, default=1.0, help="Sentinel poll interval (s)."
     )
     parser.add_argument("--max-out-bytes", type=int, default=DEFAULT_OUT_CAP_BYTES)
+    parser.add_argument(
+        "--max-ledger-epoch-bytes",
+        type=int,
+        default=None,
+        help="Optional byte threshold for checkpointed ledger epoch rollover (default: disabled).",
+    )
     parser.add_argument("--hwrng-path", default=DEFAULT_HWRNG_PATH)
     parser.add_argument("--tracing-dir", default=None)
     parser.add_argument("--proc-mounts", default="/proc/mounts")
@@ -351,6 +359,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sentinel_seconds=args.sentinel_seconds,
         poll_interval=args.poll_interval,
         max_out_bytes=args.max_out_bytes,
+        max_ledger_epoch_bytes=args.max_ledger_epoch_bytes,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

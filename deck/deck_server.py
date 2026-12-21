@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, sqlite3, stat, subprocess, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 LOGGER = logging.getLogger("deck_server")
@@ -20,8 +22,11 @@ READF_ALLOWED_FILENAMES = (
     "decoded_cells.json",
     "decode_state.json",
     "watchdog_state.json",
+    "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
+GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -129,8 +134,84 @@ def _etag_matches(if_none_match, etag):
     return False
 
 
+HA_PROXY_ALLOWED_SERVICE_DOMAINS = frozenset(("light", "switch", "script"))
+HA_PROXY_MAX_BYTES = 1024 * 1024
+HA_PROXY_MAX_ERROR_BYTES = 64 * 1024
+_HA_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_HA_ENTITY_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\.[a-z0-9_]{1,128}$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disable automatic HTTP 3xx redirect following to prevent token leakage."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_HA_PROXY_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+class _UpstreamResponseTooLarge(Exception):
+    pass
+
+
+def _read_bounded(stream, max_bytes):
+    """Read at most max_bytes + 1 bytes from stream; raise if limit exceeded."""
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _UpstreamResponseTooLarge(f"upstream response exceeded {max_bytes} bytes")
+    return data
+
+
+def _validate_ha_proxy_request(method, raw_target):
+    """Validate and canonicalize a /ham/ proxy request.
+
+    Returns (upstream_path, is_map_scope, error_status, error_message).
+    """
+    if not isinstance(raw_target, str) or not raw_target:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    for ch in raw_target:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F or ch.isspace() or ch in ("\\", "#"):
+            return None, False, 400, "invalid Home Assistant proxy path"
+    parsed = urlparse(raw_target)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/ham/"):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    raw_path = parsed.path
+    if "%" in raw_path:
+        return None, False, 400, "invalid Home Assistant proxy path"
+    ha_path = raw_path[4:]
+    segments = ha_path.split("/")
+    if not ha_path.startswith("/") or any(seg in ("", ".", "..") for seg in segments[1:]):
+        return None, False, 400, "invalid Home Assistant proxy path"
+    parts = segments[1:]
+    if method == "GET":
+        if parts == ["api", "states"]:
+            qs = parse_qs(parsed.query)
+            is_map_scope = "map" in qs.get("scope", [])
+            return "/api/states", is_map_scope, None, None
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "states":
+            entity_id = parts[2]
+            if not _HA_ENTITY_ID_RE.match(entity_id):
+                return None, False, 400, "invalid Home Assistant entity id"
+            return f"/api/states/{entity_id}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    if method == "POST":
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "services":
+            domain, service = parts[2], parts[3]
+            if domain not in HA_PROXY_ALLOWED_SERVICE_DOMAINS:
+                return None, False, 403, "forbidden Home Assistant service domain"
+            if not _HA_IDENT_RE.match(service):
+                return None, False, 400, "invalid Home Assistant service name"
+            return f"/api/services/{domain}/{service}", False, None, None
+        return None, False, 403, "forbidden Home Assistant proxy endpoint"
+    return None, False, 403, "forbidden Home Assistant proxy method"
+
+
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
+DEFAULT_REQUEST_TIMEOUT = 15.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
@@ -138,6 +219,7 @@ _AUTH_LOCK = threading.Lock()
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
 ALLOWED_OP_SOURCES = ("local", "grok")
+OP_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 
 def _validate_op_asset(path, kind, assets_dir=None):
@@ -243,6 +325,39 @@ def _upsert_op_roster(adir, entry):
         _write_op_roster(adir, roster)
 
 
+def _write_op_key(key_file, api_key):
+    parent = os.path.dirname(key_file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent or ".",
+        f".xai.key.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp",
+    )
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            kf = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with kf:
+            kf.write(api_key + "\n")
+            kf.flush()
+            os.fsync(kf.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, key_file)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _write_op_file_atomic(fp, raw_bytes):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
@@ -260,6 +375,10 @@ def _write_op_file_atomic(fp, raw_bytes):
         except OSError:
             pass
         raise
+
+
+def _write_op_image(adir, fn, raw):
+    _write_op_file_atomic(os.path.join(adir, fn), raw)
 
 
 def is_loopback_host(host):
@@ -287,6 +406,32 @@ def get_bind_port():
         return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
     except ValueError:
         return DEFAULT_PORT
+
+
+def get_request_timeout():
+    raw = os.environ.get("DECK_HTTP_TIMEOUT")
+    if raw is None:
+        return DEFAULT_REQUEST_TIMEOUT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REQUEST_TIMEOUT
+    if not math.isfinite(val) or val <= 0:
+        return DEFAULT_REQUEST_TIMEOUT
+    return val
+
+
+def get_max_concurrent_requests():
+    raw = os.environ.get("DECK_MAX_CONCURRENT_REQUESTS")
+    if raw is None:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    if val <= 0:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return val
 
 
 def init_auth_token(bind_host=None, token_file=None):
@@ -479,6 +624,7 @@ _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
+MAX_POST_BYTES = 1_048_576
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -718,6 +864,7 @@ def actlog_recent():
 
 DAEMON_NAMES = {
     "deck_server": "deck_server.py", "rf_collector": "rf_collector.py",
+    "rf_watchdog": "rf_watchdog.py",
     "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
     "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
@@ -1289,6 +1436,132 @@ def _read_allowed_state_file(requested_file, base_dir=None):
     return {"ok": True, "len": total_len, "head": text[:READF_MAX_CHARS]}
 
 
+def _parse_guard_pid(raw):
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text.isdigit():
+        return None
+    pid = int(text)
+    return pid if pid > 0 else None
+
+
+def _is_guard_pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    # Non-blocking reap in case the guard was spawned by this process and already exited
+    try:
+        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if waited_pid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Check /proc/<pid>/stat to avoid treating a zombie process as live
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            stat_txt = fh.read()
+        rparen = stat_txt.rfind(")")
+        if rparen != -1:
+            fields = stat_txt[rparen + 1:].split()
+            if fields and fields[0] == "Z":
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def _import_write_guard_state():
+    try:
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+    except ImportError:
+        parent = os.path.dirname(DECK_DIR)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        from deck.lab.power_profile.battery_guard import write_guard_state
+        return write_guard_state
+
+
+def _read_battery_capacity():
+    raw = rd(f"{B}/capacity")
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _handle_guard_toggle(value):
+    pidf = f"{SENT}/guard-daemon.pid"
+    statef = f"{SENT}/guard.state"
+    pid = _parse_guard_pid(rd(pidf))
+
+    if value == "off":
+        stopped_live = False
+        if pid is not None and _is_guard_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped_live = True
+            except ProcessLookupError:
+                stopped_live = False
+            except PermissionError as exc:
+                return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
+        try:
+            _write_op_file_atomic(pidf, b"")
+        except OSError as exc:
+            LOGGER.warning("failed to clear %s: %s", pidf, exc)
+        if not stopped_live:
+            write_guard_state = _import_write_guard_state()
+            ok, err = write_guard_state(statef, "off", _read_battery_capacity())
+            if not ok:
+                return {"ok": False, "err": err or "failed to write guard.state"}
+        evt("CTRL", "guard OFF")
+        return {"ok": True}
+
+    if pid is not None and _is_guard_pid_alive(pid):
+        evt("CTRL", f"guard already running (pid {pid})")
+        return {"ok": True, "pid": pid, "already_running": True}
+
+    child_env = os.environ.copy()
+    child_env["DECK_LAB_POWER_PROFILE"] = "1"
+    cmd = [
+        sys.executable or "/usr/bin/python3",
+        GUARD_SCRIPT,
+        "--guard-state-path",
+        statef,
+        *GUARD_EXTRA_ARGS,
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as exc:
+        return {"ok": False, "err": str(exc)}
+    try:
+        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+    except OSError as exc:
+        LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+    evt("CTRL", f"guard ON (pid {proc.pid})")
+    return {"ok": True, "pid": proc.pid}
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -1314,36 +1587,59 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        try:
+            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+                with open(c, "w") as f:
+                    f.write(g)
+            evt("CTRL", f"governor -> {g}")
+            return {"ok": True, "gov": g}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
-        evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        try:
+            raw_val = p.get("value", 128)
+            if isinstance(raw_val, bool):
+                raise ValueError("invalid brightness value")
+            v = int(raw_val)
+            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+            v = max(10, min(mx, v))
+            with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+                f.write(str(v))
+            evt("CTRL", f"brightness -> {v}/{mx}")
+            return {"ok": True, "v": v}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        try:
+            subprocess.Popen(
+                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
-        evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        try:
+            try:
+                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+            except Exception:
+                pass
+            subprocess.Popen(
+                ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
@@ -1383,15 +1679,27 @@ def do_action(p, auth_token=None):
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
-                        rows = c.execute("select * from %s" % t).fetchall()
+                        cur = c.execute("select * from %s" % t)
                         fp = os.path.join(d, t + ".csv")
+                        row_count = 0
                         with open(fp, "w", newline="") as fh:
                             w = _csv.writer(fh)
                             w.writerow(cols)
-                            w.writerows(rows)
+                            while True:
+                                batch = cur.fetchmany(EXPORT_BATCH_ROWS)
+                                if not batch:
+                                    break
+                                w.writerows(batch)
+                                row_count += len(batch)
+                        hasher = hashlib.sha256()
                         with open(fp, "rb") as fh:
-                            digest = hashlib.sha256(fh.read()).hexdigest()[:32]
-                        man[t] = [len(rows), digest]
+                            while True:
+                                chunk = fh.read(EXPORT_HASH_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                        digest = hasher.hexdigest()[:32]
+                        man[t] = [row_count, digest]
                     except Exception as te:
                         errors[t] = str(te)
             man_path = os.path.join(d, "manifest.json")
@@ -1465,8 +1773,17 @@ def do_action(p, auth_token=None):
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
-        urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
-        evt("CTRL", "webhook fired"); return {"ok": True}
+        try:
+            req = urllib.request.Request(
+                WEBHOOK_URL,
+                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            evt("CTRL", "webhook fired"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     return {"ok": False}
 
 
@@ -1476,6 +1793,8 @@ USB_RING = "/root/deck/lte/usb_ring"
 EXPORT_DIR = "/data/adb/edge-core/export"
 _DEFAULT_EXPORT_MAX_BUNDLES = 20
 _DEFAULT_EXPORT_MAX_BYTES = 200 * 1024 * 1024
+EXPORT_BATCH_ROWS = 1000
+EXPORT_HASH_CHUNK_BYTES = 65536
 _EXPORT_BUNDLE_RE = re.compile(r"^(\d{8})_(\d{6})(?:_(\d+))?$")
 
 
@@ -1594,6 +1913,84 @@ def s2_db():
 
 def wr_db():
     return sqlite3.connect(RFDB)
+
+
+HISTS_KEY_LIMIT = 60
+HISTS_FULL_RES_MINS = 40
+HISTS_MAX_BUCKETS = 288
+HISTS_MAX_BUCKET_S = 300
+
+_HISTS_FULL_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT r.key, r.ts, r.v
+FROM top_keys tk
+JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+ORDER BY r.key, r.ts
+"""
+
+_HISTS_BUCKETED_SQL = """
+WITH bucketed AS (
+    SELECT
+        key,
+        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(ts) AS ts,
+        ROUND(AVG(v), 1) AS v,
+        MAX(ts) AS max_ts
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY bkt, +key
+)
+SELECT key, ts, v
+FROM bucketed
+WHERE key IN (
+    SELECT key
+    FROM bucketed
+    GROUP BY key
+    ORDER BY MAX(max_ts) DESC
+    LIMIT ?
+)
+ORDER BY key, bkt
+"""
+
+
+def _hists_bucket_params(mins):
+    """Return (bucket_s, max_buckets) for a clamped history window in minutes."""
+    if mins <= HISTS_FULL_RES_MINS:
+        return 0, 0
+    window_s = mins * 60
+    bucket_s = min(HISTS_MAX_BUCKET_S, max(60, int(math.ceil(window_s / float(HISTS_MAX_BUCKETS)))))
+    max_buckets = min(HISTS_MAX_BUCKETS, max(1, int(math.ceil(window_s / float(bucket_s)))))
+    return bucket_s, max_buckets
+
+
+def _hists_query_spec(mins, t0):
+    """Return (sql, params) for a single indexed /api/hists query."""
+    bucket_s, max_buckets = _hists_bucket_params(mins)
+    if bucket_s <= 0:
+        return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
+    return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
+
+
+def query_hists(conn, mins=40, now=None):
+    """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
+    mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
+    t0 = (time.time() if now is None else float(now)) - mins * 60
+    sql, params = _hists_query_spec(mins, t0)
+    out = {}
+    for k, ts, v in conn.execute(sql, params):
+        pts = out.get(k)
+        if pts is None:
+            out[k] = [[round(ts), v]]
+        else:
+            pts.append([round(ts), v])
+    return out
 
 def wifi_rows(n=24, conn=None):
     own = conn is None
@@ -2068,29 +2465,77 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
-def csv_export(table):
+def iter_csv_export(table, batch_size=None):
+    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
             cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
-            lines = [",".join(cols)]
-            for r in cur:
-                lines.append(",".join(str(x).replace(",", ";") for x in r))
-            return "\n".join(lines)
+            yield ",".join(cols)
+            while True:
+                batch = cur.fetchmany(limit)
+                if not batch:
+                    break
+                yield "".join(
+                    "\n" + ",".join(str(x).replace(",", ";") for x in r)
+                    for r in batch
+                )
     except Exception as e:
-        return "# export unavailable: %s" % e
+        yield "# export unavailable: %s" % e
 
-def geojson_export():
+
+def csv_export(table):
+    return "".join(iter_csv_export(table))
+
+
+def iter_geojson_export(batch_size=None):
+    limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
-            feats = []
-            for ts, lat, lon, alt, sats, cn0 in c.execute("select * from gnss"):
-                feats.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                              "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0}})
-            return json.dumps({"type": "FeatureCollection", "features": feats,
-                               "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}})
+            cur = c.execute("select * from gnss")
+            first_batch = cur.fetchmany(limit)
+            first_parts = [
+                json.dumps(
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                        "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
+                    }
+                )
+                for ts, lat, lon, alt, sats, cn0 in first_batch
+            ]
+            yield '{"type": "FeatureCollection", "features": ['
+            first = True
+            if first_parts:
+                yield ", ".join(first_parts)
+                first = False
+            while first_batch:
+                batch = cur.fetchmany(limit)
+                if not batch:
+                    break
+                parts = []
+                for ts, lat, lon, alt, sats, cn0 in batch:
+                    feat = json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                            "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
+                        }
+                    )
+                    if first:
+                        parts.append(feat)
+                        first = False
+                    else:
+                        parts.append(", " + feat)
+                if parts:
+                    yield "".join(parts)
+            yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
     except Exception as e:
-        return json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+        yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+
+
+def geojson_export():
+    return "".join(iter_geojson_export())
 
 
 
@@ -2164,6 +2609,7 @@ def insights_bundle():
         except Exception:
             pass
         out = {"now": now, "contacts": {}}
+        cur_h = int(now // 3600)
         arrival_candidates = []
         for key, pts in per.items():
             n = len(pts)
@@ -2177,7 +2623,14 @@ def insights_bundle():
             m60 = 0
             first60 = None
             last60 = None
+            hours = [0] * 24
             for ts, v in pts:
+                idx = 23 - (cur_h - int(ts // 3600))
+                if idx < 0:
+                    idx = 0
+                elif idx > 23:
+                    idx = 23
+                hours[idx] += 1
                 if ts >= now - 3600:
                     if first60 is None:
                         first60 = ts
@@ -2202,6 +2655,7 @@ def insights_bundle():
                 "last_rssi": last_rssi,
                 "slope": round(slope, 2),
                 "dwell_h": len(set(int(t // 3600) for t, _ in pts)),
+                "hours": hours,
                 "close": pts[ci][1], "close_ago": int(now - pts[ci][0]),
                 "note": note,
                 "labeled": bool(note),
@@ -2257,12 +2711,19 @@ def field_bundle():
     evts = []
     prev_fp = {}
     import re as _re
-    with contextlib.closing(s2_db()) as c:
+    try:
+        conn = s2_db()
+    except sqlite3.OperationalError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
+    with contextlib.closing(conn) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if mhz:
-                mhz_map["w:" + b] = float(mhz)
-                labels["w:" + b] = ssid or b
+            if b and mhz:
+                b_norm = str(b).strip().lower()
+                mhz_map["w:" + b_norm] = float(mhz)
+                labels["w:" + b_norm] = ssid or b_norm
         for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
+            if isinstance(k, str) and k.startswith("w:"):
+                k = "w:" + k[2:].strip().lower()
             mi = int((ts - t0) // 60)
             if 0 <= mi < mins:
                 d = rows.setdefault(k, {})
@@ -2327,6 +2788,13 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    timeout = DEFAULT_REQUEST_TIMEOUT
+
+    def setup(self):
+        if self.timeout == DEFAULT_REQUEST_TIMEOUT or "DECK_HTTP_TIMEOUT" in os.environ:
+            self.timeout = get_request_timeout()
+        super().setup()
+
     def _is_ha_authorized(self, authed_tok=None):
         if self._client_is_loopback():
             return True
@@ -2480,30 +2948,30 @@ class H(BaseHTTPRequestHandler):
         )
     def ha_proxy(self, body=None, authed_tok=None):
         """Same-origin bridge: /ham/<ha-path> -> HA REST (no CORS from the WebView)."""
-        import urllib.request, urllib.error
         if not self._is_ha_authorized(authed_tok=authed_tok):
             self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        upstream_path, is_map_scope, err_status, err_msg = _validate_ha_proxy_request(
+            self.command, self.path
+        )
+        if err_status is not None:
+            self._send(err_status, json.dumps({"ok": False, "err": err_msg}))
             return
         tok = _read_ha_token()
         if not tok:
             self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
             return
-        parsed = urlparse(self.path)
-        ha_path = parsed.path[4:]
-        qs = parse_qs(parsed.query)
-        is_map_scope = (
-            self.command == "GET"
-            and ha_path == "/api/states"
-            and "map" in qs.get("scope", [])
-        )
-        url = HA_URL + ("/api/states" if is_map_scope else self.path[4:])
+        url = HA_URL + upstream_path
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
         hdrs = {"Authorization": f"Bearer {tok}"}
         if self.headers.get("Content-Type"): hdrs["Content-Type"] = self.headers["Content-Type"]
         req = urllib.request.Request(url, data=body, headers=hdrs, method=self.command)
         try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                raw = r.read()
+            with _HA_PROXY_OPENER.open(req, timeout=10) as r:
+                if 300 <= r.status < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                raw = _read_bounded(r, HA_PROXY_MAX_BYTES)
                 ctype = r.headers.get("Content-Type", "application/json")
                 if is_map_scope and r.status == 200:
                     try:
@@ -2521,7 +2989,22 @@ class H(BaseHTTPRequestHandler):
                         return
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
-            self._send(e.code, e.read(), e.headers.get("Content-Type", "application/json"))
+            try:
+                if 300 <= e.code < 400:
+                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    return
+                err_body = _read_bounded(e, HA_PROXY_MAX_ERROR_BYTES)
+                ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
+                self._send(e.code, err_body, ctype)
+            except _UpstreamResponseTooLarge:
+                self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
@@ -2592,6 +3075,33 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        has_cc = bool(extra_headers) and any(k.lower() == "cache-control" for k in extra_headers)
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        try:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                data = chunk.encode("utf-8") if isinstance(chunk, str) else chunk
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            close_fn = getattr(chunks, "close", None)
+            if callable(close_fn):
+                close_fn()
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
@@ -2644,7 +3154,8 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    self.close_connection = True
                     break
                 rem -= len(chunk)
     def _op_active(self):
@@ -2685,12 +3196,13 @@ class H(BaseHTTPRequestHandler):
         os.makedirs(adir, exist_ok=True)
         active = self._op_active()
         roster = _read_op_roster(adir)
+        has_splash = os.path.isfile(os.path.join(adir, 'operator_splash.mp4'))
         items = []
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 portrait = '/assets/' + fn
                 name = os.path.splitext(fn)[0].upper()
-                video = '/assets/operator_splash.mp4' if fn in ('operator_hud.webp', 'operator_hud.png') else ''
+                video = '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else ''
                 source = 'grok' if fn.lower().startswith('grok_') else 'local'
                 prompt = None
                 meta = roster.get(portrait)
@@ -2710,7 +3222,10 @@ class H(BaseHTTPRequestHandler):
                     if isinstance(active.get('name'), str) and active['name'].strip():
                         name = active['name'].strip()
                     if 'video' in active and isinstance(active.get('video'), str):
-                        video = active['video']
+                        try:
+                            video = _validate_op_asset(active['video'], 'video', adir)
+                        except ValueError:
+                            pass
                     if isinstance(active.get('source'), str) and active['source'] in ALLOWED_OP_SOURCES:
                         source = active['source']
                     if isinstance(active.get('prompt'), str) and active['prompt'].strip():
@@ -2736,21 +3251,23 @@ class H(BaseHTTPRequestHandler):
         if not _OP_GEN_LOCK.acquire(blocking=False):
             return {'ok': False, 'err': 'generation already in progress'}
         try:
-            prompt = (p.get('prompt') or '').strip()
+            raw_prompt = p.get('prompt')
+            prompt = raw_prompt.strip() if isinstance(raw_prompt, str) else ''
             if not prompt:
                 return {'ok': False, 'err': 'prompt required'}
             key_file = os.path.join(DECK_DIR, 'xai.key')
-            api_key = (p.get('api_key') or '').strip()
+            raw_key = p.get('api_key')
+            api_key = raw_key.strip() if isinstance(raw_key, str) else ''
             if api_key and p.get('save_key', True):
                 try:
-                    with open(key_file, 'w') as kf: kf.write(api_key + chr(10))
-                    os.chmod(key_file, 0o600)
+                    _write_op_key(key_file, api_key)
                 except Exception:
                     pass
             if not api_key:
                 api_key = os.environ.get('XAI_API_KEY', '').strip()
             if not api_key and os.path.isfile(key_file):
-                api_key = open(key_file).read().strip()
+                with open(key_file, 'r', encoding='utf-8') as kf:
+                    api_key = kf.read().strip()
             if not api_key:
                 return {'ok': False, 'needs_key': True, 'err': 'XAI_API_KEY not configured (enter key below or write /root/deck/xai.key)'}
             styled = (
@@ -2775,26 +3292,45 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 return {'ok': False, 'err': f'xAI request failed: {e}'}
             data_list = res.get('data') or []
-            if not data_list:
+            if not data_list or not isinstance(data_list[0], dict):
                 return {'ok': False, 'err': 'empty image response from xAI'}
             item = data_list[0]
             raw = None
             if item.get('b64_json'):
-                raw = base64.b64decode(item['b64_json'])
+                try:
+                    raw = base64.b64decode(item['b64_json'])
+                except Exception:
+                    return {'ok': False, 'err': 'invalid image data'}
+                if len(raw) > OP_IMAGE_MAX_BYTES:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             elif item.get('url'):
-                with urllib.request.urlopen(item['url'], timeout=30) as ir:
-                    raw = ir.read()
+                img_url = item['url']
+                if not isinstance(img_url, str):
+                    return {'ok': False, 'err': 'invalid image url'}
+                parsed_url = urlparse(img_url)
+                if parsed_url.scheme.lower() != 'https' or not parsed_url.netloc:
+                    return {'ok': False, 'err': 'invalid image url'}
+                try:
+                    with urllib.request.urlopen(img_url, timeout=30) as ir:
+                        final_url = ir.geturl() if hasattr(ir, 'geturl') else None
+                        if isinstance(final_url, str) and final_url and urlparse(final_url).scheme.lower() != 'https':
+                            return {'ok': False, 'err': 'invalid image url'}
+                        raw = ir.read(OP_IMAGE_MAX_BYTES + 1)
+                except Exception:
+                    return {'ok': False, 'err': 'failed to download generated image'}
+                if len(raw) > OP_IMAGE_MAX_BYTES:
+                    return {'ok': False, 'err': 'image exceeds maximum allowed size'}
             if not raw:
                 return {'ok': False, 'err': 'no image bytes returned'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
             ts = int(time.time())
-            suffix = secrets.token_hex(4)
-            fn = f'grok_{ts}_{suffix}.png'
-            fp = os.path.join(adir, fn)
-            _write_op_file_atomic(fp, raw)
-            codename = ((p.get('name') or '').strip() or f'GROK-{str(ts)[-4:]}').upper()
-            active = {'id': f'grok_{ts}_{suffix}', 'name': codename, 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
+            op_id = f'grok_{ts}_{secrets.token_hex(4)}'
+            fn = f'{op_id}.png'
+            _write_op_image(adir, fn, raw)
+            raw_name = p.get('name')
+            op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
+            active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
             _upsert_op_roster(adir, active)
             return {'ok': True, 'active': active, 'grok_ready': True}
@@ -2846,6 +3382,10 @@ class H(BaseHTTPRequestHandler):
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
             self._send(200, json.dumps(telemetry()))
+        elif path_only == "/api/version":
+            try: v=open(os.path.join(DECK_DIR,'VERSION')).read().strip()
+            except Exception: v='unknown'
+            self._send(200, json.dumps({'version': v}))
         elif path_only.startswith('/assets/'):
             name = os.path.basename(path_only)
             self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
@@ -2882,7 +3422,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
-            self._send(200, json.dumps(field_prov()))
+            try:
+                self._send(200, json.dumps(field_prov()))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
             name = os.path.basename(path_only)
             if name.startswith("usb__"):
@@ -2896,9 +3440,9 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
-                self._send(200, geojson_export(), "application/geo+json")
+                self._send_stream(200, iter_geojson_export(), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send(200, csv_export(kind), "text/csv")
+                self._send_stream(200, iter_csv_export(kind), "text/csv")
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -3046,15 +3590,9 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        t0 = time.time() - mins * 60
-        out = {}
         with contextlib.closing(s2_db()) as c:
-            keys = [r[0] for r in c.execute(
-                "SELECT key FROM (SELECT key,MAX(ts) m FROM rssi_hist GROUP BY key ORDER BY m DESC LIMIT 60)")]
-            for k in keys:
-                out[k] = [[round(ts), v] for ts, v in c.execute(
-                    "SELECT ts,v FROM rssi_hist WHERE key=? AND ts>=? ORDER BY ts", (k, t0))]
-        self._send(200, json.dumps(out))
+            out = query_hists(c, mins)
+        self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):
         with contextlib.closing(s2_db()) as c:
@@ -3072,7 +3610,21 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_cl)
+            except (TypeError, ValueError):
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            if n < 0:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+        if n > MAX_POST_BYTES:
+            self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
@@ -3103,7 +3655,7 @@ class H(BaseHTTPRequestHandler):
                     if not isinstance(p['name'], str) or not p['name'].strip():
                         raise ValueError('invalid name')
                     cur['name'] = p['name']
-                src = p.get('source', 'local')
+                src = p.get('source', cur.get('source', 'local'))
                 if not isinstance(src, str) or src not in ALLOWED_OP_SOURCES:
                     raise ValueError('invalid source')
                 cur['source'] = src
@@ -3116,11 +3668,19 @@ class H(BaseHTTPRequestHandler):
         if path_only == '/api/operator/generate':
             try:
                 p = json.loads(self.rfile.read(n) if n else b'{}')
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({'ok': False, 'err': 'invalid payload'}))
+                return
+            try:
                 res = self._op_generate(p)
                 status = 409 if (isinstance(res, dict) and not res.get('ok') and res.get('err') == 'generation already in progress') else 200
                 self._send(status, json.dumps(res))
-            except Exception as e:
-                self._send(500, json.dumps({'ok': False, 'err': str(e)}))
+            except Exception:
+                LOGGER.exception("POST /api/operator/generate failed")
+                self._send(500, json.dumps({'ok': False, 'err': 'operator generation failed'}))
             return
         if path_only == '/api/ack':
             if n < 0:
@@ -3176,19 +3736,25 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
-        try:
-            p = json.loads(self.rfile.read(n))
-            res = do_action(p, auth_token=authed_tok)
+        if path_only == "/api/action":
             try:
-                append_actlog({"ts": time.time(),
-                               "action": p.get("action"),
-                               "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
-                               "result": res})
-            except Exception:
-                pass
-            self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+                p = json.loads(self.rfile.read(n) if n else b"{}")
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({"ok": False, "err": "invalid payload"}))
+                    return
+                res = do_action(p, auth_token=authed_tok)
+                try:
+                    append_actlog({"ts": time.time(),
+                                   "action": p.get("action"),
+                                   "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
+                                   "result": res})
+                except Exception:
+                    pass
+                self._send(200, json.dumps(res))
+            except Exception as e:
+                self._send(400, json.dumps({"ok": False, "err": str(e)}))
+            return
+        self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
 
@@ -3222,6 +3788,51 @@ def kiosk_watch_loop():
         last = m
         time.sleep(20)
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 16
+    _overload_write_timeout = 1.0
+    _OVERLOAD_BODY = b'{"ok":false,"err":"server_busy"}'
+    _OVERLOAD_RESPONSE = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(_OVERLOAD_BODY)}\r\n\r\n".encode("ascii")
+        + _OVERLOAD_BODY
+    )
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None):
+        if max_workers is None:
+            max_workers = get_max_concurrent_requests()
+        elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
+        self.max_workers = max_workers
+        self._sem = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.settimeout(self._overload_write_timeout)
+                request.sendall(self._OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 if __name__ == "__main__":
     import sys
     try:
@@ -3238,4 +3849,4 @@ if __name__ == "__main__":
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
-    ThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
+    BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

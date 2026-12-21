@@ -23,6 +23,7 @@ Authentication protocol (mutual shared-token auth):
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -32,6 +33,8 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+
+LOGGER = logging.getLogger("usb_pull")
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
@@ -91,12 +94,12 @@ def _ring_files(out_dir=None):
     return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
 
 
-def _load_evicted():
-    state_path = _state_path()
-    if not state_path:
+def _load_evicted(state_path=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return []
     try:
-        with open(state_path, "r", encoding="utf-8") as fh:
+        with open(target_state, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict) and isinstance(data.get("evicted"), list):
             return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
@@ -221,11 +224,11 @@ def _parse_content_length(headers):
     return val
 
 
-def _build_url(filename=""):
-    base = BASE.rstrip("/") + "/"
+def _build_url(filename="", base=None):
+    base_url = (BASE if base is None else base).rstrip("/") + "/"
     if not filename:
-        return base
-    return urllib.parse.urljoin(base, filename)
+        return base_url
+    return urllib.parse.urljoin(base_url, filename)
 
 
 def _open_authenticated(url, token, timeout):
@@ -285,6 +288,22 @@ def _is_safe_capture_name(name):
     if os.path.basename(name) != name:
         return False
     return bool(_SAFE_FILENAME_RE.match(name))
+
+
+def _resolve_within_dir(out_dir, filename):
+    """Return path inside out_dir if its realpath stays strictly within realpath(out_dir)."""
+    real_out = os.path.realpath(out_dir)
+    candidate = os.path.join(out_dir, filename)
+    real_candidate = os.path.realpath(candidate)
+    try:
+        if (
+            os.path.commonpath([real_out, real_candidate]) != real_out
+            or real_candidate == real_out
+        ):
+            return None
+    except ValueError:
+        return None
+    return candidate
 
 
 def validate_capture_file(path, filename):
@@ -367,11 +386,11 @@ def enforce_cap(out_dir=None, cap=None, reserve=0, evicted_out=None):
     return kept, (kept + reserve <= budget)
 
 
-def listing(token=None):
+def listing(token=None, base=None):
     tok = token if token is not None else load_token()
     if not tok:
         return None
-    url = _build_url("")
+    url = _build_url("", base=base)
     try:
         with _open_authenticated(url, tok, timeout=8) as resp:
             raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
@@ -392,8 +411,8 @@ def listing(token=None):
         return None
 
 
-def _download_file(filename, tmp_path, token, max_bytes):
-    url = _build_url(filename)
+def _download_file(filename, tmp_path, token, max_bytes, base=None):
+    url = _build_url(filename, base=base)
     with _open_authenticated(url, token, timeout=60) as resp:
         cl = _parse_content_length(resp.headers)
         if cl is not None and cl > max_bytes:
@@ -426,9 +445,39 @@ def _record_evicted(names, evicted, evicted_set):
             evicted_set.add(name)
 
 
-def _update_state_channel_down():
-    state_path = _state_path()
-    if not state_path:
+_last_sync_status = None
+
+
+def _update_state_auth_unconfigured(state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
+        return
+
+    def _mark_unconfigured(prev):
+        prev = prev if isinstance(prev, dict) else {}
+        evicted = (
+            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
+        )
+        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
+        return {
+            "ts": time.strftime("%FT%T%z"),
+            "status": "auth_unconfigured",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=out_dir)),
+            "evicted": evicted,
+        }
+
+    try:
+        atomic_update_json(target_state, _mark_unconfigured, default=dict)
+    except OSError as exc:
+        LOGGER.warning(
+            "Failed to write auth_unconfigured state to %s: %s", target_state, exc
+        )
+
+
+def _update_state_channel_down(state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return
 
     def _mark_down(prev):
@@ -441,19 +490,19 @@ def _update_state_channel_down():
             "ts": time.strftime("%FT%T%z"),
             "status": "channel_down",
             "pulled": 0,
-            "files": len(_ring_files()),
+            "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
 
     try:
-        atomic_update_json(state_path, _mark_down, default=dict)
-    except OSError:
-        pass
+        atomic_update_json(target_state, _mark_down, default=dict)
+    except OSError as exc:
+        LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
 
 
-def _update_state_ok(pulled, evicted):
-    state_path = _state_path()
-    if not state_path:
+def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
         return
     bounded_evicted = evicted[-MAX_EVICTED:]
 
@@ -462,30 +511,46 @@ def _update_state_ok(pulled, evicted):
             "ts": time.strftime("%FT%T%z"),
             "status": "ok",
             "pulled": pulled,
-            "files": len(_ring_files()),
+            "files": len(_ring_files(out_dir=out_dir)),
             "evicted": bounded_evicted,
         }
 
     try:
-        atomic_update_json(state_path, _mark_ok, default=dict)
-    except OSError:
-        pass
+        atomic_update_json(target_state, _mark_ok, default=dict)
+    except OSError as exc:
+        LOGGER.warning("Failed to write ok state to %s: %s", target_state, exc)
 
 
-def sync():
-    token = load_token()
-    if not token:
+def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
+    global _last_sync_status
+    target_out = OUT if out_dir is None else out_dir
+    target_state = _state_path() if state_file is None else state_file
+    target_cap = CAP if cap is None else cap
+
+    tok = token if token is not None else load_token()
+    if not tok:
+        _update_state_auth_unconfigured(
+            state_path=target_state, out_dir=target_out
+        )
+        if _last_sync_status != "auth_unconfigured":
+            sys.stderr.write(
+                f"usb_pull: auth_unconfigured: missing or untrusted token "
+                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+            )
+            sys.stderr.flush()
+        _last_sync_status = "auth_unconfigured"
         return "auth_unconfigured"
 
-    os.makedirs(OUT, exist_ok=True)
-    files = listing(token=token)
+    os.makedirs(target_out, exist_ok=True)
+    files = listing(token=tok, base=base)
     if files is None:
-        _update_state_channel_down()
+        _update_state_channel_down(state_path=target_state, out_dir=target_out)
+        _last_sync_status = "channel_down"
         return "channel_down"
 
-    evicted = _load_evicted()
+    evicted = _load_evicted(state_path=target_state)
     evicted_set = set(evicted)
-    effective_max = min(MAX_FILE_BYTES, CAP)
+    effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
 
     for fname in files[:MAX_FILES_PER_SYNC]:
@@ -493,23 +558,32 @@ def sync():
             continue
         if fname in evicted_set:
             continue
-        dst = os.path.join(OUT, fname)
+        dst = _resolve_within_dir(target_out, fname)
+        if dst is None:
+            LOGGER.warning("Refusing destination outside OUT directory: %s", fname)
+            continue
         if os.path.exists(dst):
             continue
         if effective_max <= 0:
             continue
-        tmp = os.path.join(OUT, "%s.%d.part" % (fname, os.getpid()))
+        tmp_name = "%s.%d.part" % (fname, os.getpid())
+        tmp = _resolve_within_dir(target_out, tmp_name)
+        if tmp is None:
+            LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)
+            continue
         try:
-            written = _download_file(fname, tmp, token, effective_max)
+            written = _download_file(fname, tmp, tok, effective_max, base=base)
             if not validate_capture_file(tmp, fname):
                 raise ValueError(f"Invalid capture header for {fname}")
             newly_evicted = []
             _kept, fits = enforce_cap(
-                OUT, CAP, reserve=written, evicted_out=newly_evicted
+                target_out, target_cap, reserve=written, evicted_out=newly_evicted
             )
             _record_evicted(newly_evicted, evicted, evicted_set)
             if not fits:
                 raise ValueError(f"Insufficient ring capacity for {fname}")
+            if _resolve_within_dir(target_out, fname) is None:
+                raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
             got += 1
         except Exception:
@@ -519,9 +593,10 @@ def sync():
                 pass
 
     newly_evicted = []
-    enforce_cap(OUT, CAP, reserve=0, evicted_out=newly_evicted)
+    enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted)
+    _update_state_ok(got, evicted, state_path=target_state, out_dir=target_out)
+    _last_sync_status = "ok"
     return got
 
 
