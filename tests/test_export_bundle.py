@@ -696,6 +696,35 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertEqual(m_exp.call_count, 0)
             self.assertIsNone(deck_supervisor.last_export_day)
 
+    def test_maybe_daily_export_backward_wall_clock_step_uses_monotonic_cooldown(self):
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return "20261217"
+            if fmt == "%H%M":
+                return "0003"
+            return ""
+
+        mono_values = iter([500.0, 530.0, 560.0])
+        wall_values = iter([1765003600.0, 1765000000.0, 1765000000.0])
+
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor.time, "monotonic", side_effect=lambda: next(mono_values)), \
+             mock.patch.object(deck_supervisor.time, "time", side_effect=lambda: next(wall_values)), \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=[False, True]) as m_exp:
+            # First attempt fails at monotonic 500.0
+            self.assertFalse(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 1)
+            self.assertIsNone(deck_supervisor.last_export_day)
+
+            # Wall clock steps backward by 3600s; 30 monotonic seconds later is still in cooldown
+            self.assertFalse(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 1)
+
+            # 60 monotonic seconds after failure: retries and succeeds despite -3600s wall step
+            self.assertTrue(deck_supervisor.maybe_daily_export())
+            self.assertEqual(m_exp.call_count, 2)
+            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+
 
 if __name__ == "__main__":
     unittest.main()

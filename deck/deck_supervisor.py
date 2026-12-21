@@ -56,6 +56,11 @@ SNTP_PORT = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_DEFA
 SNTP_TIMEOUT = _parse_sntp_timeout(
     os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_DEFAULT_TIMEOUT
 )
+DATE_CMD_DEFAULT_TIMEOUT = 10.0
+DATE_CMD_TIMEOUT = _parse_positive_timeout(
+    os.environ.get("DECK_DATE_CMD_TIMEOUT"),
+    default=DATE_CMD_DEFAULT_TIMEOUT,
+)
 
 PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
@@ -537,14 +542,21 @@ def _log(msg):
     write_log("[SUP] %s" % msg)
 
 
+def _sntp_host():
+    return os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
+
+
 def sntp():
     """Best-effort clock discipline: correct system time if >2s off."""
-    host = os.environ.get("DECK_SNTP_HOST", SNTP_HOST).strip()
+    host = _sntp_host()
     if not host:
         return False
     port = _parse_sntp_port(os.environ.get("DECK_SNTP_PORT"), default=SNTP_PORT)
     timeout = _parse_sntp_timeout(
         os.environ.get("DECK_SNTP_TIMEOUT"), default=SNTP_TIMEOUT
+    )
+    date_timeout = _parse_positive_timeout(
+        os.environ.get("DECK_DATE_CMD_TIMEOUT"), default=DATE_CMD_TIMEOUT
     )
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -559,13 +571,19 @@ def sntp():
             _log("NTP sync error: invalid transmit timestamp (%d)" % t)
             return False
         if abs(t - time.time()) > 2:
-            rc = subprocess.call(["/bin/date", "-u", "-s", "@%d" % int(t)])
+            rc = subprocess.call(
+                ["/bin/date", "-u", "-s", "@%d" % int(t)],
+                timeout=date_timeout,
+            )
             if rc == 0:
                 _log("NTP step to %d" % int(t))
             else:
                 _log("NTP step failed: /bin/date exited %d" % rc)
                 return False
         return True
+    except subprocess.TimeoutExpired as exc:
+        _log("NTP step timed out: %s" % exc)
+        return False
     except Exception as exc:
         _log("NTP sync error: %s" % exc)
         return False
@@ -607,7 +625,10 @@ def daily_export():
         return False
 
 
-last_sntp = 0.0
+last_sntp = None
+last_sntp_ok = False
+SNTP_SYNC_INTERVAL = 1800.0
+SNTP_RETRY_COOLDOWN = 60.0
 last_export_day = None
 last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
@@ -735,7 +756,7 @@ def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
 def maybe_daily_export(now=None):
     global last_export_day, last_export_attempt
     if now is None:
-        now = time.time()
+        now = time.monotonic()
     day = time.strftime("%Y%m%d")
     if time.strftime("%H%M") < "0010" and last_export_day != day:
         if last_export_attempt is None or (now - last_export_attempt) >= EXPORT_RETRY_COOLDOWN:
@@ -820,7 +841,7 @@ def run_cycle(
     shed_state=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
-    global last_sntp
+    global last_sntp, last_sntp_ok
 
     base_deck = DECK if deck_dir is None else deck_dir
     target_log = LOG if log_path is None else log_path
@@ -954,10 +975,13 @@ def run_cycle(
 
     # 5. Periodic clock discipline and daily export
     if run_periodic:
-        ts = time.time() if now is None else now
-        if ts - last_sntp > 1800:
-            last_sntp = ts
-            sntp()
+        ts = time.monotonic() if now is None else now
+        if _sntp_host():
+            sntp_interval = SNTP_SYNC_INTERVAL if last_sntp_ok else SNTP_RETRY_COOLDOWN
+            if last_sntp is None or (ts - last_sntp) >= sntp_interval:
+                last_sntp = ts
+                last_sntp_ok = False
+                last_sntp_ok = bool(sntp())
         maybe_daily_export(ts)
 
 
