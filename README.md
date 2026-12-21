@@ -1,10 +1,10 @@
 <div align="center">
 
-```
+```text
  ██████╗ ██╗  ██╗ ██████╗ ███████╗████████╗    ██████╗ ███████╗ ██████╗██╗  ██╗
 ██╔════╝ ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝    ██╔══██╗██╔════╝██╔════╝██║ ██╔╝
-██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝ 
-██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗ 
+██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝
+██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗
 ╚██████╔╝██║  ██║╚██████╔╝███████║   ██║       ██████╔╝███████╗╚██████╗██║  ██╗
  ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝       ╚═════╝ ╚══════╝ ╚═════╝╚═╝  ╚═╝
 ```
@@ -59,19 +59,19 @@ partition names) — audit them before transplanting to other hardware.
 
 ## Architecture
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────────┐
-│  ANDROID HOST                                                     │
+│  ANDROID HOST                                                    │
 │  LineageOS 18.1 (Android 11)  +  Magisk 27.0 root                │
-│                                                                   │
+│                                                                  │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
 │     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
-│     2. supervise watchdog       (relaunch if dead, every 20 s)    │
+│     2. supervise watchdog       (relaunch if dead, every 20 s)   │
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
-│                                                                   │
+│                                                                  │
 │   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
-│                                                                   │
+│                                                                  │
 │     deck_server      :8400   deck UI + telemetry API             │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
 │     sshd             :2222   key-auth shell                      │
@@ -224,39 +224,40 @@ ls -la /root/deck/logs/pstore/
 
 ## Repository layout
 
-```
+```text
 .
 ├── README.md
 ├── docs/
-│   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
-├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
-│   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
-│   ├── bcb_hygiene.sh         #   one-shot BCB inspection + surgical clearing
-│   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
-│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
-│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
-│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── reconstruction.md        # rebuild notes + every device trap
+├── boot/                        # deployed under /data/adb (Android side)
+│   ├── 10-a506-zap-pil.sh       # post-fs-data.d hook: a506_zap PIL guard
+│   ├── a506_zap.sha256.template # SHA-256 manifest template (no blobs in git)
+│   ├── bcb_hygiene.sh           # one-shot BCB inspection + surgical clearing
+│   ├── flash-modem.sh           # host fastboot modem wrapper + stage verify
+│   ├── 99-deck.sh               # service.d hook: mounts + PIL + watchdog
+│   ├── stage2-service.sh        # stage2 module: waits for deck, starts cap
+│   ├── restore-adb-keys.sh      # overlay.d hook: restores adb_keys
+│   ├── patch-boot-adb-keys.sh   # host magiskboot helper for adbkey.pub
 │   └── overlay.d/
-│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
-└── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
-    ├── index.html             #   the deck UI (single file, offline assets)
+│       └── init.deck_adb.rc     # Magisk overlay.d trigger for post-fs-data
+└── deck/                        # deployed to /root/deck (inside chroot)
+    ├── brand.py                 # canonical ASCII wordmark + box primitives
+    ├── deck_server.py           # telemetry server + API
+    ├── index.html               # the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
-    ├── rf_collector.py        #   sensor fusion -> rf.db
-    ├── rf_watchdog.py         #   alert engine
+    ├── rf_collector.py          # sensor fusion -> rf.db
+    ├── rf_watchdog.py           # alert engine
     ├── lte/
-    │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
+    │   ├── lte_watch.py         # diag supervisor
+    │   └── qcsuper/             # vendored capture tool (host ADB stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
     ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
-    ├── assets/                #   operator portraits, splash video
-    ├── fonts/                 #   JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md       #   measured phase-status report
+    ├── assets/                  # operator portraits, splash video
+    ├── fonts/                   # JetBrains Mono woff2 (offline)
+    ├── STAGE2_REPORT.md         # measured phase-status report
     └── STAGE2_5_REPORT.md
 ```
 
