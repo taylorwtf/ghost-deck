@@ -47,7 +47,7 @@ def _build_radiotap(
 
 def _build_beacon_frame(
     *,
-    ta: str = "aa:bb:cc:dd:ee:01",
+    ta: str | None = None,
     bssid: str = "aa:bb:cc:dd:ee:01",
     tsft_us: int = 123456789,
     rate_mbps: float = 1.0,
@@ -56,6 +56,8 @@ def _build_beacon_frame(
     noise_dbm: int | None = -92,
     antenna: int = 0,
 ) -> bytes:
+    if ta is None:
+        ta = bssid
     # Bits: 0=TSFT(8), 1=Flags(1), 2=Rate(1), 3=Channel(4), 5=dBmSig(1), [6=dBmNoise(1)], 11=Ant(1)
     present = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 11)
     if noise_dbm is not None:
@@ -108,6 +110,48 @@ def _build_data_frame(
     )
     if to_ds and from_ds:
         dot11 += _mac_bytes("44:44:44:44:44:44")
+    return rt + dot11
+
+
+def _build_mgmt_frame(
+    *,
+    subtype: int,
+    addr1: str,
+    addr2: str,
+    addr3: str,
+    signal_dbm: int = -45,
+    freq_mhz: int = 2437,
+) -> bytes:
+    present = (1 << 3) | (1 << 5)  # Channel + dBm signal
+    fields = struct.pack("<HHb", freq_mhz, 0x00A0, signal_dbm)
+    rt = _build_radiotap(present_words=[present], fields=fields)
+    fc = (0 << 2) | (subtype << 4)
+    dot11 = (
+        struct.pack("<HH", fc, 0)
+        + _mac_bytes(addr1)
+        + _mac_bytes(addr2)
+        + _mac_bytes(addr3)
+        + struct.pack("<H", 0)
+    )
+    return rt + dot11
+
+
+def _build_pspoll_frame(
+    *,
+    bssid: str,
+    ta: str,
+    signal_dbm: int = -35,
+    freq_mhz: int = 2437,
+) -> bytes:
+    present = (1 << 3) | (1 << 5)  # Channel + dBm signal
+    fields = struct.pack("<HHb", freq_mhz, 0x00A0, signal_dbm)
+    rt = _build_radiotap(present_words=[present], fields=fields)
+    fc = (1 << 2) | (10 << 4)
+    dot11 = (
+        struct.pack("<HH", fc, 0)
+        + _mac_bytes(bssid)
+        + _mac_bytes(ta)
+    )
     return rt + dot11
 
 
@@ -674,6 +718,323 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             wmp.run_capture(allow_monitor_mode=True, duration_s=0.0)
         with self.assertRaises(ValueError):
             wmp.run_capture(allow_monitor_mode=True, duration_s=wmp.MAX_DURATION_S + 1.0)
+
+    def test_run_capture_binned_filters_non_ap_and_wildcard_bssids(self) -> None:
+        self._write_sysfs("0\n")
+        ap_bssid = "aa:bb:cc:dd:ee:01"
+        client_mac = "02:11:22:33:44:55"
+        wildcard = "ff:ff:ff:ff:ff:ff"
+
+        packets = [
+            (
+                1750000000.01,
+                _build_beacon_frame(bssid=ap_bssid, signal_dbm=-70, noise_dbm=-95),
+            ),
+            (
+                1750000000.02,
+                _build_data_frame(
+                    to_ds=False,
+                    from_ds=True,
+                    addr1=client_mac,
+                    addr2=ap_bssid,
+                    addr3="02:aa:bb:cc:dd:ee",
+                    signal_dbm=-74,
+                    freq_mhz=2437,
+                ),
+            ),
+            (
+                1750000000.03,
+                _build_data_frame(
+                    to_ds=True,
+                    from_ds=False,
+                    addr1=ap_bssid,
+                    addr2=client_mac,
+                    addr3="02:aa:bb:cc:dd:ee",
+                    signal_dbm=-25,
+                    freq_mhz=2437,
+                ),
+            ),
+            (
+                1750000000.04,
+                _build_pspoll_frame(bssid=ap_bssid, ta=client_mac, signal_dbm=-20),
+            ),
+            (
+                1750000000.05,
+                _build_mgmt_frame(
+                    subtype=11,  # Authentication from client to AP
+                    addr1=ap_bssid,
+                    addr2=client_mac,
+                    addr3=ap_bssid,
+                    signal_dbm=-22,
+                ),
+            ),
+            (
+                1750000000.06,
+                _build_mgmt_frame(
+                    subtype=4,  # Wildcard Probe Request
+                    addr1=wildcard,
+                    addr2=client_mac,
+                    addr3=wildcard,
+                    signal_dbm=-30,
+                ),
+            ),
+            # Client uplink for a different AP that never transmits itself
+            (
+                1750000000.07,
+                _build_data_frame(
+                    to_ds=True,
+                    from_ds=False,
+                    addr1="aa:bb:cc:dd:ee:99",
+                    addr2=client_mac,
+                    addr3="02:aa:bb:cc:dd:ee",
+                    signal_dbm=-28,
+                    freq_mhz=2437,
+                ),
+            ),
+        ]
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.12,
+            mode="binned",
+            bin_ms=100,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource(packets),
+            poll_timeout_s=0.01,
+        )
+        self.assertEqual(res["frames_parsed"], 7)
+        self.assertEqual(res["bssid_count"], 1)
+
+        records = runtime.load_jsonl(self.jsonl_file)
+        bins = [r for r in records if r.get("kind") == "rssi_bin"]
+        self.assertEqual(len(bins), 1)
+        b0 = bins[0]
+        self.assertEqual(b0["frame_count"], 7)
+        self.assertEqual(b0["unattributed_frames"], 5)
+        self.assertEqual(b0["bssid_count"], 1)
+        self.assertEqual(list(b0["bssids"].keys()), [ap_bssid])
+        self.assertNotIn(wildcard, b0["bssids"])
+        ap_bucket = b0["bssids"][ap_bssid]
+        self.assertEqual(ap_bucket["count"], 2)
+        self.assertEqual(ap_bucket["rssi_mean_dbm"], -72.0)
+        self.assertEqual(ap_bucket["rssi_min_dbm"], -74)
+        self.assertEqual(ap_bucket["rssi_max_dbm"], -70)
+        self.assertEqual(ap_bucket["ta_count"], 1)
+
+    def test_run_capture_frames_mode_preserves_raw_headers_and_filters_summary_bssids(self) -> None:
+        self._write_sysfs("0\n")
+        ap_bssid = "aa:bb:cc:dd:ee:01"
+        other_ap = "aa:bb:cc:dd:ee:02"
+        client_mac = "02:11:22:33:44:55"
+        wildcard = "ff:ff:ff:ff:ff:ff"
+
+        packets = [
+            (
+                1750000000.01,
+                _build_beacon_frame(bssid=ap_bssid, signal_dbm=-60),
+            ),
+            (
+                1750000000.02,
+                _build_data_frame(
+                    to_ds=True,
+                    from_ds=False,
+                    addr1=other_ap,
+                    addr2=client_mac,
+                    addr3="02:aa:bb:cc:dd:ee",
+                    signal_dbm=-30,
+                ),
+            ),
+            (
+                1750000000.03,
+                _build_mgmt_frame(
+                    subtype=4,
+                    addr1=wildcard,
+                    addr2=client_mac,
+                    addr3=wildcard,
+                    signal_dbm=-40,
+                ),
+            ),
+        ]
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.12,
+            mode="frames",
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource(packets),
+            poll_timeout_s=0.01,
+        )
+        self.assertEqual(res["frames_parsed"], 3)
+        # Wildcard BSSID excluded from summary bssid_count, while both unicast BSSIDs are counted
+        self.assertEqual(res["bssid_count"], 2)
+
+        records = runtime.load_jsonl(self.jsonl_file)
+        frames = [r for r in records if r.get("kind") == "frame"]
+        self.assertEqual(len(frames), 3)
+        self.assertEqual([f["bssid"] for f in frames], [ap_bssid, other_ap, wildcard])
+        self.assertEqual(frames[1]["ta"], client_mac)
+        self.assertEqual(frames[2]["ta"], client_mac)
+
+
+class TestUnicastBssidAndRssiBinFiltering(unittest.TestCase):
+    def test_is_valid_unicast_bssid(self) -> None:
+        valid = [
+            "aa:bb:cc:dd:ee:01",
+            "00:11:22:33:44:55",
+            "02:00:00:00:00:00",
+            "FE:DC:BA:98:76:54",
+        ]
+        for mac in valid:
+            with self.subTest(valid=mac):
+                self.assertTrue(wmp._is_valid_unicast_bssid(mac))
+
+        invalid = [
+            None,
+            "",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "FF:FF:FF:FF:FF:FF",
+            "01:00:5e:00:00:01",  # IPv4 multicast (bit 0 set)
+            "33:33:00:00:00:01",  # IPv6 multicast (bit 0 set)
+            "03:11:22:33:44:55",  # locally administered multicast (bit 0 set)
+            "not-a-mac",
+            "aa:bb:cc:dd:ee",
+            "aa:bb:cc:dd:ee:01:02",
+            "gg:bb:cc:dd:ee:01",
+            "a:bb:cc:dd:ee:01",
+            "+0:11:22:33:44:55",
+            " 0:11:22:33:44:55",
+            "aa-bb-cc-dd-ee-01",
+            12345,
+        ]
+        for mac in invalid:
+            with self.subTest(invalid=mac):
+                self.assertFalse(wmp._is_valid_unicast_bssid(mac))
+
+    def test_aggregator_admits_ap_frames_and_excludes_client_and_wildcard_frames(self) -> None:
+        ap_bssid = "aa:bb:cc:dd:ee:01"
+        client_mac = "02:11:22:33:44:55"
+        wildcard = "ff:ff:ff:ff:ff:ff"
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+
+        # AP Beacon (-70 dBm) + AP From-AP Data (-76 dBm) -> mean -73.0 dBm
+        f_beacon = wmp.parse_radiotap_frame(
+            _build_beacon_frame(bssid=ap_bssid, signal_dbm=-70, noise_dbm=-94),
+            ts=1000.01,
+        )
+        f_from_ap = wmp.parse_radiotap_frame(
+            _build_data_frame(
+                to_ds=False,
+                from_ds=True,
+                addr1=client_mac,
+                addr2=ap_bssid,
+                addr3="02:aa:bb:cc:dd:ee",
+                signal_dbm=-76,
+                freq_mhz=2437,
+            ),
+            ts=1000.02,
+        )
+        # Excluded frames with loud RSSI that must not shift AP stats or create wildcard buckets
+        f_to_ap = wmp.parse_radiotap_frame(
+            _build_data_frame(
+                to_ds=True,
+                from_ds=False,
+                addr1=ap_bssid,
+                addr2=client_mac,
+                addr3="02:aa:bb:cc:dd:ee",
+                signal_dbm=-20,
+                freq_mhz=2437,
+            ),
+            ts=1000.03,
+        )
+        f_pspoll = wmp.parse_radiotap_frame(
+            _build_pspoll_frame(bssid=ap_bssid, ta=client_mac, signal_dbm=-18),
+            ts=1000.04,
+        )
+        f_client_mgmt = wmp.parse_radiotap_frame(
+            _build_mgmt_frame(
+                subtype=0,  # Association Request from client to AP
+                addr1=ap_bssid,
+                addr2=client_mac,
+                addr3=ap_bssid,
+                signal_dbm=-22,
+            ),
+            ts=1000.05,
+        )
+        f_wildcard_probe = wmp.parse_radiotap_frame(
+            _build_mgmt_frame(
+                subtype=4,  # Wildcard Probe Request
+                addr1=wildcard,
+                addr2=client_mac,
+                addr3=wildcard,
+                signal_dbm=-25,
+            ),
+            ts=1000.06,
+        )
+
+        for frame in (f_beacon, f_from_ap, f_to_ap, f_pspoll, f_client_mgmt, f_wildcard_probe):
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertIsNone(agg.add_frame(frame))
+
+        rec = agg.flush()
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["frame_count"], 6)
+        self.assertEqual(rec["unattributed_frames"], 4)
+        self.assertEqual(rec["bssid_count"], 1)
+        self.assertEqual(list(rec["bssids"].keys()), [ap_bssid])
+        bucket = rec["bssids"][ap_bssid]
+        self.assertEqual(bucket["count"], 2)
+        self.assertEqual(bucket["rssi_mean_dbm"], -73.0)
+        self.assertEqual(bucket["rssi_min_dbm"], -76)
+        self.assertEqual(bucket["rssi_max_dbm"], -70)
+        self.assertEqual(bucket["ta_count"], 1)
+
+    def test_aggregator_window_with_only_excluded_frames_flushes_empty_bssids(self) -> None:
+        ap_bssid = "aa:bb:cc:dd:ee:01"
+        client_mac = "02:11:22:33:44:55"
+        wildcard = "ff:ff:ff:ff:ff:ff"
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+
+        f_to_ap = wmp.parse_radiotap_frame(
+            _build_data_frame(
+                to_ds=True,
+                from_ds=False,
+                addr1=ap_bssid,
+                addr2=client_mac,
+                addr3="02:aa:bb:cc:dd:ee",
+                signal_dbm=-30,
+            ),
+            ts=2000.01,
+        )
+        f_wildcard = wmp.parse_radiotap_frame(
+            _build_mgmt_frame(
+                subtype=4,
+                addr1=wildcard,
+                addr2=client_mac,
+                addr3=wildcard,
+                signal_dbm=-35,
+            ),
+            ts=2000.02,
+        )
+        assert f_to_ap is not None and f_wildcard is not None
+        self.assertIsNone(agg.add_frame(f_to_ap))
+        self.assertIsNone(agg.add_frame(f_wildcard))
+
+        rec = agg.flush()
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec["frame_count"], 2)
+        self.assertEqual(rec["unattributed_frames"], 2)
+        self.assertEqual(rec["bssid_count"], 0)
+        self.assertEqual(rec["bssids"], {})
 
 
 if __name__ == "__main__":

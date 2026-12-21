@@ -159,8 +159,26 @@ def _align_offset(offset: int, align: int) -> int:
     return offset if rem == 0 else offset + (align - rem)
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
 def _format_mac(raw: bytes) -> str:
     return ":".join(f"{b:02x}" for b in raw)
+
+
+def _is_valid_unicast_bssid(mac: Optional[str]) -> bool:
+    """Return True if *mac* is a valid non-zero unicast IEEE 802 MAC address."""
+    if not isinstance(mac, str) or len(mac) != 17:
+        return False
+    parts = mac.split(":")
+    if len(parts) != 6 or any(
+        len(p) != 2 or not all(c in _HEX_CHARS for c in p) for p in parts
+    ):
+        return False
+    octets = [int(p, 16) for p in parts]
+    if all(b == 0 for b in octets):
+        return False
+    return (octets[0] & 0x01) == 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -495,7 +513,11 @@ class RssiBinAggregator:
             self._current_bin_idx = bin_idx
 
         self._frame_count += 1
-        if not frame.bssid:
+        if (
+            not frame.bssid
+            or not _is_valid_unicast_bssid(frame.bssid)
+            or frame.ta != frame.bssid
+        ):
             self._unattributed_frames += 1
             return emitted
 
@@ -975,7 +997,11 @@ def run_capture(
                                 frames_malformed += 1
                                 continue
                             frames_parsed += 1
-                            if parsed.bssid:
+                            if (
+                                parsed.bssid is not None
+                                and _is_valid_unicast_bssid(parsed.bssid)
+                                and (mode != "binned" or parsed.ta == parsed.bssid)
+                            ):
                                 bssids_seen.add(parsed.bssid)
                             if mode == "frames":
                                 if writer is not None:
