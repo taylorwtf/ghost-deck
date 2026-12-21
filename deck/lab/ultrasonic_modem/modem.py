@@ -1273,13 +1273,16 @@ def receive_packet(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-        deadline = time.monotonic() + win
-        while time.monotonic() < deadline:
-            if acoustic_probe.stop_requested():
-                break
-            if cap_proc.poll() is not None:
-                break
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
+
+        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + win
+            while time.monotonic() < deadline:
+                if acoustic_probe.stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         cap_proc = None
@@ -1350,11 +1353,12 @@ def receive_packet(
         acoustic_probe.release_alsa_lock(alsa_fh)
         alsa_fh = None
         instance_lock.release()
-        if cap_wav and os.path.exists(cap_wav):
-            try:
-                os.unlink(cap_wav)
-            except OSError:
-                pass
+        for path in (cap_wav, (cap_wav + ".ready") if cap_wav else None):
+            if path and os.path.exists(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------

@@ -350,6 +350,11 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         def fake_pubkey(_wg: str, _priv: str) -> Tuple[int, str, str]:
             return 0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""
 
+        registered_ifaces: List[str] = []
+        registered_netns: List[str] = []
+        registered_files: List[str] = []
+        expected_ns = wireguard.default_peer_netns_name()
+
         res = wireguard.run_wireguard_stage2(
             key_dir=key_dir,
             handshake_timeout_s=1.0,
@@ -357,12 +362,84 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             run_cmd=fake_run,
             pubkey_runner=fake_pubkey,
             udp_probe_fn=lambda _ip, _port, _payload: None,
+            registered_interfaces=registered_ifaces,
+            registered_netns=registered_netns,
+            registered_files=registered_files,
         )
         self.assertEqual(res["status"], "VERIFIED")
         self.assertTrue(res["handshake_verified"])
         self.assertEqual(res["rx_bytes"], 148)
         self.assertEqual(res["tx_bytes"], 220)
         self.assertEqual(res["created_interfaces"], ["wg-lab0", "wg-lab1"])
+        self.assertEqual(res["created_netns"], [expected_ns])
+        self.assertEqual(res["peer_netns"], expected_ns)
+        self.assertEqual(registered_netns, [expected_ns])
+
+        # Verify loopback peer netns isolation command sequence.
+        self.assertIn(["/usr/bin/ip", "netns", "add", expected_ns], seen_cmds)
+        create_wg1_idx = seen_cmds.index(
+            ["/usr/bin/ip", "link", "add", "dev", "wg-lab1", "type", "wireguard"]
+        )
+        move_wg1_idx = seen_cmds.index(
+            ["/usr/bin/ip", "link", "set", "wg-lab1", "netns", expected_ns]
+        )
+        addr_wg1_idx = seen_cmds.index(
+            [
+                "/usr/bin/ip",
+                "netns",
+                "exec",
+                expected_ns,
+                "/usr/bin/ip",
+                "addr",
+                "add",
+                "10.99.77.2/30",
+                "dev",
+                "wg-lab1",
+            ]
+        )
+        cfg_wg1_cmds = [
+            c
+            for c in seen_cmds
+            if c[:6] == ["/usr/bin/ip", "netns", "exec", expected_ns, "/usr/bin/wg", "set"]
+            and c[6] == "wg-lab1"
+        ]
+        self.assertEqual(len(cfg_wg1_cmds), 1)
+        cfg_wg1_idx = seen_cmds.index(cfg_wg1_cmds[0])
+        up_wg1_idx = seen_cmds.index(
+            [
+                "/usr/bin/ip",
+                "netns",
+                "exec",
+                expected_ns,
+                "/usr/bin/ip",
+                "link",
+                "set",
+                "up",
+                "dev",
+                "wg-lab1",
+            ]
+        )
+        self.assertLess(create_wg1_idx, move_wg1_idx)
+        self.assertLess(move_wg1_idx, addr_wg1_idx)
+        self.assertLess(addr_wg1_idx, cfg_wg1_idx)
+        self.assertLess(cfg_wg1_idx, up_wg1_idx)
+
+        # Verify teardown deletes the peer namespace before residual interfaces.
+        td_plan = teardown.TeardownPlan(
+            wg_interfaces=list(registered_ifaces),
+            wg_netns=list(registered_netns),
+            ephemeral_files=list(registered_files),
+            ip_path="/usr/bin/ip",
+        )
+        td_cmds = teardown.build_teardown_commands(td_plan)
+        self.assertEqual(
+            td_cmds,
+            [
+                ["/usr/bin/ip", "netns", "del", expected_ns],
+                ["/usr/bin/ip", "link", "del", "dev", "wg-lab0"],
+                ["/usr/bin/ip", "link", "del", "dev", "wg-lab1"],
+            ],
+        )
 
         # Verify 0600 permissions on ephemeral private key files.
         for key_path in res["key_files"]:
@@ -374,6 +451,127 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         flat = " ".join(" ".join(c) for c in seen_cmds).lower()
         for forbidden in ("veth", "vxlan", "nft", "modprobe", "insmod"):
             self.assertNotIn(forbidden, flat)
+
+    def test_wireguard_stage2_netns_unavailable_returns_standby(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "keys_no_netns")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_pubkey(_wg: str, _priv: str) -> Tuple[int, str, str]:
+            return 0, "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n", ""
+
+        for err_msg in (
+            "Operation not permitted",
+            "unshare failed: Function not implemented",
+        ):
+            seen_cmds: List[List[str]] = []
+
+            def fake_run(
+                cmd: Sequence[str], _timeout: float, _err: str = err_msg
+            ) -> Tuple[int, str, str]:
+                seen_cmds.append(list(cmd))
+                if cmd[1:] == ["genkey"]:
+                    return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+                if cmd[1:3] == ["netns", "add"]:
+                    return 1, "", _err
+                return 0, "", ""
+
+            res = wireguard.run_wireguard_stage2(
+                key_dir=key_dir,
+                handshake_timeout_s=1.0,
+                which_fn=fake_which,
+                run_cmd=fake_run,
+                pubkey_runner=fake_pubkey,
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertEqual(res["reason"], net_mesh_probe.STANDBY_NETNS_UNAVAILABLE)
+            self.assertIn("--peer-endpoint", res["detail"])
+            self.assertIn("--peer-public-key", res["detail"])
+            self.assertEqual(res["created_interfaces"], [])
+            self.assertEqual(res["created_netns"], [])
+            # Should not attempt to create wg interfaces after netns creation fails.
+            self.assertFalse(any(c[1:3] == ["link", "add"] for c in seen_cmds))
+
+    def test_run_probe_stage2_local_loopback_netns_and_teardown(self) -> None:
+        seen_cmds: List[List[str]] = []
+        expected_ns = wireguard.default_peer_netns_name()
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    "peerpub\t(none)\t127.0.0.1:51821\t10.99.77.2/32\t1734567890\t148\t220\toff\n",
+                    "",
+                )
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            return wireguard.run_wireguard_stage2(
+                **kwargs,
+                pubkey_runner=lambda _wg, _priv: (
+                    0,
+                    "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n",
+                    "",
+                ),
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        self.assertIn(["/usr/bin/ip", "netns", "add", expected_ns], seen_cmds)
+        self.assertIn(["/usr/bin/ip", "link", "set", "wg-lab1", "netns", expected_ns], seen_cmds)
+        self.assertIn(["/usr/bin/ip", "netns", "del", expected_ns], seen_cmds)
+        del_ns_idx = seen_cmds.index(["/usr/bin/ip", "netns", "del", expected_ns])
+        del_wg0_idx = seen_cmds.index(["/usr/bin/ip", "link", "del", "dev", "wg-lab0"])
+        self.assertLess(del_ns_idx, del_wg0_idx)
 
     def test_htb_interface_guardrails_and_command_generation(self) -> None:
         self.assertEqual(htb_qos.validate_htb_target_interface("wg-lab0")[0], True)
@@ -409,6 +607,148 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(parsed[1]["dropped"], 3)
         self.assertEqual(parsed[1]["overlimits"], 12)
 
+    def test_htb_u32_sport_filter_does_not_require_ip_tos(self) -> None:
+        cmds = htb_qos.build_htb_setup_commands("wg-lab0", tc_path="/sbin/tc", control_port=8400)
+        dport_filters = [c for c in cmds if "dport" in c and "8400" in c]
+        sport_filters = [c for c in cmds if "sport" in c and "8400" in c]
+        self.assertEqual(len(dport_filters), 1)
+        self.assertEqual(len(sport_filters), 1)
+
+        # Client requests (:8400 dport) still require IP_TOS 0x10.
+        self.assertIn("tos", dport_filters[0])
+        self.assertIn(hex(htb_qos.CONTROL_IP_TOS), dport_filters[0])
+        self.assertEqual(dport_filters[0][-2:], ["flowid", "1:10"])
+
+        # Server replies (:8400 sport) match class 1:10 without requiring IP_TOS.
+        self.assertNotIn("tos", sport_filters[0])
+        self.assertNotIn(hex(htb_qos.CONTROL_IP_TOS), sport_filters[0])
+        self.assertEqual(sport_filters[0][-2:], ["flowid", "1:10"])
+
+    def test_benchmark_route_validation_and_default_tunnel_url(self) -> None:
+        # Default control_url in loopback WireGuard mode targets peer tunnel IP (10.99.77.2).
+        cfg_wg = probe.ProbeConfig(stage2_active=True)
+        self.assertEqual(probe.resolve_control_url(cfg_wg), "http://10.99.77.2:8400/api/meta")
+
+        # Loopback URLs are rejected whenever target_iface != "lo".
+        for bad_url in (
+            "http://127.0.0.1:8400/api/meta",
+            "http://[::1]:8400/api/meta",
+            "http://localhost:8400/api/meta",
+        ):
+            ok, reason, info = htb_qos.validate_benchmark_url_route(
+                bad_url,
+                "wg-lab0",
+                ip_path="/sbin/ip",
+                run_cmd=lambda _cmd, _t: (0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""),
+            )
+            self.assertFalse(ok, f"Expected {bad_url} to be rejected on wg-lab0")
+            self.assertTrue(reason.startswith(net_mesh_probe.STANDBY_BENCHMARK_ROUTE_MISMATCH))
+            self.assertEqual(info["resolved_dev"], "lo")
+
+        # Host whose `ip route get` resolves to lo or another iface is rejected.
+        ok_wrong_dev, reason_wrong_dev, _ = htb_qos.validate_benchmark_url_route(
+            "http://10.99.77.2:8400/api/meta",
+            "wg-lab0",
+            ip_path="/sbin/ip",
+            run_cmd=lambda _cmd, _t: (0, "local 10.99.77.2 dev lo table local src 10.99.77.2\n", ""),
+        )
+        self.assertFalse(ok_wrong_dev)
+        self.assertIn("resolved_lo_expected_wg-lab0", reason_wrong_dev)
+
+        # Peer tunnel IP routing over wg-lab0 succeeds.
+        ok_wg, reason_wg, info_wg = htb_qos.validate_benchmark_url_route(
+            "http://10.99.77.2:8400/api/meta",
+            "wg-lab0",
+            ip_path="/sbin/ip",
+            run_cmd=lambda _cmd, _t: (0, "10.99.77.2 dev wg-lab0 src 10.99.77.1 uid 0\n", ""),
+        )
+        self.assertTrue(ok_wg)
+        self.assertEqual(reason_wg, "OK")
+        self.assertEqual(info_wg["resolved_dev"], "wg-lab0")
+
+        # Loopback URL is allowed only when target_iface == "lo".
+        ok_lo, reason_lo, _ = htb_qos.validate_benchmark_url_route(
+            "http://127.0.0.1:8400/api/meta",
+            "lo",
+            ip_path="/sbin/ip",
+            run_cmd=lambda _cmd, _t: (0, "local 127.0.0.1 dev lo src 127.0.0.1\n", ""),
+        )
+        self.assertTrue(ok_lo)
+        self.assertEqual(reason_lo, "OK")
+
+        # run_htb_stage2 fails fast with STANDBY before touching tc when control_url bypasses target_iface.
+        tc_called = False
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            nonlocal tc_called
+            if cmd[0].endswith("tc"):
+                tc_called = True
+            return 0, "", ""
+
+        res = htb_qos.run_htb_stage2(
+            target_iface="wg-lab0",
+            control_url="http://127.0.0.1:8400/api/meta",
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+            run_cmd=fake_run,
+            phase_runner=lambda **_kw: {"status": "OK"},
+        )
+        self.assertFalse(tc_called)
+        self.assertEqual(res["status"], "STANDBY")
+        self.assertTrue(res["reason"].startswith(net_mesh_probe.STANDBY_BENCHMARK_ROUTE_MISMATCH))
+        self.assertFalse(res["qdisc_attached"])
+
+    def test_htb_stage2_requires_nonzero_1_10_and_1_20_packet_counters(self) -> None:
+        both_nonzero = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 65536 bytes 50 pkt (dropped 0, overlimits 1 requeues 0)\n"
+        )
+        bulk_zero = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+        ctrl_zero = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 65536 bytes 50 pkt (dropped 0, overlimits 1 requeues 0)\n"
+        )
+
+        def _make_runner(stats_stdout: str):
+            def _run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                if cmd[1:3] == ["route", "get"]:
+                    return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+                if cmd[1:3] == ["qdisc", "show"]:
+                    return 0, "qdisc noqueue 0: dev wg-lab0 root refcnt 2\n", ""
+                if cmd[1:4] == ["-s", "class", "show"]:
+                    return 0, stats_stdout, ""
+                return 0, "", ""
+            return _run
+
+        common_kwargs = {
+            "target_iface": "wg-lab0",
+            "control_url": "http://10.99.77.2:8400/api/meta",
+            "bulk_url": "http://10.99.77.2:8401/bulk",
+            "which_fn": lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+            "phase_runner": lambda **_kw: {"status": "OK", "reason": "OK"},
+        }
+
+        res_ok = htb_qos.run_htb_stage2(run_cmd=_make_runner(both_nonzero), **common_kwargs)
+        self.assertEqual(res_ok["status"], "VERIFIED")
+        self.assertEqual(res_ok["reason"], "OK")
+        self.assertEqual(res_ok["class_counter_verification"]["zero_classes"], [])
+
+        res_bulk_zero = htb_qos.run_htb_stage2(run_cmd=_make_runner(bulk_zero), **common_kwargs)
+        self.assertEqual(res_bulk_zero["status"], "STANDBY")
+        self.assertEqual(res_bulk_zero["reason"], f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
+
+        res_ctrl_zero = htb_qos.run_htb_stage2(run_cmd=_make_runner(ctrl_zero), **common_kwargs)
+        self.assertEqual(res_ctrl_zero["status"], "STANDBY")
+        self.assertEqual(res_ctrl_zero["reason"], f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:10")
+
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
     def setUp(self) -> None:
@@ -424,6 +764,7 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
 
         plan = teardown.TeardownPlan(
             wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-1234"],
             htb_interface="rndis0",
             htb_restore_kind="pfifo_fast",
             ephemeral_files=[key_file],
@@ -431,12 +772,13 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             tc_path="/sbin/tc",
         )
         cmds = teardown.build_teardown_commands(plan)
-        # HTB qdisc del -> restore pfifo_fast -> delete wg-lab0 -> delete wg-lab1
+        # HTB qdisc del -> restore pfifo_fast -> delete netns -> delete wg-lab0 -> delete wg-lab1
         self.assertEqual(
             cmds,
             [
                 ["/sbin/tc", "qdisc", "del", "dev", "rndis0", "root"],
                 ["/sbin/tc", "qdisc", "replace", "dev", "rndis0", "root", "pfifo_fast"],
+                ["/sbin/ip", "netns", "del", "wg-lab-peer-1234"],
                 ["/sbin/ip", "link", "del", "dev", "wg-lab0"],
                 ["/sbin/ip", "link", "del", "dev", "wg-lab1"],
             ],
@@ -448,6 +790,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             executed.append(list(cmd))
             if cmd[1:3] == ["link", "show"]:
                 return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
             if cmd[1:3] == ["qdisc", "show"]:
                 return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
             return 0, "", ""
@@ -466,7 +810,22 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
         self.assertEqual(len(executed), count_after_first)
         self.assertEqual(res1, res2)
         self.assertTrue(res1["verification"]["clean"])
+        self.assertEqual(res1["verification"]["stale_netns"], [])
         self.assertFalse(os.path.exists(key_file))
+
+        # Verify stale netns detection when ip netns list still contains the namespace.
+        def fake_run_stale_ns(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "wg-lab-peer-1234 (id: 0)\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        dirty = teardown.verify_clean_teardown(plan, run_cmd=fake_run_stale_ns)
+        self.assertFalse(dirty["clean"])
+        self.assertEqual(dirty["stale_netns"], ["wg-lab-peer-1234"])
 
     def test_deadman_watchdog_triggers_on_timeout_in_detached_subprocess(self) -> None:
         # Use harmless shims for ip and tc that log invocations to a file.
@@ -482,7 +841,8 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
 
         trigger_log = os.path.join(self.tmpdir, "deadman_triggered.json")
         plan = teardown.TeardownPlan(
-            wg_interfaces=["wg-lab0"],
+            wg_interfaces=["wg-lab0", "wg-lab1"],
+            wg_netns=["wg-lab-peer-9999"],
             htb_interface="wg-lab0",
             ephemeral_files=[key_file],
             ip_path=shim_bin,
@@ -515,10 +875,170 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             logged_lines,
             [
                 "qdisc del dev wg-lab0 root",
+                "netns del wg-lab-peer-9999",
                 "link del dev wg-lab0",
+                "link del dev wg-lab1",
             ],
         )
         wd.disarm()
+
+    def test_deadman_watchdog_sync_plan_atomically_updates_htb_restore_kind(self) -> None:
+        shim_log = os.path.join(self.tmpdir, "shim_sync_cmds.log")
+        shim_bin = os.path.join(self.tmpdir, "fake_sync_bin.sh")
+        with open(shim_bin, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$@\" >> {shim_log}\nexit 0\n")
+        os.chmod(shim_bin, 0o755)
+
+        trigger_log = os.path.join(self.tmpdir, "deadman_sync_triggered.json")
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="rndis0",
+            htb_restore_kind=None,
+            ephemeral_files=[],
+            ip_path=shim_bin,
+            tc_path=shim_bin,
+            trigger_log_path=trigger_log,
+        )
+        wd = teardown.DeadmanWatchdog(
+            plan,
+            duration_s=0.4,
+            runtime_dir=self.tmpdir,
+            poll_interval_s=0.05,
+        )
+        pid = wd.arm()
+        self.assertIsNotNone(pid)
+        plan_path = wd._plan_path
+        self.assertIsNotNone(plan_path)
+        assert plan_path is not None
+
+        # Mutate in-memory plan after arm() and atomically sync to disk.
+        plan.htb_restore_kind = "pfifo_fast"
+        plan.wg_interfaces.append("wg-lab1")
+        synced = wd.sync_plan()
+        self.assertEqual(synced, plan_path)
+
+        # Verify 0600 permissions, updated JSON contents, and no leftover temp files.
+        mode = stat.S_IMODE(os.lstat(plan_path).st_mode)
+        self.assertEqual(mode, 0o600)
+        with open(plan_path, "r", encoding="utf-8") as fh:
+            disk_plan = json.load(fh)
+        self.assertEqual(disk_plan["htb_restore_kind"], "pfifo_fast")
+        self.assertEqual(disk_plan["wg_interfaces"], ["wg-lab0", "wg-lab1"])
+        leftover_tmps = [f for f in os.listdir(self.tmpdir) if ".tmp." in f]
+        self.assertEqual(leftover_tmps, [])
+
+        # Wait for deadman timeout and verify watchdog reloaded synced plan & restored pfifo_fast.
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(trigger_log) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        self.assertTrue(os.path.exists(trigger_log), "deadman watchdog did not fire on timeout")
+        with open(shim_log, "r", encoding="utf-8") as fh:
+            logged_lines = [ln.strip() for ln in fh.readlines()]
+        self.assertEqual(
+            logged_lines,
+            [
+                "qdisc del dev rndis0 root",
+                "qdisc replace dev rndis0 root pfifo_fast",
+                "link del dev wg-lab0",
+                "link del dev wg-lab1",
+            ],
+        )
+        wd.disarm()
+
+    def test_probe_syncs_watchdog_plan_after_stage2a_and_before_htb_qdisc_replace(self) -> None:
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+        observed_plan_before_htb_replace: Dict[str, Any] = {}
+
+        def _read_active_plan() -> Optional[Dict[str, Any]]:
+            if not os.path.isdir(runtime_dir):
+                return None
+            for name in os.listdir(runtime_dir):
+                if name.startswith(".teardown_plan_") and name.endswith(".json"):
+                    with open(os.path.join(runtime_dir, name), "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+            return None
+
+        def fake_wg(**kwargs: Any) -> Dict[str, Any]:
+            # Register an extra ephemeral key during Stage 2A.
+            extra_key = os.path.join(self.tmpdir, "extra.key")
+            with open(extra_key, "w", encoding="utf-8") as fh:
+                fh.write("k\n")
+            kwargs["registered_files"].append(extra_key)
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["addr", "show"]:
+                return (
+                    0,
+                    "4: rndis0: <UP>\n    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                    "",
+                )
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.77.77.1 dev rndis0 src 10.77.77.2\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:4] == ["qdisc", "replace", "dev"] and "htb" in cmd:
+                # Snapshot the watchdog plan file RIGHT BEFORE HTB replaces the root qdisc!
+                plan_on_disk = _read_active_plan()
+                if plan_on_disk is not None:
+                    observed_plan_before_htb_replace.update(plan_on_disk)
+                return 0, "", ""
+            if cmd[1:4] == ["-s", "class", "show"]:
+                return (
+                    0,
+                    "class htb 1:10 parent 1:1 dev rndis0\n"
+                    " Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+                    "class htb 1:20 parent 1:1 dev rndis0\n"
+                    " Sent 8192 bytes 20 pkt (dropped 0, overlimits 0 requeues 0)\n",
+                    "",
+                )
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            return 0, "", ""
+
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=15,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+            control_url="http://10.77.77.1:8400/api/meta",
+            bulk_url="http://10.77.77.1:8401/bulk",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env_with_opt,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+            wg_runner=fake_wg,
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(observed_plan_before_htb_replace.get("htb_restore_kind"), "pfifo_fast")
+        self.assertIn(
+            os.path.join(self.tmpdir, "extra.key"),
+            observed_plan_before_htb_replace.get("ephemeral_files", []),
+        )
 
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):

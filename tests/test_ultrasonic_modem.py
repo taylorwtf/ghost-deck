@@ -625,6 +625,78 @@ class TestStage2UltrasonicModem(unittest.TestCase):
         writer = runtime.RotatingJsonlWriter(jsonl_path, max_total_bytes=cap_bytes)
         self.assertLessEqual(writer.total_bytes(), cap_bytes)
 
+    def test_receive_packet_waits_for_slow_tinycap_and_yields_on_stop(self) -> None:
+        import threading
+        import time
+
+        payload = b"STARTUP-SYNC-MODEM-RX-TEST-00001"
+        wav_fixture = os.path.join(self.tmpdir, "slow_rx.wav")
+        mod = modem.modulate_packet(
+            payload,
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+        )
+        modem.write_pcm16_wav(wav_fixture, _add_awgn(mod["samples"], 0.05, seed=79), 48000)
+
+        slow_cap = _write_executable(
+            os.path.join(self.tmpdir, "slow_tinycap.py"),
+            "#!/usr/bin/env python3\n"
+            "import shutil, signal, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "time.sleep(0.25)\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(48000)\n"
+            "    wf.writeframes(b'')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            f"shutil.copyfile({wav_fixture!r}, out)\n"
+            "sys.exit(0)\n",
+        )
+
+        modem.acoustic_probe.reset_stop_flag()
+        rx_res = modem.receive_packet(
+            window_s=1.0,
+            tinycap_bin=slow_cap,
+            alsa_lock=os.path.join(self.tmpdir, "alsa_slow.lock"),
+            lock_file=os.path.join(self.tmpdir, "inst_slow.lock"),
+            jsonl_path=os.path.join(self.tmpdir, "slow.jsonl"),
+            env={ENV_OPT_IN: "1"},
+        )
+        self.assertEqual(rx_res["status"], "OK")
+        self.assertTrue(rx_res["decoded"])
+        self.assertEqual(bytes.fromhex(rx_res["payload_hex"]), payload)
+
+        silent_cap = _write_executable(
+            os.path.join(self.tmpdir, "silent_tinycap.py"),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+        timer = threading.Timer(0.1, modem.acoustic_probe._handle_stop_signal, args=(15, None))
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            yield_res = modem.receive_packet(
+                window_s=1.5,
+                tinycap_bin=silent_cap,
+                alsa_lock=os.path.join(self.tmpdir, "alsa_yield.lock"),
+                lock_file=os.path.join(self.tmpdir, "inst_yield.lock"),
+                jsonl_path=os.path.join(self.tmpdir, "yield.jsonl"),
+                env={ENV_OPT_IN: "1"},
+            )
+        finally:
+            timer.cancel()
+            modem.acoustic_probe.reset_stop_flag()
+        self.assertEqual(yield_res["status"], STANDBY_ALSA_BUSY)
+        self.assertLess(time.monotonic() - t0, 0.8)
+
 
 class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
     def setUp(self) -> None:
