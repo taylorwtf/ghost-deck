@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -212,9 +212,11 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
 DEFAULT_REQUEST_TIMEOUT = 15.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32
+DEFAULT_MAX_WS_CLIENTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
+_DECODE_LOCK = threading.Lock()
 
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
@@ -431,6 +433,19 @@ def get_max_concurrent_requests():
         return DEFAULT_MAX_CONCURRENT_REQUESTS
     if val <= 0:
         return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return val
+
+
+def get_max_ws_clients():
+    raw = os.environ.get("DECK_MAX_WS_CLIENTS")
+    if raw is None:
+        return DEFAULT_MAX_WS_CLIENTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_WS_CLIENTS
+    if val <= 0:
+        return DEFAULT_MAX_WS_CLIENTS
     return val
 
 
@@ -1586,13 +1601,36 @@ def do_action(p, auth_token=None):
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
+        if g not in ("powersave", "interactive", "performance"):
+            return {"ok": False}
+        written = []
         try:
-            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
+            if not paths:
+                return {"ok": False, "err": "no cpufreq scaling_governor nodes found"}
+            for c in paths:
+                prev = None
+                try:
+                    with open(c, "r") as rf:
+                        prev = rf.read().strip()
+                except OSError:
+                    prev = None
                 with open(c, "w") as f:
                     f.write(g)
+                if prev:
+                    written.append((c, prev))
             evt("CTRL", f"governor -> {g}")
-            return {"ok": True, "gov": g}
+            return {"ok": True, "gov": g, "updated": len(paths)}
+        except OSError as e:
+            rolled_back = 0
+            for prev_path, prev_gov in reversed(written):
+                try:
+                    with open(prev_path, "w") as rf:
+                        rf.write(prev_gov)
+                    rolled_back += 1
+                except OSError:
+                    pass
+            return {"ok": False, "err": str(e), "rolled_back": rolled_back}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "brightness":
@@ -1647,14 +1685,27 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "decode":
+        if not _DECODE_LOCK.acquire(blocking=False):
+            evt("LTE", "dlf decode skipped: already in progress")
+            return {"ok": False, "busy": True, "err": "decode already in progress"}
         try:
             out = subprocess.run(
                 ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
                 capture_output=True, text=True, timeout=300)
-            evt("LTE", "dlf decode: " + (out.stdout or out.stderr).strip()[:200])
-            return {"ok": out.returncode == 0, "out": out.stdout[:500], "err": out.stderr[:300]}
+            stdout_txt = out.stdout or ""
+            stderr_txt = out.stderr or ""
+            if out.returncode == 2:
+                evt("LTE", "dlf decode skipped: already in progress")
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            evt("LTE", "dlf decode: " + (stdout_txt or stderr_txt).strip()[:200])
+            if out.returncode == 0:
+                return {"ok": True, "out": stdout_txt[:500], "err": stderr_txt[:300]}
+            err_msg = stderr_txt.strip()[:300] or f"decode failed (exit {out.returncode})"
+            return {"ok": False, "returncode": out.returncode, "out": stdout_txt[:500], "err": err_msg}
         except Exception as e:
             return {"ok": False, "err": str(e)}
+        finally:
+            _DECODE_LOCK.release()
     if a == "export":
         try:
             import hashlib, csv as _csv
@@ -3014,6 +3065,24 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return False
 
+    def _configure_ws_keepalive(self, sock):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except (AttributeError, OSError):
+            pass
+        for opt_name, val in (
+            ("TCP_KEEPIDLE", 30),
+            ("TCP_KEEPINTVL", 10),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 30000),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except (AttributeError, OSError):
+                    pass
+
     def _ws(self):
         if not self._check_origin_and_host():
             return
@@ -3022,50 +3091,74 @@ class H(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send(400, "{}"); return
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
-        self.wfile.flush()
-        is_kiosk = self._touch_kiosk_liveness()
-        sock = self.connection
-        last_hash = None
-        last_sent_at = 0.0
-        while True:
-            now_mono = time.monotonic()
-            msg = None
+        ws_sem = getattr(self.server, "_ws_sem", None)
+        ws_acquired = False
+        if ws_sem is not None:
+            if not ws_sem.acquire(blocking=False):
+                self.close_connection = True
+                self._send(
+                    503,
+                    json.dumps({"ok": False, "err": "ws_busy"}),
+                    extra_headers={"Connection": "close"},
+                )
+                return
+            ws_acquired = True
+        try:
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
             try:
-                payload_bytes, content_hash = get_s2_snapshot()
-                if content_hash != last_hash:
-                    msg = payload_bytes
-                    last_hash = content_hash
-                    last_sent_at = now_mono
-                elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
-                    msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
-                    last_sent_at = now_mono
-            except Exception:
-                msg = b"{}"
-                last_sent_at = now_mono
-            if msg is not None:
-                n = len(msg)
-                if n < 126: hdr = b"\x81" + bytes([n])
-                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                self.wfile.flush()
+            except OSError:
+                return
+            is_kiosk = self._touch_kiosk_liveness()
+            self.close_connection = True
+            release_slot = getattr(self.server, "release_http_slot", None)
+            if callable(release_slot):
+                release_slot()
+            sock = self.connection
+            self._configure_ws_keepalive(sock)
+            last_hash = None
+            last_sent_at = 0.0
+            while True:
+                now_mono = time.monotonic()
+                msg = None
                 try:
-                    sock.sendall(hdr + msg)
+                    payload_bytes, content_hash = get_s2_snapshot()
+                    if content_hash != last_hash:
+                        msg = payload_bytes
+                        last_hash = content_hash
+                        last_sent_at = now_mono
+                    elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
+                        msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
+                        last_sent_at = now_mono
                 except Exception:
-                    return
-                if is_kiosk:
-                    self._touch_kiosk_liveness()
-            r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
-            if r:
-                try:
-                    data = sock.recv(1024)
-                except Exception:
-                    return
-                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
-                    return
+                    msg = b"{}"
+                    last_sent_at = now_mono
+                if msg is not None:
+                    n = len(msg)
+                    if n < 126: hdr = b"\x81" + bytes([n])
+                    elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                    else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                    try:
+                        sock.sendall(hdr + msg)
+                    except Exception:
+                        return
+                    if is_kiosk:
+                        self._touch_kiosk_liveness()
+                r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
+                if r:
+                    try:
+                        data = sock.recv(1024)
+                    except Exception:
+                        return
+                    if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
+                        return
+        finally:
+            if ws_acquired:
+                ws_sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
@@ -3903,14 +3996,28 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         + _OVERLOAD_BODY
     )
 
-    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None):
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None, max_ws_clients=None):
         if max_workers is None:
             max_workers = get_max_concurrent_requests()
         elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
             raise ValueError("max_workers must be a positive integer")
+        if max_ws_clients is None:
+            max_ws_clients = get_max_ws_clients()
+        elif not isinstance(max_ws_clients, int) or isinstance(max_ws_clients, bool) or max_ws_clients <= 0:
+            raise ValueError("max_ws_clients must be a positive integer")
         self.max_workers = max_workers
+        self.max_ws_clients = max_ws_clients
         self._sem = threading.BoundedSemaphore(max_workers)
+        self._ws_sem = threading.BoundedSemaphore(max_ws_clients)
+        self._thread_local = threading.local()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def release_http_slot(self):
+        if getattr(self._thread_local, "holds_http_slot", False):
+            self._thread_local.holds_http_slot = False
+            self._sem.release()
+            return True
+        return False
 
     def process_request(self, request, client_address):
         if not self._sem.acquire(blocking=False):
@@ -3929,10 +4036,11 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        self._thread_local.holds_http_slot = True
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._sem.release()
+            self.release_http_slot()
 
 
 if __name__ == "__main__":

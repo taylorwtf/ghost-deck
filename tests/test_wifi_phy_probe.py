@@ -114,6 +114,59 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         bad = wifi_phy_probe.parse_ies("zzzz-not-hex")
         self.assertEqual(bad, {"width": None, "ftm_responder": None, "ftm_initiator": None})
 
+    def test_parse_ies_vht_channel_widths(self):
+        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        ht_20 = _make_tlv(61, bytes([36, 0x00]) + bytes(20))
+
+        # IEEE 802.11-2016/2020 Table 9-274 (cw == 1)
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_80.hex())["width"], "80 MHz")
+
+        # 160 MHz: abs(ccfs1 - ccfs0) == 8 (both directions)
+        vht_160_up = _make_tlv(192, bytes([1, 42, 50, 0, 0]))
+        vht_160_down = _make_tlv(192, bytes([1, 58, 50, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_160_up.hex())["width"], "160 MHz")
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_160_down.hex())["width"], "160 MHz")
+
+        # 80+80 MHz: abs(ccfs1 - ccfs0) > 16 (both directions)
+        vht_80p80_up = _make_tlv(192, bytes([1, 42, 155, 0, 0]))
+        vht_80p80_down = _make_tlv(192, bytes([1, 155, 42, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_80p80_up.hex())["width"], "80+80 MHz")
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_80p80_down.hex())["width"], "80+80 MHz")
+
+        # cw == 1 with unrecognized nonzero ccfs1 delta falls back to 80 MHz
+        vht_unknown_delta_16 = _make_tlv(192, bytes([1, 42, 58, 0, 0]))
+        vht_unknown_delta_4 = _make_tlv(192, bytes([1, 42, 46, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_unknown_delta_16.hex())["width"], "80 MHz")
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_unknown_delta_4.hex())["width"], "80 MHz")
+
+        # cw == 0 defers to HT Operation IE width (or None if absent)
+        vht_cw0 = _make_tlv(192, bytes([0, 36, 0, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies((ht_20 + vht_cw0).hex())["width"], "20 MHz")
+        self.assertEqual(wifi_phy_probe.parse_ies((ht_40 + vht_cw0).hex())["width"], "40 MHz")
+        self.assertIsNone(wifi_phy_probe.parse_ies(vht_cw0.hex())["width"])
+
+        # Legacy 802.11ac cw == 2 (160 MHz) and cw == 3 (80+80 MHz)
+        vht_legacy_160 = _make_tlv(192, bytes([2, 50, 0, 0, 0]))
+        vht_legacy_80p80 = _make_tlv(192, bytes([3, 42, 155, 0, 0]))
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_legacy_160.hex())["width"], "160 MHz")
+        self.assertEqual(wifi_phy_probe.parse_ies(vht_legacy_80p80.hex())["width"], "80+80 MHz")
+
+        # Truncated VHT Operation IEs (< 3 bytes) are ignored without error
+        for payload in (b"", bytes([1]), bytes([1, 42]), bytes([2, 50])):
+            trunc_vht = _make_tlv(192, payload)
+            self.assertIsNone(wifi_phy_probe.parse_ies(trunc_vht.hex())["width"])
+            self.assertEqual(
+                wifi_phy_probe.parse_ies((ht_40 + trunc_vht).hex())["width"],
+                "40 MHz",
+            )
+
+        # parse_bss propagates decoded 160 MHz and 80+80 MHz widths
+        for ie_bytes, expected in ((vht_160_up, "160 MHz"), (vht_80p80_up, "80+80 MHz")):
+            raw = f"bssid=aa:bb:cc:dd:ee:ff\nfreq=5180\nlevel=-50\nie={ie_bytes.hex()}\n"
+            rec = wifi_phy_probe.parse_bss(raw)
+            self.assertEqual(rec["width"], expected)
+
     def test_parse_bss_with_and_without_unverified_fields(self):
         vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
         ext_cap = _make_tlv(127, bytes(8) + bytes([0xC0]))  # responder + initiator

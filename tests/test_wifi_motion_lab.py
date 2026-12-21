@@ -583,6 +583,177 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertEqual(res["state"], "STILL")
         self.assertEqual(res["reason"], "OK")
 
+    def test_associated_zscore_exceeded_at_n6_from_prior_baseline(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=6,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # 5 stationary samples during warmup at -55.0 dBm
+        t = 100.0
+        for idx in range(5):
+            res = det.update(t + idx * 0.5, {"rssi_dbm": -55.0, "source": "signal_poll"})
+            self.assertEqual(res["state"], "STANDBY")
+            self.assertEqual(res["reason"], "WARMUP")
+
+        # 6th sample (N=6): 2.0 dB step stays below variance_threshold (0.6667 < 1.5)
+        # but must exceed z_threshold (|z| = 4.0 > 2.5) using prior-only baseline_std
+        res = det.update(t + 5 * 0.5, {"rssi_dbm": -57.0, "source": "signal_poll"})
+        self.assertEqual(res["window_samples"], 6)
+        self.assertEqual(res["short_window_samples"], 6)
+        self.assertTrue(res["warmup_complete"])
+        self.assertLess(res["variance"], cfg.variance_threshold)
+        self.assertGreater(abs(res["z_score"]), cfg.z_threshold)
+        self.assertAlmostEqual(res["z_score"], -4.0, places=4)
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "ZSCORE_EXCEEDED")
+
+    def test_unassociated_scan_zscore_exceeded_for_n3_through_n6(self):
+        for n_samples in (3, 4, 5, 6):
+            with self.subTest(n_samples=n_samples):
+                cfg = wml.DetectorConfig(
+                    window_s=30.0,
+                    short_window_s=10.0,
+                    ambient_short_window_s=20.0,
+                    ambient_warmup_samples=3,
+                    ambient_top_k=3,
+                    variance_threshold=1.5,
+                    z_threshold=2.5,
+                    min_std_dbm=0.5,
+                )
+                det = wml.MotionDetector(cfg)
+
+                # N-1 stationary scans at 5 s cadence across 3 ambient BSSIDs
+                base_entries = [
+                    ("aa:bb:cc:dd:ee:01", -55.0),
+                    ("aa:bb:cc:dd:ee:02", -62.0),
+                    ("aa:bb:cc:dd:ee:03", -70.0),
+                ]
+                for idx in range(n_samples - 1):
+                    det.update(
+                        10.0 + idx * 5.0,
+                        {
+                            "source": "scan_results",
+                            "sensing_mode": "unassociated_scan",
+                            "scan_fresh": True,
+                            "ambient_bssids": [
+                                {"bssid": b, "rssi_dbm": r} for b, r in base_entries
+                            ],
+                        },
+                    )
+
+                # Nth scan: 2.0 dB step across all 3 BSSIDs stays below variance_threshold
+                # (1.3333 at N=3 down to 0.6667 at N=6) but triggers ZSCORE_EXCEEDED
+                res = det.update(
+                    10.0 + (n_samples - 1) * 5.0,
+                    {
+                        "source": "scan_results",
+                        "sensing_mode": "unassociated_scan",
+                        "scan_fresh": True,
+                        "ambient_bssids": [
+                            {"bssid": b, "rssi_dbm": r - 2.0} for b, r in base_entries
+                        ],
+                    },
+                )
+                self.assertTrue(res["warmup_complete"])
+                self.assertLess(res["variance"], cfg.variance_threshold)
+                self.assertGreater(res["z_score"], cfg.z_threshold)
+                self.assertAlmostEqual(res["z_score"], 4.0, places=4)
+                self.assertEqual(res["state"], "MOTION")
+                self.assertEqual(res["reason"], "ZSCORE_EXCEEDED")
+
+    def test_prior_baseline_std_fallback_after_window_eviction(self):
+        # Associated mode with 0 prior samples remaining after window eviction
+        cfg_zero = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=1,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_zero = wml.MotionDetector(cfg_zero)
+        res0 = det_zero.update(10.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        self.assertEqual(res0["state"], "STILL")
+
+        # Gap > window_s evicts prior sample so 0 prior samples remain; falls back to min_std_dbm
+        res1 = det_zero.update(50.0, {"rssi_dbm": -57.0, "source": "signal_poll"})
+        self.assertEqual(res1["window_samples"], 1)
+        self.assertAlmostEqual(res1["z_score"], -4.0, places=4)
+        self.assertEqual(res1["state"], "MOTION")
+        self.assertEqual(res1["reason"], "ZSCORE_EXCEEDED")
+
+        # Associated mode with 1 prior sample remaining after window eviction
+        cfg_one = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=2,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_one = wml.MotionDetector(cfg_one)
+        det_one.update(0.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        det_one.update(28.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        # At t=35.0, cutoff=5.0 evicts t=0.0, leaving 1 prior sample (t=28.0)
+        res_one = det_one.update(35.0, {"rssi_dbm": -56.5, "source": "signal_poll"})
+        self.assertEqual(res_one["window_samples"], 2)
+        self.assertLess(res_one["variance"], cfg_one.variance_threshold)
+        self.assertAlmostEqual(res_one["z_score"], -3.0, places=4)
+        self.assertEqual(res_one["state"], "MOTION")
+        self.assertEqual(res_one["reason"], "ZSCORE_EXCEEDED")
+
+        # Unassociated scan mode with 1 prior sample remaining after window eviction
+        cfg_amb = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=2,
+            ambient_top_k=3,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_amb = wml.MotionDetector(cfg_amb)
+        base_entries = [
+            ("aa:bb:cc:dd:ee:01", -55.0),
+            ("aa:bb:cc:dd:ee:02", -62.0),
+            ("aa:bb:cc:dd:ee:03", -70.0),
+        ]
+        for ts in (0.0, 25.0):
+            det_amb.update(
+                ts,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [{"bssid": b, "rssi_dbm": r} for b, r in base_entries],
+                },
+            )
+        # At t=35.0, cutoff=5.0 evicts t=0.0, leaving 1 prior sample (t=25.0) per BSSID
+        res_amb = det_amb.update(
+            35.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": b, "rssi_dbm": r - 1.5} for b, r in base_entries
+                ],
+            },
+        )
+        self.assertTrue(res_amb["warmup_complete"])
+        self.assertLess(res_amb["variance"], cfg_amb.variance_threshold)
+        self.assertAlmostEqual(res_amb["z_score"], 3.0, places=4)
+        self.assertEqual(res_amb["state"], "MOTION")
+        self.assertEqual(res_amb["reason"], "ZSCORE_EXCEEDED")
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
