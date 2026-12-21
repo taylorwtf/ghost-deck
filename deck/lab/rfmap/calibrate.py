@@ -30,6 +30,17 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.rfmap import DEFAULT_OUT_DIR
+from deck.lab.rfmap.adapters import (
+    DEFAULT_MAX_AGE_S,
+    DEFAULT_MOTION_EVENTS_FILE,
+    DEFAULT_MOTION_STATE_FILE,
+    DEFAULT_SENSOR_JSONL_FILE,
+    DEFAULT_SENSOR_STATE_FILE,
+    DEFAULT_WINDOW_S,
+    motion_observations_to_calibration_frames,
+    read_sensor_orientation_adapter,
+    read_wifi_motion_observations,
+)
 from deck.lab.rfmap.floorplan import (
     APAnchor,
     DEFAULT_CEILING_Z_M,
@@ -93,6 +104,23 @@ def load_frames_from_file(path: Path) -> List[Dict[str, Any]]:
     return []
 
 
+def collect_live_wifi_motion_frames(
+    *,
+    events_path: Optional[str] = DEFAULT_MOTION_EVENTS_FILE,
+    state_path: Optional[str] = DEFAULT_MOTION_STATE_FILE,
+    window_s: float = DEFAULT_WINDOW_S,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Collect measured multi-BSSID frames from ``wifi_motion_lab`` bssid_vectors."""
+    observations, _reason = read_wifi_motion_observations(
+        events_path=events_path,
+        state_path=state_path,
+        window_s=window_s,
+        now=now,
+    )
+    return motion_observations_to_calibration_frames(observations)
+
+
 def collect_live_wpa_frames(
     *,
     samples: int,
@@ -130,6 +158,7 @@ def run_calibration(
     ceiling_z_m: Optional[float] = None,
     tablet_anchor: Optional[Tuple[float, float, float]] = None,
     ap_anchors: Optional[Sequence[APAnchor]] = None,
+    baseline_orientation: Optional[Mapping[str, Any]] = None,
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
 ) -> Dict[str, Any]:
     """Update and atomically save ``room_calibration.json`` from measured frames."""
@@ -172,12 +201,19 @@ def run_calibration(
                 "bssids_recorded": 0,
             }
         data["quiet_baseline"] = baseline
+        if (
+            isinstance(baseline_orientation, Mapping)
+            and baseline_orientation.get("pitch_deg") is not None
+            and baseline_orientation.get("roll_deg") is not None
+        ):
+            data["baseline_orientation"] = dict(baseline_orientation)
         store.save(data)
         return {
             "status": "OK",
             "mode": "quiet",
             "calibration_path": str(calibration_path),
             "bssids_recorded": len(baseline),
+            "baseline_orientation_recorded": "baseline_orientation" in data,
             "updated_utc": data["updated_utc"],
         }
 
@@ -290,10 +326,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Optional AP anchor 'bssid=x,y,z[,freq_mhz[,label]]' (repeatable).",
     )
     parser.add_argument(
+        "--source",
+        choices=("wifi_motion_lab", "wpa"),
+        default="wifi_motion_lab",
+        help="Live RF observation source (default: wifi_motion_lab; explicit fallback: wpa).",
+    )
+    parser.add_argument(
+        "--motion-events",
+        type=str,
+        default=DEFAULT_MOTION_EVENTS_FILE,
+        help="wifi_motion_lab JSONL events path (used when --source wifi_motion_lab).",
+    )
+    parser.add_argument(
+        "--motion-state",
+        type=str,
+        default=DEFAULT_MOTION_STATE_FILE,
+        help="wifi_motion_lab state JSON path (used when --source wifi_motion_lab).",
+    )
+    parser.add_argument(
+        "--window-s",
+        type=float,
+        default=DEFAULT_WINDOW_S,
+        help="Sliding window seconds when reading wifi_motion_lab observations.",
+    )
+    parser.add_argument(
+        "--sensor-state",
+        type=str,
+        default=DEFAULT_SENSOR_STATE_FILE,
+        help="Optional sensor_probe state JSON path for recording baseline orientation.",
+    )
+    parser.add_argument(
+        "--sensor-jsonl",
+        type=str,
+        default=DEFAULT_SENSOR_JSONL_FILE,
+        help="Optional sensor_probe JSONL path for recording baseline orientation.",
+    )
+    parser.add_argument(
+        "--max-age-s",
+        type=float,
+        default=DEFAULT_MAX_AGE_S,
+        help="Maximum age (seconds) for optional sensor_probe orientation samples.",
+    )
+    parser.add_argument(
         "--wpa-sock",
         type=str,
         default=None,
-        help="Optional wpa_supplicant control socket path for live sampling.",
+        help="Optional wpa_supplicant control socket path for --source wpa fallback.",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args(argv)
@@ -304,12 +382,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cal_path = args.out_dir / "room_calibration.json"
     if args.input_file is not None:
         frames = load_frames_from_file(args.input_file)
-    else:
+    elif args.source == "wpa":
         frames = collect_live_wpa_frames(
             samples=args.samples,
             interval_s=args.interval_s,
             sock_path=args.wpa_sock,
         )
+    else:
+        frames = collect_live_wifi_motion_frames(
+            events_path=args.motion_events,
+            state_path=args.motion_state,
+            window_s=args.window_s,
+        )
+
+    baseline_orientation: Optional[Dict[str, Any]] = None
+    if args.mode == "quiet":
+        sensor_ad = read_sensor_orientation_adapter(
+            state_file=args.sensor_state,
+            jsonl_file=args.sensor_jsonl,
+            max_age_s=args.max_age_s,
+        )
+        if sensor_ad.get("status") == "LIVE" and isinstance(
+            sensor_ad.get("orientation"), Mapping
+        ):
+            baseline_orientation = dict(sensor_ad["orientation"])
 
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
     ap_list = [parse_ap_anchor_spec(spec) for spec in args.ap_anchor]
@@ -322,6 +418,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ceiling_z_m=args.ceiling_z,
         tablet_anchor=tablet_xyz,
         ap_anchors=ap_list,
+        baseline_orientation=baseline_orientation,
         min_samples=args.min_samples,
     )
     if args.json:

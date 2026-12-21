@@ -38,6 +38,7 @@ from deck.lab.rfmap import (
     DEFAULT_OUT_DIR,
     DEFAULT_SOAK_REPORT_PATH,
     REASON_STALE_RF_INPUT,
+    REASON_TILT_GUARD,
     REASON_UNCALIBRATED,
     RSS_BUDGET_MB,
     STATE_OCCUPIED,
@@ -172,7 +173,23 @@ def _run_offline_self_check() -> Dict[str, Any]:
     if quiet_res["overall_state"] != STATE_QUIET:
         failures.append(f"quiet scene expected QUIET, got {quiet_res['overall_state']}")
 
-    # 6. Verify attribution across all 8 rooms
+    # 6. Verify attribution across all 8 rooms with band & channel-width weights enabled
+    phy_meta = {
+        b: {
+            "freq_mhz": 5180 if idx % 2 == 0 else 2437,
+            "band": "5 GHz" if idx % 2 == 0 else "2.4 GHz",
+            "channel_width": "80 MHz" if idx % 2 == 0 else "20 MHz",
+        }
+        for idx, b in enumerate(bssids)
+    }
+    stationary_sensor = {
+        "adapter": "sensor_probe",
+        "status": "LIVE",
+        "reason": "STATIONARY_CONFIRMED",
+        "stationary": True,
+        "tilt_delta_deg": 0.4,
+        "confidence_boost": 0.08,
+    }
     attributed = 0
     for idx, room in enumerate(fp_with_aps.rooms):
         live = {
@@ -183,7 +200,13 @@ def _run_offline_self_check() -> Dict[str, Any]:
             )
             for b_idx, b in enumerate(bssids)
         }
-        res = scorer.score(live, sample_ts=now, now=now)
+        res = scorer.score(
+            live,
+            sample_ts=now,
+            now=now,
+            phy_metadata=phy_meta,
+            sensor_adapter=stationary_sensor,
+        )
         if res["overall_state"] == STATE_OCCUPIED and res["active_room"] == room.room_id:
             attributed += 1
         else:
@@ -191,6 +214,39 @@ def _run_offline_self_check() -> Dict[str, Any]:
                 f"room attribution failed for {room.room_id}: "
                 f"got state={res['overall_state']} active={res['active_room']}"
             )
+
+    # 7. Verify tilt guard (> 8.0 deg) transitions to STANDBY with explicit tilt reason
+    tilted_sensor = {
+        "adapter": "sensor_probe",
+        "status": "LIVE",
+        "reason": REASON_TILT_GUARD,
+        "stationary": False,
+        "tilt_delta_deg": 15.0,
+        "confidence_boost": -0.25,
+    }
+    tilt_res = scorer.score(
+        {
+            b: (
+                {"rssi_dbm": -67.5, "variance_dbm2": 3.24}
+                if b_idx == 0
+                else {"rssi_dbm": -60.0, "variance_dbm2": 0.04}
+            )
+            for b_idx, b in enumerate(bssids)
+        },
+        sample_ts=now,
+        now=now,
+        phy_metadata=phy_meta,
+        sensor_adapter=tilted_sensor,
+    )
+    if (
+        tilt_res["overall_state"] != STATE_STANDBY
+        or tilt_res["reason"] != REASON_TILT_GUARD
+        or any(r["state"] != STATE_STANDBY or r["probability"] is not None for r in tilt_res["rooms"])
+    ):
+        failures.append(
+            f"tilt guard expected STANDBY/{REASON_TILT_GUARD}, got "
+            f"{tilt_res['overall_state']}/{tilt_res['reason']}"
+        )
 
     return {
         "passed": len(failures) == 0,
@@ -356,8 +412,8 @@ def evaluate_all_gates(
             "/api/stage2 and deck/amap_es56.js room occupancy overlay"
         ),
         targets=[
-            "deck/deck_server.py:L2915-L2935 (/api/stage2)",
-            "deck/deck_server.py:L3059-L3067 (meta_api)",
+            "deck/deck_server.py:L3459 (/api/stage2)",
+            "deck/deck_server.py:L3597 (meta_api)",
             "deck/amap_es56.js:L81-L92 (read-only 8-room occupancy overlay)",
         ],
     )

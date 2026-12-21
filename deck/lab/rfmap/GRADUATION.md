@@ -67,7 +67,7 @@ python3 /root/deck/lab/rfmap/gates.py --json
 
 Once `deck/lab/rfmap/gates.py` reports `graduation_ready: true`:
 
-1. **`deck/deck_server.py` (`L2915–L2935` `/api/stage2` and `L3059–L3067` `meta_api`)**
+1. **`deck/deck_server.py` (`L3459` `/api/stage2` and `L3597` `meta_api`)**
    - Read `/data/local/lab/rfmap/occupancy_state.json` (read-only, non-blocking, staleness-checked) and attach a `rfmap_occupancy` field to `/api/stage2` (defaulting to `{"overall_state": "STANDBY", "reason": "NO_RF_INPUT"}` when absent or stale).
 2. **`deck/amap_es56.js` (`L81–L92`)**
    - Add an optional read-only occupancy overlay layer coloring the 8 room polygons by `OCCUPIED` / `QUIET` / `STANDBY` state and displaying per-room probability and 3D volume confidence (strictly offline, ES5/ES6 compatible).
