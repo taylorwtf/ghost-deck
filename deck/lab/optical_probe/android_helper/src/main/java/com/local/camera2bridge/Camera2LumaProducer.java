@@ -253,21 +253,23 @@ public final class Camera2LumaProducer {
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    Log.w(TAG, "Camera disconnected: " + camera.getId());
-                    emitStandby("STANDBY_CAMERA_BUSY", camera.getId());
-                    closeCameraResources();
+                    String camId = (camera != null) ? camera.getId() : activeCameraId;
+                    Log.w(TAG, "Camera disconnected: " + camId);
+                    emitStandby("STANDBY_CAMERA_BUSY", camId);
+                    closeCameraResources(camera);
                     scheduleReconnect();
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    Log.e(TAG, "Camera error " + error + " on camera " + camera.getId());
+                    String camId = (camera != null) ? camera.getId() : activeCameraId;
+                    Log.e(TAG, "Camera error " + error + " on camera " + camId);
                     String reason = (error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE
                             || error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE)
                             ? "STANDBY_CAMERA_BUSY"
                             : "STANDBY_CAMERA_ERROR";
-                    emitStandby(reason, camera.getId());
-                    closeCameraResources();
+                    emitStandby(reason, camId);
+                    closeCameraResources(camera);
                     scheduleReconnect();
                 }
             };
@@ -417,6 +419,10 @@ public final class Camera2LumaProducer {
     }
 
     private void closeCameraResources() {
+        closeCameraResources(null);
+    }
+
+    private void closeCameraResources(CameraDevice callbackCamera) {
         if (workerHandler != null) {
             workerHandler.removeCallbacks(captureTickRunnable);
         }
@@ -427,12 +433,19 @@ public final class Camera2LumaProducer {
             }
             captureSession = null;
         }
-        if (cameraDevice != null) {
+        CameraDevice activeDevice = this.cameraDevice;
+        this.cameraDevice = null;
+        if (activeDevice != null) {
             try {
-                cameraDevice.close();
+                activeDevice.close();
             } catch (RuntimeException ignored) {
             }
-            cameraDevice = null;
+        }
+        if (callbackCamera != null && callbackCamera != activeDevice) {
+            try {
+                callbackCamera.close();
+            } catch (RuntimeException ignored) {
+            }
         }
         if (imageReader != null) {
             try {

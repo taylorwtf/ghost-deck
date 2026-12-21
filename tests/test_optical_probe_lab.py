@@ -1179,6 +1179,232 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertTrue(summary["stopped_by_signal"])
         self.assertFalse(runtime.is_lock_held(lock_path))
 
+    def test_atomic_write_json_respects_fsync_flag(self) -> None:
+        target = self.runtime_dir / "state.json"
+
+        with mock.patch("deck.lab.optical_probe.os.fsync", wraps=os.fsync) as mock_fsync:
+            optical_probe.atomic_write_json(target, {"seq": 1})
+            self.assertEqual(mock_fsync.call_count, 1)
+
+            optical_probe.atomic_write_json(target, {"seq": 2}, fsync=False)
+            self.assertEqual(mock_fsync.call_count, 1)
+
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), {"seq": 2})
+        leftover_tmps = list(self.runtime_dir.glob("*.tmp*"))
+        self.assertEqual(leftover_tmps, [])
+
+    def test_witness_throttles_steady_state_fsync_and_flushes_on_transitions_and_shutdown(
+        self,
+    ) -> None:
+        sequence = [
+            (STATUS_LIVE, "OK"),
+            (STATUS_LIVE, "OK"),
+            (STATUS_LIVE, "OK"),
+            (STATUS_STANDBY, "STANDBY_CAMERA_BUSY"),
+            (STATUS_STANDBY, "STANDBY_CAMERA_BUSY"),
+            (STATUS_LIVE, "OK"),
+            (STATUS_LIVE, "OK"),
+        ]
+
+        class SequenceStatusBackend(backends.BaseOpticalBackend):
+            name = "camera2_bridge"
+
+            def __init__(self, items) -> None:
+                self._items = items
+                self._idx = 0
+
+            def read_sample(self, now=None):
+                status, reason = self._items[min(self._idx, len(self._items) - 1)]
+                self._idx += 1
+                return backends.OpticalSample(
+                    ts=time.time() if now is None else float(now),
+                    status=status,
+                    reason=reason,
+                    backend=self.name,
+                    source="test",
+                    mean_luma=120.0 if status == STATUS_LIVE else None,
+                    motion_energy=1.0 if status == STATUS_LIVE else None,
+                )
+
+        worker = witness.OpticalWitnessWorker(
+            runtime_dir=self.runtime_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=SequenceStatusBackend(sequence),
+        )
+        worker.interval_sec = 0.001
+
+        with mock.patch(
+            "deck.lab.optical_probe.witness.atomic_write_json",
+            wraps=optical_probe.atomic_write_json,
+        ) as mock_write, mock.patch(
+            "deck.lab.optical_probe.os.fsync", wraps=os.fsync
+        ) as mock_fsync:
+            summary = worker.run(max_cycles=len(sequence))
+
+        self.assertEqual(summary["cycles"], 7)
+        # fsync=True on cycle 1 (initial LIVE), cycle 4 (LIVE->STANDBY),
+        # cycle 6 (STANDBY->LIVE), and clean shutdown (cycle 7 snapshot).
+        fsync_flags = [call.kwargs.get("fsync", True) for call in mock_write.call_args_list]
+        self.assertEqual(
+            fsync_flags,
+            [True, False, False, True, False, True, False, True],
+        )
+        # 1 fsync for LabInstanceLock acquisition + 4 durable state_file writes.
+        self.assertEqual(mock_fsync.call_count, 5)
+        with open(self.runtime_dir / "optical_state.json", "r", encoding="utf-8") as fh:
+            final_state = json.load(fh)
+        self.assertEqual(final_state["cycles"], 7)
+        self.assertEqual(final_state["status"], STATUS_LIVE)
+
+        # Steady-state run should fsync only on initial transition + clean shutdown.
+        steady_dir = Path(self.tmpdir) / "runtime_steady"
+        steady_worker = witness.OpticalWitnessWorker(
+            runtime_dir=steady_dir,
+            watchdog_state_path=str(self.wd_path),
+            interval_sec=0.05,
+            env={ENV_OPT_IN: "1"},
+            backend=SequenceStatusBackend([(STATUS_LIVE, "OK")] * 5),
+        )
+        steady_worker.interval_sec = 0.001
+
+        with mock.patch(
+            "deck.lab.optical_probe.witness.atomic_write_json",
+            wraps=optical_probe.atomic_write_json,
+        ) as mock_write, mock.patch(
+            "deck.lab.optical_probe.os.fsync", wraps=os.fsync
+        ) as mock_fsync:
+            steady_summary = steady_worker.run(max_cycles=5)
+
+        self.assertEqual(steady_summary["cycles"], 5)
+        steady_flags = [call.kwargs.get("fsync", True) for call in mock_write.call_args_list]
+        self.assertEqual(steady_flags, [True, False, False, False, False, True])
+        # 1 fsync for LabInstanceLock acquisition + 2 durable state_file writes.
+        self.assertEqual(mock_fsync.call_count, 3)
+
+    def test_android_helper_build_sh_reuses_persistent_keystore(self) -> None:
+        if not shutil.which("keytool"):
+            self.skipTest("keytool not available in test environment")
+
+        src_helper = REPO_ROOT / "deck" / "lab" / "optical_probe" / "android_helper"
+        helper_copy = Path(self.tmpdir) / "android_helper"
+        shutil.copytree(
+            src_helper,
+            helper_copy,
+            ignore=shutil.ignore_patterns("build"),
+        )
+
+        # Build a minimal fake Android SDK + stub javac/jar so the test runs
+        # deterministically even when an Android SDK is not installed.
+        fake_sdk = Path(self.tmpdir) / "fake_sdk"
+        platform_dir = fake_sdk / "platforms" / "android-34"
+        build_tools_dir = fake_sdk / "build-tools" / "34.0.0"
+        stub_bin = Path(self.tmpdir) / "stub_bin"
+        platform_dir.mkdir(parents=True)
+        build_tools_dir.mkdir(parents=True)
+        stub_bin.mkdir(parents=True)
+
+        (platform_dir / "android.jar").write_bytes(b"")
+        apksigner_log = Path(self.tmpdir) / "apksigner.log"
+
+        def _write_exec(path: Path, body: str) -> None:
+            path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + body, encoding="utf-8")
+            path.chmod(0o755)
+
+        _write_exec(
+            build_tools_dir / "aapt2",
+            'cmd="$1"; shift\n'
+            'if [ "$cmd" = "compile" ]; then\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = "-o" ]; then : > "$2"; shift 2; else shift; fi\n'
+            '  done\n'
+            'elif [ "$cmd" = "link" ]; then\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = "-o" ]; then : > "$2"; shift 2\n'
+            '    elif [ "$1" = "--java" ]; then mkdir -p "$2"; shift 2\n'
+            '    else shift; fi\n'
+            '  done\n'
+            'fi\n',
+        )
+        _write_exec(
+            stub_bin / "javac",
+            'out=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  if [ "$1" = "-d" ]; then out="$2"; shift 2; else shift; fi\n'
+            'done\n'
+            'mkdir -p "$out"\n'
+            ': > "${out}/Stub.class"\n',
+        )
+        _write_exec(
+            build_tools_dir / "d8",
+            'out=""\n'
+            'while [ $# -gt 0 ]; do\n'
+            '  if [ "$1" = "--output" ]; then out="$2"; shift 2; else shift; fi\n'
+            'done\n'
+            'mkdir -p "$out"\n'
+            ': > "${out}/classes.dex"\n',
+        )
+        _write_exec(stub_bin / "jar", 'exit 0\n')
+        _write_exec(
+            build_tools_dir / "zipalign",
+            'cp "${@: -2:1}" "${@: -1:1}"\n',
+        )
+        _write_exec(
+            build_tools_dir / "apksigner",
+            f'echo "$*" >> "{apksigner_log}"\n'
+            'if [ "$1" = "sign" ]; then\n'
+            '  out=""\n'
+            '  while [ $# -gt 0 ]; do\n'
+            '    if [ "$1" = "--out" ]; then out="$2"; shift 2; else shift; fi\n'
+            '  done\n'
+            '  : > "$out"\n'
+            'fi\n',
+        )
+
+        keystore_path = Path(self.tmpdir) / "persistent_keys" / "camera2-debug.keystore"
+        env = dict(os.environ)
+        env["ANDROID_HOME"] = str(fake_sdk)
+        env["ANDROID_DEBUG_KEYSTORE"] = str(keystore_path)
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+        build_script = helper_copy / "build.sh"
+        run1 = subprocess.run(
+            ["bash", str(build_script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(run1.returncode, 0, f"First build.sh failed:\n{run1.stderr}")
+        self.assertTrue(keystore_path.is_file(), "Persistent keystore was not created")
+        self.assertFalse((helper_copy / "build" / "debug.keystore").exists())
+        first_bytes = keystore_path.read_bytes()
+        self.assertGreater(len(first_bytes), 0)
+
+        run2 = subprocess.run(
+            ["bash", str(build_script)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(run2.returncode, 0, f"Second build.sh failed:\n{run2.stderr}")
+        self.assertEqual(
+            keystore_path.read_bytes(),
+            first_bytes,
+            "Keystore was regenerated instead of reused across rebuilds",
+        )
+        self.assertFalse((helper_copy / "build" / "debug.keystore").exists())
+        signer_lines = apksigner_log.read_text(encoding="utf-8").splitlines()
+        sign_calls = [ln for ln in signer_lines if ln.startswith("sign ")]
+        self.assertEqual(len(sign_calls), 2)
+        for line in sign_calls:
+            self.assertIn(f"--ks {keystore_path}", line)
+
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
     def test_default_paths_strictly_under_data_local_lab_optical_probe(self) -> None:

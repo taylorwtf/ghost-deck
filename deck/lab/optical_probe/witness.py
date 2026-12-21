@@ -22,7 +22,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -212,6 +212,9 @@ class OpticalWitnessWorker:
         standby_samples = 0
         witness_records = 0
         last_sample_dict: Optional[Dict[str, Any]] = None
+        last_state_snapshot: Optional[Dict[str, Any]] = None
+        last_state_key: Optional[Tuple[str, str]] = None
+        state_needs_fsync = False
         target_cycles = 1 if once else max_cycles
 
         try:
@@ -256,7 +259,12 @@ class OpticalWitnessWorker:
                     "storage_cap_bytes": self.max_total_bytes,
                     "last_sample": sample_dict,
                 }
-                atomic_write_json(self.state_file, state_snapshot)
+                state_key = (sample.status, sample.reason)
+                should_fsync = (last_state_key is None) or (state_key != last_state_key)
+                atomic_write_json(self.state_file, state_snapshot, fsync=should_fsync)
+                last_state_key = state_key
+                last_state_snapshot = state_snapshot
+                state_needs_fsync = not should_fsync
 
                 if target_cycles is not None and cycles >= target_cycles:
                     break
@@ -292,6 +300,11 @@ class OpticalWitnessWorker:
                 "runtime_dir": str(self.runtime_dir),
             }
         finally:
+            if state_needs_fsync and last_state_snapshot is not None:
+                try:
+                    atomic_write_json(self.state_file, last_state_snapshot, fsync=True)
+                except OSError:
+                    pass
             try:
                 backend.close()
             except Exception:

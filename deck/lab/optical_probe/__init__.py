@@ -114,7 +114,7 @@ def get_bridge_dir(env: Optional[Mapping[str, str]] = None) -> str:
     return raw if raw else DEFAULT_BRIDGE_DIR
 
 
-def atomic_write_json(path: Any, payload: Any) -> None:
+def atomic_write_json(path: Any, payload: Any, fsync: bool = True) -> None:
     """Atomically write JSON via a sibling temporary file and ``os.replace``."""
     target = os.fspath(path)
     parent = os.path.dirname(os.path.abspath(target))
@@ -125,7 +125,8 @@ def atomic_write_json(path: Any, payload: Any) -> None:
         json.dump(payload, fh, indent=2, sort_keys=True)
         fh.write("\n")
         fh.flush()
-        os.fsync(fh.fileno())
+        if fsync:
+            os.fsync(fh.fileno())
     os.replace(tmp, target)
 
 

@@ -10,8 +10,8 @@ import java.util.Locale;
  * Atomic JSON writer matching {@code deck/lab/optical_probe/backends.py:Camera2BridgeBackend}.
  *
  * <p>Writes UTF-8 JSON to a sibling temporary file ({@code optical_frame.json.tmp}),
- * flushes and {@code fsync}s the descriptor, sets world-readable permissions so the
- * chroot bind-mount can read it across UID boundaries, and atomically renames it to
+ * flushes the stream, sets world-readable permissions so the chroot bind-mount can
+ * read it across UID boundaries, and atomically renames it to
  * {@code optical_frame.json}.
  */
 public final class OpticalFrameWriter {
@@ -122,7 +122,7 @@ public final class OpticalFrameWriter {
     }
 
     /**
-     * Writes UTF-8 JSON to a sibling temporary file, fsyncs, sets 0644 permissions,
+     * Writes UTF-8 JSON to a sibling temporary file, flushes, sets 0644 permissions,
      * and atomically renames to {@code optical_frame.json}.
      */
     public synchronized void writeAtomically(String jsonPayload) throws IOException {
@@ -140,7 +140,6 @@ public final class OpticalFrameWriter {
             try {
                 fos.write(bytes);
                 fos.flush();
-                fos.getFD().sync();
             } finally {
                 fos.close();
             }
