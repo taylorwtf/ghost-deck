@@ -85,10 +85,22 @@ get_mtime() {
   printf '%s\n' "$_out"
 }
 
+_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
 _rotate_lock_is_stale() {
   _rl_dir="$1"
   _rl_stale_secs="$2"
   _rl_now="$3"
+
+  case "$_rl_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
 
   _rl_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
@@ -145,24 +157,18 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
-  case "$_start_ts" in
-    ''|*[!0-9]*) _start_ts=0 ;;
-  esac
+  _start_ts=$(_rotate_now_epoch)
   _deadline=$((_start_ts + _wait_secs))
+  _max_steps=$((_wait_secs * 20))
+  _wait_steps=0
   _attempt=0
-  _polls=0
-  _max_polls=$((_wait_secs * 20 + 1))
   while true; do
     if [ -L "$_lock_dir" ]; then
       return 0
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      case "$_now_ts" in
-        ''|*[!0-9]*) _now_ts=0 ;;
-      esac
+      _now_ts=$(_rotate_now_epoch)
       ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
@@ -172,10 +178,7 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    case "$_now_ts" in
-      ''|*[!0-9]*) _now_ts=0 ;;
-    esac
+    _now_ts=$(_rotate_now_epoch)
     if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
@@ -185,14 +188,18 @@ rotate_log() {
       fi
     fi
 
-    _polls=$((_polls + 1))
-    if [ "$_wait_secs" -eq 0 ] || [ "$_polls" -ge "$_max_polls" ]; then
+    if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
     if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
       return 0
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    if sleep 0.05 2>/dev/null; then
+      _wait_steps=$((_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _wait_steps=$((_wait_steps + 20))
+    fi
   done
 
   if [ "$_acquired" -ne 1 ]; then
