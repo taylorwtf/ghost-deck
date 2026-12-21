@@ -27,6 +27,8 @@ class _FakeWpaServer:
     def __init__(self, sock_path, responses):
         self.sock_path = sock_path
         self.responses = responses
+        self.received_commands = []
+        self.client_addrs = []
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.sock.bind(sock_path)
@@ -45,6 +47,8 @@ class _FakeWpaServer:
             except OSError:
                 break
             cmd = data.decode("utf-8", "replace").strip()
+            self.received_commands.append(cmd)
+            self.client_addrs.append(addr)
             reply = self.responses.get(cmd, "FAIL\n")
             if reply is not None:
                 self.sock.sendto(reply.encode("utf-8"), addr)
@@ -427,6 +431,101 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             self.assertEqual(cycle_to["sock_path"], silent_sock)
         finally:
             silent_srv.stop()
+
+    def test_large_scan_results_and_bss_ie_no_truncation_and_single_socket_reuse(self):
+        sock_path = os.path.join(self.tmpdir, "dense_wlan0")
+
+        # Build a dense SCAN_RESULTS reply exceeding 8 KiB (120 APs).
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"]
+        bssids = []
+        for idx in range(120):
+            bssid = f"02:00:00:00:{(idx >> 8) & 0xff:02x}:{idx & 0xff:02x}"
+            bssids.append(bssid)
+            scan_lines.append(
+                f"{bssid}\t5180\t{-40 - (idx % 45)}\t[WPA2-PSK-CCMP][ESS]\tDenseLabAP_{idx:03d}_Network"
+            )
+        scan_payload = "\n".join(scan_lines) + "\n"
+        self.assertGreater(len(scan_payload.encode("utf-8")), 8192)
+
+        # Build a large BSS IE hex blob (> 4096 hex chars) with padding vendor TLVs
+        # followed by VHT Operation (160 MHz) and Extended Capabilities (FTM responder+initiator)
+        # placed past byte 4096 so any 4096-byte truncation would drop them.
+        padding_tlvs = b"".join(_make_tlv(221, bytes([0x00, 0x50, 0xF2]) + bytes(200)) for _ in range(12))
+        vht_160 = _make_tlv(192, bytes([2, 50, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0xC0]))
+        large_ie_hex = (padding_tlvs + vht_160 + ext_cap).hex()
+        self.assertGreater(len(large_ie_hex), 4096)
+
+        responses = {
+            "SIGNAL_POLL": "RSSI=-49\nNOISE=-93\nFREQUENCY=5180\nLINKSPEED=866\n",
+            "SCAN_RESULTS": scan_payload,
+        }
+        for idx, bssid in enumerate(bssids):
+            responses[f"BSS {bssid}"] = (
+                f"bssid={bssid}\n"
+                "freq=5180\n"
+                f"level={-40 - (idx % 45)}\n"
+                "noise=-93\n"
+                f"ie={large_ie_hex}\n"
+                f"ssid=DenseLabAP_{idx:03d}_Network\n"
+            )
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            # Direct wpa_cmd receives the complete >8 KiB SCAN_RESULTS datagram.
+            scan_status, scan_raw = wifi_phy_probe.wpa_cmd("SCAN_RESULTS", sock_path=sock_path, timeout=1.0)
+            self.assertEqual(scan_status, "OK")
+            self.assertEqual(scan_raw, scan_payload)
+            self.assertEqual(len(wifi_phy_probe.parse_scan_results(scan_raw)), 120)
+
+            server.received_commands.clear()
+            server.client_addrs.clear()
+
+            # probe_once queries SIGNAL_POLL + SCAN_RESULTS + all 120 BSS entries
+            # over a single reused client socket.
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                timeout=1.0,
+                max_bss=120,
+            )
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["bss_count"], 120)
+            self.assertEqual(cycle["bss"][-1]["bssid"], bssids[-1])
+            self.assertEqual(cycle["bss"][-1]["ie"], large_ie_hex)
+            self.assertEqual(cycle["bss"][-1]["width"], "160 MHz")
+            self.assertIs(cycle["bss"][-1]["ftm_responder"], True)
+            self.assertIs(cycle["bss"][-1]["ftm_initiator"], True)
+
+            # Verify 122 commands (SIGNAL_POLL + SCAN_RESULTS + 120 BSS) reused one client socket.
+            self.assertEqual(len(server.received_commands), 122)
+            unique_client_addrs = set(server.client_addrs)
+            self.assertEqual(len(unique_client_addrs), 1)
+
+            # Client socket path must be unlinked after probe_once exits.
+            client_sock_path = next(iter(unique_client_addrs))
+            self.assertFalse(os.path.exists(client_sock_path))
+        finally:
+            server.stop()
+
+    def test_msg_trunc_explicitly_flags_truncated_datagram(self):
+        if not (getattr(socket, "MSG_TRUNC", 0) and hasattr(socket.socket, "recvmsg")):
+            self.skipTest("Platform does not support MSG_TRUNC via recvmsg")
+        sock_path = os.path.join(self.tmpdir, "trunc_wlan0")
+        oversized_reply = "RSSI=-50\n" + ("X" * 512) + "\n"
+        server = _FakeWpaServer(sock_path, {"SIGNAL_POLL": oversized_reply})
+        server.start()
+        try:
+            status, payload = wifi_phy_probe.wpa_cmd(
+                "SIGNAL_POLL",
+                sock_path=sock_path,
+                timeout=1.0,
+                bufsize=64,
+            )
+            self.assertEqual(status, "STANDBY")
+            self.assertEqual(payload, "ERR wpa_ctrl_truncated")
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":
