@@ -691,7 +691,12 @@ class MapCore {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._voiceWatchdog) {
+      clearTimeout(this._voiceWatchdog);
+    }
+    this._voiceWatchdog = null;
     this._voicePolling = false;
+    this._voicePollGen = (this._voicePollGen || 0) + 1;
     this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
@@ -725,6 +730,12 @@ class MapCore {
             clearTimeout(this._voiceTimer);
             this._voiceTimer = null;
           }
+          if (this._voiceWatchdog) {
+            clearTimeout(this._voiceWatchdog);
+            this._voiceWatchdog = null;
+          }
+          this._voicePolling = false;
+          this._voicePollGen = (this._voicePollGen || 0) + 1;
         } else {
           this.voicePoll();
         }
@@ -753,19 +764,46 @@ class MapCore {
       clearTimeout(this._voiceTimer);
       this._voiceTimer = null;
     }
+    if (this._voiceWatchdog) {
+      clearTimeout(this._voiceWatchdog);
+      this._voiceWatchdog = null;
+    }
     this._voicePolling = true;
+    this._voicePollGen = (this._voicePollGen || 0) + 1;
+    const gen = this._voicePollGen;
+    this._voiceWatchdog = setTimeout(() => {
+      if (gen !== this._voicePollGen) return;
+      this._voiceWatchdog = null;
+      this._voicePolling = false;
+      this._voicePollGen = (this._voicePollGen || 0) + 1;
+      this._voiceFails = (this._voiceFails || 0) + 1;
+      this.voiceState(b, "offline", null);
+      const delay = Math.min(60000, 1500 * Math.pow(2, Math.min(this._voiceFails, 6)));
+      this.voiceSchedule(delay);
+    }, 5000);
     fetch(this.voiceUrl + "/status")
       .then((r) => {
+        if (gen !== this._voicePollGen) return null;
         if (!r || !r.ok) throw new Error("voice HTTP " + (r ? r.status : 0));
         return r.json();
       })
       .then((st) => {
+        if (gen !== this._voicePollGen) return;
+        if (this._voiceWatchdog) {
+          clearTimeout(this._voiceWatchdog);
+          this._voiceWatchdog = null;
+        }
         this._voicePolling = false;
         this._voiceFails = 0;
         this.voiceState(b, st && st.state, st && st.reply);
         this.voiceSchedule(1500);
       })
       .catch(() => {
+        if (gen !== this._voicePollGen) return;
+        if (this._voiceWatchdog) {
+          clearTimeout(this._voiceWatchdog);
+          this._voiceWatchdog = null;
+        }
         this._voicePolling = false;
         this._voiceFails = (this._voiceFails || 0) + 1;
         this.voiceState(b, "offline", null);
@@ -774,7 +812,15 @@ class MapCore {
       });
   }
   voiceState(b, st, reply) {
-    const next = st || "offline";
+    const labels = {
+      idle: "HERMES",
+      listening: "LISTENING",
+      transcribing: "HEARING",
+      thinking: "THINKING",
+      speaking: "SPEAKING",
+      offline: "OFFLINE"
+    };
+    const next = (typeof st === "string" && Object.prototype.hasOwnProperty.call(labels, st)) ? st : "offline";
     this._vState = next;
     if (next !== this._vRendered) {
       this._vRendered = next;
@@ -782,14 +828,7 @@ class MapCore {
       b.classList.add("st-" + next);
       const htx = b.querySelector(".htx");
       if (htx) {
-        htx.textContent = {
-          idle: "HERMES",
-          listening: "LISTENING",
-          transcribing: "HEARING",
-          thinking: "THINKING",
-          speaking: "SPEAKING",
-          offline: "OFFLINE"
-        }[next] || "HERMES";
+        htx.textContent = labels[next];
       }
     }
     if (reply && reply !== this._vReply) {
