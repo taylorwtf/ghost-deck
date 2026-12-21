@@ -340,6 +340,162 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertAlmostEqual(s2.mean_luma, 70.0, places=3)
         self.assertAlmostEqual(s2.motion_energy, 50.0, places=3)
 
+    def test_android_helper_contract_16x12_schema_and_standby_compatibility(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.25
+
+        # Exact 16x12 contract payload produced by com.local.camera2bridge
+        frame_1 = {
+            "ts": now,
+            "status": "LIVE",
+            "camera_id": "0",
+            "width": 16,
+            "height": 12,
+            "pixel_format": "CAMERA2_LUMA",
+            "luma_grid": [140] * 192,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(frame_1, fh)
+
+        s1 = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s1.status, STATUS_LIVE)
+        self.assertEqual(s1.reason, "OK")
+        self.assertEqual(s1.camera_id, "0")
+        self.assertEqual(s1.frame_width, 16)
+        self.assertEqual(s1.frame_height, 12)
+        self.assertEqual(s1.pixel_format, "CAMERA2_LUMA")
+        self.assertAlmostEqual(s1.mean_luma, 140.0, places=3)
+        self.assertIsNone(s1.motion_energy)
+
+        # Second 16x12 frame with half-frame drop -> computes real motion energy
+        frame_2 = {
+            "ts": now + 1.0,
+            "status": "LIVE",
+            "camera_id": "0",
+            "width": 16,
+            "height": 12,
+            "pixel_format": "CAMERA2_LUMA",
+            "luma_grid": [140] * 96 + [40] * 96,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(frame_2, fh)
+
+        s2 = backend.read_sample(now=now + 1.1)
+        self.assertEqual(s2.status, STATUS_LIVE)
+        self.assertAlmostEqual(s2.mean_luma, 90.0, places=3)
+        self.assertAlmostEqual(s2.motion_energy, 50.0, places=3)
+        self.assertAlmostEqual(s2.changed_fraction, 0.5, places=3)
+
+        # Explicit STANDBY payload from helper propagates cleanly (ZERO-MOCK)
+        standby_doc = {
+            "ts": now + 2.0,
+            "status": "STANDBY",
+            "reason": "STANDBY_CAMERA_BUSY",
+            "camera_id": "0",
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(standby_doc, fh)
+
+        s3 = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s3.status, STATUS_STANDBY)
+        self.assertEqual(s3.reason, "STANDBY_CAMERA_BUSY")
+        self.assertEqual(s3.camera_id, "0")
+        self.assertIsNone(s3.mean_luma)
+
+    def test_android_helper_java_producer_output_compatible_with_backend(self) -> None:
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        if not javac or not java:
+            self.skipTest("JDK (javac/java) not available in test environment")
+
+        helper_dir = REPO_ROOT / "deck" / "lab" / "optical_probe" / "android_helper"
+        classes_dir = os.path.join(self.tmpdir, "java_classes")
+        os.makedirs(classes_dir, exist_ok=True)
+
+        compile_proc = subprocess.run(
+            [
+                javac,
+                "-d",
+                classes_dir,
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "LumaDownsampler.java"),
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "OpticalFrameWriter.java"),
+                str(helper_dir / "test" / "OpticalBridgeContractTest.java"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"javac failed:\n{compile_proc.stderr}",
+        )
+
+        # Run Java self-tests first
+        self_test = subprocess.run(
+            [java, "-cp", classes_dir, "com.local.camera2bridge.OpticalBridgeContractTest"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(self_test.returncode, 0, f"Java self-test failed:\n{self_test.stderr}")
+
+        # Emit real dark -> lit -> wave -> standby fixtures via Java OpticalFrameWriter
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        base_ts = 1_766_198_400.0
+
+        def _emit(mode: str, ts: float) -> None:
+            proc = subprocess.run(
+                [
+                    java,
+                    "-cp",
+                    classes_dir,
+                    "com.local.camera2bridge.OpticalBridgeContractTest",
+                    "--emit-fixture",
+                    self.bridge_dir,
+                    mode,
+                    f"{ts:.3f}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"emit-fixture {mode} failed:\n{proc.stderr}")
+
+        _emit("dark", base_ts)
+        s_dark = backend.read_sample(now=base_ts + 0.1)
+        self.assertEqual(s_dark.status, STATUS_LIVE)
+        self.assertEqual(s_dark.frame_width, 16)
+        self.assertEqual(s_dark.frame_height, 12)
+        self.assertEqual(s_dark.pixel_format, "CAMERA2_LUMA")
+        self.assertAlmostEqual(s_dark.mean_luma, 8.0, places=2)
+
+        _emit("lit", base_ts + 1.0)
+        s_lit = backend.read_sample(now=base_ts + 1.1)
+        self.assertEqual(s_lit.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_lit.mean_luma, 148.0, places=2)
+        self.assertGreater(s_lit.mean_luma - s_dark.mean_luma, 120.0)
+
+        _emit("wave", base_ts + 2.0)
+        s_wave = backend.read_sample(now=base_ts + 2.1)
+        self.assertEqual(s_wave.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_wave.mean_luma, 88.0, places=2)
+        self.assertAlmostEqual(s_wave.motion_energy, 60.0, places=2)
+
+        _emit("standby", base_ts + 3.0)
+        s_standby = backend.read_sample(now=base_ts + 3.1)
+        self.assertEqual(s_standby.status, STATUS_STANDBY)
+        self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
+        self.assertIsNone(s_standby.mean_luma)
+
     def test_v4l2_backend_missing_node_returns_clean_standby(self) -> None:
         v = backends.V4L2Backend(
             device_path=os.path.join(self.tmpdir, "video99")
