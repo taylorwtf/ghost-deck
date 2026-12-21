@@ -189,7 +189,7 @@ const DEFAULT = {
     { name: "Movie", rooms: { living_room: 20, dining_room: 0, kitchen: 0, hallway: 4, bedroom: 0 } }
   ]
 };
-const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ico = (d, extra) => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICON = {
   home: ico('<path d="M3 21h18M6 21V9l6-5 6 5v12"/>'),
   power: ico('<path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/>'),
@@ -322,7 +322,11 @@ const STYLE = `
 .amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
 .amap .item:hover{background:${P.panel2}}
-.amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
+.amap button.item{width:100%;border:0;border-bottom:1px solid #0E141D;border-radius:0;background:transparent;
+ font-size:inherit;letter-spacing:inherit;text-transform:none;text-align:left}
+.amap button.item:hover{background:${P.panel2};border-color:#0E141D}
+.amap button.item:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:-2px}
+.amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;margin-left:0;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
@@ -362,7 +366,7 @@ const STYLE = `
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;padding:0 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -413,13 +417,13 @@ const SKELETON = `
   <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
-  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
+  <button id="bUndo" type="button" class="icon hide" title="Undo (Cmd/Ctrl+Z)" aria-label="Undo">${ICON.undo}</button>
   <span id="sceneBtns"></span>
-  <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
-  <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
-  <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <button id="bAllOff" type="button" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
+  <button id="bEdit" type="button" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
+  <button id="bDone" type="button" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
+  <button id="bGear" type="button" class="icon hide" title="Connection" aria-label="Settings">${ICON.gear}</button>
+  <button id="bHome" type="button" class="icon" title="Reset view" aria-label="Home">${ICON.home}</button>
 </header>
 <main>
   <div id="stage">
@@ -428,8 +432,8 @@ const SKELETON = `
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
-    <div id="toast"></div>
-    <div id="sheet"></div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <div id="sheet" role="region" aria-label="Fixture controls"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
@@ -437,23 +441,24 @@ const SKELETON = `
     <div id="hint"></div>
   </aside>
 </main>
-<dialog id="dlgSettings">
-  <b>Connection</b>
+<dialog id="dlgSettings" aria-labelledby="dlgSettingsTitle">
+  <b id="dlgSettingsTitle">Connection</b>
   <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
-  <label>Access token (blank = reuse the HA browser session)</label>
+  <label for="tok">Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
-  <label>Origin (blank = same server as this page)</label>
+  <label for="origin">Origin (blank = same server as this page)</label>
   <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
-  <label>Brightness mode</label>
+  <label for="bmode">Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
-  <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
+  <div class="trow"><button id="saveSettings" type="button" class="solid">Save</button><button id="closeSettings" type="button">Close</button></div>
 </dialog>
-<dialog id="dlgImport">
-  <b>Import layout</b>
-  <label>Paste layout JSON, or load a file</label>
+<dialog id="dlgImport" aria-labelledby="dlgImportTitle">
+  <b id="dlgImportTitle">Import layout</b>
+  <label for="fileIn">Load layout JSON file</label>
   <input id="fileIn" type="file" accept=".json,application/json">
+  <label for="jsonIn">Paste layout JSON</label>
   <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
-  <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
+  <div class="trow"><button id="doImport" type="button" class="solid">Import</button><button id="closeImport" type="button">Cancel</button></div>
 </dialog>`;
 const HINT_LIVE = "Tap a lamp to toggle. Drag up or down on a lamp for brightness. Tap a room for room controls. Right-click or long-press a lamp for full control.";
 const HINT_EDIT = "Solid handle = corner shared by several rooms (moves them all, walls stay square). Drag a lamp to reposition it, or drag a lamp out of the side list onto the map. Cmd/Ctrl+Z undoes; Esc or Done exits.";
@@ -1023,21 +1028,30 @@ class MapCore {
       const t = barH.querySelector(".thumb");
       if (t) t.style.left = (this.sheetH / 3.6).toFixed(2) + "%";
       const p = barH.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetH) + "\xB0";
+      const hDeg = Math.round(this.sheetH);
+      if (p) p.textContent = hDeg + "\xB0";
+      barH.setAttribute("aria-valuenow", String(hDeg));
+      barH.setAttribute("aria-valuetext", hDeg + "\xB0");
+      barH.dataset.barVal = String(this.sheetH / 3.6);
     }
     if (barS) {
       const t = barS.querySelector(".thumb");
       if (t) t.style.left = this.sheetS.toFixed(1) + "%";
       const p = barS.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetS) + "%";
+      const sPct = Math.round(this.sheetS);
+      if (p) p.textContent = sPct + "%";
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
+      barS.setAttribute("aria-valuenow", String(sPct));
+      barS.setAttribute("aria-valuetext", sPct + "%");
+      barS.dataset.barVal = String(this.sheetS);
     }
     const sh = this.el("#sheet");
-    if (sh) sh.querySelectorAll(".swatch").forEach((b) => b.classList.toggle(
-      "sel",
-      +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS)
-    ));
+    if (sh) sh.querySelectorAll(".swatch").forEach((b) => {
+      const sel = +b.dataset.hue === Math.round(this.sheetH) && +b.dataset.sat === Math.round(this.sheetS);
+      b.classList.toggle("sel", sel);
+      b.setAttribute("aria-pressed", sel ? "true" : "false");
+    });
   }
   /* One colour command, from either bar or a swatch. Picking a colour on an off lamp
      turns it on: a slider that does nothing until you also press On reads as broken. */
@@ -1211,13 +1225,20 @@ class MapCore {
   }
   animSectionHtml(e) {
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
-    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</div></div></div>`;
+    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => {
+      const active = this.anims.has(e) && this.anims.get(e).pr.id === a.id;
+      return `<button type="button" class="achip${active ? " sel" : ""}" data-anim="${a.id}" aria-pressed="${active ? "true" : "false"}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</button>`;
+    }).join("") + `<button type="button" class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop" aria-label="Stop animation">Stop</button></div></div>`;
   }
   refreshAnimChips() {
     const s = this.el("#sheet");
     if (!s || !s.classList.contains("show") || !this.sheetE) return;
     const j = this.anims.get(this.sheetE);
-    s.querySelectorAll(".achip").forEach((c) => c.classList.toggle("sel", !!j && c.dataset.anim === j.pr.id));
+    s.querySelectorAll(".achip").forEach((c) => {
+      const sel = !!j && c.dataset.anim === j.pr.id;
+      c.classList.toggle("sel", sel);
+      if (c.dataset.anim !== "stop") c.setAttribute("aria-pressed", sel ? "true" : "false");
+    });
     const st = s.querySelector(".achip.stop");
     if (st) st.classList.toggle("hide", !j);
   }
@@ -1673,11 +1694,16 @@ class MapCore {
       tray.appendChild(h);
       grp.forEach((l) => {
         const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
-        const d = document.createElement("div");
+        const name = this.nameFor(l.e);
+        const statusText = ur ? "no link" : on ? b + "%" : "off";
+        const d = document.createElement("button");
+        d.type = "button";
         d.className = "item";
         d.dataset.light = l.e;
+        d.setAttribute("aria-label", name + ", " + statusText);
         const sw = document.createElement("span");
         sw.className = "sw" + (on ? " on" : "");
+        sw.setAttribute("aria-hidden", "true");
         if (on) {
           const col = c || P.lamp;
           sw.style.background = col;
@@ -1685,17 +1711,18 @@ class MapCore {
         }
         const nm = document.createElement("span");
         nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
+        nm.textContent = name;
         const sub = document.createElement("span");
         sub.className = "sub";
         if (ur) sub.style.color = P.lamp;
-        sub.textContent = ur ? "no link" : on ? b + "%" : "off";
+        sub.textContent = statusText;
         d.appendChild(sw);
         d.appendChild(nm);
         d.appendChild(sub);
         if (on) {
           const lvl = document.createElement("span");
           lvl.className = "lvl";
+          lvl.setAttribute("aria-hidden", "true");
           lvl.style.width = b + "%";
           lvl.style.background = c || P.lamp;
           d.appendChild(lvl);
@@ -2077,16 +2104,20 @@ class MapCore {
     this.sheetS = seed ? seed[1] : 0;
     const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
     const col = this.canColor(e);
+    const bVal = on ? b : 0;
+    const kVal = this.sheetK || Math.round(2e3 + 4535 * 0.6);
+    const hVal = Math.round(this.sheetH);
+    const sVal = Math.round(this.sheetS);
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
+      <div class="bar" id="barB" tabindex="0" role="slider" aria-label="Brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bVal}" aria-valuetext="${on ? b + "%" : "Off"}"><div class="cap">Brightness</div><div class="fill" style="width:${bVal}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" tabindex="0" role="slider" aria-label="Color temperature" aria-valuemin="2000" aria-valuemax="6535" aria-valuenow="${kVal}" aria-valuetext="${this.sheetK ? this.sheetK + "K" : "Default"}" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" tabindex="0" role="slider" aria-label="Hue" aria-valuemin="0" aria-valuemax="360" aria-valuenow="${hVal}" aria-valuetext="${hVal}\xB0" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${hVal}\xB0</div></div>
+      <div class="bar sat" id="barS" tabindex="0" role="slider" aria-label="Saturation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${sVal}" aria-valuetext="${sVal}%" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${sVal}%</div></div>
+      <div class="swatches">${SWATCHES.map((w) => `<button type="button" class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" aria-label="Color ${w.n}" aria-pressed="false" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</button>`).join("")}</div>` : ""}
       <div class="row">
-        <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">On</button><button type="button" data-act="off">Off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
     this.bindBar("#barB", on ? b : 0, (v) => {
@@ -2119,11 +2150,11 @@ class MapCore {
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
+      <div class="bar" id="barR" tabindex="0" role="slider" aria-label="All lamps brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${avg}" aria-valuetext="${avg ? avg + "%" : "Off"}"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
-        <button data-act="on">All on</button><button data-act="off">All off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">All on</button><button type="button" data-act="off">All off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
@@ -2165,17 +2196,37 @@ class MapCore {
   bindBar(sel, start, cb, cbUp, fmt) {
     const bar = this.el(sel);
     if (!bar) return;
-    let last = start, fired = 0;
+    let last = Math.max(0, Math.min(100, Number(start) || 0)), fired = 0;
+    bar.dataset.barVal = String(last);
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
-    const set = (ev) => {
-      const r = bar.getBoundingClientRect();
-      const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
+    const syncAria = (v) => {
+      if (sel === "#barK") {
+        const k = Math.round(2e3 + 4535 * v / 100);
+        bar.setAttribute("aria-valuenow", String(k));
+        bar.setAttribute("aria-valuetext", k + "K");
+      } else if (sel === "#barH") {
+        const deg = Math.round(v * 3.6);
+        bar.setAttribute("aria-valuenow", String(deg));
+        bar.setAttribute("aria-valuetext", deg + "\xB0");
+      } else {
+        bar.setAttribute("aria-valuenow", String(v));
+        bar.setAttribute("aria-valuetext", v + "%");
+      }
+    };
+    const updateVisual = (v) => {
       last = v;
+      bar.dataset.barVal = String(v);
       if (thumb) thumb.style.left = v + "%";
       else if (fill) fill.style.width = v + "%";
       if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
         pctEl.textContent = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
+      syncAria(v);
+    };
+    const set = (ev) => {
+      const r = bar.getBoundingClientRect();
+      const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
+      updateVisual(v);
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
@@ -2190,6 +2241,24 @@ class MapCore {
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("keydown", (ev) => {
+      const k = ev.key;
+      const cur = bar.dataset.barVal != null && bar.dataset.barVal !== "" ? Number(bar.dataset.barVal) : last;
+      const step = ev.shiftKey ? 10 : 5;
+      let next = null;
+      if (k === "ArrowRight" || k === "ArrowUp") next = cur + step;
+      else if (k === "ArrowLeft" || k === "ArrowDown") next = cur - step;
+      else if (k === "PageUp") next = cur + 10;
+      else if (k === "PageDown") next = cur - 10;
+      else if (k === "Home") next = 0;
+      else if (k === "End") next = 100;
+      if (next === null) return;
+      ev.preventDefault();
+      const clamped = Math.max(0, Math.min(100, Math.round(next)));
+      updateVisual(clamped);
+      cb(clamped);
+      if (cbUp) cbUp(clamped);
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
@@ -2343,14 +2412,17 @@ class MapCore {
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
       inp.value = r.name == null ? "" : String(r.name);
+      inp.setAttribute("aria-label", "Room name");
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
         this.paint();
       });
       const del = document.createElement("button");
+      del.type = "button";
       del.setAttribute("data-del", r.id == null ? "" : String(r.id));
       del.title = "Delete room";
+      del.setAttribute("aria-label", "Delete room " + (r.name == null ? "" : String(r.name)));
       del.textContent = "\u2715";
       del.addEventListener("click", () => {
         this.pushUndo();
@@ -2388,8 +2460,10 @@ class MapCore {
         nm.className = "nm";
         nm.textContent = this.nameFor(l.e);
         const rm = document.createElement("button");
+        rm.type = "button";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
         rm.title = "Remove from map";
+        rm.setAttribute("aria-label", "Remove " + this.nameFor(l.e) + " from map");
         rm.textContent = "\u2715";
         rm.onclick = () => {
           this.pushUndo();
