@@ -20,7 +20,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 try:
     from deck.lab.runtime import load_json_opt
@@ -34,6 +34,13 @@ DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
 
 
+def _format_duration_minutes(seconds: float) -> str:
+    mins = seconds / 60.0
+    if mins == int(mins):
+        return f"{int(mins)} min"
+    return f"{round(mins, 2):g} min"
+
+
 def evaluate_soak_gate(
     out_dir: Union[str, Path],
     *,
@@ -45,6 +52,8 @@ def evaluate_soak_gate(
     use_nominal_duration: bool = True,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
+    max_counters: Optional[Mapping[str, Union[int, float]]] = None,
+    strict_max_metrics: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
     """Evaluate a recorded soak report against duration, RSS, OOM, and optional budgets."""
     soak_path = Path(out_dir) / soak_filename
@@ -70,8 +79,9 @@ def evaluate_soak_gate(
     if soak.get("status") != "PASS":
         failures.append(f"soak status={soak.get('status')}")
     if duration < min_duration_sec:
+        min_label = _format_duration_minutes(min_duration_sec)
         failures.append(
-            f"soak duration {duration}s < required {min_duration_sec}s (20 min)"
+            f"soak duration {duration}s < required {min_duration_sec}s ({min_label})"
         )
 
     cpu_pct: Optional[float] = None
@@ -96,6 +106,39 @@ def evaluate_soak_gate(
     if oom_events:
         failures.append(f"{len(oom_events)} OOM event(s) detected")
 
+    counters_map = soak.get("counters") if isinstance(soak.get("counters"), Mapping) else {}
+    checked_counters: Dict[str, Any] = {}
+    if max_counters:
+        for key, max_allowed in max_counters.items():
+            raw = counters_map.get(key) if key in counters_map else soak.get(key)
+            checked_counters[key] = raw
+            if raw is None:
+                failures.append(f"missing required counter {key}")
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                failures.append(f"invalid counter {key}={raw!r}")
+                continue
+            if val > float(max_allowed):
+                failures.append(f"{key}={raw} > max {max_allowed}")
+
+    checked_metrics: Dict[str, Any] = {}
+    if strict_max_metrics:
+        for key, limit in strict_max_metrics.items():
+            raw = counters_map.get(key) if key in counters_map else soak.get(key)
+            checked_metrics[key] = raw
+            if raw is None:
+                failures.append(f"missing required metric {key}")
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                failures.append(f"invalid metric {key}={raw!r}")
+                continue
+            if val >= float(limit):
+                failures.append(f"{key}={raw} >= limit {limit}")
+
     extended = max_cpu_pct is not None or require_zero_tracepoints
     metrics: Dict[str, Any]
     if extended:
@@ -114,6 +157,10 @@ def evaluate_soak_gate(
             "peak_total_rss_mb": peak_rss,
             "duration_sec": duration,
         }
+    if checked_counters:
+        metrics["counters"] = checked_counters
+    if checked_metrics:
+        metrics["metrics"] = checked_metrics
 
     if failures:
         return {

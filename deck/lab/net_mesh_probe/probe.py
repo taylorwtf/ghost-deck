@@ -52,6 +52,8 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         DEFAULT_KEY_DIR,
         DEFAULT_LOCKFILE,
         DEFAULT_REPORT_PATH,
+        DEFAULT_SOAK_DURATION_S,
+        DEFAULT_SOAK_INTERVAL_S,
         DEFAULT_TUN_PATH,
         DEFAULT_WG_IFACE,
         DEFAULT_WG_LOCAL_CIDR,
@@ -68,8 +70,10 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         GRADUATION_CRITERIA,
         LabInstanceLock,
         MAX_DURATION_S,
+        MAX_SOAK_DURATION_S,
         MIN_DURATION_S,
         MODULE_NAME,
+        RSS_BUDGET_MB,
         RotatingJsonlWriter,
         STANDBY_INVALID_DURATION,
         STANDBY_OPT_IN_REQUIRED,
@@ -77,6 +81,12 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         lab_runtime_dir,
         lab_runtime_path,
+    )
+    from deck.lab.soak import (
+        DEFAULT_PRODUCTION_PROC_PATTERNS,
+        check_dmesg_oom,
+        run_soak,
+        sample_combined_rss,
     )
     from deck.lab.net_mesh_probe.capabilities import (
         CommandRunner,
@@ -104,6 +114,8 @@ else:
         DEFAULT_KEY_DIR,
         DEFAULT_LOCKFILE,
         DEFAULT_REPORT_PATH,
+        DEFAULT_SOAK_DURATION_S,
+        DEFAULT_SOAK_INTERVAL_S,
         DEFAULT_TUN_PATH,
         DEFAULT_WG_IFACE,
         DEFAULT_WG_LOCAL_CIDR,
@@ -120,8 +132,10 @@ else:
         GRADUATION_CRITERIA,
         LabInstanceLock,
         MAX_DURATION_S,
+        MAX_SOAK_DURATION_S,
         MIN_DURATION_S,
         MODULE_NAME,
+        RSS_BUDGET_MB,
         RotatingJsonlWriter,
         STANDBY_INVALID_DURATION,
         STANDBY_OPT_IN_REQUIRED,
@@ -129,6 +143,12 @@ else:
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         lab_runtime_dir,
         lab_runtime_path,
+    )
+    from ..soak import (
+        DEFAULT_PRODUCTION_PROC_PATTERNS,
+        check_dmesg_oom,
+        run_soak,
+        sample_combined_rss,
     )
     from .capabilities import (
         CommandRunner,
@@ -160,24 +180,58 @@ def is_env_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(ENV_OPT_IN, "").strip() == "1"
 
 
-def validate_duration(duration_s: float) -> Tuple[bool, str]:
-    """Validate deadman duration is strictly within 1..300 seconds."""
+def validate_duration(
+    duration_s: float,
+    *,
+    soak_mode: bool = False,
+) -> Tuple[bool, str]:
+    """Validate deadman duration (1..300s for Stage 2, 1..1800s for explicit soak mode)."""
+    max_allowed = MAX_SOAK_DURATION_S if soak_mode else MAX_DURATION_S
     try:
         val = float(duration_s)
     except (TypeError, ValueError):
         return False, f"{STANDBY_INVALID_DURATION}:non_numeric"
-    if val < MIN_DURATION_S or val > MAX_DURATION_S:
+    if val < MIN_DURATION_S or val > max_allowed:
         return (
             False,
-            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{MAX_DURATION_S}s",
+            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{max_allowed}s",
         )
     return True, "OK"
+
+
+def check_netd_state(
+    *,
+    wg_iface: str,
+    htb_target: str,
+    ip_path: str = "ip",
+    tc_path: str = "tc",
+    run_cmd: CommandRunner = default_run_command,
+) -> Dict[str, Any]:
+    """Poll ``ip route`` and ``tc qdisc show`` to detect Android ``netd`` resets."""
+    r_rc, r_out, r_err = run_cmd([ip_path, "route", "show", "dev", wg_iface], 5.0)
+    route_present = r_rc == 0 and bool(r_out.strip())
+
+    q_rc, q_out, q_err = run_cmd([tc_path, "qdisc", "show", "dev", htb_target], 5.0)
+    qdisc_htb_present = q_rc == 0 and ("qdisc htb 1:" in q_out)
+
+    return {
+        "route_present": route_present,
+        "qdisc_htb_present": qdisc_htb_present,
+        "route_rc": r_rc,
+        "qdisc_rc": q_rc,
+        "route_excerpt": (r_out.strip() or r_err.strip())[:256],
+        "qdisc_excerpt": (q_out.strip() or q_err.strip())[:256],
+    }
 
 
 @dataclasses.dataclass
 class ProbeConfig:
     stage2_active: bool = False
+    soak_mode: bool = False
     duration_s: int = DEFAULT_DURATION_S
+    soak_interval_s: float = DEFAULT_SOAK_INTERVAL_S
+    cold_reboot_verified: bool = False
+    proc_root: str = "/proc"
     wg_iface: str = DEFAULT_WG_IFACE
     wg_peer_iface: str = DEFAULT_WG_PEER_IFACE
     wg_local_cidr: str = DEFAULT_WG_LOCAL_CIDR
@@ -281,6 +335,10 @@ def run_probe(
     htb_phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     wg_runner: Callable[..., Dict[str, Any]] = run_wireguard_stage2,
     htb_runner: Callable[..., Dict[str, Any]] = run_htb_stage2,
+    soak_sample_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    soak_oom_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    clock_fn: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Execute Stage 1 (always read-only) and optionally gated Stage 2."""
     paths = config.resolved_paths(env=env)
@@ -294,6 +352,7 @@ def run_probe(
         "reason": "INIT",
         "env_opt_in": env_opt_in,
         "stage2_flag": config.stage2_active,
+        "soak_mode": config.soak_mode,
         "duration_s": config.duration_s,
         "runtime_paths": paths,
         "unverified_hardware_assumptions": [dict(a) for a in UNVERIFIED_HARDWARE_ASSUMPTIONS],
@@ -304,9 +363,12 @@ def run_probe(
         "teardown": None,
     }
 
-    # Validate duration bounds upfront whenever Stage 2 is requested.
-    if config.stage2_active:
-        dur_ok, dur_reason = validate_duration(config.duration_s)
+    # Validate duration bounds upfront whenever Stage 2 or soak mode is requested.
+    if config.stage2_active or config.soak_mode:
+        dur_ok, dur_reason = validate_duration(
+            config.duration_s,
+            soak_mode=config.soak_mode,
+        )
         if not dur_ok:
             base_report["status"] = "STANDBY"
             base_report["reason"] = dur_reason
@@ -440,6 +502,7 @@ def run_probe(
 
         wg_result: Optional[Dict[str, Any]] = None
         htb_result: Optional[Dict[str, Any]] = None
+        soak_report: Optional[Dict[str, Any]] = None
         watchdog_pid: Optional[int] = None
 
         try:
@@ -492,6 +555,107 @@ def run_probe(
                 if root_kind != teardown_plan.htb_restore_kind:
                     teardown_plan.htb_restore_kind = root_kind
                     teardown_mgr.sync_plan()
+
+            # Stage 2C (optional soak mode): keep wg-lab0 and HTB qdisc active while
+            # polling ip route and tc qdisc show for Android netd resets and sampling RSS/OOM.
+            if config.soak_mode:
+                netd_counters = {
+                    "netd_route_resets": 0,
+                    "netd_qdisc_resets": 0,
+                    "netd_route_or_qdisc_resets": 0,
+                }
+                shaped_rtt = (
+                    (htb_result.get("shaped") or {}).get("rtt_ms")
+                    if isinstance(htb_result, dict)
+                    else None
+                )
+                shaped_p95 = (
+                    shaped_rtt.get("p95")
+                    if isinstance(shaped_rtt, dict)
+                    else None
+                )
+
+                def _soak_tick(_idx: int, _elapsed: float) -> Dict[str, Any]:
+                    state = check_netd_state(
+                        wg_iface=config.wg_iface,
+                        htb_target=htb_target,
+                        ip_path=ip_path or "ip",
+                        tc_path=tc_path or "tc",
+                        run_cmd=run_cmd,
+                    )
+                    if not state["route_present"]:
+                        netd_counters["netd_route_resets"] += 1
+                    if not state["qdisc_htb_present"]:
+                        netd_counters["netd_qdisc_resets"] += 1
+                    netd_counters["netd_route_or_qdisc_resets"] = (
+                        netd_counters["netd_route_resets"]
+                        + netd_counters["netd_qdisc_resets"]
+                    )
+                    return state
+
+                effective_sample_fn = (
+                    soak_sample_fn
+                    if soak_sample_fn is not None
+                    else lambda: sample_combined_rss(
+                        proc_root=config.proc_root,
+                        production_patterns=DEFAULT_PRODUCTION_PROC_PATTERNS,
+                        lab_patterns=("net_mesh_probe",),
+                    )
+                )
+                effective_oom_fn = (
+                    soak_oom_fn
+                    if soak_oom_fn is not None
+                    else lambda: check_dmesg_oom(run_cmd=run_cmd)
+                )
+                soak_out_dir = os.path.dirname(os.path.abspath(paths["report_path"]))
+                soak_report = run_soak(
+                    out_dir=soak_out_dir,
+                    duration_sec=float(config.duration_s),
+                    interval_sec=float(config.soak_interval_s),
+                    min_duration_sec=float(config.duration_s),
+                    rss_budget_mb=RSS_BUDGET_MB,
+                    proc_root=config.proc_root,
+                    sample_fn=effective_sample_fn,
+                    oom_fn=effective_oom_fn,
+                    on_tick=_soak_tick,
+                    clock_fn=clock_fn,
+                    sleep_fn=sleep_fn,
+                    write_files=False,
+                )
+                soak_report["module"] = MODULE_NAME
+                soak_report["netd_route_resets"] = netd_counters["netd_route_resets"]
+                soak_report["netd_qdisc_resets"] = netd_counters["netd_qdisc_resets"]
+                soak_report["netd_route_or_qdisc_resets"] = netd_counters["netd_route_or_qdisc_resets"]
+                soak_report["counters"] = dict(netd_counters)
+                soak_report["shaped_control_p95_ms"] = shaped_p95
+                soak_report["wg_verified"] = bool(wg_result and wg_result.get("status") == "VERIFIED")
+                soak_report["htb_verified"] = bool(htb_result and htb_result.get("status") == "VERIFIED")
+                soak_report["cold_reboot_verified"] = bool(config.cold_reboot_verified)
+
+                extra_failures = list(soak_report.get("failure_reasons") or [])
+                if netd_counters["netd_route_or_qdisc_resets"] > int(
+                    GRADUATION_CRITERIA["max_netd_route_or_qdisc_resets"]  # type: ignore[arg-type]
+                ):
+                    extra_failures.append(
+                        f"netd_route_or_qdisc_resets={netd_counters['netd_route_or_qdisc_resets']} > 0"
+                    )
+                max_p95 = float(
+                    GRADUATION_CRITERIA["max_control_api_p95_ms_under_bulk_load"]  # type: ignore[arg-type]
+                )
+                if shaped_p95 is not None and float(shaped_p95) >= max_p95:
+                    extra_failures.append(
+                        f"shaped_control_p95_ms={shaped_p95} >= {max_p95}"
+                    )
+                soak_report["failure_reasons"] = extra_failures
+                soak_report["status"] = "PASS" if not extra_failures else "FAIL"
+
+                ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                soak_file = os.path.join(soak_out_dir, f"soak_{ts_slug}.json")
+                latest_file = os.path.join(soak_out_dir, "latest_soak.json")
+                _write_json_atomic(soak_file, soak_report)
+                _write_json_atomic(latest_file, soak_report)
+                soak_report["soak_file"] = soak_file
+                soak_report["latest_file"] = latest_file
         finally:
             teardown_res = teardown_mgr.teardown()
 
@@ -538,6 +702,7 @@ def run_probe(
             "watchdog_pid": watchdog_pid,
             "wireguard": wg_result,
             "htb_qos": htb_result,
+            "soak": soak_report,
         }
         base_report["non_interference"] = ni_report
         base_report["teardown"] = teardown_res
@@ -572,12 +737,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--soak",
+        action="store_true",
+        help=(
+            f"Enable explicit Stage 2 soak mode (allows duration up to {MAX_SOAK_DURATION_S}s, "
+            "polls ip route and tc qdisc for Android netd resets, samples RSS/OOM, and writes latest_soak.json)."
+        ),
+    )
+    parser.add_argument(
+        "--soak-interval",
+        type=float,
+        default=DEFAULT_SOAK_INTERVAL_S,
+        help=f"Seconds between soak RSS/netd polls (default: {DEFAULT_SOAK_INTERVAL_S}).",
+    )
+    parser.add_argument(
+        "--cold-reboot-verified",
+        action="store_true",
+        help="Operator attestation that cold-reboot clean recovery passed on TB-X704V.",
+    )
+    parser.add_argument(
         "--duration",
         type=int,
-        default=DEFAULT_DURATION_S,
+        default=None,
         help=(
             f"Mandatory bounded deadman teardown duration in seconds "
-            f"(default: {DEFAULT_DURATION_S}, max: {MAX_DURATION_S})."
+            f"(default: {DEFAULT_DURATION_S}, max: {MAX_DURATION_S}; "
+            f"with --soak: default/max {MAX_SOAK_DURATION_S})."
         ),
     )
     parser.add_argument(
@@ -662,9 +847,17 @@ def main(
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    effective_duration = (
+        int(args.duration)
+        if args.duration is not None
+        else (DEFAULT_SOAK_DURATION_S if args.soak else DEFAULT_DURATION_S)
+    )
     cfg = ProbeConfig(
         stage2_active=bool(args.stage2_active),
-        duration_s=int(args.duration),
+        soak_mode=bool(args.soak),
+        duration_s=effective_duration,
+        soak_interval_s=float(args.soak_interval),
+        cold_reboot_verified=bool(args.cold_reboot_verified),
         wg_iface=str(args.wg_iface),
         wg_local_cidr=str(args.wg_local_cidr),
         wg_peer_cidr=str(args.wg_peer_cidr),

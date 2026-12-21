@@ -34,6 +34,8 @@ from . import (
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
     FORBIDDEN_QDISC_PREFIXES,
+    GRADUATION_CRITERIA,
+    HTB_CONTROL_P95_EXCEEDED,
     STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
@@ -617,6 +619,9 @@ def run_htb_stage2(
     run_cmd: CommandRunner = default_run_command,
     phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     on_pre_qdisc: Optional[Callable[[Dict[str, Any]], None]] = None,
+    max_control_p95_ms: float = float(
+        GRADUATION_CRITERIA["max_control_api_p95_ms_under_bulk_load"]  # type: ignore[arg-type]
+    ),
 ) -> Dict[str, Any]:
     """Attach temporary HTB hierarchy on ``target_iface`` and run real latency benchmark."""
     allowed, reason = validate_htb_target_interface(
@@ -768,12 +773,22 @@ def run_htb_stage2(
     class_stats = parse_tc_class_stats(stat_out) if stat_rc == 0 else []
     counters_ok, counters_reason, counter_summary = verify_htb_class_counters(class_stats)
 
+    shaped_rtt = shaped.get("rtt_ms")
+    shaped_p95 = shaped_rtt.get("p95") if isinstance(shaped_rtt, dict) else None
+    p95_exceeded = False
+    if isinstance(shaped_rtt, dict):
+        if shaped_p95 is None or float(shaped_p95) >= float(max_control_p95_ms):
+            p95_exceeded = True
+
     if shaped.get("status") != "OK":
         overall_status = "STANDBY"
         overall_reason = shaped.get("reason", "STANDBY")
     elif not counters_ok:
         overall_status = "STANDBY"
         overall_reason = counters_reason
+    elif p95_exceeded:
+        overall_status = "FAIL"
+        overall_reason = f"{HTB_CONTROL_P95_EXCEEDED}:{shaped_p95}ms>={max_control_p95_ms}ms"
     else:
         overall_status = "VERIFIED"
         overall_reason = "OK"

@@ -34,6 +34,9 @@ ENV_OPT_IN = "DECK_LAB_MODEM_PROBE"
 # Default TB-X704V Ghost Deck lab paths.
 DEFAULT_LOCKFILE = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab.lock"))
 DEFAULT_REPORT_PATH = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab_report.json"))
+DEFAULT_SOAK_REPORT_PATH = str(lab_runtime_path("modem_ctrl_probe", "latest_soak.json"))
+DEFAULT_POLL_INTERVAL_S = 30.0
+RSS_BUDGET_MB = 350.0
 
 # Default Stage 1 passive inventory glob patterns.
 DEFAULT_SMD_GLOBS: Tuple[str, ...] = (
@@ -104,15 +107,18 @@ GRADUATION_CRITERIA: Dict[str, object] = {
 __all__ = [
     "DEFAULT_AT_TIMEOUT",
     "DEFAULT_LOCKFILE",
+    "DEFAULT_POLL_INTERVAL_S",
     "DEFAULT_QMI_TIMEOUT",
     "DEFAULT_QMUX_SOCKET_GLOBS",
     "DEFAULT_REPORT_PATH",
     "DEFAULT_SMD_GLOBS",
+    "DEFAULT_SOAK_REPORT_PATH",
     "ENV_OPT_IN",
     "GRADUATION_CRITERIA",
     "PROTECTED_HOLDER_NAMES",
     "READONLY_AT_ALLOWLIST",
     "READONLY_AT_COMMANDS",
+    "RSS_BUDGET_MB",
     "STANDBY_LOCK_CONTENDED",
     "STANDBY_NODE_ABSENT",
     "STANDBY_NODE_BUSY",

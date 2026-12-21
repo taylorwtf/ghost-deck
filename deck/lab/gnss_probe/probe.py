@@ -287,8 +287,15 @@ def run_probe(
     baud: int = 9600,
     capture_seconds: Optional[float] = 0.0,
     preflight_only: bool = False,
+    soak: bool = False,
+    soak_duration_s: float = 1200.0,
+    soak_interval_s: float = 60.0,
     access_fn: Callable[[str, int], bool] = os.access,
     reader_factory: Optional[Callable[[str, int], Any]] = None,
+    sample_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    oom_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+    clock_fn: Optional[Callable[[], float]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute the gated dual-path GNSS lab probe and return ``(exit_code, report)``."""
     out_path = Path(out_dir)
@@ -384,6 +391,44 @@ def run_probe(
         chosen_dev, dev_state = _find_device()
         rss_mb = preflight["rss"]["combined_rss_mb"]
 
+        if soak:
+            from deck.lab.gnss_probe.soak import run_gnss_soak
+            import time as _time
+
+            soak_code, soak_report = run_gnss_soak(
+                out_dir=out_path,
+                duration_sec=soak_duration_s,
+                interval_sec=soak_interval_s,
+                rss_budget_mb=RSS_BUDGET_MB,
+                env=env,
+                dev_root=dev_root,
+                proc_root=proc_root,
+                lock_path=effective_lock,
+                device_override=device_override,
+                baud=baud,
+                access_fn=access_fn,
+                reader_factory=reader_factory,
+                sample_fn=sample_fn,
+                oom_fn=oom_fn,
+                clock_fn=clock_fn if clock_fn is not None else _time.monotonic,
+                sleep_fn=sleep_fn if sleep_fn is not None else _time.sleep,
+                hold_lock=False,
+                install_signals=True,
+            )
+            gnss_cap = soak_report.get("gnss_capture") or {}
+            report = {
+                "ts": utc_iso(),
+                "state": gnss_cap.get("final_state", dev_state),
+                "reason": "soak_complete" if soak_code == 0 else "soak_failed",
+                "synthetic_rows": 0,
+                "fix_count": int(gnss_cap.get("fix_count") or 0),
+                "soak": soak_report,
+                "preflight": preflight,
+                "modem_audit": modem_audit,
+            }
+            write_json_atomic(probe_report_path, report)
+            return soak_code, report
+
         if preflight_only or capture_seconds == 0 or not chosen_dev:
             final_state = (
                 STATE_STANDBY_NO_USB_SERIAL
@@ -471,6 +516,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Capture duration in seconds (0 = single preflight/check, <0 = run until SIGTERM/SIGINT).",
     )
     parser.add_argument("--preflight-only", action="store_true", help="Run preflight + modem audit only.")
+    parser.add_argument(
+        "--soak",
+        action="store_true",
+        help="Run 20-minute RSS & OOM soak with SelfHealingGnssCapture and write latest_soak.json.",
+    )
+    parser.add_argument(
+        "--soak-duration",
+        type=float,
+        default=1200.0,
+        help="Soak duration in seconds when --soak is enabled (default: 1200).",
+    )
+    parser.add_argument(
+        "--soak-interval",
+        type=float,
+        default=60.0,
+        help="Seconds between RSS/OOM samples when --soak is enabled (default: 60).",
+    )
     parser.add_argument("--dev-root", default="/dev")
     parser.add_argument("--usb-bus-root", default="/dev/bus/usb")
     parser.add_argument("--proc-root", default="/proc")
@@ -490,6 +552,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         baud=args.baud,
         capture_seconds=args.capture_seconds,
         preflight_only=args.preflight_only,
+        soak=args.soak,
+        soak_duration_s=args.soak_duration,
+        soak_interval_s=args.soak_interval,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
