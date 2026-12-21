@@ -1625,21 +1625,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
-        try:
-            try:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
-            except Exception:
-                pass
-            subprocess.Popen(
-                ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "kiosk reloaded"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return reload_kiosk(event_cat="CTRL")
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
@@ -3758,11 +3744,97 @@ class H(BaseHTTPRequestHandler):
 
 LAST_KIOSK_TS = [0.0]
 
-def kiosk_watch_loop():
-    # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
+KIOSK_PACKAGE = "com.local.deckkiosk"
+KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
+KIOSK_STOP_TIMEOUT = 5
+KIOSK_AUX_TIMEOUT = 3
+KIOSK_START_TIMEOUT = 10
+KIOSK_RESTART_DELAY = 2
+
+
+def _android_cmd_env():
     env = dict(os.environ)
-    env["PATH"] = "/system/bin:" + env.get("PATH", "")
+    path = env.get("PATH", "")
+    parts = [p for p in path.split(":") if p]
+    if "/system/bin" not in parts:
+        env["PATH"] = f"/system/bin:{path}" if path else "/system/bin"
+    return env
+
+
+def _run_kiosk_step(step, cmd, env, timeout):
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        return f"{step}: timed out after {e.timeout}s"
+    except Exception as e:
+        detail = str(e).strip() or type(e).__name__
+        return f"{step}: {detail}"
+    if proc.returncode != 0:
+        raw_out = proc.stderr or proc.stdout or ""
+        if isinstance(raw_out, bytes):
+            raw_out = raw_out.decode("utf-8", errors="replace")
+        detail = raw_out.strip()[:200]
+        if detail:
+            return f"{step}: exit {proc.returncode}: {detail}"
+        return f"{step}: exit {proc.returncode}"
+    return None
+
+
+def reload_kiosk(event_cat="CTRL", pause=KIOSK_RESTART_DELAY):
+    # Shared Android kiosk reload helper: injects /system/bin into subprocess PATH,
+    # bounds every command with an explicit timeout, and verifies stop/start status.
+    env = _android_cmd_env()
+    err = _run_kiosk_step(
+        "force-stop",
+        ["/system/bin/am", "force-stop", KIOSK_PACKAGE],
+        env,
+        KIOSK_STOP_TIMEOUT,
+    )
+    if err:
+        evt(event_cat, f"kiosk reload failed: {err}")
+        return {"ok": False, "err": err}
+
+    if pause and pause > 0:
+        time.sleep(pause)
+
+    for aux_cmd in (
+        ["/system/bin/input", "keyevent", "224"],
+        ["/system/bin/wm", "dismiss-keyguard"],
+    ):
+        try:
+            subprocess.run(
+                aux_cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=KIOSK_AUX_TIMEOUT,
+            )
+        except Exception:
+            pass
+
+    err = _run_kiosk_step(
+        "am start",
+        ["/system/bin/am", "start", "-n", KIOSK_ACTIVITY],
+        env,
+        KIOSK_START_TIMEOUT,
+    )
+    if err:
+        evt(event_cat, f"kiosk reload failed: {err}")
+        return {"ok": False, "err": err}
+
+    LAST_KIOSK_TS[0] = time.time()
+    evt(event_cat, "kiosk reloaded")
+    return {"ok": True}
+
+
+def kiosk_watch_loop():
+    # hot-reload on index change; freeze detect via shared reload_kiosk helper
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:
@@ -3776,16 +3848,10 @@ def kiosk_watch_loop():
                 need = True
                 evt("KIOSK", "auto-restart (silent 5m)")
             if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
-                LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
+                reload_kiosk(event_cat="KIOSK")
+            last = m
         except Exception as e:
             evt("KIOSK", f"watch err: {e}")
-        last = m
         time.sleep(20)
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
