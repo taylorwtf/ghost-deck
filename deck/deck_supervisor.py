@@ -85,6 +85,7 @@ SHED_DAEMON_REL = (
     "modem_log.py",
     "gnss_log.py",
     "talk_ptt.py",
+    "lab/wifi_motion_lab.py",
 )
 
 
@@ -878,13 +879,18 @@ def run_cycle(
     lab_opted_in = env_opt_in or verify_trusted_script(lab_flag, expected_uid=uid)[0]
     if lab_opted_in:
         lab_script = os.path.join(base_deck, "lab", "wifi_motion_lab.py")
-        if is_python_daemon_alive(lab_script, snapshot):
+        if bstate.get("shed_daemons") and os.path.normpath(lab_script) in shed_daemon_paths:
+            _clear_refusal("wifi_motion_lab", state)
+        elif is_python_daemon_alive(lab_script, snapshot):
             _clear_refusal("wifi_motion_lab", state)
         else:
             ok, err = check_wifi_motion_lab_target(lab_script, expected_uid=uid)
             if ok:
+                lab_cmd = [PYTHON_BIN, "-u", lab_script]
+                if os.environ.get("DECK_WIFI_MOTION_LAB_LOG_SAMPLES", "0") != "1":
+                    lab_cmd.append("--transitions-only")
                 try:
-                    p = _spawn_daemon([PYTHON_BIN, "-u", lab_script], target_log, kmsg_path, uid)
+                    p = _spawn_daemon(lab_cmd, target_log, kmsg_path, uid)
                 except OSError as exc:
                     _record_refusal("wifi_motion_lab", lab_script, "spawn failed: %s" % exc, state, log_line)
                 else:
