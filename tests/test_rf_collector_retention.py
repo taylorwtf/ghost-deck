@@ -73,11 +73,11 @@ class TestRfCollectorRetention(unittest.TestCase):
         now = 1_700_000_000.0
 
         # 7-day retention tables: expired (8d old) vs recent (6d old)
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 8 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", now - 6 * DAY, -60.0))
 
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
-        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
+        self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
 
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 8 * DAY, -80))
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 6 * DAY, -75))
@@ -91,20 +91,20 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 8 * DAY, 1, 2))
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 6 * DAY, 3, 4))
 
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
 
         # 30-day retention tables (events, wifi by last, ring_manifest by ts)
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
-        self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
+        self.db.execute("INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
 
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:01", "OldAP", 6, 2437, -75, "WPA2", "Vendor", now - 90 * DAY, now - 31 * DAY),
         )
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:02", "ActiveAP", 6, 2437, -55, "WPA2", "Vendor", now - 90 * DAY, now - 5 * DAY),
         )
 
@@ -149,8 +149,8 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
         # None of phy, sib1, mib, paging, ring_manifest exist yet
@@ -166,7 +166,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         now = 1_700_000_000.0
         # Populate WAL with writes
         self.db.executemany(
-            "INSERT INTO rssi_hist VALUES(?, ?, ?)",
+            "INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)",
             [("w:aa", now - 10 * DAY + i, -60.0) for i in range(200)],
         )
         self.db.commit()
@@ -194,10 +194,10 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_when_clock_unsynced_below_min_synced_epoch(self):
         self._create_lazy_lte_tables()
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
-        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
+        self.db.execute("INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
         self.db.execute(
-            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("aa:bb:cc:dd:ee:01", "EarlyAP", 6, 2437, -70, "WPA2", "V", 100.0, 100.0),
         )
         self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/e.pcap", 10, "aaa", 100.0))
@@ -211,7 +211,7 @@ class TestRfCollectorRetention(unittest.TestCase):
     def test_prune_db_enforces_max_db_bytes_ceiling(self):
         now = 1_750_000_000.0
         self.db.executemany(
-            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            "INSERT INTO events(ts,src,kind,data) VALUES(?, ?, ?, ?)",
             [(now - 60 + i, "rf", "bulk", "X" * 2048) for i in range(150)],
         )
         self.db.commit()
@@ -291,7 +291,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_wifi_poll_dumpsys_fallback_does_not_prune_rssi_hist(self):
         now = 1_700_000_000.0
-        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
+        self.db.execute("INSERT INTO rssi_hist(key,ts,v) VALUES(?, ?, ?)", ("w:old", now - 30 * DAY, -80.0))
         self.db.commit()
 
         st = {}
