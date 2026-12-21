@@ -116,15 +116,45 @@ esac
 exit 0
 EOF
 
+cat > "$MOCK_BIN/mock_aarch64-linux-gnu-gcc" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+
 cat > "$MOCK_BIN/mock_magiskboot" <<'EOF'
 #!/bin/sh
 cmd="$1"
 shift
 case "$cmd" in
   unpack)
-    printf 'MOCK_KERNEL_OLD' > kernel
-    printf 'MOCK_RAMDISK_CPIO_CONTENT_V27' > ramdisk.cpio
-    exit 0
+    if [ "${1:-}" != "-n" ]; then
+      printf 'mock_magiskboot: unpack requires -n flag\n' >&2
+      exit 1
+    fi
+    shift
+    img_path="$1"
+    python3 - "$img_path" <<'PYEOF'
+import os, struct, sys
+from pathlib import Path
+
+img_bytes = Path(sys.argv[1]).read_bytes()
+magic = b"MOCKREPACK!"
+if img_bytes.startswith(magic):
+    offset = len(magic)
+    klen, rlen = struct.unpack_from(">II", img_bytes, offset)
+    offset += 8
+    kernel_data = img_bytes[offset : offset + klen]
+    offset += klen
+    ramdisk_data = img_bytes[offset : offset + rlen]
+    Path("kernel").write_bytes(kernel_data)
+    Path("ramdisk.cpio").write_bytes(ramdisk_data)
+else:
+    Path("kernel").write_bytes(b"MOCK_KERNEL_OLD")
+    Path("ramdisk.cpio").write_bytes(b"MOCK_RAMDISK_CPIO_CONTENT_V27")
+    if os.environ.get("MOCK_EMIT_KERNEL_DTB") == "1":
+        Path("kernel_dtb").write_bytes(b"STALE_STOCK_KERNEL_DTB")
+PYEOF
+    exit $?
     ;;
   cpio)
     # $1 is ramdisk.cpio, $2 is "exists <entry>"
@@ -136,8 +166,24 @@ case "$cmd" in
     ;;
   repack)
     # $1 is orig boot.img, $2 is output boot.img
-    cat kernel ramdisk.cpio > "$2"
-    exit 0
+    python3 - "$2" <<'PYEOF'
+import os, struct, sys
+from pathlib import Path
+
+out_path = Path(sys.argv[1])
+kernel_data = Path("kernel").read_bytes()
+if Path("kernel_dtb").exists():
+    # Real magiskboot appends kernel_dtb back onto kernel during repack
+    kernel_data += Path("kernel_dtb").read_bytes()
+if os.environ.get("MOCK_CORRUPT_REPACK_KERNEL") == "1":
+    kernel_data += b"CORRUPTED_KERNEL"
+ramdisk_data = Path("ramdisk.cpio").read_bytes()
+if os.environ.get("MOCK_CORRUPT_REPACK_RAMDISK") == "1":
+    ramdisk_data += b"CORRUPTED_RAMDISK"
+blob = b"MOCKREPACK!" + struct.pack(">II", len(kernel_data), len(ramdisk_data)) + kernel_data + ramdisk_data
+out_path.write_bytes(blob)
+PYEOF
+    exit $?
     ;;
 esac
 exit 1
@@ -150,7 +196,7 @@ printf 'fastboot %s\n' "\$*" >> "$FASTBOOT_LOG"
 exit 0
 EOF
 
-chmod 755 "$MOCK_BIN/mock_git" "$MOCK_BIN/mock_make" "$MOCK_BIN/mock_magiskboot" "$MOCK_BIN/mock_fastboot"
+chmod 755 "$MOCK_BIN/mock_git" "$MOCK_BIN/mock_make" "$MOCK_BIN/mock_aarch64-linux-gnu-gcc" "$MOCK_BIN/mock_magiskboot" "$MOCK_BIN/mock_fastboot"
 
 # ==============================================================================
 # 1. build_tier1.sh tests
@@ -168,10 +214,28 @@ assert_contains "build_tier1 missing kernel src reports STANDBY" "$OUT" "STANDBY
 KSRC="$TMPDIR_ROOT/fake_kernel_src"
 mkdir -p "$KSRC"
 
+# Missing cross-compiler must emit STANDBY_TOOLCHAIN_MISSING
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_notoolchain" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "nonexistent-aarch64-linux-gnu-" --allow-standby)
+RC=$?
+assert_eq "build_tier1 missing cross-compiler with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_tier1 missing cross-compiler reports STANDBY_TOOLCHAIN_MISSING" "$OUT" "STANDBY_TOOLCHAIN_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_notoolchain2" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "nonexistent-aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 missing cross-compiler without --allow-standby exits 2" "2" "$RC"
+assert_contains "build_tier1 missing cross-compiler without --allow-standby reports STANDBY_TOOLCHAIN_MISSING" "$OUT" "STANDBY_TOOLCHAIN_MISSING"
+
 # Wrong commit must fail closed
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_HEAD="deadbeef0000" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_wrong" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
 RC=$?
 assert_eq "build_tier1 wrong commit fails closed" "1" "$RC"
 assert_contains "build_tier1 wrong commit mentions pinned commit" "$OUT" "f21bb40e154a"
@@ -179,7 +243,8 @@ assert_contains "build_tier1 wrong commit mentions pinned commit" "$OUT" "f21bb4
 # BUILD_RC=2 diagnostic capture and fail-closed exit
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_RC=2 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_rc2" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" 2>&1)
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
 RC=$?
 assert_eq "build_tier1 propagates BUILD_RC=2" "2" "$RC"
 assert_contains "build_tier1 BUILD_RC=2 captures compiler diagnostic" "$OUT" "simulated gcc-14 wall"
@@ -187,7 +252,8 @@ assert_contains "build_tier1 BUILD_RC=2 captures compiler diagnostic" "$OUT" "si
 # Successful build with exact 252,059-byte DTB and .ko artifact
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_ok" \
-  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make")
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
 assert_eq "build_tier1 valid build exits 0" "0" "$RC"
 assert_contains "build_tier1 valid build status PASS" "$OUT" '"status":"PASS"'
@@ -251,6 +317,41 @@ assert_eq "swap_boot_kernel creates swapped image" "1" "$([ -f "$SWAPPED_IMG" ] 
 assert_eq "swap_boot_kernel archives stock_boot.img" "1" "$([ -f "$BACKUP_DIR/stock_boot.img" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel writes stock_boot.sha256" "1" "$([ -f "$BACKUP_DIR/stock_boot.sha256" ] && echo 1 || echo 0)"
 assert_eq "swap_boot_kernel writes rollback_manifest.json" "1" "$([ -f "$BACKUP_DIR/rollback_manifest.json" ] && echo 1 || echo 0)"
+
+# Full swap succeeds even when magiskboot unpack emits a stale split kernel_dtb
+BACKUP_DTB_DIR="$TMPDIR_ROOT/backup_dtb_clean"
+SWAPPED_DTB_IMG="$TMPDIR_ROOT/tier1-boot-dtb-clean.img"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_EMIT_KERNEL_DTB=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$BACKUP_DTB_DIR" --out "$SWAPPED_DTB_IMG" --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel cleans split kernel_dtb and exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel split kernel_dtb cleanup status PASS" "$OUT" '"status":"PASS"'
+assert_eq "swap_boot_kernel creates swapped image after kernel_dtb cleanup" "1" "$([ -f "$SWAPPED_DTB_IMG" ] && echo 1 || echo 0)"
+
+# Post-repack verification fails closed when repacked kernel is corrupted and leaves no output file
+CORRUPT_OUT_DIR="$TMPDIR_ROOT/corrupt_out_k"
+mkdir -p "$CORRUPT_OUT_DIR"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_k" \
+  --out "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed on repacked kernel corruption" "1" "$RC"
+assert_contains "swap_boot_kernel reports kernel SHA-256 mismatch" "$OUT" "kernel SHA-256 mismatch"
+assert_eq "swap_boot_kernel creates no output on kernel corruption" "0" "$([ -e "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" ] && echo 1 || echo 0)"
+assert_eq "swap_boot_kernel leaves no temp files on kernel corruption" "" "$(ls -A "$CORRUPT_OUT_DIR")"
+
+# Post-repack verification fails closed when repacked ramdisk is corrupted and leaves no output file
+CORRUPT_OUT_R_DIR="$TMPDIR_ROOT/corrupt_out_r"
+mkdir -p "$CORRUPT_OUT_R_DIR"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_RAMDISK=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_corrupt_r" \
+  --out "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel fails closed on repacked ramdisk corruption" "1" "$RC"
+assert_contains "swap_boot_kernel reports ramdisk SHA-256 mismatch" "$OUT" "ramdisk.cpio SHA-256 mismatch"
+assert_eq "swap_boot_kernel creates no output on ramdisk corruption" "0" "$([ -e "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" ] && echo 1 || echo 0)"
+assert_eq "swap_boot_kernel leaves no temp files on ramdisk corruption" "" "$(ls -A "$CORRUPT_OUT_R_DIR")"
 
 # Symlinked input boot.img refused
 SYM_BOOT="$TMPDIR_ROOT/sym_boot.img"

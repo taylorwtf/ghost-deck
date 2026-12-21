@@ -25,6 +25,7 @@ BCB_LOG_FILE="${BCB_LOG_FILE:-}"
 BCB_LOG_MAX_BYTES="${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}"
 BCB_LOG_MAX_BACKUPS="${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+BCB_MISC_EXPECTED_UIDS="${BCB_MISC_EXPECTED_UIDS-0 1000}"
 BCB_MIN_PART_BYTES="${BCB_MIN_PART_BYTES:-2048}"
 BCB_MAX_PART_BYTES="${BCB_MAX_PART_BYTES:-8388608}"
 BCB_BOOT_TIMEOUT_SECS="${BCB_BOOT_TIMEOUT_SECS:-120}"
@@ -227,7 +228,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       if mkdir "$_lock_dir" 2>/dev/null; then
         chmod 700 "$_lock_dir" 2>/dev/null || true
         _now_ts=$(_bcb_now_epoch)
-        printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
         _acquired=1
         break
       fi
@@ -235,7 +236,7 @@ if ! command -v rotate_log >/dev/null 2>&1; then
         return 0
       fi
       _now_ts=$(_bcb_now_epoch)
-      if _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+      if [ "$_now_ts" -gt 0 ] && _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
         _attempt=$((_attempt + 1))
         _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
         if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -261,37 +262,52 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       return 0
     fi
 
+    _rot_rc=0
     if [ ! -L "$_log" ] && [ -f "$_log" ]; then
       _size=$(get_file_size "$_log") || _size=0
       if [ "$_size" -ge "$_max_bytes" ]; then
-        _copy_ok=1
+        _rot_ok=1
         if [ "$_max_backups" -gt 0 ]; then
-          rm -f "${_log}.${_max_backups}" 2>/dev/null
-          _i=$((_max_backups - 1))
-          while [ "$_i" -ge 1 ]; do
-            _next=$((_i + 1))
-            if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-              mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
-            fi
-            _i=$((_i - 1))
-          done
-          rm -f "${_log}.1" 2>/dev/null
-          if cp "${_log}" "${_log}.1" 2>/dev/null; then
-            chmod 600 "${_log}.1" 2>/dev/null || true
+          if [ -L "${_log}.1" ]; then
+            _rot_ok=0
           else
-            rm -f "${_log}.1" 2>/dev/null || true
-            _copy_ok=0
+            _tmp="${_log}.1.tmp.$$"
+            if [ -L "$_tmp" ]; then
+              _rot_ok=0
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+                rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+                _i=$((_max_backups - 1))
+                while [ "$_i" -ge 1 ]; do
+                  _next=$((_i + 1))
+                  if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                    mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                  fi
+                  _i=$((_i - 1))
+                done
+                if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                  rm -f "$_tmp" 2>/dev/null || true
+                  _rot_ok=0
+                fi
+              else
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
+            fi
           fi
         fi
-        if [ "$_copy_ok" -eq 1 ]; then
+        if [ "$_rot_ok" -eq 1 ]; then
           : > "${_log}" 2>/dev/null || true
+        else
+          _rot_rc=1
         fi
       fi
     fi
 
     rm -f "$_lock_dir/owner" 2>/dev/null || true
     rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-    return 0
+    return "$_rot_rc"
   }
 fi
 
@@ -398,10 +414,35 @@ wait_for_boot_completed() {
   done
 }
 
-# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify root-owned block device.
+# Check whether a numeric UID is present in a whitespace-separated allowlist
+# of numeric UIDs. Fails closed on empty, whitespace-only, or non-numeric lists.
+bcb_uid_in_list() {
+  _uil_uid="$1"
+  _uil_allowed="$2"
+  case "$_uil_uid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$_uil_allowed" in
+    ''|*[!0-9[:space:]]*) return 1 ;;
+  esac
+  _uil_seen=0
+  _uil_matched=0
+  for _uil_cand in $_uil_allowed; do
+    case "$_uil_cand" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    _uil_seen=1
+    if [ "$_uil_uid" = "$_uil_cand" ]; then
+      _uil_matched=1
+    fi
+  done
+  [ "$_uil_seen" -eq 1 ] && [ "$_uil_matched" -eq 1 ]
+}
+
+# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify trusted block device.
 resolve_and_verify_misc_device() {
   _link="${1:-$BCB_MISC_LINK}"
-  _expected_uid="${2:-$BCB_EXPECTED_UID}"
+  _expected_uids="${2-$BCB_MISC_EXPECTED_UIDS}"
   _alt_link="${3:-$BCB_MISC_ALT_LINK}"
   BCB_ERR=""
   BCB_RESOLVED_DEV=""
@@ -449,8 +490,8 @@ resolve_and_verify_misc_device() {
     BCB_ERR="failed to stat uid for misc target $_target"
     return 1
   }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    BCB_ERR="misc target $_target owned by uid $_uid (expected $_expected_uid)"
+  if ! bcb_uid_in_list "$_uid" "$_expected_uids"; then
+    BCB_ERR="misc target $_target owned by uid $_uid (expected ${_expected_uids:-<empty>})"
     return 1
   fi
 
@@ -814,7 +855,7 @@ bcb_hygiene_run() {
     return 1
   fi
 
-  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_EXPECTED_UID" "$BCB_MISC_ALT_LINK"; then
+  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_MISC_EXPECTED_UIDS" "$BCB_MISC_ALT_LINK"; then
     bcb_log "REFUSED: $BCB_ERR"
     return 1
   fi

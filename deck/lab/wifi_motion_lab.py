@@ -95,6 +95,7 @@ DEFAULT_MAX_EVENTS_BYTES = 5 * 1024 * 1024  # 5 MiB total cap
 DEFAULT_BACKUP_COUNT = 1
 DEFAULT_SCAN_INTERVAL_S = 5.0
 DEFAULT_AMBIENT_TOP_K = 5
+MAX_BSSID_VECTORS = 32
 DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
 MIN_AMBIENT_BSSIDS = 2
@@ -121,6 +122,17 @@ def is_valid_rssi(value: Optional[float]) -> bool:
     if value is None or not math.isfinite(value):
         return False
     return MIN_VALID_RSSI_DBM <= value <= MAX_VALID_RSSI_DBM
+
+
+def _coerce_freq_mhz(value: Any) -> Optional[int]:
+    """Return positive integer frequency in MHz if valid, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        freq = int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+    return freq if freq > 0 else None
 
 
 def parse_signal_poll(raw: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -633,7 +645,18 @@ class MotionDetector:
             bssid = entry.get("bssid")
             rssi_val = entry.get("rssi_dbm")
             if isinstance(bssid, str) and bssid and is_valid_rssi(rssi_val):
-                valid_entries.append({"bssid": bssid.lower(), "rssi_dbm": float(rssi_val)})
+                freq_mhz = _coerce_freq_mhz(
+                    entry.get("freq_mhz")
+                    if "freq_mhz" in entry
+                    else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
+                )
+                valid_entries.append(
+                    {
+                        "bssid": bssid.lower(),
+                        "freq_mhz": freq_mhz,
+                        "rssi_dbm": float(rssi_val),
+                    }
+                )
 
         ambient_count = len(valid_entries)
         if ambient_count < MIN_AMBIENT_BSSIDS:
@@ -657,6 +680,7 @@ class MotionDetector:
                 "variance": None,
                 "std_dbm": None,
                 "z_score": None,
+                "bssid_vectors": [],
                 "window_samples": 0,
                 "short_window_samples": 0,
                 "warmup_complete": False,
@@ -669,6 +693,8 @@ class MotionDetector:
             held["prev_state"] = prev_state
             held["state_changed"] = False
             held["ambient_bssid_count"] = ambient_count
+            if isinstance(held.get("bssid_vectors"), list):
+                held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
             return held
 
         reconnected = prev_link == "STANDBY"
@@ -679,9 +705,10 @@ class MotionDetector:
 
         self._link_status = "LIVE"
 
-        # Sort strongest first and track up to K strongest ambient APs
+        # Sort strongest first and track up to K strongest ambient APs (bounded)
         valid_entries.sort(key=lambda item: item["rssi_dbm"], reverse=True)
-        top_k = valid_entries[: max(MIN_AMBIENT_BSSIDS, int(self.cfg.ambient_top_k))]
+        limit_k = min(max(MIN_AMBIENT_BSSIDS, int(self.cfg.ambient_top_k)), MAX_BSSID_VECTORS)
+        top_k = valid_entries[:limit_k]
 
         prev_ewmas: Dict[str, Optional[float]] = {}
         for item in top_k:
@@ -714,12 +741,14 @@ class MotionDetector:
 
         per_bssid_vars: List[float] = []
         per_bssid_abs_z: List[float] = []
+        bssid_vectors: List[Dict[str, Any]] = []
         total_full_samples = 0
         total_short_samples = 0
 
         for item in top_k:
             bssid = item["bssid"]
             rssi = item["rssi_dbm"]
+            freq_mhz = item.get("freq_mhz")
             win = self._ambient_windows.get(bssid)
             if not win:
                 continue
@@ -727,7 +756,18 @@ class MotionDetector:
             short_vals = [v for t, v in win if t >= short_cutoff]
             total_full_samples += len(full_vals)
             total_short_samples += len(short_vals)
+            cur_ewma = self._ambient_ewmas[bssid]
             if len(short_vals) < min_samples:
+                bssid_vectors.append(
+                    {
+                        "bssid": bssid,
+                        "freq_mhz": freq_mhz,
+                        "rssi_dbm": round(rssi, 3),
+                        "ewma_dbm": round(cur_ewma, 3),
+                        "short_var": None,
+                        "z_score": None,
+                    }
+                )
                 continue
 
             s_mean = sum(short_vals) / len(short_vals)
@@ -737,10 +777,20 @@ class MotionDetector:
             b_std = max(math.sqrt(f_var), self.cfg.min_std_dbm)
             ref_ewma = prev_ewmas.get(bssid)
             if ref_ewma is None:
-                ref_ewma = self._ambient_ewmas[bssid]
+                ref_ewma = cur_ewma
             z_val = (rssi - ref_ewma) / b_std
             per_bssid_vars.append(s_var)
             per_bssid_abs_z.append(abs(z_val))
+            bssid_vectors.append(
+                {
+                    "bssid": bssid,
+                    "freq_mhz": freq_mhz,
+                    "rssi_dbm": round(rssi, 3),
+                    "ewma_dbm": round(cur_ewma, 3),
+                    "short_var": round(s_var, 4),
+                    "z_score": round(z_val, 4),
+                }
+            )
 
         strongest = top_k[0]
         strongest_rssi = strongest["rssi_dbm"]
@@ -765,6 +815,7 @@ class MotionDetector:
                 "variance": None,
                 "std_dbm": None,
                 "z_score": None,
+                "bssid_vectors": bssid_vectors,
                 "window_samples": total_full_samples,
                 "short_window_samples": total_short_samples,
                 "warmup_complete": False,
@@ -815,6 +866,7 @@ class MotionDetector:
             "variance": round(agg_var, 4),
             "std_dbm": round(agg_std, 4),
             "z_score": round(agg_z, 4),
+            "bssid_vectors": bssid_vectors,
             "window_samples": total_full_samples,
             "short_window_samples": total_short_samples,
             "warmup_complete": True,
@@ -863,6 +915,7 @@ class MotionDetector:
                 "variance": None,
                 "std_dbm": None,
                 "z_score": None,
+                "bssid_vectors": [],
                 "window_samples": 0,
                 "short_window_samples": 0,
                 "warmup_complete": False,
@@ -933,9 +986,29 @@ class MotionDetector:
             and len(short_vals) >= self.cfg.warmup_samples
         )
 
+        assoc_freq_mhz = _coerce_freq_mhz(
+            reading.get("frequency_mhz")
+            if "frequency_mhz" in reading
+            else (reading.get("freq_mhz") if "freq_mhz" in reading else reading.get("freq"))
+        )
+
         if not warmup_complete:
             self._state = "STANDBY"
             self._reason = "AP_ROAM_WARMUP" if self._in_roam_warmup else "WARMUP"
+            warmup_vectors: List[Dict[str, Any]] = (
+                [
+                    {
+                        "bssid": bssid,
+                        "freq_mhz": assoc_freq_mhz,
+                        "rssi_dbm": round(rssi, 3),
+                        "ewma_dbm": round(self._ewma, 3),
+                        "short_var": None,
+                        "z_score": None,
+                    }
+                ]
+                if bssid is not None
+                else []
+            )
             out: Dict[str, Any] = {
                 "state": self._state,
                 "prev_state": prev_state,
@@ -958,6 +1031,7 @@ class MotionDetector:
                 "variance": None,
                 "std_dbm": None,
                 "z_score": None,
+                "bssid_vectors": warmup_vectors,
                 "window_samples": len(full_vals),
                 "short_window_samples": len(short_vals),
                 "warmup_complete": False,
@@ -1001,6 +1075,21 @@ class MotionDetector:
             self._state = "STILL"
             self._reason = "OK"
 
+        assoc_vectors: List[Dict[str, Any]] = (
+            [
+                {
+                    "bssid": bssid,
+                    "freq_mhz": assoc_freq_mhz,
+                    "rssi_dbm": round(rssi, 3),
+                    "ewma_dbm": round(self._ewma, 3),
+                    "short_var": round(short_var, 4),
+                    "z_score": round(z_score, 4),
+                }
+            ]
+            if bssid is not None
+            else []
+        )
+
         out = {
             "state": self._state,
             "prev_state": prev_state,
@@ -1019,6 +1108,7 @@ class MotionDetector:
             "variance": round(short_var, 4),
             "std_dbm": round(short_std, 4),
             "z_score": round(z_score, 4),
+            "bssid_vectors": assoc_vectors,
             "window_samples": len(full_vals),
             "short_window_samples": len(short_vals),
             "warmup_complete": True,
@@ -1065,6 +1155,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "variance": None,
             "std_dbm": None,
             "z_score": None,
+            "bssid_vectors": [],
             "state_path": state_path,
         }
     try:
@@ -1088,6 +1179,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
             "variance": None,
             "std_dbm": None,
             "z_score": None,
+            "bssid_vectors": [],
             "state_path": state_path,
         }
 
@@ -1157,6 +1249,7 @@ def build_summary(
         "variance": state.get("variance"),
         "std_dbm": state.get("std_dbm"),
         "z_score": state.get("z_score"),
+        "bssid_vectors": state.get("bssid_vectors", []),
         "window_samples": state.get("window_samples"),
         "short_window_samples": state.get("short_window_samples"),
         "warmup_complete": state.get("warmup_complete"),
@@ -1278,6 +1371,7 @@ class WifiMotionLabDaemon:
             "variance": res["variance"],
             "std_dbm": res["std_dbm"],
             "z_score": res["z_score"],
+            "bssid_vectors": res.get("bssid_vectors", []),
             "window_samples": res["window_samples"],
             "short_window_samples": res["short_window_samples"],
             "warmup_complete": res["warmup_complete"],
@@ -1319,6 +1413,7 @@ class WifiMotionLabDaemon:
                     "ewma_dbm": res["ewma_dbm"],
                     "variance": res["variance"],
                     "z_score": res["z_score"],
+                    "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
         elif self.log_samples:
@@ -1339,6 +1434,7 @@ class WifiMotionLabDaemon:
                     "ewma_dbm": res["ewma_dbm"],
                     "variance": res["variance"],
                     "z_score": res["z_score"],
+                    "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
 
