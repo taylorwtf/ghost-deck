@@ -189,6 +189,40 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertIn("wifi", parsed)
         self.assertIn("ring", parsed)
 
+    def test_field_prov_exception_returns_500_valid_json(self):
+        """GET /api/field_prov returns HTTP 500 JSON on unhandled exceptions without leaking internals."""
+        malicious_exc = RuntimeError(
+            'boom "quote" \\backslash\\\nline2 ", "injected": true, "p": "/data/adb/edge-core/gnss.jsonl"'
+        )
+        with mock.patch("deck_server.field_prov", side_effect=malicious_exc):
+            with self.assertLogs("deck_server", level="ERROR") as cm:
+                status, body, headers = self._get("/api/field_prov")
+
+        self.assertEqual(status, 500)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {"error": "internal server error"})
+        self.assertNotIn("injected", parsed)
+        self.assertNotIn("/data/adb/edge-core", body)
+        self.assertTrue(any("/api/field_prov" in msg for msg in cm.output))
+
+    def test_field_missing_rfdb_returns_200_empty_bundle(self):
+        """GET /api/field degrades cleanly to an empty bundle when rf.db is absent."""
+        orig_rfdb = deck_server.RFDB
+        try:
+            deck_server.RFDB = os.path.join(self.tmpdir, "absent_rf.db")
+            status, body, headers = self._get("/api/field")
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(parsed["keys"], [])
+        self.assertEqual(parsed["evts"], [])
+        self.assertEqual(parsed["watch"], [])
+        self.assertEqual(parsed["mins"], 1440)
+
 
 if __name__ == "__main__":
     unittest.main()

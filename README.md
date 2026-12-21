@@ -101,8 +101,8 @@ never bare `kill` / `pgrep`.
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
-| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management. |
-| `deck_watchdog.sh` | Chroot-side loop — relaunch anything missing, every pass. |
+| `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Shed state lives strictly in memory so reboots re-evaluate live battery capacity from `/sys/class/power_supply/battery/capacity` (bind-mounted by `boot/99-deck.sh`, configurable via `DECK_BATTERY_CAPACITY_PATH`). |
+| `deck_watchdog.sh` | Emergency shell fallback supervisor — relaunches missing daemons and kiosk every 20 s. Note: tiered battery load shedding requires `deck_supervisor.py`. |
 
 ---
 
@@ -163,6 +163,7 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 deck/                        ->  /root/deck                                     (inside the chroot)
 boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
 boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
+boot/bcb_hygiene.sh          ->  /data/adb/bcb_hygiene.sh                       (chown 0:0, chmod 700)
 boot/stage2-service.sh       ->  stage2 module service.sh
 ```
 
@@ -184,7 +185,7 @@ Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_z
 > `boot/patch-boot-adb-keys.sh` before `fastboot flash boot` (see
 > [`docs/reconstruction.md`](docs/reconstruction.md#root-offline-boot-patch)).
 > During `post-fs-data`, `boot/restore-adb-keys.sh` atomically restores `/data/misc/adb/adb_keys`
-> (`0640`, `root:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
+> (`0640`, `system:shell`, `u:object_r:adb_keys_file:s0`) before `adbd` starts.
 
 ### 4 — Reboot. Walk away.
 

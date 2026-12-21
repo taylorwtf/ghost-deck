@@ -133,6 +133,9 @@ BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
 # shellcheck source=../boot/bcb_hygiene.sh
 . "$REPO_ROOT/boot/bcb_hygiene.sh"
 
+assert_eq "default BCB_EXPECTED_UID is 0" "$BCB_EXPECTED_UID" "0"
+assert_eq "default BCB_MISC_EXPECTED_UIDS is '0 1000'" "$BCB_MISC_EXPECTED_UIDS" "0 1000"
+
 # Shared trusted log + kmsg files for tests
 LOG_DIR_TEST="$TMPDIR_ROOT/logs"
 mkdir -p "$LOG_DIR_TEST"
@@ -153,9 +156,11 @@ reset_env() {
   BCB_MISC_LINK="$CASE_DIR/by-name/misc"
   BCB_MISC_ALT_LINK="$CASE_DIR/by-name/misc-alt-absent"
   BCB_BACKUP_DIR="$CASE_DIR/backup"
+  BCB_MAX_BACKUPS=10
   BCB_LOG_FILE="$TEST_LOG"
   BCB_KMSG_PATH="$TEST_KMSG"
   BCB_EXPECTED_UID="$CURRENT_UID"
+  BCB_MISC_EXPECTED_UIDS="$CURRENT_UID"
   BCB_MIN_PART_BYTES=2048
   BCB_MAX_PART_BYTES=8388608
   BCB_BOOT_TIMEOUT_SECS=2
@@ -307,9 +312,109 @@ if [ "$CURRENT_UID" != "0" ]; then
   make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
   ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
   BCB_EXPECTED_UID=0
-  assert_fail "non-root misc target rejected under default uid 0" bcb_hygiene_run
+  BCB_MISC_EXPECTED_UIDS="0"
+  assert_fail "non-root misc target rejected under explicit uid 0 allowlist" bcb_hygiene_run
   assert_contains "uid mismatch error mentions expected 0" "$BCB_ERR" "expected 0"
 fi
+
+# ============================================================================
+# 6b. Decoupled misc UID allowlist (BCB_MISC_EXPECTED_UIDS) vs backup dir UID
+# ============================================================================
+assert_pass "bcb_uid_in_list accepts 0 in '0 1000'" bcb_uid_in_list "0" "0 1000"
+assert_pass "bcb_uid_in_list accepts 1000 in '0 1000'" bcb_uid_in_list "1000" "0 1000"
+assert_fail "bcb_uid_in_list rejects unlisted uid 2000" bcb_uid_in_list "2000" "0 1000"
+assert_fail "bcb_uid_in_list rejects empty allowlist" bcb_uid_in_list "0" ""
+assert_fail "bcb_uid_in_list rejects whitespace-only allowlist" bcb_uid_in_list "0" "   "
+assert_fail "bcb_uid_in_list rejects non-numeric allowlist" bcb_uid_in_list "0" "root"
+assert_fail "bcb_uid_in_list rejects mixed non-numeric allowlist" bcb_uid_in_list "0" "0 root"
+assert_fail "bcb_uid_in_list rejects glob character in allowlist" bcb_uid_in_list "0" "0 *"
+
+REAL_STAT=$(PATH="$ORIG_PATH" command -v stat)
+
+make_uid_stat_shim() {
+  _shim_dir="$1"
+  _misc_path="$2"
+  _misc_uid="$3"
+  _backup_path="$4"
+  _backup_uid="$5"
+  mkdir -p "$_shim_dir"
+  cat > "$_shim_dir/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$_misc_path") printf '%s\n' "$_misc_uid"; exit 0 ;;
+    "$_backup_path"|"$_backup_path"/*|"$LOG_DIR_TEST"|"$TEST_LOG") printf '%s\n' "$_backup_uid"; exit 0 ;;
+  esac
+fi
+if [ "\$1" = "-f" ] && [ "\$2" = "%u" ]; then
+  case "\$3" in
+    "$_misc_path") printf '%s\n' "$_misc_uid"; exit 0 ;;
+    "$_backup_path"|"$_backup_path"/*|"$LOG_DIR_TEST"|"$TEST_LOG") printf '%s\n' "$_backup_uid"; exit 0 ;;
+  esac
+fi
+exec "$REAL_STAT" "\$@"
+EOF
+  chmod 755 "$_shim_dir/stat"
+}
+
+# uid 1000 misc target with uid 0 backup directory succeeds under defaults
+reset_env "case_misc_uid1000_backup_uid0"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_TAIL=$(hash_tail_from_2048 "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "1000" "$BCB_BACKUP_DIR" "0"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_pass "uid 1000 misc target with uid 0 backup dir clears under default allowlist" bcb_hygiene_run
+PATH="$MOCK_BIN:$ORIG_PATH"
+AFTER_HDR=$(dd if="$CASE_DIR/misc.img" bs=2048 count=1 2>/dev/null | sha256sum | awk '{print $1}')
+assert_eq "uid 1000 misc target first 2048 bytes are zeroed" "$AFTER_HDR" "$BCB_ZERO2048_SHA256"
+assert_eq "uid 1000 misc target preserves tail bytes" "$(hash_tail_from_2048 "$CASE_DIR/misc.img")" "$BEFORE_TAIL"
+
+# Unlisted misc UID (2000) fails closed with zero writes
+reset_env "case_misc_uid_unlisted"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "2000" "$BCB_BACKUP_DIR" "0"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_fail "unlisted misc uid 2000 fails closed" bcb_hygiene_run
+assert_contains "unlisted misc uid error mentions expected 0 1000" "$BCB_ERR" "expected 0 1000"
+PATH="$MOCK_BIN:$ORIG_PATH"
+assert_eq "unlisted misc uid makes zero writes" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
+assert_eq "unlisted misc uid creates no backup" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+# Empty, whitespace-only, and non-numeric allowlists fail closed with zero writes
+for _bad_label_list in "empty:" "spaces:   " "non_numeric:root" "mixed:0 root"; do
+  _bad_label="${_bad_label_list%%:*}"
+  _bad_list="${_bad_label_list#*:}"
+  reset_env "case_misc_allowlist_${_bad_label}"
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+  ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+  BCB_MISC_EXPECTED_UIDS="$_bad_list"
+  assert_fail "allowlist '${_bad_label}' fails closed" bcb_hygiene_run
+  assert_eq "allowlist '${_bad_label}' makes zero writes" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
+  assert_eq "allowlist '${_bad_label}' creates no backup" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+done
+
+# uid 1000 backup directory is still rejected under strict BCB_EXPECTED_UID=0
+reset_env "case_backup_uid1000_rejected"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+BEFORE_FULL=$(sha256_file "$CASE_DIR/misc.img")
+make_uid_stat_shim "$CASE_DIR/stat_bin" "$CASE_DIR/misc.img" "1000" "$BCB_BACKUP_DIR" "1000"
+BCB_EXPECTED_UID=0
+BCB_MISC_EXPECTED_UIDS="0 1000"
+PATH="$CASE_DIR/stat_bin:$MOCK_BIN:$ORIG_PATH"
+assert_fail "uid 1000 backup directory is rejected despite misc allowlist" bcb_hygiene_run
+assert_contains "uid 1000 backup dir rejection mentions untrusted backup directory" "$BCB_ERR" "untrusted backup directory"
+assert_contains "uid 1000 backup dir rejection mentions expected 0" "$BCB_ERR" "expected 0"
+PATH="$MOCK_BIN:$ORIG_PATH"
+assert_eq "uid 1000 backup dir rejection makes zero writes to misc" "$(sha256_file "$CASE_DIR/misc.img")" "$BEFORE_FULL"
 
 reset_env "case_disagreeing_byname"
 make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096
@@ -423,7 +528,7 @@ assert_fail "99-deck.sh run_bcb_hygiene_once refuses symlinked helper" run_bcb_h
 # Trusted helper executes end-to-end when invoked by 99-deck.sh
 BCB_HELPER="$TRUSTED_HELPER_DIR/bcb_hygiene.sh"
 export BCB_MISC_LINK BCB_MISC_ALT_LINK BCB_BACKUP_DIR BCB_LOG_FILE BCB_KMSG_PATH
-export BCB_EXPECTED_UID BCB_MIN_PART_BYTES BCB_MAX_PART_BYTES
+export BCB_EXPECTED_UID BCB_MISC_EXPECTED_UIDS BCB_MIN_PART_BYTES BCB_MAX_PART_BYTES
 export BCB_BOOT_TIMEOUT_SECS BCB_BOOT_POLL_SECS BCB_ALLOW_REGULAR_FILE_FOR_TEST
 export BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
 unset BCB_HYGIENE_LIB_ONLY
@@ -517,6 +622,203 @@ chmod 600 "$BCB_MODE_LOG"
 )
 BCB_MODE_RC=$?
 assert_eq "boot/bcb_hygiene.sh fallback verify_trusted_dir and verify_trusted_log pass full mode matrix" "$BCB_MODE_RC" "0"
+
+# ============================================================================
+# 11. Single-line /dev/kmsg deduplication when BCB_LOG_FILE is empty
+# ============================================================================
+reset_env "case_kmsg_dedup_same"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+mkdir -p "$CASE_DIR/chroot/root/deck/logs"
+chmod 700 "$CASE_DIR/chroot" "$CASE_DIR/chroot/root" "$CASE_DIR/chroot/root/deck" "$CASE_DIR/chroot/root/deck/logs"
+_saved_ch="${CH:-}"
+_saved_deck_dir="${DECK_DIR:-}"
+_saved_log_dir="${LOG_DIR:-}"
+_saved_host_log="${HOST_LOG:-}"
+_saved_kmsg="${KMSG:-}"
+_saved_deck_uid="${DECK_EXPECTED_UID:-}"
+CH="$CASE_DIR/chroot"
+DECK_DIR="$CH/root/deck"
+LOG_DIR="$DECK_DIR/logs"
+HOST_LOG="$LOG_DIR/deck.log"
+: > "$HOST_LOG"
+chmod 600 "$HOST_LOG"
+KMSG="$TEST_KMSG"
+DECK_EXPECTED_UID="$CURRENT_UID"
+BCB_LOG_FILE=""
+BCB_KMSG_PATH="$TEST_KMSG"
+
+assert_pass "clean BCB succeeds with empty BCB_LOG_FILE (production boot_log path)" bcb_hygiene_run
+assert_eq "single [BCB] line in kmsg when KMSG equals BCB_KMSG_PATH" "$(grep -c '\[BCB\]' "$TEST_KMSG")" "1"
+assert_file_contains "boot_log still writes [BCB] line to HOST_LOG" "$HOST_LOG" "[BCB] CLEAN:"
+
+# Different KMSG vs BCB_KMSG_PATH keeps direct BCB_KMSG_PATH write
+reset_env "case_kmsg_dedup_diff"
+make_misc_fixture "$CASE_DIR/misc.img" "" 4096
+ln -s "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+KMSG_BOOT="$CASE_DIR/kmsg_boot.log"
+KMSG_BCB="$CASE_DIR/kmsg_bcb.log"
+: > "$KMSG_BOOT"
+: > "$KMSG_BCB"
+chmod 600 "$KMSG_BOOT" "$KMSG_BCB"
+KMSG="$KMSG_BOOT"
+BCB_LOG_FILE=""
+BCB_KMSG_PATH="$KMSG_BCB"
+
+assert_pass "clean BCB succeeds when KMSG differs from BCB_KMSG_PATH" bcb_hygiene_run
+assert_eq "boot_log writes [BCB] line to KMSG" "$(grep -c '\[BCB\]' "$KMSG_BOOT")" "1"
+assert_eq "bcb_log also writes [BCB] line to distinct BCB_KMSG_PATH" "$(grep -c '\[BCB\]' "$KMSG_BCB")" "1"
+
+# Standalone without boot_log preserves direct BCB_KMSG_PATH logging
+KMSG_STANDALONE="$CASE_DIR/kmsg_standalone.log"
+: > "$KMSG_STANDALONE"
+chmod 600 "$KMSG_STANDALONE"
+(
+  unset -f boot_log kmsg_log 2>/dev/null || true
+  BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+  BCB_HYGIENE_LIB_ONLY=1
+  # shellcheck source=../boot/bcb_hygiene.sh
+  . "$REPO_ROOT/boot/bcb_hygiene.sh"
+  BCB_LOG_FILE=""
+  BCB_KMSG_PATH="$KMSG_STANDALONE"
+  BCB_ALLOW_REGULAR_FILE_FOR_TEST=1
+  bcb_log "STANDALONE_DIRECT_KMSG" 2>/dev/null
+)
+assert_eq "standalone bcb_log without boot_log writes directly to BCB_KMSG_PATH" "$(grep -c '\[BCB\] STANDALONE_DIRECT_KMSG' "$KMSG_STANDALONE")" "1"
+
+CH="$_saved_ch"
+DECK_DIR="$_saved_deck_dir"
+LOG_DIR="$_saved_log_dir"
+HOST_LOG="$_saved_host_log"
+KMSG="$_saved_kmsg"
+DECK_EXPECTED_UID="$_saved_deck_uid"
+
+# ============================================================================
+# 12. Preserved stderr fallback from run_bcb_hygiene_once
+# ============================================================================
+reset_env "case_stderr_preserved"
+assert_pass "boot/99-deck.sh launches run_bcb_hygiene_once without discarding stderr" \
+  grep -F -q 'run_bcb_hygiene_once >/dev/null </dev/null &' "$REPO_ROOT/boot/99-deck.sh"
+assert_fail "boot/99-deck.sh does not redirect run_bcb_hygiene_once stderr to /dev/null" \
+  grep -F -q 'run_bcb_hygiene_once >/dev/null 2>&1' "$REPO_ROOT/boot/99-deck.sh"
+
+STDERR_OUT="$CASE_DIR/run_bcb.stderr"
+(
+  CH="$CASE_DIR/missing_chroot"
+  DECK_DIR="$CH/root/deck"
+  LOG_DIR="$DECK_DIR/logs"
+  HOST_LOG="$LOG_DIR/deck.log"
+  DECK_EXPECTED_UID="$CURRENT_UID"
+  KMSG="$CASE_DIR/kmsg_stderr.log"
+  : > "$KMSG"
+  BCB_HELPER="$CASE_DIR/missing_helper.sh"
+  BCB_EXPECTED_UID="$CURRENT_UID"
+  run_bcb_hygiene_once >/dev/null </dev/null 2>"$STDERR_OUT" &
+  wait $!
+)
+assert_file_contains "run_bcb_hygiene_once preserves stderr fallback when HOST_LOG is unavailable" \
+  "$STDERR_OUT" "[BOOT] REFUSED bcb_hygiene.sh:"
+
+# ============================================================================
+# 13. Zero leftover files after backup size or SHA-256 failures
+# ============================================================================
+reset_env "case_backup_size_fail"
+dd if=/dev/zero of="$CASE_DIR/short_hdr.bin" bs=512 count=1 2>/dev/null
+SHORT_SHA=$(sha256_file "$CASE_DIR/short_hdr.bin")
+assert_fail "backup_bcb_header rejects truncated 512-byte header" \
+  backup_bcb_header "$CASE_DIR/short_hdr.bin" "$SHORT_SHA" "$BCB_BACKUP_DIR" "$CURRENT_UID"
+assert_contains "truncated backup error mentions size mismatch" "$BCB_ERR" "size mismatch"
+assert_eq "truncated backup leaves zero files in backup dir" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+reset_env "case_backup_sha_fail"
+dd if=/dev/zero of="$CASE_DIR/full_hdr.bin" bs=2048 count=1 2>/dev/null
+BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
+assert_fail "backup_bcb_header rejects SHA-256 mismatch" \
+  backup_bcb_header "$CASE_DIR/full_hdr.bin" "$BAD_SHA" "$BCB_BACKUP_DIR" "$CURRENT_UID"
+assert_contains "mismatched backup error mentions SHA-256 mismatch" "$BCB_ERR" "SHA-256 mismatch"
+assert_eq "mismatched backup leaves zero files in backup dir" "$(ls -A "$BCB_BACKUP_DIR" | wc -l | tr -d ' ')" "0"
+
+# ============================================================================
+# 14. BCB_MAX_BACKUPS pruning across repeated clears + symlink safety + opt-out
+# ============================================================================
+reset_env "case_backup_pruning"
+DATE_SEQ_FILE="$CASE_DIR/date_seq"
+printf '0\n' > "$DATE_SEQ_FILE"
+DATE_MOCK_BIN="$CASE_DIR/date_bin"
+mkdir -p "$DATE_MOCK_BIN"
+cat > "$DATE_MOCK_BIN/date" <<EOF
+#!/bin/sh
+n=\$(cat "$DATE_SEQ_FILE")
+n=\$((n + 1))
+printf '%s\n' "\$n" > "$DATE_SEQ_FILE"
+printf '20260101T0000%02dZ\n' "\$n"
+EOF
+chmod 755 "$DATE_MOCK_BIN/date"
+
+OUTSIDE_TARGET="$CASE_DIR/outside_target.txt"
+printf 'keep-me\n' > "$OUTSIDE_TARGET"
+SYMLINK_BAK="$BCB_BACKUP_DIR/bcb-header-20250101T000001Z-symlink00000.bin"
+ln -s "$OUTSIDE_TARGET" "$SYMLINK_BAK"
+
+PATH="$DATE_MOCK_BIN:$MOCK_BIN:$ORIG_PATH"
+BCB_MAX_BACKUPS=3
+_i=1
+while [ "$_i" -le 5 ]; do
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_${_i}"
+  ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  assert_pass "pruning clear iteration $_i succeeds" bcb_hygiene_run
+  _i=$((_i + 1))
+done
+
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "BCB_MAX_BACKUPS=3 caps regular backups at 3" "$_reg_count" "3"
+assert_pass "latest backup is retained after pruning" test -f "$BCB_LAST_BACKUP_PATH"
+assert_eq "latest backup has mode 600" "$(get_mode "$BCB_LAST_BACKUP_PATH")" "600"
+assert_pass "oldest regular backup 01Z was pruned" sh -c 'test ! -e "$1"/bcb-header-20260101T000001Z-*.bin' _ "$BCB_BACKUP_DIR"
+assert_pass "second oldest regular backup 02Z was pruned" sh -c 'test ! -e "$1"/bcb-header-20260101T000002Z-*.bin' _ "$BCB_BACKUP_DIR"
+assert_pass "symlink inside backup dir was not deleted by pruning" test -L "$SYMLINK_BAK"
+assert_eq "symlink target outside backup dir was untouched" "$(cat "$OUTSIDE_TARGET")" "keep-me"
+
+# BCB_MAX_BACKUPS=0 opts out of pruning
+BCB_MAX_BACKUPS=0
+_i=6
+while [ "$_i" -le 7 ]; do
+  make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_${_i}"
+  ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+  assert_pass "opt-out clear iteration $_i succeeds" bcb_hygiene_run
+  _i=$((_i + 1))
+done
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "BCB_MAX_BACKUPS=0 disables pruning (5 regular backups kept)" "$_reg_count" "5"
+
+# Non-numeric BCB_MAX_BACKUPS falls back to 10
+_i=1
+while [ "$_i" -le 6 ]; do
+  _pad=$(printf '%02d' "$_i")
+  dd if=/dev/zero of="$BCB_BACKUP_DIR/bcb-header-20251201T0000${_pad}Z-seed00000000.bin" bs=2048 count=1 2>/dev/null
+  chmod 600 "$BCB_BACKUP_DIR/bcb-header-20251201T0000${_pad}Z-seed00000000.bin"
+  _i=$((_i + 1))
+done
+BCB_MAX_BACKUPS="invalid"
+make_misc_fixture "$CASE_DIR/misc.img" "boot-recovery" 4096 "iter_8"
+ln -sf "$CASE_DIR/misc.img" "$BCB_MISC_LINK"
+assert_pass "non-numeric BCB_MAX_BACKUPS clear succeeds" bcb_hygiene_run
+_reg_count=0
+for _bf in "$BCB_BACKUP_DIR"/bcb-header-*.bin; do
+  [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+  _reg_count=$((_reg_count + 1))
+done
+assert_eq "non-numeric BCB_MAX_BACKUPS falls back to cap of 10" "$_reg_count" "10"
+assert_pass "latest backup retained under non-numeric fallback" test -f "$BCB_LAST_BACKUP_PATH"
+PATH="$MOCK_BIN:$ORIG_PATH"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

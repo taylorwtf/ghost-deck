@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.local.sensorbridge">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Ghost Deck Sensor Bridge">
+
+        <service
+            android:name=".SensorBridgeService"
+            android:exported="true" />
+    </application>
+</manifest>

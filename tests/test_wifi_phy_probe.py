@@ -27,6 +27,8 @@ class _FakeWpaServer:
     def __init__(self, sock_path, responses):
         self.sock_path = sock_path
         self.responses = responses
+        self.received_commands = []
+        self.client_addrs = []
         self._stop = threading.Event()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.sock.bind(sock_path)
@@ -45,6 +47,8 @@ class _FakeWpaServer:
             except OSError:
                 break
             cmd = data.decode("utf-8", "replace").strip()
+            self.received_commands.append(cmd)
+            self.client_addrs.append(addr)
             reply = self.responses.get(cmd, "FAIL\n")
             if reply is not None:
                 self.sock.sendto(reply.encode("utf-8"), addr)
@@ -149,6 +153,117 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertIsNone(minimal["ie"])
         self.assertIsNone(minimal["ftm_responder"])
         self.assertIsNone(minimal["ftm_initiator"])
+
+    def test_is_valid_dbm_bounds(self):
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-120))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-54))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-1))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(-121))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(-9999))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(0))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(1))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(None))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(True))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(False))
+
+    def test_parse_bss_beacon_ie_fallback_and_tlv_merge(self):
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        ext_cap_both = _make_tlv(127, bytes(8) + bytes([0xC0]))
+        ext_cap_false = _make_tlv(127, bytes(8) + bytes([0x00]))
+
+        # Passive AP: beacon_ie= only, no ie=
+        beacon_hex = (vht_80 + ext_cap_both).hex()
+        passive_raw = (
+            "bssid=aa:bb:cc:dd:ee:01\n"
+            "freq=5180\n"
+            "level=-62\n"
+            f"beacon_ie={beacon_hex}\n"
+            "ssid=PassiveAP\n"
+        )
+        passive = wifi_phy_probe.parse_bss(passive_raw)
+        self.assertEqual(passive["width"], "80 MHz")
+        self.assertIs(passive["ftm_responder"], True)
+        self.assertIs(passive["ftm_initiator"], True)
+        self.assertEqual(passive["ie"], beacon_hex)
+
+        # Merge ie= and beacon_ie=: ie wins where present, beacon_ie fills gaps
+        ie_hex = ht_40.hex()
+        merged_raw = (
+            "bssid=aa:bb:cc:dd:ee:02\n"
+            "freq=5180\n"
+            "level=-58\n"
+            f"ie={ie_hex}\n"
+            f"beacon_ie={beacon_hex}\n"
+        )
+        merged = wifi_phy_probe.parse_bss(merged_raw)
+        self.assertEqual(merged["width"], "40 MHz")
+        self.assertIs(merged["ftm_responder"], True)
+        self.assertIs(merged["ftm_initiator"], True)
+        self.assertEqual(merged["ie"], ie_hex)
+
+        # Preserve False booleans decoded from ie= instead of overwriting from beacon_ie=
+        false_ie_hex = ext_cap_false.hex()
+        false_preserved_raw = (
+            "bssid=aa:bb:cc:dd:ee:03\n"
+            "freq=5180\n"
+            "level=-61\n"
+            f"ie={false_ie_hex}\n"
+            f"beacon_ie={beacon_hex}\n"
+        )
+        false_preserved = wifi_phy_probe.parse_bss(false_preserved_raw)
+        self.assertEqual(false_preserved["width"], "80 MHz")
+        self.assertIs(false_preserved["ftm_responder"], False)
+        self.assertIs(false_preserved["ftm_initiator"], False)
+
+        # Explicit width/WIDTH takes precedence over IE-derived width
+        explicit_width = wifi_phy_probe.parse_bss(
+            f"bssid=aa:bb:cc:dd:ee:04\nfreq=5180\nlevel=-55\nwidth=160 MHz\nbeacon_ie={beacon_hex}\n"
+        )
+        self.assertEqual(explicit_width["width"], "160 MHz")
+
+        # Malformed hex in both ie= and beacon_ie= yields None for derived fields
+        malformed = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:05\nfreq=5180\nlevel=-60\nie=zzzz\nbeacon_ie=xxxx\n"
+        )
+        self.assertIsNone(malformed["width"])
+        self.assertIsNone(malformed["ftm_responder"])
+        self.assertIsNone(malformed["ftm_initiator"])
+
+    def test_parse_bss_rejects_out_of_range_dbm_and_keeps_noise_standby(self):
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0x40]))
+        beacon_hex = (vht_80 + ext_cap).hex()
+
+        rec_zero = wifi_phy_probe.parse_bss(
+            f"bssid=aa:bb:cc:dd:ee:10\nfreq=5180\nlevel=0\nnoise=0\nbeacon_ie={beacon_hex}\n"
+        )
+        self.assertIsNone(rec_zero["rssi"])
+        self.assertIsNone(rec_zero["noise"])
+        self.assertEqual(rec_zero["width"], "80 MHz")
+        self.assertIs(rec_zero["ftm_responder"], True)
+        self.assertIs(rec_zero["ftm_initiator"], False)
+
+        rec_sentinel = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:11\nfreq=2412\nlevel=-9999\nnoise=-9999\n"
+        )
+        self.assertIsNone(rec_sentinel["rssi"])
+        self.assertIsNone(rec_sentinel["noise"])
+
+        rec_bounds = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:12\nfreq=2412\nlevel=-1\nnoise=-120\n"
+        )
+        self.assertEqual(rec_bounds["rssi"], -1)
+        self.assertEqual(rec_bounds["noise"], -120)
+
+        # summarize_unverified_fields must keep noise in STANDBY when BSS reports noise=0
+        signal_standby = wifi_phy_probe.parse_signal_poll("")
+        field_status = wifi_phy_probe.summarize_unverified_fields(signal_standby, [rec_zero])
+        self.assertTrue(field_status["noise"].startswith("STANDBY:"))
+        self.assertEqual(field_status["width"], "OBSERVED")
+        self.assertEqual(field_status["ie"], "OBSERVED")
+        self.assertEqual(field_status["ftm_responder"], "OBSERVED")
+        self.assertEqual(field_status["ftm_initiator"], "OBSERVED")
 
 
 class TestWifiPhyProbeRuntime(unittest.TestCase):
@@ -316,6 +431,101 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             self.assertEqual(cycle_to["sock_path"], silent_sock)
         finally:
             silent_srv.stop()
+
+    def test_large_scan_results_and_bss_ie_no_truncation_and_single_socket_reuse(self):
+        sock_path = os.path.join(self.tmpdir, "dense_wlan0")
+
+        # Build a dense SCAN_RESULTS reply exceeding 8 KiB (120 APs).
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"]
+        bssids = []
+        for idx in range(120):
+            bssid = f"02:00:00:00:{(idx >> 8) & 0xff:02x}:{idx & 0xff:02x}"
+            bssids.append(bssid)
+            scan_lines.append(
+                f"{bssid}\t5180\t{-40 - (idx % 45)}\t[WPA2-PSK-CCMP][ESS]\tDenseLabAP_{idx:03d}_Network"
+            )
+        scan_payload = "\n".join(scan_lines) + "\n"
+        self.assertGreater(len(scan_payload.encode("utf-8")), 8192)
+
+        # Build a large BSS IE hex blob (> 4096 hex chars) with padding vendor TLVs
+        # followed by VHT Operation (160 MHz) and Extended Capabilities (FTM responder+initiator)
+        # placed past byte 4096 so any 4096-byte truncation would drop them.
+        padding_tlvs = b"".join(_make_tlv(221, bytes([0x00, 0x50, 0xF2]) + bytes(200)) for _ in range(12))
+        vht_160 = _make_tlv(192, bytes([2, 50, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0xC0]))
+        large_ie_hex = (padding_tlvs + vht_160 + ext_cap).hex()
+        self.assertGreater(len(large_ie_hex), 4096)
+
+        responses = {
+            "SIGNAL_POLL": "RSSI=-49\nNOISE=-93\nFREQUENCY=5180\nLINKSPEED=866\n",
+            "SCAN_RESULTS": scan_payload,
+        }
+        for idx, bssid in enumerate(bssids):
+            responses[f"BSS {bssid}"] = (
+                f"bssid={bssid}\n"
+                "freq=5180\n"
+                f"level={-40 - (idx % 45)}\n"
+                "noise=-93\n"
+                f"ie={large_ie_hex}\n"
+                f"ssid=DenseLabAP_{idx:03d}_Network\n"
+            )
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            # Direct wpa_cmd receives the complete >8 KiB SCAN_RESULTS datagram.
+            scan_status, scan_raw = wifi_phy_probe.wpa_cmd("SCAN_RESULTS", sock_path=sock_path, timeout=1.0)
+            self.assertEqual(scan_status, "OK")
+            self.assertEqual(scan_raw, scan_payload)
+            self.assertEqual(len(wifi_phy_probe.parse_scan_results(scan_raw)), 120)
+
+            server.received_commands.clear()
+            server.client_addrs.clear()
+
+            # probe_once queries SIGNAL_POLL + SCAN_RESULTS + all 120 BSS entries
+            # over a single reused client socket.
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                timeout=1.0,
+                max_bss=120,
+            )
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["bss_count"], 120)
+            self.assertEqual(cycle["bss"][-1]["bssid"], bssids[-1])
+            self.assertEqual(cycle["bss"][-1]["ie"], large_ie_hex)
+            self.assertEqual(cycle["bss"][-1]["width"], "160 MHz")
+            self.assertIs(cycle["bss"][-1]["ftm_responder"], True)
+            self.assertIs(cycle["bss"][-1]["ftm_initiator"], True)
+
+            # Verify 122 commands (SIGNAL_POLL + SCAN_RESULTS + 120 BSS) reused one client socket.
+            self.assertEqual(len(server.received_commands), 122)
+            unique_client_addrs = set(server.client_addrs)
+            self.assertEqual(len(unique_client_addrs), 1)
+
+            # Client socket path must be unlinked after probe_once exits.
+            client_sock_path = next(iter(unique_client_addrs))
+            self.assertFalse(os.path.exists(client_sock_path))
+        finally:
+            server.stop()
+
+    def test_msg_trunc_explicitly_flags_truncated_datagram(self):
+        if not (getattr(socket, "MSG_TRUNC", 0) and hasattr(socket.socket, "recvmsg")):
+            self.skipTest("Platform does not support MSG_TRUNC via recvmsg")
+        sock_path = os.path.join(self.tmpdir, "trunc_wlan0")
+        oversized_reply = "RSSI=-50\n" + ("X" * 512) + "\n"
+        server = _FakeWpaServer(sock_path, {"SIGNAL_POLL": oversized_reply})
+        server.start()
+        try:
+            status, payload = wifi_phy_probe.wpa_cmd(
+                "SIGNAL_POLL",
+                sock_path=sock_path,
+                timeout=1.0,
+                bufsize=64,
+            )
+            self.assertEqual(status, "STANDBY")
+            self.assertEqual(payload, "ERR wpa_ctrl_truncated")
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":

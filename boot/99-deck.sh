@@ -36,6 +36,11 @@ WIFI_SOCKETS_LEGACY_SRC="${WIFI_SOCKETS_LEGACY_SRC:-/data/misc/wifi/sockets}"
 WIFI_SOCKETS_SRC="${WIFI_SOCKETS_SRC:-}"
 WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
+BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+WIFISCAN_SRC="${WIFISCAN_SRC:-}"
+WIFISCAN_DST="${WIFISCAN_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -44,6 +49,15 @@ MOUNT_ERR=""
 get_uid() {
   _path="$1"
   _out=$(stat -c '%u' "$_path" 2>/dev/null) || _out=$(stat -f '%u' "$_path" 2>/dev/null) || return 1
+  case "$_out" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "$_out"
+}
+
+get_gid() {
+  _path="$1"
+  _out=$(stat -c '%g' "$_path" 2>/dev/null) || _out=$(stat -f '%g' "$_path" 2>/dev/null) || return 1
   case "$_out" in
     ''|*[!0-9]*) return 1 ;;
   esac
@@ -227,10 +241,22 @@ get_mtime() {
   printf '%s\n' "$_out"
 }
 
+_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
 _rotate_lock_is_stale() {
   _rl_dir="$1"
   _rl_stale_secs="$2"
   _rl_now="$3"
+
+  case "$_rl_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
 
   _rl_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
@@ -288,8 +314,10 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  _start_ts=$(_rotate_now_epoch)
   _deadline=$((_start_ts + _wait_secs))
+  _max_steps=$((_wait_secs * 20))
+  _wait_steps=0
   _attempt=0
   while true; do
     if [ -L "$_lock_dir" ]; then
@@ -297,8 +325,8 @@ rotate_log() {
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+      _now_ts=$(_rotate_now_epoch)
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -307,8 +335,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_ts=$(_rotate_now_epoch)
+    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -317,40 +345,71 @@ rotate_log() {
       fi
     fi
 
-    if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+    if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+      return 0
+    fi
+    if sleep 0.05 2>/dev/null; then
+      _wait_steps=$((_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _wait_steps=$((_wait_steps + 20))
+    fi
   done
 
   if [ "$_acquired" -ne 1 ]; then
     return 0
   fi
 
+  _rot_rc=0
   # Re-verify target and re-check size under the lock so a second waiter exits cleanly
   if [ ! -L "$_log" ] && [ -f "$_log" ]; then
     _size=$(get_size "$_log") || _size=0
     if [ "$_size" -ge "$_max_bytes" ]; then
+      _rot_ok=1
       if [ "$_max_backups" -gt 0 ]; then
-        rm -f "${_log}.${_max_backups}" 2>/dev/null
-        _i=$((_max_backups - 1))
-        while [ "$_i" -ge 1 ]; do
-          _next=$((_i + 1))
-          if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-            mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+        if [ -L "${_log}.1" ]; then
+          _rot_ok=0
+        else
+          _tmp="${_log}.1.tmp.$$"
+          if [ -L "$_tmp" ]; then
+            _rot_ok=0
+          else
+            rm -f "$_tmp" 2>/dev/null || true
+            if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+              rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+              _i=$((_max_backups - 1))
+              while [ "$_i" -ge 1 ]; do
+                _next=$((_i + 1))
+                if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                  mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                fi
+                _i=$((_i - 1))
+              done
+              if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              _rot_ok=0
+            fi
           fi
-          _i=$((_i - 1))
-        done
-        rm -f "${_log}.1" 2>/dev/null
-        cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+        fi
       fi
-      : > "${_log}" 2>/dev/null || true
+      if [ "$_rot_ok" -eq 1 ]; then
+        : > "${_log}" 2>/dev/null || true
+      else
+        _rot_rc=1
+      fi
     fi
   fi
 
   rm -f "$_lock_dir/owner" 2>/dev/null || true
   rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-  return 0
+  return "$_rot_rc"
 }
 
 prepare_host_log() {
@@ -365,9 +424,13 @@ prepare_host_log() {
 
 kmsg_log() {
   _km_msg="$1"
-  if [ -n "${KMSG:-}" ] && [ ! -L "$KMSG" ] && [ -w "$KMSG" ]; then
-    if [ -c "$KMSG" ] || [ -f "$KMSG" ]; then
-      printf '[ghost-deck] %s\n' "$_km_msg" >> "$KMSG" 2>/dev/null || true
+  _km_target="${KMSG:-}"
+  if [ "$_km_target" = "/dev/kmsg" ] && [ -n "${KMSG_PATH:-}" ]; then
+    _km_target="$KMSG_PATH"
+  fi
+  if [ -n "$_km_target" ] && [ ! -L "$_km_target" ] && [ -w "$_km_target" ]; then
+    if [ -c "$_km_target" ] || [ -f "$_km_target" ]; then
+      printf '[ghost-deck] %s\n' "$_km_msg" 2>/dev/null >> "$_km_target" || true
     fi
   fi
   return 0
@@ -936,6 +999,31 @@ mount_with_retry() {
   return 1
 }
 
+# Reject symlinks on a mount target (and any intermediate components under $CH).
+_check_mount_target_not_symlink() {
+  _cm_base="$1"
+  _cm_target="$2"
+  if [ -L "$_cm_target" ]; then
+    TRUST_ERR="mount target $_cm_target is a symlink"
+    return 1
+  fi
+  case "$_cm_target" in
+    "$_cm_base"/*)
+      _cm_cur=$(dirname "$_cm_target")
+      while [ "$_cm_cur" != "$_cm_base" ] && [ "$_cm_cur" != "/" ] && [ "$_cm_cur" != "." ]; do
+        if [ -L "$_cm_cur" ]; then
+          TRUST_ERR="mount target parent $_cm_cur is a symlink"
+          return 1
+        fi
+        _cm_next=$(dirname "$_cm_cur")
+        [ "$_cm_next" != "$_cm_cur" ] || break
+        _cm_cur="$_cm_next"
+      done
+      ;;
+  esac
+  return 0
+}
+
 # --- prepare chroot kernel interfaces (idempotent) ---
 prep() {
   TRUST_ERR=""
@@ -943,6 +1031,11 @@ prep() {
   verify_trusted_dir "$CH" 0 || return 1
 
   # 1. /proc (required)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/proc"; then
+    MOUNT_ERR="refused required mount $CH/proc: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/proc"; then
     _prep_mkdir_err=$(mkdir -p "$CH/proc" 2>&1)
     _prep_mkdir_rc=$?
@@ -956,6 +1049,11 @@ prep() {
   fi
 
   # 2. /dev bind mount (required)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/dev"; then
+    MOUNT_ERR="refused required mount $CH/dev: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev" 2>&1)
     _prep_mkdir_rc=$?
@@ -969,6 +1067,11 @@ prep() {
   fi
 
   # 3. /dev/pts (required; create mount point ONLY after /dev bind mount succeeds)
+  if ! _check_mount_target_not_symlink "$CH" "$CH/dev/pts"; then
+    MOUNT_ERR="refused required mount $CH/dev/pts: $TRUST_ERR"
+    boot_log "[BOOT] ERROR required mount refused: $MOUNT_ERR"
+    return 1
+  fi
   if ! is_mounted "$CH/dev/pts"; then
     _prep_mkdir_err=$(mkdir -p "$CH/dev/pts" 2>&1)
     _prep_mkdir_rc=$?
@@ -998,8 +1101,8 @@ prep() {
 
   if [ -L "$_wifi_src" ]; then
     boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
-  elif [ -L "$_wifi_dst" ]; then
-    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$_wifi_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst ($TRUST_ERR)"
   elif ! is_mounted "$_wifi_dst"; then
     _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
     _prep_mkdir_rc=$?
@@ -1013,8 +1116,8 @@ prep() {
 
   # 4b. Mirror vendor Wi-Fi sockets into chroot vendor path when host vendor dir exists (optional)
   if [ -d "$WIFI_SOCKETS_VENDOR_SRC" ] && [ ! -L "$WIFI_SOCKETS_VENDOR_SRC" ] && [ "$_wifi_vendor_dst" != "$_wifi_dst" ]; then
-    if [ -L "$_wifi_vendor_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst is a symlink"
+    if ! _check_mount_target_not_symlink "$CH" "$_wifi_vendor_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: vendor wifi sockets target $_wifi_vendor_dst ($TRUST_ERR)"
     elif ! is_mounted "$_wifi_vendor_dst"; then
       _prep_mkdir_err=$(mkdir -p "$_wifi_vendor_dst" 2>&1)
       _prep_mkdir_rc=$?
@@ -1040,12 +1143,116 @@ prep() {
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
-  if ! is_mounted "$CH/data/adb/edge-core/wifiscan"; then
-    mkdir -p /data/data/com.local.wifiscan/files 2>/dev/null
-    chown 10154:10154 /data/data/com.local.wifiscan/files 2>/dev/null
-    chmod 755 /data/data/com.local.wifiscan/files 2>/dev/null
-    mkdir -p "$CH/data/adb/edge-core/wifiscan" 2>/dev/null
-    mount_with_retry "$CH/data/adb/edge-core/wifiscan" optional -o bind /data/data/com.local.wifiscan/files "$CH/data/adb/edge-core/wifiscan" || true
+  _wifiscan_pkg="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
+  _wifiscan_src="${WIFISCAN_SRC:-$_wifiscan_pkg/files}"
+  _wifiscan_dst="${WIFISCAN_DST:-$CH/data/adb/edge-core/wifiscan}"
+  if [ -L "$_wifiscan_pkg" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is a symlink"
+  elif [ ! -d "$_wifiscan_pkg" ]; then
+    : # com.local.wifiscan not installed; skip optional mount cleanly
+  elif [ -L "$_wifiscan_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is a symlink"
+  elif [ -L "$_wifiscan_dst" ]; then
+    boot_log "[BOOT] WARN optional mount refused: wifiscan target $_wifiscan_dst is a symlink"
+  elif ! is_mounted "$_wifiscan_dst"; then
+    _wifiscan_uid=$(get_uid "$_wifiscan_pkg") || _wifiscan_uid=""
+    _wifiscan_gid=$(get_gid "$_wifiscan_pkg") || _wifiscan_gid=""
+    if [ -z "$_wifiscan_uid" ] || [ -z "$_wifiscan_gid" ]; then
+      boot_log "[BOOT] WARN optional mount refused: failed to stat uid/gid for wifiscan package dir $_wifiscan_pkg"
+    elif [ "$_wifiscan_uid" -eq 0 ]; then
+      boot_log "[BOOT] WARN optional mount refused: wifiscan package dir $_wifiscan_pkg is owned by uid 0"
+    else
+      _wifiscan_src_ok=1
+      if [ ! -e "$_wifiscan_src" ]; then
+        _prep_mkdir_err=$(mkdir "$_wifiscan_src" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_src (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          _wifiscan_src_ok=0
+        else
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to chown $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          else
+            _wifiscan_err=$(chmod 755 "$_wifiscan_src" 2>&1)
+            _wifiscan_rc=$?
+            if [ "$_wifiscan_rc" -ne 0 ]; then
+              _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+              boot_log "[BOOT] WARN optional mount degraded: failed to chmod $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+              _wifiscan_src_ok=0
+            fi
+          fi
+        fi
+      elif [ -d "$_wifiscan_src" ]; then
+        _wifiscan_src_uid=$(get_uid "$_wifiscan_src") || _wifiscan_src_uid=""
+        if [ -z "$_wifiscan_src_uid" ]; then
+          boot_log "[BOOT] WARN optional mount refused: failed to stat uid for wifiscan source $_wifiscan_src"
+          _wifiscan_src_ok=0
+        elif [ "$_wifiscan_src_uid" != "$_wifiscan_uid" ]; then
+          _wifiscan_err=$(chown -h "$_wifiscan_uid:$_wifiscan_gid" "$_wifiscan_src" 2>&1)
+          _wifiscan_rc=$?
+          if [ "$_wifiscan_rc" -ne 0 ]; then
+            _wifiscan_err=$(printf '%s' "$_wifiscan_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to repair ownership on $_wifiscan_src (rc=$_wifiscan_rc: ${_wifiscan_err:-no stderr})"
+            _wifiscan_src_ok=0
+          fi
+        fi
+      else
+        boot_log "[BOOT] WARN optional mount refused: wifiscan source $_wifiscan_src is not a directory"
+        _wifiscan_src_ok=0
+      fi
+
+      if [ "$_wifiscan_src_ok" -eq 1 ]; then
+        _prep_mkdir_err=$(mkdir -p "$_wifiscan_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_wifiscan_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        else
+          mount_with_retry "$_wifiscan_dst" optional -o bind "$_wifiscan_src" "$_wifiscan_dst" || true
+        fi
+      fi
+    fi
+  fi
+
+  # 8. Full sysfs mount (optional; enables power_profile probing, cpufreq, backlight, and battery_guard)
+  # Falls back to battery-only bind mount only when mounting full sysfs at $CH/sys fails.
+  _sysfs_mounted=0
+  if [ -L "$CH/sys" ]; then
+    boot_log "[BOOT] WARN optional mount refused: sysfs target $CH/sys is a symlink"
+  elif is_mounted "$CH/sys"; then
+    _sysfs_mounted=1
+  else
+    _prep_mkdir_err=$(mkdir -p "$CH/sys" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/sys (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    elif mount_with_retry "$CH/sys" optional -t sysfs sysfs "$CH/sys"; then
+      _sysfs_mounted=1
+    fi
+  fi
+
+  # 8b. Battery sysfs bind fallback (optional; only when full sysfs mount failed and $CH/sys is not a symlink)
+  if [ "$_sysfs_mounted" -eq 0 ] && [ ! -L "$CH/sys" ]; then
+    _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
+    _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
+    if [ -L "$_bat_dst" ]; then
+      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
+    elif ! is_mounted "$_bat_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      fi
+    fi
   fi
 
   MOUNT_ERR=""
@@ -1071,7 +1278,7 @@ run_bcb_hygiene_once() {
 }
 
 main_loop() {
-  echo 1000000 > /sys/class/power_supply/usb/input_current_max 2>/dev/null
+  echo 1000000 2>/dev/null > /sys/class/power_supply/usb/input_current_max || true
   export PATH=/system/bin:$PATH
 
   boot_log "[BOOT] 99-deck.sh starting"
@@ -1084,12 +1291,7 @@ main_loop() {
 
   # Run BCB inspection/clearing once per boot in the background so waiting for
   # sys.boot_completed=1 never delays chroot mounts, deck_supervisor.py, or sshd.
-  run_bcb_hygiene_once >/dev/null 2>&1 </dev/null &
-
-  # --- battery governor (graceful load shedding instead of brownout) ---
-  if [ -f /data/adb/sentinel-core/power-governor.sh ]; then
-    pgrep -f power-governor.sh >/dev/null 2>&1 || setsid sh /data/adb/sentinel-core/power-governor.sh >> /data/adb/sentinel-core/power-governor.log 2>&1 </dev/null &
-  fi
+  run_bcb_hygiene_once >/dev/null </dev/null &
 
   sync 2>/dev/null || true
 
@@ -1177,10 +1379,10 @@ main_loop() {
         if ! pgrep -f "/usr/bin/python3 -u /root/deck/deck_supervisor.py" >/dev/null 2>&1; then
           if verify_trusted_script "$DECK_DIR/deck_supervisor.py" 0; then
             if prepare_host_log; then
-              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >> $CHROOT_LOG 2>&1 </dev/null &"
+              chroot "$CH" /bin/sh -c "export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >> $CHROOT_LOG 2>&1 </dev/null &"
             else
               boot_log "[BOOT] WARNING: host log untrusted ($TRUST_ERR); launching deck_supervisor.py without log file"
-              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /bin/sh /root/deck/deck_watchdog.sh >/dev/null 2>&1 </dev/null &'
+              chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin DECK_BIND_HOST=0.0.0.0; setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py >/dev/null 2>&1 </dev/null &'
             fi
             _ml_wd_rc=$?
             if [ "$_ml_wd_rc" -ne 0 ]; then

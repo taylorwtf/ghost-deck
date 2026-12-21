@@ -411,6 +411,7 @@ class TestDeckServerAuth(unittest.TestCase):
             "decoded_cells.json": '{"decoded": true}',
             "decode_state.json": '{"status": "idle"}',
             "watchdog_state.json": '{"ok": 1}',
+            "usb_pull_state.json": '{"status": "auth_unconfigured", "pulled": 0}',
         }
         for fname, content in payloads.items():
             with open(os.path.join(self.edge_core_dir, fname), "w", encoding="utf-8") as fh:
@@ -540,6 +541,41 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertFalse(res_missing["ok"])
         self.assertIn("err", res_missing)
 
+    def test_readf_rejects_usb_pull_token_directly_and_via_symlink(self):
+        token_secret = "deadbeef" * 8
+        token_path = os.path.join(self.edge_core_dir, "usb_pull_token")
+        with open(token_path, "w", encoding="utf-8") as fh:
+            fh.write(token_secret + "\n")
+        os.chmod(token_path, 0o600)
+
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for key in ("edge-core/usb_pull_token", "/data/adb/edge-core/usb_pull_token"):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": key},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+            self.assertNotIn(token_secret, body.decode("utf-8"))
+
+        # Even if usb_pull_state.json is replaced with a symlink to usb_pull_token, O_NOFOLLOW rejects it
+        state_link = os.path.join(self.edge_core_dir, "usb_pull_state.json")
+        os.symlink(token_path, state_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "readf", "file": "edge-core/usb_pull_state.json"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+        self.assertNotIn(token_secret, body.decode("utf-8"))
+
     def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
         deck_server.STATE.pop("_uas", None)
         buf = io.StringIO()
@@ -629,6 +665,75 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_kiosk)
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+
+    def test_query_token_rejected_on_http_routes_but_cookie_export_and_ws_succeed(self):
+        orig_export_dir = deck_server.EXPORT_DIR
+        export_dir = os.path.join(self.tmpdir, "export")
+        bundle_dir = os.path.join(export_dir, "20261220_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\naa:bb:cc:dd:ee:ff,ghost\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32]}, fh)
+
+        deck_server.EXPORT_DIR = export_dir
+        try:
+            # Query-string deck_token must be rejected with 401 on protected GET routes
+            code, _, _ = self._request(
+                "GET",
+                f"/api/exportfile?dir=20261220_120000&table=wifi&deck_token={self.token}",
+            )
+            self.assertEqual(code, 401)
+
+            code, _, _ = self._request("GET", f"/api/exports?deck_token={self.token}")
+            self.assertEqual(code, 401)
+
+            # Query-string deck_token must be rejected with 401 on protected POST routes
+            code, _, _ = self._request(
+                "POST",
+                f"/api/action?deck_token={self.token}",
+                body={"action": "watch_add", "key": "query-token-rejected"},
+                headers={"Origin": f"http://127.0.0.1:{self.port}"},
+            )
+            self.assertEqual(code, 401)
+
+            conn = sqlite3.connect(self.db_path)
+            rows = conn.execute("SELECT key FROM watch").fetchall()
+            conn.close()
+            self.assertEqual(rows, [])
+
+            # Cookie-only authentication must still succeed for /api/exportfile downloads
+            code, body, _ = self._request(
+                "GET",
+                "/api/exportfile?dir=20261220_120000&table=wifi",
+                headers={"Cookie": f"deck_token={self.token}"},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body, csv_payload)
+
+            # WebSocket upgrades must continue to accept ?token= query authentication
+            ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            raw = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            resp = self._raw_http(raw)
+            self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+        finally:
+            deck_server.EXPORT_DIR = orig_export_dir
+
+    def test_index_html_export_links_omit_query_token_and_signin_sets_cookie(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
+        self.assertNotIn("&deck_token=", html)
+        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
 
 
 if __name__ == "__main__":

@@ -429,6 +429,48 @@ def _symbols_to_bits(symbols: Sequence[int], bits_per_symbol: int) -> List[int]:
     return bits
 
 
+def estimate_packet_duration_s(
+    payload_len: int,
+    *,
+    modulation: str = MOD_BFSK,
+    fec: str = FEC_HAMMING74,
+    carriers_hz: Optional[Sequence[float]] = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    samples_per_symbol: Optional[int] = None,
+    lead_silence_s: float = 0.02,
+    tail_silence_s: float = 0.02,
+) -> float:
+    """Estimate modulated burst duration in seconds without synthesizing PCM samples."""
+    if payload_len < 0:
+        raise ValueError(f"Invalid payload length: {payload_len}")
+    if modulation not in _MOD_TO_ID:
+        raise ValueError(f"Unsupported modulation: {modulation!r}")
+    if fec not in _FEC_TO_ID:
+        raise ValueError(f"Unsupported FEC: {fec!r}")
+
+    raw_carriers = (
+        carriers_hz
+        if carriers_hz is not None
+        else (DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS)
+    )
+    carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
+    bps = 1 if modulation == MOD_BFSK else 2
+    n_sym = (
+        int(samples_per_symbol)
+        if samples_per_symbol is not None
+        else default_samples_per_symbol(carriers, sample_rate)
+    )
+    bits_per_byte = 14 if fec == FEC_HAMMING74 else 24
+    # Header (HEADER_BYTES) + payload + CRC-16 (2 bytes)
+    total_coded_bits = (HEADER_BYTES + int(payload_len) + 2) * bits_per_byte
+    data_symbols = (total_coded_bits + bps - 1) // bps
+    total_symbols = len(BARKER_13) + data_symbols
+    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
+    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+    total_samples = lead_n + total_symbols * n_sym + tail_n
+    return total_samples / float(sample_rate)
+
+
 def modulate_packet(
     payload: bytes,
     *,
@@ -685,13 +727,16 @@ def _find_preamble_candidates(
                 if c2 > best_corr:
                     best_corr = c2
                     best_pos = pos + delta
-            for delta in range(-max(1, step // 4), max(1, step // 4) + 1):
+            fine_center = best_pos
+            fine_radius = max(1, step // 4)
+            for delta in range(-fine_radius, fine_radius + 1):
+                cand_pos = fine_center + delta
                 c2, _e2 = _barker_score_at(
-                    samples, best_pos + delta, n_sym, f_lo, f_hi, sample_rate, window
+                    samples, cand_pos, n_sym, f_lo, f_hi, sample_rate, window
                 )
                 if c2 > best_corr:
                     best_corr = c2
-                    best_pos = best_pos + delta
+                    best_pos = cand_pos
             selected.append((best_pos, best_corr))
             if len(selected) >= max_candidates:
                 break
@@ -981,6 +1026,67 @@ def transmit_packet(
                 detail="yielded on stop signal",
             )
 
+        selected_carriers = (
+            carriers_hz
+            if carriers_hz is not None
+            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
+        )
+        validated_carriers = validate_carriers(
+            selected_carriers, modulation=modulation, sample_rate=sample_rate
+        )
+        est_duration_s = estimate_packet_duration_s(
+            len(payload),
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=validated_carriers,
+            sample_rate=sample_rate,
+        )
+        if est_duration_s > MAX_WINDOW_S:
+            return {
+                "ts": time.strftime("%FT%T%z"),
+                "module": MODULE_NAME,
+                "stage": "stage2_modem_tx",
+                "mode": "half_duplex_tx",
+                "status": "ERROR",
+                "standby": False,
+                "reason": "PAYLOAD_TOO_LONG",
+                "detail": (
+                    f"Modulated burst duration {est_duration_s:.4f}s exceeds "
+                    f"MAX_WINDOW_S ({MAX_WINDOW_S:.1f}s) receive budget "
+                    f"(payload_len={len(payload)}, modulation={modulation}, fec={fec}, "
+                    f"carriers_hz={list(validated_carriers)})."
+                ),
+                "payload_len": len(payload),
+                "modulation": modulation,
+                "fec": fec,
+                "carriers_hz": list(validated_carriers),
+                "sample_rate_hz": int(sample_rate),
+                "duration_s": round(est_duration_s, 4),
+                "max_window_s": MAX_WINDOW_S,
+                "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
+            }
+
+        mod = modulate_packet(
+            payload,
+            modulation=modulation,
+            fec=fec,
+            carriers_hz=validated_carriers,
+            sample_rate=sample_rate,
+            amplitude=amplitude,
+        )
+
+        fd_tx, tx_wav = tempfile.mkstemp(prefix="lab_modem_tx_", suffix=".wav")
+        os.close(fd_tx)
+        write_pcm16_wav(tx_wav, mod["samples"], mod["sample_rate"])
+
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal",
+            )
+
         alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
         if alsa_fh is None:
             return standby_report(
@@ -989,24 +1095,6 @@ def transmit_packet(
                 reason=STANDBY_ALSA_BUSY,
                 detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
             )
-
-        selected_carriers = (
-            carriers_hz
-            if carriers_hz is not None
-            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
-        )
-        mod = modulate_packet(
-            payload,
-            modulation=modulation,
-            fec=fec,
-            carriers_hz=selected_carriers,
-            sample_rate=sample_rate,
-            amplitude=amplitude,
-        )
-
-        fd_tx, tx_wav = tempfile.mkstemp(prefix="lab_modem_tx_", suffix=".wav")
-        os.close(fd_tx)
-        write_pcm16_wav(tx_wav, mod["samples"], mod["sample_rate"])
 
         play_cmd = [tinyplay_bin, tx_wav, "-D", str(card)]
         if play_dev is not None:
@@ -1025,6 +1113,9 @@ def transmit_packet(
 
         rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
         play_proc = None
+
+        acoustic_probe.release_alsa_lock(alsa_fh)
+        alsa_fh = None
 
         if acoustic_probe.stop_requested():
             return standby_report(
@@ -1066,6 +1157,7 @@ def transmit_packet(
     finally:
         acoustic_probe._stop_child(play_proc, prefer_sigint=False)
         acoustic_probe.release_alsa_lock(alsa_fh)
+        alsa_fh = None
         instance_lock.release()
         if tx_wav and os.path.exists(tx_wav):
             try:
@@ -1136,15 +1228,6 @@ def receive_packet(
                 detail="yielded on stop signal",
             )
 
-        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
-        if alsa_fh is None:
-            return standby_report(
-                stage="stage2_modem_rx",
-                status=STANDBY_ALSA_BUSY,
-                reason=STANDBY_ALSA_BUSY,
-                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
-            )
-
         win = _bound_window(window_s)
         selected_carriers = (
             carriers_hz
@@ -1154,6 +1237,23 @@ def receive_packet(
 
         fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_modem_rx_", suffix=".wav")
         os.close(fd_cap)
+
+        if acoustic_probe.stop_requested():
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail="yielded on stop signal",
+            )
+
+        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if alsa_fh is None:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_ALSA_BUSY,
+                reason=STANDBY_ALSA_BUSY,
+                detail=f"ALSA lock held (e.g. talk_ptt.py active): {alsa_lock}",
+            )
 
         cap_cmd = [
             tinycap_bin,
@@ -1173,16 +1273,22 @@ def receive_packet(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-        deadline = time.monotonic() + win
-        while time.monotonic() < deadline:
-            if acoustic_probe.stop_requested():
-                break
-            if cap_proc.poll() is not None:
-                break
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
+
+        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + win
+            while time.monotonic() < deadline:
+                if acoustic_probe.stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         cap_proc = None
+
+        acoustic_probe.release_alsa_lock(alsa_fh)
+        alsa_fh = None
 
         if acoustic_probe.stop_requested():
             return standby_report(
@@ -1245,12 +1351,14 @@ def receive_packet(
     finally:
         acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         acoustic_probe.release_alsa_lock(alsa_fh)
+        alsa_fh = None
         instance_lock.release()
-        if cap_wav and os.path.exists(cap_wav):
-            try:
-                os.unlink(cap_wav)
-            except OSError:
-                pass
+        for path in (cap_wav, (cap_wav + ".ready") if cap_wav else None):
+            if path and os.path.exists(path):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -1279,6 +1387,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         p.add_argument("--carriers", default=None, help="Comma-separated carriers in Hz (18500-21500)")
         p.add_argument("--rate", type=int, default=DEFAULT_SAMPLE_RATE)
         p.add_argument("--sweep-report", default=DEFAULT_SWEEP_REPORT_PATH)
+        p.add_argument(
+            "--card",
+            type=int,
+            default=acoustic_probe.ALSA_CARD,
+            help=f"ALSA card number (default: {acoustic_probe.ALSA_CARD})",
+        )
+        p.add_argument(
+            "--capture-dev",
+            type=int,
+            default=acoustic_probe.ALSA_CAPTURE_DEV,
+            help=f"ALSA capture PCM device number (default: {acoustic_probe.ALSA_CAPTURE_DEV})",
+        )
+        p.add_argument(
+            "--play-dev",
+            type=int,
+            default=None,
+            help="Optional ALSA playback PCM device number for tinyplay -d",
+        )
         p.add_argument("--alsa-lock", default=ALSA_LOCK)
         p.add_argument("--lockfile", default=DEFAULT_LOCK_FILE)
         p.add_argument("--jsonl", default=DEFAULT_EVENTS_JSONL_PATH)
@@ -1327,6 +1453,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lock_file=args.lockfile,
             jsonl_path=args.jsonl,
             max_jsonl_bytes=args.max_jsonl_bytes,
+            card=args.card,
+            play_dev=args.play_dev,
         )
     elif args.command == "rx":
         res = receive_packet(
@@ -1341,6 +1469,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lock_file=args.lockfile,
             jsonl_path=args.jsonl,
             max_jsonl_bytes=args.max_jsonl_bytes,
+            card=args.card,
+            capture_dev=args.capture_dev,
         )
     else:
         payload = args.text.encode("utf-8")

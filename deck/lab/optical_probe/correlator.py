@@ -13,7 +13,9 @@ import collections
 import datetime
 import hashlib
 import json
+import math
 import os
+import re
 import time
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -28,6 +30,8 @@ DEFAULT_CORRELATION_WINDOW_SEC = 15.0
 DEFAULT_SAMPLE_BUFFER_MAX = 600
 DEFAULT_SEEN_ALERTS_MAX = 1024
 
+_COMPACT_TZ_RE = re.compile(r"(?<=\d)([+-]\d{2})(\d{2})$")
+
 
 def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
     """Parse ``rf_watchdog.py`` ISO-8601 timestamp or numeric Unix epoch."""
@@ -35,18 +39,22 @@ def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
         return None
     if isinstance(raw_ts, (int, float)):
         val = float(raw_ts)
-        return val if val >= 0.0 else None
+        return val if math.isfinite(val) and val >= 0.0 else None
     if not isinstance(raw_ts, str):
         return None
     text = raw_ts.strip()
     if not text:
         return None
     try:
-        return float(text)
+        val = float(text)
+        return val if math.isfinite(val) and val >= 0.0 else None
     except ValueError:
         pass
-    # Handle trailing 'Z' as UTC for Python <3.11 compatibility too
-    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    # Normalize trailing 'Z' and compact '+HHMM'/'-HHMM' offsets for Python <3.11 compatibility
+    if text.endswith(("Z", "z")):
+        iso = text[:-1] + "+00:00"
+    else:
+        iso = _COMPACT_TZ_RE.sub(r"\1:\2", text)
     try:
         dt = datetime.datetime.fromisoformat(iso)
     except ValueError:

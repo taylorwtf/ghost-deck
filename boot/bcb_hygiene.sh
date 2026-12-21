@@ -19,11 +19,13 @@ BCB_HEX_BOOTONCE_BOOTLOADER="62 6f 6f 74 6f 6e 63 65 2d 62 6f 6f 74 6c 6f 61 64 
 BCB_MISC_LINK="${BCB_MISC_LINK:-/dev/block/bootdevice/by-name/misc}"
 BCB_MISC_ALT_LINK="${BCB_MISC_ALT_LINK:-/dev/block/by-name/misc}"
 BCB_BACKUP_DIR="${BCB_BACKUP_DIR:-/data/adb/bcb_backup}"
+BCB_MAX_BACKUPS="${BCB_MAX_BACKUPS:-10}"
 BCB_KMSG_PATH="${BCB_KMSG_PATH:-/dev/kmsg}"
 BCB_LOG_FILE="${BCB_LOG_FILE:-}"
 BCB_LOG_MAX_BYTES="${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}"
 BCB_LOG_MAX_BACKUPS="${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
 BCB_EXPECTED_UID="${BCB_EXPECTED_UID:-0}"
+BCB_MISC_EXPECTED_UIDS="${BCB_MISC_EXPECTED_UIDS-0 1000}"
 BCB_MIN_PART_BYTES="${BCB_MIN_PART_BYTES:-2048}"
 BCB_MAX_PART_BYTES="${BCB_MAX_PART_BYTES:-8388608}"
 BCB_BOOT_TIMEOUT_SECS="${BCB_BOOT_TIMEOUT_SECS:-120}"
@@ -146,10 +148,21 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     printf '%s\n' "$_out"
   }
 
+  _bcb_now_epoch() {
+    _bne_out=$(date +%s 2>/dev/null) || _bne_out=""
+    case "$_bne_out" in
+      ''|*[!0-9]*|0?*) printf '0\n' ;;
+      *) printf '%s\n' "$_bne_out" ;;
+    esac
+  }
+
   _bcb_lock_is_stale() {
     _rl_dir="$1"
     _rl_stale_secs="$2"
     _rl_now="$3"
+    case "$_rl_now" in
+      ''|*[!0-9]*|0|0?*) return 1 ;;
+    esac
     _rl_ts=""
     if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
       if read -r _rl_pid _rl_owner_ts < "$_rl_dir/owner" 2>/dev/null; then
@@ -203,8 +216,10 @@ if ! command -v rotate_log >/dev/null 2>&1; then
     fi
 
     _acquired=0
-    _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+    _start_ts=$(_bcb_now_epoch)
     _deadline=$((_start_ts + _wait_secs))
+    _max_steps=$((_wait_secs * 20))
+    _wait_steps=0
     _attempt=0
     while true; do
       if [ -L "$_lock_dir" ]; then
@@ -212,16 +227,16 @@ if ! command -v rotate_log >/dev/null 2>&1; then
       fi
       if mkdir "$_lock_dir" 2>/dev/null; then
         chmod 700 "$_lock_dir" 2>/dev/null || true
-        _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-        printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+        _now_ts=$(_bcb_now_epoch)
+        ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
         _acquired=1
         break
       fi
       if [ -L "$_lock_dir" ] || [ ! -d "$_lock_dir" ]; then
         return 0
       fi
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      if _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+      _now_ts=$(_bcb_now_epoch)
+      if [ "$_now_ts" -gt 0 ] && _bcb_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
         _attempt=$((_attempt + 1))
         _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
         if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -229,63 +244,98 @@ if ! command -v rotate_log >/dev/null 2>&1; then
           continue
         fi
       fi
-      if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+      if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
         return 0
       fi
-      sleep 0.05 2>/dev/null || sleep 1
+      if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+        return 0
+      fi
+      if sleep 0.05 2>/dev/null; then
+        _wait_steps=$((_wait_steps + 1))
+      else
+        sleep 1 2>/dev/null || true
+        _wait_steps=$((_wait_steps + 20))
+      fi
     done
 
     if [ "$_acquired" -ne 1 ]; then
       return 0
     fi
 
+    _rot_rc=0
     if [ ! -L "$_log" ] && [ -f "$_log" ]; then
       _size=$(get_file_size "$_log") || _size=0
       if [ "$_size" -ge "$_max_bytes" ]; then
+        _rot_ok=1
         if [ "$_max_backups" -gt 0 ]; then
-          rm -f "${_log}.${_max_backups}" 2>/dev/null
-          _i=$((_max_backups - 1))
-          while [ "$_i" -ge 1 ]; do
-            _next=$((_i + 1))
-            if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-              mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+          if [ -L "${_log}.1" ]; then
+            _rot_ok=0
+          else
+            _tmp="${_log}.1.tmp.$$"
+            if [ -L "$_tmp" ]; then
+              _rot_ok=0
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+                rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+                _i=$((_max_backups - 1))
+                while [ "$_i" -ge 1 ]; do
+                  _next=$((_i + 1))
+                  if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                    mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                  fi
+                  _i=$((_i - 1))
+                done
+                if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                  rm -f "$_tmp" 2>/dev/null || true
+                  _rot_ok=0
+                fi
+              else
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
             fi
-            _i=$((_i - 1))
-          done
-          rm -f "${_log}.1" 2>/dev/null
-          cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+          fi
         fi
-        : > "${_log}" 2>/dev/null || true
+        if [ "$_rot_ok" -eq 1 ]; then
+          : > "${_log}" 2>/dev/null || true
+        else
+          _rot_rc=1
+        fi
       fi
     fi
 
     rm -f "$_lock_dir/owner" 2>/dev/null || true
     rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-    return 0
+    return "$_rot_rc"
   }
 fi
 
 # Log to the boot log and /dev/kmsg (when writable and safe).
 bcb_log() {
-  _msg="[BCB] $1"
+  _bcb_msg="[BCB] $1"
+  _kmsg_written=0
   if [ -n "${BCB_LOG_FILE:-}" ]; then
     if verify_trusted_log "$BCB_LOG_FILE" "$BCB_EXPECTED_UID"; then
       rotate_log "$BCB_LOG_FILE" "${BCB_LOG_MAX_BYTES:-${LOG_MAX_BYTES:-2097152}}" "${BCB_LOG_MAX_BACKUPS:-${LOG_MAX_BACKUPS:-3}}"
-      printf '%s\n' "$_msg" >> "$BCB_LOG_FILE" 2>/dev/null
+      printf '%s\n' "$_bcb_msg" >> "$BCB_LOG_FILE" 2>/dev/null
     else
-      printf '%s\n' "$_msg" >&2
+      printf '%s\n' "$_bcb_msg" >&2
     fi
   elif command -v boot_log >/dev/null 2>&1; then
-    boot_log "$_msg"
+    boot_log "$_bcb_msg"
+    if [ -n "${KMSG:-}" ] && [ "${KMSG:-}" = "${BCB_KMSG_PATH:-}" ]; then
+      _kmsg_written=1
+    fi
   else
-    printf '%s\n' "$_msg" >&2
+    printf '%s\n' "$_bcb_msg" >&2
   fi
 
-  if [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
+  if [ "$_kmsg_written" -eq 0 ] && [ -n "${BCB_KMSG_PATH:-}" ] && [ ! -L "$BCB_KMSG_PATH" ]; then
     if [ -c "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      printf '<6>%s\n' "$_bcb_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
     elif [ "${BCB_ALLOW_REGULAR_FILE_FOR_TEST:-0}" = "1" ] && [ -f "$BCB_KMSG_PATH" ] && [ -w "$BCB_KMSG_PATH" ]; then
-      printf '<6>%s\n' "$_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
+      printf '<6>%s\n' "$_bcb_msg" >> "$BCB_KMSG_PATH" 2>/dev/null || true
     fi
   fi
 }
@@ -364,10 +414,35 @@ wait_for_boot_completed() {
   done
 }
 
-# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify root-owned block device.
+# Check whether a numeric UID is present in a whitespace-separated allowlist
+# of numeric UIDs. Fails closed on empty, whitespace-only, or non-numeric lists.
+bcb_uid_in_list() {
+  _uil_uid="$1"
+  _uil_allowed="$2"
+  case "$_uil_uid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$_uil_allowed" in
+    ''|*[!0-9[:space:]]*) return 1 ;;
+  esac
+  _uil_seen=0
+  _uil_matched=0
+  for _uil_cand in $_uil_allowed; do
+    case "$_uil_cand" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    _uil_seen=1
+    if [ "$_uil_uid" = "$_uil_cand" ]; then
+      _uil_matched=1
+    fi
+  done
+  [ "$_uil_seen" -eq 1 ] && [ "$_uil_matched" -eq 1 ]
+}
+
+# Requirement 3: Resolve /dev/block/bootdevice/by-name/misc and verify trusted block device.
 resolve_and_verify_misc_device() {
   _link="${1:-$BCB_MISC_LINK}"
-  _expected_uid="${2:-$BCB_EXPECTED_UID}"
+  _expected_uids="${2-$BCB_MISC_EXPECTED_UIDS}"
   _alt_link="${3:-$BCB_MISC_ALT_LINK}"
   BCB_ERR=""
   BCB_RESOLVED_DEV=""
@@ -415,8 +490,8 @@ resolve_and_verify_misc_device() {
     BCB_ERR="failed to stat uid for misc target $_target"
     return 1
   }
-  if [ "$_uid" != "$_expected_uid" ]; then
-    BCB_ERR="misc target $_target owned by uid $_uid (expected $_expected_uid)"
+  if ! bcb_uid_in_list "$_uid" "$_expected_uids"; then
+    BCB_ERR="misc target $_target owned by uid $_uid (expected ${_expected_uids:-<empty>})"
     return 1
   fi
 
@@ -631,41 +706,108 @@ backup_bcb_header() {
   _ts=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || printf 'unknown')
   _short=$(printf '%s' "$_before_sha" | cut -c1-12)
   _dest="$_backup_dir/bcb-header-${_ts}-${_short}.bin"
+  _tmp="$_backup_dir/.bcb-header-${_ts}-${_short}.$$.tmp"
 
   if [ -L "$_dest" ]; then
     BCB_ERR="backup destination $_dest is a symlink"
     return 1
   fi
+  if [ -L "$_tmp" ]; then
+    BCB_ERR="backup staging path $_tmp is a symlink"
+    return 1
+  fi
+  rm -f "$_tmp" 2>/dev/null || true
 
-  (umask 077 && cp "$_hdr_file" "$_dest" 2>/dev/null) || {
-    BCB_ERR="failed to write BCB backup to $_dest"
+  (umask 077 && cp "$_hdr_file" "$_tmp" 2>/dev/null) || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to write BCB backup to $_tmp"
     return 1
   }
-  chmod 600 "$_dest" 2>/dev/null || {
-    BCB_ERR="failed to chmod 600 BCB backup $_dest"
+  chmod 600 "$_tmp" 2>/dev/null || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to chmod 600 BCB backup $_tmp"
+    return 1
+  }
+
+  if [ -L "$_tmp" ] || [ ! -f "$_tmp" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup staging file $_tmp missing or not a regular file"
+    return 1
+  fi
+  _bak_mode=$(get_mode "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to stat mode for backup staging file $_tmp"
+    return 1
+  }
+  case "$_bak_mode" in
+    600|0600) ;;
+    *)
+      [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+      BCB_ERR="backup staging file $_tmp has unexpected mode $_bak_mode (expected 600)"
+      return 1
+      ;;
+  esac
+  _bak_len=$(get_file_size "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to stat backup file $_tmp"
+    return 1
+  }
+  if [ "$_bak_len" -ne "$BCB_HEADER_BYTES" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup file $_tmp size mismatch (got ${_bak_len}, expected ${BCB_HEADER_BYTES})"
+    return 1
+  fi
+  _bak_sha=$(sha256_file "$_tmp") || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to hash backup file $_tmp"
+    return 1
+  }
+  if [ "$_bak_sha" != "$_before_sha" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup SHA-256 mismatch (got ${_bak_sha}, expected ${_before_sha})"
+    return 1
+  fi
+
+  if [ -L "$_dest" ]; then
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="backup destination $_dest is a symlink"
+    return 1
+  fi
+  mv -f "$_tmp" "$_dest" 2>/dev/null || {
+    [ ! -L "$_tmp" ] && rm -f "$_tmp" 2>/dev/null || true
+    BCB_ERR="failed to move staged BCB backup $_tmp to $_dest"
     return 1
   }
   sync
 
-  if [ -L "$_dest" ] || [ ! -f "$_dest" ]; then
-    BCB_ERR="backup file $_dest missing or not a regular file"
-    return 1
-  fi
-  _bak_len=$(get_file_size "$_dest") || {
-    BCB_ERR="failed to stat backup file $_dest"
-    return 1
-  }
-  if [ "$_bak_len" -ne "$BCB_HEADER_BYTES" ]; then
-    BCB_ERR="backup file $_dest size mismatch (got ${_bak_len}, expected ${BCB_HEADER_BYTES})"
-    return 1
-  fi
-  _bak_sha=$(sha256_file "$_dest") || {
-    BCB_ERR="failed to hash backup file $_dest"
-    return 1
-  }
-  if [ "$_bak_sha" != "$_before_sha" ]; then
-    BCB_ERR="backup SHA-256 mismatch (got ${_bak_sha}, expected ${_before_sha})"
-    return 1
+  _max_backups="${BCB_MAX_BACKUPS:-10}"
+  case "$_max_backups" in
+    ''|*[!0-9]*) _max_backups=10 ;;
+  esac
+  while [ "${#_max_backups}" -gt 1 ] && [ "${_max_backups#0}" != "$_max_backups" ]; do
+    _max_backups="${_max_backups#0}"
+  done
+  if [ "$_max_backups" -gt 0 ]; then
+    _bak_count=0
+    for _bf in "$_backup_dir"/bcb-header-*.bin; do
+      [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+      _bak_count=$((_bak_count + 1))
+    done
+    if [ "$_bak_count" -gt "$_max_backups" ]; then
+      _bak_excess=$((_bak_count - _max_backups))
+      _bak_removed=0
+      for _bf in "$_backup_dir"/bcb-header-*.bin; do
+        if [ "$_bak_removed" -ge "$_bak_excess" ]; then
+          break
+        fi
+        [ -f "$_bf" ] && [ ! -L "$_bf" ] || continue
+        if [ "$_bf" = "$_dest" ]; then
+          continue
+        fi
+        rm -f "$_bf" 2>/dev/null || true
+        _bak_removed=$((_bak_removed + 1))
+      done
+    fi
   fi
 
   BCB_LAST_BACKUP_PATH="$_dest"
@@ -713,7 +855,7 @@ bcb_hygiene_run() {
     return 1
   fi
 
-  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_EXPECTED_UID" "$BCB_MISC_ALT_LINK"; then
+  if ! resolve_and_verify_misc_device "$BCB_MISC_LINK" "$BCB_MISC_EXPECTED_UIDS" "$BCB_MISC_ALT_LINK"; then
     bcb_log "REFUSED: $BCB_ERR"
     return 1
   fi

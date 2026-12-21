@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import http.server
+import io
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from contextlib import redirect_stderr
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -198,12 +200,14 @@ class TestUsbPullSecurity(unittest.TestCase):
             "MAX_FILE_BYTES": usb_pull.MAX_FILE_BYTES,
             "CHUNK_SIZE": usb_pull.CHUNK_SIZE,
             "MAX_FILES_PER_SYNC": usb_pull.MAX_FILES_PER_SYNC,
+            "_last_sync_status": usb_pull._last_sync_status,
         }
         self._orig_env_tok = os.environ.pop("USB_PULL_TOKEN", None)
 
         usb_pull.OUT = self.out_dir
         usb_pull.STATE_FILE = self.state_file
         usb_pull.TOKEN_FILE = self.token_file
+        usb_pull._last_sync_status = None
 
     def tearDown(self):
         for k, v in self._orig.items():
@@ -231,9 +235,20 @@ class TestUsbPullSecurity(unittest.TestCase):
             usb_pull.BASE = srv.base_url
             self.assertIsNone(usb_pull.load_token())
             self.assertIsNone(usb_pull.listing())
-            self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
             self.assertEqual(srv.requests_seen, [])
             self.assertEqual(os.listdir(self.out_dir), [])
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                state = json.load(fh)
+            self.assertEqual(state["status"], "auth_unconfigured")
+            self.assertEqual(state["pulled"], 0)
+            self.assertIn("ts", state)
+            warn_lines = [ln for ln in err_buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(warn_lines), 1)
+            self.assertIn("auth_unconfigured", warn_lines[0])
         finally:
             srv.close()
 

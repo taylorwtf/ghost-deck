@@ -1,4 +1,6 @@
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -328,7 +330,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         expected_cmds = [
             ["/usr/bin/python3", "-u", path] for path in self.core_paths
         ] + [
-            ["/usr/bin/python3", "-u", lab_script],
+            ["/usr/bin/python3", "-u", lab_script, "--transitions-only"],
             ["/system/bin/sh", ble_script],
         ]
         self.assertEqual(spawned, expected_cmds)
@@ -336,6 +338,37 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
             am_calls,
             [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
         )
+
+    def test_wifi_motion_lab_log_samples_env_override(self):
+        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
+        _make_script(lab_script, 0o700)
+        self._populate_all_core_and_kiosk_running()
+
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 4321
+            return m
+
+        with mock.patch.dict(os.environ, {"DECK_WIFI_MOTION_LAB_LOG_SAMPLES": "1"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=True,
+            )
+
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", lab_script]])
 
     def test_refuses_untrusted_core_daemon_and_untrusted_lab_flag(self):
         # Make talk_ptt.py world-writable -> must be refused, not spawned
@@ -385,13 +418,572 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, "boot", "stage2-service.sh"), "r", encoding="utf-8") as fh:
             stage2 = fh.read()
 
-        # Single entry point: the boot hook launches deck_watchdog.sh, which
-        # launches deck_supervisor.py. The hook must never launch the
-        # supervisor directly (that was the dual-launch bug).
-        self.assertIn("setsid /bin/sh /root/deck/deck_watchdog.sh", boot_99)
-        self.assertNotIn("setsid /usr/bin/python3", boot_99)
-        self.assertNotIn("setsid python3", boot_99)
+        # Single entry point: boot/99-deck.sh launches deck_supervisor.py
+        # directly (not deck_watchdog.sh), and stage2-service.sh delegates
+        # supervisor ownership to boot/99-deck.sh.
+        self.assertIn("setsid /usr/bin/python3 -u /root/deck/deck_supervisor.py", boot_99)
+        self.assertNotIn("deck_watchdog.sh", boot_99)
         self.assertNotIn('_s2_launch_py "deck_supervisor"', stage2)
+
+
+class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+
+        self.core_paths = [
+            os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        for path in self.core_paths:
+            _make_script(path, 0o700, content="#!/usr/bin/env python3\n")
+
+    def _set_capacity(self, value):
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write(str(value))
+
+    def _populate_procs(self, exclude_rels=(), include_kiosk=True):
+        # Clear existing fake /proc entries first
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        procs = {}
+        pid_by_rel = {}
+        for idx, rel in enumerate(deck_supervisor.CORE_DAEMON_REL, start=100):
+            if rel in exclude_rels:
+                continue
+            path = os.path.join(self.deck, rel)
+            procs[str(idx)] = ["/usr/bin/python3", "-u", path]
+            pid_by_rel[rel] = idx
+        if include_kiosk:
+            procs["500"] = [deck_supervisor.KIOSK_PKG]
+        _make_fake_proc(self.proc_root, procs)
+        return pid_by_rel
+
+    def _run_once(
+        self,
+        refusal_state,
+        shed_state,
+        cap_path=None,
+        log_path=None,
+        enable_wifi_motion_lab=False,
+    ):
+        deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            log_path=self.log_path if log_path is None else log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+            refusal_state=refusal_state,
+            run_periodic=False,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=enable_wifi_motion_lab,
+            battery_capacity_path=self.cap_path if cap_path is None else cap_path,
+            shed_state=shed_state,
+        )
+
+    def test_boot_hook_removes_power_governor_and_sentinel_core(self):
+        boot_99_path = os.path.join(REPO_ROOT, "boot", "99-deck.sh")
+        with open(boot_99_path, "r", encoding="utf-8") as fh:
+            boot_99 = fh.read()
+        self.assertNotIn("/data/adb/sentinel-core/power-governor.sh", boot_99)
+        self.assertNotIn("/data/adb/sentinel-core/power-governor.log", boot_99)
+        self.assertNotIn("power-governor.sh", boot_99)
+        self.assertNotIn("sentinel-core", boot_99)
+        self.assertFalse(
+            os.path.exists(os.path.join(REPO_ROOT, "boot", "power-governor.sh")),
+            "boot/power-governor.sh should be retired",
+        )
+
+    def test_read_battery_capacity_valid_and_invalid(self):
+        self._set_capacity("73\n")
+        cap, err = deck_supervisor.read_battery_capacity(self.cap_path)
+        self.assertEqual(cap, 73)
+        self.assertEqual(err, "")
+
+        self._set_capacity("  0 \n")
+        cap, err = deck_supervisor.read_battery_capacity(self.cap_path)
+        self.assertEqual(cap, 0)
+        self.assertEqual(err, "")
+
+        for bad in ("", "   \n", "abc", "-5", "105"):
+            self._set_capacity(bad)
+            cap, err = deck_supervisor.read_battery_capacity(self.cap_path)
+            self.assertIsNone(cap, "expected None for %r" % bad)
+            self.assertTrue(err)
+
+        missing = os.path.join(self.tmpdir.name, "does_not_exist")
+        cap, err = deck_supervisor.read_battery_capacity(missing)
+        self.assertIsNone(cap)
+        self.assertIn("failed to read", err)
+
+    def test_drop_to_14_stops_kiosk_and_suppresses_relaunch(self):
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("14\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "223"],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            ],
+        )
+        self.assertEqual(
+            timeouts,
+            [deck_supervisor.ANDROID_CMD_TIMEOUT, deck_supervisor.ANDROID_CMD_TIMEOUT],
+        )
+        self.assertTrue(all(isinstance(t, (int, float)) and t > 0 for t in timeouts))
+        self.assertEqual(m_popen.call_count, 0)
+
+        # Kiosk is now stopped in /proc; subsequent cycles at 14% must NOT relaunch kiosk
+        # and must NOT re-issue keyevent/force-stop.
+        self._populate_procs(include_kiosk=False)
+        calls.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            for _ in range(3):
+                self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(calls, [])
+        self.assertEqual(m_popen.call_count, 0)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("battery cap=14% shed_ui", log_text)
+
+    def test_drop_to_7_sigterms_shed_daemons_and_keeps_core_running(self):
+        pid_by_rel = self._populate_procs(include_kiosk=True)
+        self._set_capacity("7\n")
+        refusal_state = {}
+        shed_state = {}
+        killed = []
+        calls = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            return 0
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertTrue(shed_state["shed_daemons"])
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        expected_killed = [
+            (pid_by_rel[rel], signal.SIGTERM) for rel in core_shed_rels
+        ]
+        self.assertEqual(killed, expected_killed)
+        # Never invokes deck_cycle.py
+        for cmd in calls:
+            self.assertNotIn("deck_cycle.py", " ".join(cmd))
+        self.assertEqual(m_popen.call_count, 0)
+
+        # Subsequent cycle: shed daemons and kiosk are gone, plus deck_server.py died.
+        # Supervisor must relaunch deck_server.py but keep shed daemons & kiosk stopped.
+        self._populate_procs(
+            exclude_rels=tuple(deck_supervisor.SHED_DAEMON_REL) + ("deck_server.py",),
+            include_kiosk=False,
+        )
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9001
+            return m
+
+        calls.clear()
+        killed.clear()
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(killed, [])
+
+    def test_hysteresis_holds_at_21_and_restores_at_22(self):
+        # Start already shed with kiosk and 4 shed daemons stopped
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        refusal_state = {}
+        shed_state = {"shed_ui": True, "shed_daemons": True}
+
+        # Capacity rises to 21%: must maintain shed state (no relaunches)
+        self._set_capacity("21\n")
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+
+        # Capacity reaches 22%: clears shed state and restores kiosk + 4 shed daemons
+        self._set_capacity("22\n")
+        spawned = []
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 8000 + len(spawned)
+            return m
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertFalse(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_daemons"])
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        expected_spawned = [
+            ["/usr/bin/python3", "-u", os.path.join(self.deck, rel)]
+            for rel in core_shed_rels
+        ]
+        self.assertEqual(spawned, expected_spawned)
+        self.assertEqual(
+            calls,
+            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
+        )
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            self.assertIn("battery cap=22% restore", fh.read())
+
+    def test_reboot_clears_transient_shed_state_and_matches_live_capacity(self):
+        # Simulate post-reboot supervisor startup (fresh in-memory shed_state) with
+        # battery at 18% (above 15% shed threshold, below 22% restore threshold).
+        # Because no stale flag persists on disk, all daemons and kiosk must launch normally.
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        self._set_capacity("18\n")
+        fresh_shed_state = {}
+        spawned = []
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7000 + len(spawned)
+            return m
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            return 0
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once({}, fresh_shed_state)
+
+        self.assertFalse(fresh_shed_state["shed_ui"])
+        self.assertFalse(fresh_shed_state["shed_daemons"])
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        self.assertEqual(len(spawned), len(core_shed_rels))
+        self.assertEqual(
+            calls,
+            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
+        )
+
+    def test_missing_or_malformed_capacity_logs_once_and_does_not_shed(self):
+        self._populate_procs(include_kiosk=True)
+        missing_cap = os.path.join(self.tmpdir.name, "missing_capacity")
+        refusal_state = {}
+        shed_state = {}
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call, \
+             mock.patch.object(deck_supervisor.os, "kill") as m_kill:
+            for _ in range(4):
+                self._run_once(refusal_state, shed_state, cap_path=missing_cap)
+
+        self.assertFalse(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+        self.assertEqual(m_kill.call_count, 0)
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        bat_refusals = [ln for ln in lines if "REFUSED" in ln and missing_cap in ln]
+        self.assertEqual(len(bat_refusals), 1, "missing capacity must log refusal once")
+
+        # Malformed capacity also logs once and does not shed
+        self._set_capacity("not-a-number\n")
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call, \
+             mock.patch.object(deck_supervisor.os, "kill") as m_kill:
+            for _ in range(4):
+                self._run_once(refusal_state, shed_state, cap_path=self.cap_path)
+
+        self.assertFalse(shed_state["shed_ui"])
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+        self.assertEqual(m_kill.call_count, 0)
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        bad_refusals = [ln for ln in lines if "REFUSED" in ln and "non-numeric" in ln]
+        self.assertEqual(len(bad_refusals), 1, "malformed capacity must log refusal once")
+
+    def test_shed_events_respect_log_rotation_and_kmsg_fallback(self):
+        # 1. Rotation: pre-fill deck.log above LOG_MAX_BYTES, trigger shed event -> rotates
+        with open(self.log_path, "w", encoding="utf-8") as fh:
+            fh.write("X" * 200 + "\n")
+        os.chmod(self.log_path, 0o600)
+
+        self._populate_procs(include_kiosk=True)
+        self._set_capacity("14\n")
+        with mock.patch.object(deck_supervisor, "LOG_MAX_BYTES", 64), \
+             mock.patch.object(deck_supervisor, "LOG_MAX_BACKUPS", 2), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, {})
+
+        self.assertTrue(os.path.isfile(self.log_path + ".1"))
+        self.assertFalse(os.path.exists(self.log_path + ".3"))
+        combined = ""
+        for p in (self.log_path, self.log_path + ".1", self.log_path + ".2"):
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as fh:
+                    combined += fh.read()
+        self.assertIn("battery cap=14% shed_ui", combined)
+
+        # 2. kmsg fallback when deck.log is a symlink
+        real_target = os.path.join(self.tmpdir.name, "decoy.log")
+        with open(real_target, "w", encoding="utf-8") as fh:
+            fh.write("")
+        sym_log = os.path.join(self.log_dir, "sym_deck.log")
+        os.symlink(real_target, sym_log)
+
+        self._set_capacity("14\n")
+        with mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, {}, log_path=sym_log)
+
+        with open(self.kmsg_path, "r", encoding="utf-8") as fh:
+            kmsg_text = fh.read()
+        self.assertIn("[ghost-deck] [SUP] battery cap=14% shed_ui", kmsg_text)
+
+    def test_drop_to_7_sheds_wifi_motion_lab_and_restores_at_22(self):
+        self.assertIn("lab/wifi_motion_lab.py", deck_supervisor.SHED_DAEMON_REL)
+        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
+        _make_script(lab_script, 0o700, content="#!/usr/bin/env python3\n")
+
+        # Populate all core daemons + running wifi_motion_lab.py (launched with --transitions-only)
+        pid_by_rel = self._populate_procs(include_kiosk=True)
+        lab_pid = 250
+        _make_fake_proc(
+            self.proc_root,
+            {str(lab_pid): ["/usr/bin/python3", "-u", lab_script, "--transitions-only"]},
+        )
+
+        self._set_capacity("7\n")
+        refusal_state = {}
+        shed_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertIn((lab_pid, signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # After shed daemons (including wifi_motion_lab.py) exit, supervisor must NOT
+        # relaunch wifi_motion_lab.py at 7% or 21% even though opted in.
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        for cap_val in ("7\n", "21\n"):
+            self._set_capacity(cap_val)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertEqual(m_call.call_count, 0)
+
+        # At 22%, supervisor restores core shed daemons and relaunches wifi_motion_lab.py
+        # with --transitions-only.
+        self._set_capacity("22\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 8100 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
+
+    def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
+        default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT
+        self.assertGreater(default, 0)
+        self.assertEqual(deck_supervisor._parse_positive_timeout("4.5", default), 4.5)
+        self.assertEqual(deck_supervisor._parse_positive_timeout(" 12 ", default), 12.0)
+        for bad in (None, "", "   ", "abc", "nan", "inf", "-inf", "0", "-1", "-0.25"):
+            self.assertEqual(
+                deck_supervisor._parse_positive_timeout(bad, default),
+                default,
+                "expected default fallback for %r" % (bad,),
+            )
+
+    def test_shed_ui_timeout_still_force_stops_kiosk_and_supervises_core_daemons(self):
+        self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=True)
+        self._set_capacity("14\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+        spawned = []
+
+        def fake_call(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            if cmd == ["/system/bin/input", "keyevent", "223"]:
+                raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+            return 0
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9101
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_ui"])
+        self.assertEqual(
+            calls,
+            [
+                ["/system/bin/input", "keyevent", "223"],
+                ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+            ],
+        )
+        self.assertEqual(
+            timeouts,
+            [deck_supervisor.ANDROID_CMD_TIMEOUT, deck_supervisor.ANDROID_CMD_TIMEOUT],
+        )
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("battery shed_ui command failed (/system/bin/input keyevent 223)", log_text)
+        self.assertIn("timed out", log_text)
+
+    def test_kiosk_am_start_timeout_records_deduped_refusal_and_keeps_supervising(self):
+        self._populate_procs(exclude_rels=("deck_server.py",), include_kiosk=False)
+        self._set_capacity("80\n")
+        refusal_state = {}
+        shed_state = {}
+        calls = []
+        timeouts = []
+        spawned = []
+
+        def fake_call_timeout(cmd, **kwargs):
+            calls.append(cmd)
+            timeouts.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9201
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_timeout):
+            self._run_once(refusal_state, shed_state)
+            # Subsequent cycles with deck_server running still time out on am start
+            self._populate_procs(include_kiosk=False)
+            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state)
+
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "deck_server.py")]],
+        )
+        self.assertEqual(
+            calls,
+            [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]] * 3,
+        )
+        self.assertEqual(timeouts, [deck_supervisor.ANDROID_CMD_TIMEOUT] * 3)
+        self.assertIn("kiosk", refusal_state)
+        self.assertIn("timed out", refusal_state["kiosk"])
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if ln.strip()]
+        kiosk_refusals = [ln for ln in lines if "REFUSED /system/bin/am: kiosk launch failed:" in ln]
+        self.assertEqual(
+            len(kiosk_refusals),
+            1,
+            "kiosk timeout refusal must be deduplicated across cycles, got: %r" % lines,
+        )
+
+        # Once am start succeeds, the kiosk refusal state clears
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
+            self._run_once(refusal_state, shed_state)
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 1)
+        self.assertNotIn("kiosk", refusal_state)
 
 
 if __name__ == "__main__":
