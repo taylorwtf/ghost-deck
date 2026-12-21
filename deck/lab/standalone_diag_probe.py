@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -99,9 +101,11 @@ UNVERIFIED_HARDWARE_ASSUMPTIONS: Tuple[str, ...] = (
 # Android NDK rebuild command for the patched loopback-only adb_bridge binary
 # (see deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/Makefile).
 ADB_BRIDGE_NDK_REBUILD_CMD = (
-    "make -C deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge "
+    "ANDROID_NDK_HOME=<android-ndk> make -C "
+    "deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge "
+    "(or make -C deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge "
     "CC=<android-ndk>/toolchains/llvm/prebuilt/linux-x86_64/bin/"
-    "aarch64-linux-android21-clang"
+    "aarch64-linux-android21-clang)"
 )
 
 # Graduation criteria required before modifying production lte_watch.py / rf_collector.py.
@@ -131,7 +135,17 @@ DEFAULT_BRIDGE_SRC = os.path.join(
     "adb_bridge",
     "adb_bridge",
 )
+DEFAULT_BRIDGE_DIR = os.path.dirname(DEFAULT_BRIDGE_SRC)
+DEFAULT_BRIDGE_SOURCE_C = os.path.join(DEFAULT_BRIDGE_DIR, "adb_bridge.c")
+DEFAULT_BRIDGE_MANIFEST = os.path.join(DEFAULT_BRIDGE_DIR, "adb_bridge.manifest.json")
+ADB_BRIDGE_SOURCE_SHA256_PREFIX = b"ADB_BRIDGE_SOURCE_SHA256="
+_EMBEDDED_SOURCE_SHA256_RE = re.compile(rb"ADB_BRIDGE_SOURCE_SHA256=([0-9a-f]{64})\x00")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_QCSUPER_SCRIPT = os.path.join(_DECK_DIR, "lte", "qcsuper", "qcsuper.py")
+
+
+class BridgeFreshnessError(RuntimeError):
+    """Raised when vendored/staged adb_bridge fails source or manifest parity checks."""
 
 
 @dataclasses.dataclass
@@ -154,6 +168,7 @@ class ProbeConfig:
     efs_commands: Tuple[str, ...] = ("device_info", "ls /")
     bridge_cmd_prefix: Tuple[str, ...] = ()
     enable_iptables_guard: bool = True
+    verify_bridge_freshness: bool = True
     proc_root: str = "/proc"
     python_executable: str = sys.executable
     quiet: bool = False
@@ -203,11 +218,15 @@ def _base_report(
             "tcp_port": config.tcp_port,
             "inaddr_any_warning": (
                 "adb_bridge.c:L763 is patched to INADDR_LOOPBACK on port 43555; "
-                "rebuild the vendored ARM64 binary with the Android NDK before "
-                "production graduation."
+                "vendored ARM64 binary freshness is verified against "
+                "adb_bridge.manifest.json before launch."
             ),
             "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
             "iptables_guard_active": False,
+        },
+        "bridge_freshness": {
+            "verified": False,
+            "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
         },
         "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         "graduation_criteria": GRADUATION_CRITERIA,
@@ -340,8 +359,144 @@ def _ensure_trusted_staging_dir(dst_dir: str) -> None:
                 )
 
 
-def _verify_staged_binary(staged_path: str) -> None:
-    """Verify via ``os.lstat`` that ``staged_path`` is an owner-only ``0700`` regular file."""
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def extract_embedded_source_sha256(binary_path: str) -> Optional[str]:
+    """Extract the embedded ``ADB_BRIDGE_SOURCE_SHA256=<hex>`` digest from *binary_path*."""
+    with open(binary_path, "rb") as fh:
+        data = fh.read()
+    match = _EMBEDDED_SOURCE_SHA256_RE.search(data)
+    if match is None:
+        return None
+    return match.group(1).decode("ascii")
+
+
+def _resolve_bridge_sidecar_paths(bridge_src: str) -> Tuple[str, str]:
+    bridge_dir = os.path.dirname(os.path.abspath(bridge_src))
+    return (
+        os.path.join(bridge_dir, "adb_bridge.manifest.json"),
+        os.path.join(bridge_dir, "adb_bridge.c"),
+    )
+
+
+def verify_adb_bridge_freshness(
+    binary_path: str,
+    manifest_path: Optional[str] = None,
+    source_path: Optional[str] = None,
+) -> Dict[str, object]:
+    """Verify *binary_path* matches its sidecar manifest, embedded digest, and ``adb_bridge.c``.
+
+    Fails closed with :class:`BridgeFreshnessError` containing ``ADB_BRIDGE_NDK_REBUILD_CMD``
+    on any missing file, malformed manifest, or SHA-256 mismatch.
+    """
+    default_manifest, default_source = _resolve_bridge_sidecar_paths(binary_path)
+    manifest_file = manifest_path or default_manifest
+    source_file = source_path or default_source
+
+    if not os.path.isfile(manifest_file):
+        raise BridgeFreshnessError(
+            f"adb_bridge manifest missing at {manifest_file}. "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+    try:
+        with open(manifest_file, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BridgeFreshnessError(
+            f"adb_bridge manifest unreadable or invalid JSON ({manifest_file}: {exc}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        ) from exc
+
+    if not isinstance(manifest, dict):
+        raise BridgeFreshnessError(
+            f"adb_bridge manifest must be a JSON object ({manifest_file}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+
+    expected_source_sha = manifest.get("source_sha256")
+    expected_binary_sha = manifest.get("binary_sha256")
+    if not isinstance(expected_source_sha, str) or not _SHA256_HEX_RE.match(expected_source_sha):
+        raise BridgeFreshnessError(
+            f"adb_bridge manifest missing valid source_sha256 ({manifest_file}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+    if not isinstance(expected_binary_sha, str) or not _SHA256_HEX_RE.match(expected_binary_sha):
+        raise BridgeFreshnessError(
+            f"adb_bridge manifest missing valid binary_sha256 ({manifest_file}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+
+    if not os.path.isfile(binary_path):
+        raise BridgeFreshnessError(
+            f"adb_bridge binary missing at {binary_path}. "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+    actual_binary_sha = _sha256_file(binary_path)
+    if actual_binary_sha != expected_binary_sha:
+        raise BridgeFreshnessError(
+            f"adb_bridge binary digest mismatch for {binary_path} "
+            f"(actual={actual_binary_sha}, manifest={expected_binary_sha}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+
+    embedded_source_sha = extract_embedded_source_sha256(binary_path)
+    if embedded_source_sha is None:
+        raise BridgeFreshnessError(
+            f"adb_bridge binary missing embedded ADB_BRIDGE_SOURCE_SHA256 marker "
+            f"({binary_path}). Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+    if embedded_source_sha != expected_source_sha:
+        raise BridgeFreshnessError(
+            f"adb_bridge embedded source digest mismatch for {binary_path} "
+            f"(embedded={embedded_source_sha}, manifest={expected_source_sha}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+
+    if not os.path.isfile(source_file):
+        raise BridgeFreshnessError(
+            f"adb_bridge.c source missing at {source_file}. "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+    actual_source_sha = _sha256_file(source_file)
+    if actual_source_sha != expected_source_sha:
+        raise BridgeFreshnessError(
+            f"adb_bridge binary is stale: {source_file} digest "
+            f"(actual={actual_source_sha}) does not match manifest/binary "
+            f"(expected={expected_source_sha}). "
+            f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+        )
+
+    return {
+        "verified": True,
+        "source_sha256": actual_source_sha,
+        "binary_sha256": actual_binary_sha,
+        "manifest_path": manifest_file,
+        "source_path": source_file,
+        "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
+    }
+
+
+def _verify_staged_binary(
+    staged_path: str,
+    *,
+    verify_freshness: bool = True,
+    manifest_path: Optional[str] = None,
+    source_path: Optional[str] = None,
+) -> Optional[Dict[str, object]]:
+    """Verify via ``os.lstat`` that ``staged_path`` is an owner-only ``0700`` regular file.
+
+    When ``verify_freshness`` is ``True`` (the default), also verifies that the staged
+    binary matches the sidecar manifest, embedded source digest, and ``adb_bridge.c``.
+    """
     st = os.lstat(staged_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(
@@ -359,14 +514,29 @@ def _verify_staged_binary(staged_path: str) -> None:
             f"Staged adb_bridge mode mismatch (mode={oct(mode)}, expected=0o700): "
             f"{staged_path}"
         )
+    if verify_freshness:
+        return verify_adb_bridge_freshness(
+            staged_path,
+            manifest_path=manifest_path or DEFAULT_BRIDGE_MANIFEST,
+            source_path=source_path or DEFAULT_BRIDGE_SOURCE_C,
+        )
+    return None
 
 
-def stage_adb_bridge(src_path: str, dst_path: str) -> str:
+def stage_adb_bridge(
+    src_path: str,
+    dst_path: str,
+    *,
+    verify_freshness: bool = True,
+    manifest_path: Optional[str] = None,
+    source_path: Optional[str] = None,
+) -> str:
     """Copy the vendored ARM64 ``adb_bridge`` binary to ``dst_path`` with mode ``0700``.
 
     Verifies directory trust across every parent component, refuses symlink destinations,
-    sets ``0700`` on the open temp file descriptor via ``os.fchmod``, and atomically
-    replaces ``dst_path``.
+    verifies source/manifest freshness (unless explicitly disabled for test stubs), sets
+    ``0700`` on the open temp file descriptor via ``os.fchmod``, and atomically replaces
+    ``dst_path``.
     """
     if not os.path.isfile(src_path) or os.path.getsize(src_path) == 0:
         raise FileNotFoundError(f"Vendored adb_bridge binary missing or empty: {src_path}")
@@ -375,6 +545,14 @@ def stage_adb_bridge(src_path: str, dst_path: str) -> str:
 
     dst_dir = os.path.dirname(os.path.abspath(dst_path))
     _ensure_trusted_staging_dir(dst_dir)
+
+    if verify_freshness:
+        default_manifest, default_source = _resolve_bridge_sidecar_paths(src_path)
+        verify_adb_bridge_freshness(
+            src_path,
+            manifest_path=manifest_path or default_manifest,
+            source_path=source_path or default_source,
+        )
 
     fd, tmp_path = tempfile.mkstemp(prefix=".adb_bridge_lab_", dir=dst_dir)
     try:
@@ -679,15 +857,34 @@ class _IptablesLoopbackGuard:
     this guard drops non-loopback ingress to that port for the lifetime of the probe.
     """
 
+    _CANDIDATE_BINARIES: Tuple[str, ...] = ("iptables", "iptables-legacy")
+    _MAX_REMOVE_ATTEMPTS: int = 16
+
     def __init__(self, port: int, enabled: bool = True) -> None:
         self.port = port
         self.enabled = enabled
         self.active = False
         self.last_error: Optional[str] = None
+        self._binary: Optional[str] = None
 
-    def _rule_args(self, action: str) -> List[str]:
+    def _resolve_candidates(self) -> List[str]:
+        candidates: List[str] = []
+        seen_realpaths: Set[str] = set()
+        for name in self._CANDIDATE_BINARIES:
+            resolved = shutil.which(name)
+            if not resolved:
+                continue
+            real = os.path.realpath(resolved)
+            if real in seen_realpaths:
+                continue
+            seen_realpaths.add(real)
+            candidates.append(resolved)
+        return candidates
+
+    def _rule_args(self, action: str, binary: Optional[str] = None) -> List[str]:
+        exe = binary or self._binary or "iptables"
         return [
-            "iptables",
+            exe,
             action,
             "INPUT",
             "!",
@@ -701,56 +898,108 @@ class _IptablesLoopbackGuard:
             "DROP",
         ]
 
+    @staticmethod
+    def _format_cmd_error(binary: str, res: subprocess.CompletedProcess) -> str:
+        stderr_text = (res.stderr or b"").decode("utf-8", "replace").strip()
+        if stderr_text:
+            return f"{binary} exited with code {res.returncode}: {stderr_text[:256]}"
+        return f"{binary} exited with code {res.returncode}"
+
     def install(self) -> bool:
         self.active = False
         self.last_error = None
+        self._binary = None
         if not self.enabled:
             return False
-        if shutil.which("iptables") is None:
-            self.last_error = "iptables binary not found in PATH"
+
+        candidates = self._resolve_candidates()
+        if not candidates:
+            self.last_error = "iptables / iptables-legacy binary not found in PATH"
             return False
-        try:
-            res = subprocess.run(
-                self._rule_args("-I"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=5,
-                check=False,
-            )
-            if res.returncode == 0:
+
+        errors: List[str] = []
+        for candidate in candidates:
+            try:
+                check_res = subprocess.run(
+                    self._rule_args("-C", binary=candidate),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                errors.append(f"{candidate} timed out after {exc.timeout}s")
+                continue
+            except OSError as exc:
+                errors.append(f"{candidate} execution failed: {exc}")
+                continue
+
+            if check_res.returncode == 0:
+                self._binary = candidate
                 self.active = True
-            else:
-                stderr_text = (res.stderr or b"").decode("utf-8", "replace").strip()
-                if stderr_text:
-                    self.last_error = (
-                        f"iptables exited with code {res.returncode}: {stderr_text[:256]}"
-                    )
-                else:
-                    self.last_error = f"iptables exited with code {res.returncode}"
-                self.active = False
-        except subprocess.TimeoutExpired as exc:
-            self.active = False
-            self.last_error = f"iptables timed out after {exc.timeout}s"
-        except OSError as exc:
-            self.active = False
-            self.last_error = f"iptables execution failed: {exc}"
-        return self.active
+                return True
+
+            if check_res.returncode != 1:
+                errors.append(self._format_cmd_error(candidate, check_res))
+                continue
+
+            try:
+                ins_res = subprocess.run(
+                    self._rule_args("-I", binary=candidate),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                errors.append(f"{candidate} timed out after {exc.timeout}s")
+                continue
+            except OSError as exc:
+                errors.append(f"{candidate} execution failed: {exc}")
+                continue
+
+            if ins_res.returncode == 0:
+                self._binary = candidate
+                self.active = True
+                return True
+
+            errors.append(self._format_cmd_error(candidate, ins_res))
+
+        self.last_error = (
+            "; ".join(errors) if errors else "iptables guard installation failed"
+        )
+        return False
 
     def remove(self) -> None:
         if not self.active:
             return
+        binary = self._binary
         try:
-            subprocess.run(
-                self._rule_args("-D"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
+            if binary:
+                for _ in range(self._MAX_REMOVE_ATTEMPTS):
+                    check_res = subprocess.run(
+                        self._rule_args("-C", binary=binary),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                    if check_res.returncode != 0:
+                        break
+                    del_res = subprocess.run(
+                        self._rule_args("-D", binary=binary),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                    )
+                    if del_res.returncode != 0:
+                        break
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
             self.active = False
+            self._binary = None
 
 
 class StandaloneDiagProbe:
@@ -1095,11 +1344,49 @@ class StandaloneDiagProbe:
                 write_report(report, self.config.report_path)
                 return 1, report
 
-            # 5. Stage vendored ARM64 adb_bridge binary in a verified 0700 directory.
-            staged_bin = stage_adb_bridge(self.config.bridge_src, self.config.bridge_dst)
+            # 5. Stage vendored ARM64 adb_bridge binary in a verified 0700 directory
+            #    and verify source/manifest freshness immediately before launch.
+            bridge_freshness: Dict[str, object]
+            try:
+                if self.config.verify_bridge_freshness:
+                    staged_bin = stage_adb_bridge(
+                        self.config.bridge_src, self.config.bridge_dst
+                    )
+                    manifest_path, source_path = _resolve_bridge_sidecar_paths(
+                        self.config.bridge_src
+                    )
+                    freshness_info = _verify_staged_binary(
+                        staged_bin,
+                        manifest_path=manifest_path,
+                        source_path=source_path,
+                    )
+                    bridge_freshness = freshness_info or {
+                        "verified": True,
+                        "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
+                    }
+                else:
+                    staged_bin = stage_adb_bridge(
+                        self.config.bridge_src,
+                        self.config.bridge_dst,
+                        verify_freshness=False,
+                    )
+                    _verify_staged_binary(staged_bin, verify_freshness=False)
+                    bridge_freshness = {
+                        "verified": False,
+                        "skipped": True,
+                        "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
+                    }
+            except BridgeFreshnessError as exc:
+                report = _base_report("FAIL", "STALE_ADB_BRIDGE", self.config)
+                report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["bridge_freshness"] = {
+                    "verified": False,
+                    "error": str(exc),
+                    "ndk_rebuild_cmd": ADB_BRIDGE_NDK_REBUILD_CMD,
+                }
+                write_report(report, self.config.report_path)
+                return 1, report
 
-            # 6. Re-verify staged binary trust immediately before launching adb_bridge.
-            _verify_staged_binary(staged_bin)
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
             bridge_proc = subprocess.Popen(
                 bridge_cmd,
@@ -1115,6 +1402,7 @@ class StandaloneDiagProbe:
                 reason = "TERMINATED" if self._stop_event.is_set() else "BRIDGE_NOT_READY"
                 report = _base_report(status, reason, self.config)
                 report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["bridge_freshness"] = bridge_freshness
                 write_report(report, self.config.report_path)
                 return (0 if status == "STOPPED" else 1), report
 
@@ -1124,6 +1412,7 @@ class StandaloneDiagProbe:
                 report = _base_report("STOPPED", "TERMINATED", self.config)
                 report["dms_info"] = dms_info
                 report["exposure_guard"]["iptables_guard_active"] = guard_active
+                report["bridge_freshness"] = bridge_freshness
                 write_report(report, self.config.report_path)
                 return 0, report
 
@@ -1176,6 +1465,7 @@ class StandaloneDiagProbe:
                 report["capture_error"] = self._last_capture_error
                 report["capture_exit_code"] = self._last_capture_exit_code
             report["exposure_guard"]["iptables_guard_active"] = guard_active
+            report["bridge_freshness"] = bridge_freshness
             ring_files = (
                 [
                     name
@@ -1254,6 +1544,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip best-effort iptables loopback guard on port 43555.",
     )
     parser.add_argument(
+        "--skip-bridge-freshness-check",
+        action="store_true",
+        help=(
+            "Skip adb_bridge manifest/source freshness verification "
+            "(test-only override for custom --bridge-src stubs)."
+        ),
+    )
+    parser.add_argument(
         "--quiet",
         action="store_true",
         help="Redirect QCSuper capture logs to DEVNULL instead of per-window log files.",
@@ -1294,6 +1592,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         efs_commands=efs_commands,
         bridge_cmd_prefix=prefix,
         enable_iptables_guard=not args.no_iptables_guard,
+        verify_bridge_freshness=not args.skip_bridge_freshness_check,
         quiet=args.quiet,
         log_dir=args.log_dir,
     )
