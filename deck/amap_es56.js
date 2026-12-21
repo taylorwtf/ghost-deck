@@ -682,8 +682,11 @@ class MapCore {
     this.paintChips();
   }
   /* ---------- voice surface (hermes bridge, via the panel-local status relay) ---------- */
-  voiceInit() {
-    this.voiceUrl = localStorage.getItem("amap_voice") || "http://172.20.10.5:8321";
+  voiceInit(voiceUrl) {
+    const rawVoiceUrl = voiceUrl !== undefined && voiceUrl !== null
+      ? voiceUrl
+      : (typeof localStorage !== "undefined" && localStorage.getItem ? localStorage.getItem("amap_voice") : null);
+    this.voiceUrl = this._safeVoiceUrl(rawVoiceUrl) || "http://172.20.10.5:8321";
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -692,6 +695,7 @@ class MapCore {
       this._voiceTimer = null;
     }
     this._voicePolling = false;
+    this._voiceHolding = false;
     this._voiceFails = 0;
     const b = this.el("#bHermes");
     if (!b) return;
@@ -707,14 +711,21 @@ class MapCore {
       hico.textContent = "\u25C7";
     }
     b.onclick = () => {
+      if (this._voiceHolding) return;
+      this._voiceHolding = true;
       this._voiceFails = 0;
       const done = () => {
+        this._voiceHolding = false;
         this._voiceFails = 0;
         this.voicePoll();
       };
       fetch(
         this.voiceUrl + "/hold",
-        { method: "POST", body: JSON.stringify({ on: this._vState !== "listening" }) }
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ on: this._vState !== "listening" })
+        }
       ).then(done, done);
     };
     if (!this._voiceVisBound && typeof document !== "undefined" && document.addEventListener) {
@@ -796,6 +807,13 @@ class MapCore {
       this._vReply = reply;
       this.toast("HERMES: " + reply);
     }
+  }
+  _safeVoiceUrl(u) {
+    if (typeof u !== "string" || /[\x00-\x1f\x7f]/.test(u)) return null;
+    const s = u.trim();
+    if (!s) return null;
+    if (!/^https?:\/\/[^/\s]/i.test(s)) return null;
+    return s.replace(/\/+$/, "");
   }
   clock() {
     const d = /* @__PURE__ */ new Date();
@@ -2896,9 +2914,15 @@ class ApartmentMapCard extends HTMLElement {
     this.style.height = "100%";
     this.style.minHeight = "620px";
     this.urlPath = this._config.dashboard || history.state && history.state.view || "lovelace";
+    const prevVoiceUrl = this._voiceConfigUrl;
+    const nextVoiceUrl = this._config.voice_url;
+    this._voiceConfigUrl = nextVoiceUrl;
     if (!this.core) {
       this.core = new MapCore(this, { kiosk: !!this._config.kiosk });
       this.core.setBridge(new HassBridge(this.core, this));
+      this.core.voiceInit(nextVoiceUrl);
+    } else if (nextVoiceUrl !== prevVoiceUrl) {
+      this.core.voiceInit(nextVoiceUrl);
     }
     if (this._config.layout && !this.core._layoutWritten) this.core.L = this._config.layout;
     if (this._hass) this._push();

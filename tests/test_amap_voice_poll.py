@@ -12,7 +12,7 @@ class TestAmapVoicePolling(unittest.TestCase):
     def test_chrome56_compatibility_no_finally_or_abort_controller(self):
         with open(AMAP_JS, "r", encoding="utf-8") as f:
             src = f.read()
-        start = src.index("voiceInit() {")
+        start = src.index("voiceInit(")
         end = src.index("clock() {", start)
         voice_block = src[start:end]
         self.assertNotIn(".finally(", voice_block)
@@ -394,6 +394,382 @@ function makeHarness(opts) {
             proc.returncode,
             0,
             f"Voice polling Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_lovelace_voice_init_url_validation_and_hold_hardening(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const mapStart = src.indexOf("class MapCore {");
+const mapEnd = src.indexOf("class RestBridge {");
+assert(mapStart > 0 && mapEnd > mapStart, "Could not locate MapCore class");
+const cardStart = src.indexOf("class ApartmentMapCard extends HTMLElement {");
+const cardEnd = src.indexOf('const TAG = "apartment-map-card";');
+assert(cardStart > 0 && cardEnd > cardStart, "Could not locate ApartmentMapCard class");
+
+const mapCoreCode = src.slice(mapStart, mapEnd) + "\nmodule.exports = MapCore;";
+const cardCode = src.slice(cardStart, cardEnd) + "\nmodule.exports = ApartmentMapCard;";
+
+const DEFAULT_VOICE_URL = "http://172.20.10.5:8321";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeButton() {
+  const classes = new Set();
+  const hico = { textContent: "", appendChild: () => {} };
+  const htx = { textContent: "" };
+  return {
+    onclick: null,
+    classList: {
+      remove: (...args) => args.forEach((c) => classes.delete(c)),
+      add: (...args) => args.forEach((c) => classes.add(c)),
+      contains: (c) => classes.has(c),
+    },
+    querySelector: (sel) => {
+      if (sel === ".hico") return hico;
+      if (sel === ".htx") return htx;
+      return null;
+    },
+  };
+}
+
+function makeEnv(initialStore) {
+  const store = Object.assign({}, initialStore || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+  const listeners = {};
+  const doc = {
+    hidden: false,
+    createElement: (tag) => ({ tagName: tag.toUpperCase() }),
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+  let clearedTimers = 0;
+
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduledDelays.push(delay);
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    if (timers.has(id)) {
+      timers.delete(id);
+      clearedTimers += 1;
+    }
+  };
+
+  const fetchCalls = [];
+  let fetchHandler = () => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "idle", reply: "" }),
+  });
+  const fetchMock = (url, init) => {
+    fetchCalls.push({ url, init });
+    return fetchHandler(url, init);
+  };
+
+  const mapSandbox = {
+    localStorage,
+    document: doc,
+    fetch: fetchMock,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    safeImageUrl: () => null,
+    module: { exports: null },
+  };
+  vm.runInNewContext(mapCoreCode, mapSandbox);
+  const RealMapCore = mapSandbox.module.exports;
+
+  let voiceInitCalls = 0;
+  const createdCores = [];
+  function StubMapCore(host, opts) {
+    this.host = host;
+    this.opts = opts;
+    this._btn = makeButton();
+    this.el = (sel) => (sel === "#bHermes" ? this._btn : null);
+    this.toast = () => {};
+    this.setBridge = (b) => { this.ha = b; };
+    this.setStates = () => {};
+    createdCores.push(this);
+  }
+  StubMapCore.prototype = Object.create(RealMapCore.prototype);
+  StubMapCore.prototype.constructor = StubMapCore;
+  StubMapCore.prototype.voiceInit = function (voiceUrl) {
+    voiceInitCalls += 1;
+    return RealMapCore.prototype.voiceInit.call(this, voiceUrl);
+  };
+
+  class MockHTMLElement {
+    constructor() {
+      this.style = {};
+    }
+  }
+  class MockHassBridge {
+    constructor(core, card) {
+      this.core = core;
+      this.card = card;
+    }
+  }
+
+  const cardSandbox = {
+    HTMLElement: MockHTMLElement,
+    history: { state: null },
+    MapCore: StubMapCore,
+    HassBridge: MockHassBridge,
+    module: { exports: null },
+  };
+  vm.runInNewContext(cardCode, cardSandbox);
+  const ApartmentMapCard = cardSandbox.module.exports;
+
+  function fireNextTimer() {
+    const first = timers.entries().next();
+    assert(!first.done, "Expected a pending timer");
+    const [id, entry] = first.value;
+    timers.delete(id);
+    entry.fn();
+    return entry.delay;
+  }
+
+  return {
+    RealMapCore,
+    ApartmentMapCard,
+    store,
+    listeners,
+    timers,
+    scheduledDelays,
+    getClearedTimers: () => clearedTimers,
+    getVoiceInitCalls: () => voiceInitCalls,
+    createdCores,
+    fetchCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    fireNextTimer,
+  };
+}
+
+(async () => {
+  // 1. voiceUrl validation, trimming, trailing slash stripping, and fallback
+  const env = makeEnv({ amap_voice: "  http://127.0.0.1:8321///  " });
+  const core = Object.create(env.RealMapCore.prototype);
+  const btn = makeButton();
+  core.el = (sel) => (sel === "#bHermes" ? btn : null);
+  core.toast = () => {};
+
+  // Falls back to normalized localStorage.amap_voice when override is omitted
+  core.voiceInit();
+  assert.strictEqual(core.voiceUrl, "http://127.0.0.1:8321");
+
+  // Accepts valid https:// override with whitespace and trailing slashes
+  core.voiceInit("  https://voice.example.com:8443/hermes///  ");
+  assert.strictEqual(core.voiceUrl, "https://voice.example.com:8443/hermes");
+
+  // Rejects invalid overrides and falls back to default (not localStorage)
+  const invalidUrls = [
+    "javascript:alert(1)",
+    "  JaVaScRiPt:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "ftp://10.0.0.1:8321",
+    "//evil.example/voice",
+    "/relative/path",
+    "http://",
+    "https:///",
+    "http://127.0.0.1:8321\nX-Injected: 1",
+    "http://127.0.0.1:8321\x00",
+    "",
+    "   ",
+    123,
+  ];
+  for (const bad of invalidUrls) {
+    core.voiceInit(bad);
+    assert.strictEqual(
+      core.voiceUrl,
+      DEFAULT_VOICE_URL,
+      "Invalid voiceUrl override must fall back to default: " + JSON.stringify(bad)
+    );
+  }
+
+  // Rejects invalid localStorage.amap_voice values and falls back to default
+  for (const bad of ["javascript:alert(1)", "", "   ", "http://", "http://10.0.0.1\r\n"]) {
+    env.store.amap_voice = bad;
+    core.voiceInit();
+    assert.strictEqual(
+      core.voiceUrl,
+      DEFAULT_VOICE_URL,
+      "Invalid localStorage amap_voice must fall back to default: " + JSON.stringify(bad)
+    );
+  }
+
+  // 2. /hold Content-Type header and in-flight click deduplication (resolve + reject)
+  core.voiceInit("http://10.0.0.5:8321/");
+  assert.strictEqual(core.voiceUrl, "http://10.0.0.5:8321");
+  assert.strictEqual(core._voiceHolding, false);
+
+  let resolveHold = null;
+  const callsBeforeHold = env.fetchCalls.length;
+  env.setFetchHandler((url, init) => {
+    if (url.endsWith("/hold")) {
+      return new Promise((resolve) => {
+        resolveHold = () => resolve({ ok: true, status: 200 });
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ state: "listening", reply: "" }),
+    });
+  });
+
+  // First click starts POST /hold; duplicate clicks while in flight are ignored
+  btn.onclick();
+  assert.strictEqual(core._voiceHolding, true);
+  btn.onclick();
+  btn.onclick();
+  assert.strictEqual(
+    env.fetchCalls.length,
+    callsBeforeHold + 1,
+    "Duplicate clicks while /hold is in flight must be ignored"
+  );
+  const holdCall = env.fetchCalls[callsBeforeHold];
+  assert.strictEqual(holdCall.url, "http://10.0.0.5:8321/hold");
+  assert.strictEqual(holdCall.init.method, "POST");
+  assert.deepStrictEqual(Object.assign({}, holdCall.init.headers), { "Content-Type": "application/json" });
+  assert.deepStrictEqual(JSON.parse(holdCall.init.body), { on: true });
+
+  // Resolve /hold -> clears _voiceHolding and polls /status
+  resolveHold();
+  await flushMicrotasks();
+  assert.strictEqual(core._voiceHolding, false, "_voiceHolding must clear after /hold resolves");
+  assert.strictEqual(env.fetchCalls.length, callsBeforeHold + 2);
+  assert.strictEqual(env.fetchCalls[callsBeforeHold + 1].url, "http://10.0.0.5:8321/status");
+
+  // Rejected /hold must also clear _voiceHolding so subsequent clicks are not stuck
+  let rejectHold = null;
+  const callsBeforeReject = env.fetchCalls.length;
+  env.setFetchHandler((url) => {
+    if (url.endsWith("/hold")) {
+      return new Promise((_, reject) => {
+        rejectHold = () => reject(new Error("network down"));
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ state: "idle", reply: "" }),
+    });
+  });
+
+  btn.onclick();
+  assert.strictEqual(core._voiceHolding, true);
+  btn.onclick();
+  assert.strictEqual(env.fetchCalls.length, callsBeforeReject + 1);
+  rejectHold();
+  await flushMicrotasks();
+  assert.strictEqual(core._voiceHolding, false, "_voiceHolding must clear after /hold rejects");
+  assert.strictEqual(env.fetchCalls.length, callsBeforeReject + 2);
+
+  // Subsequent click after rejection must work again
+  env.setFetchHandler((url) => {
+    if (url.endsWith("/hold")) return Promise.resolve({ ok: true, status: 200 });
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ state: "idle", reply: "" }),
+    });
+  });
+  const callsBeforeRetry = env.fetchCalls.length;
+  btn.onclick();
+  await flushMicrotasks();
+  assert.strictEqual(core._voiceHolding, false);
+  assert.strictEqual(env.fetchCalls.length, callsBeforeRetry + 2);
+  assert.strictEqual(env.fetchCalls[callsBeforeRetry].url, "http://10.0.0.5:8321/hold");
+
+  // 3. ApartmentMapCard.setConfig voice initialization and backoff preservation
+  const cardEnv = makeEnv({ amap_voice: "http://127.0.0.1:9999/" });
+  const card = new cardEnv.ApartmentMapCard();
+  card.setConfig({ voice_url: "http://10.0.0.9:8321/" });
+
+  assert.strictEqual(cardEnv.createdCores.length, 1);
+  assert.strictEqual(cardEnv.getVoiceInitCalls(), 1, "First setConfig must call voiceInit");
+  assert.strictEqual(card.core.voiceUrl, "http://10.0.0.9:8321");
+  assert.strictEqual(cardEnv.listeners.visibilitychange.length, 1);
+  assert.strictEqual(cardEnv.timers.size, 1);
+  assert.strictEqual(cardEnv.scheduledDelays[0], 1500);
+
+  // Simulate active backoff state (2 failures -> 6000ms timer)
+  cardEnv.setFetchHandler(() => Promise.reject(new Error("offline")));
+  cardEnv.fireNextTimer();
+  await flushMicrotasks();
+  cardEnv.fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(card.core._voiceFails, 2);
+  const activeTimerBefore = card.core._voiceTimer;
+  const clearedBefore = cardEnv.getClearedTimers();
+
+  // Repeated setConfig with UNCHANGED voice_url must preserve backoff & timers & single listener
+  card.setConfig({ voice_url: "http://10.0.0.9:8321/", kiosk: true });
+  assert.strictEqual(cardEnv.getVoiceInitCalls(), 1, "Unchanged voice_url must not re-call voiceInit");
+  assert.strictEqual(card.core._voiceFails, 2, "Active backoff count must stay intact");
+  assert.strictEqual(card.core._voiceTimer, activeTimerBefore, "Active timer must not be reset");
+  assert.strictEqual(cardEnv.getClearedTimers(), clearedBefore);
+  assert.strictEqual(cardEnv.listeners.visibilitychange.length, 1, "Must not bind duplicate visibilitychange listener");
+
+  // setConfig with CHANGED voice_url must re-invoke voiceInit without duplicating listeners
+  card.setConfig({ voice_url: "https://hermes.local:8443/v1///" });
+  assert.strictEqual(cardEnv.getVoiceInitCalls(), 2, "Changed voice_url must re-invoke voiceInit");
+  assert.strictEqual(card.core.voiceUrl, "https://hermes.local:8443/v1");
+  assert.strictEqual(card.core._voiceFails, 0, "Changed voice_url resets backoff");
+  assert.strictEqual(cardEnv.listeners.visibilitychange.length, 1, "Still only 1 visibilitychange listener");
+  assert.strictEqual(cardEnv.scheduledDelays[cardEnv.scheduledDelays.length - 1], 1500);
+
+  // Invalid config.voice_url falls back to default
+  card.setConfig({ voice_url: "javascript:alert(1)" });
+  assert.strictEqual(cardEnv.getVoiceInitCalls(), 3);
+  assert.strictEqual(card.core.voiceUrl, DEFAULT_VOICE_URL);
+
+  // Fresh card without config.voice_url uses normalized localStorage.amap_voice
+  const card2 = new cardEnv.ApartmentMapCard();
+  card2.setConfig({});
+  assert.strictEqual(card2.core.voiceUrl, "http://127.0.0.1:9999");
+  // Repeated setConfig({}) without voice_url does not re-call voiceInit
+  const callsAfterCard2 = cardEnv.getVoiceInitCalls();
+  card2.setConfig({ dashboard: "home" });
+  assert.strictEqual(cardEnv.getVoiceInitCalls(), callsAfterCard2);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Lovelace voice init / hold hardening Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
     def test_zero_steady_state_tray_observer_mutations_in_chromium(self):
