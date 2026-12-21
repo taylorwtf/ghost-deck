@@ -33,6 +33,7 @@ def _init_test_db(db_path):
     conn.execute("CREATE TABLE IF NOT EXISTS cells (ts REAL, sim TEXT, data TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INT, cn0 REAL)")
     conn.execute("CREATE TABLE IF NOT EXISTS sib1 (ts REAL, pci INT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS rssi_hist (key TEXT, ts REAL, v REAL)")
     conn.commit()
     conn.close()
 
@@ -152,6 +153,43 @@ class TestConfigHelpers(unittest.TestCase):
                     max_workers=bad,
                 )
 
+    def test_get_max_ws_clients_defaults_and_validation(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_MAX_WS_CLIENTS", None)
+            self.assertEqual(
+                deck_server.get_max_ws_clients(),
+                deck_server.DEFAULT_MAX_WS_CLIENTS,
+            )
+
+        for valid, expected in [("1", 1), ("16", 16), (" 64 ", 64)]:
+            with mock.patch.dict(os.environ, {"DECK_MAX_WS_CLIENTS": valid}, clear=False):
+                self.assertEqual(deck_server.get_max_ws_clients(), expected)
+
+        for invalid in ["", "abc", "0", "-5", "3.5"]:
+            with mock.patch.dict(os.environ, {"DECK_MAX_WS_CLIENTS": invalid}, clear=False):
+                self.assertEqual(
+                    deck_server.get_max_ws_clients(),
+                    deck_server.DEFAULT_MAX_WS_CLIENTS,
+                    f"expected fallback for {invalid!r}",
+                )
+
+    def test_bounded_server_ws_defaults_and_validation(self):
+        with mock.patch.dict(os.environ, {"DECK_MAX_WS_CLIENTS": "10"}, clear=False):
+            srv = deck_server.BoundedThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+            try:
+                self.assertEqual(srv.max_ws_clients, 10)
+            finally:
+                srv.server_close()
+
+        for bad in (0, -3, 1.5, True, "4"):
+            with self.assertRaises(ValueError):
+                deck_server.BoundedThreadingHTTPServer(
+                    ("127.0.0.1", 0),
+                    deck_server.H,
+                    bind_and_activate=False,
+                    max_ws_clients=bad,
+                )
+
 
 class TestDeckServerLimits(unittest.TestCase):
     def setUp(self):
@@ -203,11 +241,12 @@ class TestDeckServerLimits(unittest.TestCase):
         deck_server.invalidate_s2_cache()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _start_server(self, handler_cls=None, max_workers=4):
+    def _start_server(self, handler_cls=None, max_workers=4, max_ws_clients=None):
         srv = deck_server.BoundedThreadingHTTPServer(
             ("127.0.0.1", 0),
             handler_cls or deck_server.H,
             max_workers=max_workers,
+            max_ws_clients=max_ws_clients,
         )
         thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thr.start()
@@ -483,6 +522,154 @@ class TestDeckServerLimits(unittest.TestCase):
                 )
             finally:
                 sock.close()
+
+    def test_idle_ws_clients_do_not_starve_http_and_recover_cleanly(self):
+        deck_server.S2_CACHE_TTL = 1.0
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.2
+
+        srv, port = self._start_server(max_workers=2, max_ws_clients=2)
+        ws_clients = []
+        try:
+            # Open max_workers (2) idle /ws clients and confirm both upgraded and sent initial frame
+            for _ in range(2):
+                sock, buf = _ws_connect(port, self.token)
+                ws_clients.append((sock, buf))
+                op, payload = _ws_recv_frame(sock, buf, timeout=2.0)
+                self.assertEqual(op, 1)
+                self.assertIn("ts", json.loads(payload.decode("utf-8")))
+
+            headers = {"Authorization": f"Bearer {self.token}"}
+            # Both HTTP endpoints must succeed even with max_workers idle /ws clients open
+            for path in ("/api/stage2", "/api/insights"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers)
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIsInstance(json.loads(resp.read().decode("utf-8")), dict)
+
+            # Excess /ws upgrade must return 503 JSON ws_busy while HTTP remains 200
+            with socket.create_connection(("127.0.0.1", port), timeout=2.0) as extra:
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                req_raw = (
+                    f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:{port}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("utf-8")
+                extra.sendall(req_raw)
+                raw = _read_full_http_response(extra, timeout=2.0)
+            head, _, body = raw.partition(b"\r\n\r\n")
+            self.assertIn(b"503 Service Unavailable", head.split(b"\r\n", 1)[0])
+            self.assertIn(b"Content-Type: application/json", head)
+            self.assertIn(b"Connection: close", head)
+            err_payload = json.loads(body.decode("utf-8"))
+            self.assertFalse(err_payload["ok"])
+            self.assertEqual(err_payload["err"], "ws_busy")
+
+            # HTTP still returns 200 after excess /ws rejection
+            for path in ("/api/stage2", "/api/insights"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers)
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+        finally:
+            for sock, _ in ws_clients:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+        # Wait for both /ws handler threads to exit and release their _ws_sem slots cleanly
+        deadline = time.monotonic() + 2.0
+        recovered_ws = False
+        while time.monotonic() < deadline:
+            acquired = 0
+            while acquired < 2 and srv._ws_sem.acquire(blocking=False):
+                acquired += 1
+            for _ in range(acquired):
+                srv._ws_sem.release()
+            if acquired == 2:
+                recovered_ws = True
+                break
+            time.sleep(0.02)
+        self.assertTrue(recovered_ws, "all _ws_sem slots should recover after /ws clients close")
+
+        # Verify HTTP semaphore also has full capacity and neither semaphore double-released
+        http_acquired = 0
+        while http_acquired < 2 and srv._sem.acquire(blocking=False):
+            http_acquired += 1
+        for _ in range(http_acquired):
+            srv._sem.release()
+        self.assertEqual(http_acquired, 2)
+        with self.assertRaises(ValueError):
+            srv._sem.release()
+        with self.assertRaises(ValueError):
+            srv._ws_sem.release()
+
+        # Verify a new /ws connection succeeds after recovery
+        sock, buf = _ws_connect(port, self.token)
+        try:
+            op, payload = _ws_recv_frame(sock, buf, timeout=2.0)
+            self.assertEqual(op, 1)
+            self.assertIn("ts", json.loads(payload.decode("utf-8")))
+        finally:
+            sock.close()
+
+    def test_ws_releases_ws_sem_when_101_flush_fails(self):
+        srv = deck_server.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            deck_server.H,
+            bind_and_activate=False,
+            max_workers=1,
+            max_ws_clients=1,
+        )
+        try:
+            handler = deck_server.H.__new__(deck_server.H)
+            handler.server = srv
+            handler.headers = {"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+            handler.close_connection = False
+            handler._check_origin_and_host = mock.Mock(return_value=True)
+            handler._require_auth = mock.Mock(return_value=True)
+            handler.send_response = mock.Mock()
+            handler.send_header = mock.Mock()
+            handler.end_headers = mock.Mock()
+            handler.wfile = mock.Mock()
+            handler.wfile.flush.side_effect = BrokenPipeError("client disconnected during 101")
+
+            handler._ws()
+
+            # _ws_sem must be released even though flush raised OSError
+            self.assertTrue(srv._ws_sem.acquire(blocking=False))
+            srv._ws_sem.release()
+        finally:
+            srv.server_close()
+
+    def test_ws_configure_keepalive_handles_oserror_and_sets_so_keepalive(self):
+        handler = deck_server.H.__new__(deck_server.H)
+
+        failing_sock = mock.Mock()
+        failing_sock.setsockopt.side_effect = OSError("unsupported")
+        # Must not raise
+        handler._configure_ws_keepalive(failing_sock)
+
+        ok_sock = mock.Mock()
+        handler._configure_ws_keepalive(ok_sock)
+        ok_sock.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+    def test_index_html_fetch_est_and_ins_guard_non_ok_and_error_payloads(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(
+            'function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();})',
+            html,
+        )
+        self.assertIn(
+            'function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){\n if(!d||d.ok===false||d.err)return;',
+            html,
+        )
 
 
 if __name__ == "__main__":
