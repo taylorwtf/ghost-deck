@@ -1334,6 +1334,8 @@ main_loop() {
   _ml_fail_watchdog=0
   _ml_fail_sshd=0
   _ml_fail_total=0
+  _ml_wd_was_up=0
+  _ml_sshd_was_up=0
   _ml_delay="$_ml_base"
   _ml_status="STARTING"
   _ml_last_phase=""
@@ -1396,6 +1398,11 @@ main_loop() {
               else
                 boot_log "[BOOT] deck supervisor (re)launched"
                 sync 2>/dev/null || true
+                if [ "$_ml_wd_was_up" -ne 0 ]; then
+                  _ml_wd_err="deck_supervisor.py crashed between ticks and was relaunched"
+                else
+                  _ml_wd_was_up=1
+                fi
               fi
             fi
           else
@@ -1404,6 +1411,8 @@ main_loop() {
               boot_log "[BOOT] $_ml_wd_err"
             fi
           fi
+        else
+          _ml_wd_was_up=1
         fi
 
         if [ -n "$_ml_wd_err" ]; then
@@ -1439,8 +1448,15 @@ main_loop() {
             else
               boot_log "[BOOT] sshd (re)launched"
               sync 2>/dev/null || true
+              if [ "$_ml_sshd_was_up" -ne 0 ]; then
+                _ml_sshd_err="sshd crashed between ticks and was relaunched"
+              else
+                _ml_sshd_was_up=1
+              fi
             fi
           fi
+        else
+          _ml_sshd_was_up=1
         fi
 
         if [ -n "$_ml_sshd_err" ]; then
