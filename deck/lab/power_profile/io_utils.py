@@ -208,6 +208,65 @@ def check_sysfs_available(
     return result
 
 
+def check_battery_sysfs_available(
+    sys_root: str = "/sys",
+    proc_root: str = "/proc",
+) -> Dict[str, Any]:
+    """Detect whether full sysfs or a battery-only sysfs fallback mount is available.
+
+    Accepts either a full ``/sys`` mount (via ``check_sysfs_available``) or a
+    mounted ``class/power_supply/battery`` entry (or ancestor subpath under
+    ``sys_root``) in ``partial_mounts`` when that directory is readable.
+    Full-sysfs callers should continue using ``check_sysfs_available()``.
+    """
+    base = check_sysfs_available(sys_root=sys_root, proc_root=proc_root)
+    result = dict(base)
+    result["battery_fallback"] = False
+
+    if base["available"]:
+        return result
+
+    if base["reason"] != "sysfs_partial_mount_only":
+        return result
+
+    norm_sys = base["sys_root"]
+    bat_dir = os.path.join(norm_sys, "class", "power_supply", "battery")
+    matching_mounts = []
+    for mount_point in base.get("partial_mounts", []):
+        norm_mp = os.path.normpath(mount_point)
+        if norm_mp == bat_dir or bat_dir.startswith(norm_mp.rstrip("/") + "/"):
+            matching_mounts.append(norm_mp)
+
+    if not matching_mounts:
+        return result
+
+    if not os.path.isdir(bat_dir):
+        result["reason"] = "battery_sysfs_missing"
+        result["diagnostic"] = (
+            f"Battery sysfs fallback mount detected ({', '.join(matching_mounts)}) "
+            f"but battery directory is missing: {bat_dir}"
+        )
+        return result
+
+    try:
+        os.listdir(bat_dir)
+    except OSError as exc:
+        result["reason"] = f"battery_sysfs_unreadable: {exc}"
+        result["diagnostic"] = (
+            f"Battery sysfs fallback directory {bat_dir} is not readable: {exc}"
+        )
+        return result
+
+    result["available"] = True
+    result["battery_fallback"] = True
+    result["battery_dir"] = bat_dir
+    result["reason"] = "battery_sysfs_fallback"
+    result["diagnostic"] = (
+        f"Using battery-only sysfs fallback mount(s): {', '.join(matching_mounts)}"
+    )
+    return result
+
+
 def inspect_sysfs_node(
     path: str,
     *,
@@ -309,6 +368,7 @@ __all__ = [
     "append_jsonl",
     "atomic_write_json",
     "atomic_write_text",
+    "check_battery_sysfs_available",
     "check_sysfs_available",
     "inspect_sysfs_node",
     "is_opt_in_enabled",

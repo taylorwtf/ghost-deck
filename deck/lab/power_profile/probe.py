@@ -53,6 +53,7 @@ from deck.lab.power_profile import (
 from deck.lab.power_profile.io_utils import (
     append_jsonl,
     atomic_write_json,
+    check_battery_sysfs_available,
     check_sysfs_available,
     inspect_sysfs_node,
     is_opt_in_enabled,
@@ -353,6 +354,7 @@ def run_capability_probe(
     env: Optional[Mapping[str, str]] = None,
     access_fn: Callable[[str, int], bool] = os.access,
     manifest_out: Optional[str] = None,
+    allow_battery_fallback: bool = False,
 ) -> Dict[str, Any]:
     """Run Stage 1 read-only sysfs capability inventory.
 
@@ -371,7 +373,12 @@ def run_capability_probe(
             "message": f"Set {ENV_OPT_IN}=1 to enable read-only sysfs probing.",
         }
 
-    sysfs_status = check_sysfs_available(sys_root=sys_root, proc_root=proc_root)
+    if allow_battery_fallback:
+        sysfs_status = check_battery_sysfs_available(
+            sys_root=sys_root, proc_root=proc_root
+        )
+    else:
+        sysfs_status = check_sysfs_available(sys_root=sys_root, proc_root=proc_root)
     if not sysfs_status["available"]:
         power_supplies = probe_power_supplies(
             sys_root=sys_root, access_fn=access_fn, sysfs_available=False
@@ -406,12 +413,32 @@ def run_capability_probe(
                 pass
         return manifest
 
-    cpufreq = probe_cpufreq(sys_root=sys_root, access_fn=access_fn, sysfs_available=True)
-    devfreq = probe_devfreq(sys_root=sys_root, access_fn=access_fn, sysfs_available=True)
+    full_sysfs_available = not bool(sysfs_status.get("battery_fallback", False))
+    cpufreq = probe_cpufreq(
+        sys_root=sys_root, access_fn=access_fn, sysfs_available=full_sysfs_available
+    )
+    devfreq = probe_devfreq(
+        sys_root=sys_root, access_fn=access_fn, sysfs_available=full_sysfs_available
+    )
     power_supplies = probe_power_supplies(
         sys_root=sys_root, access_fn=access_fn, sysfs_available=True
     )
-    telemetry = sample_telemetry(sys_root=sys_root)
+    if full_sysfs_available:
+        telemetry = sample_telemetry(sys_root=sys_root)
+    else:
+        ts = time.time()
+        bat = read_battery_telemetry(sys_root=sys_root)
+        telemetry = {
+            "ts": round(ts, 3),
+            "utc": utc_iso(ts),
+            "battery": bat,
+            "mW": bat["mW"],
+            "thermal_zones": [],
+            "max_temp_c": None,
+            "zram": None,
+            "cpu_governors": {},
+            "devfreq_governors": {},
+        }
 
     manifest = {
         "stage": "stage1_probe",

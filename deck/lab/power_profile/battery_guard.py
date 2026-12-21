@@ -58,7 +58,7 @@ from deck.lab.power_profile.io_utils import (
     SingleInstanceLock,
     append_jsonl,
     atomic_write_text,
-    check_sysfs_available,
+    check_battery_sysfs_available,
     is_opt_in_enabled,
     safe_read_text,
     safe_write_text,
@@ -190,10 +190,15 @@ class BatteryGuard:
         access_fn: Callable[[str, int], bool] = os.access,
         write_fn: Callable[[str, str], Tuple[bool, Optional[str]]] = safe_write_text,
         install_signals: bool = True,
+        max_consecutive_errors: int = 3,
     ) -> None:
         if not (0 < low_pct < high_pct <= 100):
             raise ValueError(
                 f"Invalid hysteresis thresholds: low_pct={low_pct}, high_pct={high_pct}"
+            )
+        if int(max_consecutive_errors) < 1:
+            raise ValueError(
+                f"Invalid max_consecutive_errors: {max_consecutive_errors} (must be >= 1)"
             )
         resolved_out_dir = (
             out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
@@ -219,6 +224,7 @@ class BatteryGuard:
         self.access_fn = access_fn
         self.write_fn = write_fn
         self.install_signals = install_signals
+        self.max_consecutive_errors = int(max_consecutive_errors)
 
         self._stop_event = threading.Event()
         self._exit_reason = "completed"
@@ -277,7 +283,7 @@ class BatteryGuard:
                 "utc": now,
             }
 
-        sysfs_status = check_sysfs_available(
+        sysfs_status = check_battery_sysfs_available(
             sys_root=self.sys_root, proc_root=self.proc_root
         )
         if not sysfs_status["available"]:
@@ -341,6 +347,7 @@ class BatteryGuard:
                 proc_root=self.proc_root,
                 env=self.env,
                 access_fn=self.access_fn,
+                allow_battery_fallback=True,
             )
             if manifest.get("status") != STATUS_OK:
                 return {
@@ -377,6 +384,7 @@ class BatteryGuard:
             self._register_signals()
             current_mode = self._infer_initial_mode(control)
             cycles = 0
+            consecutive_errors = 0
             transitions: List[Dict[str, Any]] = []
             deadline = (
                 time.monotonic() + float(duration_seconds)
@@ -384,20 +392,53 @@ class BatteryGuard:
                 else None
             )
 
+            def _wait_next_cycle() -> bool:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._stop_event.wait(timeout=min(self.interval_seconds, remaining))
+                else:
+                    self._stop_event.wait(timeout=self.interval_seconds)
+                return True
+
             while not self._stop_event.is_set():
                 bat = read_battery_telemetry(sys_root=self.sys_root)
                 cap = bat["capacity_pct"]
                 if cap is None:
-                    write_guard_state(self.guard_state_path, "standby", None)
-                    return {
-                        "stage": "battery_guard",
-                        "status": STATUS_STANDBY,
-                        "reason": STANDBY_UNREADABLE_TELEMETRY,
-                        "utc": utc_iso(),
-                        "pmic_control": control["key"],
-                        "cycles": cycles,
-                        "message": "Battery capacity is missing or unreadable; entering STANDBY.",
-                    }
+                    consecutive_errors += 1
+                    try:
+                        append_jsonl(
+                            self.log_path,
+                            {
+                                "event": "guard_error",
+                                "error_type": "read_error",
+                                "reason": STANDBY_UNREADABLE_TELEMETRY,
+                                "cycle": cycles,
+                                "consecutive_errors": consecutive_errors,
+                                "max_consecutive_errors": self.max_consecutive_errors,
+                                "pmic_control": control["key"],
+                                "message": "Battery capacity is missing or unreadable.",
+                                "utc": utc_iso(),
+                            },
+                        )
+                    except OSError:
+                        pass
+                    if once or consecutive_errors >= self.max_consecutive_errors:
+                        write_guard_state(self.guard_state_path, "standby", None)
+                        return {
+                            "stage": "battery_guard",
+                            "status": STATUS_STANDBY,
+                            "reason": STANDBY_UNREADABLE_TELEMETRY,
+                            "utc": utc_iso(),
+                            "pmic_control": control["key"],
+                            "cycles": cycles,
+                            "consecutive_errors": consecutive_errors,
+                            "message": "Battery capacity is missing or unreadable; entering STANDBY.",
+                        }
+                    if not _wait_next_cycle():
+                        break
+                    continue
 
                 last_capacity = cap
                 target_mode = evaluate_hysteresis(
@@ -416,16 +457,41 @@ class BatteryGuard:
                 if cycles == 0 or target_mode != current_mode:
                     ok, err = self.write_fn(control["path"], target_val)
                     if not ok:
-                        write_guard_state(self.guard_state_path, "standby", cap)
-                        return {
-                            "stage": "battery_guard",
-                            "status": STATUS_STANDBY,
-                            "reason": STANDBY_WRITE_ERROR,
-                            "utc": utc_iso(),
-                            "pmic_control": control["key"],
-                            "error": err,
-                            "cycles": cycles,
-                        }
+                        consecutive_errors += 1
+                        try:
+                            append_jsonl(
+                                self.log_path,
+                                {
+                                    "event": "guard_error",
+                                    "error_type": "write_error",
+                                    "reason": STANDBY_WRITE_ERROR,
+                                    "cycle": cycles,
+                                    "consecutive_errors": consecutive_errors,
+                                    "max_consecutive_errors": self.max_consecutive_errors,
+                                    "capacity_pct": cap,
+                                    "target_mode": target_mode,
+                                    "pmic_control": control["key"],
+                                    "error": err,
+                                    "utc": utc_iso(),
+                                },
+                            )
+                        except OSError:
+                            pass
+                        if once or consecutive_errors >= self.max_consecutive_errors:
+                            write_guard_state(self.guard_state_path, "standby", cap)
+                            return {
+                                "stage": "battery_guard",
+                                "status": STATUS_STANDBY,
+                                "reason": STANDBY_WRITE_ERROR,
+                                "utc": utc_iso(),
+                                "pmic_control": control["key"],
+                                "error": err,
+                                "cycles": cycles,
+                                "consecutive_errors": consecutive_errors,
+                            }
+                        if not _wait_next_cycle():
+                            break
+                        continue
                     pmic_mutated = True
                     if cycles > 0 or target_mode != current_mode:
                         transitions.append(
@@ -438,6 +504,8 @@ class BatteryGuard:
                             }
                         )
                     current_mode = target_mode
+
+                consecutive_errors = 0
 
                 state_ok, state_err = write_guard_state(
                     self.guard_state_path, current_mode, cap
@@ -465,13 +533,8 @@ class BatteryGuard:
                     break
                 if max_cycles is not None and cycles >= max_cycles:
                     break
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._stop_event.wait(timeout=min(self.interval_seconds, remaining))
-                else:
-                    self._stop_event.wait(timeout=self.interval_seconds)
+                if not _wait_next_cycle():
+                    break
 
             restored_pmic = _restore_pmic_once()
             if restored_pmic is not None:
@@ -574,6 +637,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"JSONL log path (default: {default_log_path}).",
     )
+    parser.add_argument(
+        "--max-consecutive-errors",
+        type=int,
+        default=3,
+        help="Consecutive read/write errors tolerated before entering STANDBY (default: 3).",
+    )
     return parser
 
 
@@ -589,6 +658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lock_path=args.lock_path,
         guard_state_path=args.guard_state_path,
         log_path=args.log_path,
+        max_consecutive_errors=args.max_consecutive_errors,
     )
     result = guard.run(
         once=args.once,
