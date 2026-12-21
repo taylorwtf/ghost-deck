@@ -1148,6 +1148,244 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("No space left on device", stderr_buf.getvalue())
         self.assertIn("temporary write failure", stderr_buf.getvalue())
 
+    def test_ap_rename_to_named_ssid_and_hidden_evicts_prior_bucket_and_updates_bssids(self):
+        t0 = 1_750_000_000.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:01:01", "OldNet", 1, 2412, -50, "WPA2", "V", t0, t0),
+            ("aa:bb:cc:dd:01:02", "SharedNet", 1, 2412, -52, "WPA2", "V", t0, t0),
+            ("aa:bb:cc:dd:01:03", "SharedNet", 11, 2462, -55, "WPA2", "V", t0, t0),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["bssids"]["aa:bb:cc:dd:01:01"]["ssid"], "OldNet")
+        self.assertEqual(base["ssid_bss"]["OldNet"], {"aa:bb:cc:dd:01:01": 2412})
+
+        # Rename 01:01 from OldNet -> NewNet; OldNet bucket becomes empty and must be deleted.
+        t1 = t0 + 10.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:01:01", "NewNet", 1, 2412, -50, "WPA2", "V", t0, t1),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["bssids"]["aa:bb:cc:dd:01:01"]["ssid"], "NewNet")
+        self.assertNotIn("OldNet", base["ssid_bss"])
+        self.assertEqual(base["ssid_bss"]["NewNet"], {"aa:bb:cc:dd:01:01": 2412})
+
+        # Unchanged cycle after rename must not rewrite watchdog.json.
+        with mock.patch("rf_watchdog.time.time", return_value=t1 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+        # Rename 01:02 -> <hidden> (SharedNet retains 01:03) and 01:03 -> <unknown ssid> (SharedNet deleted).
+        t2 = t1 + 20.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:01:02", "<hidden>", 1, 2412, -52, "WPA2", "V", t0, t2),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["bssids"]["aa:bb:cc:dd:01:02"]["ssid"], "<hidden>")
+        self.assertEqual(base["ssid_bss"]["SharedNet"], {"aa:bb:cc:dd:01:03": 2462})
+        self.assertNotIn("<hidden>", base["ssid_bss"])
+
+        t3 = t2 + 10.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:01:03", "<unknown ssid>", 11, 2462, -55, "WPA2", "V", t0, t3),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t3):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["bssids"]["aa:bb:cc:dd:01:03"]["ssid"], "<unknown ssid>")
+        self.assertNotIn("SharedNet", base["ssid_bss"])
+        self.assertNotIn("<unknown ssid>", base["ssid_bss"])
+
+        # Subsequent unchanged cycle with hidden/unknown SSIDs stays clean.
+        with mock.patch("rf_watchdog.time.time", return_value=t3 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+    def test_evil_twin_does_not_fire_after_ap_rename_regardless_of_row_order(self):
+        t0 = 1_750_000_000.0
+        for renamed_bssid, peer_bssid in (
+            # Case A: peer_bssid sorts/iterates BEFORE renamed_bssid (tests live SSID check before eviction)
+            ("zz:00:00:00:00:02", "aa:00:00:00:00:01"),
+            # Case B: renamed_bssid iterates BEFORE peer_bssid
+            ("aa:00:00:00:00:01", "zz:00:00:00:00:02"),
+        ):
+            with self.subTest(renamed_bssid=renamed_bssid, peer_bssid=peer_bssid):
+                conn = sqlite3.connect(self.db_path)
+                conn.execute("DELETE FROM wifi")
+                conn.execute("DELETE FROM events")
+                conn.commit()
+                conn.close()
+                rf_watchdog.ALERT_T.clear()
+
+                # Cycle 1: renamed_bssid broadcasts HomeNet on ch 1 (2412).
+                self._insert_wifi([
+                    (renamed_bssid, "HomeNet", 1, 2412, -50, "WPA2", "V", t0, t0),
+                ])
+                with mock.patch("rf_watchdog.time.time", return_value=t0):
+                    base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+                # Cycle 2: renamed_bssid changes SSID to GuestNet (2412), while peer_bssid joins HomeNet on adjacent ch 6 (2437).
+                t1 = t0 + 10.0
+                self._insert_wifi([
+                    (peer_bssid, "HomeNet", 6, 2437, -48, "WPA2", "V", t1, t1),
+                    (renamed_bssid, "GuestNet", 1, 2412, -50, "WPA2", "V", t0, t1),
+                ])
+                with mock.patch("rf_watchdog.time.time", return_value=t1):
+                    base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+                self.assertTrue(wrote)
+                self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+                self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+                self.assertEqual(base["ssid_bss"]["HomeNet"], {peer_bssid: 2437})
+                self.assertEqual(base["ssid_bss"]["GuestNet"], {renamed_bssid: 2412})
+                self.assertEqual(base["bssids"][renamed_bssid]["ssid"], "GuestNet")
+
+    def test_normalize_base_self_heals_duplicate_and_stale_ssid_bss_mappings(self):
+        t0 = 1_750_000_000.0
+        corrupt = {
+            "bssids": {
+                "aa:bb:cc:dd:02:01": {"ssid": "NewNet", "first": t0},
+                "aa:bb:cc:dd:02:02": {"ssid": "<hidden>", "first": t0},
+            },
+            "ssid_bss": {
+                "OldNet": {"aa:bb:cc:dd:02:01": 2412},
+                "NewNet": {"aa:bb:cc:dd:02:01": 2412},
+                "HiddenOld": {"aa:bb:cc:dd:02:02": 2437},
+                "FirstNet": {"aa:bb:cc:dd:02:03": 2412},
+                "SecondNet": {"aa:bb:cc:dd:02:03": 2462},
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(corrupt, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        self.assertNotIn("OldNet", base["ssid_bss"])
+        self.assertNotIn("HiddenOld", base["ssid_bss"])
+        self.assertNotIn("FirstNet", base["ssid_bss"])
+        self.assertEqual(base["ssid_bss"]["NewNet"], {"aa:bb:cc:dd:02:01": 2412})
+        self.assertEqual(base["ssid_bss"]["SecondNet"], {"aa:bb:cc:dd:02:03": 2462})
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, _, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+
+        reloaded, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+        self.assertEqual(reloaded["ssid_bss"], base["ssid_bss"])
+
+    def test_wifi_baseline_pruning_respects_retention_active_rows_clock_guard_and_dirty_flag(self):
+        t0 = 1_750_000_000.0
+        self._insert_wifi([
+            # Active AP still in wifi table even though first-seen is 60 days old -> must NOT be pruned.
+            ("aa:bb:cc:dd:03:01", "ActiveOldNet", 1, 2412, -50, "WPA2", "V", t0 - 60 * 86400, t0),
+        ])
+        base = {
+            "bssids": {
+                "aa:bb:cc:dd:03:01": {"ssid": "ActiveOldNet", "first": t0 - 60 * 86400},
+                "aa:bb:cc:dd:03:02": {"ssid": "RecentGoneNet", "first": t0 - 29 * 86400},
+                "aa:bb:cc:dd:03:03": {"ssid": "ExpiredGoneNet", "first": t0 - 31 * 86400},
+                "aa:bb:cc:dd:03:04": {"ssid": "SharedMixedNet", "first": t0 - 35 * 86400},
+                "aa:bb:cc:dd:03:05": {"ssid": "SharedMixedNet", "first": t0 - 10 * 86400},
+            },
+            "ssid_bss": {
+                "ActiveOldNet": {"aa:bb:cc:dd:03:01": 2412},
+                "RecentGoneNet": {"aa:bb:cc:dd:03:02": 2437},
+                "ExpiredGoneNet": {"aa:bb:cc:dd:03:03": 2462},
+                "SharedMixedNet": {
+                    "aa:bb:cc:dd:03:04": 2412,
+                    "aa:bb:cc:dd:03:05": 2462,
+                },
+            },
+        }
+
+        # Unsynced clock (< MIN_SYNCED_EPOCH_S) must skip age-based pruning completely.
+        with mock.patch("rf_watchdog.time.time", return_value=1_000_000.0):
+            base_unsynced, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertIn("aa:bb:cc:dd:03:03", base_unsynced["bssids"])
+        self.assertIn("ExpiredGoneNet", base_unsynced["ssid_bss"])
+
+        # Synced clock prunes absent entries older than 30 days and deletes emptied SSID buckets.
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertIn("aa:bb:cc:dd:03:01", base["bssids"])
+        self.assertIn("aa:bb:cc:dd:03:02", base["bssids"])
+        self.assertNotIn("aa:bb:cc:dd:03:03", base["bssids"])
+        self.assertNotIn("aa:bb:cc:dd:03:04", base["bssids"])
+        self.assertIn("aa:bb:cc:dd:03:05", base["bssids"])
+        self.assertIn("ActiveOldNet", base["ssid_bss"])
+        self.assertIn("RecentGoneNet", base["ssid_bss"])
+        self.assertNotIn("ExpiredGoneNet", base["ssid_bss"])
+        self.assertEqual(base["ssid_bss"]["SharedMixedNet"], {"aa:bb:cc:dd:03:05": 2462})
+
+        # Next cycle with no new expirations must keep dirty=False and skip writing watchdog.json.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+    def test_cell_baseline_daily_refresh_and_7day_pruning(self):
+        t0 = 1_750_000_000.0
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": t0}]}, f)
+
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cells": {
+                "101:202": t0 - 100.0,
+                "202:303": t0 - 8 * 86400,  # inactive > 7 days -> prune on synced clock
+                "303:404": t0 - 5 * 86400,  # inactive < 7 days -> keep
+            },
+        }
+
+        # Unsynced clock skips pruning and does not dirty unchanged active cell.
+        with mock.patch("rf_watchdog.time.time", return_value=1_000_000.0):
+            base_unsynced, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertIn("202:303", base_unsynced["cells"])
+
+        # Synced clock prunes 8-day-old inactive cell, keeps 6-day-old cell, and does not re-fire NEW_CELL.
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertNotIn("202:303", base["cells"])
+        self.assertIn("303:404", base["cells"])
+        self.assertIn("101:202", base["cells"])
+        self.assertEqual([a for a in alerts if a.get("rule") == "NEW_CELL"], [])
+        self.assertEqual(self._fetch_events("NEW_CELL"), [])
+
+        # Sub-day cycle (< 24h) must not refresh active cell timestamp or rewrite watchdog.json.
+        t_subday = t0 + 3600.0
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": t_subday}]}, f)
+        with mock.patch("rf_watchdog.time.time", return_value=t_subday):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertAlmostEqual(base["cells"]["101:202"], t0 - 100.0, places=3)
+
+        # After >= 1 day, active cell refreshes timestamp once without emitting NEW_CELL.
+        t_nextday = t0 + 86400.0
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 101, "tac": 202, "earfcn": 1950, "t": t_nextday}]}, f)
+        with mock.patch("rf_watchdog.time.time", return_value=t_nextday):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(base["cells"]["101:202"], t_nextday, places=3)
+        self.assertEqual([a for a in alerts if a.get("rule") == "NEW_CELL"], [])
+        self.assertEqual(self._fetch_events("NEW_CELL"), [])
+
+        # Subsequent cycle right after refresh stays clean (no write).
+        with mock.patch("rf_watchdog.time.time", return_value=t_nextday + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

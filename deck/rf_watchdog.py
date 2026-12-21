@@ -25,6 +25,16 @@ SQLITE_BUSY_TIMEOUT_MS = 15000
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
+WIFI_RETENTION_S = 30 * 86400
+CELL_RETENTION_S = 7 * 86400
+CELL_REFRESH_S = 86400
+try:
+    from lab.runtime import MIN_SYNCED_EPOCH_S
+except ImportError:  # pragma: no cover - package import path
+    try:
+        from deck.lab.runtime import MIN_SYNCED_EPOCH_S
+    except ImportError:
+        MIN_SYNCED_EPOCH_S = 1_577_836_800.0
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
 
@@ -205,6 +215,30 @@ def normalize_base(base):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+        bssids = base["bssids"]
+        bssid_ssids = {}
+        for ssid, entries in ssid_bss.items():
+            for bssid in entries:
+                bssid_ssids.setdefault(bssid, []).append(ssid)
+        for bssid, ssids in bssid_ssids.items():
+            b_entry = bssids.get(bssid)
+            has_known = isinstance(b_entry, dict) and "ssid" in b_entry
+            known_ssid = b_entry.get("ssid") if has_known else None
+            if has_known:
+                keep_ssid = known_ssid if (_is_named_ssid(known_ssid) and known_ssid in ssids) else None
+            elif len(ssids) > 1:
+                keep_ssid = ssids[-1]
+            else:
+                continue
+            for ssid in ssids:
+                if ssid == keep_ssid:
+                    continue
+                bucket = ssid_bss.get(ssid)
+                if isinstance(bucket, dict) and bssid in bucket:
+                    del bucket[bssid]
+                    if not bucket:
+                        del ssid_bss[ssid]
+                    dirty = True
     return base, dirty
 
 
@@ -290,7 +324,7 @@ def run_cycle(base, alerts, dirty=False):
     try:
         rows = db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         ts = time.time()
-        wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_live = {bssid: (ssid, last) for bssid, ssid, _, _, _, last in rows}
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
@@ -298,7 +332,8 @@ def run_cycle(base, alerts, dirty=False):
             if not isinstance(wl, dict):
                 wl = {}
             for k in wk:
-                last_seen = wifi_last.get(k[2:])
+                live = wifi_live.get(k[2:])
+                last_seen = live[1] if live is not None else None
                 if last_seen is None:
                     continue
                 prev = wl.get(k, {}).get("last", 0)
@@ -335,6 +370,22 @@ def run_cycle(base, alerts, dirty=False):
                                         "data": f"{ssid} {bssid} ch{mhz}"})
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
+            else:
+                b_entry = next_base["bssids"][bssid]
+                prev_ssid = b_entry.get("ssid") if isinstance(b_entry, dict) else None
+                if not isinstance(b_entry, dict):
+                    next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
+                    next_dirty = True
+                elif prev_ssid != ssid:
+                    b_entry["ssid"] = ssid
+                    next_dirty = True
+                if prev_ssid != ssid and prev_ssid is not None:
+                    prev_map = next_base["ssid_bss"].get(prev_ssid)
+                    if isinstance(prev_map, dict) and bssid in prev_map:
+                        del prev_map[bssid]
+                        if not prev_map:
+                            del next_base["ssid_bss"][prev_ssid]
+                        next_dirty = True
             if _is_named_ssid(ssid):
                 ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
@@ -345,8 +396,11 @@ def run_cycle(base, alerts, dirty=False):
                     for b2, m2 in ssid_map.items():
                         if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
                             continue
-                        b2_last = wifi_last.get(b2)
-                        if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                        b2_live = wifi_live.get(b2)
+                        if b2_live is None:
+                            continue
+                        b2_ssid, b2_last = b2_live
+                        if b2_ssid != ssid or b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
@@ -368,7 +422,34 @@ def run_cycle(base, alerts, dirty=False):
                     next_dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+        if ts >= MIN_SYNCED_EPOCH_S:
+            wifi_cutoff = ts - WIFI_RETENTION_S
+            pruned_bssids = set()
+            for bssid, b_entry in list(next_base["bssids"].items()):
+                if bssid in wifi_live:
+                    continue
+                first_ts = b_entry.get("first") if isinstance(b_entry, dict) else None
+                if (
+                    isinstance(first_ts, (int, float))
+                    and not isinstance(first_ts, bool)
+                    and first_ts >= MIN_SYNCED_EPOCH_S
+                    and first_ts < wifi_cutoff
+                ):
+                    del next_base["bssids"][bssid]
+                    pruned_bssids.add(bssid)
+                    next_dirty = True
+            if pruned_bssids:
+                for s_key, s_map in list(next_base["ssid_bss"].items()):
+                    if not isinstance(s_map, dict):
+                        continue
+                    to_del = [b for b in s_map if b in pruned_bssids]
+                    if to_del:
+                        for b in to_del:
+                            del s_map[b]
+                        if not s_map:
+                            del next_base["ssid_bss"][s_key]
         cells = st.get("cells") or []
+        active_cells = set()
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -376,8 +457,15 @@ def run_cycle(base, alerts, dirty=False):
                     continue
                 tac = c.get("tac")
                 key_id = "%s:%s" % (pci, tac if tac is not None else "?")
-                if key_id not in next_base.get("cells", {}):
-                    next_base.setdefault("cells", {})[key_id] = c.get("t", ts)
+                active_cells.add(key_id)
+                raw_cell_t = c.get("t")
+                cell_t = raw_cell_t if isinstance(raw_cell_t, (int, float)) and not isinstance(raw_cell_t, bool) else ts
+                base_cells = next_base.get("cells")
+                if not isinstance(base_cells, dict):
+                    base_cells = {}
+                    next_base["cells"] = base_cells
+                if key_id not in base_cells:
+                    base_cells[key_id] = cell_t
                     next_dirty = True
                     next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
                                         "key": "CELL:" + key_id,
@@ -385,6 +473,30 @@ def run_cycle(base, alerts, dirty=False):
                                             pci, tac or "unknown", c.get("earfcn"))})
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
+                else:
+                    prev_t = base_cells[key_id]
+                    if (
+                        not isinstance(prev_t, (int, float))
+                        or isinstance(prev_t, bool)
+                        or (cell_t - prev_t) >= CELL_REFRESH_S
+                    ):
+                        base_cells[key_id] = cell_t
+                        next_dirty = True
+        if ts >= MIN_SYNCED_EPOCH_S:
+            base_cells = next_base.get("cells")
+            if isinstance(base_cells, dict):
+                cell_cutoff = ts - CELL_RETENTION_S
+                for key_id, prev_t in list(base_cells.items()):
+                    if key_id in active_cells:
+                        continue
+                    if (
+                        isinstance(prev_t, (int, float))
+                        and not isinstance(prev_t, bool)
+                        and prev_t >= MIN_SYNCED_EPOCH_S
+                        and prev_t < cell_cutoff
+                    ):
+                        del base_cells[key_id]
+                        next_dirty = True
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
