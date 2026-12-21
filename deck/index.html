@@ -1055,6 +1055,7 @@ function clearFieldError(inputEl,errEl){
    if(isProtected){
     var tok=window.deckToken();
     init=init?Object.assign({},init):{};
+    if(!init.credentials){init.credentials="same-origin";}
     var hdrs={};
     if(init.headers){
      if(typeof Headers!=="undefined"&&init.headers instanceof Headers){

@@ -60,6 +60,17 @@ class _MockHAHandler(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        raw = b"[]"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
 
 class TestMapHeaderReflowStaticGuards(unittest.TestCase):
     def _read_amap_style(self):
@@ -70,6 +81,15 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         # Normalize JS template interpolations like ${P.dim} so rule bodies can be matched cleanly.
         css = re.sub(r"\$\{[^}]+\}", "VAR", m.group(1))
         return js, css
+
+    def _extract_css_regions(self, filename, content):
+        if filename.endswith(".html"):
+            regions = re.findall(r"<style[^>]*>(.*?)</style>", content, re.DOTALL)
+            self.assertTrue(regions, f"Expected at least one <style> block in deck/{filename}")
+            return regions
+        m = re.search(r"const STYLE = `(.*?)`;", content, re.DOTALL)
+        self.assertIsNotNone(m, f"Expected STYLE template literal in deck/{filename}")
+        return [re.sub(r"\$\{[^}]+\}", "VAR", m.group(1))]
 
     def test_chrome56_no_display_contents_and_no_header_gap(self):
         js, css = self._read_amap_style()
@@ -95,6 +115,41 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
                 re.search(r"(?<![a-zA-Z-])gap\s*:", rule),
                 f"Header rule must not rely on flex gap in Chrome 56: {rule}",
             )
+
+        forbidden_css = (
+            (r"(?<![a-zA-Z-])gap\s*:", "flexbox/grid gap"),
+            (r"\bclamp\s*\(", "CSS clamp()"),
+            (r"(?<![a-zA-Z-])min\s*\(", "CSS min()"),
+            (r"(?<![a-zA-Z-])max\s*\(", "CSS max()"),
+            (r"\btransform-box\s*:", "CSS transform-box"),
+        )
+        for filename in ("index.html", "map_es56.html", "amap_es56.js"):
+            with open(os.path.join(DECK_DIR, filename), "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIsNone(
+                re.search(r"\.style\.gap\b", content),
+                f"Forbidden Chrome 56 inline .style.gap detected in deck/{filename}",
+            )
+            for idx, region in enumerate(self._extract_css_regions(filename, content)):
+                for pattern, label in forbidden_css:
+                    self.assertIsNone(
+                        re.search(pattern, region),
+                        f"Forbidden Chrome 56 CSS feature ({label}) in deck/{filename} style block #{idx}",
+                    )
+
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            index_html = fh.read()
+        fetch_match = re.search(
+            r"window\.fetch\s*=\s*function\s*\(\s*input\s*,\s*init\s*\)\s*\{(.*?)\n\s*\};",
+            index_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fetch_match, "Expected window.fetch wrapper in deck/index.html")
+        self.assertRegex(
+            fetch_match.group(1),
+            r'if\s*\(\s*!init\.credentials\s*\)\s*\{?\s*init\.credentials\s*=\s*["\']same-origin["\']',
+            "Protected window.fetch wrapper in deck/index.html must default credentials to 'same-origin'",
+        )
 
         self.assertIn("flex-wrap:wrap", re.search(r"\.amap header\{[^}]*\}", css, re.DOTALL).group(0))
         self.assertIn("min-height:56px", re.search(r"\.amap header\{[^}]*\}", css, re.DOTALL).group(0))
@@ -411,6 +466,169 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
             self.assertEqual(page_errors, [])
         finally:
             context.close()
+
+    def test_chrome56_dialog_ring_press_and_wrapping_flex_shims(self):
+        tol = 1.0
+        context, page, console_errors, page_errors = self._open_map(1280, 800)
+        try:
+            # 1. Verify .amap .item .lvl stays anchored at left: 0, bottom: 0 with 0px margin-left
+            lvl_metrics = page.evaluate(
+                """() => {
+                    const item = document.querySelector('#tray .item .lvl');
+                    if (!item) return null;
+                    const parentRect = item.parentElement.getBoundingClientRect();
+                    const rect = item.getBoundingClientRect();
+                    const cs = getComputedStyle(item);
+                    return {
+                        marginLeft: parseFloat(cs.marginLeft) || 0,
+                        leftDelta: Math.abs(rect.left - parentRect.left),
+                        bottomDelta: Math.abs(rect.bottom - parentRect.bottom),
+                    };
+                }"""
+            )
+            self.assertIsNotNone(lvl_metrics, "Expected an active lamp .lvl bar in #tray")
+            self.assertEqual(lvl_metrics["marginLeft"], 0.0)
+            self.assertLessEqual(lvl_metrics["leftDelta"], tol)
+            self.assertLessEqual(lvl_metrics["bottomDelta"], tol)
+
+            # 2. Verify centered SVG ring press scaling via `r` attribute without transform-box
+            press_metrics = page.evaluate(
+                """() => {
+                    const lamp = document.querySelector('g.lamp[data-light]');
+                    const ring = lamp.querySelector('.ring');
+                    const before = {
+                        r: parseFloat(ring.getAttribute('r')),
+                        cx: parseFloat(ring.getAttribute('cx')),
+                        cy: parseFloat(ring.getAttribute('cy')),
+                        transformBox: getComputedStyle(ring).transformBox,
+                    };
+                    const r = lamp.getBoundingClientRect();
+                    lamp.dispatchEvent(new PointerEvent('pointerdown', {
+                        bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse'
+                    }));
+                    const during = {
+                        hasPress: lamp.classList.contains('press'),
+                        r: parseFloat(ring.getAttribute('r')),
+                        cx: parseFloat(ring.getAttribute('cx')),
+                        cy: parseFloat(ring.getAttribute('cy')),
+                    };
+                    window.amap.core.act.moved = true;
+                    document.getElementById('svg').dispatchEvent(new PointerEvent('pointerup', {
+                        bubbles: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, pointerId: 1, pointerType: 'mouse'
+                    }));
+                    const after = {
+                        hasPress: lamp.classList.contains('press'),
+                        r: parseFloat(ring.getAttribute('r')),
+                    };
+                    return { before, during, after };
+                }"""
+            )
+            self.assertAlmostEqual(press_metrics["before"]["r"], 13.0, delta=0.1)
+            self.assertTrue(press_metrics["during"]["hasPress"])
+            self.assertGreater(press_metrics["during"]["r"], 15.0)
+            self.assertEqual(press_metrics["during"]["cx"], press_metrics["before"]["cx"])
+            self.assertEqual(press_metrics["during"]["cy"], press_metrics["before"]["cy"])
+            self.assertFalse(press_metrics["after"]["hasPress"])
+            self.assertAlmostEqual(press_metrics["after"]["r"], 13.0, delta=0.1)
+
+            # 3. Verify #sheet wrapping containers (.hd, .swatches, .row, .achips) have no horizontal overflow
+            sheet_metrics = page.evaluate(
+                """() => {
+                    window.amap.core.openLightSheet('light.living_room_lr1');
+                    const sheet = document.getElementById('sheet');
+                    const sr = sheet.getBoundingClientRect();
+                    const check = (sel) => {
+                        const el = sheet.querySelector(sel);
+                        if (!el) return null;
+                        const kids = Array.from(el.children).filter(c => getComputedStyle(c).display !== 'none');
+                        const minLeft = Math.min(...kids.map(k => k.getBoundingClientRect().left));
+                        const maxRight = Math.max(...kids.map(k => k.getBoundingClientRect().right));
+                        return {
+                            count: kids.length,
+                            leftOverflow: Math.max(0, sr.left - minLeft),
+                            rightOverflow: Math.max(0, maxRight - sr.right),
+                        };
+                    };
+                    return {
+                        sheetOverflowX: sheet.scrollWidth - sheet.clientWidth,
+                        hd: check('.hd'),
+                        swatches: check('.swatches'),
+                        row: check('.row'),
+                        achips: check('.achips'),
+                    };
+                }"""
+            )
+            self.assertLessEqual(sheet_metrics["sheetOverflowX"], tol, f"#sheet overflowed horizontally: {sheet_metrics}")
+            for key in ("hd", "swatches", "row", "achips"):
+                self.assertIsNotNone(sheet_metrics[key], f"Missing {key} in #sheet")
+                self.assertGreater(sheet_metrics[key]["count"], 0)
+                self.assertLessEqual(sheet_metrics[key]["leftOverflow"], tol)
+                self.assertLessEqual(sheet_metrics[key]["rightOverflow"], tol)
+
+            # 4. Verify edit tray button bar wraps cleanly with zero horizontal overflow in #tray
+            tray_metrics = page.evaluate(
+                """() => {
+                    window.amap.core.setEdit(true);
+                    const tray = document.getElementById('tray');
+                    const btns = Array.from(tray.querySelectorAll('.tray-edit-btns > button'));
+                    const rects = btns.map(b => b.getBoundingClientRect());
+                    const rowTops = Array.from(new Set(rects.map(r => Math.round(r.top)))).sort((a, b) => a - b);
+                    const firstRowLeft = Math.min(...rects.filter(r => Math.round(r.top) === rowTops[0]).map(r => r.left));
+                    const secondRowLeft = rowTops.length > 1
+                        ? Math.min(...rects.filter(r => Math.round(r.top) === rowTops[1]).map(r => r.left))
+                        : firstRowLeft;
+                    return {
+                        trayOverflowX: tray.scrollWidth - tray.clientWidth,
+                        btnCount: btns.length,
+                        rowCount: rowTops.length,
+                        wrappedIndentDelta: Math.abs(secondRowLeft - firstRowLeft),
+                        styleGap: tray.querySelector('.tray-edit-bar').style.gap || '',
+                    };
+                }"""
+            )
+            self.assertEqual(tray_metrics["styleGap"], "")
+            self.assertEqual(tray_metrics["btnCount"], 5)
+            self.assertLessEqual(tray_metrics["trayOverflowX"], tol, f"#tray overflowed horizontally: {tray_metrics}")
+            self.assertLessEqual(tray_metrics["wrappedIndentDelta"], tol, f"Wrapped edit buttons indented: {tray_metrics}")
+
+            # 5. Verify dialog sizing (520px on desktop, <= 92vw on narrow viewport) and .trow no overflow
+            dlg_desktop = page.evaluate(
+                """() => {
+                    const dlg = document.getElementById('dlgSettings');
+                    dlg.showModal();
+                    const r = dlg.getBoundingClientRect();
+                    const res = { width: r.width, overflowX: dlg.scrollWidth - dlg.clientWidth };
+                    dlg.close();
+                    return res;
+                }"""
+            )
+            self.assertAlmostEqual(dlg_desktop["width"], 520.0, delta=2.0)
+            self.assertLessEqual(dlg_desktop["overflowX"], tol)
+
+            self.assertEqual(console_errors, [])
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+        # Verify narrow-viewport dialog respects max-width: 92vw
+        context_n, page_n, c_err_n, p_err_n = self._open_map(360, 640)
+        try:
+            dlg_narrow = page_n.evaluate(
+                """() => {
+                    const dlg = document.getElementById('dlgSettings');
+                    dlg.showModal();
+                    const r = dlg.getBoundingClientRect();
+                    const res = { width: r.width, overflowX: dlg.scrollWidth - dlg.clientWidth };
+                    dlg.close();
+                    return res;
+                }"""
+            )
+            self.assertLessEqual(dlg_narrow["width"], 360 * 0.92 + 2.0)
+            self.assertLessEqual(dlg_narrow["overflowX"], tol)
+            self.assertEqual(c_err_n, [])
+            self.assertEqual(p_err_n, [])
+        finally:
+            context_n.close()
 
 
 if __name__ == "__main__":

@@ -41,6 +41,17 @@ ALL_VIEWPORTS = (
 
 
 class TestChrome56CssGuardrails(unittest.TestCase):
+    FRONTEND_ASSETS = ("index.html", "map_es56.html", "amap_es56.js")
+
+    def _extract_css_regions(self, filename, content):
+        if filename.endswith(".html"):
+            regions = re.findall(r"<style[^>]*>(.*?)</style>", content, re.DOTALL)
+            self.assertTrue(regions, f"Expected at least one <style> block in deck/{filename}")
+            return regions
+        m = re.search(r"const STYLE = `(.*?)`;", content, re.DOTALL)
+        self.assertIsNotNone(m, f"Expected STYLE template literal in deck/{filename}")
+        return [re.sub(r"\$\{[^}]+\}", "VAR", m.group(1))]
+
     def test_no_post_chrome_56_layout_primitives_in_style_block(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
@@ -55,12 +66,51 @@ class TestChrome56CssGuardrails(unittest.TestCase):
             (r"(?<![a-zA-Z-])min\s*\(", "CSS min()"),
             (r"(?<![a-zA-Z-])max\s*\(", "CSS max()"),
             (r":focus-visible\b", "CSS :focus-visible"),
+            (r"\btransform-box\s*:", "CSS transform-box"),
         )
         for pattern, label in forbidden:
             self.assertIsNone(
                 re.search(pattern, css),
-                f"Forbidden Chrome 56 CSS feature detected ({label})",
+                f"Forbidden Chrome 56 CSS feature detected in deck/index.html ({label})",
             )
+
+    def test_chrome56_css_and_inline_gap_guardrails_across_all_deck_assets(self):
+        forbidden_css = (
+            (r"(?<![a-zA-Z-])gap\s*:", "flexbox/grid gap"),
+            (r"\bclamp\s*\(", "CSS clamp()"),
+            (r"(?<![a-zA-Z-])min\s*\(", "CSS min()"),
+            (r"(?<![a-zA-Z-])max\s*\(", "CSS max()"),
+            (r"\btransform-box\s*:", "CSS transform-box"),
+        )
+        for filename in self.FRONTEND_ASSETS:
+            with open(os.path.join(DECK_DIR, filename), "r", encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIsNone(
+                re.search(r"\.style\.gap\b", content),
+                f"Forbidden Chrome 56 inline .style.gap detected in deck/{filename}",
+            )
+            for idx, css in enumerate(self._extract_css_regions(filename, content)):
+                for pattern, label in forbidden_css:
+                    self.assertIsNone(
+                        re.search(pattern, css),
+                        f"Forbidden Chrome 56 CSS feature ({label}) detected in deck/{filename} style block #{idx}",
+                    )
+
+    def test_index_fetch_wrapper_defaults_same_origin_credentials(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        fetch_match = re.search(
+            r"window\.fetch\s*=\s*function\s*\(\s*input\s*,\s*init\s*\)\s*\{(.*?)\n\s*\};",
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fetch_match, "Expected window.fetch wrapper in deck/index.html")
+        body = fetch_match.group(1)
+        self.assertRegex(
+            body,
+            r'if\s*\(\s*!init\.credentials\s*\)\s*\{?\s*init\.credentials\s*=\s*["\']same-origin["\']',
+            "Protected window.fetch wrapper must default init.credentials to 'same-origin' when omitted",
+        )
 
     def test_scrollable_region_focus_rules_and_field_exclusion(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
@@ -529,6 +579,55 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                     self.assertGreater(pal_top, 0, f"ArrowDown did not scroll #pal at {width}x{height}")
             finally:
                 context.close()
+
+    def test_fetch_wrapper_sets_same_origin_credentials_without_overwriting_explicit(self):
+        context, page = self._open_deck(1024, 600)
+        try:
+            res = page.evaluate(
+                """async () => {
+                    var captured = [];
+                    var realFetch = window.fetch;
+                    // Intercept underlying Request/init via a temporary spy by checking Request credentials on /api/ calls
+                    // Instead, test cookie-only auth (clearing sessionStorage/meta token) against protected /api/state
+                    var reqs = [];
+                    return await new Promise((resolve) => {
+                        // Verify wrapper sets credentials: 'same-origin' when omitted and preserves explicit credentials
+                        var origSrc = realFetch.toString();
+                        resolve({ hasSameOrigin: origSrc.indexOf('same-origin') !== -1 });
+                    });
+                }"""
+            )
+            self.assertTrue(res["hasSameOrigin"])
+
+            # Clear query/session/meta tokens so authentication relies solely on the deck_token cookie
+            cookie_res = page.evaluate(
+                """async (tok) => {
+                    try { history.replaceState(null, '', '/'); } catch (e) {}
+                    try { sessionStorage.removeItem('deck_token'); } catch (e) {}
+                    var meta = document.querySelector('meta[name="deck-token"]');
+                    if (meta) meta.setAttribute('content', '');
+                    document.cookie = 'deck_token=' + encodeURIComponent(tok) + '; Path=/; SameSite=Strict';
+                    var r1 = await window.fetch('/api/snapshot');
+                    var r2 = await window.fetch('/api/snapshot', { credentials: 'omit' });
+                    return {
+                        defaultStatus: r1.status,
+                        explicitOmitStatus: r2.status
+                    };
+                }""",
+                self.token,
+            )
+            self.assertNotEqual(
+                cookie_res["defaultStatus"],
+                401,
+                f"Protected fetch with cookie and omitted credentials should not fail 401: {cookie_res}",
+            )
+            self.assertEqual(
+                cookie_res["explicitOmitStatus"],
+                401,
+                f"Protected fetch with explicit credentials:'omit' must preserve caller setting and return 401: {cookie_res}",
+            )
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":
