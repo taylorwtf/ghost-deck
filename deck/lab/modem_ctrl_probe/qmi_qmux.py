@@ -33,6 +33,7 @@ from . import (
     DEFAULT_QMI_TIMEOUT,
     STANDBY_NODE_ABSENT,
     STANDBY_NODE_BUSY,
+    STANDBY_NO_LISTENER,
     STANDBY_PERMISSION_DENIED,
     STANDBY_UNSUPPORTED,
 )
@@ -569,6 +570,8 @@ def _errno_to_standby(err: int) -> str:
         return STANDBY_PERMISSION_DENIED
     if err in (errno.ENOENT, errno.ENXIO, errno.ENODEV):
         return STANDBY_NODE_ABSENT
+    if err == errno.ECONNREFUSED:
+        return STANDBY_NO_LISTENER
     if err == errno.EBUSY:
         return STANDBY_NODE_BUSY
     return STANDBY_UNSUPPORTED

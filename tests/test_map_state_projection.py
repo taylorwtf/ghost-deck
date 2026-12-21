@@ -650,6 +650,267 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_paint_lamps_in_place_diffing_pulses_dragarc_and_edge_cases(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        s1_map = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204)}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+                page.route(
+                    "http://127.0.0.1/test-lamps",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;inset:0"></div></body></html>',
+                    ),
+                )
+                page.goto("http://127.0.0.1/test-lamps")
+                page.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                res = page.evaluate(
+                    """async (s1) => {
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      core.setStates(s1);
+
+                      // Wait for any initial on-transition pulses to finish cleaning up
+                      await new Promise((r) => setTimeout(r, 650));
+
+                      const lr1Id = "light.living_room_lr1";
+                      const ki1Id = "light.kitchen_ki1";
+                      const lr1Group = core.gLamps.querySelector(`[data-light="${lr1Id}"]`);
+                      const ki1Group = core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const lr1Grad = core.gDefs.querySelector(`[id="glow-${lr1Id}"]`);
+
+                      const origCreateNS = document.createElementNS.bind(document);
+                      let svgCreated = 0;
+                      document.createElementNS = function(ns, tag) {
+                        const el = origCreateNS(ns, tag);
+                        if (ns === "http://www.w3.org/2000/svg") svgCreated++;
+                        return el;
+                      };
+
+                      function countDetachments(fn) {
+                        let detachedLamps = 0;
+                        const mo = new MutationObserver(() => {});
+                        mo.observe(core.gLamps, { childList: true });
+                        svgCreated = 0;
+                        fn();
+                        const recs = mo.takeRecords();
+                        mo.disconnect();
+                        for (const r of recs) {
+                          for (const n of Array.from(r.removedNodes)) {
+                            if (n.tagName === "g" && n.classList && n.classList.contains("lamp")) {
+                              detachedLamps++;
+                            }
+                          }
+                        }
+                        return { detachedLamps, svgCreated };
+                      }
+
+                      // 1. paintEntity brightness change -> 0 SVG created, 0 g.lamp detached
+                      core.states[lr1Id].attributes.brightness = 128;
+                      const paintEntityStats = countDetachments(() => core.paintEntity(lr1Id));
+                      const lr1SameAfterPaintEntity = core.gLamps.querySelector(`[data-light="${lr1Id}"]`) === lr1Group;
+                      const lr1GradSame = core.gDefs.querySelector(`[id="glow-${lr1Id}"]`) === lr1Grad;
+                      const lr1LabelAfterBri = lr1Group.querySelector("text.lbl").textContent;
+
+                      // 2. openLightSheet / closeSheet -> 0 SVG created, 0 g.lamp detached, .sel toggled
+                      const openSheetStats = countDetachments(() => core.openLightSheet(lr1Id));
+                      const hasSelWhenOpen = lr1Group.classList.contains("sel");
+                      const closeSheetStats = countDetachments(() => core.closeSheet());
+                      const hasSelWhenClosed = lr1Group.classList.contains("sel");
+
+                      // 3. Edit-mode drag frames -> 0 SVG created, 0 g.lamp detached, clip-path removed outside rooms
+                      const lr1Light = core.L.lights.find((x) => x.e === lr1Id);
+                      const origX = lr1Light.x, origY = lr1Light.y;
+                      const hadClipInside = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+                      const dragInsideStats = countDetachments(() => {
+                        lr1Light.x = origX + 25;
+                        lr1Light.y = origY + 25;
+                        core.paintLamps();
+                      });
+                      const dragOutsideStats = countDetachments(() => {
+                        lr1Light.x = -50;
+                        lr1Light.y = -50;
+                        core.paintLamps();
+                      });
+                      const clipOutside = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+                      // Restore position
+                      lr1Light.x = origX;
+                      lr1Light.y = origY;
+                      core.paintLamps();
+                      const clipRestored = core._lampEls[lr1Id].haloOuter.getAttribute("clip-path");
+
+                      // 4. SMIL pulse survival across unrelated paintEntity and automatic cleanup after 600ms
+                      core.states[lr1Id].state = "off";
+                      core.paintEntity(lr1Id);
+                      const pulseEl = core.gHalo.querySelector("circle.pulse");
+                      const pulseConnectedBeforeUnrelated = !!(pulseEl && pulseEl.isConnected);
+                      core.states[ki1Id].attributes.brightness = 150;
+                      core.paintEntity(ki1Id);
+                      const pulseConnectedAfterUnrelated = !!(pulseEl && pulseEl.isConnected);
+                      await new Promise((r) => setTimeout(r, 650));
+                      const pulseConnectedAfterTimer = !!(pulseEl && pulseEl.isConnected);
+                      const remainingPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      // 5. .dragarc created by setRing and removed by endRing without detaching g.lamp
+                      core.startRing(ki1Id);
+                      core.setRing(ki1Id, 60);
+                      const dragArcCountDuring = core.gLamps.querySelectorAll(".dragarc").length;
+                      const endRingStats = countDetachments(() => core.endRing(ki1Id));
+                      const dragArcCountAfter = core.gLamps.querySelectorAll(".dragarc").length;
+                      const ki1SameAfterEndRing = core.gLamps.querySelector(`[data-light="${ki1Id}"]`) === ki1Group;
+
+                      // 6. l.kind change between spot and linear replaces halo shapes cleanly
+                      const origKind = lr1Light.kind;
+                      const haloTagBefore = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      lr1Light.kind = "linear";
+                      core.paintLamps();
+                      const haloTagLinear = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      const haloCountAfterLinear = core.gHalo.querySelectorAll(".halo").length;
+                      lr1Light.kind = origKind;
+                      core.paintLamps();
+                      const haloTagRestored = core._lampEls[lr1Id].haloOuter.tagName.toLowerCase();
+                      const haloCountAfterRestore = core.gHalo.querySelectorAll(".halo").length;
+
+                      // 7. Non-element children in gDefs must never cause TypeError
+                      const commentNode = document.createComment("defs-comment");
+                      const textNode = document.createTextNode("   ");
+                      core.gDefs.appendChild(commentNode);
+                      core.gDefs.appendChild(textNode);
+                      let defsError = null;
+                      try {
+                        core.paintLamps();
+                      } catch (err) {
+                        defsError = String(err);
+                      }
+                      const nonElemPreserved = commentNode.isConnected && textNode.isConnected;
+
+                      // 8. Light removal and undo/layout reset reconcile SVG nodes and gradients
+                      const origLightCount = core.L.lights.length;
+                      core.pushUndo();
+                      core.L.lights = core.L.lights.filter((x) => x.e !== ki1Id);
+                      core.paintLamps();
+                      const removedLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const removedGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
+                      const removedCachePresent = Object.prototype.hasOwnProperty.call(core._lampEls, ki1Id);
+                      const haloCountAfterRemove = core.gHalo.querySelectorAll(".halo").length;
+                      core.undo();
+                      const restoredLampPresent = !!core.gLamps.querySelector(`[data-light="${ki1Id}"]`);
+                      const restoredGradPresent = !!core.gDefs.querySelector(`[id="glow-${ki1Id}"]`);
+                      const restoredLightCount = core.L.lights.length;
+
+                      return {
+                        paintEntityStats,
+                        lr1SameAfterPaintEntity,
+                        lr1GradSame,
+                        lr1LabelAfterBri,
+                        openSheetStats,
+                        hasSelWhenOpen,
+                        closeSheetStats,
+                        hasSelWhenClosed,
+                        hadClipInside,
+                        dragInsideStats,
+                        dragOutsideStats,
+                        clipOutside,
+                        clipRestored,
+                        pulseConnectedBeforeUnrelated,
+                        pulseConnectedAfterUnrelated,
+                        pulseConnectedAfterTimer,
+                        remainingPulses,
+                        dragArcCountDuring,
+                        endRingStats,
+                        dragArcCountAfter,
+                        ki1SameAfterEndRing,
+                        haloTagBefore,
+                        haloTagLinear,
+                        haloCountAfterLinear,
+                        haloTagRestored,
+                        haloCountAfterRestore,
+                        defsError,
+                        nonElemPreserved,
+                        origLightCount,
+                        removedLampPresent,
+                        removedGradPresent,
+                        removedCachePresent,
+                        haloCountAfterRemove,
+                        restoredLampPresent,
+                        restoredGradPresent,
+                        restoredLightCount,
+                      };
+                    }""",
+                    s1_map,
+                )
+
+                # 1. paintEntity
+                self.assertEqual(res["paintEntityStats"]["detachedLamps"], 0)
+                self.assertEqual(res["paintEntityStats"]["svgCreated"], 0)
+                self.assertTrue(res["lr1SameAfterPaintEntity"])
+                self.assertTrue(res["lr1GradSame"])
+                self.assertIn("50%", res["lr1LabelAfterBri"])
+
+                # 2. openLightSheet / closeSheet
+                self.assertEqual(res["openSheetStats"]["detachedLamps"], 0)
+                self.assertEqual(res["openSheetStats"]["svgCreated"], 0)
+                self.assertTrue(res["hasSelWhenOpen"])
+                self.assertEqual(res["closeSheetStats"]["detachedLamps"], 0)
+                self.assertEqual(res["closeSheetStats"]["svgCreated"], 0)
+                self.assertFalse(res["hasSelWhenClosed"])
+
+                # 3. Edit-mode drag frames & clip-path outside rooms
+                self.assertEqual(res["dragInsideStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragInsideStats"]["svgCreated"], 0)
+                self.assertEqual(res["dragOutsideStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragOutsideStats"]["svgCreated"], 0)
+                self.assertTrue(res["hadClipInside"] and res["hadClipInside"].startswith("url(#clip-"))
+                self.assertIsNone(res["clipOutside"])
+                self.assertEqual(res["clipRestored"], res["hadClipInside"])
+
+                # 4. SMIL pulse survival and cleanup
+                self.assertTrue(res["pulseConnectedBeforeUnrelated"])
+                self.assertTrue(res["pulseConnectedAfterUnrelated"])
+                self.assertFalse(res["pulseConnectedAfterTimer"])
+                self.assertEqual(res["remainingPulses"], 0)
+
+                # 5. .dragarc lifecycle
+                self.assertEqual(res["dragArcCountDuring"], 1)
+                self.assertEqual(res["endRingStats"]["detachedLamps"], 0)
+                self.assertEqual(res["dragArcCountAfter"], 0)
+                self.assertTrue(res["ki1SameAfterEndRing"])
+
+                # 6. l.kind switch (spot <-> linear)
+                self.assertEqual(res["haloTagBefore"], "circle")
+                self.assertEqual(res["haloTagLinear"], "ellipse")
+                self.assertEqual(res["haloTagRestored"], "circle")
+                self.assertEqual(res["haloCountAfterLinear"], res["origLightCount"] * 2)
+                self.assertEqual(res["haloCountAfterRestore"], res["origLightCount"] * 2)
+
+                # 7. Non-element children in gDefs
+                self.assertIsNone(res["defsError"])
+                self.assertTrue(res["nonElemPreserved"])
+
+                # 8. Light removal & undo
+                self.assertFalse(res["removedLampPresent"])
+                self.assertFalse(res["removedGradPresent"])
+                self.assertFalse(res["removedCachePresent"])
+                self.assertEqual(res["haloCountAfterRemove"], (res["origLightCount"] - 1) * 2)
+                self.assertTrue(res["restoredLampPresent"])
+                self.assertTrue(res["restoredGradPresent"])
+                self.assertEqual(res["restoredLightCount"], res["origLightCount"])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

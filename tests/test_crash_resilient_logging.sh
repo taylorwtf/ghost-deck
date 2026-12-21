@@ -196,6 +196,12 @@ MOCK_DATE_BIN="$TMPDIR_ROOT/mock_date_bin"
 mkdir -p "$MOCK_DATE_BIN"
 cat > "$MOCK_DATE_BIN/date" <<'EOF'
 #!/bin/sh
+for _arg in "$@"; do
+  if [ "$_arg" = "+%s" ]; then
+    printf '12\n'
+    exit 0
+  fi
+done
 printf '19700101T000012Z\n'
 EOF
 chmod 755 "$MOCK_DATE_BIN/date"
@@ -431,40 +437,83 @@ assert_file_contains "verify_chroot_paths refusal reaches kmsg" "$KMSG" "[ghost-
 assert_file_contains "prepare_host_log refusal reaches kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED host_log:"
 chmod 755 "$BAD_CH"
 
-# 1f. Read-only or missing /dev/kmsg never fails or blocks
+# 1f. Read-only or missing /dev/kmsg never fails, blocks, or leaks stderr
 RO_KMSG="$TMPDIR_ROOT/ro_kmsg"
 : > "$RO_KMSG"
 chmod 444 "$RO_KMSG"
 KMSG="$RO_KMSG"
-if kmsg_log "should not fail on ro kmsg"; then
-  pass "kmsg_log succeeds silently when /dev/kmsg is read-only"
+_km_stderr=$(kmsg_log "should not fail on ro kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log succeeds with zero stderr when /dev/kmsg is read-only"
 else
-  fail "kmsg_log failed when /dev/kmsg is read-only"
+  fail "kmsg_log failed or leaked stderr when /dev/kmsg is read-only (rc=$_km_rc stderr='$_km_stderr')"
 fi
 KMSG="$TMPDIR_ROOT/does_not_exist_kmsg"
-if kmsg_log "should not fail on missing kmsg"; then
-  pass "kmsg_log succeeds silently when /dev/kmsg is absent"
+_km_stderr=$(kmsg_log "should not fail on missing kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log succeeds with zero stderr when /dev/kmsg is absent"
 else
-  fail "kmsg_log failed when /dev/kmsg is absent"
+  fail "kmsg_log failed or leaked stderr when /dev/kmsg is absent (rc=$_km_rc stderr='$_km_stderr')"
 fi
 SYM_KMSG_TARGET="$TMPDIR_ROOT/sym_kmsg_target"
 SYM_KMSG="$TMPDIR_ROOT/sym_kmsg"
 : > "$SYM_KMSG_TARGET"
 ln -s "$SYM_KMSG_TARGET" "$SYM_KMSG"
 KMSG="$SYM_KMSG"
-if kmsg_log "should not write through symlink kmsg" && [ ! -s "$SYM_KMSG_TARGET" ]; then
-  pass "kmsg_log skips symlink KMSG silently and returns 0"
+_km_stderr=$(kmsg_log "should not write through symlink kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$SYM_KMSG_TARGET" ]; then
+  pass "kmsg_log skips symlink KMSG silently with zero stderr and returns 0"
 else
-  fail "kmsg_log wrote through or failed on symlink KMSG"
+  fail "kmsg_log wrote through, failed, or leaked stderr on symlink KMSG (rc=$_km_rc stderr='$_km_stderr')"
 fi
 DIR_KMSG="$TMPDIR_ROOT/dir_kmsg"
 mkdir -p "$DIR_KMSG"
 KMSG="$DIR_KMSG"
-if kmsg_log "should not fail on directory kmsg"; then
-  pass "kmsg_log skips directory KMSG silently and returns 0"
+_km_stderr=$(kmsg_log "should not fail on directory kmsg" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  pass "kmsg_log skips directory KMSG silently with zero stderr and returns 0"
 else
-  fail "kmsg_log failed when KMSG is a directory"
+  fail "kmsg_log failed or leaked stderr when KMSG is a directory (rc=$_km_rc stderr='$_km_stderr')"
 fi
+
+# 1g. KMSG="" skips writing silently; KMSG_PATH fallback only applies when KMSG=/dev/kmsg
+FALLBACK_KMSG="$TMPDIR_ROOT/fallback_kmsg"
+OVERRIDE_KMSG="$TMPDIR_ROOT/override_kmsg"
+: > "$FALLBACK_KMSG"
+: > "$OVERRIDE_KMSG"
+KMSG=""
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "should skip when KMSG is empty" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$FALLBACK_KMSG" ]; then
+  pass "kmsg_log skips writing silently when KMSG is empty even if KMSG_PATH is set"
+else
+  fail "kmsg_log did not skip cleanly when KMSG is empty (rc=$_km_rc stderr='$_km_stderr')"
+fi
+KMSG="/dev/kmsg"
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "fallback to KMSG_PATH message" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
+  assert_file_contains "kmsg_log falls back to KMSG_PATH when KMSG=/dev/kmsg" "$FALLBACK_KMSG" "[ghost-deck] fallback to KMSG_PATH message"
+else
+  fail "kmsg_log failed or leaked stderr on KMSG_PATH fallback (rc=$_km_rc stderr='$_km_stderr')"
+fi
+: > "$FALLBACK_KMSG"
+KMSG="$OVERRIDE_KMSG"
+KMSG_PATH="$FALLBACK_KMSG"
+_km_stderr=$(kmsg_log "KMSG override wins" 2>&1)
+_km_rc=$?
+if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$FALLBACK_KMSG" ]; then
+  assert_file_contains "explicit KMSG override takes precedence over KMSG_PATH" "$OVERRIDE_KMSG" "[ghost-deck] KMSG override wins"
+else
+  fail "explicit KMSG override did not take precedence over KMSG_PATH (rc=$_km_rc stderr='$_km_stderr')"
+fi
+unset KMSG_PATH
 
 # ============================================================================
 # 2. deck/deck_watchdog.sh tests (sourced with DECK_WATCHDOG_LIB_ONLY=1)
@@ -600,6 +649,26 @@ fi
 
 assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] ==== stage2 service"
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
+if grep -F "99-deck:" "$S2_KMSG" >/dev/null 2>&1; then
+  fail "stage2-service.sh leaked legacy 99-deck: prefix to kmsg after sourcing boot/99-deck.sh"
+else
+  pass "stage2-service.sh has zero legacy 99-deck: lines in kmsg"
+fi
+
+# Verify Stage 2 preserves [ghost-deck] KMSG logging on kmsg_log after sourcing boot/99-deck.sh
+S2_POST_SOURCE_KMSG="$TMPDIR_ROOT/s2_post_source_kmsg"
+: > "$S2_POST_SOURCE_KMSG"
+_s2_ps_stderr=$(
+  KMSG="$S2_POST_SOURCE_KMSG" \
+  DECK_BOOT_LIB_ONLY=1 \
+  sh -c '. "$1"; kmsg_log "[STAGE2] post-source kmsg check"' _ "$REPO_ROOT/boot/99-deck.sh" 2>&1
+)
+_s2_ps_rc=$?
+if [ "$_s2_ps_rc" -eq 0 ] && [ -z "$_s2_ps_stderr" ]; then
+  assert_file_contains "Stage 2 keeps [ghost-deck] KMSG logging after sourcing boot/99-deck.sh" "$S2_POST_SOURCE_KMSG" "[ghost-deck] [STAGE2] post-source kmsg check"
+else
+  fail "Stage 2 post-source kmsg_log failed or leaked stderr (rc=$_s2_ps_rc stderr='$_s2_ps_stderr')"
+fi
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
 for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
@@ -630,6 +699,83 @@ else
   fail "stage2-service.sh did not rotate stage2-boot.log on startup"
 fi
 
+# 3b. Copy/chmod failure aborts truncation and symlinked .1 is refused in both 99-deck.sh and stage2-service.sh
+FAIL_CP_BIN="$TMPDIR_ROOT/fail_cp_bin"
+FAIL_CHMOD_BIN="$TMPDIR_ROOT/fail_chmod_bin"
+mkdir -p "$FAIL_CP_BIN" "$FAIL_CHMOD_BIN"
+cat > "$FAIL_CP_BIN/cp" <<'EOF'
+#!/bin/sh
+printf 'cp: No space left on device\n' >&2
+exit 1
+EOF
+cat > "$FAIL_CHMOD_BIN/chmod" <<'EOF'
+#!/bin/sh
+printf 'chmod: Operation not permitted\n' >&2
+exit 1
+EOF
+chmod 755 "$FAIL_CP_BIN/cp" "$FAIL_CHMOD_BIN/chmod"
+
+for _rot_script_name in 99-deck stage2-service; do
+  _rot_case="$TMPDIR_ROOT/rot_fail_${_rot_script_name}"
+  mkdir -p "$_rot_case"
+  chmod 700 "$_rot_case"
+  if [ "$_rot_script_name" = "99-deck" ]; then
+    _rot_src="DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
+  else
+    _rot_src="DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+  fi
+
+  # Simulated ENOSPC during cp leaves live deck.log untruncated and existing .1 intact
+  _flog="$_rot_case/cp_fail.log"
+  printf 'CRITICAL_LIVE_PAYLOAD_%s\n' "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > "$_flog"
+  printf 'EXISTING_BACKUP_1\n' > "${_flog}.1"
+  chmod 600 "$_flog" "${_flog}.1"
+  _orig_sz=$(get_size "$_flog")
+  PATH="$FAIL_CP_BIN:$_ORIG_PATH" sh -c "$_rot_src; rotate_log \"$_flog\" 32 3"
+  _cp_rc=$?
+  _after_sz=$(get_size "$_flog")
+  assert_eq "$_rot_script_name cp failure returns non-zero" "1" "$_cp_rc"
+  assert_eq "$_rot_script_name cp failure leaves deck.log untruncated" "$_orig_sz" "$_after_sz"
+  assert_file_contains "$_rot_script_name cp failure preserves deck.log content" "$_flog" "CRITICAL_LIVE_PAYLOAD_"
+  assert_file_contains "$_rot_script_name cp failure preserves existing .1 backup" "${_flog}.1" "EXISTING_BACKUP_1"
+  if [ ! -e "${_flog}.rotate.lock" ]; then
+    pass "$_rot_script_name cp failure cleans up rotate lock"
+  else
+    fail "$_rot_script_name cp failure left rotate lock behind"
+  fi
+
+  # Simulated chmod failure leaves live deck.log untruncated
+  _clog="$_rot_case/chmod_fail.log"
+  printf 'CHMOD_LIVE_PAYLOAD_%s\n' "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" > "$_clog"
+  chmod 600 "$_clog"
+  _c_orig_sz=$(get_size "$_clog")
+  PATH="$FAIL_CHMOD_BIN:$_ORIG_PATH" sh -c "$_rot_src; rotate_log \"$_clog\" 32 3"
+  _chmod_rc=$?
+  _c_after_sz=$(get_size "$_clog")
+  assert_eq "$_rot_script_name chmod failure returns non-zero" "1" "$_chmod_rc"
+  assert_eq "$_rot_script_name chmod failure leaves deck.log untruncated" "$_c_orig_sz" "$_c_after_sz"
+  if [ ! -e "${_clog}.1" ]; then
+    pass "$_rot_script_name chmod failure does not install unhardened .1 backup"
+  else
+    fail "$_rot_script_name chmod failure created .1 backup"
+  fi
+
+  # Symlinked deck.log.1 is refused without following target or truncating deck.log
+  _slog="$_rot_case/sym_b1.log"
+  _canary="$_rot_case/canary.txt"
+  printf 'CANARY_UNTOUCHED\n' > "$_canary"
+  printf 'SYM_LIVE_PAYLOAD_%s\n' "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" > "$_slog"
+  chmod 600 "$_slog" "$_canary"
+  ln -s "$_canary" "${_slog}.1"
+  _s_orig_sz=$(get_size "$_slog")
+  sh -c "$_rot_src; rotate_log \"$_slog\" 32 3"
+  _sym_rc=$?
+  _s_after_sz=$(get_size "$_slog")
+  assert_eq "$_rot_script_name symlinked .1 returns non-zero" "1" "$_sym_rc"
+  assert_eq "$_rot_script_name symlinked .1 leaves deck.log untruncated" "$_s_orig_sz" "$_s_after_sz"
+  assert_eq "$_rot_script_name symlinked .1 leaves canary target untouched" "CANARY_UNTOUCHED" "$(cat "$_canary")"
+done
+
 # ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================
@@ -646,6 +792,116 @@ for _target in \
     pass "$_target has zero references to /data/local/deck.log"
   fi
 done
+
+# ============================================================================
+# 5. Boot rotate_log hardening regressions (99-deck.sh, stage2-service.sh, bcb_hygiene.sh)
+# ============================================================================
+RL_TEST_ROOT="$TMPDIR_ROOT/rotate_log_hardening"
+mkdir -p "$RL_TEST_ROOT/bin_nonnum_date" "$RL_TEST_ROOT/bin_fail_date" "$RL_TEST_ROOT/bin_fail_cp" "$RL_TEST_ROOT/bin_fail_chmod"
+
+cat > "$RL_TEST_ROOT/bin_nonnum_date/date" <<'EOF'
+#!/bin/sh
+printf '19700101T000012Z\n'
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_date/date" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_cp/cp" <<'EOF'
+#!/bin/sh
+if [ -n "${2:-}" ]; then
+  printf 'PARTIAL_COPY' > "$2" 2>/dev/null || true
+fi
+exit 1
+EOF
+cat > "$RL_TEST_ROOT/bin_fail_chmod/chmod" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 \
+  "$RL_TEST_ROOT/bin_nonnum_date/date" \
+  "$RL_TEST_ROOT/bin_fail_date/date" \
+  "$RL_TEST_ROOT/bin_fail_cp/cp" \
+  "$RL_TEST_ROOT/bin_fail_chmod/chmod"
+
+_run_boot_rotate_case() {
+  _rb_label="$1"
+  _rb_load_cmd="$2"
+  _rb_case_dir="$RL_TEST_ROOT/$_rb_label"
+  mkdir -p "$_rb_case_dir"
+
+  # 5a. Non-numeric date +%s does not abort and still rotates cleanly
+  _rb_log="$_rb_case_dir/nonnum.log"
+  printf 'NONNUM_PAYLOAD_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$_rb_log"
+  PATH="$RL_TEST_ROOT/bin_nonnum_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_log"
+  assert_eq "$_rb_label: non-numeric date +%s returns 0" "0" "$?"
+  assert_file_contains "$_rb_label: non-numeric date +%s creates .1 backup" "${_rb_log}.1" "NONNUM_PAYLOAD_"
+  assert_eq "$_rb_label: non-numeric date +%s truncates active log" "0" "$(wc -c < "$_rb_log" | tr -d '[:space:]')"
+  if [ ! -e "${_rb_log}.rotate.lock" ]; then
+    pass "$_rb_label: non-numeric date +%s releases lock"
+  else
+    fail "$_rb_label: non-numeric date +%s left lock behind"
+  fi
+
+  # 5b. Failing date +%s under an active lock exits bounded without reclaiming lock
+  _rb_lock_log="$_rb_case_dir/locked.log"
+  printf 'LOCKED_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$_rb_lock_log"
+  mkdir -p "${_rb_lock_log}.rotate.lock"
+  printf '999999 1\n' > "${_rb_lock_log}.rotate.lock/owner"
+  if command -v timeout >/dev/null 2>&1; then
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" timeout 5 sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    _rb_rc=$?
+  else
+    PATH="$RL_TEST_ROOT/bin_fail_date:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 1 1" _ "$_rb_lock_log"
+    _rb_rc=$?
+  fi
+  assert_eq "$_rb_label: failing date +%s under active lock exits 0 within timeout" "0" "$_rb_rc"
+  if [ -d "${_rb_lock_log}.rotate.lock" ] && [ -f "${_rb_lock_log}.rotate.lock/owner" ]; then
+    pass "$_rb_label: failing date +%s does not reclaim active lock"
+  else
+    fail "$_rb_label: failing date +%s unexpectedly reclaimed active lock"
+  fi
+  assert_file_contains "$_rb_label: failing date +%s under active lock preserves active log" "$_rb_lock_log" "LOCKED_PAYLOAD_"
+  rm -rf "${_rb_lock_log}.rotate.lock"
+
+  # 5c. Failing cp returns 1, preserves active log, removes partial temp/backup, and releases lock
+  _rb_cp_log="$_rb_case_dir/fail_cp.log"
+  printf 'KEEP_ME_ON_CP_FAIL_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n' > "$_rb_cp_log"
+  PATH="$RL_TEST_ROOT/bin_fail_cp:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_cp_log"
+  assert_eq "$_rb_label: failing cp returns 1" "1" "$?"
+  assert_file_contains "$_rb_label: failing cp preserves active log contents" "$_rb_cp_log" "KEEP_ME_ON_CP_FAIL_"
+  if [ ! -e "${_rb_cp_log}.1" ]; then
+    pass "$_rb_label: failing cp removes partial .1 backup"
+  else
+    fail "$_rb_label: failing cp left partial .1 backup behind"
+  fi
+  if [ ! -e "${_rb_cp_log}.rotate.lock" ]; then
+    pass "$_rb_label: failing cp releases lock"
+  else
+    fail "$_rb_label: failing cp left lock behind"
+  fi
+
+  # 5d. Failing chmod after cp returns 1, leaves active log untruncated, does not install .1, and releases lock
+  _rb_chmod_log="$_rb_case_dir/fail_chmod.log"
+  printf 'CHMOD_FAIL_OK_DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n' > "$_rb_chmod_log"
+  PATH="$RL_TEST_ROOT/bin_fail_chmod:$_ORIG_PATH" sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_chmod_log"
+  assert_eq "$_rb_label: failing chmod after cp returns 1" "1" "$?"
+  assert_file_contains "$_rb_label: failing chmod after cp preserves active log" "$_rb_chmod_log" "CHMOD_FAIL_OK_"
+  if [ ! -e "${_rb_chmod_log}.1" ]; then
+    pass "$_rb_label: failing chmod after cp does not install unhardened .1 backup"
+  else
+    fail "$_rb_label: failing chmod after cp installed unhardened .1 backup"
+  fi
+  if [ ! -e "${_rb_chmod_log}.rotate.lock" ]; then
+    pass "$_rb_label: failing chmod after cp releases lock"
+  else
+    fail "$_rb_label: failing chmod after cp left lock behind"
+  fi
+}
+
+_run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
+_run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+_run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

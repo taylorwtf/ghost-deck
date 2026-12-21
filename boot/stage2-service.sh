@@ -4,6 +4,7 @@
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
 STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
@@ -85,10 +86,22 @@ get_mtime() {
   printf '%s\n' "$_out"
 }
 
+_rotate_now_epoch() {
+  _rne_out=$(date +%s 2>/dev/null) || _rne_out=""
+  case "$_rne_out" in
+    ''|*[!0-9]*|0?*) printf '0\n' ;;
+    *) printf '%s\n' "$_rne_out" ;;
+  esac
+}
+
 _rotate_lock_is_stale() {
   _rl_dir="$1"
   _rl_stale_secs="$2"
   _rl_now="$3"
+
+  case "$_rl_now" in
+    ''|*[!0-9]*|0|0?*) return 1 ;;
+  esac
 
   _rl_ts=""
   if [ -f "$_rl_dir/owner" ] && [ ! -L "$_rl_dir/owner" ]; then
@@ -145,8 +158,10 @@ rotate_log() {
   fi
 
   _acquired=0
-  _start_ts=$(date +%s 2>/dev/null) || _start_ts=0
+  _start_ts=$(_rotate_now_epoch)
   _deadline=$((_start_ts + _wait_secs))
+  _max_steps=$((_wait_secs * 20))
+  _wait_steps=0
   _attempt=0
   while true; do
     if [ -L "$_lock_dir" ]; then
@@ -154,8 +169,8 @@ rotate_log() {
     fi
     if mkdir "$_lock_dir" 2>/dev/null; then
       chmod 700 "$_lock_dir" 2>/dev/null || true
-      _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-      printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" 2>/dev/null || true
+      _now_ts=$(_rotate_now_epoch)
+      ( umask 077 && [ ! -L "$_lock_dir/owner" ] && printf '%s %s\n' "$$" "$_now_ts" > "$_lock_dir/owner" ) 2>/dev/null || true
       _acquired=1
       break
     fi
@@ -164,8 +179,8 @@ rotate_log() {
       return 0
     fi
 
-    _now_ts=$(date +%s 2>/dev/null) || _now_ts=0
-    if _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
+    _now_ts=$(_rotate_now_epoch)
+    if [ "$_now_ts" -gt 0 ] && _rotate_lock_is_stale "$_lock_dir" "$_stale_secs" "$_now_ts"; then
       _attempt=$((_attempt + 1))
       _reclaim="${_lock_dir}.reclaim.$$.${_attempt}"
       if mv "$_lock_dir" "$_reclaim" 2>/dev/null; then
@@ -174,39 +189,70 @@ rotate_log() {
       fi
     fi
 
-    if [ "$_now_ts" -gt "$_deadline" ] || [ "$_wait_secs" -eq 0 ]; then
+    if [ "$_wait_secs" -eq 0 ] || [ "$_wait_steps" -ge "$_max_steps" ]; then
       return 0
     fi
-    sleep 0.05 2>/dev/null || sleep 1
+    if [ "$_start_ts" -gt 0 ] && [ "$_now_ts" -gt "$_deadline" ]; then
+      return 0
+    fi
+    if sleep 0.05 2>/dev/null; then
+      _wait_steps=$((_wait_steps + 1))
+    else
+      sleep 1 2>/dev/null || true
+      _wait_steps=$((_wait_steps + 20))
+    fi
   done
 
   if [ "$_acquired" -ne 1 ]; then
     return 0
   fi
 
+  _rot_rc=0
   if [ ! -L "$_log" ] && [ -f "$_log" ]; then
     _size=$(get_size "$_log") || _size=0
     if [ "$_size" -ge "$_max_bytes" ]; then
+      _rot_ok=1
       if [ "$_max_backups" -gt 0 ]; then
-        rm -f "${_log}.${_max_backups}" 2>/dev/null
-        _i=$((_max_backups - 1))
-        while [ "$_i" -ge 1 ]; do
-          _next=$((_i + 1))
-          if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
-            mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+        if [ -L "${_log}.1" ]; then
+          _rot_ok=0
+        else
+          _tmp="${_log}.1.tmp.$$"
+          if [ -L "$_tmp" ]; then
+            _rot_ok=0
+          else
+            rm -f "$_tmp" 2>/dev/null || true
+            if ( umask 077 && cp "$_log" "$_tmp" ) 2>/dev/null && [ ! -L "$_tmp" ] && chmod 600 "$_tmp" 2>/dev/null; then
+              rm -f "${_log}.${_max_backups}" 2>/dev/null || true
+              _i=$((_max_backups - 1))
+              while [ "$_i" -ge 1 ]; do
+                _next=$((_i + 1))
+                if [ -f "${_log}.${_i}" ] && [ ! -L "${_log}.${_i}" ]; then
+                  mv -f "${_log}.${_i}" "${_log}.${_next}" 2>/dev/null || true
+                fi
+                _i=$((_i - 1))
+              done
+              if [ -L "${_log}.1" ] || ! mv -f "$_tmp" "${_log}.1" 2>/dev/null; then
+                rm -f "$_tmp" 2>/dev/null || true
+                _rot_ok=0
+              fi
+            else
+              rm -f "$_tmp" 2>/dev/null || true
+              _rot_ok=0
+            fi
           fi
-          _i=$((_i - 1))
-        done
-        rm -f "${_log}.1" 2>/dev/null
-        cp "${_log}" "${_log}.1" 2>/dev/null && chmod 600 "${_log}.1" 2>/dev/null || true
+        fi
       fi
-      : > "${_log}" 2>/dev/null || true
+      if [ "$_rot_ok" -eq 1 ]; then
+        : > "${_log}" 2>/dev/null || true
+      else
+        _rot_rc=1
+      fi
     fi
   fi
 
   rm -f "$_lock_dir/owner" 2>/dev/null || true
   rmdir "$_lock_dir" 2>/dev/null || rm -rf "$_lock_dir" 2>/dev/null || true
-  return 0
+  return "$_rot_rc"
 }
 
 stage2_log() {
@@ -539,6 +585,108 @@ _s2_port_8400_listening() {
   return 1
 }
 
+_s2_generate_hex_secret_32() {
+  _ghs_val=""
+  if [ -r /dev/urandom ] && command -v od >/dev/null 2>&1; then
+    _ghs_val=$(od -An -tx1 -N32 /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && [ -r /dev/urandom ] && command -v hexdump >/dev/null 2>&1; then
+    _ghs_val=$(hexdump -vn32 -e '1/1 "%02x"' /dev/urandom 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v openssl >/dev/null 2>&1; then
+    _ghs_val=$(openssl rand -hex 32 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  if [ "${#_ghs_val}" -ne 64 ] && command -v python3 >/dev/null 2>&1; then
+    _ghs_val=$(python3 -c 'import secrets; print(secrets.token_hex(32))' 2>/dev/null | tr -d ' \t\r\n')
+  fi
+  case "$_ghs_val" in
+    ''|*[!0-9a-fA-F]*) return 1 ;;
+  esac
+  if [ "${#_ghs_val}" -ne 64 ]; then
+    return 1
+  fi
+  printf '%s\n' "$_ghs_val"
+  return 0
+}
+
+_s2_provision_usb_pull_token() {
+  _tok_file="${1:-${USB_PULL_TOKEN_FILE:-}}"
+  _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+
+  if [ -z "$_tok_file" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: empty token path"
+    return 1
+  fi
+
+  if [ -L "$_tok_file" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): symlink"
+    return 1
+  fi
+
+  if [ -e "$_tok_file" ]; then
+    if [ ! -f "$_tok_file" ]; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): not a regular file"
+      return 1
+    fi
+    return 0
+  fi
+
+  _tok_dir=$(dirname "$_tok_file")
+  if [ ! -e "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
+    mkdir -p "$_tok_dir" 2>/dev/null && chmod 700 "$_tok_dir" 2>/dev/null || true
+  fi
+
+  if ! _s2_verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+    return 1
+  fi
+
+  _tok_val=$(_s2_generate_hex_secret_32) || {
+    _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+    return 1
+  }
+
+  _tok_tmp="${_tok_file}.tmp.$$"
+  if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: temp path $_tok_tmp already exists"
+    return 1
+  fi
+
+  if ! (
+    umask 077
+    printf '%s\n' "$_tok_val" > "$_tok_tmp"
+  ) 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to write temp usb_pull_token $_tok_tmp"
+    return 1
+  fi
+
+  chmod 600 "$_tok_tmp" 2>/dev/null || {
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to chmod 0600 on $_tok_tmp"
+    return 1
+  }
+
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+    chown 0:0 "$_tok_tmp" 2>/dev/null || true
+  fi
+
+  if [ -e "$_tok_file" ] || [ -L "$_tok_file" ]; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    return 0
+  fi
+
+  if ! mv -f "$_tok_tmp" "$_tok_file" 2>/dev/null; then
+    rm -f "$_tok_tmp" 2>/dev/null || true
+    _s2_log "[STAGE2] WARN: failed to install usb_pull_token $_tok_file"
+    return 1
+  fi
+
+  sync 2>/dev/null || true
+  stage2_log "provisioned usb_pull_token (0600)"
+  return 0
+}
+
 _s2_launch_py() {
   _lp_name="$1"
   _lp_rel="$2"
@@ -607,9 +755,27 @@ stage2_main() {
     TRUST_ERR="wifi sockets source $WIFI_SOCKETS_SRC is a symlink"
   fi
 
-  if [ "$_s2_ch_trusted" -eq 1 ] && [ -L "$WIFI_SOCKETS_DST" ]; then
-    _s2_ch_trusted=0
-    TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+  if [ "$_s2_ch_trusted" -eq 1 ]; then
+    if [ -L "$WIFI_SOCKETS_DST" ]; then
+      _s2_ch_trusted=0
+      TRUST_ERR="wifi sockets target $WIFI_SOCKETS_DST is a symlink"
+    else
+      case "$WIFI_SOCKETS_DST" in
+        "$CH"/*)
+          _s2_cur=$(dirname "$WIFI_SOCKETS_DST")
+          while [ "$_s2_cur" != "$CH" ] && [ "$_s2_cur" != "/" ] && [ "$_s2_cur" != "." ]; do
+            if [ -L "$_s2_cur" ]; then
+              _s2_ch_trusted=0
+              TRUST_ERR="wifi sockets target parent $_s2_cur is a symlink"
+              break
+            fi
+            _s2_next=$(dirname "$_s2_cur")
+            [ "$_s2_next" != "$_s2_cur" ] || break
+            _s2_cur="$_s2_next"
+          done
+          ;;
+      esac
+    fi
   fi
 
   if [ "$_s2_ch_trusted" -ne 1 ]; then
@@ -814,6 +980,7 @@ stage2_main() {
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
     fi
   fi
+  _s2_provision_usb_pull_token || true
   if ! pgrep -f usb_pull >/dev/null; then
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))

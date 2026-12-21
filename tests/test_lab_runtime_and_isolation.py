@@ -187,6 +187,142 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertLessEqual(runtime.sqlite_db_bytes(db_path), 65536)
         conn.close()
 
+    def test_sqlite_pruner_per_table_retention_and_skip_missing(self) -> None:
+        db_path = os.path.join(self.tmpdir, "per_table.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE short_t (ts REAL)")
+        conn.execute("CREATE TABLE long_t (last REAL)")
+        now = 1_750_000_000.0
+        conn.executemany("INSERT INTO short_t VALUES(?)", [(now - 2000,), (now - 100,)])
+        conn.executemany("INSERT INTO long_t VALUES(?)", [(now - 20000,), (now - 5000,)])
+        conn.commit()
+
+        res = runtime.prune_sqlite_tables(
+            conn,
+            [
+                ("short_t", "ts", 1000.0),
+                ("long_t", "last", 10000.0),
+                ("missing_t", "ts", 1000.0),
+            ],
+            now=now,
+            max_db_bytes=10 * 1024 * 1024,
+            db_path=db_path,
+            skip_missing_tables=True,
+        )
+        self.assertFalse(res["skipped"])
+        self.assertEqual(res["per_table"]["short_t"], 1)
+        self.assertEqual(res["per_table"]["long_t"], 1)
+        self.assertEqual(res["per_table"]["missing_t"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM short_t").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM long_t").fetchone()[0], 1)
+        conn.close()
+
+    def test_sqlite_pruner_multi_batch_size_cap_vacuums_at_most_once(self) -> None:
+        db_path = os.path.join(self.tmpdir, "multi_batch_vacuum.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO events VALUES(?, ?)",
+            [(now - 300.0 + i, "Z" * 2048) for i in range(250)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 131072
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling * 3)
+
+        traced_sql: list[str] = []
+        conn.set_trace_callback(traced_sql.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=25,
+                max_batches=20,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        vacuum_calls = [s for s in traced_sql if s.strip().upper().startswith("VACUUM")]
+        self.assertGreater(res["size_pruned"], 25)
+        self.assertEqual(len(vacuum_calls), 1)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        self.assertLessEqual(res["db_bytes"], ceiling)
+        conn.close()
+
+    def test_sqlite_pruner_retention_freelist_vacuums_once_without_extra_deletes(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "retention_freelist.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        expired = [(now - 9000.0 + i, "X" * 2048) for i in range(150)]
+        recent = [(now - 10.0 + i, "Y" * 2048) for i in range(10)]
+        conn.executemany("INSERT INTO events VALUES(?, ?)", expired + recent)
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        ceiling = 131072
+        self.assertGreater(runtime.sqlite_db_bytes(db_path), ceiling * 2)
+
+        traced_sql: list[str] = []
+        conn.set_trace_callback(traced_sql.append)
+        try:
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=3600.0,
+                max_db_bytes=ceiling,
+                db_path=db_path,
+                batch_size=50,
+                max_batches=10,
+            )
+        finally:
+            conn.set_trace_callback(None)
+
+        vacuum_calls = [s for s in traced_sql if s.strip().upper().startswith("VACUUM")]
+        self.assertEqual(res["deleted"], 150)
+        self.assertEqual(res["size_pruned"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 10)
+        self.assertEqual(len(vacuum_calls), 1)
+        self.assertLessEqual(runtime.sqlite_db_bytes(db_path), ceiling)
+        conn.close()
+
+    def test_sqlite_live_bytes_falls_back_on_pragma_error(self) -> None:
+        db_path = os.path.join(self.tmpdir, "fallback.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        conn.execute("INSERT INTO events VALUES(1.0, ?)", ("A" * 4096,))
+        conn.commit()
+        conn.close()
+
+        expected = runtime.sqlite_db_bytes(db_path)
+
+        class _ErrorConn:
+            def execute(self, _sql: str) -> None:
+                raise sqlite3.OperationalError("database is locked")
+
+        class _EmptyCursor:
+            def fetchone(self) -> None:
+                return None
+
+        class _EmptyConn:
+            def execute(self, _sql: str) -> _EmptyCursor:
+                return _EmptyCursor()
+
+        self.assertEqual(runtime._sqlite_live_bytes(_ErrorConn(), db_path), expected)
+        self.assertEqual(runtime._sqlite_live_bytes(_EmptyConn(), db_path), expected)
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -194,6 +330,38 @@ class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_wifi_phy_probe_creates_ts_indexes_used_by_prune_queries(self) -> None:
+        db_path = os.path.join(self.tmpdir, "wifi_phy_idx.db")
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            for tbl in wifi_phy_probe.LAB_DB_TABLES:
+                idx_name = f"idx_{tbl}_ts"
+                self.assertIn(idx_name, indexes)
+                ret_plan = " ".join(
+                    str(r[-1])
+                    for r in conn.execute(
+                        f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} WHERE ts < ? LIMIT ?",
+                        (1_750_000_000.0, 100),
+                    ).fetchall()
+                )
+                self.assertIn(idx_name, ret_plan)
+                cap_plan = " ".join(
+                    str(r[-1])
+                    for r in conn.execute(
+                        f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} ORDER BY ts ASC, rowid ASC LIMIT ?",
+                        (100,),
+                    ).fetchall()
+                )
+                self.assertIn(idx_name, cap_plan)
+        finally:
+            conn.close()
 
     def test_wifi_phy_probe_prunes_all_tables_and_caps_jsonl(self) -> None:
         db_path = os.path.join(self.tmpdir, "wifi_phy.db")

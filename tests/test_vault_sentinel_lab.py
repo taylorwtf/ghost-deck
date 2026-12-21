@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -34,6 +36,7 @@ from deck.lab.vault_sentinel.gates import evaluate_all_gates
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
+    enforce_out_cap,
     release_exclusive_lock,
     write_json_atomic,
 )
@@ -46,12 +49,17 @@ from deck.lab.vault_sentinel.sentinel import (
     parse_trace_event_counts,
 )
 from deck.lab.vault_sentinel.vault_ledger import (
+    CHECKPOINT_ROW_TYPE,
     HwrngUnavailableError,
+    compute_chain_hash,
+    compute_entry_signature,
+    discover_ledger_epochs,
     hash_confined_ring_file,
     read_hwrng_bytes,
     seal_ring_manifest,
 )
 from deck.lab.vault_sentinel.verify import (
+    CORE_FIELDS,
     run_tamper_detection_check,
     verify_ledger_and_files,
 )
@@ -495,6 +503,185 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(ver["verified_count"], 2)
         self.assertEqual(ver["errors"], [])
 
+    def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res["sealed_new"], 5)
+        self.assertEqual(res["total_sealed"], 5)
+
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        epochs = discover_ledger_epochs(ledger_path)
+        self.assertGreaterEqual(len(epochs), 3)
+        self.assertEqual(epochs[-1], ledger_path)
+
+        # Every rolled-over epoch after the first must start with a signed checkpoint
+        for idx in range(1, len(epochs)):
+            first_line = (
+                epochs[idx].read_text(encoding="utf-8").splitlines()[0]
+            )
+            ckpt = json.loads(first_line)
+            self.assertEqual(ckpt["row_type"], CHECKPOINT_ROW_TYPE)
+            self.assertEqual(ckpt["prev_epoch_file"], epochs[idx - 1].name)
+            prev_last = json.loads(
+                epochs[idx - 1].read_text(encoding="utf-8").splitlines()[-1]
+            )
+            self.assertEqual(ckpt["prev_epoch_seq"], prev_last["seq"])
+            self.assertEqual(ckpt["prev_chain_hash"], prev_last["chain_hash"])
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 5)
+        self.assertEqual(ver["epochs_verified"], len(epochs))
+        self.assertEqual(ver["verified_checkpoints"], len(epochs) - 1)
+        self.assertEqual(ver["errors"], [])
+
+        # Re-running seal_ring_manifest must produce zero duplicate seals
+        res2 = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res2["sealed_new"], 0)
+        self.assertEqual(res2["total_sealed"], 5)
+        self.assertEqual(discover_ledger_epochs(ledger_path), epochs)
+
+        # Tamper self-check must also pass across multi-epoch ledgers
+        tamper = run_tamper_detection_check(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+            out_dir=self.out_dir,
+        )
+        self.assertTrue(tamper["passed"], tamper)
+        self.assertTrue(tamper["file_tamper_detected"])
+        self.assertTrue(tamper["ledger_tamper_detected"])
+
+        # Removing an intermediate archived epoch must break verification
+        epochs[1].unlink()
+        ver_missing = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_missing["passed"])
+        self.assertTrue(len(ver_missing["errors"]) > 0)
+
+    def test_tamper_detection_check_handles_usb_prefixed_segments(self) -> None:
+        usb_ring = self.root / "usb_ring"
+        usb_ring.mkdir()
+        usb_db = self.root / "usb_only_rf.db"
+        conn = sqlite3.connect(str(usb_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx in range(1, 4):
+                raw_name = f"usb_seg_{idx:03d}.dlf"
+                payload = f"USB-RING-SEGMENT-{idx:03d}-PAYLOAD-".encode("ascii") * 32
+                (usb_ring / raw_name).write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (f"usb__{raw_name}", len(payload), digest, 1760000100.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        usb_out = self.root / "usb_out"
+        seal_res = seal_ring_manifest(
+            out_dir=usb_out,
+            rfdb_path=usb_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(seal_res["sealed_new"], 3)
+
+        report = run_tamper_detection_check(
+            ledger_path=usb_out / "vault_ledger.jsonl",
+            key_path=usb_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+            out_dir=usb_out,
+        )
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        file_errs = [e["err"] for e in report["file_tamper_errors"]]
+        self.assertIn("file_sha_mismatch", file_errs)
+
+    def test_verify_rejects_extra_json_keys(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        row = json.loads(lines[0])
+        row["unexpected_injected_key"] = "evil"
+        lines[0] = json.dumps(row, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("unexpected_keys", errs)
+
+    def test_verify_rejects_invalid_algorithm(self) -> None:
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_meta = json.loads(
+            (self.out_dir / "vault_key.json").read_text(encoding="utf-8")
+        )
+        key_bytes = bytes.fromhex(key_meta["key_hex"])
+
+        lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        # Mutate the last row's algorithm to "NONE" and re-sign it so only
+        # explicit algorithm validation catches the downgrade.
+        last_row = json.loads(lines[-1])
+        last_row["algorithm"] = "NONE"
+        core = {k: last_row[k] for k in CORE_FIELDS}
+        last_row["chain_hash"] = compute_chain_hash(core)
+        last_row["signature"] = compute_entry_signature(
+            key_bytes, core, last_row["chain_hash"]
+        )
+        lines[-1] = json.dumps(last_row, sort_keys=True, separators=(",", ":"))
+        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver["passed"])
+        errs = [e["err"] for e in ver["errors"]]
+        self.assertIn("invalid_algorithm", errs)
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -631,6 +818,39 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         )
         self.assertLessEqual(rot_total, 1200)
 
+    def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        active = self.out_dir / "vault_ledger.jsonl"
+        epoch1 = self.out_dir / "vault_ledger.000001.jsonl"
+        epoch2 = self.out_dir / "vault_ledger.000002.jsonl"
+        active.write_text('{"seq":3}\n' * 20, encoding="utf-8")
+        epoch1.write_text('{"seq":1}\n' * 20, encoding="utf-8")
+        epoch2.write_text('{"seq":2}\n' * 20, encoding="utf-8")
+
+        rot1 = self.out_dir / "anomalies.jsonl.1000.rot"
+        rot2 = self.out_dir / "anomalies.jsonl"
+        rot1.write_text("A" * 500, encoding="utf-8")
+        rot2.write_text("B" * 500, encoding="utf-8")
+
+        removed = enforce_out_cap(self.out_dir, max_bytes=1)
+        self.assertIn("anomalies.jsonl.1000.rot", removed)
+        self.assertIn("anomalies.jsonl", removed)
+        self.assertTrue(active.is_file())
+        self.assertTrue(epoch1.is_file())
+        self.assertTrue(epoch2.is_file())
+        self.assertEqual(active.read_text(encoding="utf-8"), '{"seq":3}\n' * 20)
+        self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
+        self.assertEqual(epoch2.read_text(encoding="utf-8"), '{"seq":2}\n' * 20)
+
+        # Even if passed as keep_file, protected epoch files must not be truncated
+        removed_keep = enforce_out_cap(
+            self.out_dir, max_bytes=1, keep_file=epoch1.name
+        )
+        self.assertEqual(removed_keep, [])
+        self.assertEqual(epoch1.read_text(encoding="utf-8"), '{"seq":1}\n' * 20)
+
     def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
         sample = (
             "# comment line\n"
@@ -645,6 +865,142 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(counts, {"sched_switch": 2, "cpu_frequency": 1, "netif_rx": 0})
         self.assertTrue(collect_cpufreq_snapshot(self.sys_root)["available"])
         self.assertTrue(collect_devfreq_snapshot(self.sys_root)["available"])
+
+    def test_trace_pipe_fifo_nonblocking_read_and_eagain_empty_handling(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        # Put stale data in trace to prove trace_pipe is preferred and empty pipe
+        # does not fall back to trace.
+        (self.tracing / "trace").write_text(
+            "  stale-1 [000] d..1 1.000: sched_switch: prev=x next=y\n",
+            encoding="ascii",
+        )
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+        )
+
+        # Open FIFO with O_RDWR | O_NONBLOCK to simulate an active kernel writer
+        # without blocking in a single-threaded test.
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            # Empty pipe must return "" immediately without blocking or falling back
+            self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+
+            burst = (
+                "\n".join(
+                    f"  kworker/0:1-12 [000] d.h1 200.000{i:03d}: irq_handler_entry: irq=42 name=msm_smd"
+                    for i in range(10)
+                )
+                + "\n"
+            )
+            os.write(writer_fd, burst.encode("ascii"))
+
+            consumed = sentinel._read_and_clear_trace(self.tracing / "trace")
+            counts = parse_trace_event_counts(consumed, ("irq_handler_entry", "sched_switch"))
+            self.assertEqual(counts, {"irq_handler_entry": 10, "sched_switch": 0})
+
+            # Subsequent poll sees an empty pipe (kernel-style atomic consumption)
+            self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+        finally:
+            os.close(writer_fd)
+
+    def test_sentinel_run_consumes_trace_pipe_fifo_and_detects_anomaly(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        # Remove trace file to verify sentinel.run() works with trace_pipe alone
+        (self.tracing / "trace").unlink()
+
+        detector = RollingRateDetector(
+            window_size=10,
+            min_warmup=2,
+            z_threshold=2.0,
+            min_anomaly_rate_hz=10.0,
+        )
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+        self.assertIsNone(detector.observe("irq_handler_entry", 2.0))
+
+        burst = (
+            "\n".join(
+                f"  kworker/0:1-12 [000] d.h1 300.000{i:03d}: irq_handler_entry: irq=42 name=msm_smd"
+                for i in range(40)
+            )
+            + "\n"
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer_fd, burst.encode("ascii"))
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                detector=detector,
+            )
+            report = sentinel.run(duration_seconds=0.12, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+        self.assertGreaterEqual(report["anomalies_detected"], 1)
+        self.assertEqual(report["total_events_observed"], 40)
+
+    def test_nonblocking_fd_handles_eagain_and_bounds_read_size(self) -> None:
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            max_trace_read_bytes=1024,
+        )
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_blocking(r_fd, False)
+            # Empty POSIX pipe returns b"" without blocking
+            self.assertEqual(sentinel._read_nonblocking_fd(r_fd), b"")
+
+            # Explicit EAGAIN from os.read even if select reports readable
+            with mock.patch("select.select", return_value=([r_fd], [], [])), mock.patch(
+                "os.read",
+                side_effect=BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+            ):
+                self.assertEqual(sentinel._read_nonblocking_fd(r_fd), b"")
+
+            # Bounded read respects max_trace_read_bytes
+            os.write(w_fd, b"A" * 2500)
+            chunk = sentinel._read_nonblocking_fd(r_fd)
+            self.assertEqual(len(chunk), 1024)
+            self.assertEqual(chunk, b"A" * 1024)
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_trace_fallback_preserves_file_unless_fixture_truncate_enabled(self) -> None:
+        trace_file = self.tracing / "trace"
+        payload = "  kworker-1 [000] d..1 1.001: sched_switch: prev=a next=b\n"
+        trace_file.write_text(payload, encoding="ascii")
+
+        # Default fallback reads trace without truncating
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), payload)
+        self.assertEqual(trace_file.read_text(encoding="ascii"), payload)
+
+        # Explicit fixture mode truncates fallback trace file
+        fixture_sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            truncate_trace_fallback=True,
+        )
+        self.assertEqual(fixture_sentinel._read_and_clear_trace(trace_file), payload)
+        self.assertEqual(trace_file.read_text(encoding="ascii"), "")
 
 
 class TestGraduationGates(unittest.TestCase):
