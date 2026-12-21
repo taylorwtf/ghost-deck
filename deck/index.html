@@ -2417,9 +2417,26 @@ function drawFPProv(){_LAST_FETCH.fpProv=Date.now();fetch("/api/field_prov").the
 setInterval(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="field")drawFPProv();},3000);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();},30000);if(!document.hidden&&(VIEW==="hud"||VIEW==="fx"||VIEW==="graph"))fm();setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},60000);
 var HUD_CONS=[],HUD_HOVER=null,HUD_PEAKS=[],HUD_WF=null,HUD_WF_TS=Date.now(),HUD_RAF=0;
-function scopeX(mhz,W){if(mhz<2380){var t=Math.max(0,Math.min(1,(mhz-700)/1950));return 52+t*(W*0.24-60);}
- if(mhz<=2500){var t2=Math.max(0,Math.min(1,(mhz-2400)/85));return W*0.26+t2*(W*0.30);}
- var t3=Math.max(0,Math.min(1,(mhz-5150)/750));return W*0.58+t3*(W*0.40-20);}
+var SCOPE_BANDS={a:{minBin:2,maxBin:28,minMhz:700,maxMhz:2700,divMax:30},b:{minBin:32,maxBin:68,minMhz:2400,maxMhz:2485,divMax:70},c:{minBin:72,maxBinPad:4,minMhz:5150,maxMhz:5885}};
+function scopeMapBin(mhz,kind,bins){
+ var nBins=(typeof bins==="number"&&isFinite(bins)&&bins>76)?bins:120;
+ var band;
+ if(kind==="lte"){band=SCOPE_BANDS.a;}
+ else if(kind==="wifi"){band=(mhz<3000)?SCOPE_BANDS.b:SCOPE_BANDS.c;}
+ else{band=(mhz<2380)?SCOPE_BANDS.a:(mhz<=2500?SCOPE_BANDS.b:SCOPE_BANDS.c);}
+ var maxBin=(band.maxBin!=null)?band.maxBin:(nBins-band.maxBinPad);
+ var t=(mhz-band.minMhz)/(band.maxMhz-band.minMhz);
+ if(!isFinite(t)||t<0)t=0;else if(t>1)t=1;
+ return Math.max(band.minBin,Math.min(maxBin,Math.round(t*(maxBin-band.minBin))+band.minBin));
+}
+function scopeBinToMhz(bin,bins){
+ var nBins=(typeof bins==="number"&&isFinite(bins)&&bins>76)?bins:120;
+ var band=(bin<SCOPE_BANDS.a.divMax)?SCOPE_BANDS.a:(bin<SCOPE_BANDS.b.divMax?SCOPE_BANDS.b:SCOPE_BANDS.c);
+ var maxBin=(band.maxBin!=null)?band.maxBin:(nBins-band.maxBinPad);
+ var t=(bin-band.minBin)/(maxBin-band.minBin);
+ if(!isFinite(t)||t<0)t=0;else if(t>1)t=1;
+ return band.minMhz+t*(band.maxMhz-band.minMhz);
+}
 var _hudScopeMeta=null;
 function updateHudScope(cons){HUD_CONS=cons||[];
  var sm=$("scopeMeta"),pk=-120;
@@ -2450,9 +2467,7 @@ var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Arr
 var HUD_RY=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 for(var _hb=0;_hb<HUD_BINS;_hb++)HUD_PK.push(0);
 for(var _hr=0;_hr<HUD_SLICES;_hr++){var _rr=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);for(var _hb2=0;_hb2<HUD_BINS;_hb2++)_rr[_hb2]=0;HUD_R.push(_rr);}
-function hudMapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
- if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
- return Math.max(72,Math.min(HUD_BINS-4,Math.round((mhz-5150)/750*(HUD_BINS-76))+72));}
+function hudMapBin(mhz,kind){return scopeMapBin(mhz,kind,HUD_BINS);}
 function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  var c=$("hudScopeC");if(!c){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0;return;}
  HUD_FRM++;var x=c.getContext("2d"),W=1818,H=404,SH=332,WH=H-SH-2,nowMs=Date.now(),now=nowMs*0.001;
@@ -2471,7 +2486,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
  for(i=0;i<HUD_BINS;i++){var h0=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h0-Math.floor(h0))*1.9;}
  var peaks=[],baseNear=SH-28,baseFar=74,peakH=236;
  for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(c0.sig==null||c0.sig<=-200)continue;
-  var bn=hudMapBin(c0.mhz||2437),amp=Math.max(4,Math.min(100,c0.sig+110));
+  var bn=hudMapBin(c0.mhz||2437,c0.type==="LTE CELL"?"lte":"wifi"),amp=Math.max(4,Math.min(100,c0.sig+110));
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=0&&idx<HUD_BINS){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
   var hot=!!(WATCH[c0.skey]||HUD_HOVER===c0.skey);
@@ -2538,7 +2553,7 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(66,p2.y),ty=30;
   var rawTag=String(p2.c.id).slice(0,12);
-  var bandTag=p2.c.mhz>=5000?" 5G":(p2.c.mhz>=2400?" 2G":"");
+  var bandTag=p2.c.type==="LTE CELL"?"":(p2.c.mhz>=5000?" 5G":(p2.c.mhz>=2400?" 2G":""));
   var baseTag=usedTag[rawTag]?(rawTag+bandTag):rawTag;
   var tag=p2.hot?("[LOCK] "+baseTag.slice(0,11)):baseTag;
   var tw=p2.hot?160:136;
@@ -2578,13 +2593,13 @@ function hudScopeLoop(){if(VIEW!=="hud"){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_RAF=0
   x.fillStyle=p2.hot?"#ffffff":"#2dccd3";x.fillText(p2.sig+" dBm",tx+7,ty+24);}
  // Sweeping frequency cursor anchored directly to its frequency chip
  var su=(now*0.07)%1,sx=pL+su*pW,sBin=Math.round(su*(HUD_BINS-1));
- var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+ var sMhz=scopeBinToMhz(sBin,HUD_BINS);
  var mTxt=(sMhz>=3000?(sMhz/1000).toFixed(2)+" GHz":Math.round(sMhz)+" MHz"),mxB=Math.max(pL+4,Math.min(pR-90,sx-42));
  x.strokeStyle="rgba(45,204,211,0.34)";x.lineWidth=1;x.beginPath();x.moveTo(sx+0.5,25);x.lineTo(sx+0.5,SH-20);x.stroke();
  x.fillStyle="#0b1120";x.fillRect(mxB,10,84,15);x.strokeStyle="#2dccd3";x.strokeRect(mxB+0.5,10.5,83,14);
  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,20);
  x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle="#b4bfd4";
- x.fillText("BAND A · LTE 700-2600 MHz",pL+10,SH-7);
+ x.fillText("BAND A · LTE 700-2700 MHz",pL+10,SH-7);
  x.fillText("BAND B · ISM 2.40-2.48 GHz",bd1+10,SH-7);
  x.fillText("BAND C · U-NII 5.15-5.88 GHz",bd2+10,SH-7);
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
@@ -3280,9 +3295,7 @@ var BOOT_RAF=0;
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
  function arm(){armed=true;eb.className="go";}
- function mapBin(mhz){if(mhz<2380)return Math.max(2,Math.min(28,Math.round((mhz-700)/1950*26)+2));
-  if(mhz<=2500)return Math.max(32,Math.min(68,Math.round((mhz-2400)/85*36)+32));
-  return Math.max(72,Math.min(BINS-4,Math.round((mhz-5150)/750*(BINS-76))+72));}
+ function mapBin(mhz,kind){return scopeMapBin(mhz,kind,BINS);}
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
  if(cv&&cv.getContext){
@@ -3422,7 +3435,7 @@ var BOOT_RAF=0;
      var ex=pL+(e2.bin/(BINS-1))*pW,ey=baseNear-(binVal[e2.bin]*peakH/100);
      var ov=false;for(var pj=0;pj<placed.length;pj++)if(Math.abs(placed[pj]-ex)<220){ov=true;break;}
      if(ov)continue;placed.push(ex);
-     var lbl2=usedLbl[e2.lbl]?(e2.lbl+(e2.bin>=70?" 5G":" 2G")):e2.lbl;usedLbl[e2.lbl]=1;
+     var lbl2=usedLbl[e2.lbl]?(e2.lbl+(e2.bin>=70?" 5G":(e2.bin>=30?" 2G":""))):e2.lbl;usedLbl[e2.lbl]=1;
      var tw2=136,flip2=(ex+12+tw2>pR-28);
      var tx2=flip2?(ex-tw2-12):(ex+12);
      tx2=Math.max(pL+16,Math.min(pR-tw2-28,tx2));
@@ -3440,12 +3453,12 @@ var BOOT_RAF=0;
    if(frameP>0.2&&!morphing){
     x.font="700 11px 'JetBrains Mono',monospace";x.fillStyle="rgba(180,191,212,"+frameP.toFixed(2)+")";
     var compactBand=(pW<760);
-    x.fillText(compactBand?"LTE 700-2600":"BAND A · LTE 700-2600 MHz",pL+12,pBot-10);
+    x.fillText(compactBand?"LTE 700-2700":"BAND A · LTE 700-2700 MHz",pL+12,pBot-10);
     x.fillText(compactBand?"ISM 2.4G":"BAND B · ISM 2.40-2.48 GHz",bd1+12,pBot-10);
     x.fillText(compactBand?"U-NII 5G":"BAND C · U-NII 5.15-5.88 GHz",bd2+12,pBot-10);
     if(t>=0.42){
      var sx=pL+su*pW;
-     var sMhz=sBin<30?(700+sBin/30*1900):sBin<70?(2400+(sBin-30)/40*85):(5150+(sBin-70)/50*735);
+     var sMhz=scopeBinToMhz(sBin,BINS);
      var fastMode=(t<1.48);
      x.strokeStyle=fastMode?"rgba(255,255,255,0.68)":"rgba(45,204,211,0.34)";x.lineWidth=fastMode?1.5:1;
      x.beginPath();x.moveTo(sx+0.5,pTop+44);x.lineTo(sx+0.5,pBot-24);x.stroke();
@@ -3472,7 +3485,7 @@ var BOOT_RAF=0;
   var raw=[],wf=d.wifi||[];
   for(i=0;i<wf.length;i++)if(wf[i].rssi!=null&&wf[i].rssi>-110){
    var sn=(wf[i].ssid&&wf[i].ssid!=="?"&&wf[i].ssid!=="<hidden>")?wf[i].ssid:"";
-   raw.push({bin:mapBin(wf[i].mhz||2437),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
+   raw.push({bin:mapBin(wf[i].mhz||2437,"wifi"),amp:Math.max(4,Math.min(100,wf[i].rssi+110)),sig:wf[i].rssi,lbl:sn?sn.slice(0,14):""});}
   var lc=s.lte_cells||[];
   for(i=0;i<lc.length;i++){
    var c=lc[i];if(!c)continue;
@@ -3483,7 +3496,7 @@ var BOOT_RAF=0;
    var fr=bandFreq(bandOf(earfcn),earfcn);
    var lmhz=fr?parseFloat(fr.dl):NaN;
    if(!isFinite(lmhz))continue;
-   raw.push({bin:mapBin(lmhz),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
+   raw.push({bin:mapBin(lmhz,"lte"),amp:Math.max(4,Math.min(100,rsrp+110)),sig:rsrp,lbl:"LTE PCI "+(c.pci!=null?c.pci:"?")});}
   raw.sort(function(a,b){return b.sig-a.sig;});
   EMIT=raw;
   if(bootLoaded)return;

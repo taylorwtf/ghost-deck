@@ -50,7 +50,11 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
         cls.load_boot_src = _extract_function_full(cls.html, "function loadBootData(d)")
         cls.band_of_src = _extract_function_full(cls.html, "function bandOf(e)")
         cls.band_freq_src = _extract_function_full(cls.html, "function bandFreq(band,e)")
-        cls.map_bin_src = _extract_function_full(cls.html, "function mapBin(mhz)")
+        m_bands = re.search(r"var SCOPE_BANDS=\{.*?\};", cls.html, re.S)
+        assert m_bands is not None, "SCOPE_BANDS definition not found"
+        cls.scope_bands_src = m_bands.group(0)
+        cls.scope_map_bin_src = _extract_function_full(cls.html, "function scopeMapBin(mhz,kind,bins)")
+        cls.map_bin_src = _extract_function_full(cls.html, "function mapBin(mhz,kind)")
 
     def test_load_boot_data_removes_hardcoded_lte_fallbacks(self):
         self.assertNotIn("mapBin(1950)", self.load_boot_body)
@@ -90,13 +94,17 @@ class TestBootLtePeaksStaticAndNode(unittest.TestCase):
             + "\n"
             + self.band_freq_src
             + "\n"
+            + self.scope_bands_src
+            + "\n"
+            + self.scope_map_bin_src
+            + "\n"
             + self.map_bin_src
             + "\n"
             + self.load_boot_src
             + "\n"
             + f"var payload = {payload_js};\n"
             + "loadBootData(payload);\n"
-            + "console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0), map879: mapBin(879.0), map2110: mapBin(2110.0)}));\n"
+            + 'console.log(JSON.stringify({emit: EMIT, map1940: mapBin(1940.0, "lte"), map879: mapBin(879.0, "lte"), map2110: mapBin(2110.0, "lte")}));\n'
         )
         proc = subprocess.run(
             [node_bin, "-e", driver],
