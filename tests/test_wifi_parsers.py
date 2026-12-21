@@ -945,6 +945,11 @@ class TestRfCollectorWpaChunking(unittest.TestCase):
         fake_sock = mock.MagicMock()
         fake_sock.recv.side_effect = recv_side_effect
         with (
+            mock.patch.object(
+                rf_collector,
+                "resolve_wpa_socket",
+                return_value="/data/vendor/wifi/wpa/sockets/wlan0",
+            ),
             mock.patch.object(rf_collector.socket, "socket", return_value=fake_sock),
             mock.patch.object(rf_collector.os, "chmod"),
             mock.patch.object(rf_collector.os, "unlink"),
@@ -1063,7 +1068,6 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "db_init", return_value=spy_db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
-            mock.patch.object(rf_collector, "ensure_socks_mount"),
             mock.patch.object(rf_collector, "wpa", return_value="OK"),
             mock.patch.object(rf_collector, "wifi_poll", side_effect=_flaky_wifi_poll),
             mock.patch.object(rf_collector, "usb_poll"),
@@ -1105,7 +1109,6 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         with (
             mock.patch.object(rf_collector, "db_init", return_value=self.db),
             mock.patch.object(rf_collector, "load_oui", return_value={}),
-            mock.patch.object(rf_collector, "ensure_socks_mount"),
             mock.patch.object(rf_collector, "wpa", return_value="OK"),
             mock.patch.object(rf_collector, "wifi_poll", side_effect=lambda db, oui, st: st.update({"wifi": "LIVE"})),
             mock.patch.object(rf_collector, "usb_poll"),
@@ -1126,6 +1129,197 @@ class TestRfCollectorMainLoopGuard(unittest.TestCase):
         with open(self.out_path, "r", encoding="utf-8") as fh:
             state = json.load(fh)
         self.assertEqual(state["wifi"], "LIVE")
+
+
+class TestRfCollectorWpaSocketResolution(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_wpa_sock_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.out_path = os.path.join(self.tmpdir, "deck_state.json")
+        self._orig_db = rf_collector.DB
+        self._orig_out = rf_collector.OUT
+        rf_collector.DB = self.db_path
+        rf_collector.OUT = self.out_path
+        rf_collector.HIST_T.clear()
+        rf_collector.WIFISCAN_LAST.clear()
+        self.db = rf_collector.db_init()
+        self._servers = []
+
+    def tearDown(self):
+        for srv, stop_evt, thr in self._servers:
+            stop_evt.set()
+            try:
+                srv.close()
+            except OSError:
+                pass
+            thr.join(timeout=2)
+        self.db.close()
+        rf_collector.DB = self._orig_db
+        rf_collector.OUT = self._orig_out
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _start_fake_wpa_server(self, sock_path, reply_text):
+        import threading
+
+        os.makedirs(os.path.dirname(sock_path), exist_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        srv.bind(sock_path)
+        srv.settimeout(0.1)
+        received = []
+        stop_evt = threading.Event()
+
+        def _serve():
+            while not stop_evt.is_set():
+                try:
+                    data, addr = srv.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                received.append((data.decode("utf-8", "replace"), addr))
+                if addr:
+                    srv.sendto(reply_text.encode("utf-8"), addr)
+
+        thr = threading.Thread(target=_serve, daemon=True)
+        thr.start()
+        self._servers.append((srv, stop_evt, thr))
+        return received
+
+    def test_no_ensure_socks_mount_or_libc_mount_in_rf_collector(self):
+        self.assertFalse(hasattr(rf_collector, "ensure_socks_mount"))
+        self.assertFalse(hasattr(rf_collector, "ctypes"))
+        self.assertEqual(
+            rf_collector.SOCK_CANDIDATES,
+            (
+                "/data/vendor/wifi/wpa/sockets/wlan0",
+                "/data/misc/wifi/sockets/wlan0",
+            ),
+        )
+        src_path = os.path.join(DECK_DIR, "rf_collector.py")
+        with open(src_path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertNotIn("ensure_socks_mount", src)
+        self.assertNotIn("libc.mount", src)
+        self.assertNotIn("/data/local/linux/data/misc/wifi/sockets", src)
+
+    def test_wpa_prefers_vendor_socket_and_binds_client_in_resolved_dir(self):
+        vendor_dir = os.path.join(self.tmpdir, "vendor")
+        legacy_dir = os.path.join(self.tmpdir, "legacy")
+        vendor_sock = os.path.join(vendor_dir, "wlan0")
+        legacy_sock = os.path.join(legacy_dir, "wlan0")
+
+        vendor_rx = self._start_fake_wpa_server(vendor_sock, "VENDOR_OK\n")
+        legacy_rx = self._start_fake_wpa_server(legacy_sock, "LEGACY_OK\n")
+
+        with mock.patch.object(
+            rf_collector, "SOCK_CANDIDATES", (vendor_sock, legacy_sock)
+        ):
+            res = rf_collector.wpa("PING")
+
+        self.assertEqual(res, "VENDOR_OK\n")
+        self.assertEqual(len(vendor_rx), 1)
+        self.assertEqual(len(legacy_rx), 0)
+        cmd, client_addr = vendor_rx[0]
+        self.assertEqual(cmd, "PING")
+        expected_client = os.path.join(vendor_dir, f"wpc_{os.getpid()}")
+        self.assertEqual(client_addr, expected_client)
+        self.assertFalse(os.path.exists(expected_client))
+
+    def test_wpa_falls_back_to_legacy_socket_when_vendor_absent_or_non_socket(self):
+        vendor_dir = os.path.join(self.tmpdir, "vendor_file")
+        legacy_dir = os.path.join(self.tmpdir, "legacy")
+        os.makedirs(vendor_dir, exist_ok=True)
+        vendor_sock = os.path.join(vendor_dir, "wlan0")
+        # Create a regular file (not a Unix socket) at the vendor path
+        with open(vendor_sock, "w", encoding="utf-8") as fh:
+            fh.write("not a socket")
+        legacy_sock = os.path.join(legacy_dir, "wlan0")
+        legacy_rx = self._start_fake_wpa_server(legacy_sock, "LEGACY_FALLBACK\n")
+
+        with mock.patch.object(
+            rf_collector, "SOCK_CANDIDATES", (vendor_sock, legacy_sock)
+        ):
+            res = rf_collector.wpa("PING")
+
+        self.assertEqual(res, "LEGACY_FALLBACK\n")
+        self.assertEqual(len(legacy_rx), 1)
+        cmd, client_addr = legacy_rx[0]
+        self.assertEqual(cmd, "PING")
+        expected_client = os.path.join(legacy_dir, f"wpc_{os.getpid()}")
+        self.assertEqual(client_addr, expected_client)
+        self.assertFalse(os.path.exists(expected_client))
+
+    def test_wpa_missing_sockets_returns_err_and_wifi_poll_falls_back_to_dumpsys(self):
+        missing_vendor = os.path.join(self.tmpdir, "missing_vendor", "wlan0")
+        missing_legacy = os.path.join(self.tmpdir, "missing_legacy", "wlan0")
+        dumpsys_rows = [("aa:bb:cc:dd:ee:ff", 2437, -55, "FallbackAP")]
+        st = {}
+
+        with (
+            mock.patch.object(
+                rf_collector, "SOCK_CANDIDATES", (missing_vendor, missing_legacy)
+            ),
+            mock.patch.object(rf_collector, "WIFISCAN_PATHS", ()),
+            mock.patch.object(rf_collector, "dumpsys_bss", return_value=dumpsys_rows),
+            mock.patch.object(rf_collector.os, "makedirs", wraps=os.makedirs) as mock_makedirs,
+        ):
+            res = rf_collector.wpa("SCAN_RESULTS")
+            self.assertTrue(res.startswith("ERR"), f"expected ERR prefix, got {res!r}")
+            rf_collector.wifi_poll(self.db, {}, st)
+
+        mock_makedirs.assert_not_called()
+        self.assertEqual(st["wifi"], "LIVE")
+        self.assertEqual(st["wifi_src"], "dumpsys")
+        self.assertEqual(st["wifi_networks"], 1)
+
+    def test_main_repeated_cycles_with_no_socket_create_zero_dirs_and_zero_mounts(self):
+        missing_vendor = os.path.join(self.tmpdir, "no_vendor", "wlan0")
+        missing_legacy = os.path.join(self.tmpdir, "no_legacy", "wlan0")
+        cycles_done = 0
+
+        def _fake_sleep(_sec):
+            nonlocal cycles_done
+            cycles_done += 1
+            if cycles_done >= 3:
+                raise _StopMainLoop()
+
+        spawned_threads = []
+        orig_thread_cls = rf_collector.threading.Thread
+
+        def _tracking_thread(*args, **kwargs):
+            t = orig_thread_cls(*args, **kwargs)
+            spawned_threads.append(t)
+            return t
+
+        with (
+            mock.patch.object(
+                rf_collector, "SOCK_CANDIDATES", (missing_vendor, missing_legacy)
+            ),
+            mock.patch.object(rf_collector, "WIFISCAN_PATHS", ()),
+            mock.patch.object(rf_collector, "db_init", return_value=self.db),
+            mock.patch.object(rf_collector, "load_oui", return_value={}),
+            mock.patch.object(rf_collector, "dumpsys_bss", return_value=[]),
+            mock.patch.object(rf_collector, "usb_poll"),
+            mock.patch.object(rf_collector, "lte_poll"),
+            mock.patch.object(rf_collector, "prune_db", return_value=True),
+            mock.patch.object(rf_collector.threading, "Thread", side_effect=_tracking_thread),
+            mock.patch.object(rf_collector.os, "makedirs", wraps=os.makedirs) as mock_makedirs,
+            mock.patch.object(rf_collector.os, "mkdir", wraps=os.mkdir) as mock_mkdir,
+            mock.patch.object(rf_collector.time, "sleep", side_effect=_fake_sleep),
+        ):
+            with self.assertRaises(_StopMainLoop):
+                rf_collector.main()
+            for t in spawned_threads:
+                t.join(timeout=2)
+
+        self.assertEqual(cycles_done, 3)
+        mock_makedirs.assert_not_called()
+        mock_mkdir.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.dirname(missing_vendor)))
+        self.assertFalse(os.path.exists(os.path.dirname(missing_legacy)))
+        with open(self.out_path, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertTrue(state["wifi"].startswith("STANDBY_CTRL_ERR"))
 
 
 if __name__ == "__main__":
