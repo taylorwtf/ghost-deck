@@ -1084,6 +1084,97 @@ class TestModemCtrlProbe(unittest.TestCase):
         self.assertEqual(bytes(received), b"AT\r\n")
         self.assertLess(elapsed, 0.5)
 
+    # 17. Skipped smd_other nodes do not mask uniform probeable standby statuses
+    def test_stage2_status_aggregation_ignores_smd_other_for_uniform_probeable_failures(self):
+        # A. smd_other + rild-held smd0 -> STANDBY_NODE_BUSY
+        smd2 = os.path.join(self.dev_dir, "smd2")
+        smd0 = os.path.join(self.dev_dir, "smd0")
+        for p in (smd2, smd0):
+            with open(p, "wb") as fh:
+                fh.write(b"")
+        self._add_fake_proc(4001, "rild", ["/vendor/bin/hw/rild"], [smd0])
+
+        cfg = self._base_config()
+        runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["verified_channels"], [])
+        res_by_path = {r["path"]: r for r in report["stage2_results"]}
+        self.assertEqual(res_by_path[smd2]["kind"], "smd_other")
+        self.assertEqual(res_by_path[smd2]["protocol"], "SKIPPED")
+        self.assertEqual(res_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(res_by_path[smd0]["kind"], "smd_at")
+        self.assertEqual(res_by_path[smd0]["status"], pkg.STANDBY_NODE_BUSY)
+
+        # Clean up smd0 and rild proc entry before next scenario.
+        os.unlink(smd0)
+        shutil.rmtree(os.path.join(self.proc_root, "4001"))
+
+        # B. smd_other + stale qmux_socket -> STANDBY_NO_LISTENER
+        stale_sock = os.path.join(self.qmux_dir, "qmux_stale_socket")
+        s_stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_stale.bind(stale_sock)
+        s_stale.close()
+
+        runner2 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+        code2, report2 = runner2.run()
+
+        self.assertEqual(code2, 0)
+        self.assertEqual(report2["status"], pkg.STANDBY_NO_LISTENER)
+        self.assertEqual(report2["stage2_status"], pkg.STANDBY_NO_LISTENER)
+        res_by_path2 = {r["path"]: r for r in report2["stage2_results"]}
+        self.assertEqual(res_by_path2[smd2]["kind"], "smd_other")
+        self.assertEqual(res_by_path2[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(res_by_path2[stale_sock]["kind"], "qmux_socket")
+        self.assertEqual(res_by_path2[stale_sock]["status"], pkg.STANDBY_NO_LISTENER)
+
+        os.unlink(stale_sock)
+
+        # C. smd_other + unreadable smd7 -> STANDBY_PERMISSION_DENIED
+        smd7 = os.path.join(self.dev_dir, "smd7")
+        with open(smd7, "wb") as fh:
+            fh.write(b"")
+
+        real_open = os.open
+
+        def _deny_smd7_open(path, flags, *args, **kwargs):
+            if os.fspath(path) == smd7:
+                raise PermissionError(13, "Permission denied", path)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=_deny_smd7_open):
+            runner3 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code3, report3 = runner3.run()
+
+        self.assertEqual(code3, 0)
+        self.assertEqual(report3["status"], pkg.STANDBY_PERMISSION_DENIED)
+        self.assertEqual(report3["stage2_status"], pkg.STANDBY_PERMISSION_DENIED)
+        res_by_path3 = {r["path"]: r for r in report3["stage2_results"]}
+        self.assertEqual(res_by_path3[smd2]["kind"], "smd_other")
+        self.assertEqual(res_by_path3[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(res_by_path3[smd7]["kind"], "smd_at")
+        self.assertEqual(res_by_path3[smd7]["status"], pkg.STANDBY_PERMISSION_DENIED)
+
+        # D. smd_other + mixed probeable failures (busy smd0 + denied smd7) -> STANDBY_UNSUPPORTED
+        with open(smd0, "wb") as fh:
+            fh.write(b"")
+        self._add_fake_proc(4002, "rild", ["/vendor/bin/hw/rild"], [smd0])
+
+        with mock.patch("os.open", side_effect=_deny_smd7_open):
+            runner4 = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+            code4, report4 = runner4.run()
+
+        self.assertEqual(code4, 0)
+        self.assertEqual(report4["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(report4["stage2_status"], pkg.STANDBY_UNSUPPORTED)
+        res_by_path4 = {r["path"]: r for r in report4["stage2_results"]}
+        self.assertEqual(res_by_path4[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(res_by_path4[smd0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(res_by_path4[smd7]["status"], pkg.STANDBY_PERMISSION_DENIED)
+
 
 if __name__ == "__main__":
     unittest.main()

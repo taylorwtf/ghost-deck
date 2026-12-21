@@ -75,6 +75,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     )
 
 
+PROBEABLE_NODE_KINDS = frozenset({"at_usb", "smd_at", "qmi_smdcntl", "qmux_socket"})
+
+
 @dataclasses.dataclass
 class ProbeConfig:
     lockfile: str = DEFAULT_LOCKFILE
@@ -145,7 +148,11 @@ def _aggregate_stage2_status(
     if verified_channels:
         return "PASS", "VERIFIED"
 
-    statuses = [str(r.get("status", STANDBY_UNSUPPORTED)) for r in stage2_results]
+    probeable_results = [
+        r for r in stage2_results if str(r.get("kind", "")) in PROBEABLE_NODE_KINDS
+    ]
+    relevant_results = probeable_results if probeable_results else stage2_results
+    statuses = [str(r.get("status", STANDBY_UNSUPPORTED)) for r in relevant_results]
     if statuses and all(s == STANDBY_NODE_BUSY for s in statuses):
         return STANDBY_NODE_BUSY, STANDBY_NODE_BUSY
     if statuses and all(s == STANDBY_NO_LISTENER for s in statuses):
@@ -254,7 +261,7 @@ class ModemCtrlProbe:
                     )
                     continue
 
-                if kind not in ("at_usb", "smd_at", "qmi_smdcntl", "qmux_socket"):
+                if kind not in PROBEABLE_NODE_KINDS:
                     stage2_results.append(
                         {
                             "path": path,
