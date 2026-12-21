@@ -154,6 +154,117 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertIsNone(minimal["ftm_responder"])
         self.assertIsNone(minimal["ftm_initiator"])
 
+    def test_is_valid_dbm_bounds(self):
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-120))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-54))
+        self.assertTrue(wifi_phy_probe.is_valid_dbm(-1))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(-121))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(-9999))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(0))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(1))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(None))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(True))
+        self.assertFalse(wifi_phy_probe.is_valid_dbm(False))
+
+    def test_parse_bss_beacon_ie_fallback_and_tlv_merge(self):
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        ext_cap_both = _make_tlv(127, bytes(8) + bytes([0xC0]))
+        ext_cap_false = _make_tlv(127, bytes(8) + bytes([0x00]))
+
+        # Passive AP: beacon_ie= only, no ie=
+        beacon_hex = (vht_80 + ext_cap_both).hex()
+        passive_raw = (
+            "bssid=aa:bb:cc:dd:ee:01\n"
+            "freq=5180\n"
+            "level=-62\n"
+            f"beacon_ie={beacon_hex}\n"
+            "ssid=PassiveAP\n"
+        )
+        passive = wifi_phy_probe.parse_bss(passive_raw)
+        self.assertEqual(passive["width"], "80 MHz")
+        self.assertIs(passive["ftm_responder"], True)
+        self.assertIs(passive["ftm_initiator"], True)
+        self.assertEqual(passive["ie"], beacon_hex)
+
+        # Merge ie= and beacon_ie=: ie wins where present, beacon_ie fills gaps
+        ie_hex = ht_40.hex()
+        merged_raw = (
+            "bssid=aa:bb:cc:dd:ee:02\n"
+            "freq=5180\n"
+            "level=-58\n"
+            f"ie={ie_hex}\n"
+            f"beacon_ie={beacon_hex}\n"
+        )
+        merged = wifi_phy_probe.parse_bss(merged_raw)
+        self.assertEqual(merged["width"], "40 MHz")
+        self.assertIs(merged["ftm_responder"], True)
+        self.assertIs(merged["ftm_initiator"], True)
+        self.assertEqual(merged["ie"], ie_hex)
+
+        # Preserve False booleans decoded from ie= instead of overwriting from beacon_ie=
+        false_ie_hex = ext_cap_false.hex()
+        false_preserved_raw = (
+            "bssid=aa:bb:cc:dd:ee:03\n"
+            "freq=5180\n"
+            "level=-61\n"
+            f"ie={false_ie_hex}\n"
+            f"beacon_ie={beacon_hex}\n"
+        )
+        false_preserved = wifi_phy_probe.parse_bss(false_preserved_raw)
+        self.assertEqual(false_preserved["width"], "80 MHz")
+        self.assertIs(false_preserved["ftm_responder"], False)
+        self.assertIs(false_preserved["ftm_initiator"], False)
+
+        # Explicit width/WIDTH takes precedence over IE-derived width
+        explicit_width = wifi_phy_probe.parse_bss(
+            f"bssid=aa:bb:cc:dd:ee:04\nfreq=5180\nlevel=-55\nwidth=160 MHz\nbeacon_ie={beacon_hex}\n"
+        )
+        self.assertEqual(explicit_width["width"], "160 MHz")
+
+        # Malformed hex in both ie= and beacon_ie= yields None for derived fields
+        malformed = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:05\nfreq=5180\nlevel=-60\nie=zzzz\nbeacon_ie=xxxx\n"
+        )
+        self.assertIsNone(malformed["width"])
+        self.assertIsNone(malformed["ftm_responder"])
+        self.assertIsNone(malformed["ftm_initiator"])
+
+    def test_parse_bss_rejects_out_of_range_dbm_and_keeps_noise_standby(self):
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0x40]))
+        beacon_hex = (vht_80 + ext_cap).hex()
+
+        rec_zero = wifi_phy_probe.parse_bss(
+            f"bssid=aa:bb:cc:dd:ee:10\nfreq=5180\nlevel=0\nnoise=0\nbeacon_ie={beacon_hex}\n"
+        )
+        self.assertIsNone(rec_zero["rssi"])
+        self.assertIsNone(rec_zero["noise"])
+        self.assertEqual(rec_zero["width"], "80 MHz")
+        self.assertIs(rec_zero["ftm_responder"], True)
+        self.assertIs(rec_zero["ftm_initiator"], False)
+
+        rec_sentinel = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:11\nfreq=2412\nlevel=-9999\nnoise=-9999\n"
+        )
+        self.assertIsNone(rec_sentinel["rssi"])
+        self.assertIsNone(rec_sentinel["noise"])
+
+        rec_bounds = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:12\nfreq=2412\nlevel=-1\nnoise=-120\n"
+        )
+        self.assertEqual(rec_bounds["rssi"], -1)
+        self.assertEqual(rec_bounds["noise"], -120)
+
+        # summarize_unverified_fields must keep noise in STANDBY when BSS reports noise=0
+        signal_standby = wifi_phy_probe.parse_signal_poll("")
+        field_status = wifi_phy_probe.summarize_unverified_fields(signal_standby, [rec_zero])
+        self.assertTrue(field_status["noise"].startswith("STANDBY:"))
+        self.assertEqual(field_status["width"], "OBSERVED")
+        self.assertEqual(field_status["ie"], "OBSERVED")
+        self.assertEqual(field_status["ftm_responder"], "OBSERVED")
+        self.assertEqual(field_status["ftm_initiator"], "OBSERVED")
+
 
 class TestWifiPhyProbeRuntime(unittest.TestCase):
     def setUp(self):
