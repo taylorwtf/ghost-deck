@@ -28,6 +28,8 @@ ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 *
 ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
 TALK_MAX_BYTES = int(os.environ.get("TALK_MAX_BYTES", str(50 * 1024 * 1024)))
 TALK_MAX_FILES = int(os.environ.get("TALK_MAX_FILES", "200"))
+ALSA_LOCK_TIMEOUT = float(os.environ.get("ALSA_LOCK_TIMEOUT", "0.25"))
+ALSA_LOCK_POLL_INTERVAL = float(os.environ.get("ALSA_LOCK_POLL_INTERVAL", "0.01"))
 GAP = 1.5          # seconds of silence that count as release (fp source)
 MAX_DUR = 60       # hard cap on a single recording
 TINYCAP = "/system/bin/tinycap"
@@ -56,13 +58,19 @@ def open_node(path):
 
 rec_proc = None
 rec_start = None
+rec_start_mono = None
 rec_path = None
 alsa_lock_fh = None
 n_events = 0
 slots = set()
 cur_slot = 0
 touch_last = 0.0
+touch_last_mono = 0.0
 active = False
+
+
+class AlsaLockTimeoutError(TimeoutError):
+    """Raised when ALSA_LOCK remains busy past the configured retry deadline."""
 
 
 def _release_alsa_lock():
@@ -80,9 +88,15 @@ def _release_alsa_lock():
             pass
 
 
-def _acquire_alsa_lock():
+def _acquire_alsa_lock(timeout=None, poll_interval=None):
     global alsa_lock_fh
     _release_alsa_lock()
+    timeout_s = ALSA_LOCK_TIMEOUT if timeout is None else max(0.0, float(timeout))
+    poll_s = (
+        ALSA_LOCK_POLL_INTERVAL
+        if poll_interval is None
+        else max(0.001, float(poll_interval))
+    )
     lock_dir = os.path.dirname(ALSA_LOCK)
     if lock_dir:
         os.makedirs(lock_dir, exist_ok=True)
@@ -93,7 +107,22 @@ def _acquire_alsa_lock():
         os.close(fd)
         raise
     try:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise AlsaLockTimeoutError(
+                        errno.EAGAIN,
+                        "ALSA lock busy after %.3fs" % timeout_s,
+                        ALSA_LOCK,
+                    )
+                time.sleep(min(poll_s, remaining))
         fh.seek(0)
         fh.truncate(0)
         fh.write("talk_ptt:%d\n" % os.getpid())
@@ -191,12 +220,14 @@ def prune_talk_wavs(talk_dir=None, max_bytes=None, max_files=None, active_path=N
     return pruned
 
 
-def stop_rec(now, why):
-    global rec_proc, rec_start, rec_path, n_events, active
+def stop_rec(now, why, now_mono=None):
+    global rec_proc, rec_start, rec_start_mono, rec_path, n_events, active
     if rec_proc is None:
         active = False
         _release_alsa_lock()
         return
+    if now_mono is None:
+        now_mono = now
     try:
         try:
             rec_proc.send_signal(signal.SIGINT)
@@ -207,7 +238,11 @@ def stop_rec(now, why):
                 rec_proc.wait(timeout=2)
             except Exception:
                 pass
-        dur = round(now - rec_start, 2) if rec_start else 0
+        dur = (
+            round(max(0.0, now_mono - rec_start_mono), 2)
+            if rec_start_mono is not None
+            else 0.0
+        )
         size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
         append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
                            "dur": dur, "events": n_events, "wav": rec_path,
@@ -219,14 +254,21 @@ def stop_rec(now, why):
     finally:
         rec_proc = None
         rec_start = None
+        rec_start_mono = None
         rec_path = None
         n_events = 0
         active = False
         _release_alsa_lock()
 
 
-def start_rec(now):
-    global rec_proc, rec_start, rec_path, n_events, active
+def start_rec(now=None, now_mono=None):
+    global rec_proc, rec_start, rec_start_mono, rec_path, n_events, active
+    if now is None:
+        now = time.time()
+        if now_mono is None:
+            now_mono = time.monotonic()
+    elif now_mono is None:
+        now_mono = now
     os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
     rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
@@ -238,25 +280,49 @@ def start_rec(now):
     except Exception:
         rec_proc = None
         rec_start = None
+        rec_start_mono = None
         rec_path = None
         n_events = 0
         active = False
         _release_alsa_lock()
         raise
     rec_start = now
+    rec_start_mono = now_mono
     n_events = 0
     active = True
 
 
-def check_timeouts(now=None):
+def _try_start_rec(now, now_mono, source):
+    try:
+        start_rec(now, now_mono=now_mono)
+        return True
+    except AlsaLockTimeoutError as e:
+        append_alerts_jsonl({
+            "ts": now,
+            "type": "talk",
+            "detail": "ptt skipped (alsa-busy) source=%s timeout=%.2fs err=%s"
+            % (source, ALSA_LOCK_TIMEOUT, e.strerror or e),
+        })
+        return False
+
+
+def check_timeouts(now=None, now_mono=None):
     if not active:
         return
-    if now is None:
+    if now is None and now_mono is None:
         now = time.time()
-    if rec_start is not None and (now - rec_start) >= MAX_DUR:
-        stop_rec(now, "max-dur")
-    elif not slots and (now - touch_last) >= GAP:
-        stop_rec(now, "fp-gap")
+        now_mono = time.monotonic()
+    elif now is None:
+        now = time.time()
+    elif now_mono is None:
+        now_mono = now
+    last_touch = touch_last_mono
+    if last_touch == 0.0 and touch_last != 0.0 and now_mono == now:
+        last_touch = touch_last
+    if rec_start_mono is not None and (now_mono - rec_start_mono) >= MAX_DUR:
+        stop_rec(now, "max-dur", now_mono=now_mono)
+    elif not slots and (now_mono - last_touch) >= GAP:
+        stop_rec(now, "fp-gap", now_mono=now_mono)
 
 
 def acquire_lock(lock_path=None):
@@ -285,7 +351,7 @@ def acquire_lock(lock_path=None):
 
 
 def main():
-    global n_events, cur_slot, touch_last
+    global n_events, cur_slot, touch_last, touch_last_mono
     try:
         lock = acquire_lock(LOCK)
     except OSError as e:
@@ -309,7 +375,9 @@ def main():
 
     while True:
         now = time.time()
+        now_mono = time.monotonic()
         for path, f in nodes.items():
+            fp_busy_in_pass = False
             ev = read_ev(f)
             while ev is not None:
                 typ, code, val = ev
@@ -322,15 +390,19 @@ def main():
                             if val != -1:
                                 slots.add(cur_slot)
                                 if not active:
-                                    start_rec(now)
+                                    _try_start_rec(now, now_mono, "ts")
                             else:
                                 slots.discard(cur_slot)
                                 if not slots and active:
-                                    stop_rec(now, "ts-up")
+                                    stop_rec(now, "ts-up", now_mono=now_mono)
                 else:
-                    touch_last = time.time()
-                    if not active:
-                        start_rec(time.time())
+                    ev_now = time.time()
+                    ev_mono = time.monotonic()
+                    touch_last = ev_now
+                    touch_last_mono = ev_mono
+                    if not active and not fp_busy_in_pass:
+                        if not _try_start_rec(ev_now, ev_mono, "fp"):
+                            fp_busy_in_pass = True
                 ev = read_ev(f)
         # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
         check_timeouts()

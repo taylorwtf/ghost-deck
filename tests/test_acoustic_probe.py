@@ -75,7 +75,10 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_ptt_test_")
         self.orig = {
+            "LOCK": talk_ptt.LOCK,
             "ALSA_LOCK": talk_ptt.ALSA_LOCK,
+            "ALSA_LOCK_TIMEOUT": talk_ptt.ALSA_LOCK_TIMEOUT,
+            "ALSA_LOCK_POLL_INTERVAL": talk_ptt.ALSA_LOCK_POLL_INTERVAL,
             "TALK_DIR": talk_ptt.TALK_DIR,
             "TALK_JSONL": talk_ptt.TALK_JSONL,
             "ALERTS": talk_ptt.ALERTS,
@@ -83,6 +86,7 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
             "MAX_DUR": talk_ptt.MAX_DUR,
             "GAP": talk_ptt.GAP,
         }
+        talk_ptt.LOCK = os.path.join(self.tmpdir, "talk_ptt.lock")
         talk_ptt.ALSA_LOCK = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
         talk_ptt.TALK_DIR = os.path.join(self.tmpdir, "talk")
         talk_ptt.TALK_JSONL = os.path.join(self.tmpdir, "talk.jsonl")
@@ -114,9 +118,11 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         talk_ptt.TINYCAP = self.stub_tinycap
         talk_ptt.slots.clear()
         talk_ptt.touch_last = 0.0
+        talk_ptt.touch_last_mono = 0.0
         talk_ptt.active = False
         talk_ptt.rec_proc = None
         talk_ptt.rec_start = None
+        talk_ptt.rec_start_mono = None
         talk_ptt.rec_path = None
         talk_ptt._release_alsa_lock()
 
@@ -184,6 +190,244 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         lab_fh = acoustic_probe.acquire_alsa_lock_nb(talk_ptt.ALSA_LOCK)
         self.assertIsNotNone(lab_fh)
         acoustic_probe.release_alsa_lock(lab_fh)
+
+    def _wait_ready(self, rec_path, timeout_s=2.0):
+        ready_path = rec_path + ".ready"
+        deadline = time.monotonic() + timeout_s
+        while not os.path.exists(ready_path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def _spawn_lock_holder(self, hold_s=None):
+        import subprocess
+
+        ready_file = os.path.join(self.tmpdir, f"holder_{time.monotonic_ns()}.ready")
+        code = (
+            "import fcntl, sys, time\n"
+            "lock_path, ready_path, hold_arg = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "fh = open(lock_path, 'a+')\n"
+            "fcntl.flock(fh, fcntl.LOCK_EX)\n"
+            "fh.seek(0); fh.truncate(0); fh.write('probe:holder\\n'); fh.flush()\n"
+            "with open(ready_path, 'w') as rf:\n"
+            "    rf.write('locked')\n"
+            "if hold_arg == 'forever':\n"
+            "    while True:\n"
+            "        time.sleep(0.05)\n"
+            "else:\n"
+            "    time.sleep(float(hold_arg))\n"
+            "fcntl.flock(fh, fcntl.LOCK_UN)\n"
+            "fh.close()\n"
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                code,
+                talk_ptt.ALSA_LOCK,
+                ready_file,
+                "forever" if hold_s is None else str(hold_s),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 3.0
+        while not os.path.exists(ready_file) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(ready_file), "lock holder subprocess did not acquire lock")
+        return proc
+
+    def test_backward_wall_clock_step_still_enforces_max_dur_and_positive_dur(self):
+        talk_ptt.slots.add(0)
+        talk_ptt.start_rec(10000.0, now_mono=500.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready(talk_ptt.rec_path)
+        self.assertTrue(talk_ptt.rec_path.endswith("talk_10000.wav"))
+
+        # Wall clock jumps backward by 3600s; monotonic is just under MAX_DUR (59.9s)
+        talk_ptt.check_timeouts(now=6459.9, now_mono=559.9)
+        self.assertTrue(talk_ptt.active)
+
+        # Monotonic reaches MAX_DUR (60.0s) while wall clock is still 3600s behind
+        talk_ptt.check_timeouts(now=6460.0, now_mono=560.0)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.rec_proc)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            rec = json.loads(fh.readline())
+        self.assertEqual(rec["why"], "max-dur")
+        self.assertEqual(rec["ts"], 10000.0)
+        self.assertEqual(rec["ts_end"], 6460.0)
+        self.assertEqual(rec["dur"], 60.0)
+        self.assertGreaterEqual(rec["dur"], 0.0)
+
+    def test_backward_wall_clock_step_still_enforces_fp_gap(self):
+        talk_ptt.touch_last = 10000.0
+        talk_ptt.touch_last_mono = 500.0
+        talk_ptt.start_rec(10000.0, now_mono=500.0)
+        self.assertTrue(talk_ptt.active)
+        self._wait_ready(talk_ptt.rec_path)
+
+        # Wall clock jumps backward by 3600s; monotonic silence is 1.4s (< GAP=1.5s)
+        talk_ptt.check_timeouts(now=6401.4, now_mono=501.4)
+        self.assertTrue(talk_ptt.active)
+
+        # Monotonic silence reaches GAP (1.5s) despite backward wall-clock step
+        talk_ptt.check_timeouts(now=6401.5, now_mono=501.5)
+        self.assertFalse(talk_ptt.active)
+        self.assertIsNone(talk_ptt.alsa_lock_fh)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            rec = json.loads(fh.readline())
+        self.assertEqual(rec["why"], "fp-gap")
+        self.assertEqual(rec["dur"], 1.5)
+        self.assertGreaterEqual(rec["dur"], 0.0)
+
+    def test_stop_rec_clamps_negative_duration_to_zero(self):
+        talk_ptt.start_rec(2000.0, now_mono=500.0)
+        self._wait_ready(talk_ptt.rec_path)
+        talk_ptt.stop_rec(1500.0, "ts-up", now_mono=400.0)
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            rec = json.loads(fh.readline())
+        self.assertEqual(rec["dur"], 0.0)
+        self.assertEqual(rec["ts"], 2000.0)
+        self.assertEqual(rec["ts_end"], 1500.0)
+
+    def test_acquire_alsa_lock_times_out_when_held_by_other_process(self):
+        holder = self._spawn_lock_holder(hold_s=None)
+        try:
+            talk_ptt.ALSA_LOCK_TIMEOUT = 0.12
+            talk_ptt.ALSA_LOCK_POLL_INTERVAL = 0.01
+            t0 = time.monotonic()
+            with self.assertRaises(talk_ptt.AlsaLockTimeoutError):
+                talk_ptt._acquire_alsa_lock()
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.10)
+            self.assertLess(elapsed, 0.5)
+            self.assertIsNone(talk_ptt.alsa_lock_fh)
+            self.assertFalse(talk_ptt.active)
+            # Lock file contents owned by holder must not have been truncated
+            with open(talk_ptt.ALSA_LOCK, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "probe:holder")
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+
+    def test_acquire_alsa_lock_succeeds_if_released_before_deadline(self):
+        holder = self._spawn_lock_holder(hold_s=0.06)
+        try:
+            talk_ptt.ALSA_LOCK_TIMEOUT = 0.4
+            talk_ptt.ALSA_LOCK_POLL_INTERVAL = 0.01
+            talk_ptt._acquire_alsa_lock()
+            self.assertIsNotNone(talk_ptt.alsa_lock_fh)
+            with open(talk_ptt.ALSA_LOCK, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), f"talk_ptt:{os.getpid()}")
+        finally:
+            talk_ptt._release_alsa_lock()
+            holder.wait(timeout=5)
+
+    def test_main_catches_alsa_lock_contention_logs_alert_and_continues_evdev(self):
+        from unittest import mock
+
+        class _StopLoop(Exception):
+            pass
+
+        class _FakeNode:
+            def __init__(self, batches):
+                self._batches = list(batches)
+                self._buf = b""
+
+            def advance_batch(self):
+                if self._batches:
+                    self._buf += self._batches.pop(0)
+
+            def read(self, n):
+                if len(self._buf) < n:
+                    return b""
+                chunk = self._buf[:n]
+                self._buf = self._buf[n:]
+                return chunk
+
+        ev_down_1 = talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, 1)
+        ev_up_1 = talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, -1)
+        ev_down_2 = talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, 2)
+        ev_up_2 = talk_ptt.EVT.pack(0, 0, 3, talk_ptt.TRACKING_ID, -1)
+
+        fake_ts = _FakeNode([ev_down_1 + ev_up_1, ev_down_2 + ev_up_2])
+        fake_ts.advance_batch()
+
+        holder = self._spawn_lock_holder(hold_s=None)
+        talk_ptt.ALSA_LOCK_TIMEOUT = 0.08
+        talk_ptt.ALSA_LOCK_POLL_INTERVAL = 0.01
+
+        real_sleep = time.sleep
+        loop_iter = {"n": 0}
+        post_pass1 = {}
+
+        def fake_open_node(path):
+            if path == "/dev/input/event1":
+                return fake_ts
+            raise OSError("no event2")
+
+        def fake_sleep(secs):
+            # Only intercept main()'s 0.05s loop sleep; let lock retry poll sleeps run normally
+            if secs == 0.05:
+                loop_iter["n"] += 1
+                if loop_iter["n"] == 1:
+                    post_pass1["active"] = talk_ptt.active
+                    post_pass1["alsa_lock_fh"] = talk_ptt.alsa_lock_fh
+                    post_pass1["slots"] = set(talk_ptt.slots)
+                    holder.terminate()
+                    holder.wait(timeout=5)
+                    fake_ts.advance_batch()
+                    return
+                raise _StopLoop()
+            real_sleep(secs)
+
+        acquired_locks = []
+        real_acquire_lock = talk_ptt.acquire_lock
+
+        def tracking_acquire_lock(lock_path=None):
+            lf = real_acquire_lock(lock_path)
+            if lf is not None:
+                acquired_locks.append(lf)
+            return lf
+
+        try:
+            with (
+                mock.patch.object(talk_ptt, "acquire_lock", side_effect=tracking_acquire_lock),
+                mock.patch.object(talk_ptt, "open_node", side_effect=fake_open_node),
+                mock.patch.object(talk_ptt.time, "sleep", side_effect=fake_sleep),
+            ):
+                with self.assertRaises(_StopLoop):
+                    talk_ptt.main()
+        finally:
+            for lf in acquired_locks:
+                try:
+                    lf.close()
+                except OSError:
+                    pass
+            if holder.poll() is None:
+                holder.terminate()
+                holder.wait(timeout=5)
+
+        self.assertFalse(post_pass1["active"])
+        self.assertIsNone(post_pass1["alsa_lock_fh"])
+        self.assertEqual(post_pass1["slots"], set())
+
+        with open(talk_ptt.ALERTS, "r", encoding="utf-8") as fh:
+            alerts = [json.loads(line) for line in fh if line.strip()]
+        self.assertTrue(
+            any("alsa-busy" in a.get("detail", "") for a in alerts),
+            f"Expected alsa-busy alert, got: {alerts}",
+        )
+
+        with open(talk_ptt.TALK_JSONL, "r", encoding="utf-8") as fh:
+            recs = [json.loads(line) for line in fh if line.strip()]
+        talk_recs = [r for r in recs if r.get("type") == "talk"]
+        self.assertEqual(len(talk_recs), 1)
+        self.assertEqual(talk_recs[0]["why"], "ts-up")
+        self.assertGreaterEqual(talk_recs[0]["dur"], 0.0)
 
 
 class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
