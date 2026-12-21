@@ -9,6 +9,10 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 from rf_keys import normalize_bssid, normalize_contact_key
+try:
+    from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
+except ImportError:  # pragma: no cover - package import path
+    from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 
 SOCK = "/data/misc/wifi/sockets/wlan0"
 DB = "/root/deck/rf.db"
@@ -33,6 +37,21 @@ RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
 MIGRATE_HIST_BATCH = 5000
+_DEFAULT_RF_DB_MAX_BYTES = 250 * 1024 * 1024
+
+
+def _parse_max_bytes_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return val if val > 0 else default
+
+
+RF_DB_MAX_BYTES = _parse_max_bytes_env("DECK_RF_DB_MAX_BYTES", _DEFAULT_RF_DB_MAX_BYTES)
 TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
@@ -41,8 +60,14 @@ TABLE_RETENTION_S = {
     "sib1": RETENTION_S,
     "mib": RETENTION_S,
     "paging": RETENTION_S,
+    "gnss": RETENTION_S,
+    "wifi": 30 * 86400,
+    "ring_manifest": 30 * 86400,
 }
-LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging")
+TABLE_TS_COL = {
+    "wifi": "last",
+}
+LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -241,6 +266,8 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
+    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
     _migrate_watch_and_notes_uniqueness(c)
     _migrate_lowercase_wifi_keys(c)
@@ -397,30 +424,6 @@ def hist_add(db, key, v, now):
     if now - last >= 60:
         HIST_T[key] = now
         db.execute("INSERT INTO rssi_hist VALUES(?,?,?)", (key, now, v))
-
-def prune_rssi_hist(db, now, batch_size=PRUNE_BATCH, max_batches=PRUNE_MAX_BATCHES):
-    if now < RETENTION_S:
-        return 0
-    cutoff = now - RETENTION_S
-    total_deleted = 0
-    for _ in range(max_batches):
-        cur = db.execute(
-            "DELETE FROM rssi_hist WHERE rowid IN ("
-            "SELECT rowid FROM rssi_hist WHERE ts < ? LIMIT ?"
-            ")",
-            (cutoff, batch_size),
-        )
-        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-        db.commit()
-        total_deleted += deleted
-        if deleted < batch_size:
-            break
-    if total_deleted > 0:
-        try:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass
-    return total_deleted
 
 WIFISCAN_PATHS = (
     "/data/adb/edge-core/wifiscan/wifi_scan.json",
@@ -677,7 +680,15 @@ def lte_poll(db, st):
     except Exception:
         pass
 
-def prune_db(db, now=None):
+def prune_db(
+    db,
+    now=None,
+    *,
+    batch_size=PRUNE_BATCH,
+    max_batches=PRUNE_MAX_BATCHES,
+    max_db_bytes=None,
+    db_path=None,
+):
     if now is None:
         now = time.time()
     try:
@@ -687,14 +698,26 @@ def prune_db(db, now=None):
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        for table in LAZY_LTE_TABLES:
+        for table in TABLE_RETENTION_S:
             if table in existing:
-                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_ts ON {table}(ts)")
-        for table, window_s in TABLE_RETENTION_S.items():
-            if table in existing and now >= window_s:
-                db.execute(f"DELETE FROM {table} WHERE ts < ?", (now - window_s,))
-        db.commit()
-        db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                col = TABLE_TS_COL.get(table, "ts")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table}({col})")
+        specs = [
+            (table, TABLE_TS_COL.get(table, "ts"), window_s)
+            for table, window_s in TABLE_RETENTION_S.items()
+        ]
+        prune_sqlite_tables(
+            db,
+            specs,
+            now=now,
+            max_db_bytes=RF_DB_MAX_BYTES if max_db_bytes is None else max_db_bytes,
+            db_path=db_path,
+            batch_size=batch_size,
+            max_batches=max_batches,
+            min_valid_epoch=MIN_SYNCED_EPOCH_S,
+            skip_missing_tables=True,
+            always_checkpoint=True,
+        )
         return True
     except sqlite3.OperationalError as e:
         try:

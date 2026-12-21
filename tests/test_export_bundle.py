@@ -136,6 +136,148 @@ class TestExportBundle(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_bulk_export_streams_cursor_batches_and_chunked_sha256_without_fetchall(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE phy (ts REAL, rssi REAL)")
+        conn.execute("CREATE TABLE mib (ts REAL, json TEXT)")
+        conn.execute("CREATE TABLE paging (ts REAL, imsi TEXT)")
+        conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        conn.execute("CREATE TABLE wifi (bssid TEXT, ssid TEXT)")
+        conn.execute("CREATE TABLE gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INTEGER, cn0 REAL)")
+        conn.executemany(
+            "INSERT INTO cells VALUES (?, ?, ?)",
+            [(float(i), "sim0", f"cell-{i}") for i in range(15)],
+        )
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?, ?)",
+            [(f"aa:bb:cc:dd:ee:{i:02x}", f"net-{i}") for i in range(7)],
+        )
+        conn.executemany(
+            "INSERT INTO gnss VALUES (?, ?, ?, ?, ?, ?)",
+            [(1000.0 + i, 37.7 + i * 0.01, -122.4 - i * 0.01, 10.0 + i, 8, 35.0) for i in range(6)],
+        )
+        conn.commit()
+        conn.close()
+
+        orig_s2_db = deck_server.s2_db
+        fetchmany_calls = []
+
+        class _NoFetchallCursor:
+            def __init__(self, inner):
+                self._inner = inner
+
+            @property
+            def description(self):
+                return self._inner.description
+
+            def __iter__(self):
+                return iter(self._inner)
+
+            def fetchmany(self, size=1):
+                fetchmany_calls.append(size)
+                return self._inner.fetchmany(size)
+
+            def fetchall(self):
+                raise AssertionError("bulk export must not call fetchall()")
+
+        class _NoFetchallConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                cur = self._inner.execute(sql, *args, **kwargs)
+                if sql.strip().lower().startswith("select"):
+                    return _NoFetchallCursor(cur)
+                return cur
+
+            def close(self):
+                return self._inner.close()
+
+        with mock.patch.object(deck_server, "EXPORT_BATCH_ROWS", 4), \
+             mock.patch.object(deck_server, "EXPORT_HASH_CHUNK_BYTES", 32), \
+             mock.patch.object(deck_server, "s2_db", side_effect=lambda: _NoFetchallConn(orig_s2_db())):
+            res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tables"], 7)
+        self.assertEqual(res["errors"], {})
+        self.assertTrue(fetchmany_calls)
+        self.assertTrue(all(sz == 4 for sz in fetchmany_calls))
+
+        manifest_path = os.path.join(res["dir"], "manifest.json")
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["cells"][0], 15)
+        self.assertEqual(manifest["wifi"][0], 7)
+        self.assertEqual(manifest["gnss"][0], 6)
+        for tbl in EXPORT_TABLES:
+            csv_path = os.path.join(res["dir"], tbl + ".csv")
+            with open(csv_path, "rb") as fh:
+                expected_sha = hashlib.sha256(fh.read()).hexdigest()[:32]
+            self.assertEqual(manifest[tbl][1], expected_sha)
+
+    def test_http_export_endpoints_stream_csv_and_geojson_with_parity(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE wifi (bssid TEXT, ssid TEXT)")
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        conn.execute("CREATE TABLE gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INTEGER, cn0 REAL)")
+        conn.executemany(
+            "INSERT INTO wifi VALUES (?, ?)",
+            [(f"aa:bb:cc:dd:ee:{i:02x}", f"AP,{i}") for i in range(9)],
+        )
+        conn.executemany(
+            "INSERT INTO gnss VALUES (?, ?, ?, ?, ?, ?)",
+            [(1700000000.0 + i, 37.7 + i * 0.01, -122.4 - i * 0.01, 15.0 + i, 7 + i, 32.5) for i in range(7)],
+        )
+        conn.commit()
+        conn.close()
+
+        # Verify generators yield multiple chunks when batch_size is small
+        with mock.patch.object(deck_server, "EXPORT_BATCH_ROWS", 3):
+            csv_chunks = list(deck_server.iter_csv_export("wifi"))
+            geo_chunks = list(deck_server.iter_geojson_export())
+        self.assertGreater(len(csv_chunks), 3)
+        self.assertGreater(len(geo_chunks), 3)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            with mock.patch.object(deck_server, "EXPORT_BATCH_ROWS", 3):
+                req_wifi = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/wifi", headers=headers)
+                with urllib.request.urlopen(req_wifi, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv")
+                    wifi_body = resp.read().decode("utf-8")
+                self.assertEqual(wifi_body, deck_server.csv_export("wifi"))
+                self.assertIn("AP;0", wifi_body)
+                self.assertEqual(len(wifi_body.splitlines()), 10)
+
+                req_geo = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/geojson", headers=headers)
+                with urllib.request.urlopen(req_geo, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "application/geo+json")
+                    geo_body = resp.read().decode("utf-8")
+                self.assertEqual(geo_body, deck_server.geojson_export())
+                parsed = json.loads(geo_body)
+                self.assertEqual(parsed["type"], "FeatureCollection")
+                self.assertEqual(len(parsed["features"]), 7)
+                self.assertEqual(parsed["features"][0]["geometry"]["coordinates"], [-122.4, 37.7])
+                self.assertIn("note", parsed["meta"])
+
+                # Empty table streams header only
+                req_empty = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/events", headers=headers)
+                with urllib.request.urlopen(req_empty, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.read().decode("utf-8"), "ts,src,kind,data")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_partial_table_error_reports_errors_logs_event_and_closes_handles(self):
         # Omit 'paging' table to simulate a partial SQLite table error
         healthy_tables = tuple(t for t in EXPORT_TABLES if t != "paging")
