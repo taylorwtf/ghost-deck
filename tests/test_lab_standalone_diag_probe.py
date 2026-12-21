@@ -506,6 +506,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             qcsuper_script=mock_qcsuper,
             capture_seconds=2.0,
             efs_probe=True,
+            verify_bridge_freshness=False,
         )
         runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
         code, report = runner.run()
@@ -570,6 +571,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "--capture-seconds",
             "30",
             "--no-iptables-guard",
+            "--skip-bridge-freshness-check",
         ]
         proc = subprocess.Popen(
             cmd,
@@ -641,6 +643,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             bridge_src=mock_bridge,
             qcsuper_script=mock_qcsuper,
             capture_seconds=1.0,
+            verify_bridge_freshness=False,
         )
         runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
         code, report = runner.run()
@@ -788,6 +791,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             qcsuper_script=mock_qcsuper,
             capture_seconds=1.0,
             enable_iptables_guard=True,
+            verify_bridge_freshness=False,
         )
         patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
         with mock.patch.dict(os.environ, {"PATH": patched_path}):
@@ -961,7 +965,7 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 2048)
 
     def test_adb_bridge_c_binds_loopback_and_documents_ndk_rebuild(self):
-        adb_bridge_c = os.path.join(
+        adb_bridge_dir = os.path.join(
             REPO_ROOT,
             "deck",
             "lte",
@@ -970,14 +974,143 @@ class TestStandaloneDiagProbe(unittest.TestCase):
             "qcsuper",
             "inputs",
             "adb_bridge",
-            "adb_bridge.c",
         )
+        adb_bridge_c = os.path.join(adb_bridge_dir, "adb_bridge.c")
+        adb_bridge_bin = os.path.join(adb_bridge_dir, "adb_bridge")
+        adb_bridge_manifest = os.path.join(adb_bridge_dir, "adb_bridge.manifest.json")
+
         with open(adb_bridge_c, "r", encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("htonl(INADDR_LOOPBACK)", src)
         self.assertNotIn("htonl(INADDR_ANY)", src)
+        self.assertIn("ANDROID_NDK_HOME", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
         self.assertIn("aarch64-linux-android", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
         self.assertIn("adb_bridge", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
+
+        # Verify committed ELF binary is 64-bit little-endian AArch64 PIE linked against /system/bin/linker64.
+        with open(adb_bridge_bin, "rb") as fh:
+            elf = fh.read()
+        self.assertEqual(elf[:4], b"\x7fELF", "adb_bridge must be an ELF binary")
+        self.assertEqual(elf[4], 2, "adb_bridge must be 64-bit ELF (ELFCLASS64)")
+        self.assertEqual(elf[5], 1, "adb_bridge must be little-endian ELF (ELFDATA2LSB)")
+        e_type, e_machine = struct.unpack_from("<HH", elf, 16)
+        self.assertEqual(e_type, 3, "adb_bridge must be PIE (ET_DYN)")
+        self.assertEqual(e_machine, 183, "adb_bridge must target AArch64 (EM_AARCH64)")
+
+        e_phoff = struct.unpack_from("<Q", elf, 32)[0]
+        e_phentsize, e_phnum = struct.unpack_from("<HH", elf, 54)
+        interp = None
+        for idx in range(e_phnum):
+            ph_off = e_phoff + idx * e_phentsize
+            p_type = struct.unpack_from("<I", elf, ph_off)[0]
+            if p_type == 3:  # PT_INTERP
+                p_offset, _, _, p_filesz = struct.unpack_from("<QQQQ", elf, ph_off + 8)
+                interp = elf[p_offset : p_offset + p_filesz].rstrip(b"\x00")
+                break
+        self.assertEqual(interp, b"/system/bin/linker64")
+
+        # Verify source-to-binary parity via manifest and embedded source SHA-256.
+        freshness = probe_mod.verify_adb_bridge_freshness(
+            adb_bridge_bin,
+            manifest_path=adb_bridge_manifest,
+            source_path=adb_bridge_c,
+        )
+        self.assertTrue(freshness["verified"])
+        self.assertEqual(
+            probe_mod.extract_embedded_source_sha256(adb_bridge_bin),
+            freshness["source_sha256"],
+        )
+
+        # Verify binary encodes loopback 127.0.0.1:43555 and does NOT encode 0.0.0.0:43555.
+        sockaddr_any_43555 = b"\x02\x00\xaa\x23\x00\x00\x00\x00"
+        sockaddr_loopback_43555 = b"\x02\x00\xaa\x23\x7f\x00\x00\x01" + (b"\x00" * 8)
+        self.assertNotIn(
+            sockaddr_any_43555,
+            elf,
+            "Committed adb_bridge binary must not encode 0.0.0.0:43555",
+        )
+        self.assertIn(
+            sockaddr_loopback_43555,
+            elf,
+            "Committed adb_bridge binary must encode 127.0.0.1:43555",
+        )
+
+    def test_freshness_gate_fails_closed_when_source_manifest_or_binary_is_stale(self):
+        # Default ProbeConfig and CLI must enforce freshness verification.
+        self.assertTrue(probe_mod.ProbeConfig().verify_bridge_freshness)
+        default_args = probe_mod.build_arg_parser().parse_args([])
+        self.assertFalse(default_args.skip_bridge_freshness_check)
+
+        # Copy committed adb_bridge + source + manifest into an isolated directory.
+        bridge_dir = os.path.join(self.tmpdir, "adb_bridge_copy")
+        os.makedirs(bridge_dir, exist_ok=True)
+        bin_copy = os.path.join(bridge_dir, "adb_bridge")
+        src_copy = os.path.join(bridge_dir, "adb_bridge.c")
+        manifest_copy = os.path.join(bridge_dir, "adb_bridge.manifest.json")
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_SRC, bin_copy)
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_SOURCE_C, src_copy)
+        shutil.copy2(probe_mod.DEFAULT_BRIDGE_MANIFEST, manifest_copy)
+
+        # Fresh copy passes staging and staged verification.
+        staged = probe_mod.stage_adb_bridge(bin_copy, self.bridge_dst)
+        freshness = probe_mod._verify_staged_binary(
+            staged, manifest_path=manifest_copy, source_path=src_copy
+        )
+        self.assertTrue(freshness["verified"])
+
+        # Tampering with staged binary fails _verify_staged_binary closed.
+        with open(staged, "ab") as fh:
+            fh.write(b"\x00")
+        with self.assertRaises(probe_mod.BridgeFreshnessError) as ctx:
+            probe_mod._verify_staged_binary(
+                staged, manifest_path=manifest_copy, source_path=src_copy
+            )
+        self.assertIn(probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD, str(ctx.exception))
+
+        # Editing adb_bridge.c without rebuilding fails stage_adb_bridge and probe.run() closed.
+        with open(src_copy, "a", encoding="utf-8") as fh:
+            fh.write("\n/* stale source modification */\n")
+
+        with self.assertRaises(probe_mod.BridgeFreshnessError) as stage_ctx:
+            probe_mod.stage_adb_bridge(bin_copy, self.bridge_dst)
+        self.assertIn(probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD, str(stage_ctx.exception))
+
+        cfg = self._base_config(bridge_src=bin_copy)
+        with mock.patch.object(probe_mod.subprocess, "Popen") as popen_mock:
+            runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+        popen_mock.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
+        self.assertIs(report["bridge_freshness"]["verified"], False)
+        self.assertIn(
+            probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD,
+            report["bridge_freshness"]["error"],
+        )
+        self.assertEqual(
+            report["bridge_freshness"]["ndk_rebuild_cmd"],
+            probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD,
+        )
+
+        # Report persisted and exclusive lockfile released.
+        with open(self.report_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["reason"], "STALE_ADB_BRIDGE")
+        lock_fd = probe_mod.acquire_exclusive_lock(self.lockfile)
+        self.assertIsNotNone(lock_fd)
+        probe_mod.release_exclusive_lock(lock_fd)
+
+        # Missing manifest also fails closed with STALE_ADB_BRIDGE.
+        os.unlink(manifest_copy)
+        with mock.patch.object(probe_mod.subprocess, "Popen") as popen_mock:
+            runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+            code, report = runner.run()
+        popen_mock.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
+        self.assertIn("manifest missing", report["bridge_freshness"]["error"])
 
 
 if __name__ == "__main__":
