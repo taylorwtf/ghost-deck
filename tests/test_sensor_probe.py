@@ -21,8 +21,12 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from deck.lab.sensor_probe import (  # noqa: E402
+    MAX_BRIDGE_FILE_BYTES,
     STATUS_LIVE,
     STATUS_READY,
+    STATUS_STANDBY_BRIDGE_INVALID,
+    STATUS_STANDBY_BRIDGE_MISSING,
+    STATUS_STANDBY_BRIDGE_STALE,
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_READ_ERROR,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
@@ -30,6 +34,7 @@ from deck.lab.sensor_probe import (  # noqa: E402
 )
 from deck.lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
+    SensorBridgeBackend,
     classify_sensor_name,
     probe_hardware,
     read_iio_sample,
@@ -61,7 +66,7 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     atomic_write_json,
     is_lock_held,
 )
-from deck.lab.sensor_probe.probe import run_probe  # noqa: E402
+from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
 from deck.lab.sensor_probe.verify import (  # noqa: E402
     verify_barometer,
     verify_gravity,
@@ -699,6 +704,357 @@ class TestVerificationScript(unittest.TestCase):
             for i in range(20)
         ]
         self.assertFalse(verify_heading_sweep(partial_hdg)["passed"])
+
+
+class TestAndroidSensorBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_lab_bridge_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        self.lab_dir = os.path.join(self.tmpdir, "lab")
+        self.bridge_dir = os.path.join(self.tmpdir, "sensor_bridge")
+        os.makedirs(self.sys_root, exist_ok=True)  # unmounted /sys like TB-X704V chroot
+        os.makedirs(self.proc_root, exist_ok=True)
+        os.makedirs(os.path.join(self.dev_root, "input"), exist_ok=True)
+        os.makedirs(self.lab_dir, exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_bridge_snapshot(self, payload: dict) -> str:
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        path = os.path.join(self.bridge_dir, "sensor_bridge.json")
+        atomic_write_json(path, payload)
+        return path
+
+    def _valid_payload(
+        self,
+        ts: float,
+        *,
+        accel: tuple[float, float, float] = (0.0, 0.0, 9.81),
+        gyro: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        mag: tuple[float, float, float] = (25.0, 0.0, -40.0),
+        baro_hpa: float | None = 1013.25,
+    ) -> dict:
+        doc: dict = {
+            "schema_version": 1,
+            "ts": ts,
+            "source": "android_sensor_manager",
+            "status": "LIVE",
+            "stale_after_s": 5.0,
+            "accel": {
+                "x": accel[0],
+                "y": accel[1],
+                "z": accel[2],
+                "unit": "m/s^2",
+                "ts": ts,
+                "accuracy": 3,
+                "stale": False,
+                "sensor_name": "BMI160 Accelerometer",
+            },
+            "gyro": {
+                "x": gyro[0],
+                "y": gyro[1],
+                "z": gyro[2],
+                "unit": "rad/s",
+                "ts": ts,
+                "accuracy": 3,
+                "stale": False,
+                "sensor_name": "BMI160 Gyroscope",
+            },
+            "mag": {
+                "x": mag[0],
+                "y": mag[1],
+                "z": mag[2],
+                "unit": "uT",
+                "ts": ts,
+                "accuracy": 2,
+                "stale": False,
+                "sensor_name": "AK09911 Magnetometer",
+            },
+            "baro": (
+                {
+                    "pressure_hpa": baro_hpa,
+                    "unit": "hPa",
+                    "ts": ts,
+                    "accuracy": 3,
+                    "stale": False,
+                    "sensor_name": "BMP280 Barometer",
+                }
+                if baro_hpa is not None
+                else None
+            ),
+        }
+        return doc
+
+    def test_missing_bridge_dir_and_missing_file_report_standby_bridge_missing(self) -> None:
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        snap = backend.read_snapshot(now=1700000000.0)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_MISSING)
+        self.assertEqual(snap.error, "bridge_dir_missing")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_MISSING)
+            self.assertIsNone(snap.sensors[stype].values)
+
+        # Directory exists, file missing
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        snap2 = backend.read_snapshot(now=1700000000.0)
+        self.assertEqual(snap2.status, STATUS_STANDBY_BRIDGE_MISSING)
+        self.assertEqual(snap2.error, "bridge_file_missing")
+
+    def test_valid_bridge_snapshot_with_and_without_baro(self) -> None:
+        now = 1700000100.0
+        self._write_bridge_snapshot(self._valid_payload(now - 0.1, baro_hpa=None))
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_LIVE)
+        self.assertEqual(snap.sensors["accel"].status, STATUS_LIVE)
+        self.assertEqual(snap.sensors["accel"].accuracy, 3)
+        self.assertEqual(snap.sensors["accel"].sensor_name, "BMI160 Accelerometer")
+        self.assertAlmostEqual(snap.sensors["accel"].values["z"], 9.81, places=3)
+        self.assertEqual(snap.sensors["gyro"].status, STATUS_LIVE)
+        self.assertEqual(snap.sensors["mag"].status, STATUS_LIVE)
+        self.assertEqual(snap.sensors["mag"].accuracy, 2)
+        self.assertEqual(snap.sensors["baro"].status, STATUS_STANDBY_NO_HARDWARE)
+        self.assertIsNone(snap.sensors["baro"].values)
+
+    def test_stale_top_level_and_per_sensor_timestamps(self) -> None:
+        now = 1700000200.0
+        # Top-level stale (> 5s old)
+        self._write_bridge_snapshot(self._valid_payload(now - 12.0))
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_STALE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertTrue(snap.sensors[stype].stale)
+            self.assertIsNone(snap.sensors[stype].values)
+
+        # Fresh top-level, but mag has stale per-sensor ts and baro has stale=True
+        payload = self._valid_payload(now - 0.2)
+        payload["mag"]["ts"] = now - 8.0
+        payload["baro"]["stale"] = True
+        self._write_bridge_snapshot(payload)
+        snap2 = backend.read_snapshot(now=now)
+        self.assertEqual(snap2.status, STATUS_LIVE)
+        self.assertEqual(snap2.sensors["accel"].status, STATUS_LIVE)
+        self.assertEqual(snap2.sensors["gyro"].status, STATUS_LIVE)
+        self.assertEqual(snap2.sensors["mag"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIsNone(snap2.sensors["mag"].values)
+        self.assertEqual(snap2.sensors["baro"].status, STATUS_STANDBY_BRIDGE_STALE)
+        self.assertIsNone(snap2.sensors["baro"].values)
+
+    def test_malformed_oversized_and_non_regular_payloads_rejected(self) -> None:
+        now = 1700000300.0
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        bridge_path = os.path.join(self.bridge_dir, "sensor_bridge.json")
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # 1. Invalid JSON
+        _write_file(bridge_path, "{bad json")
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_INVALID)
+
+        # 2. Non-object JSON root
+        _write_file(bridge_path, "[1, 2, 3]")
+        self.assertEqual(
+            backend.read_snapshot(now=now).status, STATUS_STANDBY_BRIDGE_INVALID
+        )
+
+        # 3. Missing / boolean ts
+        _write_file(bridge_path, json.dumps({"ts": True, "accel": None}))
+        self.assertEqual(
+            backend.read_snapshot(now=now).status, STATUS_STANDBY_BRIDGE_INVALID
+        )
+
+        # 4. Unit mismatch and invalid values (bool/negative pressure)
+        bad_payload = self._valid_payload(now)
+        bad_payload["accel"]["unit"] = "g"
+        bad_payload["gyro"]["x"] = True
+        bad_payload["mag"]["z"] = "nan"
+        bad_payload["baro"]["pressure_hpa"] = -10.0
+        _write_file(bridge_path, json.dumps(bad_payload))
+        snap_bad = backend.read_snapshot(now=now)
+        self.assertEqual(snap_bad.status, STATUS_STANDBY_BRIDGE_INVALID)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_bad.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertIsNone(snap_bad.sensors[stype].values)
+
+        # 5. Oversized file (> 64 KiB)
+        oversized = {"ts": now, "pad": "x" * (MAX_BRIDGE_FILE_BYTES + 128)}
+        _write_file(bridge_path, json.dumps(oversized))
+        snap_big = backend.read_snapshot(now=now)
+        self.assertEqual(snap_big.status, STATUS_STANDBY_BRIDGE_INVALID)
+        self.assertIn("too_large", snap_big.error or "")
+
+        # 6. Empty file
+        _write_file(bridge_path, "")
+        self.assertEqual(
+            backend.read_snapshot(now=now).status, STATUS_STANDBY_BRIDGE_INVALID
+        )
+
+        # 7. Non-regular file (FIFO) must not block and must return INVALID
+        os.remove(bridge_path)
+        os.mkfifo(bridge_path)
+        snap_fifo = backend.read_snapshot(now=now)
+        self.assertEqual(snap_fifo.status, STATUS_STANDBY_BRIDGE_INVALID)
+        self.assertEqual(snap_fifo.error, "bridge_file_not_regular")
+
+    def test_symlinks_rejected_with_o_nofollow_and_lstat(self) -> None:
+        now = 1700000400.0
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        real_file = os.path.join(self.tmpdir, "real_bridge.json")
+        atomic_write_json(real_file, self._valid_payload(now))
+
+        # Symlinked sensor_bridge.json -> rejected via O_NOFOLLOW
+        sym_file = os.path.join(self.bridge_dir, "sensor_bridge.json")
+        os.symlink(real_file, sym_file)
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_INVALID)
+        self.assertEqual(snap.error, "bridge_file_is_symlink")
+
+        # Symlinked bridge directory -> rejected via lstat
+        sym_dir = os.path.join(self.tmpdir, "sym_bridge_dir")
+        os.symlink(self.bridge_dir, sym_dir)
+        backend_sym_dir = SensorBridgeBackend(bridge_dir=sym_dir, stale_sec=5.0)
+        snap_dir = backend_sym_dir.read_snapshot(now=now)
+        self.assertEqual(snap_dir.status, STATUS_STANDBY_BRIDGE_INVALID)
+        self.assertEqual(snap_dir.error, "bridge_dir_is_symlink")
+
+    def test_probe_detects_both_sysfs_and_android_bridge_read_only(self) -> None:
+        now = 1700000500.0
+        self._write_bridge_snapshot(self._valid_payload(now, baro_hpa=None))
+
+        # Unmounted /sys + active Android bridge -> bridge sensors READY, baro STANDBY_NO_HARDWARE
+        report = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            now=now,
+        )
+        self.assertFalse(report["sysfs"]["mounted"])
+        self.assertEqual(report["android_bridge"]["status"], STATUS_LIVE)
+        self.assertEqual(report["sensors"]["accel"]["status"], STATUS_READY)
+        self.assertEqual(report["sensors"]["accel"]["source_kind"], "android_bridge")
+        self.assertEqual(report["sensors"]["gyro"]["status"], STATUS_READY)
+        self.assertEqual(report["sensors"]["mag"]["status"], STATUS_READY)
+        self.assertEqual(report["sensors"]["baro"]["status"], STATUS_STANDBY_NO_HARDWARE)
+
+        table = format_inventory_table(report)
+        self.assertIn("android brg : LIVE", table)
+        self.assertIn("android_bridge", table)
+
+        # Mounted /sys with evdev accel + bridge providing gyro/mag -> hybrid detection
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+        _write_file(
+            os.path.join(self.proc_root, "bus", "input", "devices"),
+            'N: Name="bmi160-accel"\nH: Handlers=event1\n\n',
+        )
+        hybrid = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            now=now,
+        )
+        self.assertTrue(hybrid["sysfs"]["mounted"])
+        self.assertEqual(hybrid["sensors"]["accel"]["source_kind"], "evdev")
+        self.assertEqual(hybrid["sensors"]["gyro"]["source_kind"], "android_bridge")
+        self.assertEqual(hybrid["sensors"]["mag"]["source_kind"], "android_bridge")
+
+    def test_fusion_daemon_bridge_live_orientation_and_standby_transition(self) -> None:
+        t0 = time.time()
+        # Initial flat North snapshot
+        self._write_bridge_snapshot(
+            self._valid_payload(
+                t0,
+                accel=(0.0, 0.0, 9.81),
+                gyro=(0.0, 0.0, 0.0),
+                mag=(25.0, 0.0, -40.0),
+                baro_hpa=1013.25,
+            )
+        )
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            state_file=os.path.join(self.lab_dir, "sensor_state.json"),
+            jsonl_file=os.path.join(self.lab_dir, "sensor_fusion.jsonl"),
+            lock_file=os.path.join(self.lab_dir, "sensor_probe.lock"),
+            bridge_dir=self.bridge_dir,
+            bridge_stale_sec=2.0,
+            backend_mode="auto",
+        )
+        daemon.rescan()
+        n1 = daemon.poll_once(now=t0 + 0.05)
+        self.assertEqual(n1, 4)
+        snap1 = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(snap1["sensors"]["accel"]["status"], STATUS_LIVE)
+        self.assertEqual(snap1["sensors"]["accel"]["source_kind"], "android_bridge")
+        self.assertAlmostEqual(snap1["orientation"]["gravity_mps2"], 9.81, places=2)
+        self.assertAlmostEqual(snap1["orientation"]["heading_deg"], 0.0, places=1)
+        self.assertAlmostEqual(snap1["barometer"]["pressure_hpa"], 1013.25, places=2)
+
+        # Duplicate poll with same snapshot ts must not double-count samples
+        n_dup = daemon.poll_once(now=t0 + 0.1)
+        self.assertEqual(n_dup, 0)
+        self.assertEqual(daemon.handles["accel"].sample_count, 1)
+
+        # Tilted + rotated East snapshot -> verify live orientation delta
+        roll_rad = math.radians(20.0)
+        pitch_rad = math.radians(-10.0)
+        ax, ay, az = _rotate_body_vector(0.0, 0.0, 9.81, roll_rad, pitch_rad)
+        mx, my, mz = _rotate_body_vector(0.0, 25.0, -40.0, roll_rad, pitch_rad)
+        t1 = t0 + 0.2
+        self._write_bridge_snapshot(
+            self._valid_payload(
+                t1,
+                accel=(ax, ay, az),
+                gyro=(0.0, 0.0, -0.5),
+                mag=(mx, my, mz),
+                baro_hpa=1012.05,
+            )
+        )
+        n2 = daemon.poll_once(now=t1 + 0.05)
+        self.assertEqual(n2, 4)
+        snap2 = daemon.build_state_snapshot("RUNNING")
+        self.assertNotAlmostEqual(snap2["orientation"]["roll_deg"], 0.0, places=2)
+        self.assertGreater(snap2["orientation"]["heading_deg"], 1.0)
+        self.assertGreater(snap2["barometer"]["altitude_delta_m"], 9.0)
+
+        # Helper stops -> snapshot becomes stale -> clean STANDBY_BRIDGE_STALE transition
+        n3 = daemon.poll_once(now=t1 + 10.0)
+        self.assertEqual(n3, 0)
+        snap3 = daemon.build_state_snapshot("RUNNING")
+        self.assertEqual(snap3["android_bridge"]["status"], STATUS_STANDBY_BRIDGE_STALE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap3["sensors"][stype]["status"], STATUS_STANDBY_BRIDGE_STALE)
+
+        # Helper resumes with fresh snapshot -> recovers cleanly to LIVE
+        t2 = t1 + 10.5
+        self._write_bridge_snapshot(self._valid_payload(t2))
+        n4 = daemon.poll_once(now=t2 + 0.05)
+        self.assertEqual(n4, 4)
+        self.assertEqual(daemon.handles["accel"].status, STATUS_LIVE)
+
+        # Bridge file removed -> clean STANDBY_BRIDGE_MISSING transition
+        os.remove(os.path.join(self.bridge_dir, "sensor_bridge.json"))
+        n5 = daemon.poll_once(now=t2 + 0.1)
+        self.assertEqual(n5, 0)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(daemon.handles[stype].status, STATUS_STANDBY_BRIDGE_MISSING)
 
 
 if __name__ == "__main__":

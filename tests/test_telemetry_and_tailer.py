@@ -511,6 +511,27 @@ class TestTelemetryAndTailer(unittest.TestCase):
             self.assertEqual(e2["daemons"], e3["daemons"])
             self.assertEqual(e1["daemons_total"], len(deck_server.DAEMON_NAMES))
 
+    def test_estate_tracks_rf_watchdog_daemon_health(self):
+        self.assertEqual(deck_server.DAEMON_NAMES.get("rf_watchdog"), "rf_watchdog.py")
+        self.assertEqual(deck_server.DAEMON_NAMES.get("watchdog"), "deck_supervisor.py")
+
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        watchdog_down = dict(all_up)
+        watchdog_down["rf_watchdog"] = 0
+
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_up = deck_server.estate()
+        self.assertEqual(e_up["daemons"]["rf_watchdog"], 1)
+        self.assertEqual(e_up["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_up["daemons_up"], len(deck_server.DAEMON_NAMES))
+
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=watchdog_down):
+            e_down = deck_server.estate()
+        self.assertEqual(e_down["daemons"]["rf_watchdog"], 0)
+        self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
+
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:
             f.write(json.dumps({"ts": 1.0, "fix": 1}) + "\n")

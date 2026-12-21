@@ -57,72 +57,6 @@ The Magisk app's file-patch flow was also unusable (SAF picker couldn't show
    `boot/patch-boot-adb-keys.sh` with the updated `adbkey.pub` and reflashing
    `boot.img` via `fastboot`.
 
-## GPU firmware recovery: a506_zap logo hang
-
-After the Dec-18 incident, a hang at the Lenovo boot logo following a `modem`
-partition reflash was traced to a **GPU firmware (`a506_zap`) mismatch**, not
-`/data` corruption. Do **not** wipe `/data` when this happens — the Adreno 506
-(MSM8953) ZAP shader PIL blobs in `/firmware/image` were overwritten by an
-incompatible modem image.
-
-1. Boot into TWRP or an accessible root shell and inspect the `a506_zap` PIL
-   files in `/firmware/image` (`a506_zap.mdt`, `a506_zap.b00`, `a506_zap.b01`,
-   `a506_zap.b02`, and any accompanying segments):
-   ```sh
-   ls -la /firmware/image/a506_zap*
-   sha256sum /firmware/image/a506_zap*
-   ```
-   Compare sizes and checksums against the known-good `msm`-variant copy
-   archived for `TB-X704`.
-2. `/firmware` mounts **read-only by default**; remount it read-write before
-   restoring the `msm`-variant `a506_zap` PIL files (push the backup set to
-   `/data/local/tmp/a506_zap/` first):
-   ```sh
-   mount -o remount,rw /firmware
-   cp /data/local/tmp/a506_zap/a506_zap.* /firmware/image/
-   chmod 0644 /firmware/image/a506_zap.*
-   sync
-   mount -o remount,ro /firmware
-   ```
-3. Re-verify `sha256sum /firmware/image/a506_zap*` and reboot. Re-apply this
-   `msm`-variant copy after **any** future `modem` partition reflash.
-
-## Recovery bootloop: misc and BCB
-
-A stale `boot-recovery` command in the Bootloader Control Block (BCB) on
-`/dev/block/bootdevice/by-name/misc` will loop the tablet straight back into
-recovery on every reboot.
-
-> **Warning:** Never wipe or zero `misc` blindly without first inspecting its
-> contents and saving a full backup off-device. Beyond the BCB header, `misc`
-> can hold device- or carrier-specific metadata.
-
-1. Inspect the BCB header in `/dev/block/bootdevice/by-name/misc` for a stale
-   `boot-recovery` string (write to a file on-device rather than piping raw
-   block data over `adb shell` stdout):
-   ```sh
-   dd if=/dev/block/bootdevice/by-name/misc of=/data/local/tmp/misc_head.bin bs=4096 count=1
-   strings /data/local/tmp/misc_head.bin | head -n 20
-   ```
-2. Back up the full `misc` partition before modifying anything, and pull the
-   backup off the device:
-   ```sh
-   dd if=/dev/block/bootdevice/by-name/misc of=/data/local/tmp/misc.bak bs=4096
-   # from the host:
-   adb pull /data/local/tmp/misc.bak ./misc.bak
-   ```
-3. Once `boot-recovery` is confirmed in the BCB header (first 32 bytes =
-   `command`, first 2048 bytes = `bootloader_message`), clear the stale command
-   region without wiping the rest of the partition, then sync and reboot:
-   ```sh
-   dd if=/dev/zero of=/dev/block/bootdevice/by-name/misc bs=1 count=32 conv=notrunc
-   sync
-   reboot
-   ```
-   (If a stale recovery argument payload remains in the `bootloader_message`
-   struct, zero the first 2048 bytes with `bs=2048 count=1 conv=notrunc` instead
-   after verifying the backup.)
-
 ## ADB key survival: adb_keys
 
 Wiping `/data` or performing a factory reset deletes `/data/misc/adb/adb_keys`,
@@ -178,13 +112,18 @@ logcat -d > /data/local/tmp/logcat.txt
 Pull `/data/local/tmp/{console-ramoops*,last_kmsg.txt,dmesg.txt,logcat.txt}` off
 the device with `adb pull` for offline triage.
 
-### Host boot-hook and deck logs
+### Host boot-hook, health state, and deck logs
 
-| Log path (Android host) | Source | Contents |
+| Log / state path (Android host) | Source | Contents |
 |---|---|---|
-| `/data/local/linux/root/deck/logs/deck.log` | `boot/99-deck.sh` (chroot path: `/root/deck/logs/deck.log`) | Magisk `service.d` mount prep, trust checks, `deck_watchdog.sh` and `sshd` relaunches |
+| `/data/local/linux/root/deck/logs/deck.log` | `boot/99-deck.sh` (chroot path: `/root/deck/logs/deck.log`) | Magisk `service.d` mount prep, trust checks, PIL guard status, `deck_supervisor.py` and `sshd` relaunches |
+| `/data/adb/edge-core/boot-health.state` | `boot/99-deck.sh` | Structured Stage 1 boot health state (`phase`, `status`: `RETRYING`/`DEGRADED`/`HUNG`/`HEALTHY`, `consecutive_failures`, `last_error`, `updated_utc`) |
+| `/data/local/linux/root/deck/logs/pstore/` | `boot/99-deck.sh` (chroot path: `/root/deck/logs/pstore/`) | UTC-timestamped archive of `/sys/fs/pstore/{console,dmesg}-ramoops*` harvested on boot (bounded to 20 files) |
 | `/data/adb/edge-core/stage2-boot.log` | `boot/stage2-service.sh` | Stage 2 boot hook: deck `:8400` wait gate, `hq_ftm` eviction, daemon launch PIDs |
-| `/data/local/linux/root/deck/logs/deck.log` | `boot/stage2-service.sh` | Stdout/stderr of chroot daemons (`lte_watch`, `rf_collector`, `rf_watchdog`, `usb_pull`, `lte_decode`, `deck_supervisor`) |
+| `/data/adb/edge-core/stage2-health.state` | `boot/stage2-service.sh` | Structured Stage 2 boot health state (`phase`, `status`: `DEGRADED`/`HEALTHY`, `consecutive_failures`, `last_error`, `updated_utc`) |
+| `/data/local/linux/root/deck/logs/deck.log` | `boot/stage2-service.sh` | Stdout/stderr of chroot daemons (`lte_watch`, `rf_collector`, `rf_watchdog`, `usb_pull`, `lte_decode`) |
+| `/data/adb/a506_zap/pil_guard.log` | `boot/10-a506-zap-pil.sh` | Early-boot `post-fs-data.d` PIL guard log (manifest verification, `/firmware/image` restore events, trust errors) |
+| `/data/adb/a506_zap/pil_status` | `boot/10-a506-zap-pil.sh` | Persisted latest PIL guard result (`status=<...> detail=<...>`), also echoed into `deck.log` by `boot/99-deck.sh` |
 
 ## Chroot repair
 
@@ -299,6 +238,38 @@ into `/data/adb/a506_zap/` and `/data/adb/post-fs-data.d/`, set ownership/modes
 (`0700` dir, `0644` firmware/manifest, `0755` hook), and reboot so the hook
 restores `/firmware/image` automatically.
 
+<a id="gpu-firmware-recovery-a506_zap-logo-hang"></a>
+### Manual fallback: direct `/firmware/image` restore (without `10-a506-zap-pil.sh`)
+
+After the Dec-18 incident, a hang at the Lenovo boot logo following a `modem`
+partition reflash was traced to a **GPU firmware (`a506_zap`) mismatch**, not
+`/data` corruption. Do **not** wipe `/data` when this happens — if
+`10-a506-zap-pil.sh` is not staged, restore the `msm`-variant blobs in
+`/firmware/image` directly from TWRP or an accessible root shell:
+
+1. Inspect the `a506_zap` PIL files in `/firmware/image` (`a506_zap.mdt`,
+   `a506_zap.b00`, `a506_zap.b01`, `a506_zap.b02`, and any accompanying
+   segments):
+   ```sh
+   ls -la /firmware/image/a506_zap*
+   sha256sum /firmware/image/a506_zap*
+   ```
+   Compare sizes and checksums against the known-good `msm`-variant copy
+   archived for `TB-X704`.
+2. `/firmware` mounts **read-only by default**; remount it read-write before
+   restoring the `msm`-variant `a506_zap` PIL files (push the backup set to
+   `/data/local/tmp/a506_zap/` first):
+   ```sh
+   mount -o remount,rw /firmware
+   cp /data/local/tmp/a506_zap/a506_zap.* /firmware/image/
+   chmod 0644 /firmware/image/a506_zap.*
+   sync
+   mount -o remount,ro /firmware
+   ```
+3. Re-verify `sha256sum /firmware/image/a506_zap*` and reboot. Re-apply this
+   `msm`-variant copy after **any** future `modem` partition reflash (or deploy
+   `boot/10-a506-zap-pil.sh` above to automate it).
+
 ## Other traps worth recording
 
 - `adb shell` block reads are unreliable on this device (dd of the boot
@@ -329,7 +300,7 @@ manual `dd` clears are error-prone.
 Deploy `boot/bcb_hygiene.sh` to `/data/adb/bcb_hygiene.sh` (`root:root`, mode
 `0700` — outside `/data/adb/service.d/` so Magisk does not run it directly).
 `boot/99-deck.sh` verifies it with `verify_trusted_script` and launches it once
-per boot in the background so chroot mounts, `deck_watchdog.sh`, and `sshd`
+per boot in the background so chroot mounts, `deck_supervisor.py`, and `sshd`
 never block:
 
 1. Waits for `getprop sys.boot_completed` to equal `1` (bounded timeout,
@@ -348,6 +319,43 @@ never block:
      first 2048 bytes in place (`conv=notrunc`), calls `sync`, re-reads the
      header, and logs before/after SHA-256 hashes to `deck.log` and `/dev/kmsg`.
    - Any other command: logs `REFUSED` and exits with zero writes.
+
+<a id="recovery-bootloop-misc-and-bcb"></a>
+### Manual fallback: inspecting and clearing `misc` without `bcb_hygiene.sh`
+
+If a device is trapped in a recovery bootloop and `boot/bcb_hygiene.sh` is not
+staged, clear the stale `boot-recovery` command manually from TWRP or a root
+shell.
+
+> **Warning:** Never wipe or zero `misc` blindly without first inspecting its
+> contents and saving a full backup off-device. Beyond the BCB header, `misc`
+> can hold device- or carrier-specific metadata.
+
+1. Inspect the BCB header in `/dev/block/bootdevice/by-name/misc` for a stale
+   `boot-recovery` string (write to a file on-device rather than piping raw
+   block data over `adb shell` stdout):
+   ```sh
+   dd if=/dev/block/bootdevice/by-name/misc of=/data/local/tmp/misc_head.bin bs=4096 count=1
+   strings /data/local/tmp/misc_head.bin | head -n 20
+   ```
+2. Back up the full `misc` partition before modifying anything, and pull the
+   backup off the device:
+   ```sh
+   dd if=/dev/block/bootdevice/by-name/misc of=/data/local/tmp/misc.bak bs=4096
+   # from the host:
+   adb pull /data/local/tmp/misc.bak ./misc.bak
+   ```
+3. Once `boot-recovery` is confirmed in the BCB header (first 32 bytes =
+   `command`, first 2048 bytes = `bootloader_message`), clear the stale command
+   region without wiping the rest of the partition, then sync and reboot:
+   ```sh
+   dd if=/dev/zero of=/dev/block/bootdevice/by-name/misc bs=1 count=32 conv=notrunc
+   sync
+   reboot
+   ```
+   (If a stale recovery argument payload remains in the `bootloader_message`
+   struct, zero the first 2048 bytes with `bs=2048 count=1 conv=notrunc` instead
+   after verifying the backup.)
 
 ### Manual restore from backup
 
