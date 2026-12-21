@@ -220,6 +220,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                 const vh = window.innerHeight;
                 const amap = document.querySelector('.amap');
                 const hdr = document.querySelector('.amap header');
+                const hdrScroll = document.getElementById('hdrScroll');
                 const chips = document.getElementById('chips');
                 const stage = document.getElementById('stage');
                 const aside = document.getElementById('aside');
@@ -235,6 +236,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                         id: b.id || '',
                         cls: b.className || '',
                         text: (b.textContent || '').trim(),
+                        inScroll: Boolean(hdrScroll && hdrScroll.contains(b)),
                         left: r.left,
                         right: r.right,
                         top: r.top,
@@ -247,6 +249,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                 }
                 const chipsRect = chips.getBoundingClientRect();
                 const hdrRect = hdr.getBoundingClientRect();
+                const hdrScrollRect = hdrScroll ? hdrScroll.getBoundingClientRect() : null;
                 const stageRect = stage.getBoundingClientRect();
                 return {
                     vw,
@@ -257,6 +260,8 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     hdrScrollW: hdr.scrollWidth,
                     hdrClientW: hdr.clientWidth,
                     hdrHeight: hdrRect.height,
+                    hdrScrollOverflowX: hdrScroll ? getComputedStyle(hdrScroll).overflowX : null,
+                    hdrScrollRight: hdrScrollRect ? hdrScrollRect.right : null,
                     chipsWidth: chipsRect.width,
                     chipsHeight: chipsRect.height,
                     chipsRight: chipsRect.right,
@@ -290,24 +295,34 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     )
                     self.assertGreater(m["chipsWidth"], 0, f"#chips collapsed at {width}x{height}: {m}")
                     self.assertGreater(m["chipsHeight"], 0, f"#chips has zero height at {width}x{height}: {m}")
-                    self.assertLessEqual(
-                        m["chipsRight"],
-                        width + tol,
-                        f"#chips clipped right edge at {width}x{height}: {m}",
-                    )
+                    if width > 600:
+                        self.assertLessEqual(
+                            m["chipsRight"],
+                            width + tol,
+                            f"#chips clipped right edge at {width}x{height}: {m}",
+                        )
+                    else:
+                        self.assertLessEqual(
+                            m["hdrHeight"],
+                            104.0 + tol,
+                            f"Compact mobile header exceeded 104px at {width}x{height}: {m}",
+                        )
+                        self.assertEqual(m["hdrScrollOverflowX"], "auto")
+                        self.assertLessEqual(m["hdrScrollRight"], width + tol)
 
                     controls_by_id = {}
                     for ctrl in m["visibleControls"]:
-                        self.assertGreaterEqual(
-                            ctrl["left"],
-                            -tol,
-                            f"Control clipped left at {width}x{height}: {ctrl}",
-                        )
-                        self.assertLessEqual(
-                            ctrl["right"],
-                            width + tol,
-                            f"Control clipped right at {width}x{height}: {ctrl}",
-                        )
+                        if width > 600 or not ctrl["inScroll"]:
+                            self.assertGreaterEqual(
+                                ctrl["left"],
+                                -tol,
+                                f"Control clipped left at {width}x{height}: {ctrl}",
+                            )
+                            self.assertLessEqual(
+                                ctrl["right"],
+                                width + tol,
+                                f"Control clipped right at {width}x{height}: {ctrl}",
+                            )
                         self.assertGreaterEqual(
                             ctrl["height"],
                             44.0 - tol,
@@ -363,7 +378,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
         tol = 0.5
         context, page, console_errors, page_errors = self._open_map(320, 568)
         try:
-            # 1. Inject long status error chip and verify it wraps inside 320px without horizontal overflow
+            # 1. Inject long status error chip and verify it stays inside scrollable strip with zero page overflow
             page.evaluate(
                 """() => {
                     const core = window.amap.core;
@@ -375,7 +390,8 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
             m_warn = self._measure_header(page)
             self.assertLessEqual(m_warn["hdrScrollW"], 320 + tol)
             self.assertLessEqual(m_warn["docScrollW"], 320 + tol)
-            self.assertLessEqual(m_warn["chipsRight"], 320 + tol)
+            self.assertLessEqual(m_warn["hdrHeight"], 104.0 + tol)
+            self.assertLessEqual(m_warn["hdrScrollRight"], 320 + tol)
             self.assertGreater(m_warn["chipsWidth"], 200)
 
             # 2. Enter edit mode with #bUndo and #bDone visible + extra scene buttons
@@ -394,6 +410,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
             m_edit = self._measure_header(page)
             self.assertLessEqual(m_edit["hdrScrollW"], 320 + tol)
             self.assertLessEqual(m_edit["docScrollW"], 320 + tol)
+            self.assertLessEqual(m_edit["hdrHeight"], 104.0 + tol)
             self.assertGreaterEqual(m_edit["stageHeight"], 260.0 - tol)
 
             by_id = {c["id"]: c for c in m_edit["visibleControls"] if c["id"]}
@@ -404,8 +421,9 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                 self.assertGreaterEqual(by_id[icon_id]["width"], 44.0 - tol)
                 self.assertGreaterEqual(by_id[icon_id]["height"], 44.0 - tol)
             for ctrl in m_edit["visibleControls"]:
-                self.assertGreaterEqual(ctrl["left"], -tol)
-                self.assertLessEqual(ctrl["right"], 320 + tol)
+                if not ctrl["inScroll"]:
+                    self.assertGreaterEqual(ctrl["left"], -tol)
+                    self.assertLessEqual(ctrl["right"], 320 + tol)
 
             self.assertEqual(console_errors, [])
             self.assertEqual(page_errors, [])

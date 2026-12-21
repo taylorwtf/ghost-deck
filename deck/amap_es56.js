@@ -198,7 +198,8 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  tray: ico('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>')
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -211,7 +212,14 @@ const STYLE = `
  background:${P.panel};border-bottom:1px solid ${P.line};z-index:6}
 .amap header>*{margin:3px 10px 3px 0}
 .amap header>*:last-child{margin-right:0}
-.amap header>.spacer,.amap header>#sceneBtns{margin:0}
+.amap header>.spacer,.amap header>#sceneBtns,.amap header>.hdr-scroll,.amap header>.hdr-primary{margin:0}
+.amap .hdr-scroll{display:flex;flex:1 1 auto;flex-wrap:wrap;align-items:center;min-width:0}
+.amap .hdr-scroll>*{margin:3px 10px 3px 0}
+.amap .hdr-scroll>.spacer,.amap .hdr-scroll>#sceneBtns{margin:0}
+.amap .hdr-primary{display:inline-flex;align-items:center;flex-shrink:0}
+.amap .hdr-primary>button{margin:3px 10px 3px 0}
+.amap .hdr-primary>button:last-child{margin-right:0}
+.amap #bTray{display:none}
 .amap #sceneBtns{display:inline-flex;flex-wrap:wrap;align-items:center;max-width:100%}
 .amap #sceneBtns>button{margin:3px 10px 3px 0}
 .amap .brand{display:flex;align-items:center;flex-shrink:0;color:${P.txt};font-weight:600;letter-spacing:.22em;
@@ -231,6 +239,7 @@ const STYLE = `
  background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
  display:inline-flex;align-items:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
 .amap button>*+*{margin-left:7px}
+.amap button svg{width:16px;height:16px;display:block;flex:0 0 auto}
 .amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
 .amap button.icon{width:44px;min-width:44px;min-height:44px;padding:0;justify-content:center;flex-shrink:0}
@@ -241,7 +250,7 @@ const STYLE = `
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
 .amap button.on{border-color:${P.ui};color:${P.ui}}
 .amap .hide{display:none!important}
-.amap main{flex:1 1 auto;display:flex;min-height:0}
+.amap main{position:relative;flex:1 1 auto;display:flex;min-height:0;overflow:hidden}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
 .amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
@@ -314,10 +323,13 @@ const STYLE = `
 .amap .vtx.shared:hover{fill:#9BE0FF}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:11px;pointer-events:none}
+.amap .tray-scrim{display:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
  display:flex;flex-direction:column;min-height:0}
+.amap .aside-hd{display:flex;align-items:center;justify-content:space-between;flex:0 0 auto}
 .amap aside h2{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
+.amap .tray-close{display:none}
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
 .amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
@@ -383,18 +395,28 @@ const STYLE = `
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-.amap #tray:focus{outline-offset:-2px}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus,.amap .hdr-scroll:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus,.amap .hdr-scroll:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
-@media (max-width:1100px){.amap aside{display:none}}
+@media (max-width:1100px){
+ .amap #bTray{display:inline-flex}
+ .amap .tray-scrim{display:block;position:absolute;top:0;right:0;bottom:0;left:0;background:rgba(3,5,8,.58);opacity:0;pointer-events:none;transition:opacity .2s ease;z-index:10}
+ .amap.tray-open .tray-scrim{opacity:1;pointer-events:auto}
+ .amap aside{display:flex;position:absolute;top:0;right:0;bottom:0;width:320px;max-width:86vw;z-index:11;transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .22s cubic-bezier(.2,.7,.2,1),visibility .22s,opacity .9s ease;box-shadow:-12px 0 32px rgba(0,0,0,.55)}
+ .amap.tray-open aside{transform:translateX(0);visibility:visible;pointer-events:auto}
+ .amap.idle.tray-open aside{opacity:1}
+ .amap .tray-close{display:inline-flex;margin:6px 8px 0 0}
+}
 @media (max-width:720px){
  .amap{overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
  .amap header{padding:6px 10px}
  .amap header>*{margin:3px 8px 3px 0}
- .amap header>.spacer{display:none}
- .amap header>#sceneBtns{margin:0}
- .amap #sceneBtns>button{margin:3px 8px 3px 0}
+ .amap header>.hdr-scroll,.amap header>.hdr-primary{margin:0}
+ .amap header .spacer{display:none}
+ .amap header>#sceneBtns,.amap .hdr-scroll>#sceneBtns{margin:0}
+ .amap .hdr-scroll>*,.amap .hdr-primary>button,.amap #sceneBtns>button{margin:3px 8px 3px 0}
+ .amap .hdr-primary>button:last-child{margin-right:0}
  .amap .chips{flex:1 0 100%;width:100%;font-size:12px}
  .amap .chips>span{margin:2px 12px 2px 0}
  .amap .chips b{font-size:14px}
@@ -405,21 +427,47 @@ const STYLE = `
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
 }
+@media (max-width:600px){
+ .amap header{padding:3px 8px}
+ .amap header>*{margin:0}
+ .amap header>.brand{order:1;margin:0 6px 0 0;font-size:10px;letter-spacing:.12em}
+ .amap .brand>*+*{margin-left:6px}
+ .amap header>.hdr-primary{order:2;margin:0 0 0 auto}
+ .amap .hdr-primary>button{margin:0 6px 0 0}
+ .amap .hdr-primary>button:last-child{margin-right:0}
+ .amap header>.hdr-scroll{order:3;flex:1 0 100%;width:100%;max-width:100%;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;margin:4px 0 0 0;padding:0;scrollbar-width:none}
+ .amap .hdr-scroll::-webkit-scrollbar{display:none}
+ .amap .hdr-scroll>*{margin:0 6px 0 0;flex-shrink:0}
+ .amap .hdr-scroll>*:last-child{margin-right:0}
+ .amap .hdr-scroll>#sceneBtns{margin:0;flex-wrap:nowrap;flex-shrink:0}
+ .amap .hdr-scroll>#sceneBtns>button{margin:0 6px 0 0}
+ .amap .chips{flex:0 0 auto;width:auto;max-width:none;flex-wrap:nowrap;white-space:nowrap;overflow:visible}
+ .amap .chips>span{margin:0 10px 0 0;white-space:nowrap}
+ .amap .chips>span:last-child{margin-right:0}
+ .amap button{padding:0 8px}
+ .amap button>*+*{margin-left:5px}
+ .amap button.icon{padding:0}
+}
 `;
 const SKELETON = `
 <header>
   <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
-  <div class="chips" id="chips"></div>
-  <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
-    <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
-  <div class="spacer"></div>
-  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
-  <span id="sceneBtns"></span>
-  <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
-  <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
-  <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <div class="hdr-scroll" id="hdrScroll" tabindex="0" aria-label="Map controls">
+    <div class="chips" id="chips"></div>
+    <button id="bHermes" type="button" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
+      <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
+    <div class="spacer"></div>
+    <button id="bUndo" type="button" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
+    <span id="sceneBtns"></span>
+    <button id="bAllOff" type="button" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
+    <button id="bGear" type="button" class="icon hide" title="Connection">${ICON.gear}</button>
+  </div>
+  <div class="hdr-primary">
+    <button id="bTray" type="button" aria-controls="aside" aria-expanded="false" title="Toggle lights and edit tray">${ICON.tray}<span>Tray</span></button>
+    <button id="bEdit" type="button" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
+    <button id="bDone" type="button" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
+    <button id="bHome" type="button" class="icon" title="Reset view">${ICON.home}</button>
+  </div>
 </header>
 <main>
   <div id="stage">
@@ -431,8 +479,12 @@ const SKELETON = `
     <div id="toast"></div>
     <div id="sheet"></div>
   </div>
+  <div id="trayScrim" class="tray-scrim" aria-hidden="true"></div>
   <aside id="aside">
-    <h2 id="trayTitle">Lights</h2>
+    <div class="aside-hd">
+      <h2 id="trayTitle">Lights</h2>
+      <button id="bTrayClose" type="button" class="icon tray-close" aria-label="Close tray" title="Close tray">&#x2715;</button>
+    </div>
     <div id="tray"></div>
     <div id="hint"></div>
   </aside>
@@ -604,6 +656,7 @@ class MapCore {
     opts = opts || {};
     this.kiosk = !!opts.kiosk;
     this.EDIT = false;
+    this.trayOpen = false;
     this.states = {};
     this._prevSigs = null;
     this._roomEls = {};
@@ -2217,12 +2270,49 @@ class MapCore {
     for (const l of onList) await this.call("turn_off", { entity_id: l.e });
     this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
   }
+  isDrawerMode() {
+    if (typeof window === "undefined") return false;
+    if (window.matchMedia) return window.matchMedia("(max-width:1100px)").matches;
+    return window.innerWidth <= 1100;
+  }
+  setTrayOpen(open) {
+    const next = !!open && this.isDrawerMode();
+    const wasOpen = !!this.trayOpen;
+    this.trayOpen = next;
+    if (this.wrap) this.wrap.classList.toggle("tray-open", next);
+    const btn = this.el("#bTray");
+    if (btn) {
+      btn.setAttribute("aria-expanded", next ? "true" : "false");
+      btn.classList.toggle("on", next);
+    }
+    const scrim = this.el("#trayScrim");
+    if (scrim) scrim.setAttribute("aria-hidden", next ? "false" : "true");
+    if (next) {
+      this.wake();
+    } else if (wasOpen) {
+      const aside = this.el("#aside");
+      if (aside && document.activeElement && aside.contains(document.activeElement) && btn && this.isDrawerMode()) {
+        try { btn.focus(); } catch (e) {}
+      }
+    }
+  }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
     this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
+    const bTray = this.el("#bTray");
+    if (bTray) bTray.onclick = () => this.setTrayOpen(!this.trayOpen);
+    const bTrayClose = this.el("#bTrayClose");
+    if (bTrayClose) bTrayClose.onclick = () => this.setTrayOpen(false);
+    const trayScrim = this.el("#trayScrim");
+    if (trayScrim) trayScrim.onclick = () => this.setTrayOpen(false);
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("resize", () => {
+        if (this.trayOpen && !this.isDrawerMode()) this.setTrayOpen(false);
+      });
+    }
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();
@@ -2240,7 +2330,8 @@ class MapCore {
         return;
       }
       if (ev.key === "Escape") {
-        if (this.EDIT) this.setEdit(false);
+        if (this.trayOpen && this.isDrawerMode()) this.setTrayOpen(false);
+        else if (this.EDIT) this.setEdit(false);
         else this.closeSheet();
       }
       if ((ev.key === "Delete" || ev.key === "Backspace") && this.EDIT && this.selected) {
@@ -2286,7 +2377,10 @@ class MapCore {
   bindTray() {
     this.el("#tray").addEventListener("click", (ev) => {
       const it = ev.target.closest(".item[data-light]");
-      if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
+      if (it && !this.EDIT) {
+        if (this.trayOpen && this.isDrawerMode()) this.setTrayOpen(false);
+        this.openLightSheet(it.dataset.light);
+      }
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
       if (!this.EDIT) return;
@@ -2294,7 +2388,16 @@ class MapCore {
       if (!it || ["BUTTON", "INPUT"].includes(ev.target.tagName)) return;
       const l = this.L.lights.find((x) => x.e === it.dataset.light);
       let pushed = false;
+      const sx = ev.clientX, sy = ev.clientY;
+      let closedForDrag = false;
       const move = (m) => {
+        if (!closedForDrag && this.trayOpen && this.isDrawerMode()) {
+          const dx = Math.abs(m.clientX - sx), dy = Math.abs(m.clientY - sy);
+          if (dx > 12 && dx > dy) {
+            closedForDrag = true;
+            this.setTrayOpen(false);
+          }
+        }
         const t = document.elementFromPoint(m.clientX, m.clientY);
         if (t && t.closest("#svg")) {
           if (!pushed) {
