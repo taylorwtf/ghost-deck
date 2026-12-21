@@ -704,6 +704,70 @@ class TestLteDecodeBatching(unittest.TestCase):
 
                 self._with_isolated_mod_env(mod, _run)
 
+    def test_mid_pass_unlink_still_commits_remaining_files_in_single_transaction(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                def _run(m):
+                    sizes = self._write_multi_file_dlfs()
+                    f1 = os.path.join(self.ring_dir, "0001.dlf")
+                    real_open = open
+
+                    def racing_open(path, mode="r", *args, **kwargs):
+                        if path == f1 and mode == "rb" and os.path.exists(f1):
+                            os.unlink(f1)
+                        return real_open(path, mode, *args, **kwargs)
+
+                    with mock.patch("builtins.open", side_effect=racing_open):
+                        connect_calls, spies, out, err = self._run_decode_with_spy(m)
+
+                    self.assertEqual(err, "")
+                    self.assertEqual(len(connect_calls), 1)
+                    self.assertIn("COMMIT", spies[0].executed)
+                    summary = json.loads(out.strip())
+                    self.assertEqual(summary["rrc_parsed"], 3)
+                    self.assertEqual(summary["cells"], 1)
+
+                    with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as lf:
+                        lte_state = json.load(lf)
+                    self.assertEqual(lte_state["state"], "DIAG_SIB_LIVE")
+                    self.assertEqual([c["pci"] for c in lte_state["cells"]], [102])
+
+                    with open(self.paths["STATE_F"], "r", encoding="utf-8") as sf:
+                        st = json.load(sf)
+                    k1 = f"{self.ring_dir}:0001.dlf" if hasattr(m, "RINGS") else "0001.dlf"
+                    k2 = f"{self.ring_dir}:0002.dlf" if hasattr(m, "RINGS") else "0002.dlf"
+                    self.assertNotIn(k1, st["offsets"])
+                    self.assertEqual(st["offsets"].get(k2), sizes["0002.dlf"])
+
+                self._with_isolated_mod_env(mod, _run)
+
+    def test_unhandled_exception_n_parsed_neg1_preserves_prior_live_lte_state(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                def _run(m):
+                    self._write_multi_file_dlfs()
+                    _, _, _, err = self._run_decode_with_spy(m)
+                    self.assertEqual(err, "")
+
+                    with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as lf:
+                        before = json.load(lf)
+                    self.assertEqual(before["state"], "DIAG_SIB_LIVE")
+                    self.assertEqual(len(before["cells"]), 2)
+                    self.assertGreater(before["diag_decode_ts"], 0)
+
+                    # Force an unhandled exception inside decode_once -> n_parsed == -1
+                    with mock.patch.object(m, "load_state", side_effect=RuntimeError("boom")):
+                        _, _, out_err, err_out = self._run_decode_with_spy(m)
+
+                    self.assertIn("decode_err", err_out)
+                    self.assertEqual(json.loads(out_err.strip())["rrc_parsed"], -1)
+
+                    with open(self.paths["LTE_STATE"], "r", encoding="utf-8") as lf:
+                        after = json.load(lf)
+                    self.assertEqual(after, before)
+
+                self._with_isolated_mod_env(mod, _run)
+
 
 if __name__ == "__main__":
     unittest.main()

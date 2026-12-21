@@ -219,76 +219,88 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = sorted(os.listdir(RING))
+        try:
+            ring_files = sorted(os.listdir(RING))
+            ring_listed = True
+        except OSError:
+            ring_files = []
+            ring_listed = False
         ring_set = set(ring_files)
-        for k in list(_sha_cache):
-            if k not in ring_set:
-                del _sha_cache[k]
+        if ring_listed:
+            for k in list(_sha_cache):
+                if k not in ring_set:
+                    del _sha_cache[k]
         for path in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(RING, path)
-            st_stat = os.stat(p)
-            sz = st_stat.st_size
-            ino = st_stat.st_ino
-            off = st["offsets"].get(path, 0)
-            if off >= sz:
-                continue
-            if off == 0:
-                hasher = hashlib.sha256()
-                hashed_off = 0
-            else:
-                cached = _sha_cache.get(path)
-                if cached is not None and cached[0] == ino and cached[1] == off:
-                    hasher = cached[2].copy()
-                    hashed_off = off
-                else:
-                    hasher = None
-                    hashed_off = -1
-            with open(p, "rb") as f:
-                f.seek(off)
-                while True:
-                    h = f.read(12)
-                    if len(h) < 12:
-                        break
-                    if hasher is not None:
-                        hasher.update(h)
-                        hashed_off += len(h)
-                    ln, lt = struct.unpack("<HH", h[:4])
-                    if ln < 12 or ln > 65535:
-                        off += 12
+            try:
+                with open(p, "rb") as f:
+                    st_stat = os.fstat(f.fileno())
+                    sz = st_stat.st_size
+                    ino = st_stat.st_ino
+                    off = st["offsets"].get(path, 0)
+                    if off >= sz:
                         continue
-                    body = f.read(ln - 12)
-                    if hasher is not None:
-                        hasher.update(body)
-                        hashed_off += len(body)
-                    off += ln
-                    if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                        q = struct.unpack("<Q", h[4:12])[0]
-                        rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                        if -140 <= rssi <= -20:
-                            phy_samples.append((qc_ts(q), rssi))
-                    if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
-                        if v:
-                            pages += 1
-                            page_recs += page_count(v)
-                    if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                        dispatched = dispatch_rrc_ota(
-                            body,
-                            struct.unpack("<Q", h[4:12])[0],
-                            adec_fn=_adec,
-                            dl_sch_fn=dl_sch_facts,
-                        )
-                        if dispatched:
-                            if dispatched["mib"] is not None:
-                                mibs.append(dispatched["mib"])
-                            pages += dispatched["pages"]
-                            page_recs += dispatched["page_recs"]
-                            if dispatched["sib1_row"] is not None:
-                                sib1_rows.append(dispatched["sib1_row"])
-                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
-                            n_parsed += 1
+                    if off == 0:
+                        hasher = hashlib.sha256()
+                        hashed_off = 0
+                    else:
+                        cached = _sha_cache.get(path)
+                        if cached is not None and cached[0] == ino and cached[1] == off:
+                            hasher = cached[2].copy()
+                            hashed_off = off
+                        else:
+                            hasher = None
+                            hashed_off = -1
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        if hasher is not None:
+                            hasher.update(h)
+                            hashed_off += len(h)
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or ln > 65535:
+                            off += 12
+                            continue
+                        body = f.read(ln - 12)
+                        if hasher is not None:
+                            hasher.update(body)
+                            hashed_off += len(body)
+                        off += ln
+                        if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                            q = struct.unpack("<Q", h[4:12])[0]
+                            rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                            if -140 <= rssi <= -20:
+                                phy_samples.append((qc_ts(q), rssi))
+                        if lt == LOG_PCCH_V9:
+                            v = _adec("PCCH_Message", body, 2)
+                            if v:
+                                pages += 1
+                                page_recs += page_count(v)
+                        if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                            dispatched = dispatch_rrc_ota(
+                                body,
+                                struct.unpack("<Q", h[4:12])[0],
+                                adec_fn=_adec,
+                                dl_sch_fn=dl_sch_facts,
+                            )
+                            if dispatched:
+                                if dispatched["mib"] is not None:
+                                    mibs.append(dispatched["mib"])
+                                pages += dispatched["pages"]
+                                page_recs += dispatched["page_recs"]
+                                if dispatched["sib1_row"] is not None:
+                                    sib1_rows.append(dispatched["sib1_row"])
+                                cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
+                                n_parsed += 1
+            except OSError as exc:
+                _sha_cache.pop(path, None)
+                if isinstance(exc, FileNotFoundError):
+                    ring_set.discard(path)
+                continue
             if hasher is not None:
                 _sha_cache[path] = (ino, hashed_off, hasher)
             else:
@@ -371,6 +383,13 @@ def decode_once():
                 st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
             print("db_err", e, file=sys.stderr)
+        if ring_listed:
+            for map_name in ("offsets", "sha"):
+                m = st.get(map_name)
+                if isinstance(m, dict):
+                    for k in list(m):
+                        if k not in ring_set:
+                            del m[k]
         save_state(st)
     except Exception as e:
         st = None
@@ -396,8 +415,12 @@ def decode_once():
             ls = json.load(lf)
     except Exception:
         pass
-    if ls.get("diag_decode_ts", 0) and n_parsed == 0 and not mibs and not pages:
-        pass  # nothing new decoded; keep prior decoded fields
+    if not isinstance(ls, dict):
+        ls = {}
+    if ls.get("diag_decode_ts", 0) and (
+        n_parsed < 0 or (n_parsed == 0 and not mibs and not pages)
+    ):
+        pass  # decode error or nothing new decoded; keep prior decoded fields
     else:
         ls.update(upd)
     tmp = LTE_STATE + ".tmp"

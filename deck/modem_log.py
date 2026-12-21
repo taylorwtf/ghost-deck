@@ -90,70 +90,77 @@ def scan_ring_dirs(state):
     cells_new = {}
     rssis, rssis2 = [], []
     offs = state.setdefault("off", {})
+    listed_dirs = set()
+    live_paths = set()
     for d in RING_DIRS:
         try:
             names = sorted(os.listdir(d))
         except OSError:
             continue
+        listed_dirs.add(os.path.normpath(d))
         for name in names:
             if not name.endswith(".dlf"):
                 continue
             path = os.path.join(d, name)
+            norm_path = os.path.normpath(path)
+            live_paths.add(norm_path)
             try:
-                sz = os.path.getsize(path)
-            except OSError:
-                continue
-            off = offs.get(path, 0)
-            if off > sz:
-                off = 0                      # file replaced/truncated
-            if off >= sz:
-                continue
-            try:
-                f = open(path, "rb")
-                f.seek(off)
-                while True:
-                    h = f.read(12)
-                    if len(h) < 12:
-                        break
-                    ln, lt = struct.unpack("<HH", h[:4])
-                    if ln < 12 or off + ln > sz:
-                        break
-                    body = f.read(ln - 12)
-                    off += ln
-                    if len(body) < ln - 12:
-                        break
-                    if lt == LOG_RRC_OTA:
-                        try:
-                            pr = lte_decode.parse_ext(body)
-                        except Exception:
-                            pr = None
-                        if pr:
-                            phy, freq, sfn, chtype, msg, ev = pr
-                            ch_name = lte_decode.resolve_lte_channel(ev, chtype)
-                            if isinstance(phy, int) and isinstance(freq, int):
-                                k = (phy, freq)
-                                e = cells_new.setdefault(k, {"ch": None, "recs": 0})
-                                e["recs"] += 1
-                                if e["ch"] is None:
-                                    e["ch"] = ch_name if ch_name is not None else hex(chtype)
-                    elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
-                        try:
-                            q = struct.unpack("<Q", h[4:12])[0]
-                            t = lte_decode.qc_ts(q)
-                        except Exception:
-                            t = time.time()
-                        v = body[PHY_RSSI_OFF]
-                        rssi = v - 256 if v >= 128 else v
-                        if -140 <= rssi <= -20:
-                            rssis.append((t, rssi))
-                        v2 = body[PHY_RSSI2_OFF]
-                        r2 = v2 - 256 if v2 >= 128 else v2
-                        if -140 <= r2 <= -20:
-                            rssis2.append(r2)
-                f.close()
-                offs[path] = off
+                with open(path, "rb") as f:
+                    sz = os.fstat(f.fileno()).st_size
+                    off = offs.get(path, 0)
+                    if off > sz:
+                        off = 0                      # file replaced/truncated
+                    if off >= sz:
+                        continue
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or off + ln > sz:
+                            break
+                        body = f.read(ln - 12)
+                        off += ln
+                        if len(body) < ln - 12:
+                            break
+                        if lt == LOG_RRC_OTA:
+                            try:
+                                pr = lte_decode.parse_ext(body)
+                            except Exception:
+                                pr = None
+                            if pr:
+                                phy, freq, sfn, chtype, msg, ev = pr
+                                ch_name = lte_decode.resolve_lte_channel(ev, chtype)
+                                if isinstance(phy, int) and isinstance(freq, int):
+                                    k = (phy, freq)
+                                    e = cells_new.setdefault(k, {"ch": None, "recs": 0})
+                                    e["recs"] += 1
+                                    if e["ch"] is None:
+                                        e["ch"] = ch_name if ch_name is not None else hex(chtype)
+                        elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
+                            try:
+                                q = struct.unpack("<Q", h[4:12])[0]
+                                t = lte_decode.qc_ts(q)
+                            except Exception:
+                                t = time.time()
+                            v = body[PHY_RSSI_OFF]
+                            rssi = v - 256 if v >= 128 else v
+                            if -140 <= rssi <= -20:
+                                rssis.append((t, rssi))
+                            v2 = body[PHY_RSSI2_OFF]
+                            r2 = v2 - 256 if v2 >= 128 else v2
+                            if -140 <= r2 <= -20:
+                                rssis2.append(r2)
+                    offs[path] = off
+            except FileNotFoundError:
+                live_paths.discard(norm_path)
             except Exception:
                 pass
+    if listed_dirs:
+        for k in list(offs):
+            if os.path.normpath(os.path.dirname(k)) in listed_dirs and os.path.normpath(k) not in live_paths:
+                del offs[k]
     if not rssis and not rssis2:
         return cells_new, None
     vals = sorted(r for _, r in rssis)

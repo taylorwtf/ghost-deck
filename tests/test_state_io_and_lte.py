@@ -372,6 +372,84 @@ class TestStateIoAndLte(unittest.TestCase):
         finally:
             lte_watch.STATE = orig_state
 
+    def test_lte_decode_error_run_preserves_prior_live_state_and_watch_fields(self):
+        ring_dir = os.path.join(self.tmpdir, "ring")
+        os.makedirs(ring_dir, exist_ok=True)
+        state_path = os.path.join(self.tmpdir, "lte_state.json")
+        orig_watch_state = lte_watch.STATE
+        orig_attrs = {
+            "RING": lte_decode.RING,
+            "RINGS": list(lte_decode.RINGS),
+            "RFDB": lte_decode.RFDB,
+            "LTE_STATE": lte_decode.LTE_STATE,
+            "STATE_F": lte_decode.STATE_F,
+            "CELLS_F": lte_decode.CELLS_F,
+            "MIB_F": lte_decode.MIB_F,
+            "PAGE_F": lte_decode.PAGE_F,
+            "PHY_F": lte_decode.PHY_F,
+            "load_state": lte_decode.load_state,
+        }
+        try:
+            lte_watch.STATE = state_path
+            lte_decode.RING = ring_dir
+            lte_decode.RINGS = [ring_dir]
+            lte_decode.RFDB = os.path.join(self.tmpdir, "rf.db")
+            lte_decode.LTE_STATE = state_path
+            lte_decode.STATE_F = os.path.join(self.tmpdir, "decode_state.json")
+            lte_decode.CELLS_F = os.path.join(self.tmpdir, "decoded_cells.json")
+            lte_decode.MIB_F = os.path.join(self.tmpdir, "mib_obs.json")
+            lte_decode.PAGE_F = os.path.join(self.tmpdir, "paging_obs.json")
+            lte_decode.PHY_F = os.path.join(self.tmpdir, "phy_rssi.json")
+
+            now = time.time()
+            seeded = {
+                "status": "CAPTURE_STANDBY_NO_SIM",
+                "diag_open": True,
+                "state": "DIAG_SIB_LIVE",
+                "cells": [{"pci": 321, "earfcn": 2100, "t": now}],
+                "diag_decode_ts": now,
+                "rrc_logs_total": 12,
+                "mib_obs": 3,
+                "paging_win": 1,
+            }
+            state_io.atomic_write_json(state_path, seeded)
+
+            # Force unhandled exception in decode_once (n_parsed == -1)
+            def _boom():
+                raise RuntimeError("forced decode failure")
+
+            lte_decode.load_state = _boom
+            lte_decode.decode_once()
+
+            with open(state_path, "r", encoding="utf-8") as fh:
+                after_err = json.load(fh)
+            self.assertEqual(after_err["state"], "DIAG_SIB_LIVE")
+            self.assertEqual(after_err["cells"], seeded["cells"])
+            self.assertEqual(after_err["diag_decode_ts"], now)
+            self.assertEqual(after_err["rrc_logs_total"], 12)
+            self.assertEqual(after_err["mib_obs"], 3)
+            self.assertEqual(after_err["paging_win"], 1)
+            self.assertTrue(after_err["diag_open"])
+
+            # Subsequent lte_watch.write_state continues preserving DIAG_SIB_LIVE
+            lte_watch.write_state(
+                {
+                    "status": "CAPTURE_STANDBY_NO_SIM",
+                    "bytes": 4096,
+                    "sim": "ABSENT",
+                    "diag_open": True,
+                }
+            )
+            with open(state_path, "r", encoding="utf-8") as fh:
+                after_watch = json.load(fh)
+            self.assertEqual(after_watch["state"], "DIAG_SIB_LIVE")
+            self.assertEqual(after_watch["cells"], seeded["cells"])
+            self.assertEqual(after_watch["bytes"], 4096)
+        finally:
+            lte_watch.STATE = orig_watch_state
+            for k, v in orig_attrs.items():
+                setattr(lte_decode, k, v)
+
 
 if __name__ == "__main__":
     unittest.main()

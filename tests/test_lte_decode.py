@@ -1434,5 +1434,277 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertEqual(results["ld_test"], expected)
 
 
+class TestRingTrimResilienceAndStatePruning(unittest.TestCase):
+    def _make_sib1_spec(self, cell_id_base=7000):
+        def fake_adec(cls_name, raw, maxoff=3):
+            if cls_name == "BCCH_DL_SCH_Message" and raw.startswith(b"SIB1:"):
+                idx = int(raw.split(b":")[1])
+                return {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (cell_id_base + idx, 28),
+                                    "trackingAreaCode": (300 + idx, 16),
+                                    "plmn-IdentityList": [
+                                        {
+                                            "plmn-Identity": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+                                            "cellReservedForOperatorUse": "notReserved",
+                                        }
+                                    ],
+                                }
+                            },
+                        ),
+                    )
+                }
+            return None
+
+        return fake_adec
+
+    def _run_mod_env(self, mod, td, rings):
+        paths = {
+            "RING": rings[-1],
+            "RFDB": os.path.join(td, "rf.db"),
+            "LTE_STATE": os.path.join(td, "lte_state.json"),
+            "STATE_F": os.path.join(td, "decode_state.json"),
+            "CELLS_F": os.path.join(td, "decoded_cells.json"),
+            "MIB_F": os.path.join(td, "mib_obs.json"),
+            "PAGE_F": os.path.join(td, "paging_obs.json"),
+            "PHY_F": os.path.join(td, "phy_rssi.json"),
+        }
+        if hasattr(mod, "RINGS"):
+            paths["RINGS"] = list(rings)
+        return paths
+
+    def test_mid_pass_unlink_before_open_skips_file_drops_sha_cache_and_decodes_rest(self):
+        fake_adec = self._make_sib1_spec()
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory() as td:
+                ring_dir = os.path.join(td, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                paths = self._run_mod_env(mod, td, [ring_dir])
+                f1 = os.path.join(ring_dir, "0001.dlf")
+                f2 = os.path.join(ring_dir, "0002.dlf")
+                rec1 = _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_rrc_ota_ext(111, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:1"),
+                )
+                rec2 = _pack_dlf_record(
+                    lte_decode.LOG_RRC_OTA,
+                    _pack_rrc_ota_ext(222, 5120, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1:2"),
+                )
+                with open(f1, "wb") as fh:
+                    fh.write(rec1)
+                with open(f2, "wb") as fh:
+                    fh.write(rec2)
+
+                key1 = f"{ring_dir}:0001.dlf" if hasattr(mod, "RINGS") else "0001.dlf"
+                key2 = f"{ring_dir}:0002.dlf" if hasattr(mod, "RINGS") else "0002.dlf"
+
+                orig_sha_cache = dict(mod._sha_cache)
+                mod._sha_cache.clear()
+                # Pre-populate _sha_cache for f1 to ensure it is dropped on FileNotFoundError
+                mod._sha_cache[key1] = (12345, 0, hashlib.sha256())
+
+                real_open = open
+
+                def racing_open(path, mode="r", *args, **kwargs):
+                    if path == f1 and mode == "rb" and os.path.exists(f1):
+                        os.unlink(f1)
+                    return real_open(path, mode, *args, **kwargs)
+
+                try:
+                    with mock.patch.multiple(mod, **paths), \
+                         mock.patch.object(mod, "_adec", side_effect=fake_adec), \
+                         mock.patch("builtins.open", side_effect=racing_open):
+                        mod.decode_once()
+
+                    self.assertNotIn(key1, mod._sha_cache)
+                    self.assertIn(key2, mod._sha_cache)
+
+                    with open(paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+                        ls = json.load(fh)
+                    self.assertEqual(ls["state"], "DIAG_SIB_LIVE")
+                    self.assertEqual([c["pci"] for c in ls["cells"]], [222])
+                    self.assertEqual(ls["rrc_logs_total"], 1)
+
+                    with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                        st = json.load(fh)
+                    self.assertNotIn(key1, st["offsets"])
+                    self.assertEqual(st["offsets"].get(key2), len(rec2))
+                finally:
+                    mod._sha_cache.clear()
+                    mod._sha_cache.update(orig_sha_cache)
+
+    def test_deleted_dlf_prunes_offsets_sha_and_sha_cache_across_decoders(self):
+        fake_adec = self._make_sib1_spec()
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__), tempfile.TemporaryDirectory() as td:
+                ring_dir = os.path.join(td, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                paths = self._run_mod_env(mod, td, [ring_dir])
+                f1 = os.path.join(ring_dir, "old.dlf")
+                f2 = os.path.join(ring_dir, "keep.dlf")
+                rec1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-85))
+                rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-90))
+                with open(f1, "wb") as fh:
+                    fh.write(rec1)
+                with open(f2, "wb") as fh:
+                    fh.write(rec2)
+
+                key1 = f"{ring_dir}:old.dlf" if hasattr(mod, "RINGS") else "old.dlf"
+                key2 = f"{ring_dir}:keep.dlf" if hasattr(mod, "RINGS") else "keep.dlf"
+
+                orig_sha_cache = dict(mod._sha_cache)
+                mod._sha_cache.clear()
+                try:
+                    with mock.patch.multiple(mod, **paths), \
+                         mock.patch.object(mod, "_adec", side_effect=fake_adec):
+                        mod.decode_once()
+                        with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                            st1 = json.load(fh)
+                        self.assertIn(key1, st1["offsets"])
+                        self.assertIn(key1, st1["sha"])
+                        self.assertIn(key1, mod._sha_cache)
+
+                        os.unlink(f1)
+                        mod.decode_once()
+
+                    with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                        st2 = json.load(fh)
+                    self.assertNotIn(key1, st2["offsets"])
+                    self.assertNotIn(key1, st2["sha"])
+                    self.assertNotIn(key1, mod._sha_cache)
+                    self.assertEqual(st2["offsets"].get(key2), len(rec2))
+                    self.assertEqual(st2["sha"].get(key2), len(rec2))
+                finally:
+                    mod._sha_cache.clear()
+                    mod._sha_cache.update(orig_sha_cache)
+
+    def test_transient_listdir_oserror_preserves_persisted_offsets_for_failed_ring(self):
+        # 1. lte_decode with two rings: usb_ring fails listdir, local ring succeeds
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+            paths = self._run_mod_env(lte_decode, td, [usb_ring, local_ring])
+
+            usb_f = os.path.join(usb_ring, "u1.dlf")
+            local_del = os.path.join(local_ring, "l_del.dlf")
+            local_keep = os.path.join(local_ring, "l_keep.dlf")
+            rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84))
+            for p in (usb_f, local_del, local_keep):
+                with open(p, "wb") as fh:
+                    fh.write(rec)
+
+            orig_sha_cache = dict(lte_decode._sha_cache)
+            lte_decode._sha_cache.clear()
+            try:
+                with mock.patch.multiple(lte_decode, **paths):
+                    lte_decode.decode_once()
+                    os.unlink(local_del)
+
+                    orig_listdir = os.listdir
+
+                    def flaky_listdir(d):
+                        if d == usb_ring:
+                            raise PermissionError("transient EACCES on usb_ring")
+                        return orig_listdir(d)
+
+                    with mock.patch("lte_decode.os.listdir", side_effect=flaky_listdir):
+                        lte_decode.decode_once()
+
+                with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                usb_key = f"{usb_ring}:u1.dlf"
+                local_del_key = f"{local_ring}:l_del.dlf"
+                local_keep_key = f"{local_ring}:l_keep.dlf"
+                self.assertEqual(st["offsets"].get(usb_key), len(rec))
+                self.assertEqual(st["sha"].get(usb_key), len(rec))
+                self.assertIn(usb_key, lte_decode._sha_cache)
+                self.assertNotIn(local_del_key, st["offsets"])
+                self.assertNotIn(local_del_key, st["sha"])
+                self.assertEqual(st["offsets"].get(local_keep_key), len(rec))
+            finally:
+                lte_decode._sha_cache.clear()
+                lte_decode._sha_cache.update(orig_sha_cache)
+
+        # 2. ld_test single-ring listdir OSError preserves persisted offsets and sha
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            paths = self._run_mod_env(ld_test, td, [ring_dir])
+            f1 = os.path.join(ring_dir, "keep.dlf")
+            rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84))
+            with open(f1, "wb") as fh:
+                fh.write(rec)
+
+            orig_sha_cache = dict(ld_test._sha_cache)
+            ld_test._sha_cache.clear()
+            try:
+                with mock.patch.multiple(ld_test, **paths):
+                    ld_test.decode_once()
+                    with mock.patch("ld_test.os.listdir", side_effect=OSError("transient I/O error")):
+                        ld_test.decode_once()
+
+                with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                self.assertEqual(st["offsets"].get("keep.dlf"), len(rec))
+                self.assertEqual(st["sha"].get("keep.dlf"), len(rec))
+                self.assertIn("keep.dlf", ld_test._sha_cache)
+            finally:
+                ld_test._sha_cache.clear()
+                ld_test._sha_cache.update(orig_sha_cache)
+
+    def test_modem_log_scan_ring_dirs_prunes_deleted_and_respects_listdir_oserror(self):
+        with tempfile.TemporaryDirectory() as td:
+            usb_ring = os.path.join(td, "usb_ring")
+            local_ring = os.path.join(td, "ring")
+            os.makedirs(usb_ring, exist_ok=True)
+            os.makedirs(local_ring, exist_ok=True)
+
+            usb_f = os.path.join(usb_ring, "u1.dlf")
+            local_del = os.path.join(local_ring, "l_del.dlf")
+            local_keep = os.path.join(local_ring, "l_keep.dlf")
+            rec = _pack_dlf_record(
+                modem_log.LOG_RRC_OTA,
+                _pack_rrc_ota_ext(301, 2100, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1"),
+            )
+            for p in (usb_f, local_del, local_keep):
+                with open(p, "wb") as fh:
+                    fh.write(rec)
+
+            state = {"off": {}}
+            with mock.patch.object(modem_log, "RING_DIRS", (usb_ring, local_ring)):
+                modem_log.scan_ring_dirs(state)
+                self.assertEqual(set(state["off"].keys()), {usb_f, local_del, local_keep})
+
+                # Delete local_del; simulate transient OSError on usb_ring
+                os.unlink(local_del)
+                orig_listdir = os.listdir
+
+                def flaky_listdir(d):
+                    if d == usb_ring:
+                        raise OSError("usb_ring temporarily unavailable")
+                    return orig_listdir(d)
+
+                with mock.patch("modem_log.os.listdir", side_effect=flaky_listdir):
+                    modem_log.scan_ring_dirs(state)
+
+                # usb_f preserved despite OSError; local_del pruned; local_keep retained
+                self.assertIn(usb_f, state["off"])
+                self.assertNotIn(local_del, state["off"])
+                self.assertIn(local_keep, state["off"])
+
+                # Now delete usb_f when usb_ring lists cleanly -> usb_f pruned
+                os.unlink(usb_f)
+                modem_log.scan_ring_dirs(state)
+                self.assertNotIn(usb_f, state["off"])
+                self.assertEqual(list(state["off"].keys()), [local_keep])
+
+
 if __name__ == "__main__":
     unittest.main()
