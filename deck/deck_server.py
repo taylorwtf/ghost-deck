@@ -25,6 +25,9 @@ READF_ALLOWED_FILENAMES = (
     "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if DECK_DIR and DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+import geo_correlate
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -1726,6 +1729,7 @@ def do_action(p, auth_token=None):
                 return {"ok": False, "err": "could not allocate unique export directory"}
             man = {}
             errors = {}
+            correlated_geojson = None
             with contextlib.closing(s2_db()) as c:
                 for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
                     try:
@@ -1753,6 +1757,21 @@ def do_action(p, auth_token=None):
                         man[t] = [row_count, digest]
                     except Exception as te:
                         errors[t] = str(te)
+                try:
+                    if geo_correlate.has_valid_gnss_fix(c, batch_size=EXPORT_BATCH_ROWS):
+                        geo_fp = os.path.join(d, "correlated.geojson")
+                        with open(geo_fp, "w", encoding="utf-8") as gfh:
+                            for chunk in geo_correlate.iter_correlated_geojson_from_conn(
+                                c,
+                                layers=geo_correlate.VALID_LAYERS,
+                                batch_size=EXPORT_BATCH_ROWS,
+                                parse_cells_fn=_parse_cells_payload,
+                                earfcn_mhz_fn=earfcn_mhz,
+                            ):
+                                gfh.write(chunk)
+                        correlated_geojson = "correlated.geojson"
+                except Exception as ge:
+                    LOGGER.warning("correlated.geojson snapshot export skipped: %s", ge)
             man_path = os.path.join(d, "manifest.json")
             tmp_path = os.path.join(d, ".manifest.json.tmp.%d.%d" % (os.getpid(), threading.get_ident()))
             try:
@@ -1784,7 +1803,10 @@ def do_action(p, auth_token=None):
                     evt("EXPORT", ("export prune errors: %s" % prune_err)[:200])
             except OSError as pe:
                 evt("EXPORT", ("export prune error: %s" % pe)[:200])
-            return {"ok": True, "dir": d, "tables": len(man), "errors": errors, "pruned": pruned}
+            res_out = {"ok": True, "dir": d, "tables": len(man), "errors": errors, "pruned": pruned}
+            if correlated_geojson:
+                res_out["correlated_geojson"] = correlated_geojson
+            return res_out
         except Exception as e:
             evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "err": str(e)}
@@ -2539,54 +2561,34 @@ def csv_export(table):
     return "".join(iter_csv_export(table))
 
 
-def iter_geojson_export(batch_size=None):
+def iter_geojson_export(
+    batch_size=None,
+    layers=None,
+    max_fix_age_s=None,
+    clock_skew_s=None,
+    since=None,
+    until=None,
+    node_id=None,
+    node_offsets=None,
+):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
-    try:
-        with contextlib.closing(s2_db()) as c:
-            cur = c.execute("select * from gnss")
-            first_batch = cur.fetchmany(limit)
-            first_parts = [
-                json.dumps(
-                    {
-                        "type": "Feature",
-                        "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                        "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
-                    }
-                )
-                for ts, lat, lon, alt, sats, cn0 in first_batch
-            ]
-            yield '{"type": "FeatureCollection", "features": ['
-            first = True
-            if first_parts:
-                yield ", ".join(first_parts)
-                first = False
-            while first_batch:
-                batch = cur.fetchmany(limit)
-                if not batch:
-                    break
-                parts = []
-                for ts, lat, lon, alt, sats, cn0 in batch:
-                    feat = json.dumps(
-                        {
-                            "type": "Feature",
-                            "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                            "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
-                        }
-                    )
-                    if first:
-                        parts.append(feat)
-                        first = False
-                    else:
-                        parts.append(", " + feat)
-                if parts:
-                    yield "".join(parts)
-            yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
-    except Exception as e:
-        yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+    return geo_correlate.iter_correlated_geojson(
+        s2_db,
+        layers=geo_correlate.DEFAULT_LAYERS if layers is None else layers,
+        max_fix_age_s=geo_correlate.DEFAULT_MAX_FIX_AGE_S if max_fix_age_s is None else max_fix_age_s,
+        clock_skew_s=geo_correlate.DEFAULT_CLOCK_SKEW_S if clock_skew_s is None else clock_skew_s,
+        since=since,
+        until=until,
+        node_id=node_id,
+        node_offsets=node_offsets,
+        batch_size=limit,
+        parse_cells_fn=_parse_cells_payload,
+        earfcn_mhz_fn=earfcn_mhz,
+    )
 
 
-def geojson_export():
-    return "".join(iter_geojson_export())
+def geojson_export(**kwargs):
+    return "".join(iter_geojson_export(**kwargs))
 
 
 
@@ -2759,8 +2761,12 @@ def field_bundle():
     mhz_map = {}
     labels = {}
     rows = {}
+    last_ts_by_key = {}
     evts = []
     prev_fp = {}
+    gnss_latest = None
+    key_geo = {}
+    evt_geo_by_id = {}
     import re as _re
     try:
         conn = s2_db()
@@ -2781,6 +2787,9 @@ def field_bundle():
                 cur = d.get(mi)
                 if cur is None or v > cur:
                     d[mi] = v
+                prev_ts = last_ts_by_key.get(k)
+                if prev_ts is None or ts > prev_ts:
+                    last_ts_by_key[k] = ts
         for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
             for cell in _parse_cells_payload(data):
                 pci = cell.get("pci")
@@ -2796,6 +2805,9 @@ def field_bundle():
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
                     rows.setdefault(k, {})[mi] = -45
+                    prev_ts = last_ts_by_key.get(k)
+                    if prev_ts is None or ts > prev_ts:
+                        last_ts_by_key[k] = ts
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
@@ -2817,26 +2829,62 @@ def field_bundle():
                 continue
             evts.append({"t": ts, "mhz": mhz, "rule": kind})
         watch = [r[0] for r in c.execute("select key from watch")]
+
+        evts.sort(key=lambda x: x["t"])
+        dedup = []
+        seen_sig = {}
+        for e in evts:
+            sig = (e["rule"], round(e["mhz"]))
+            if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
+                continue
+            seen_sig[sig] = e["t"]
+            dedup.append(e)
+        evts = dedup[-400:]
+
+        # Optional spatial enrichment via shared GNSS correlation helper when gnss fixes exist.
+        try:
+            key_items = sorted(
+                [(ts_val, k) for k, ts_val in last_ts_by_key.items() if k in mhz_map and len(rows.get(k, ())) >= 3],
+                key=lambda item: item[0],
+            )
+            evt_ts_list = [e["t"] for e in evts]
+            evt_matches, gnss_latest = geo_correlate.correlate_timestamps(
+                c, evt_ts_list, since=t0, until=now, batch_size=EXPORT_BATCH_ROWS
+            )
+            for idx_e, match_e in enumerate(evt_matches):
+                if match_e is not None:
+                    evt_geo_by_id[idx_e] = match_e
+            if key_items and gnss_latest is not None:
+                key_matches, _ = geo_correlate.correlate_timestamps(
+                    c, [item[0] for item in key_items], since=t0, until=now, batch_size=EXPORT_BATCH_ROWS
+                )
+                for (_, k), match_k in zip(key_items, key_matches):
+                    if match_k is not None:
+                        key_geo[k] = match_k
+        except sqlite3.OperationalError:
+            pass
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
             continue
         row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
-    evts.sort(key=lambda x: x["t"])
-    dedup = []
-    seen_sig = {}
-    for e in evts:
-        sig = (e["rule"], round(e["mhz"]))
-        if sig in seen_sig and e["t"] - seen_sig[sig] < 180:
-            continue
-        seen_sig[sig] = e["t"]
-        dedup.append(e)
-    evts = dedup[-400:]
-    return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
-            "evts": [{"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]} for e in evts],
-            "watch": watch}
+        k_obj = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+        if k in key_geo:
+            k_obj.update(key_geo[k])
+        keys_out.append(k_obj)
+    evts_out = []
+    for idx_e, e in enumerate(evts):
+        e_obj = {"t": e["t"], "mhz": e["mhz"], "rule": e["rule"]}
+        if idx_e in evt_geo_by_id:
+            e_obj.update(evt_geo_by_id[idx_e])
+        evts_out.append(e_obj)
+    bundle_out = {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
+                  "evts": evts_out,
+                  "watch": watch}
+    if gnss_latest is not None:
+        bundle_out["gnss_latest"] = gnss_latest
+    return bundle_out
 
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
@@ -3533,7 +3581,13 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
-                self._send_stream(200, iter_geojson_export(), "application/geo+json")
+                try:
+                    q = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                    params = geo_correlate.parse_export_params(q)
+                except ValueError as exc:
+                    self._send_json_error(400, str(exc))
+                    return
+                self._send_stream(200, iter_geojson_export(**params), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
                 self._send_stream(200, iter_csv_export(kind), "text/csv")
             else:
@@ -3593,9 +3647,14 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
-                with open(fp, "rb") as fh:
-                    self._send(200, fh.read(), "text/csv; charset=utf-8")
+                if t == "correlated":
+                    fp = os.path.join(EXPORT_DIR, d, "correlated.geojson")
+                    with open(fp, "rb") as fh:
+                        self._send(200, fh.read(), "application/geo+json; charset=utf-8")
+                else:
+                    fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
+                    with open(fp, "rb") as fh:
+                        self._send(200, fh.read(), "text/csv; charset=utf-8")
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
