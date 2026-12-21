@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, hashlib, json, os, re, stat, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
@@ -14,9 +14,26 @@ from state_io import atomic_update_json, atomic_write_json
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RESERVED_NODE_IDS = frozenset(("usb", ".", ".."))
 
-def _manifest_name(ring, path):
+
+def _is_valid_node_id(node_id):
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    if node_id in _RESERVED_NODE_IDS or "__" in node_id:
+        return False
+    return bool(_NODE_ID_RE.match(node_id))
+
+
+def _manifest_name(ring, path, node_id=None):
     if os.path.basename(os.path.normpath(ring)) == "usb_ring":
+        if node_id and _is_valid_node_id(node_id):
+            return f"{node_id}__{os.path.basename(path)}"
+        if "/" in path:
+            parts = path.split("/", 1)
+            if _is_valid_node_id(parts[0]) and parts[1]:
+                return f"{parts[0]}__{parts[1]}"
         return "usb__" + path
     return path
 
@@ -507,21 +524,47 @@ def decode_once():
         cells_rows = []
         ring_files = []
         for ring in RINGS:
+            is_usb_ring = os.path.basename(os.path.normpath(ring)) == "usb_ring"
             try:
                 names = sorted(os.listdir(ring))
             except OSError:
                 continue
-            for path in names:
-                ring_files.append((ring, path))
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+            for name in names:
+                if name.startswith("."):
+                    continue
+                full = os.path.join(ring, name)
+                if (
+                    is_usb_ring
+                    and _is_valid_node_id(name)
+                    and not os.path.islink(full)
+                    and os.path.isdir(full)
+                ):
+                    try:
+                        sub_names = sorted(os.listdir(full))
+                    except OSError:
+                        continue
+                    for sub in sub_names:
+                        if sub.startswith("."):
+                            continue
+                        ring_files.append((ring, f"{name}/{sub}", name))
+                else:
+                    ring_files.append((ring, name, "usb" if is_usb_ring else None))
+        ring_set = {ring + ":" + path for ring, path, _nid in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
-        for ring, path in ring_files:
+        for ring, path, node_id in ring_files:
             if not path.endswith(".dlf"):
                 continue
             p = os.path.join(ring, path)
-            st_stat = os.stat(p)
+            if os.path.islink(p):
+                continue
+            try:
+                st_stat = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st_stat.st_mode):
+                continue
             sz = st_stat.st_size
             ino = st_stat.st_ino
             off = st["offsets"].get(ring + ":" + path, 0)
@@ -575,7 +618,10 @@ def decode_once():
                             page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
                                 sib1_rows.append(dispatched["sib1_row"])
-                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
+                            rec = dispatched["rec"]
+                            if node_id is not None:
+                                rec["node_id"] = node_id
+                            cells[(dispatched["phy"], dispatched["freq"])] = rec
                             n_parsed += 1
             ring_key = ring + ":" + path
             if hasher is not None:
@@ -589,7 +635,7 @@ def decode_once():
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time()))
+                    manifest_rows.append((_manifest_name(ring, path, node_id=node_id), sz, hsh, time.time()))
                     manifest_shas[ring_key] = sz
                 except Exception:
                     pass

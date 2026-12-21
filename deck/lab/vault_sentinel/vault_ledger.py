@@ -81,6 +81,18 @@ def _is_usb_ring_dir(d: Union[str, Path]) -> bool:
     )
 
 
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RESERVED_NODE_IDS = frozenset(("usb", ".", ".."))
+
+
+def _is_valid_node_id(node_id: Any) -> bool:
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    if node_id in _RESERVED_NODE_IDS or "__" in node_id:
+        return False
+    return bool(_NODE_ID_RE.match(node_id))
+
+
 def hash_confined_ring_file(
     name: Any,
     ring_dirs: Sequence[Union[str, Path]],
@@ -90,6 +102,7 @@ def hash_confined_ring_file(
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
+    node_subdir: Optional[str] = None
     if name.startswith("usb__"):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
@@ -97,6 +110,12 @@ def hash_confined_ring_file(
         search_dirs: Sequence[Union[str, Path]] = [
             d for d in ring_dirs if d and _is_usb_ring_dir(d)
         ]
+    elif "__" in name:
+        node_id, target_name = name.split("__", 1)
+        if not _is_valid_node_id(node_id) or not _is_valid_vault_name(target_name):
+            return {"ok": False, "err": "invalid_name", "name": name}
+        node_subdir = node_id
+        search_dirs = [d for d in ring_dirs if d and _is_usb_ring_dir(d)]
     else:
         target_name = name
         search_dirs = ring_dirs
@@ -110,12 +129,34 @@ def hash_confined_ring_file(
         if not os.path.isdir(d_str):
             continue
         base_real = os.path.realpath(d_str)
-        cand = os.path.join(base_real, target_name)
+        if node_subdir is not None:
+            peer_dir = os.path.join(base_real, node_subdir)
+            if os.path.islink(peer_dir):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            peer_real = os.path.realpath(peer_dir)
+            try:
+                if (
+                    os.path.commonpath([base_real, peer_real]) != base_real
+                    or peer_real == base_real
+                ):
+                    return {"ok": False, "err": "invalid_path", "name": name}
+            except ValueError:
+                continue
+            if not os.path.isdir(peer_real):
+                continue
+            search_root = peer_real
+        else:
+            search_root = base_real
+
+        cand = os.path.join(search_root, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
         try:
-            if os.path.commonpath([base_real, cand_real]) != base_real:
+            if (
+                os.path.commonpath([search_root, cand_real]) != search_root
+                or cand_real == search_root
+            ):
                 return {"ok": False, "err": "invalid_path", "name": name}
         except ValueError:
             continue

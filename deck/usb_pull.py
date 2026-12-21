@@ -51,6 +51,8 @@ STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
     "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_token"
 )
+_DEFAULT_PEERS_FILE = os.environ.get("USB_PULL_PEERS_FILE", "")
+PEERS_FILE = _DEFAULT_PEERS_FILE
 
 CAP = 250 * 1024 * 1024
 MAX_LISTING_BYTES = 256 * 1024
@@ -58,6 +60,7 @@ MAX_FILE_BYTES = 50 * 1024 * 1024
 CHUNK_SIZE = 64 * 1024
 MAX_FILES_PER_SYNC = 64
 MAX_TOKEN_BYTES = 4096
+MAX_PEERS_CONFIG_BYTES = 64 * 1024
 MAX_EVICTED = 2000
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
@@ -66,6 +69,8 @@ HEADER_TOKEN = "X-USB-Pull-Token"
 
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RESERVED_NODE_IDS = frozenset(("usb", ".", ".."))
 
 _PCAP_MAGICS = frozenset(
     (
@@ -91,7 +96,18 @@ def _ring_files(out_dir=None):
     target_dir = OUT if out_dir is None else out_dir
     if not os.path.isdir(target_dir):
         return []
-    return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
+    files = []
+    for x in os.listdir(target_dir):
+        if x.endswith(".part"):
+            continue
+        full = os.path.join(target_dir, x)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            files.append(x)
+    return files
 
 
 def _load_evicted(state_path=None):
@@ -106,6 +122,35 @@ def _load_evicted(state_path=None):
     except Exception:
         pass
     return []
+
+
+def _load_peer_evicted(state_path=None):
+    target_state = _state_path() if state_path is None else state_path
+    if not target_state:
+        return {}
+    try:
+        with open(target_state, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        peers = data.get("peers") if isinstance(data, dict) else None
+        if not isinstance(peers, dict):
+            return {}
+        out = {}
+        for nid, pstate in peers.items():
+            if isinstance(nid, str) and isinstance(pstate, dict):
+                ev = pstate.get("evicted")
+                if isinstance(ev, list):
+                    out[nid] = [x for x in ev if isinstance(x, str)][-MAX_EVICTED:]
+        return out
+    except Exception:
+        return {}
+
+
+def _is_valid_node_id(node_id):
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    if node_id in _RESERVED_NODE_IDS or "__" in node_id:
+        return False
+    return bool(_NODE_ID_RE.match(node_id))
 
 
 def _compute_hmac(token, direction, path, nonce):
@@ -130,7 +175,7 @@ def _validate_token_parent_dir(path, require_root_owner):
         )
 
 
-def _read_trusted_token_file(path, require_root_owner=None):
+def _read_trusted_file(path, max_bytes, require_root_owner=None, label="token"):
     path_str = os.fspath(path)
     if not path_str:
         return None
@@ -149,31 +194,162 @@ def _read_trusted_token_file(path, require_root_owner=None):
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise PermissionError(f"Refusing non-regular token file: {path_str}")
+            raise PermissionError(f"Refusing non-regular {label} file: {path_str}")
         if require_root_owner and st.st_uid != 0:
-            raise PermissionError(f"Refusing non-root-owned token file: {path_str}")
+            raise PermissionError(f"Refusing non-root-owned {label} file: {path_str}")
         if (st.st_mode & 0o077) != 0:
             raise PermissionError(
-                f"Refusing group/world-accessible token file: {path_str}"
+                f"Refusing group/world-accessible {label} file: {path_str}"
             )
-        if st.st_size > MAX_TOKEN_BYTES:
-            raise ValueError(f"Refusing oversized token file: {path_str}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"Refusing oversized {label} file: {path_str}")
 
         chunks = []
         total = 0
-        limit = MAX_TOKEN_BYTES + 1
+        limit = max_bytes + 1
         while total < limit:
             chunk = os.read(fd, min(4096, limit - total))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-        if total > MAX_TOKEN_BYTES:
-            raise ValueError(f"Refusing oversized token stream: {path_str}")
-        tok = b"".join(chunks).decode("utf-8").strip()
-        return tok or None
+        if total > max_bytes:
+            raise ValueError(f"Refusing oversized {label} stream: {path_str}")
+        return b"".join(chunks).decode("utf-8")
     finally:
         os.close(fd)
+
+
+def _read_trusted_token_file(path, require_root_owner=None):
+    raw = _read_trusted_file(
+        path,
+        max_bytes=MAX_TOKEN_BYTES,
+        require_root_owner=require_root_owner,
+        label="token",
+    )
+    if raw is None:
+        return None
+    tok = raw.strip()
+    return tok or None
+
+
+def _validate_peers_list(items):
+    if not isinstance(items, list) or not items:
+        raise ValueError("Peer registry must be a non-empty list")
+    peers = []
+    seen = set()
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Peer entry #{idx} must be an object")
+        node_id = entry.get("node_id")
+        if not _is_valid_node_id(node_id):
+            raise ValueError(f"Invalid peer node_id: {node_id!r}")
+        if node_id in seen:
+            raise ValueError(f"Duplicate peer node_id: {node_id!r}")
+        seen.add(node_id)
+
+        base_url = entry.get("base_url")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError(f"Peer {node_id!r} missing base_url")
+        base_url = base_url.strip()
+        parsed = urllib.parse.urlsplit(base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Peer {node_id!r} has invalid base_url: {base_url!r}")
+
+        cap_bytes = entry.get("cap_bytes")
+        if cap_bytes is not None:
+            if (
+                not isinstance(cap_bytes, int)
+                or isinstance(cap_bytes, bool)
+                or cap_bytes <= 0
+            ):
+                raise ValueError(f"Peer {node_id!r} has invalid cap_bytes: {cap_bytes!r}")
+
+        token_file = entry.get("token_file")
+        if token_file is not None and (
+            not isinstance(token_file, str) or not token_file.strip()
+        ):
+            raise ValueError(f"Peer {node_id!r} has invalid token_file")
+
+        token_env = entry.get("token_env")
+        if token_env is not None and (
+            not isinstance(token_env, str) or not token_env.strip()
+        ):
+            raise ValueError(f"Peer {node_id!r} has invalid token_env")
+
+        token_val = entry.get("token")
+        if token_val is not None and not isinstance(token_val, str):
+            raise ValueError(f"Peer {node_id!r} has invalid token")
+
+        peers.append(
+            {
+                "node_id": node_id,
+                "base_url": base_url,
+                "token_file": token_file.strip() if isinstance(token_file, str) else None,
+                "token_env": token_env.strip() if isinstance(token_env, str) else None,
+                "token": token_val.strip() if isinstance(token_val, str) else None,
+                "cap_bytes": cap_bytes,
+            }
+        )
+    return peers
+
+
+def load_peers(peers_file=None, require_root_owner=None):
+    """Load and validate multi-source peer registry.
+
+    Returns None when no peer registry is configured (legacy single-source fallback).
+    Raises ValueError or PermissionError (fail-closed) when configured but invalid
+    or untrusted.
+    """
+    if peers_file is not None:
+        raw = _read_trusted_file(
+            peers_file,
+            max_bytes=MAX_PEERS_CONFIG_BYTES,
+            require_root_owner=require_root_owner,
+            label="peers config",
+        )
+    else:
+        env_peers = os.environ.get("USB_PULL_PEERS", "").strip()
+        if env_peers:
+            raw = env_peers
+        else:
+            pf = (
+                PEERS_FILE
+                if PEERS_FILE != _DEFAULT_PEERS_FILE
+                else os.environ.get("USB_PULL_PEERS_FILE", PEERS_FILE)
+            )
+            pf = (pf or "").strip()
+            if not pf:
+                return None
+            raw = _read_trusted_file(
+                pf,
+                max_bytes=MAX_PEERS_CONFIG_BYTES,
+                require_root_owner=require_root_owner,
+                label="peers config",
+            )
+    if not raw or not raw.strip():
+        raise ValueError("Empty peer registry configuration")
+    data = json.loads(raw)
+    items = data["peers"] if isinstance(data, dict) and "peers" in data else data
+    return _validate_peers_list(items)
+
+
+def _load_peer_token(peer, require_root_owner=None):
+    """Resolve auth token for a single peer, failing closed if untrusted/missing."""
+    if peer.get("token_file") is not None:
+        try:
+            return _read_trusted_token_file(
+                peer["token_file"], require_root_owner=require_root_owner
+            )
+        except Exception:
+            return None
+    if peer.get("token_env") is not None:
+        val = os.environ.get(peer["token_env"], "").strip()
+        return val or None
+    if peer.get("token") is not None:
+        val = peer["token"].strip()
+        return val or None
+    return load_token(require_root_owner=require_root_owner)
 
 
 def load_token(token_file=None, require_root_owner=None):
@@ -446,6 +622,7 @@ def _record_evicted(names, evicted, evicted_set):
 
 
 _last_sync_status = None
+_last_peer_sync_status = {}
 
 
 def _update_state_auth_unconfigured(state_path=None, out_dir=None):
@@ -521,38 +698,51 @@ def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
         LOGGER.warning("Failed to write ok state to %s: %s", target_state, exc)
 
 
-def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    global _last_sync_status
-    target_out = OUT if out_dir is None else out_dir
-    target_state = _state_path() if state_file is None else state_file
-    target_cap = CAP if cap is None else cap
+def _update_state_peers(peers_state, state_path=None):
+    target_state = _state_path() if state_path is None else state_path
+    statuses = [ps["status"] for ps in peers_state.values()]
+    if any(s == "ok" for s in statuses):
+        agg_status = "ok"
+    elif statuses and all(s == "auth_unconfigured" for s in statuses):
+        agg_status = "auth_unconfigured"
+    else:
+        agg_status = "channel_down"
 
-    tok = token if token is not None else load_token()
-    if not tok:
-        _update_state_auth_unconfigured(
-            state_path=target_state, out_dir=target_out
-        )
-        if _last_sync_status != "auth_unconfigured":
-            sys.stderr.write(
-                f"usb_pull: auth_unconfigured: missing or untrusted token "
-                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
-            )
-            sys.stderr.flush()
-        _last_sync_status = "auth_unconfigured"
-        return "auth_unconfigured"
+    total_pulled = sum(int(ps.get("pulled", 0)) for ps in peers_state.values())
+    total_files = sum(int(ps.get("files", 0)) for ps in peers_state.values())
+    agg_evicted = []
+    for nid, ps in peers_state.items():
+        for fn in ps.get("evicted", []):
+            agg_evicted.append(f"{nid}__{fn}")
+    agg_evicted = agg_evicted[-MAX_EVICTED:]
 
-    os.makedirs(target_out, exist_ok=True)
-    files = listing(token=tok, base=base)
-    if files is None:
-        _update_state_channel_down(state_path=target_state, out_dir=target_out)
-        _last_sync_status = "channel_down"
-        return "channel_down"
+    if target_state:
+        def _mark_peers(_prev):
+            return {
+                "ts": time.strftime("%FT%T%z"),
+                "status": agg_status,
+                "pulled": total_pulled,
+                "files": total_files,
+                "evicted": agg_evicted,
+                "peers": peers_state,
+            }
 
-    evicted = _load_evicted(state_path=target_state)
+        try:
+            atomic_update_json(target_state, _mark_peers, default=dict)
+        except OSError as exc:
+            LOGGER.warning("Failed to write multi-peer state to %s: %s", target_state, exc)
+
+    return agg_status, total_pulled
+
+
+def _sync_single_dir(base_url, target_out, target_cap, tok, evicted):
     evicted_set = set(evicted)
     effective_max = min(MAX_FILE_BYTES, target_cap)
-    got = 0
+    files = listing(token=tok, base=base_url)
+    if files is None:
+        return "channel_down", 0, evicted
 
+    got = 0
     for fname in files[:MAX_FILES_PER_SYNC]:
         if not _is_safe_capture_name(fname):
             continue
@@ -572,7 +762,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)
             continue
         try:
-            written = _download_file(fname, tmp, tok, effective_max, base=base)
+            written = _download_file(fname, tmp, tok, effective_max, base=base_url)
             if not validate_capture_file(tmp, fname):
                 raise ValueError(f"Invalid capture header for {fname}")
             newly_evicted = []
@@ -595,7 +785,146 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     newly_evicted = []
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted, state_path=target_state, out_dir=target_out)
+    return "ok", got, evicted[-MAX_EVICTED:]
+
+
+def _sync_peers(peers, target_out, target_state, target_cap, require_root_owner=None):
+    global _last_sync_status
+    os.makedirs(target_out, exist_ok=True)
+    prev_evicted_map = _load_peer_evicted(state_path=target_state)
+    peers_state = {}
+
+    for peer in peers:
+        node_id = peer["node_id"]
+        peer_evicted = list(prev_evicted_map.get(node_id, []))[-MAX_EVICTED:]
+        peer_out = _resolve_within_dir(target_out, node_id)
+        if peer_out is None or os.path.islink(peer_out):
+            LOGGER.warning("Refusing peer directory outside OUT or symlink: %s", node_id)
+            peers_state[node_id] = {
+                "ts": time.strftime("%FT%T%z"),
+                "status": "channel_down",
+                "pulled": 0,
+                "files": 0,
+                "evicted": peer_evicted,
+            }
+            _last_peer_sync_status[node_id] = "channel_down"
+            continue
+
+        peer_tok = _load_peer_token(peer, require_root_owner=require_root_owner)
+        if not peer_tok:
+            if _last_peer_sync_status.get(node_id) != "auth_unconfigured":
+                sys.stderr.write(
+                    f"usb_pull[{node_id}]: auth_unconfigured: missing or untrusted token\n"
+                )
+                sys.stderr.flush()
+            _last_peer_sync_status[node_id] = "auth_unconfigured"
+            peers_state[node_id] = {
+                "ts": time.strftime("%FT%T%z"),
+                "status": "auth_unconfigured",
+                "pulled": 0,
+                "files": len(_ring_files(out_dir=peer_out)),
+                "evicted": peer_evicted,
+            }
+            continue
+
+        os.makedirs(peer_out, exist_ok=True)
+        if os.path.islink(peer_out) or _resolve_within_dir(target_out, node_id) is None:
+            LOGGER.warning("Peer directory escaped OUT: %s", node_id)
+            peers_state[node_id] = {
+                "ts": time.strftime("%FT%T%z"),
+                "status": "channel_down",
+                "pulled": 0,
+                "files": 0,
+                "evicted": peer_evicted,
+            }
+            _last_peer_sync_status[node_id] = "channel_down"
+            continue
+
+        peer_cap = peer["cap_bytes"] if peer.get("cap_bytes") is not None else target_cap
+        status, got, bounded_evicted = _sync_single_dir(
+            peer["base_url"], peer_out, peer_cap, peer_tok, peer_evicted
+        )
+        _last_peer_sync_status[node_id] = status
+        peers_state[node_id] = {
+            "ts": time.strftime("%FT%T%z"),
+            "status": status,
+            "pulled": got,
+            "files": len(_ring_files(out_dir=peer_out)),
+            "evicted": bounded_evicted,
+        }
+
+    agg_status, total_pulled = _update_state_peers(peers_state, state_path=target_state)
+    _last_sync_status = agg_status
+    if agg_status == "ok":
+        return total_pulled
+    return agg_status
+
+
+def sync(
+    base=None,
+    out_dir=None,
+    state_file=None,
+    cap=None,
+    token=None,
+    peers=None,
+    peers_file=None,
+    require_root_owner=None,
+):
+    global _last_sync_status
+    target_out = OUT if out_dir is None else out_dir
+    target_state = _state_path() if state_file is None else state_file
+    target_cap = CAP if cap is None else cap
+
+    resolved_peers = None
+    if peers is not None:
+        resolved_peers = _validate_peers_list(peers)
+    elif base is None or peers_file is not None:
+        try:
+            resolved_peers = load_peers(
+                peers_file=peers_file, require_root_owner=require_root_owner
+            )
+        except Exception as exc:
+            LOGGER.warning("Refusing invalid or untrusted peer registry: %s", exc)
+            _update_state_auth_unconfigured(
+                state_path=target_state, out_dir=target_out
+            )
+            _last_sync_status = "auth_unconfigured"
+            return "auth_unconfigured"
+
+    if resolved_peers is not None:
+        return _sync_peers(
+            resolved_peers,
+            target_out=target_out,
+            target_state=target_state,
+            target_cap=target_cap,
+            require_root_owner=require_root_owner,
+        )
+
+    tok = token if token is not None else load_token(require_root_owner=require_root_owner)
+    if not tok:
+        _update_state_auth_unconfigured(
+            state_path=target_state, out_dir=target_out
+        )
+        if _last_sync_status != "auth_unconfigured":
+            sys.stderr.write(
+                f"usb_pull: auth_unconfigured: missing or untrusted token "
+                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+            )
+            sys.stderr.flush()
+        _last_sync_status = "auth_unconfigured"
+        return "auth_unconfigured"
+
+    os.makedirs(target_out, exist_ok=True)
+    evicted = _load_evicted(state_path=target_state)
+    status, got, bounded_evicted = _sync_single_dir(
+        base, target_out, target_cap, tok, evicted
+    )
+    if status == "channel_down":
+        _update_state_channel_down(state_path=target_state, out_dir=target_out)
+        _last_sync_status = "channel_down"
+        return "channel_down"
+
+    _update_state_ok(got, bounded_evicted, state_path=target_state, out_dir=target_out)
     _last_sync_status = "ok"
     return got
 

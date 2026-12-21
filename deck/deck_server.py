@@ -7,7 +7,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -917,6 +917,18 @@ VAULT_VERIFY_CHUNK_SIZE = 65536
 VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
 
 
+_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_RESERVED_NODE_IDS = frozenset(("usb", ".", ".."))
+
+
+def _is_valid_node_id(node_id):
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    if node_id in _RESERVED_NODE_IDS or "__" in node_id:
+        return False
+    return bool(_NODE_ID_RE.match(node_id))
+
+
 def _is_valid_vault_name(name):
     if not isinstance(name, str) or not name or name in (".", ".."):
         return False
@@ -925,36 +937,77 @@ def _is_valid_vault_name(name):
     return os.path.basename(name) == name
 
 
-def vault_verify(name, expect):
+def _resolve_confined_ring_path(name, allow_local_fallback=True):
+    """Resolve a ring filename to a realpath strictly confined to RING_DIR or USB_RING.
+
+    Supports:
+    - ``usb__<filename>`` -> strictly ``USB_RING/<filename>``
+    - ``<node_id>__<filename>`` -> strictly ``USB_RING/<node_id>/<filename>``
+    - ``<filename>`` -> ``RING_DIR/<filename>`` (and ``USB_RING/<filename>`` if allow_local_fallback)
+    Returns ``(filepath, None)`` on success or ``(None, err_code)`` on failure.
+    """
     if not _is_valid_vault_name(name):
-        return {"ok": False, "err": "invalid_name", "name": name}
+        return None, "invalid_name"
+    node_subdir = None
     if name.startswith("usb__"):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
-            return {"ok": False, "err": "invalid_name", "name": name}
+            return None, "invalid_name"
+        search_dirs = (USB_RING,)
+    elif "__" in name:
+        node_id, target_name = name.split("__", 1)
+        if not _is_valid_node_id(node_id) or not _is_valid_vault_name(target_name):
+            return None, "invalid_name"
+        node_subdir = node_id
         search_dirs = (USB_RING,)
     else:
         target_name = name
-        search_dirs = (RING_DIR, USB_RING)
-    fp = None
+        search_dirs = (RING_DIR, USB_RING) if allow_local_fallback else (RING_DIR,)
+
     for d in search_dirs:
         if not d or not os.path.isdir(d):
             continue
         base_real = os.path.realpath(d)
-        cand = os.path.join(base_real, target_name)
+        if node_subdir is not None:
+            peer_dir = os.path.join(base_real, node_subdir)
+            if os.path.islink(peer_dir):
+                return None, "invalid_path"
+            peer_real = os.path.realpath(peer_dir)
+            try:
+                if (
+                    os.path.commonpath([base_real, peer_real]) != base_real
+                    or peer_real == base_real
+                ):
+                    return None, "invalid_path"
+            except ValueError:
+                continue
+            if not os.path.isdir(peer_real):
+                continue
+            search_root = peer_real
+        else:
+            search_root = base_real
+
+        cand = os.path.join(search_root, target_name)
         if os.path.islink(cand):
-            return {"ok": False, "err": "invalid_path", "name": name}
+            return None, "invalid_path"
         cand_real = os.path.realpath(cand)
         try:
-            if os.path.commonpath([base_real, cand_real]) != base_real:
-                return {"ok": False, "err": "invalid_path", "name": name}
+            if (
+                os.path.commonpath([search_root, cand_real]) != search_root
+                or cand_real == search_root
+            ):
+                return None, "invalid_path"
         except ValueError:
             continue
         if os.path.isfile(cand_real):
-            fp = cand_real
-            break
-    if not fp:
-        return {"ok": False, "err": "missing", "name": name}
+            return cand_real, None
+    return None, "missing"
+
+
+def vault_verify(name, expect):
+    fp, err = _resolve_confined_ring_path(name, allow_local_fallback=True)
+    if err:
+        return {"ok": False, "err": err, "name": name}
     try:
         fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as e:
@@ -2030,15 +2083,54 @@ def _scan_dir_entries(d):
     return entries
 
 
+def _scan_usb_ring_entries(d):
+    entries = []
+    try:
+        with os.scandir(d) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not _is_valid_node_id(entry.name):
+                        continue
+                    try:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                if sub.name.startswith(".") or sub.is_symlink():
+                                    continue
+                                try:
+                                    st = sub.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if stat.S_ISREG(st.st_mode):
+                                    entries.append((f"{entry.name}__{sub.name}", st))
+                    except OSError:
+                        continue
+                else:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        entries.append((f"usb__{entry.name}", st))
+    except OSError:
+        return []
+    return entries
+
+
 def ring_files(usb_entries=None):
     out = []
     ring_entries = _scan_dir_entries(RING_DIR)
     if usb_entries is None:
-        usb_entries = _scan_dir_entries(USB_RING)
-    for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
-        for name, st in entries:
-            if name.endswith((".pcap", ".dlf")):
-                out.append({"name": pre + name, "size": st.st_size})
+        usb_entries = _scan_usb_ring_entries(USB_RING)
+    for name, st in ring_entries:
+        if name.endswith((".pcap", ".dlf")):
+            out.append({"name": name, "size": st.st_size})
+    for name, st in usb_entries:
+        if name.endswith((".pcap", ".dlf")):
+            out.append({"name": name, "size": st.st_size})
     out.sort(key=lambda r: r["name"])
     return out[-40:]
 
@@ -2080,8 +2172,8 @@ def s2_bundle():
                 b[k] = json.load(fh)
         except Exception:
             b[k] = None
-    # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
-    usb_entries = _scan_dir_entries(USB_RING)
+    # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3 or remote peer
+    usb_entries = _scan_usb_ring_entries(USB_RING)
     try:
         now_usb = time.time()
         fresh_bytes = 0
@@ -2113,7 +2205,7 @@ def s2_bundle():
                 else:
                     tgt = by_key[k]
                     for fld in ("mib", "mib_t", "paging_win", "paging_recs",
-                                "tac", "cell_id", "mcc", "mnc"):
+                                "tac", "cell_id", "mcc", "mnc", "node_id"):
                         if fld in c and c[fld] is not None:
                             tgt[fld] = c[fld]
             b["state"] = cur
@@ -2204,7 +2296,7 @@ def _stat_sig(path):
         return None
 
 
-def _dir_sig(path, fresh_window=None, now_wall=None):
+def _dir_sig(path, fresh_window=None, now_wall=None, include_node_subdirs=False):
     entries = []
     next_expiry = None
     try:
@@ -2212,6 +2304,26 @@ def _dir_sig(path, fresh_window=None, now_wall=None):
             for entry in it:
                 name = entry.name
                 if name[0] == ".":
+                    continue
+                if include_node_subdirs and not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                    if not _is_valid_node_id(name):
+                        continue
+                    try:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                if sub.name[0] == "." or sub.is_symlink():
+                                    continue
+                                try:
+                                    st = sub.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                entries.append((f"{name}/{sub.name}", st.st_mtime_ns, st.st_size, st.st_ino))
+                                if fresh_window is not None and now_wall - st.st_mtime < fresh_window:
+                                    exp = st.st_mtime + fresh_window
+                                    if next_expiry is None or exp < next_expiry:
+                                        next_expiry = exp
+                    except OSError:
+                        continue
                     continue
                 try:
                     st = entry.stat()
@@ -2246,10 +2358,13 @@ def _s2_source_fingerprint(cache_key, compute_usb_expiry=True):
     ring_sig, _ = _dir_sig(ring_dir)
     if compute_usb_expiry:
         usb_sig, usb_fresh_until = _dir_sig(
-            usb_dir, fresh_window=USB_FRESH_WINDOW, now_wall=time.time()
+            usb_dir,
+            fresh_window=USB_FRESH_WINDOW,
+            now_wall=time.time(),
+            include_node_subdirs=True,
         )
     else:
-        usb_sig, usb_fresh_until = _dir_sig(usb_dir)
+        usb_sig, usb_fresh_until = _dir_sig(usb_dir, include_node_subdirs=True)
     return (file_sigs, ring_sig, usb_sig), usb_fresh_until
 
 
@@ -3428,15 +3543,21 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
-            else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+            raw_name = unquote(path_only[len("/ring/"):])
+            fp, err = _resolve_confined_ring_path(raw_name, allow_local_fallback=False)
+            if err or not fp:
                 self._send(404, b"{}")
+            else:
+                try:
+                    fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as fh:
+                        st = os.fstat(fh.fileno())
+                        if not stat.S_ISREG(st.st_mode):
+                            self._send(404, b"{}")
+                        else:
+                            self._send(200, fh.read(), "application/octet-stream")
+                except Exception:
+                    self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
             kind = path_only.split("/")[-1]
             if kind == "geojson":
