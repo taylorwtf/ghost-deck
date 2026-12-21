@@ -1,3 +1,9 @@
+## 2026.12.21.2 (2026-12-21 14:40 MST)
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
 ## 2026.12.21.2 (2026-12-21 13:36 MST)
 - #565 Wait for USB hot-plug and clamp GNSS capture backoff sleeps to deadline 
 - #564 Harden modem_ctrl_probe Stage 2 and allowlist SMD AT ports 
