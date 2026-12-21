@@ -41,25 +41,38 @@ class TestDoActionHardening(unittest.TestCase):
         deck_server.WEBHOOK_URL = self._orig_webhook
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def test_restart_chroot_uses_detached_popen(self):
+    def test_restart_chroot_returns_explicit_error_without_spawning(self):
         with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
              mock.patch.object(deck_server.subprocess, "run") as mock_run:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertFalse(res.get("ok"))
+        self.assertIn("restart_chroot", res.get("err", ""))
+        self.assertIn("removed", res.get("err", "").lower())
+        mock_popen.assert_not_called()
         mock_run.assert_not_called()
-        mock_popen.assert_called_once()
-        args, kwargs = mock_popen.call_args
-        self.assertIn("chroot-up.sh", args[0][-1])
-        self.assertTrue(kwargs.get("start_new_session"))
-        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
-        self.assertEqual(kwargs.get("stderr"), subprocess.DEVNULL)
 
-    def test_restart_chroot_popen_error_returns_err_dict(self):
-        with mock.patch.object(deck_server.subprocess, "Popen", side_effect=OSError("spawn failed")):
-            res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertFalse(res["ok"])
-        self.assertIn("spawn failed", res["err"])
+    def test_persist_decode_returns_explicit_error_without_io_or_spawning(self):
+        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+             mock.patch("builtins.open") as mock_open:
+            res = deck_server.do_action({"action": "persist_decode"}, auth_token=self.token)
+        self.assertFalse(res.get("ok"))
+        self.assertIn("deck_supervisor.py", res.get("err", ""))
+        self.assertIn("lte_decode.py", res.get("err", ""))
+        mock_popen.assert_not_called()
+        mock_run.assert_not_called()
+        mock_open.assert_not_called()
+
+    def test_legacy_actions_require_auth(self):
+        for action in ("restart_chroot", "persist_decode"):
+            with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+                 mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+                 mock.patch("builtins.open") as mock_open:
+                res = deck_server.do_action({"action": action}, auth_token="wrong-token")
+            self.assertEqual(res, {"ok": False, "err": "unauthorized"})
+            mock_popen.assert_not_called()
+            mock_run.assert_not_called()
+            mock_open.assert_not_called()
 
     def test_reload_kiosk_force_stop_timeout_tolerated_and_start_detached(self):
         with mock.patch.object(
@@ -338,6 +351,24 @@ class TestDoPostSafety(unittest.TestCase):
         parsed = [json.loads(ln) for ln in lines]
         indices = sorted(int(rec["params"]["idx"]) for rec in parsed)
         self.assertEqual(indices, list(range(count)))
+
+    def test_rejected_legacy_actions_return_error_and_are_audited(self):
+        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+             mock.patch.object(deck_server.subprocess, "run") as mock_run:
+            for action in ("restart_chroot", "persist_decode"):
+                code, body = self._post_json("/api/action", {"action": action})
+                self.assertEqual(code, 200)
+                self.assertFalse(body.get("ok"))
+                self.assertTrue(body.get("err"))
+        mock_popen.assert_not_called()
+        mock_run.assert_not_called()
+
+        with open(self.actlog_file, "r", encoding="utf-8") as f:
+            records = [json.loads(ln) for ln in f.read().splitlines() if ln.strip()]
+        self.assertEqual([r["action"] for r in records], ["restart_chroot", "persist_decode"])
+        for rec in records:
+            self.assertFalse(rec["result"]["ok"])
+            self.assertTrue(rec["result"]["err"])
 
 
 if __name__ == "__main__":

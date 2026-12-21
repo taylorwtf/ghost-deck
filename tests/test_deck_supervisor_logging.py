@@ -125,12 +125,13 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         with open(kmsg_path, "r", encoding="utf-8") as kf:
             self.assertIn("[ghost-deck] [SUP] failed to open log", kf.read())
 
-    def test_deck_server_persist_decode_uses_unified_log_path(self):
+    def test_deck_server_has_no_legacy_persist_decode_paths(self):
         server_path = os.path.join(DECK_DIR, "deck_server.py")
         with open(server_path, "r", encoding="utf-8") as fh:
             src = fh.read()
         self.assertNotIn("/data/local/deck.log", src)
-        self.assertIn("/data/local/linux/root/deck/logs/deck.log", src)
+        self.assertNotIn("/data/local/linux/root/deck/logs/deck.log", src)
+        self.assertNotIn("/data/adb/modules/", src)
 
     def test_rotate_log_creates_backup_with_0600_mode_via_o_nofollow(self):
         log_dir = os.path.join(self.tmpdir.name, "logs_0600")

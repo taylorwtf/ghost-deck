@@ -1612,18 +1612,10 @@ def do_action(p, auth_token=None):
     if a == "guard_toggle":
         return _handle_guard_toggle(p.get("value"))
     if a == "restart_chroot":
-        # detached: deck_server must not pkill itself mid-handler
-        try:
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                start_new_session=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return {
+            "ok": False,
+            "err": "restart_chroot action has been removed; chroot supervision is managed by 99-deck.sh",
+        }
     if a == "reload_kiosk":
         try:
             try:
@@ -1738,20 +1730,10 @@ def do_action(p, auth_token=None):
             evt("EXPORT", ("export failed: %s" % e)[:200])
             return {"ok": False, "err": str(e)}
     if a == "persist_decode":
-        # idempotently add lte_decode loop launch to module service.sh
-        try:
-            sp = "/data/adb/modules/tb-x704v-stage2/service.sh"
-            src = open(sp).read()
-            if "lte_decode" not in src:
-                src += ('\npgrep -f lte_decode >/dev/null || {\n'
-                        "  setsid sh -c 'chroot /data/local/linux /usr/bin/python3 -u /root/deck/lte_decode.py >> /data/local/linux/root/deck/logs/deck.log 2>&1' </dev/null >/dev/null 2>&1 &\n"
-                        '  echo "lte_decode launched pid=$!"\n}\n')
-                open(sp, "w").write(src)
-                evt("CTRL", "service.sh updated: lte_decode boot-launch added")
-                return {"ok": True, "updated": True}
-            return {"ok": True, "updated": False}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
+        return {
+            "ok": False,
+            "err": "persist_decode action has been removed; deck_supervisor.py already manages lte_decode.py",
+        }
     if a == "selfpull":
         import urllib.request
         out = []
