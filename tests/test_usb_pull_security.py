@@ -388,8 +388,12 @@ class TestUsbPullSecurity(unittest.TestCase):
         self._write_token()
         srv = _MockCaptureServer(
             {
-                "/": b'<a href="spoofed.pcap">spoofed.pcap</a>',
-                "/spoofed.pcap": _make_valid_pcap(64),
+                "/": (
+                    b'<a href="spoofed_1.pcap">spoofed_1.pcap</a>'
+                    b'<a href="spoofed_2.pcap">spoofed_2.pcap</a>'
+                ),
+                "/spoofed_1.pcap": _make_valid_pcap(64),
+                "/spoofed_2.pcap": _make_valid_pcap(64),
             },
             auth_mode="hmac",
             file_auth_mode="none",
@@ -397,8 +401,18 @@ class TestUsbPullSecurity(unittest.TestCase):
         )
         try:
             usb_pull.BASE = srv.base_url
-            self.assertEqual(usb_pull.sync(), 0)
+            with self.assertLogs("usb_pull", level="WARNING") as cm:
+                self.assertEqual(usb_pull.sync(), 0)
             self.assertEqual(os.listdir(self.out_dir), [])
+            # Must abort immediately on first per-file auth failure
+            requested_paths = [path for path, _hdrs in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/", "/spoofed_2.pcap"])
+            self.assertTrue(any("PermissionError" in msg for msg in cm.output))
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["status"], "degraded")
+            self.assertEqual(st["failed"], 1)
+            self.assertIn("PermissionError", st["last_error"])
         finally:
             srv.close()
 
@@ -559,7 +573,7 @@ class TestUsbPullSecurity(unittest.TestCase):
             usb_pull.BASE = srv.base_url
             got1 = usb_pull.sync()
             self.assertEqual(got1, 2)
-            self.assertEqual(sorted(os.listdir(self.out_dir)), ["f1.pcap", "f2.pcap"])
+            self.assertEqual(sorted(os.listdir(self.out_dir)), ["f2.pcap", "f3.pcap"])
 
             got2 = usb_pull.sync()
             self.assertEqual(got2, 1)
@@ -597,27 +611,33 @@ class TestUsbPullSecurity(unittest.TestCase):
         self._write_token()
         usb_pull.MAX_FILES_PER_SYNC = 2
         html = (
-            b'<a href="bad1.pcap">bad1.pcap</a>'
-            b'<a href="bad2.pcap">bad2.pcap</a>'
-            b'<a href="good3.pcap">good3.pcap</a>'
+            b'<a href="good1.pcap">good1.pcap</a>'
+            b'<a href="z_bad2.pcap">z_bad2.pcap</a>'
+            b'<a href="z_bad3.pcap">z_bad3.pcap</a>'
         )
         srv = _MockCaptureServer(
             {
                 "/": html,
-                "/bad1.pcap": b"not-a-valid-pcap",
-                "/bad2.pcap": b"still-not-valid",
-                "/good3.pcap": _make_valid_pcap(64),
+                "/good1.pcap": _make_valid_pcap(64),
+                "/z_bad2.pcap": b"still-not-valid",
+                "/z_bad3.pcap": b"not-a-valid-pcap",
             },
             auth_mode="hmac",
             token=self.token,
         )
         try:
             usb_pull.BASE = srv.base_url
-            got = usb_pull.sync()
+            with self.assertLogs("usb_pull", level="WARNING") as cm:
+                got = usb_pull.sync()
             self.assertEqual(got, 0)
             self.assertEqual(os.listdir(self.out_dir), [])
             requested_paths = [path for path, _hdrs in srv.requests_seen]
-            self.assertEqual(requested_paths, ["/", "/bad1.pcap", "/bad2.pcap"])
+            self.assertEqual(requested_paths, ["/", "/z_bad3.pcap", "/z_bad2.pcap"])
+            self.assertFalse(any("Aborting sync cycle" in msg for msg in cm.output))
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["status"], "degraded")
+            self.assertEqual(st["failed"], 2)
         finally:
             srv.close()
 

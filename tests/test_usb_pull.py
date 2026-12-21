@@ -15,6 +15,7 @@ import tempfile
 import threading
 import tracemalloc
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -231,10 +232,10 @@ class TestUsbPull(unittest.TestCase):
         self.remote_files["a_old.dlf"] = _make_valid_dlf(120 * 1024, b"A")
         self.remote_files["b_new.dlf"] = _make_valid_dlf(120 * 1024, b"B")
 
-        # First sync pulls both, then cap evicts oldest (a_old.dlf)
+        # First sync pulls newest (b_new.dlf) first, then stops backfill before
+        # committing a_old.dlf because the ring is full of newer data.
         got1 = usb_pull.sync()
-        self.assertEqual(got1, 2)
-        self.assertEqual(self.download_counts["a_old.dlf"], 1)
+        self.assertEqual(got1, 1)
         self.assertEqual(self.download_counts["b_new.dlf"], 1)
         self.assertFalse(os.path.exists(os.path.join(self.out_dir, "a_old.dlf")))
         self.assertTrue(os.path.exists(os.path.join(self.out_dir, "b_new.dlf")))
@@ -243,11 +244,15 @@ class TestUsbPull(unittest.TestCase):
             st1 = json.load(fh)
         self.assertEqual(st1["status"], "ok")
         self.assertIn("a_old.dlf", st1["evicted"])
+        self.assertEqual(st1["ring_floor"], "a_old.dlf")
 
+        a_old_count_after_first = self.download_counts.get("a_old.dlf", 0)
         # Second sync with same remote listing must NOT re-download a_old.dlf
         got2 = usb_pull.sync()
         self.assertEqual(got2, 0)
-        self.assertEqual(self.download_counts["a_old.dlf"], 1)
+        self.assertEqual(
+            self.download_counts.get("a_old.dlf", 0), a_old_count_after_first
+        )
         self.assertEqual(self.download_counts["b_new.dlf"], 1)
 
     def test_evicted_files_exceeding_max_files_per_sync_do_not_starve_new_captures(self):
@@ -260,29 +265,37 @@ class TestUsbPull(unittest.TestCase):
         # listing() must return all 5 safe capture names despite MAX_FILES_PER_SYNC = 2
         self.assertEqual(usb_pull.listing(), names)
 
-        # Cycle 1: pulls cap_01 and cap_02; cap_01 is evicted
-        self.assertEqual(usb_pull.sync(), 2)
-        self.assertEqual(os.listdir(self.out_dir), ["cap_02.dlf"])
-
-        # Cycle 2: skips evicted cap_01 and existing cap_02, pulls cap_03 and cap_04
-        self.assertEqual(usb_pull.sync(), 2)
-        self.assertEqual(os.listdir(self.out_dir), ["cap_04.dlf"])
-
-        # Cycle 3: skips 3 evicted files (> MAX_FILES_PER_SYNC) and existing cap_04, pulls cap_05
+        # Cycle 1: pulls newest cap_05 immediately and stops backfilling older files
+        # once the ring is full of newer captures (cap_04 does not fit alongside cap_05).
         self.assertEqual(usb_pull.sync(), 1)
         self.assertEqual(os.listdir(self.out_dir), ["cap_05.dlf"])
+        self.assertEqual(self.download_counts.get("cap_05.dlf"), 1)
+        for older in ("cap_01.dlf", "cap_02.dlf", "cap_03.dlf"):
+            self.assertEqual(self.download_counts.get(older, 0), 0, f"{older} should not be fetched")
 
-        # Cycle 4: nothing left to pull and no evicted files are re-downloaded
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st1 = json.load(fh)
+        self.assertEqual(st1["status"], "ok")
+        self.assertEqual(st1["ring_floor"], "cap_04.dlf")
+
+        # Cycle 2: same listing -> nothing left to pull and no older files re-downloaded
         self.assertEqual(usb_pull.sync(), 0)
-        for name in names:
-            self.assertEqual(self.download_counts.get(name), 1, f"{name} download count")
+        self.assertEqual(os.listdir(self.out_dir), ["cap_05.dlf"])
 
+        # Cycle 3: a newer live capture arrives -> pulled immediately, evicting cap_05
+        self.remote_files["cap_06.dlf"] = _make_valid_dlf(120 * 1024, b"\x06")
+        self.assertEqual(usb_pull.sync(), 1)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_06.dlf"])
+
+        # Cycle 4: stable state with no re-downloads
+        self.assertEqual(usb_pull.sync(), 0)
         with open(self.state_file, "r", encoding="utf-8") as fh:
             st = json.load(fh)
         self.assertEqual(st["status"], "ok")
         self.assertEqual(st["pulled"], 0)
         self.assertEqual(st["files"], 1)
-        self.assertEqual(st["evicted"], names[:4])
+        self.assertEqual(st["ring_floor"], "cap_05.dlf")
+        self.assertIn("cap_05.dlf", st["evicted"])
 
     def test_evicted_history_is_bounded(self):
         usb_pull.CAP = 50 * 1024
@@ -328,7 +341,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.CAP = 100 * 1024
         self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
         self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
-        self.assertEqual(usb_pull.sync(), 2)
+        self.assertEqual(usb_pull.sync(), 1)
 
         # Remove token -> enters auth_unconfigured
         os.environ.pop("USB_PULL_TOKEN", None)
@@ -368,9 +381,11 @@ class TestUsbPull(unittest.TestCase):
     def test_import_safety_creates_no_directories_or_loops(self):
         uncreated_out = os.path.join(self.tmpdir, "never_created_ring")
         uncreated_state_dir = os.path.join(self.tmpdir, "never_created_state")
+        uncreated_lock_dir = os.path.join(self.tmpdir, "never_created_run")
         env = os.environ.copy()
         env["USB_PULL_OUT"] = uncreated_out
         env["USB_PULL_STATE_FILE"] = os.path.join(uncreated_state_dir, "usb_pull_state.json")
+        env["USB_PULL_LOCK_PATH"] = os.path.join(uncreated_lock_dir, "usb_pull.lock")
         proc = subprocess.run(
             [
                 sys.executable,
@@ -387,6 +402,7 @@ class TestUsbPull(unittest.TestCase):
         self.assertIn("IMPORTED_OK", proc.stdout)
         self.assertFalse(os.path.exists(uncreated_out))
         self.assertFalse(os.path.exists(uncreated_state_dir))
+        self.assertFalse(os.path.exists(uncreated_lock_dir))
 
     def test_streaming_16mib_capture_keeps_peak_heap_under_4mib(self):
         total_bytes = 16 * 1024 * 1024
@@ -544,6 +560,178 @@ class TestUsbPull(unittest.TestCase):
             self.assertTrue(res["ok"], f"Expected ok=True for {key}, got {res}")
             self.assertEqual(res["head"], payload)
             self.assertEqual(res["len"], len(payload))
+
+    def test_circuit_breaker_aborts_after_three_consecutive_transport_failures(self):
+        for idx in range(1, 11):
+            self.remote_files[f"cap_{idx:02d}.dlf"] = _make_valid_dlf(128, b"A")
+
+        for exc_factory, expected_type in (
+            (lambda: TimeoutError("timed out"), "TimeoutError"),
+            (lambda: ConnectionResetError("tether reset"), "ConnectionResetError"),
+            (
+                lambda: urllib.error.HTTPError(
+                    "http://127.0.0.1/", 503, "Service Unavailable", {}, None
+                ),
+                "HTTPError",
+            ),
+        ):
+            attempted = []
+
+            def _fail_download(fname, tmp_path, token, max_bytes, base=None, backfill_budget=None):
+                attempted.append(fname)
+                raise exc_factory()
+
+            with mock.patch("usb_pull._download_file", side_effect=_fail_download), self.assertLogs(
+                "usb_pull", level="WARNING"
+            ) as cm:
+                got = usb_pull.sync()
+
+            self.assertEqual(got, 0)
+            self.assertEqual(len(attempted), 3, f"expected 3 attempts for {expected_type}")
+            self.assertEqual(attempted, ["cap_10.dlf", "cap_09.dlf", "cap_08.dlf"])
+            self.assertTrue(any(expected_type in msg for msg in cm.output), cm.output)
+            self.assertTrue(any("Aborting sync cycle" in msg for msg in cm.output), cm.output)
+
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["status"], "degraded")
+            self.assertEqual(st["pulled"], 0)
+            self.assertEqual(st["failed"], 3)
+            self.assertIn(expected_type, st["last_error"])
+
+    def test_corrupt_files_do_not_trip_transport_circuit_breaker(self):
+        self.remote_files["cap_01_good.pcap"] = _make_valid_pcap(128, b"G")
+        for idx in range(2, 6):
+            self.remote_files[f"cap_{idx:02d}_bad.pcap"] = b"corrupt-payload"
+
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 1)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_01_good.pcap"])
+        self.assertFalse(any("Aborting sync cycle" in msg for msg in cm.output))
+        self.assertTrue(any("ValueError" in msg for msg in cm.output))
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["pulled"], 1)
+        self.assertEqual(st["failed"], 4)
+        self.assertIn("ValueError", st["last_error"])
+
+    def test_ring_floor_prevents_redownload_after_max_evicted_rotates(self):
+        usb_pull.CAP = 180 * 1024
+        usb_pull.MAX_EVICTED = 3
+        for idx in range(1, 9):
+            self.remote_files[f"cap_{idx:02d}.dlf"] = _make_valid_dlf(120 * 1024, bytes([idx]))
+
+        # Initial reconnect pulls newest (cap_08) and sets ring_floor = cap_07
+        self.assertEqual(usb_pull.sync(), 1)
+        self.assertEqual(os.listdir(self.out_dir), ["cap_08.dlf"])
+
+        # Advance through 6 more live captures so MAX_EVICTED=3 rotates completely
+        for idx in range(9, 15):
+            self.remote_files[f"cap_{idx:02d}.dlf"] = _make_valid_dlf(120 * 1024, bytes([idx]))
+            self.assertEqual(usb_pull.sync(), 1)
+            self.assertEqual(os.listdir(self.out_dir), [f"cap_{idx:02d}.dlf"])
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertLessEqual(len(st["evicted"]), 3)
+        self.assertEqual(st["ring_floor"], "cap_13.dlf")
+        self.assertNotIn("cap_01.dlf", st["evicted"])
+
+        # Subsequent sync must NOT re-download any older file even though evicted rotated
+        counts_before = dict(self.download_counts)
+        self.assertEqual(usb_pull.sync(), 0)
+        self.assertEqual(self.download_counts, counts_before)
+
+    def test_single_instance_lock_prevents_concurrent_main_and_preserves_state(self):
+        lock_path = os.path.join(self.tmpdir, "run", "usb_pull.lock")
+        seed_state = {
+            "ts": "2026-01-01T00:00:00+0000",
+            "status": "ok",
+            "pulled": 1,
+            "files": 0,
+            "evicted": ["cap_01.dlf"],
+            "ring_floor": "cap_01.dlf",
+        }
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(seed_state, fh)
+
+        self.remote_files["cap_02.dlf"] = _make_valid_dlf(128, b"Z")
+
+        lock_fd = usb_pull.acquire_lock(lock_path)
+        self.assertIsNotNone(lock_fd)
+        try:
+            self.assertIsNone(usb_pull.acquire_lock(lock_path))
+
+            env = os.environ.copy()
+            env["USB_PULL_BASE"] = usb_pull.BASE
+            env["USB_PULL_OUT"] = self.out_dir
+            env["USB_PULL_STATE_FILE"] = self.state_file
+            env["USB_PULL_LOCK_PATH"] = lock_path
+            env["USB_PULL_TOKEN"] = self.test_token
+
+            proc = subprocess.run(
+                [sys.executable, os.path.join(DECK_DIR, "usb_pull.py")],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(os.path.exists(self.out_dir))
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), seed_state)
+        finally:
+            os.close(lock_fd)
+
+        # Once released, lock can be acquired again
+        lock_fd2 = usb_pull.acquire_lock(lock_path)
+        self.assertIsNotNone(lock_fd2)
+        os.close(lock_fd2)
+
+    def test_state_updates_merge_concurrent_evicted_and_ring_floor(self):
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 1,
+                    "files": 0,
+                    "evicted": ["cap_01.dlf", "cap_02.dlf"],
+                    "ring_floor": "cap_02.dlf",
+                },
+                fh,
+            )
+
+        usb_pull._update_state_ok(
+            1,
+            ["cap_03.dlf"],
+            ring_floor="cap_03.dlf",
+            state_path=self.state_file,
+            out_dir=self.out_dir,
+        )
+        usb_pull._update_state_degraded(
+            0,
+            2,
+            "cap_05.dlf: TimeoutError: timed out",
+            ["cap_04.dlf"],
+            ring_floor="cap_01.dlf",
+            state_path=self.state_file,
+            out_dir=self.out_dir,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["failed"], 2)
+        self.assertEqual(
+            st["evicted"], ["cap_01.dlf", "cap_02.dlf", "cap_03.dlf", "cap_04.dlf"]
+        )
+        self.assertEqual(st["ring_floor"], "cap_03.dlf")
 
 
 if __name__ == "__main__":

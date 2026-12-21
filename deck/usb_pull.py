@@ -20,8 +20,11 @@ Authentication protocol (mutual shared-token auth):
   verified in constant time before any response body is read.
 """
 
+import errno
+import fcntl
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -31,6 +34,7 @@ import stat
 import struct
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -51,6 +55,7 @@ STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
     "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_token"
 )
+LOCK_PATH = "/root/deck/run/usb_pull.lock"
 
 CAP = 250 * 1024 * 1024
 MAX_LISTING_BYTES = 256 * 1024
@@ -59,6 +64,7 @@ CHUNK_SIZE = 64 * 1024
 MAX_FILES_PER_SYNC = 64
 MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
+MAX_CONSECUTIVE_FAILURES = 3
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -94,18 +100,67 @@ def _ring_files(out_dir=None):
     return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
 
 
-def _load_evicted(state_path=None):
+class _RingBackfillFull(Exception):
+    """Raised when an older backfill capture does not fit alongside newer ring files."""
+
+
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID.
+
+    Returns the open lock file descriptor (which must remain open for the lifetime
+    of the process so the kernel releases it automatically on exit or crash), or
+    None if another instance already holds the lock.
+    """
+    path = lock_path or os.environ.get("USB_PULL_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _load_state_tracking(state_path=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
-        return []
+        return [], None
     try:
         with open(target_state, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("evicted"), list):
-            return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
+        if isinstance(data, dict):
+            evicted = []
+            if isinstance(data.get("evicted"), list):
+                evicted = [x for x in data["evicted"] if isinstance(x, str)][
+                    -MAX_EVICTED:
+                ]
+            ring_floor = data.get("ring_floor")
+            if not isinstance(ring_floor, str) or not ring_floor:
+                ring_floor = None
+            return evicted, ring_floor
     except Exception:
         pass
-    return []
+    return [], None
+
+
+def _load_evicted(state_path=None):
+    evicted, _ring_floor = _load_state_tracking(state_path=state_path)
+    return evicted
 
 
 def _compute_hmac(token, direction, path, nonce):
@@ -409,7 +464,9 @@ def listing(token=None, base=None):
         return None
 
 
-def _download_file(filename, tmp_path, token, max_bytes, base=None):
+def _download_file(
+    filename, tmp_path, token, max_bytes, base=None, backfill_budget=None
+):
     url = _build_url(filename, base=base)
     with _open_authenticated(url, token, timeout=60) as resp:
         cl = _parse_content_length(resp.headers)
@@ -417,11 +474,24 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
             raise ValueError(
                 f"Capture {filename} Content-Length {cl} exceeds limit {max_bytes}"
             )
+        if (
+            backfill_budget is not None
+            and cl is not None
+            and cl > backfill_budget
+        ):
+            raise _RingBackfillFull(
+                f"Capture {filename} ({cl}B) exceeds remaining backfill budget {backfill_budget}B"
+            )
+        effective_limit = (
+            min(max_bytes, backfill_budget)
+            if backfill_budget is not None
+            else max_bytes
+        )
         written = 0
         step = max(1, int(CHUNK_SIZE))
         with open(tmp_path, "wb") as fh:
             while True:
-                to_read = min(step, max_bytes - written + 1)
+                to_read = min(step, effective_limit - written + 1)
                 chunk = resp.read(to_read)
                 if not chunk:
                     break
@@ -429,6 +499,10 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
                 if written > max_bytes:
                     raise ValueError(
                         f"Capture {filename} stream exceeds limit {max_bytes}"
+                    )
+                if backfill_budget is not None and written > backfill_budget:
+                    raise _RingBackfillFull(
+                        f"Capture {filename} stream exceeds remaining backfill budget {backfill_budget}B"
                     )
                 fh.write(chunk)
             fh.flush()
@@ -443,6 +517,29 @@ def _record_evicted(names, evicted, evicted_set):
             evicted_set.add(name)
 
 
+def _merge_evicted(prev_evicted, new_evicted):
+    merged = []
+    seen = set()
+    for seq in (prev_evicted, new_evicted):
+        if not isinstance(seq, list):
+            continue
+        for item in seq:
+            if isinstance(item, str) and item not in seen:
+                merged.append(item)
+                seen.add(item)
+    return merged[-MAX_EVICTED:]
+
+
+def _merge_ring_floor(prev_floor, new_floor):
+    candidates = [v for v in (prev_floor, new_floor) if isinstance(v, str) and v]
+    return max(candidates) if candidates else None
+
+
+def _format_error_summary(fname, exc):
+    msg = f"{fname}: {type(exc).__name__}: {exc}"
+    return msg[:240]
+
+
 _last_sync_status = None
 
 
@@ -453,17 +550,18 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None):
 
     def _mark_unconfigured(prev):
         prev = prev if isinstance(prev, dict) else {}
-        evicted = (
-            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
-        )
-        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        evicted = _merge_evicted(prev.get("evicted"), [])
+        ring_floor = _merge_ring_floor(prev.get("ring_floor"), None)
+        state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "auth_unconfigured",
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
+        if ring_floor is not None:
+            state["ring_floor"] = ring_floor
+        return state
 
     try:
         atomic_update_json(target_state, _mark_unconfigured, default=dict)
@@ -480,17 +578,18 @@ def _update_state_channel_down(state_path=None, out_dir=None):
 
     def _mark_down(prev):
         prev = prev if isinstance(prev, dict) else {}
-        evicted = (
-            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
-        )
-        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        evicted = _merge_evicted(prev.get("evicted"), [])
+        ring_floor = _merge_ring_floor(prev.get("ring_floor"), None)
+        state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "channel_down",
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
+        if ring_floor is not None:
+            state["ring_floor"] = ring_floor
+        return state
 
     try:
         atomic_update_json(target_state, _mark_down, default=dict)
@@ -498,25 +597,85 @@ def _update_state_channel_down(state_path=None, out_dir=None):
         LOGGER.warning("Failed to write channel_down state to %s: %s", target_state, exc)
 
 
-def _update_state_ok(pulled, evicted, state_path=None, out_dir=None):
+def _update_state_sync_result(
+    status,
+    pulled,
+    evicted,
+    ring_floor=None,
+    failed=0,
+    last_error=None,
+    state_path=None,
+    out_dir=None,
+):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
-    bounded_evicted = evicted[-MAX_EVICTED:]
 
-    def _mark_ok(_prev):
-        return {
+    def _mark_result(prev):
+        prev = prev if isinstance(prev, dict) else {}
+        merged_evicted = _merge_evicted(prev.get("evicted"), evicted)
+        merged_floor = _merge_ring_floor(prev.get("ring_floor"), ring_floor)
+        state = {
             "ts": time.strftime("%FT%T%z"),
-            "status": "ok",
+            "status": status,
             "pulled": pulled,
             "files": len(_ring_files(out_dir=out_dir)),
-            "evicted": bounded_evicted,
+            "evicted": merged_evicted,
+            "failed": failed,
         }
+        if merged_floor is not None:
+            state["ring_floor"] = merged_floor
+        if last_error:
+            state["last_error"] = last_error
+        return state
 
     try:
-        atomic_update_json(target_state, _mark_ok, default=dict)
+        atomic_update_json(target_state, _mark_result, default=dict)
     except OSError as exc:
-        LOGGER.warning("Failed to write ok state to %s: %s", target_state, exc)
+        LOGGER.warning("Failed to write %s state to %s: %s", status, target_state, exc)
+
+
+def _update_state_ok(
+    pulled, evicted, ring_floor=None, state_path=None, out_dir=None
+):
+    _update_state_sync_result(
+        "ok",
+        pulled,
+        evicted,
+        ring_floor=ring_floor,
+        failed=0,
+        last_error=None,
+        state_path=state_path,
+        out_dir=out_dir,
+    )
+
+
+def _update_state_degraded(
+    pulled,
+    failed,
+    last_error,
+    evicted,
+    ring_floor=None,
+    state_path=None,
+    out_dir=None,
+):
+    _update_state_sync_result(
+        "degraded",
+        pulled,
+        evicted,
+        ring_floor=ring_floor,
+        failed=failed,
+        last_error=last_error,
+        state_path=state_path,
+        out_dir=out_dir,
+    )
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
@@ -546,68 +705,217 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         _last_sync_status = "channel_down"
         return "channel_down"
 
-    evicted = _load_evicted(state_path=target_state)
+    evicted, ring_floor = _load_state_tracking(state_path=target_state)
     evicted_set = set(evicted)
     effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
     attempts = 0
+    failed = 0
+    last_error = None
+    consecutive_transport_failures = 0
+    newer_in_ring_bytes = 0
+    min_newer_mtime = None
 
-    for fname in files:
+    candidates = sorted(files, reverse=True)
+
+    for fname in candidates:
         if attempts >= MAX_FILES_PER_SYNC:
             break
         if not _is_safe_capture_name(fname):
             continue
         if fname in evicted_set:
             continue
+        if ring_floor is not None and fname <= ring_floor:
+            continue
         dst = _resolve_within_dir(target_out, fname)
         if dst is None:
             LOGGER.warning("Refusing destination outside OUT directory: %s", fname)
             continue
         if os.path.exists(dst):
+            try:
+                st = os.lstat(dst)
+                if stat.S_ISREG(st.st_mode):
+                    newer_in_ring_bytes += st.st_size
+                    if min_newer_mtime is None or st.st_mtime < min_newer_mtime:
+                        min_newer_mtime = st.st_mtime
+            except OSError:
+                pass
             continue
         if effective_max <= 0:
             continue
+        if newer_in_ring_bytes >= target_cap:
+            _record_evicted([fname], evicted, evicted_set)
+            ring_floor = _merge_ring_floor(ring_floor, fname)
+            break
         tmp_name = "%s.%d.part" % (fname, os.getpid())
         tmp = _resolve_within_dir(target_out, tmp_name)
         if tmp is None:
             LOGGER.warning("Refusing temp path outside OUT directory: %s", tmp_name)
             continue
+        backfill_budget = (
+            target_cap - newer_in_ring_bytes if newer_in_ring_bytes > 0 else None
+        )
         attempts += 1
         try:
-            written = _download_file(fname, tmp, tok, effective_max, base=base)
+            written = _download_file(
+                fname,
+                tmp,
+                tok,
+                effective_max,
+                base=base,
+                backfill_budget=backfill_budget,
+            )
             if not validate_capture_file(tmp, fname):
                 raise ValueError(f"Invalid capture header for {fname}")
+            if (
+                newer_in_ring_bytes > 0
+                and newer_in_ring_bytes + written > target_cap
+            ):
+                raise _RingBackfillFull(
+                    f"Capture {fname} ({written}B) does not fit alongside newer ring files"
+                )
             newly_evicted = []
             _kept, fits = enforce_cap(
                 target_out, target_cap, reserve=written, evicted_out=newly_evicted
             )
             _record_evicted(newly_evicted, evicted, evicted_set)
+            for ev_name in newly_evicted:
+                if ev_name < fname:
+                    ring_floor = _merge_ring_floor(ring_floor, ev_name)
             if not fits:
                 raise ValueError(f"Insufficient ring capacity for {fname}")
             if _resolve_within_dir(target_out, fname) is None:
                 raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
-            got += 1
-        except Exception:
             try:
-                os.unlink(tmp)
+                dst_st = os.lstat(dst)
+                dst_mtime = dst_st.st_mtime
+                if min_newer_mtime is not None and dst_mtime >= min_newer_mtime:
+                    backfill_mtime = min_newer_mtime - 0.001
+                    os.utime(dst, (backfill_mtime, backfill_mtime))
+                    dst_mtime = backfill_mtime
+                if min_newer_mtime is None or dst_mtime < min_newer_mtime:
+                    min_newer_mtime = dst_mtime
             except OSError:
                 pass
+            newer_in_ring_bytes += written
+            got += 1
+            consecutive_transport_failures = 0
+        except _RingBackfillFull:
+            _unlink_quiet(tmp)
+            _record_evicted([fname], evicted, evicted_set)
+            ring_floor = _merge_ring_floor(ring_floor, fname)
+            break
+        except PermissionError as exc:
+            _unlink_quiet(tmp)
+            failed += 1
+            last_error = _format_error_summary(fname, exc)
+            LOGGER.warning(
+                "Aborting sync cycle on server authentication failure for %s (%s): %s",
+                fname,
+                type(exc).__name__,
+                exc,
+            )
+            break
+        except urllib.error.HTTPError as exc:
+            _unlink_quiet(tmp)
+            failed += 1
+            last_error = _format_error_summary(fname, exc)
+            LOGGER.warning(
+                "Failed to pull %s (%s): %s", fname, type(exc).__name__, exc
+            )
+            if exc.code >= 500:
+                consecutive_transport_failures += 1
+                if consecutive_transport_failures >= MAX_CONSECUTIVE_FAILURES:
+                    LOGGER.warning(
+                        "Aborting sync cycle after %d consecutive transport failures (last=%s: %s)",
+                        consecutive_transport_failures,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    break
+            else:
+                consecutive_transport_failures = 0
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ) as exc:
+            _unlink_quiet(tmp)
+            failed += 1
+            last_error = _format_error_summary(fname, exc)
+            consecutive_transport_failures += 1
+            LOGGER.warning(
+                "Failed to pull %s (%s): %s", fname, type(exc).__name__, exc
+            )
+            if consecutive_transport_failures >= MAX_CONSECUTIVE_FAILURES:
+                LOGGER.warning(
+                    "Aborting sync cycle after %d consecutive transport failures (last=%s: %s)",
+                    consecutive_transport_failures,
+                    type(exc).__name__,
+                    exc,
+                )
+                break
+        except ValueError as exc:
+            _unlink_quiet(tmp)
+            failed += 1
+            last_error = _format_error_summary(fname, exc)
+            consecutive_transport_failures = 0
+            LOGGER.warning(
+                "Failed to pull %s (%s): %s", fname, type(exc).__name__, exc
+            )
+        except Exception as exc:
+            _unlink_quiet(tmp)
+            failed += 1
+            last_error = _format_error_summary(fname, exc)
+            LOGGER.warning(
+                "Failed to pull %s (%s): %s", fname, type(exc).__name__, exc
+            )
 
     newly_evicted = []
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
     _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(got, evicted, state_path=target_state, out_dir=target_out)
-    _last_sync_status = "ok"
+    if failed > 0:
+        _update_state_degraded(
+            got,
+            failed,
+            last_error,
+            evicted,
+            ring_floor=ring_floor,
+            state_path=target_state,
+            out_dir=target_out,
+        )
+        _last_sync_status = "degraded"
+    else:
+        _update_state_ok(
+            got,
+            evicted,
+            ring_floor=ring_floor,
+            state_path=target_state,
+            out_dir=target_out,
+        )
+        _last_sync_status = "ok"
     return got
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    while True:
-        sync()
-        time.sleep(45)
+def main(lock_path=None, poll_interval=45):
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        LOGGER.error("usb_pull: failed to open lockfile: %s", exc)
+        return 1
+    if lock_fd is None:
+        return 0
+
+    try:
+        os.makedirs(OUT, exist_ok=True)
+        while True:
+            sync()
+            time.sleep(poll_interval)
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
