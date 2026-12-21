@@ -626,6 +626,14 @@ class MotionDetector:
         self._ambient_ewmas.clear()
         self._last_ambient_result = None
 
+    def _prior_baseline_std(self, prior_vals: Sequence[float]) -> float:
+        """Compute sample standard deviation from prior window samples, floored by min_std_dbm."""
+        if len(prior_vals) < 2:
+            return self.cfg.min_std_dbm
+        mean = sum(prior_vals) / len(prior_vals)
+        var = sum((x - mean) ** 2 for x in prior_vals) / (len(prior_vals) - 1)
+        return max(math.sqrt(var), self.cfg.min_std_dbm)
+
     def _update_unassociated_scan(
         self,
         mono_ts: float,
@@ -715,20 +723,7 @@ class MotionDetector:
         limit_k = min(max(MIN_AMBIENT_BSSIDS, int(self.cfg.ambient_top_k)), MAX_BSSID_VECTORS)
         top_k = valid_entries[:limit_k]
 
-        prev_ewmas: Dict[str, Optional[float]] = {}
-        for item in top_k:
-            bssid = item["bssid"]
-            rssi = item["rssi_dbm"]
-            win = self._ambient_windows.setdefault(bssid, collections.deque())
-            win.append((mono_ts, rssi))
-            prev_ewmas[bssid] = self._ambient_ewmas.get(bssid)
-            if bssid not in self._ambient_ewmas:
-                self._ambient_ewmas[bssid] = rssi
-            else:
-                a = self.cfg.ewma_alpha
-                self._ambient_ewmas[bssid] = a * rssi + (1.0 - a) * self._ambient_ewmas[bssid]
-
-        # Prune stale samples across all tracked ambient BSSIDs
+        # Prune stale samples across all tracked ambient BSSIDs before capturing prior baselines
         cutoff = mono_ts - self.cfg.window_s
         stale_keys: List[str] = []
         for bssid, win in self._ambient_windows.items():
@@ -739,6 +734,21 @@ class MotionDetector:
         for bssid in stale_keys:
             self._ambient_windows.pop(bssid, None)
             self._ambient_ewmas.pop(bssid, None)
+
+        prev_ewmas: Dict[str, Optional[float]] = {}
+        prior_vals_by_bssid: Dict[str, List[float]] = {}
+        for item in top_k:
+            bssid = item["bssid"]
+            rssi = item["rssi_dbm"]
+            win = self._ambient_windows.setdefault(bssid, collections.deque())
+            prior_vals_by_bssid.setdefault(bssid, [v for _, v in win])
+            win.append((mono_ts, rssi))
+            prev_ewmas[bssid] = self._ambient_ewmas.get(bssid)
+            if bssid not in self._ambient_ewmas:
+                self._ambient_ewmas[bssid] = rssi
+            else:
+                a = self.cfg.ewma_alpha
+                self._ambient_ewmas[bssid] = a * rssi + (1.0 - a) * self._ambient_ewmas[bssid]
 
         short_win_s = max(self.cfg.short_window_s, self.cfg.ambient_short_window_s)
         short_cutoff = mono_ts - short_win_s
@@ -777,9 +787,7 @@ class MotionDetector:
 
             s_mean = sum(short_vals) / len(short_vals)
             s_var = sum((x - s_mean) ** 2 for x in short_vals) / max(1, len(short_vals) - 1)
-            f_mean = sum(full_vals) / len(full_vals)
-            f_var = sum((x - f_mean) ** 2 for x in full_vals) / max(1, len(full_vals) - 1)
-            b_std = max(math.sqrt(f_var), self.cfg.min_std_dbm)
+            b_std = self._prior_baseline_std(prior_vals_by_bssid.get(bssid, ()))
             ref_ewma = prev_ewmas.get(bssid)
             if ref_ewma is None:
                 ref_ewma = cur_ewma
@@ -983,12 +991,14 @@ class MotionDetector:
         self._last_roam_guard_active = roam_guard_active
 
         self._link_status = "LIVE"
-        self._window.append((mono_ts, rssi))
 
-        # Prune samples older than the sliding window
+        # Prune samples older than the sliding window before capturing prior baseline
         cutoff = mono_ts - self.cfg.window_s
         while self._window and self._window[0][0] < cutoff:
             self._window.popleft()
+
+        prior_vals = [v for _, v in self._window]
+        self._window.append((mono_ts, rssi))
 
         prev_ewma = self._ewma
         if self._ewma is None:
@@ -1072,10 +1082,8 @@ class MotionDetector:
         short_var = sum((x - short_mean) ** 2 for x in short_vals) / denom_n
         short_std = math.sqrt(short_var)
 
-        # Full-window dispersion for z-score denominator (floored by quantization std)
-        full_mean = sum(full_vals) / len(full_vals)
-        full_var = sum((x - full_mean) ** 2 for x in full_vals) / max(1, len(full_vals) - 1)
-        baseline_std = max(math.sqrt(full_var), self.cfg.min_std_dbm)
+        # Prior-window dispersion for z-score denominator (floored by quantization std)
+        baseline_std = self._prior_baseline_std(prior_vals)
         ref_ewma = prev_ewma if prev_ewma is not None else self._ewma
         z_score = (rssi - ref_ewma) / baseline_std
 

@@ -355,10 +355,19 @@ def parse_ies(ie_hex):
         if tag == 61 and len(val) >= 2:  # HT Operation (0x3d)
             # Byte 1 bit 2 (0x04): STA Channel Width (0 = 20 MHz, 1 = any/40 MHz)
             ht_width = "40 MHz" if (val[1] & 0x04) else "20 MHz"
-        elif tag == 192 and len(val) >= 1:  # VHT Operation (0xc0)
+        elif tag == 192 and len(val) >= 3:  # VHT Operation (0xc0)
             cw = val[0]
+            ccfs0 = val[1]
+            ccfs1 = val[2]
             if cw == 1:
-                vht_width = "80 MHz"
+                if ccfs1 == 0:
+                    vht_width = "80 MHz"
+                elif abs(ccfs1 - ccfs0) == 8:
+                    vht_width = "160 MHz"
+                elif abs(ccfs1 - ccfs0) > 16:
+                    vht_width = "80+80 MHz"
+                else:
+                    vht_width = "80 MHz"
             elif cw == 2:
                 vht_width = "160 MHz"
             elif cw == 3:
