@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -44,7 +45,11 @@ from deck.lab.power_profile.battery_guard import (
     evaluate_hysteresis,
     format_guard_state,
 )
-from deck.lab.power_profile.io_utils import SingleInstanceLock, check_sysfs_available
+from deck.lab.power_profile.io_utils import (
+    SingleInstanceLock,
+    check_sysfs_available,
+    safe_write_text,
+)
 from deck.lab.power_profile.probe import (
     read_battery_telemetry,
     read_thermal_zones,
@@ -683,7 +688,10 @@ class TestBatteryGuard(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
-                    if ctrl_file.read_text(encoding="utf-8").strip() == "0":
+                    if (
+                        ctrl_file.read_text(encoding="utf-8").strip() == "0"
+                        and os.path.exists(state_path)
+                    ):
                         break
                     time.sleep(0.05)
                 self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "0")
@@ -737,6 +745,279 @@ class TestBatteryGuard(unittest.TestCase):
                 res2 = guard2.run(once=True)
                 self.assertEqual(res2["status"], STATUS_STANDBY)
                 self.assertEqual(res2["reason"], STANDBY_LOCK_CONTENTION)
+
+    def test_sigterm_restores_pmic_exactly_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            writes = []
+
+            guard: BatteryGuard
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                res = safe_write_text(path, value)
+                if len(writes) == 1:
+                    guard._on_signal(signal.SIGTERM, None)
+                return res
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "signal_SIGTERM")
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": True,
+                    "error": None,
+                    "path": str(ctrl_file),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_unreadable_telemetry_restores_pmic_once_and_preserves_standby(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                res = safe_write_text(path, value)
+                if len(writes) == 1 and cap_file.exists():
+                    os.unlink(cap_file)
+                return res
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            self.assertEqual(res["cycles"], 1)
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_write_error_restores_pmic_only_after_prior_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: cycle 0 mutates PMIC, cycle 1 write fails -> restore once & keep standby
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_after",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard_after.state")
+            lock_path = os.path.join(tmp, "guard_after.lock")
+            writes = []
+
+            def flaky_write(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    os.chmod(cap_file, 0o644)
+                    cap_file.write_text("35\n", encoding="utf-8")
+                    os.chmod(cap_file, 0o444)
+                    return res
+                if len(writes) == 2:
+                    return False, "OSError: simulated write failure"
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard_after.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=flaky_write,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["cycles"], 1)
+            self.assertEqual(
+                writes,
+                [(str(ctrl_file), "0"), (str(ctrl_file), "1"), (str(ctrl_file), "1")],
+            )
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
+            # Case 2: cycle 0 write fails before any mutation -> skip restoration
+            sys_root_before = _build_synthetic_sysfs(
+                Path(tmp) / "sys_before",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file_before = (
+                sys_root_before / "class/power_supply/battery/charging_enabled"
+            )
+            state_path_before = os.path.join(tmp, "guard_before.state")
+            lock_path_before = os.path.join(tmp, "guard_before.lock")
+            writes_before = []
+
+            def failing_write(path: str, value: str):
+                writes_before.append((path, value))
+                return False, "PermissionError: denied"
+
+            guard_before = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root_before),
+                lock_path=lock_path_before,
+                guard_state_path=state_path_before,
+                log_path=os.path.join(tmp, "guard_before.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=failing_write,
+                install_signals=False,
+            )
+            res_before = guard_before.run()
+            self.assertEqual(res_before["status"], STATUS_STANDBY)
+            self.assertEqual(res_before["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res_before["cycles"], 0)
+            self.assertEqual(writes_before, [(str(ctrl_file_before), "0")])
+            self.assertEqual(
+                Path(state_path_before).read_text(encoding="utf-8").split()[0],
+                "standby",
+            )
+            with SingleInstanceLock(lock_path_before):
+                pass
+
+    def test_unexpected_exception_restores_pmic_once_and_releases_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: exception after mutation restores PMIC once and releases lock
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_exc",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard_exc.state")
+            lock_path = os.path.join(tmp, "guard_exc.lock")
+            writes = []
+
+            def recording_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=os.path.join(tmp, "guard_exc.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=recording_write,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=[
+                    {"capacity_pct": 85, "mW": 1500.0},
+                    RuntimeError("boom"),
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    guard.run()
+
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(ctrl_file.read_text(encoding="utf-8").strip(), "1")
+            with SingleInstanceLock(lock_path):
+                pass
+
+            # Case 2: exception during finally restore still unregisters signals and releases lock
+            sys_root2 = _build_synthetic_sysfs(
+                Path(tmp) / "sys_exc2",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file2 = sys_root2 / "class/power_supply/battery/charging_enabled"
+            lock_path2 = os.path.join(tmp, "guard_exc2.lock")
+            writes2 = []
+
+            def write_raises_on_restore(path: str, value: str):
+                writes2.append((path, value))
+                if len(writes2) == 2:
+                    raise RuntimeError("restore failed")
+                return safe_write_text(path, value)
+
+            guard2 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root2),
+                lock_path=lock_path2,
+                guard_state_path=os.path.join(tmp, "guard_exc2.state"),
+                log_path=os.path.join(tmp, "guard_exc2.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=write_raises_on_restore,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=[
+                    {"capacity_pct": 85, "mW": 1500.0},
+                    RuntimeError("boom"),
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    guard2.run()
+
+            self.assertEqual(writes2, [(str(ctrl_file2), "0"), (str(ctrl_file2), "1")])
+            with SingleInstanceLock(lock_path2):
+                pass
 
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
