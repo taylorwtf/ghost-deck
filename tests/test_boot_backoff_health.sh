@@ -527,6 +527,7 @@ setup_stage2_case() {
     "$DECK_DIR/usb_pull.py" \
     "$DECK_DIR/lte_decode.py" \
     "$DECK_DIR/deck_supervisor.py" \
+    "$DECK_DIR/rndis_keep.py" \
     "$DECK_DIR/launch_keep.sh"; do
     printf '#!/bin/sh\n' > "$_s2_script"
     chmod 700 "$_s2_script"
