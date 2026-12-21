@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
+import json, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -25,8 +25,15 @@ SQLITE_BUSY_TIMEOUT_MS = 15000
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
+MIN_SYNCED_EPOCH_S = 1_577_836_800.0  # 2020-01-01T00:00:00Z; skip pruning when RTC is unsynced
+BSSID_RETENTION_S = 30 * 86400  # aligned with rf_collector.py wifi retention
+CELL_RETENTION_S = 7 * 86400    # aligned with rf_collector.py cells retention
+PRUNE_INTERVAL_S = 3600
+WATCH_STATE_FLUSH_S = 300       # well below 1800s WATCHLIST_SEEN offline gap
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
+_persisted_watch_last = {}
+_last_prune_mono = None
 
 
 def _is_named_ssid(ssid):
@@ -44,14 +51,25 @@ _ha_cooldown_until = 0.0
 _HA_STOP = object()
 
 ALERT_T = {}
+
+
+def _prune_alert_t(target, now_mono):
+    expired = [k for k, exp in target.items() if exp <= now_mono]
+    for k in expired:
+        del target[k]
+    return bool(expired)
+
+
 def fresh(rule, key, cool=900, alert_t=None):
     import hashlib
     target = ALERT_T if alert_t is None else alert_t
+    t = time.monotonic()
+    _prune_alert_t(target, t)
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
-    t = time.time()
-    if t - target.get(k, 0) < cool:
+    prev = target.get(k)
+    if prev is not None and t < prev:
         return False
-    target[k] = t
+    target[k] = t + cool
     return True
 
 
@@ -208,6 +226,17 @@ def normalize_base(base):
     return base, dirty
 
 
+def _sync_persisted_watch_last(base):
+    _persisted_watch_last.clear()
+    wl = base.get("watch_state") if isinstance(base, dict) else None
+    if isinstance(wl, dict):
+        for k, v in wl.items():
+            if isinstance(v, dict):
+                last_val = v.get("last")
+                if isinstance(last_val, (int, float)) and not isinstance(last_val, bool):
+                    _persisted_watch_last[k] = last_val
+
+
 def load_base(path=None):
     target = BASE if path is None else path
     base = {"bssids": {}, "ssid_bss": {}}
@@ -219,6 +248,7 @@ def load_base(path=None):
     except Exception:
         pass
     base, dirty = normalize_base(base)
+    _sync_persisted_watch_last(base)
     return base, (dirty if loaded else False)
 
 
@@ -261,21 +291,154 @@ def _open_db(path=None):
     return conn
 
 
+class _BaseStage:
+    """Lightweight per-section copy-on-write staging for baseline state."""
+
+    def __init__(self, orig):
+        self._orig = orig
+        self._top = None
+        self._copied_sections = set()
+        self._copied_ssid_maps = set()
+
+    def _cur(self):
+        return self._top if self._top is not None else self._orig
+
+    def _ensure_top(self):
+        if self._top is None:
+            self._top = dict(self._orig)
+        return self._top
+
+    def get(self, key, default=None):
+        return self._cur().get(key, default)
+
+    def has_key(self, key):
+        return key in self._cur()
+
+    def get_section(self, name):
+        val = self._cur().get(name)
+        return val if isinstance(val, dict) else {}
+
+    def set_key(self, key, value):
+        self._ensure_top()[key] = value
+
+    def mut_section(self, name):
+        top = self._ensure_top()
+        if name not in self._copied_sections:
+            existing = top.get(name)
+            top[name] = dict(existing) if isinstance(existing, dict) else {}
+            self._copied_sections.add(name)
+        return top[name]
+
+    def mut_ssid_map(self, ssid):
+        ssid_bss = self.mut_section("ssid_bss")
+        if ssid not in self._copied_ssid_maps:
+            existing = ssid_bss.get(ssid)
+            ssid_bss[ssid] = dict(existing) if isinstance(existing, dict) else {}
+            self._copied_ssid_maps.add(ssid)
+        return ssid_bss[ssid]
+
+    def finalize(self):
+        return self._top if self._top is not None else self._orig
+
+
+def _prune_baseline(stage, wifi_last, active_cell_keys, ts):
+    """Evict stale baseline entries aligned with rf_collector retention windows."""
+    pruned = False
+
+    bssids_ro = stage.get_section("bssids")
+    evicted_bssids = set()
+    for bssid, info in bssids_ro.items():
+        if bssid in wifi_last:
+            continue
+        first_ts = info.get("first") if isinstance(info, dict) else None
+        if (
+            isinstance(first_ts, (int, float))
+            and not isinstance(first_ts, bool)
+            and (ts - first_ts) >= BSSID_RETENTION_S
+        ):
+            evicted_bssids.add(bssid)
+    if evicted_bssids:
+        bssids_mut = stage.mut_section("bssids")
+        for bssid in evicted_bssids:
+            del bssids_mut[bssid]
+        pruned = True
+
+    ssid_bss_ro = stage.get_section("ssid_bss")
+    empty_ssids = []
+    for ssid, bmap in ssid_bss_ro.items():
+        if not isinstance(bmap, dict):
+            continue
+        if evicted_bssids:
+            to_drop = [b for b in evicted_bssids if b in bmap]
+            if to_drop:
+                if len(to_drop) == len(bmap):
+                    empty_ssids.append(ssid)
+                else:
+                    smap_mut = stage.mut_ssid_map(ssid)
+                    for b in to_drop:
+                        del smap_mut[b]
+                    pruned = True
+                continue
+        if not bmap:
+            empty_ssids.append(ssid)
+    if empty_ssids:
+        ssid_bss_mut = stage.mut_section("ssid_bss")
+        for ssid in empty_ssids:
+            del ssid_bss_mut[ssid]
+        pruned = True
+
+    cur_day = int(ts // 86400)
+    ce_ro = stage.get_section("cipher_evt")
+    stale_ce = [
+        k for k, day_val in ce_ro.items()
+        if not isinstance(day_val, (int, float))
+        or isinstance(day_val, bool)
+        or day_val < cur_day
+    ]
+    if stale_ce:
+        ce_mut = stage.mut_section("cipher_evt")
+        for k in stale_ce:
+            del ce_mut[k]
+        pruned = True
+
+    cells_ro = stage.get_section("cells")
+    stale_cells = [
+        k for k, cell_ts in cells_ro.items()
+        if k not in active_cell_keys
+        and isinstance(cell_ts, (int, float))
+        and not isinstance(cell_ts, bool)
+        and (ts - cell_ts) >= CELL_RETENTION_S
+    ]
+    if stale_cells:
+        cells_mut = stage.mut_section("cells")
+        for k in stale_cells:
+            del cells_mut[k]
+        pruned = True
+
+    return pruned
+
+
 def run_cycle(base, alerts, dirty=False):
+    global _hb, _last_prune_mono
     reset_stat = None
     try:
         reset_stat = os.stat(WD_RESET)
     except FileNotFoundError:
         reset_stat = None
     if reset_stat is not None:
-        next_base = {"bssids": {}, "ssid_bss": {}}
-        next_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
+        stage = _BaseStage({"bssids": {}, "ssid_bss": {}})
+        base_alerts = []
+        new_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         next_dirty = True
     else:
-        next_base = copy.deepcopy(base)
-        next_alerts = copy.deepcopy(alerts)
+        stage = _BaseStage(base)
+        base_alerts = alerts
+        new_alerts = []
         next_dirty = bool(dirty)
-    next_alert_t = dict(ALERT_T)
+    now_mono = time.monotonic()
+    next_alert_t = {k: exp for k, exp in ALERT_T.items() if exp > now_mono}
+    seeded_watch_last = {}
+    ran_prune = False
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -294,52 +457,68 @@ def run_cycle(base, alerts, dirty=False):
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
         try:
             wk = set(r[0] for r in db.execute("SELECT key FROM watch") if r[0].startswith("w:"))
-            wl = next_base.get("watch_state")
-            if not isinstance(wl, dict):
-                wl = {}
+            wl_ro = stage.get_section("watch_state")
             for k in wk:
                 last_seen = wifi_last.get(k[2:])
                 if last_seen is None:
                     continue
-                prev = wl.get(k, {}).get("last", 0)
+                prev_entry = wl_ro.get(k)
+                prev = prev_entry.get("last", 0) if isinstance(prev_entry, dict) else 0
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
                           "key": "WATCH:" + k,
                           "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
                     if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
-                        next_alerts.append(_d)
+                        new_alerts.append(_d)
                         db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                    (ts, "watch", "WATCHLIST_SEEN", k))
+                        next_dirty = True
                 new_entry = {"last": last_seen}
-                if wl.get(k) != new_entry:
-                    wl[k] = new_entry
-                    next_base["watch_state"] = wl
-                    next_dirty = True
-            for k in list(wl):
-                if k not in wk:
-                    del wl[k]
-                    next_dirty = True
+                if prev_entry != new_entry:
+                    stage.mut_section("watch_state")[k] = new_entry
+                    if k not in wl_ro:
+                        next_dirty = True
+                    else:
+                        persisted_last = _persisted_watch_last.get(k)
+                        if persisted_last is None:
+                            ref_last = prev
+                            if isinstance(prev, (int, float)) and not isinstance(prev, bool):
+                                seeded_watch_last[k] = prev
+                        elif prev:
+                            ref_last = min(persisted_last, prev)
+                        else:
+                            ref_last = persisted_last
+                        if (last_seen - ref_last) >= WATCH_STATE_FLUSH_S:
+                            next_dirty = True
+            stale_wk = [k for k in wl_ro if k not in wk]
+            if stale_wk:
+                wl_mut = stage.mut_section("watch_state")
+                for k in stale_wk:
+                    del wl_mut[k]
+                next_dirty = True
         except sqlite3.OperationalError:
             raise
         except Exception:
             pass
 
+        n_nb = sum(1 for a in base_alerts if a.get("rule") == "NEW_BSSID") + sum(
+            1 for a in new_alerts if a.get("rule") == "NEW_BSSID"
+        )
         for bssid, ssid, mhz, rssi, cipher, last in rows:
-            if bssid not in next_base["bssids"]:
-                next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
+            if bssid not in stage.get_section("bssids"):
+                stage.mut_section("bssids")[bssid] = {"ssid": ssid, "first": last}
                 next_dirty = True
                 # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in next_alerts if a.get("rule") == "NEW_BSSID")
                 if n_nb < 10:
-                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                        "data": f"{ssid} {bssid} ch{mhz}"})
+                    new_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
+                                       "data": f"{ssid} {bssid} ch{mhz}"})
+                    n_nb += 1
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "wifi", "NEW_BSSID", bssid))
             if _is_named_ssid(ssid):
-                ssid_map = next_base["ssid_bss"].get(ssid)
+                ssid_map = stage.get_section("ssid_bss").get(ssid)
                 if not isinstance(ssid_map, dict):
-                    ssid_map = {}
-                    next_base["ssid_bss"][ssid] = ssid_map
+                    ssid_map = stage.mut_ssid_map(ssid)
                     next_dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
                     for b2, m2 in ssid_map.items():
@@ -350,25 +529,28 @@ def run_cycle(base, alerts, dirty=False):
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in next_alerts):
+                        if not any(a.get("key") == key for a in base_alerts) and not any(
+                            a.get("key") == key for a in new_alerts
+                        ):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
-                                next_alerts.append(_d)
+                                new_alerts.append(_d)
                                 db.execute("INSERT INTO events VALUES(?,?,?,?)",
                                            (ts, "watchdog", "EVIL_TWIN", _d["data"]))
                 if ssid_map.get(bssid) != mhz:
-                    ssid_map[bssid] = mhz
+                    stage.mut_ssid_map(ssid)[bssid] = mhz
                     next_dirty = True
             if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
-                _ce = next_base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                _ce = stage.get_section("cipher_evt")
+                if _ce.get(bssid + "|" + cipher) != _day:
+                    stage.mut_section("cipher_evt")[bssid + "|" + cipher] = _day
                     next_dirty = True
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
         cells = st.get("cells") or []
+        active_cell_keys = set()
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -376,15 +558,25 @@ def run_cycle(base, alerts, dirty=False):
                     continue
                 tac = c.get("tac")
                 key_id = "%s:%s" % (pci, tac if tac is not None else "?")
-                if key_id not in next_base.get("cells", {}):
-                    next_base.setdefault("cells", {})[key_id] = c.get("t", ts)
+                active_cell_keys.add(key_id)
+                if key_id not in stage.get_section("cells"):
+                    stage.mut_section("cells")[key_id] = c.get("t", ts)
                     next_dirty = True
-                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
-                                        "key": "CELL:" + key_id,
-                                        "data": "PCI %s TAC %s EARFCN %s" % (
-                                            pci, tac or "unknown", c.get("earfcn"))})
+                    new_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
+                                       "key": "CELL:" + key_id,
+                                       "data": "PCI %s TAC %s EARFCN %s" % (
+                                           pci, tac or "unknown", c.get("earfcn"))})
                     db.execute("insert into events values(?,?,?,?)",
                                (ts, "watchdog", "NEW_CELL", key_id))
+        if (
+            reset_stat is None
+            and rows
+            and ts >= MIN_SYNCED_EPOCH_S
+            and (_last_prune_mono is None or (now_mono - _last_prune_mono) >= PRUNE_INTERVAL_S)
+        ):
+            ran_prune = True
+            if _prune_baseline(stage, wifi_last, active_cell_keys, ts):
+                next_dirty = True
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -394,15 +586,15 @@ def run_cycle(base, alerts, dirty=False):
             pass
         fp = mob.get("last") if isinstance(mob, dict) else None
         if isinstance(fp, dict) and fp:
-            prev = next_base.get("mib")
+            prev = stage.get("mib")
             if prev is None:
-                next_base["mib"] = fp
+                stage.set_key("mib", fp)
                 next_dirty = True
-                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                    "key": "MIB",
-                                    "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                        fp.get("dl_bw"), fp.get("phich"),
-                                        fp.get("part_earfcn"))})
+                new_alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                   "key": "MIB",
+                                   "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                       fp.get("dl_bw"), fp.get("phich"),
+                                       fp.get("part_earfcn"))})
             elif prev != fp:
                 prev_d = prev if isinstance(prev, dict) else {}
                 _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
@@ -412,33 +604,48 @@ def run_cycle(base, alerts, dirty=False):
                           prev_d.get("phich"), fp.get("phich"),
                           prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
                 if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
-                    next_alerts.append(_d)
+                    new_alerts.append(_d)
                 db.execute("insert into events values(?,?,?,?)",
                            (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                next_base["mib"] = fp
+                stage.set_key("mib", fp)
                 next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window
         try:
             with open(PAGING_OBS) as f:
                 pob = json.load(f)
-            if pob.get("recs", 0) > 0 and next_base.get("paging_recs") and \
-                    pob["recs"] > 5 * next_base.get("paging_recs", 0):
-                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                                    "key": "PAGING",
-                                    "data": "paging records %s vs baseline %s" % (
-                                        pob["recs"], next_base.get("paging_recs"))})
-            new_paging_recs = pob.get("recs", next_base.get("paging_recs", 0))
-            if "paging_recs" not in next_base or next_base.get("paging_recs") != new_paging_recs:
-                next_base["paging_recs"] = new_paging_recs
+            cur_paging = stage.get("paging_recs", 0)
+            if pob.get("recs", 0) > 0 and cur_paging and pob["recs"] > 5 * cur_paging:
+                new_alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
+                                   "key": "PAGING",
+                                   "data": "paging records %s vs baseline %s" % (
+                                       pob["recs"], cur_paging)})
+            new_paging_recs = pob.get("recs", cur_paging)
+            if not stage.has_key("paging_recs") or stage.get("paging_recs") != new_paging_recs:
+                stage.set_key("paging_recs", new_paging_recs)
                 next_dirty = True
         except Exception:
             pass
         db.commit()
     finally:
         db.close()
+    next_base = stage.finalize()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
     pending_pushes = []
-    for a in next_alerts:
+    staged_base_alerts = None
+    for idx, a in enumerate(base_alerts):
+        if "_pushed" not in a:
+            if staged_base_alerts is None:
+                staged_base_alerts = list(base_alerts)
+            stamped = dict(a)
+            stamped["_pushed"] = ts
+            staged_base_alerts[idx] = stamped
+            pending_pushes.append((
+                "sensor.rfdeck_alert",
+                stamped.get("rule"),
+                {"sev": stamped.get("sev"), "data": stamped.get("data"),
+                 "key": stamped.get("key", ""), "ts": stamped.get("ts")},
+            ))
+    for a in new_alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
             pending_pushes.append((
@@ -447,23 +654,30 @@ def run_cycle(base, alerts, dirty=False):
                 {"sev": a.get("sev"), "data": a.get("data"),
                  "key": a.get("key", ""), "ts": a.get("ts")},
             ))
-    global _hb
     next_hb = _hb + 1
     if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
-    next_alerts = next_alerts[-200:]
+    if staged_base_alerts is None and not new_alerts and len(base_alerts) <= 200:
+        next_alerts = base_alerts
+    else:
+        src_base = base_alerts if staged_base_alerts is None else staged_base_alerts
+        next_alerts = (src_base + new_alerts)[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
                    ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
                     "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
+                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base.get("bssids", {}))}, f)
     os.replace(tmp, OUT)
     if next_dirty:
         tmp = BASE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(next_base, f)
         os.replace(tmp, BASE)
+        _sync_persisted_watch_last(next_base)
+    elif seeded_watch_last:
+        for k, v in seeded_watch_last.items():
+            _persisted_watch_last.setdefault(k, v)
     if reset_stat is not None:
         try:
             cur_stat = os.stat(WD_RESET)
@@ -471,6 +685,8 @@ def run_cycle(base, alerts, dirty=False):
                 os.unlink(WD_RESET)
         except FileNotFoundError:
             pass
+    if ran_prune:
+        _last_prune_mono = now_mono
     ALERT_T.clear()
     ALERT_T.update(next_alert_t)
     _hb = next_hb

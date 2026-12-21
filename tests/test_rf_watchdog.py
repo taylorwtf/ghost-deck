@@ -60,8 +60,10 @@ class TestRfWatchdog(unittest.TestCase):
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
             "ha_push": rf_watchdog.ha_push,
             "_hb": rf_watchdog._hb,
+            "_last_prune_mono": rf_watchdog._last_prune_mono,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+        self._orig_persisted_watch_last = dict(rf_watchdog._persisted_watch_last)
 
         rf_watchdog.DB = self.db_path
         rf_watchdog.STATE = self.state_path
@@ -73,13 +75,17 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
+        rf_watchdog._last_prune_mono = None
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog._persisted_watch_last.clear()
 
     def tearDown(self):
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
         rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        rf_watchdog._persisted_watch_last.clear()
+        rf_watchdog._persisted_watch_last.update(self._orig_persisted_watch_last)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _insert_wifi(self, rows):
@@ -378,7 +384,9 @@ class TestRfWatchdog(unittest.TestCase):
             },
         }
 
-        with mock.patch("rf_watchdog.time.time", return_value=t0):
+        m0 = 100.0
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m0):
             base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
 
         self.assertTrue(wrote)
@@ -409,7 +417,9 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t1 - 5) - 2760}  # 46m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t1):
+        m1 = m0 + 60.0
+        with mock.patch("rf_watchdog.time.time", return_value=t1), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m1):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -425,7 +435,9 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base["watch_state"][watched_key] = {"last": (t2 - 5) - 2820}  # 47m offline
 
-        with mock.patch("rf_watchdog.time.time", return_value=t2):
+        m2 = m0 + 901.0
+        with mock.patch("rf_watchdog.time.time", return_value=t2), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=m2):
             base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
 
         self.assertTrue(wrote)
@@ -1148,6 +1160,295 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("No space left on device", stderr_buf.getvalue())
         self.assertIn("temporary write failure", stderr_buf.getvalue())
 
+    def test_baseline_eviction_for_bssids_ssid_bss_cipher_evt_and_cells(self):
+        t0 = 1_750_000_000.0
+        cur_day = int(t0 // 86400)
+        old_bssid_ts = t0 - rf_watchdog.BSSID_RETENTION_S - 60.0
+        recent_bssid_ts = t0 - (rf_watchdog.BSSID_RETENTION_S / 2.0)
+        old_cell_ts = t0 - rf_watchdog.CELL_RETENTION_S - 60.0
+        recent_cell_ts = t0 - (rf_watchdog.CELL_RETENTION_S / 2.0)
+
+        # Active Wi-Fi rows: keep_long (first >30d ago, still in wifi_last) and fresh_ap.
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "SharedNet", 1, 2412, -50, "WPA2", "V", old_bssid_ts, t0 - 10),
+            ("aa:00:00:00:00:02", "FreshNet", 6, 2437, -55, "OPEN", "V", t0 - 100, t0 - 5),
+        ])
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"pci": 10, "tac": 20, "earfcn": 1950, "t": old_cell_ts}]}, f)
+
+        base = {
+            "bssids": {
+                "aa:00:00:00:00:01": {"ssid": "SharedNet", "first": old_bssid_ts},
+                "aa:00:00:00:00:02": {"ssid": "FreshNet", "first": t0 - 100},
+                "bb:00:00:00:00:01": {"ssid": "SharedNet", "first": old_bssid_ts},  # absent & expired -> evict
+                "bb:00:00:00:00:02": {"ssid": "GoneNet", "first": old_bssid_ts},    # absent & expired -> evict + drop SSID
+                "cc:00:00:00:00:01": {"ssid": "RecentGone", "first": recent_bssid_ts},  # absent but <30d -> keep
+            },
+            "ssid_bss": {
+                "SharedNet": {
+                    "aa:00:00:00:00:01": 2412,
+                    "bb:00:00:00:00:01": 2462,
+                },
+                "GoneNet": {"bb:00:00:00:00:02": 5180},
+                "RecentGone": {"cc:00:00:00:00:01": 2437},
+                "FreshNet": {"aa:00:00:00:00:02": 2437},
+                "EmptyStaleNet": {},
+            },
+            "cipher_evt": {
+                "aa:00:00:00:00:02|OPEN": cur_day,
+                "bb:00:00:00:00:01|OPEN": cur_day - 1,
+                "bb:00:00:00:00:02|WPA-PSK": cur_day - 5,
+            },
+            "cells": {
+                "10:20": old_cell_ts,       # currently active -> keep
+                "30:40": old_cell_ts,       # inactive & >7d -> evict
+                "50:60": recent_cell_ts,    # inactive & <7d -> keep
+            },
+        }
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=500.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertIn("aa:00:00:00:00:01", base["bssids"])
+        self.assertIn("aa:00:00:00:00:02", base["bssids"])
+        self.assertIn("cc:00:00:00:00:01", base["bssids"])
+        self.assertNotIn("bb:00:00:00:00:01", base["bssids"])
+        self.assertNotIn("bb:00:00:00:00:02", base["bssids"])
+
+        self.assertEqual(base["ssid_bss"]["SharedNet"], {"aa:00:00:00:00:01": 2412})
+        self.assertNotIn("GoneNet", base["ssid_bss"])
+        self.assertNotIn("EmptyStaleNet", base["ssid_bss"])
+        self.assertEqual(base["ssid_bss"]["RecentGone"], {"cc:00:00:00:00:01": 2437})
+
+        self.assertEqual(base["cipher_evt"], {"aa:00:00:00:00:02|OPEN": cur_day})
+        self.assertIn("10:20", base["cells"])
+        self.assertIn("50:60", base["cells"])
+        self.assertNotIn("30:40", base["cells"])
+
+        # Subsequent cycle within PRUNE_INTERVAL_S should not prune again.
+        base["cipher_evt"]["stale|OPEN"] = cur_day - 2
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=510.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertIn("stale|OPEN", base["cipher_evt"])
+
+        # After PRUNE_INTERVAL_S elapses, periodic pruning runs again.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + rf_watchdog.PRUNE_INTERVAL_S), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=500.0 + rf_watchdog.PRUNE_INTERVAL_S):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertNotIn("stale|OPEN", base["cipher_evt"])
+
+    def test_pruning_skipped_when_wifi_empty_or_clock_unsynced(self):
+        t_synced = 1_750_000_000.0
+        old_ts = t_synced - rf_watchdog.BSSID_RETENTION_S - 120.0
+        base = {
+            "bssids": {"bb:00:00:00:00:99": {"ssid": "OldNet", "first": old_ts}},
+            "ssid_bss": {"OldNet": {"bb:00:00:00:00:99": 2412}},
+            "cipher_evt": {"bb:00:00:00:00:99|OPEN": int(t_synced // 86400) - 2},
+            "cells": {"99:99": old_ts},
+        }
+
+        # 1) Empty wifi table with synced clock -> skip pruning.
+        with mock.patch("rf_watchdog.time.time", return_value=t_synced), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=100.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertIn("bb:00:00:00:00:99", base["bssids"])
+        self.assertIn("OldNet", base["ssid_bss"])
+        self.assertIn("99:99", base["cells"])
+
+        # 2) Non-empty wifi table with unsynced RTC (epoch 1970) -> skip pruning.
+        t_unsynced = 500_000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "LiveNet", 1, 2412, -50, "WPA2", "V", t_unsynced, t_unsynced),
+        ])
+        base["bssids"]["aa:00:00:00:00:01"] = {"ssid": "LiveNet", "first": t_unsynced}
+        base["ssid_bss"]["LiveNet"] = {"aa:00:00:00:00:01": 2412}
+        with mock.patch("rf_watchdog.time.time", return_value=t_unsynced), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=200.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertIn("bb:00:00:00:00:99", base["bssids"])
+        self.assertIn("OldNet", base["ssid_bss"])
+
+    def test_watch_state_flushes_are_throttled_during_steady_visibility(self):
+        t0 = 1_750_000_000.0
+        watched_bssid = "de:ad:be:ef:11:22"
+        watched_key = "w:" + watched_bssid
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", (watched_key, t0 - 1000))
+        conn.commit()
+        conn.close()
+
+        self._insert_wifi([
+            (watched_bssid, "SteadyNet", 1, 2412, -50, "WPA2", "V", t0 - 1000, t0),
+        ])
+        base = {
+            "bssids": {watched_bssid: {"ssid": "SteadyNet", "first": t0 - 1000}},
+            "ssid_bss": {"SteadyNet": {watched_bssid: 2412}},
+            "watch_state": {watched_key: {"last": t0}},
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(base, f)
+        base, _ = rf_watchdog.load_base(self.base_path)
+
+        replaces = []
+        orig_replace = os.replace
+
+        def tracked_replace(src, dst):
+            replaces.append(dst)
+            return orig_replace(src, dst)
+
+        alerts = []
+        with mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            # 5 steady cycles advancing wifi.last by 10s each -> 0 watchdog.json writes, exact in-memory tracking.
+            for step in range(1, 6):
+                t_step = t0 + step * 10.0
+                self._insert_wifi([
+                    (watched_bssid, "SteadyNet", 1, 2412, -50, "WPA2", "V", t0 - 1000, t_step),
+                ])
+                with mock.patch("rf_watchdog.time.time", return_value=t_step), \
+                     mock.patch("rf_watchdog.time.monotonic", return_value=100.0 + step * 10.0):
+                    base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+                self.assertFalse(wrote)
+                self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t_step, places=3)
+            self.assertEqual([p for p in replaces if p == self.base_path], [])
+
+            # Once last advances >= WATCH_STATE_FLUSH_S (300s), watchdog.json is flushed.
+            t_flush = t0 + rf_watchdog.WATCH_STATE_FLUSH_S
+            self._insert_wifi([
+                (watched_bssid, "SteadyNet", 1, 2412, -50, "WPA2", "V", t0 - 1000, t_flush),
+            ])
+            with mock.patch("rf_watchdog.time.time", return_value=t_flush), \
+                 mock.patch("rf_watchdog.time.monotonic", return_value=100.0 + rf_watchdog.WATCH_STATE_FLUSH_S):
+                base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            self.assertTrue(wrote)
+            self.assertEqual([p for p in replaces if p == self.base_path], [self.base_path])
+            with open(self.base_path, "r", encoding="utf-8") as f:
+                persisted = json.load(f)
+            self.assertAlmostEqual(persisted["watch_state"][watched_key]["last"], t_flush, places=3)
+
+        # If os.replace(tmp, BASE) fails on a flush, _persisted_watch_last must NOT advance.
+        t_fail = t_flush + rf_watchdog.WATCH_STATE_FLUSH_S
+        self._insert_wifi([
+            (watched_bssid, "SteadyNet", 1, 2412, -50, "WPA2", "V", t0 - 1000, t_fail),
+        ])
+
+        def fail_base_replace(src, dst):
+            if dst == self.base_path:
+                raise OSError("disk full")
+            return orig_replace(src, dst)
+
+        with mock.patch("rf_watchdog.os.replace", side_effect=fail_base_replace), \
+             mock.patch("rf_watchdog.time.time", return_value=t_fail), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=100.0 + 2 * rf_watchdog.WATCH_STATE_FLUSH_S):
+            with self.assertRaises(OSError):
+                rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertAlmostEqual(rf_watchdog._persisted_watch_last[watched_key], t_flush, places=3)
+
+        # Next cycle retries and flushes successfully.
+        with mock.patch("rf_watchdog.time.time", return_value=t_fail + 10.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=110.0 + 2 * rf_watchdog.WATCH_STATE_FLUSH_S):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertAlmostEqual(rf_watchdog._persisted_watch_last[watched_key], t_fail, places=3)
+
+    def test_cow_staging_avoids_copies_on_steady_cycle_and_preserves_rollback_on_disk_failure(self):
+        import copy
+
+        t0 = 1_750_000_000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "NetA", 1, 2412, -50, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "NetB", 6, 2437, -55, "WPA2", "V", t0, t0),
+        ])
+        base = {
+            "bssids": {
+                "aa:00:00:00:00:01": {"ssid": "NetA", "first": t0},
+                "aa:00:00:00:00:02": {"ssid": "NetB", "first": t0},
+            },
+            "ssid_bss": {
+                "NetA": {"aa:00:00:00:00:01": 2412},
+                "NetB": {"aa:00:00:00:00:02": 2437},
+            },
+        }
+        alerts = [{"ts": "t0", "sev": "INFO", "rule": "EXISTING", "data": "prior", "_pushed": t0}]
+
+        # Steady cycle returns the exact same base and alerts objects without copying.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=100.0):
+            next_base, next_alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertIs(next_base, base)
+        self.assertIs(next_alerts, alerts)
+
+        # Mutated cycle touching only NetA leaves bssids and NetB sub-dict uncopied.
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "NetA", 11, 2462, -50, "WPA2", "V", t0, t0 + 20.0),
+        ])
+        orig_bssids = base["bssids"]
+        orig_netb = base["ssid_bss"]["NetB"]
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 20.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=110.0):
+            next_base, next_alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertIs(next_base["bssids"], orig_bssids)
+        self.assertIs(next_base["ssid_bss"]["NetB"], orig_netb)
+        self.assertEqual(next_base["ssid_bss"]["NetA"]["aa:00:00:00:00:01"], 2462)
+        self.assertEqual(base["ssid_bss"]["NetA"]["aa:00:00:00:00:01"], 2412)
+
+        # Failed os.replace(OUT) leaves caller base and unstamped caller alerts completely untouched.
+        unstamped_alerts = [{"ts": "t1", "sev": "INFO", "rule": "UNSTAMPED", "data": "pending"}]
+        base_before = copy.deepcopy(next_base)
+        alerts_before = copy.deepcopy(unstamped_alerts)
+        self._insert_wifi([
+            ("aa:00:00:00:00:03", "NetC", 1, 2412, -50, "WPA2", "V", t0 + 30.0, t0 + 30.0),
+        ])
+        with mock.patch("rf_watchdog.os.replace", side_effect=OSError("io error")), \
+             mock.patch("rf_watchdog.time.time", return_value=t0 + 30.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=120.0):
+            with self.assertRaises(OSError):
+                rf_watchdog.run_cycle(next_base, unstamped_alerts, dirty=False)
+        self.assertEqual(next_base, base_before)
+        self.assertEqual(unstamped_alerts, alerts_before)
+        self.assertNotIn("_pushed", unstamped_alerts[0])
+
+    def test_fresh_monotonic_low_uptime_backward_clock_and_eviction(self):
+        # 1) Low uptime right after boot (<900s): first alert must NOT be suppressed.
+        with mock.patch("rf_watchdog.time.monotonic", return_value=5.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "k-boot", cool=900))
+        with mock.patch("rf_watchdog.time.monotonic", return_value=10.0):
+            self.assertFalse(rf_watchdog.fresh("EVIL_TWIN", "k-boot", cool=900))
+        with mock.patch("rf_watchdog.time.monotonic", return_value=905.0):
+            self.assertTrue(rf_watchdog.fresh("EVIL_TWIN", "k-boot", cool=900))
+
+        # 2) Backward wall-clock jump of 3600s must not extend cooldown beyond 900s monotonic time.
+        rf_watchdog.ALERT_T.clear()
+        with mock.patch("rf_watchdog.time.time", return_value=1_750_000_000.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=1000.0):
+            self.assertTrue(rf_watchdog.fresh("WATCHLIST_SEEN", "w:aa", cool=900))
+        with mock.patch("rf_watchdog.time.time", return_value=1_750_000_000.0 - 3600.0), \
+             mock.patch("rf_watchdog.time.monotonic", return_value=1901.0):
+            self.assertTrue(rf_watchdog.fresh("WATCHLIST_SEEN", "w:aa", cool=900))
+
+        # 3) Expired ALERT_T keys are evicted by fresh() and once per cycle in run_cycle().
+        rf_watchdog.ALERT_T.clear()
+        with mock.patch("rf_watchdog.time.monotonic", return_value=100.0):
+            for i in range(50):
+                self.assertTrue(rf_watchdog.fresh("NEW_RULE", f"k-{i}", cool=10))
+        self.assertEqual(len(rf_watchdog.ALERT_T), 50)
+        with mock.patch("rf_watchdog.time.monotonic", return_value=111.0):
+            self.assertTrue(rf_watchdog.fresh("NEW_RULE", "k-live", cool=900))
+        self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+
+        # run_cycle() also prunes expired ALERT_T keys even when fresh() is not called.
+        with mock.patch("rf_watchdog.time.monotonic", return_value=1020.0):
+            rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertEqual(rf_watchdog.ALERT_T, {})
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -1185,8 +1486,10 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             "HA_BACKOFF_BASE": rf_watchdog.HA_BACKOFF_BASE,
             "HA_BACKOFF_MAX": rf_watchdog.HA_BACKOFF_MAX,
             "_hb": rf_watchdog._hb,
+            "_last_prune_mono": rf_watchdog._last_prune_mono,
         }
         self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+        self._orig_persisted_watch_last = dict(rf_watchdog._persisted_watch_last)
 
         rf_watchdog.DB = self.db_path
         rf_watchdog.STATE = self.state_path
@@ -1198,7 +1501,9 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.HA_TOKEN_FILE = self.token_path
         rf_watchdog._hb = 0
+        rf_watchdog._last_prune_mono = None
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog._persisted_watch_last.clear()
 
     def tearDown(self):
         rf_watchdog.stop_ha_worker(timeout=2.0, drain=False)
@@ -1206,6 +1511,8 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
         rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        rf_watchdog._persisted_watch_last.clear()
+        rf_watchdog._persisted_watch_last.update(self._orig_persisted_watch_last)
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _insert_wifi(self, rows):
