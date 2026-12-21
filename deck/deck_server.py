@@ -2700,6 +2700,19 @@ def insights_bundle():
             key=lambda k: out["contacts"][k]["slope"])[:50]
         return out
 
+def _finite_cell_signal_dbm(cell):
+    for field in ("rsrp", "rssi"):
+        val = cell.get(field)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(num):
+            return num
+    return None
+
 def field_bundle():
     import time as _t
     now = _t.time()
@@ -2708,6 +2721,7 @@ def field_bundle():
     mhz_map = {}
     labels = {}
     rows = {}
+    pres_mins = {}
     evts = []
     prev_fp = {}
     import re as _re
@@ -2744,7 +2758,14 @@ def field_bundle():
                 labels.setdefault(k, "PCI " + str(pci))
                 mi = int((ts - t0) // 60)
                 if 0 <= mi < mins:
-                    rows.setdefault(k, {})[mi] = -45
+                    sig = _finite_cell_signal_dbm(cell)
+                    if sig is not None:
+                        d = rows.setdefault(k, {})
+                        cur = d.get(mi)
+                        if cur is None or sig > cur:
+                            d[mi] = sig
+                    else:
+                        pres_mins.setdefault(k, set()).add(mi)
                 fp = mib_fp(cell.get("mib"))
                 if fp:
                     if k in prev_fp and prev_fp[k] != fp:
@@ -2767,12 +2788,19 @@ def field_bundle():
             evts.append({"t": ts, "mhz": mhz, "rule": kind})
         watch = [r[0] for r in c.execute("select key from watch")]
     keys_out = []
-    for k, d in rows.items():
-        if len(d) < 3 or k not in mhz_map:
+    all_keys = list(dict.fromkeys(list(rows.keys()) + list(pres_mins.keys())))
+    for k in all_keys:
+        d = rows.get(k, {})
+        p_raw = pres_mins.get(k)
+        p_only = (p_raw - d.keys()) if p_raw else None
+        if len(d) + (len(p_only) if p_only else 0) < 3 or k not in mhz_map:
             continue
-        row = "".join(chr(max(33, min(126, int(d[m]) + 143))) if m in d else " " for m in range(mins))
-        keys_out.append({"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
-                         "kind": "lte" if k.startswith("L:") else "wifi", "row": row})
+        row = "".join(chr(max(33, min(126, int(round(d[m])) + 143))) if m in d else " " for m in range(mins))
+        entry = {"k": k, "mhz": mhz_map[k], "label": labels.get(k, k),
+                 "kind": "lte" if k.startswith("L:") else "wifi", "row": row}
+        if p_only:
+            entry["pres"] = "".join("1" if m in p_only else " " for m in range(mins))
+        keys_out.append(entry)
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}

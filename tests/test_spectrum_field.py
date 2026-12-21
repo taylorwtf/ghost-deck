@@ -314,6 +314,92 @@ class TestFieldBundleRssiAndLte(unittest.TestCase):
         self.assertEqual(bundle["mins"], 1440)
         self.assertLess(bundle["t0"], bundle["t1"])
 
+    def test_lte_rsrp_rssi_projection_and_simless_presence_channel(self):
+        conn = _create_field_db(self.db_path)
+        now = time.time()
+        base_ts = now - 60 * 200
+        # 4 minute buckets for each cell
+        for idx in range(4):
+            ts = base_ts + idx * 120
+            # Same-minute weaker sighting for strong cell to verify max-per-minute selection
+            conn.execute(
+                "INSERT INTO cells VALUES (?,?,?)",
+                (
+                    ts,
+                    "READY",
+                    json.dumps(
+                        [
+                            {"pci": 101, "earfcn": 5230, "rsrp": -115},  # weak LTE
+                            {"pci": 202, "earfcn": 1300, "rsrp": -95},   # weaker reading in same minute
+                            {"pci": 202, "earfcn": 1300, "rsrp": -70},   # strong LTE (wins bucket)
+                            {"pci": 303, "earfcn": 900, "rsrp": None},   # SIM-less presence-only
+                            {"pci": 404, "earfcn": 2100, "rsrp": None, "rssi": -82},  # RSSI fallback
+                            {
+                                "pci": 505,
+                                "earfcn": 2850,
+                                "rsrp": -88 if idx < 2 else None,
+                                "rssi": None if idx != 3 else "nan",
+                            },  # mixed measured + unmeasured
+                        ]
+                    ),
+                ),
+            )
+            if idx == 1:
+                # Unmeasured sighting in same minute as a measured sighting for PCI 505
+                conn.execute(
+                    "INSERT INTO cells VALUES (?,?,?)",
+                    (
+                        ts,
+                        "READY",
+                        json.dumps([{"pci": 505, "earfcn": 2850, "rsrp": None}]),
+                    ),
+                )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+
+        # Weak LTE (-115 dBm): clamped to ASCII 33 (-110 dBm) under +143/33..126 encoding, no synthetic -45 dBm, no pres
+        weak = by_key["L:101:5230"]
+        self.assertNotIn("pres", weak)
+        weak_codes = [ord(ch) for ch in weak["row"] if ord(ch) != 32]
+        self.assertEqual(weak_codes, [33] * 4)
+        self.assertNotIn(-45 + 143, weak_codes)
+
+        # Strong LTE (-70 dBm): strongest value wins bucket, no pres
+        strong = by_key["L:202:1300"]
+        self.assertNotIn("pres", strong)
+        strong_vals = [ord(ch) - 143 for ch in strong["row"] if ord(ch) != 32]
+        self.assertEqual(strong_vals, [-70] * 4)
+        self.assertNotIn(-45, strong_vals)
+
+        # SIM-less LTE (rsrp=None): row is all spaces (zero synthetic dBm), pres marks 4 minutes
+        simless = by_key["L:303:900"]
+        self.assertEqual(simless["row"], " " * 1440)
+        self.assertIn("pres", simless)
+        self.assertEqual(len(simless["pres"]), 1440)
+        self.assertEqual(simless["pres"].count("1"), 4)
+        self.assertEqual(set(simless["pres"]), {" ", "1"})
+
+        # RSSI fallback when rsrp is None
+        fallback = by_key["L:404:2100"]
+        self.assertNotIn("pres", fallback)
+        self.assertEqual(
+            [ord(ch) - 143 for ch in fallback["row"] if ord(ch) != 32],
+            [-82] * 4,
+        )
+
+        # Mixed cell: 2 measured minutes in row, 2 unmeasured-only minutes in pres (disjoint)
+        mixed = by_key["L:505:2850"]
+        self.assertIn("pres", mixed)
+        row_active = {i for i, ch in enumerate(mixed["row"]) if ch != " "}
+        pres_active = {i for i, ch in enumerate(mixed["pres"]) if ch != " "}
+        self.assertEqual(len(row_active), 2)
+        self.assertEqual(len(pres_active), 2)
+        self.assertEqual(row_active & pres_active, set())
+        self.assertEqual([ord(mixed["row"][i]) - 143 for i in sorted(row_active)], [-88, -88])
+
 
 class TestIndexHtmlSpectrumField(unittest.TestCase):
     """Static and ES5 checks for Spectrum Field & Time Machine fixes in deck/index.html."""
@@ -477,6 +563,21 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn("!r.ok", prov_js)
         self.assertIn('typeof d.fix_n!=="number"', prov_js)
         self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
+
+    def test_fbar_legend_presence_channel_and_upward_fade_tails_static(self):
+        fbar_start = self.html.index('<div id="fbar">')
+        fbar_end = self.html.index("</div>", fbar_start)
+        fbar_html = self.html[fbar_start:fbar_end]
+        self.assertIn("MEASURED SIGNAL", fbar_html)
+        self.assertIn("PRESENCE", fbar_html)
+        self.assertIn("NO RSRP", fbar_html)
+
+        self.assertIn("gy0=(yy-2.3)|0", self.field_js)
+        self.assertIn("gy1=(yy-1.2)|0", self.field_js)
+        self.assertNotIn("gy0=(yy+1.2)|0", self.field_js)
+        self.assertNotIn("gy1=(yy+2.3)|0", self.field_js)
+        self.assertIn("FPRES_RA", self.field_js)
+        self.assertIn("isLte?120:100", self.field_js)
 
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
@@ -1287,6 +1388,149 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertIn("500", s500["metaText"])
             self.assertNotIn("NO GPS FIX EVER", s500["metaText"])
             self.assertEqual(s500["lastFetch"], 0)
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_lte_rsrp_intensity_presence_color_hit_testing_and_upward_fade_tails(self):
+        now = int(time.time())
+        mins = 1440
+        row_strong = " " * 600 + chr(max(33, -70 + 143)) * 800 + " " * 40
+        row_weak = " " * 600 + chr(max(33, -115 + 143)) * 800 + " " * 40
+        row_empty = " " * mins
+        pres_simless = " " * 600 + "1" * 800 + " " * 40
+        # Single-minute LTE signal at mi=720 to isolate fade-tail geometry at hF=600
+        row_fade = " " * 720 + chr(-60 + 143) + " " * (mins - 721)
+        field_payload = {
+            "t0": now - mins * 60,
+            "t1": now,
+            "mins": mins,
+            "keys": [
+                {
+                    "k": "L:101:5230",
+                    "kind": "lte",
+                    "mhz": 746.0,
+                    "label": "PCI 101 STRONG",
+                    "row": row_strong,
+                },
+                {
+                    "k": "L:202:1300",
+                    "kind": "lte",
+                    "mhz": 1805.0,
+                    "label": "PCI 202 WEAK",
+                    "row": row_weak,
+                },
+                {
+                    "k": "L:303:1950",
+                    "kind": "lte",
+                    "mhz": 2110.0,
+                    "label": "PCI 303 SIMLESS",
+                    "row": row_empty,
+                    "pres": pres_simless,
+                },
+                {
+                    "k": "L:404:900",
+                    "kind": "lte",
+                    "mhz": 1500.0,
+                    "label": "PCI 404 FADE",
+                    "row": row_fade,
+                },
+            ],
+            "evts": [],
+            "watch": ["L:303:1950"],
+        }
+
+        page, errors = self._open_field_page(field_data=field_payload)
+        try:
+            # 1. Verify #fbar legend text explains measured signal vs unmeasured presence
+            legend_text = page.locator("#fbar .legend").first.text_content()
+            self.assertIn("MEASURED SIGNAL", legend_text)
+            self.assertIn("PRESENCE", legend_text)
+            self.assertIn("NO RSRP", legend_text)
+
+            # 2. Compare rendered RGB for strong (-70 dBm), weak (-115 dBm), and neutral presence
+            sample = page.evaluate(
+                """() => {
+                    var ctx = FIMG.getContext('2d');
+                    var py = Math.round(fY(1000));
+                    function pxAt(mhz) {
+                        var x = Math.round(fX(mhz));
+                        var d = ctx.getImageData(x, py, 1, 1).data;
+                        return [d[0], d[1], d[2], d[3]];
+                    }
+                    return {
+                        strong: pxAt(746.0),
+                        weak: pxAt(1805.0),
+                        simless: pxAt(2110.0),
+                        lastMiSimless: lastMi(F.keys[2].row, F.keys[2].pres)
+                    };
+                }"""
+            )
+            sr, sg, sb, _ = sample["strong"]
+            wr, wg, wb, _ = sample["weak"]
+            pr, pg, pb, _ = sample["simless"]
+
+            # Strong (-70 dBm) must have higher red/magenta intensity than weak (-115 dBm)
+            self.assertGreater(sr, wr + 40, f"Strong LTE {sample['strong']} not visibly stronger than weak {sample['weak']}")
+            # Weak (-115 dBm) must still be visibly above background (5,7,15)
+            self.assertGreater(wg + wb, 60, f"Weak LTE {sample['weak']} should remain visible")
+            # Unmeasured SIM-less presence must be muted neutral gray (non-background, low chroma)
+            self.assertGreater(pr, 25, f"Presence streak {sample['simless']} should be visible above bg")
+            self.assertLess(abs(pr - pg), 20, f"Presence streak {sample['simless']} should be neutral")
+            self.assertLess(abs(pb - pg), 25, f"Presence streak {sample['simless']} should be neutral")
+            self.assertLess(sr - pr, 200)
+            self.assertGreater(sr, pr + 40, "Neutral presence must not look like peak magenta")
+            self.assertEqual(sample["lastMiSimless"], 1399)
+
+            # 3. Clicking the unmeasured SIM-less LTE streak opens its contact drawer
+            clicked_key = page.evaluate(
+                """() => {
+                    var opened = null;
+                    var orig = window.openDrawer;
+                    window.openDrawer = function(k) { opened = k; };
+                    try {
+                        var c = document.getElementById('field');
+                        var rect = c.getBoundingClientRect();
+                        var cx = rect.left + fX(2110.0) * (rect.width / FW);
+                        var cy = rect.top + fY(1000) * (rect.height / FH);
+                        c.onclick({clientX: cx, clientY: cy});
+                    } finally {
+                        window.openDrawer = orig;
+                    }
+                    return opened;
+                }"""
+            )
+            self.assertEqual(clicked_key, "L:303:1950")
+
+            # 4. At hF=600, mins=1440, signal ending at mi=720 (yy=299.79) writes fade tail
+            #    above yy (row 297) and does not modify older rows 300..301
+            fade_check = page.evaluate(
+                """() => {
+                    FW = 1200;
+                    FH = 600;
+                    buildField();
+                    var ctx = FIMG.getContext('2d');
+                    var fx = Math.round(fX(1500.0));
+                    function rowRgb(y) {
+                        var d = ctx.getImageData(fx, y, 1, 1).data;
+                        return [d[0], d[1], d[2]];
+                    }
+                    return {
+                        r296: rowRgb(296),
+                        r297: rowRgb(297),
+                        r298: rowRgb(298),
+                        r299: rowRgb(299),
+                        r300: rowRgb(300),
+                        r301: rowRgb(301)
+                    };
+                }"""
+            )
+            bg = [5, 7, 15]
+            hgrid = [26, 31, 44]  # 12h horizontal grid line at y=300
+            self.assertNotEqual(fade_check["r297"], bg, f"Expected upward fade tail at row 297, got {fade_check}")
+            self.assertEqual(fade_check["r300"], hgrid, f"Row 300 (12h grid) must not be overwritten by fade tail: {fade_check}")
+            self.assertEqual(fade_check["r301"], bg, f"Row 301 must not be overwritten by fade tail: {fade_check}")
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:

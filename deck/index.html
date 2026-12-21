@@ -800,7 +800,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div id="fpProv" class="kv" style="margin-bottom:10px"></div>
     <div id="fbar">
      <span class="tb on" data-l="wifi">WI-FI</span><span class="tb on" data-l="lte">LTE</span><span class="tb on" data-l="evt">EVENTS</span><span class="tb on" data-l="watch">WATCH</span>
-     <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
+     <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; <span style="color:#2dccd3">CYAN</span>&ndash;<span style="color:#e21b79">MAGENTA</span> = MEASURED SIGNAL &middot; <span style="color:#94a0b4">GRAY</span> = PRESENCE (NO RSRP) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
     <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
@@ -2929,6 +2929,8 @@ function fPack(r,g,b,a){return FL_LE?(((a&255)<<24)|((b&255)<<16)|((g&255)<<8)|(
 var FBG32=fPack(5,7,15,255),FVGRID32=fPack(14,17,27,255),FHGRID32=fPack(26,31,44,255);
 var FLUT_RA=new Int32Array(71),FLUT_GA=new Int32Array(71),FLUT_BA=new Int32Array(71),FLUT_IA=new Int32Array(71);
 var FLUT_GRA=new Int32Array(71),FLUT_GGA=new Int32Array(71),FLUT_GBA=new Int32Array(71),FLUT_GIA=new Int32Array(71);
+var FPRES_A=87,FPRES_RA=148*FPRES_A,FPRES_GA=160*FPRES_A,FPRES_BA=180*FPRES_A,FPRES_IA=256-FPRES_A;
+var FPRES_GA2=30,FPRES_GRA=148*FPRES_GA2,FPRES_GGA=160*FPRES_GA2,FPRES_GBA=180*FPRES_GA2,FPRES_GIA=256-FPRES_GA2;
 (function(){for(var i=0;i<=70;i++){var t=i/70,r=Math.round(45+181*t),g=Math.round(204-177*t),b=Math.round(211-90*t);
  var af=0.20+0.8*t,a256=Math.round(af*256),ga256=Math.round(af*0.35*256);
  FLUT_RA[i]=r*a256;FLUT_GA[i]=g*a256;FLUT_BA[i]=b*a256;FLUT_IA[i]=256-a256;
@@ -2944,7 +2946,7 @@ function fY(mi){return (F.mins-1-mi+0.5)/F.mins*FH;}
 function fColor(v,a){var t=(v+100)/70;if(t<0)t=0;if(t>1)t=1;
  var r=45+181*t,g=204-177*t,b=211-90*t;
  return "rgba("+r.toFixed(0)+","+g.toFixed(0)+","+b.toFixed(0)+","+a.toFixed(2)+")";}
-function lastMi(row){for(var mi=row.length-1;mi>=0;mi--)if(row.charCodeAt(mi)!==32)return mi;return 0;}
+function lastMi(row,pres){var n=Math.max(row?row.length:0,pres?pres.length:0);for(var mi=n-1;mi>=0;mi--)if((row&&mi<row.length&&row.charCodeAt(mi)!==32)||(pres&&mi<pres.length&&pres.charCodeAt(mi)!==32))return mi;return 0;}
 function syncFieldSize(){
  var c=$("field"),wrap=$("fieldWrap");
  if(!c||!wrap)return false;
@@ -3006,24 +3008,35 @@ function buildField(){if(!F||FW<1||FH<1)return;
   if(colR.fill){colR.fill(0);colG.fill(0);colB.fill(0);colIA.fill(256);}
   else{for(ry=0;ry<hF;ry++){colR[ry]=0;colG[ry]=0;colB[ry]=0;colIA[ry]=256;}}
   for(var li=0;li<gList.length;li++){
-   var ke2=gList[li],row=ke2.row,rLen=row.length,cnt=0,mi,cc,v,ci;
+   var ke2=gList[li],row=ke2.row||"",pres=ke2.pres||"",rLen=Math.max(row.length,pres.length),cnt=0,mi,cc,pc,v,ci;
    var isLte=ke2.kind==="lte",yTop=(isLte?1.6:0.55)-0.5,yBot=(isLte?0.6:0.80)+0.5;
    var yy=yBase;
    for(mi=0;mi<rLen;mi++,yy-=yScale){
-    cc=row.charCodeAt(mi);if(cc===32)continue;
-    cnt++;v=cc-143;ci=v+100;if(ci<0)ci=0;else if(ci>70)ci=70;
+    cc=mi<row.length?row.charCodeAt(mi):32;
+    pc=mi<pres.length?pres.charCodeAt(mi):32;
+    var hasPres=(cc===32&&pc!==32);
+    if(cc===32&&!hasPres)continue;
+    cnt++;
     var y0=(yy-yTop)|0,y1=(yy+yBot)|0;
     if(y0<0)y0=0;if(y1>hF)y1=hF;
-    var ra=FLUT_RA[ci],ga=FLUT_GA[ci],ba=FLUT_BA[ci],ia=FLUT_IA[ci];
+    var ra,ga,ba,ia,gra,gga,gba,gia;
+    if(!hasPres){
+     v=cc-143;ci=v+(isLte?120:100);if(ci<0)ci=0;else if(ci>70)ci=70;
+     ra=FLUT_RA[ci];ga=FLUT_GA[ci];ba=FLUT_BA[ci];ia=FLUT_IA[ci];
+     gra=FLUT_GRA[ci];gga=FLUT_GGA[ci];gba=FLUT_GBA[ci];gia=FLUT_GIA[ci];
+    }else{
+     ra=FPRES_RA;ga=FPRES_GA;ba=FPRES_BA;ia=FPRES_IA;
+     gra=FPRES_GRA;gga=FPRES_GGA;gba=FPRES_GBA;gia=FPRES_GIA;
+    }
     for(ry=y0;ry<y1;ry++){
      colR[ry]=ra+((colR[ry]*ia+128)>>8);
      colG[ry]=ga+((colG[ry]*ia+128)>>8);
      colB[ry]=ba+((colB[ry]*ia+128)>>8);
      colIA[ry]=(colIA[ry]*ia+128)>>8;}
-    if(mi+1<rLen&&row.charCodeAt(mi+1)===32){
-     var gy0=(yy+1.2)|0,gy1=(yy+2.3)|0;
-     if(gy0<0)gy0=0;if(gy1>hF)gy1=hF;
-     var gra=FLUT_GRA[ci],gga=FLUT_GGA[ci],gba=FLUT_GBA[ci],gia=FLUT_GIA[ci];
+    if(mi+1<rLen&&(mi+1>=row.length||row.charCodeAt(mi+1)===32)&&(mi+1>=pres.length||pres.charCodeAt(mi+1)===32)){
+     var gy0=(yy-2.3)|0,gy1=(yy-1.2)|0;
+     if(gy0<0)gy0=0;else if(gy0>hF)gy0=hF;
+     if(gy1<0)gy1=0;else if(gy1>hF)gy1=hF;
      for(ry=gy0;ry<gy1;ry++){
       colR[ry]=gra+((colR[ry]*gia+128)>>8);
       colG[ry]=gga+((colG[ry]*gia+128)>>8);
@@ -3086,8 +3099,8 @@ function buildField(){if(!F||FW<1||FH<1)return;
  for(i=0;i<visMeta.length;i++){
   var vke=visMeta[i][0],vw=visMeta[i][1];
   if(LABMAX[vke.k]||(F.watch&&F.watch.indexOf(vke.k)>=0)){
-   var lm=0,vr=vke.row;
-   for(var z=vr.length-1;z>=0;z--)if(vr.charCodeAt(z)!==32){lm=z;break;}
+   var lm=0,vr=vke.row||"",vp=vke.pres||"",vn=Math.max(vr.length,vp.length);
+   for(var z=vn-1;z>=0;z--)if((z<vr.length&&vr.charCodeAt(z)!==32)||(z<vp.length&&vp.charCodeAt(z)!==32)){lm=z;break;}
    x.fillText(String(vke.label).slice(0,18),fX(vke.mhz)+vw/2+4,Math.max(12,fY(lm)-3));}}}
 function fieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="field"||!FIMG||document.hidden){stopFieldLoop();return;}
  var c=$("field");if(!c){FRAF=0;return;}var x=c.getContext("2d");
@@ -3113,7 +3126,7 @@ function fieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fiel
   if(!found)continue;
   var pr=7+3*Math.sin(nowT*2.2);
   x.strokeStyle="rgba(45,204,211,"+(0.5+0.3*Math.sin(nowT*2.2)).toFixed(2)+")";x.lineWidth=2;
-  x.beginPath();x.arc(fX(found.mhz),Math.min(FH-10,fY(lastMi(found.row))),pr,0,6.29);x.stroke();}
+  x.beginPath();x.arc(fX(found.mhz),Math.min(FH-10,fY(lastMi(found.row,found.pres))),pr,0,6.29);x.stroke();}
  var sa=0.40+0.20*Math.sin(nowT*2);
  x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);
  FRAF=requestAnimationFrame(fieldLoop);}
@@ -3166,8 +3179,8 @@ $("field").onclick=function(ev){if(!F)return;
   var pd=Math.abs(fX(ke.mhz)-px);
   var d=(mhz>0&&ke.mhz>0)?Math.abs(Math.log(ke.mhz)-Math.log(mhz)):1e9;
   if(d>0.02&&pd>8)continue;
-  var hit=0;for(var dm=0;dm<=5;dm++){var qq=mi+dm;
-   if(qq>=0&&qq<F.mins&&ke.row.charCodeAt(qq)!==32){hit=1;break;}}
+  var hit=0,kp=ke.pres||"";for(var dm=0;dm<=5;dm++){var qq=mi+dm;
+   if(qq>=0&&qq<F.mins&&((qq<ke.row.length&&ke.row.charCodeAt(qq)!==32)||(qq<kp.length&&kp.charCodeAt(qq)!==32))){hit=1;break;}}
   if(!hit)continue;
   var score=d<=0.02?d:(0.02+pd/(FW||1));
   if(score<bd){bd=score;best=ke;}}
