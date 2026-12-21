@@ -1304,24 +1304,24 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
 
         # NB-IoT (45..52) and shifted NB-IoT range (53..61 -> subtract 9)
         for ev in (0, 9, 14, 19, 26):
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 45), "BCCH_BCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 46), "BCCH_DL_SCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 47), "PCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 48), "DL_CCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 49), "DL_DCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 50), "UL_CCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 45), "BCCH_BCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 46), "BCCH_DL_SCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 47), "PCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 48), "DL_CCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 49), "DL_DCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 50), "UL_CCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 51))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 52), "UL_DCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 52), "UL_DCCH_NB")
             # Shifted NB-IoT 53..61 (-9 => 44..52)
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 53))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 54), "BCCH_BCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 55), "BCCH_DL_SCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 56), "PCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 57), "DL_CCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 58), "DL_DCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 59), "UL_CCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 54), "BCCH_BCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 55), "BCCH_DL_SCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 56), "PCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 57), "DL_CCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 58), "DL_DCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 59), "UL_CCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 60))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 62))
 
     def test_parse_ext_preserves_ev_and_filters_reserved_chtypes(self):
@@ -1336,8 +1336,11 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertIs(ld_test.resolve_lte_channel, lte_decode.resolve_lte_channel)
         self.assertIs(ld_test.dispatch_rrc_ota, lte_decode.dispatch_rrc_ota)
         self.assertIs(ld_test.parse_ext, lte_decode.parse_ext)
+        self.assertIs(ld_test._rrc_spec, lte_decode._rrc_spec)
+        self.assertIs(ld_test._adec, lte_decode._adec)
+        self.assertIs(ld_test.dl_sch_facts, lte_decode.dl_sch_facts)
 
-        def fake_adec(cls_name, raw, maxoff=3):
+        def fake_adec(cls_name, raw, maxoff=1):
             if cls_name == "BCCH_BCH_Message":
                 return {
                     "message": {
@@ -1380,6 +1383,7 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
             _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(13, 5110, 4, 254, b"RES_254", ev=14)),
             _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(14, 5110, 5, 0x99, b"UNKNOWN", ev=14)),
             _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(15, 5110, 6, 8, b"DL_CCCH_V19", ev=19)),
+            _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(16, 5110, 7, 1, b"MIB_V19", ev=19)),
         ])
 
         results = {}
@@ -1423,15 +1427,203 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
                 }
 
         expected = {
-            "rrc_logs_total": 4,
+            "rrc_logs_total": 5,
             "mib_obs": 1,
             "paging_win": 1,
-            "cells": {10: "BCCH_DL_SCH", 11: "PCCH", 12: "BCCH_BCH", 15: "DL_CCCH"},
+            "cells": {
+                10: "BCCH_DL_SCH",
+                11: "PCCH",
+                12: "BCCH_BCH_NB",
+                15: "DL_CCCH",
+                16: "BCCH_BCH",
+            },
             "sib1_pcis": [10],
             "bch_call_count": 1,
         }
         self.assertEqual(results["lte_decode"], expected)
         self.assertEqual(results["ld_test"], expected)
+
+    def test_dispatch_rrc_ota_skips_eutra_decoders_for_nbiot_channels(self):
+        adec_spy = mock.Mock(side_effect=AssertionError("E-UTRA _adec must not run on NB-IoT"))
+        dl_sch_spy = mock.Mock(side_effect=AssertionError("E-UTRA dl_sch_facts must not run on NB-IoT"))
+        cases = [
+            (45, "BCCH_BCH_NB", b"\x12\x34\x56\x78"),
+            (46, "BCCH_DL_SCH_NB", b"\x12\x34\x56\x78"),
+            (47, "PCCH_NB", b"\x20"),
+            (54, "BCCH_BCH_NB", b"\x12\x34\x56\x78"),
+            (55, "BCCH_DL_SCH_NB", b"\x12\x34\x56\x78"),
+            (56, "PCCH_NB", b"\x01\x40"),
+        ]
+        for chtype, expected_ch, msg in cases:
+            payload = _pack_rrc_ota_ext(300, 1850, 12, chtype, msg, ev=19)
+            res = lte_decode.dispatch_rrc_ota(
+                payload,
+                0x1000000000,
+                now=1700000000.0,
+                adec_fn=adec_spy,
+                dl_sch_fn=dl_sch_spy,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res["ch"], expected_ch)
+            self.assertEqual(res["rec"]["ch"], expected_ch)
+            self.assertIsNone(res["mib"])
+            self.assertEqual(res["pages"], 0)
+            self.assertEqual(res["page_recs"], 0)
+            self.assertIsNone(res["sib1_row"])
+        self.assertEqual(adec_spy.call_count, 0)
+        self.assertEqual(dl_sch_spy.call_count, 0)
+
+    def test_strict_offset0_uper_rejects_shifted_corrupt_payloads(self):
+        orig_rspec = lte_decode._rspec
+        orig_cache = dict(lte_decode._rrc_cache)
+        try:
+            lte_decode._rrc_cache.clear()
+
+            def dec_bch(obj, raw):
+                if raw.startswith(b"VALID_MIB"):
+                    obj._val = {
+                        "message": {
+                            "dl-Bandwidth": "n50",
+                            "phich-Config": {"phich-Resource": "one"},
+                            "schedulingInfoSIB1-BR-r13": 0,
+                            "systemInfoUnchanged-BR-r15": False,
+                            "partEARFCN-r17": ("n0", 0),
+                        }
+                    }
+                else:
+                    raise ValueError("corrupt mib")
+
+            def dec_pcch(obj, raw):
+                if raw.startswith(b"VALID_PCCH"):
+                    obj._val = {"message": ("c1", ("paging", {"pagingRecordList": [{"ue": 1}]}))}
+                else:
+                    raise ValueError("corrupt pcch")
+
+            def dec_dlsch(obj, raw):
+                if raw.startswith(b"VALID_SIB1"):
+                    obj._val = {
+                        "message": (
+                            "c1",
+                            (
+                                "systemInformationBlockType1",
+                                {
+                                    "cellAccessRelatedInfo": {
+                                        "cellIdentity": (7777, 28),
+                                        "trackingAreaCode": (88, 16),
+                                        "plmn-IdentityList": [
+                                            {"plmn-Identity": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}}
+                                        ],
+                                    }
+                                },
+                            ),
+                        )
+                    }
+                else:
+                    raise ValueError("corrupt sib1")
+
+            lte_decode._rspec = _FakeRRCSpec({
+                "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_bch),
+                "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+                "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_dlsch),
+            })
+
+            # Default _adec must only attempt offset 0
+            self.assertIsNone(lte_decode._adec("BCCH_DL_SCH_Message", b"\x00VALID_SIB1"))
+            self.assertEqual(lte_decode._rrc_cache["BCCH_DL_SCH_Message"].from_uper_calls, 1)
+            self.assertIsNone(lte_decode.dl_sch_facts(b"\x00VALID_SIB1"))
+
+            # Shifted 0xB0C0 BCCH_BCH, BCCH_DL_SCH, and PCCH payloads must fail cleanly
+            bch_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(10, 1850, 1, 1, b"\x00VALID_MIB", ev=19), 0x1000000000
+            )
+            self.assertIsNone(bch_res["mib"])
+
+            sib_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(11, 1850, 2, 3, b"\x00VALID_SIB1", ev=19), 0x1000000000
+            )
+            self.assertIsNone(sib_res["sib1_row"])
+
+            pcch_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(12, 1850, 3, 7, b"\x00VALID_PCCH", ev=19), 0x1000000000
+            )
+            self.assertEqual(pcch_res["pages"], 0)
+            self.assertEqual(pcch_res["page_recs"], 0)
+
+            # Offset-0 valid payloads still decode
+            ok_sib = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(13, 1850, 4, 3, b"VALID_SIB1", ev=19), 0x1000000000
+            )
+            self.assertIsNotNone(ok_sib["sib1_row"])
+
+            # LOG_PCCH_V9 must also enforce offset-0 in both lte_decode and ld_test
+            for mod in (lte_decode, ld_test):
+                with tempfile.TemporaryDirectory() as td:
+                    ring_dir = os.path.join(td, "ring")
+                    os.makedirs(ring_dir, exist_ok=True)
+                    with open(os.path.join(ring_dir, "pcch_v9.dlf"), "wb") as fh:
+                        fh.write(_pack_dlf_record(lte_decode.LOG_PCCH_V9, b"\x00VALID_PCCH"))
+                    paths = {
+                        "RING": ring_dir,
+                        "RFDB": os.path.join(td, "rf.db"),
+                        "LTE_STATE": os.path.join(td, "lte_state.json"),
+                        "STATE_F": os.path.join(td, "decode_state.json"),
+                        "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                        "MIB_F": os.path.join(td, "mib_obs.json"),
+                        "PAGE_F": os.path.join(td, "paging_obs.json"),
+                        "PHY_F": os.path.join(td, "phy_rssi.json"),
+                    }
+                    if hasattr(mod, "RINGS"):
+                        paths["RINGS"] = [ring_dir]
+                    with mock.patch.multiple(mod, **paths):
+                        mod.decode_once()
+                    self.assertFalse(os.path.exists(paths["PAGE_F"]))
+        finally:
+            lte_decode._rspec = orig_rspec
+            lte_decode._rrc_cache.clear()
+            lte_decode._rrc_cache.update(orig_cache)
+
+    def test_short_1byte_and_2byte_pcch_frames_parse_and_decode(self):
+        orig_rspec = lte_decode._rspec
+        orig_cache = dict(lte_decode._rrc_cache)
+        try:
+            lte_decode._rrc_cache.clear()
+            short_payloads = {
+                b"\x20": {"message": ("c1", ("paging", {"systemInfoModification": "true"}))},
+                b"\x10": {"message": ("c1", ("paging", {"etws-Indication": "true"}))},
+                b"\x01\x40": {"message": ("c1", ("paging", {"nonCriticalExtension": {"cmas-Indication-r9": "true"}}))},
+            }
+
+            def dec_pcch(obj, raw):
+                if raw in short_payloads:
+                    obj._val = short_payloads[raw]
+                else:
+                    raise ValueError("unexpected pcch payload")
+
+            lte_decode._rspec = _FakeRRCSpec({
+                "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_pcch),
+            })
+
+            # Empty buffer returns None without error
+            self.assertIsNone(lte_decode._adec("PCCH_Message", b""))
+
+            # 0-byte payload and truncated headers remain rejected by parse_ext
+            self.assertIsNone(lte_decode.parse_ext(_pack_rrc_ota_ext(20, 1850, 1, 7, b"", ev=19)))
+            self.assertIsNone(lte_decode.parse_ext(b"\x13\x0c\x00\x00\x01"))
+
+            for raw in (b"\x20", b"\x10", b"\x01\x40"):
+                payload = _pack_rrc_ota_ext(21, 1850, 5, 7, raw, ev=19)
+                pr = lte_decode.parse_ext(payload)
+                self.assertIsNotNone(pr)
+                self.assertEqual(pr[4], raw)
+                dispatched = lte_decode.dispatch_rrc_ota(payload, 0x1000000000, now=1700000000.0)
+                self.assertIsNotNone(dispatched)
+                self.assertEqual(dispatched["ch"], "PCCH")
+                self.assertEqual(dispatched["pages"], 1)
+                self.assertEqual(dispatched["page_recs"], 0)
+        finally:
+            lte_decode._rspec = orig_rspec
+            lte_decode._rrc_cache.clear()
+            lte_decode._rrc_cache.update(orig_cache)
 
 
 if __name__ == "__main__":

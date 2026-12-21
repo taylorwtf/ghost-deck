@@ -36,7 +36,7 @@ def _phy_body(rssi_dbm):
     return bytes(buf)
 
 
-def _fake_adec(cls_name, data, maxoff=3):
+def _fake_adec(cls_name, data, maxoff=1):
     if cls_name == "BCCH_BCH_Message" and data.startswith(b"MIB"):
         return {
             "message": {

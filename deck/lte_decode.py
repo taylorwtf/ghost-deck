@@ -59,20 +59,20 @@ QC_EPOCH = 315964800             # 1980-01-06
 def qc_ts(q):
     return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / (0x100000 * 50.0)
 
-CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
+CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 1, 2, 4, 5, 6
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
             CH_PCCH: "PCCH", CH_CCCH: "DL_CCCH", CH_DL_DCCH: "DL_DCCH"}
 
 # Qualcomm 0xB0C0 LTE RRC OTA channel tables matching qcsuper
 # (deck/lte/qcsuper/src/qcsuper/protocol/log_types.py & modules/pcap_dump.py)
 _LTE_CH_NB = {
-    45: "BCCH_BCH",
-    46: "BCCH_DL_SCH",
-    47: "PCCH",
-    48: "DL_CCCH",
-    49: "DL_DCCH",
-    50: "UL_CCCH",
-    52: "UL_DCCH",
+    45: "BCCH_BCH_NB",
+    46: "BCCH_DL_SCH_NB",
+    47: "PCCH_NB",
+    48: "DL_CCCH_NB",
+    49: "DL_DCCH_NB",
+    50: "UL_CCCH_NB",
+    52: "UL_DCCH_NB",
 }
 _LTE_CH_V9 = {
     8: "BCCH_BCH",
@@ -157,7 +157,7 @@ def _rrc_spec():
             _rspec = False
     return _rspec
 
-def _adec(cls_name, b, maxoff=3):
+def _adec(cls_name, b, maxoff=1):
     sp = _rrc_spec()
     if not sp:
         return None
@@ -170,7 +170,7 @@ def _adec(cls_name, b, maxoff=3):
         _rrc_cache[cls_name] = v
     for o in range(0, maxoff):
         bb = b[o:]
-        if len(bb) < 3:
+        if not bb:
             continue
         try:
             v.reset_val()
@@ -223,7 +223,7 @@ def parse_ext(payload):
     fmt = "H" if ev < 8 else "I"
     hs = "<" + fmt + "HBH"
     hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    if len(payload) < off + hsz + 1:
         return None
     if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
         pass
@@ -261,18 +261,21 @@ def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
     sib1_row = None
     if msg:
         if ch_name == "BCCH_BCH":
-            v = adec_fn("BCCH_BCH_Message", msg, 2)
+            v = adec_fn("BCCH_BCH_Message", msg, 1)
             if v:
                 mfp = mib_facts(v)
                 if mfp:
                     mib_obs = (qc_ts(qc_ts_raw), mfp)
         elif ch_name == "PCCH":
-            v = adec_fn("PCCH_Message", msg, 2)
+            v = adec_fn("PCCH_Message", msg, 1)
             if v:
                 pages = 1
                 page_recs = page_count(v)
         elif ch_name == "BCCH_DL_SCH":
-            f2 = dl_sch_fn(msg)
+            if dl_sch_fn is dl_sch_facts and adec_fn is not _adec:
+                f2 = dl_sch_fn(msg, adec_fn=adec_fn)
+            else:
+                f2 = dl_sch_fn(msg)
             if f2:
                 rec.update(f2)
                 if f2.get("cell_id") is not None:
@@ -373,10 +376,10 @@ def _dl_sch_facts_from_val(v):
         pass
     return None
 
-def dl_sch_facts(msg):
+def dl_sch_facts(msg, adec_fn=None):
     # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
-        v = _adec("BCCH_DL_SCH_Message", msg, 2)
+        v = (adec_fn or _adec)("BCCH_DL_SCH_Message", msg, 1)
         if not v:
             return None
         return _dl_sch_facts_from_val(v)
@@ -562,7 +565,7 @@ def decode_once():
                         if -140 <= rssi <= -20:
                             phy_samples.append((qc_ts(q), rssi))
                     if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
+                        v = _adec("PCCH_Message", body, 1)
                         if v:
                             pages += 1
                             page_recs += page_count(v)

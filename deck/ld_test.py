@@ -67,61 +67,14 @@ MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
 LOG_PCCH_V9 = 0xB0CB
 
-import copy
-_rspec = None
-_rrc_cache = {}
-def _rrc_spec():
-    global _rspec
-    if _rspec is None:
-        try:
-            from pycrate_asn1dir import RRCLTE as _R
-            _rspec = _R.EUTRA_RRC_Definitions()
-        except Exception:
-            _rspec = False
-    return _rspec
-
-def _adec(cls_name, b, maxoff=3):
-    sp = _rrc_spec()
-    if not sp:
-        return None
-    v = _rrc_cache.get(cls_name)
-    if v is None:
-        cls = getattr(sp, cls_name, None)
-        if cls is None:
-            return None
-        v = copy.deepcopy(cls)
-        _rrc_cache[cls_name] = v
-    for o in range(0, maxoff):
-        bb = b[o:]
-        if len(bb) < 3:
-            continue
-        try:
-            v.reset_val()
-            v.from_uper(bytes(bb))
-            val = v.get_val()
-            if isinstance(val, dict) and val:
-                return val
-        except Exception:
-            pass
-        finally:
-            v.reset_val()
-    return None
-
+_rrc_spec = _lte_decode._rrc_spec
+_adec = _lte_decode._adec
 mib_facts = _lte_decode.mib_facts
 page_count = _lte_decode.page_count
 parse_ext = _lte_decode.parse_ext
 sib1_facts = _lte_decode.sib1_facts
 _dl_sch_facts_from_val = _lte_decode._dl_sch_facts_from_val
-
-def dl_sch_facts(msg):
-    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
-    try:
-        v = _adec("BCCH_DL_SCH_Message", msg, 2)
-        if not v:
-            return None
-        return _dl_sch_facts_from_val(v)
-    except Exception:
-        return None
+dl_sch_facts = _lte_decode.dl_sch_facts
 
 def load_state():
     try:
@@ -269,7 +222,7 @@ def decode_once():
                         if -140 <= rssi <= -20:
                             phy_samples.append((qc_ts(q), rssi))
                     if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
+                        v = _adec("PCCH_Message", body, 1)
                         if v:
                             pages += 1
                             page_recs += page_count(v)
