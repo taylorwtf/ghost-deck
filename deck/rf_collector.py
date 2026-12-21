@@ -2,6 +2,7 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
+from collections import namedtuple
 import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,6 +31,26 @@ SIDE = "/data/adb/edge-core/rf_state.json"
 OUT = "/data/adb/edge-core/deck_state.json"
 OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
+SCAN_SAVER_S = 60
+SCAN_LOW_S = 120
+SCAN_CRITICAL_S = 300
+SAVER_DUMPSYS_INTERVAL_S = 120
+
+BATTERY_CAPACITY_PATH = "/sys/class/power_supply/battery/capacity"
+BATTERY_STATUS_PATH = "/sys/class/power_supply/battery/status"
+USB_ONLINE_PATH = "/sys/class/power_supply/usb/online"
+THERMAL_ZONE_GLOB = "/sys/class/thermal/thermal_zone*"
+
+BATTERY_SAVER_PCT = 50
+BATTERY_SAVER_RESTORE_PCT = 55
+BATTERY_LOW_PCT = 15
+BATTERY_CRITICAL_PCT = 8
+BATTERY_RESTORE_PCT = 22
+THERMAL_ELEVATED_C = 45.0
+THERMAL_ELEVATED_RESTORE_C = 42.0
+THERMAL_CEILING_C = 55.0
+THERMAL_CEILING_RESTORE_C = 50.0
+
 PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
 PRUNE_BATCH = 10000
@@ -46,6 +67,375 @@ def _parse_max_bytes_env(name, default):
     except (TypeError, ValueError):
         return default
     return val if val > 0 else default
+
+
+def _parse_int_env(name, default, *, min_val=None, max_val=None):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if min_val is not None and val < min_val:
+        return default
+    if max_val is not None and val > max_val:
+        return default
+    return val
+
+
+def _parse_float_env(name, default, *, min_val=None, max_val=None):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    if min_val is not None and val < min_val:
+        return default
+    if max_val is not None and val > max_val:
+        return default
+    return val
+
+
+def _read_sysfs(path, default=None):
+    if not path:
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return default
+
+
+def read_thermal_zones(thermal_glob=None):
+    """Read TB-X704V thermal zones using deck_server.py scaling and pa_therm* exclusion."""
+    pattern = (
+        os.environ.get("DECK_THERMAL_GLOB", THERMAL_ZONE_GLOB)
+        if thermal_glob is None
+        else thermal_glob
+    )
+    if not pattern:
+        return []
+    out = []
+    try:
+        zones = sorted(glob.glob(pattern))
+    except OSError:
+        return []
+    for z in zones:
+        t = _read_sysfs(os.path.join(z, "temp"))
+        typ = _read_sysfs(os.path.join(z, "type"), os.path.basename(z))
+        if not (t and t.lstrip("-").isdigit()):
+            continue
+        v = int(t)
+        if typ.startswith("tsens"):
+            v /= 10.0            # msm tsens: deci-degrees
+        elif typ in ("xo_therm", "xo_therm_buf", "case_therm"):
+            v /= 1.0             # whole degrees
+        elif typ.startswith("pa_therm"):
+            continue             # unconnected on this board
+        else:
+            v /= 1000.0          # bms/pmu/charger: milli-degrees
+        if 0 < v < 90:
+            out.append({"zone": typ, "c": round(v, 1)})
+    return out
+
+
+def read_power_thermal_state(
+    battery_capacity_path=None,
+    battery_status_path=None,
+    usb_online_path=None,
+    thermal_glob=None,
+):
+    """Read battery capacity/status, USB online state, and max thermal temp safely."""
+    cap_path = (
+        os.environ.get("DECK_BATTERY_CAPACITY_PATH", BATTERY_CAPACITY_PATH)
+        if battery_capacity_path is None
+        else battery_capacity_path
+    )
+    status_path = (
+        os.environ.get("DECK_BATTERY_STATUS_PATH", BATTERY_STATUS_PATH)
+        if battery_status_path is None
+        else battery_status_path
+    )
+    usb_path = (
+        os.environ.get("DECK_USB_ONLINE_PATH", USB_ONLINE_PATH)
+        if usb_online_path is None
+        else usb_online_path
+    )
+
+    battery_pct = None
+    raw_cap = _read_sysfs(cap_path)
+    if raw_cap is not None and raw_cap.isdigit():
+        val = int(raw_cap)
+        if 0 <= val <= 100:
+            battery_pct = val
+
+    raw_status = _read_sysfs(status_path)
+    status_norm = raw_status.strip().lower() if raw_status else ""
+    charging = status_norm in ("charging", "full")
+
+    raw_usb = _read_sysfs(usb_path)
+    usb_online = (raw_usb == "1") if raw_usb is not None else False
+
+    zones = read_thermal_zones(thermal_glob=thermal_glob)
+    max_temp_c = max((z["c"] for z in zones), default=None)
+
+    return {
+        "battery_pct": battery_pct,
+        "battery_status": raw_status,
+        "charging": charging,
+        "usb_online": usb_online,
+        "external_power": charging or usb_online,
+        "max_temp_c": max_temp_c,
+        "thermal_zones": zones,
+    }
+
+
+ScanProfile = namedtuple(
+    "ScanProfile",
+    (
+        "tier",
+        "scan_interval_s",
+        "active_scan",
+        "active_scan_min_interval_s",
+        "dumpsys_enabled",
+        "dumpsys_min_interval_s",
+    ),
+)
+
+
+class PowerThermalPolicy:
+    """In-memory power & thermal adaptive scan policy with hysteresis."""
+
+    def __init__(
+        self,
+        *,
+        battery_capacity_path=None,
+        battery_status_path=None,
+        usb_online_path=None,
+        thermal_glob=None,
+        battery_saver_pct=None,
+        battery_saver_restore_pct=None,
+        battery_low_pct=None,
+        battery_critical_pct=None,
+        battery_restore_pct=None,
+        thermal_elevated_c=None,
+        thermal_elevated_restore_c=None,
+        thermal_ceiling_c=None,
+        thermal_ceiling_restore_c=None,
+        normal_interval_s=None,
+        saver_interval_s=None,
+        low_interval_s=None,
+        critical_interval_s=None,
+        saver_dumpsys_interval_s=None,
+    ):
+        self.battery_capacity_path = battery_capacity_path
+        self.battery_status_path = battery_status_path
+        self.usb_online_path = usb_online_path
+        self.thermal_glob = thermal_glob
+
+        self.battery_saver_pct = (
+            _parse_int_env("DECK_BATTERY_SAVER_PCT", BATTERY_SAVER_PCT, min_val=0, max_val=100)
+            if battery_saver_pct is None
+            else int(battery_saver_pct)
+        )
+        self.battery_saver_restore_pct = (
+            _parse_int_env(
+                "DECK_BATTERY_SAVER_RESTORE_PCT",
+                BATTERY_SAVER_RESTORE_PCT,
+                min_val=0,
+                max_val=100,
+            )
+            if battery_saver_restore_pct is None
+            else int(battery_saver_restore_pct)
+        )
+        self.battery_low_pct = (
+            _parse_int_env("DECK_BATTERY_LOW_PCT", BATTERY_LOW_PCT, min_val=0, max_val=100)
+            if battery_low_pct is None
+            else int(battery_low_pct)
+        )
+        self.battery_critical_pct = (
+            _parse_int_env(
+                "DECK_BATTERY_CRITICAL_PCT", BATTERY_CRITICAL_PCT, min_val=0, max_val=100
+            )
+            if battery_critical_pct is None
+            else int(battery_critical_pct)
+        )
+        self.battery_restore_pct = (
+            _parse_int_env("DECK_BATTERY_RESTORE_PCT", BATTERY_RESTORE_PCT, min_val=0, max_val=100)
+            if battery_restore_pct is None
+            else int(battery_restore_pct)
+        )
+        self.thermal_elevated_c = (
+            _parse_float_env("DECK_THERMAL_ELEVATED_C", THERMAL_ELEVATED_C, min_val=1.0, max_val=89.0)
+            if thermal_elevated_c is None
+            else float(thermal_elevated_c)
+        )
+        self.thermal_elevated_restore_c = (
+            _parse_float_env(
+                "DECK_THERMAL_ELEVATED_RESTORE_C",
+                THERMAL_ELEVATED_RESTORE_C,
+                min_val=1.0,
+                max_val=89.0,
+            )
+            if thermal_elevated_restore_c is None
+            else float(thermal_elevated_restore_c)
+        )
+        self.thermal_ceiling_c = (
+            _parse_float_env("DECK_THERMAL_CEILING_C", THERMAL_CEILING_C, min_val=1.0, max_val=89.0)
+            if thermal_ceiling_c is None
+            else float(thermal_ceiling_c)
+        )
+        self.thermal_ceiling_restore_c = (
+            _parse_float_env(
+                "DECK_THERMAL_CEILING_RESTORE_C",
+                THERMAL_CEILING_RESTORE_C,
+                min_val=1.0,
+                max_val=89.0,
+            )
+            if thermal_ceiling_restore_c is None
+            else float(thermal_ceiling_restore_c)
+        )
+
+        self.normal_interval_s = (
+            _parse_int_env("DECK_SCAN_NORMAL_S", SCAN_S, min_val=1)
+            if normal_interval_s is None
+            else int(normal_interval_s)
+        )
+        self.saver_interval_s = (
+            _parse_int_env("DECK_SCAN_SAVER_S", SCAN_SAVER_S, min_val=1)
+            if saver_interval_s is None
+            else int(saver_interval_s)
+        )
+        self.low_interval_s = (
+            _parse_int_env("DECK_SCAN_LOW_S", SCAN_LOW_S, min_val=1)
+            if low_interval_s is None
+            else int(low_interval_s)
+        )
+        self.critical_interval_s = (
+            _parse_int_env("DECK_SCAN_CRITICAL_S", SCAN_CRITICAL_S, min_val=1)
+            if critical_interval_s is None
+            else int(critical_interval_s)
+        )
+        self.saver_dumpsys_interval_s = (
+            _parse_int_env("DECK_SAVER_DUMPSYS_INTERVAL_S", SAVER_DUMPSYS_INTERVAL_S, min_val=1)
+            if saver_dumpsys_interval_s is None
+            else int(saver_dumpsys_interval_s)
+        )
+
+        self._battery_critical = False
+        self._battery_low = False
+        self._battery_saver = False
+        self._thermal_high = False
+        self._thermal_elevated = False
+        self.last_state = None
+
+    def evaluate(self, state=None):
+        if state is None:
+            state = read_power_thermal_state(
+                battery_capacity_path=self.battery_capacity_path,
+                battery_status_path=self.battery_status_path,
+                usb_online_path=self.usb_online_path,
+                thermal_glob=self.thermal_glob,
+            )
+        self.last_state = state
+
+        battery_pct = state.get("battery_pct")
+        external_power = bool(state.get("external_power"))
+        max_temp_c = state.get("max_temp_c")
+
+        # Update battery hysteresis latches (fail-safe clear on external power or missing sysfs)
+        if external_power or battery_pct is None:
+            self._battery_critical = False
+            self._battery_low = False
+            self._battery_saver = False
+        else:
+            if battery_pct < self.battery_critical_pct:
+                self._battery_critical = True
+            elif battery_pct >= self.battery_restore_pct:
+                self._battery_critical = False
+
+            if battery_pct < self.battery_low_pct:
+                self._battery_low = True
+            elif battery_pct >= self.battery_restore_pct:
+                self._battery_low = False
+
+            if battery_pct <= self.battery_saver_pct:
+                self._battery_saver = True
+            elif battery_pct >= self.battery_saver_restore_pct:
+                self._battery_saver = False
+
+        # Update thermal hysteresis latches (applies even when charging/USB online)
+        if max_temp_c is None:
+            self._thermal_high = False
+            self._thermal_elevated = False
+        else:
+            if max_temp_c >= self.thermal_ceiling_c:
+                self._thermal_high = True
+            elif max_temp_c <= self.thermal_ceiling_restore_c:
+                self._thermal_high = False
+
+            if max_temp_c >= self.thermal_elevated_c:
+                self._thermal_elevated = True
+            elif max_temp_c <= self.thermal_elevated_restore_c:
+                self._thermal_elevated = False
+
+        if self._battery_critical:
+            return ScanProfile(
+                tier="critical",
+                scan_interval_s=self.critical_interval_s,
+                active_scan=False,
+                active_scan_min_interval_s=None,
+                dumpsys_enabled=False,
+                dumpsys_min_interval_s=None,
+            )
+        if self._battery_low or self._thermal_high:
+            return ScanProfile(
+                tier="low_battery" if self._battery_low else "high_thermal",
+                scan_interval_s=self.low_interval_s,
+                active_scan=False,
+                active_scan_min_interval_s=None,
+                dumpsys_enabled=False,
+                dumpsys_min_interval_s=None,
+            )
+        if self._battery_saver or self._thermal_elevated:
+            return ScanProfile(
+                tier="battery_saver",
+                scan_interval_s=self.saver_interval_s,
+                active_scan=True,
+                active_scan_min_interval_s=self.saver_interval_s,
+                dumpsys_enabled=True,
+                dumpsys_min_interval_s=self.saver_dumpsys_interval_s,
+            )
+        return ScanProfile(
+            tier="normal",
+            scan_interval_s=self.normal_interval_s,
+            active_scan=True,
+            active_scan_min_interval_s=0,
+            dumpsys_enabled=True,
+            dumpsys_min_interval_s=0,
+        )
+
+
+_CURRENT_POLICY = None
+_CURRENT_POLICY_NOW = None
+_LAST_DUMPSYS_TS = None
+
+
+def _set_current_policy(policy, now=None):
+    global _CURRENT_POLICY, _CURRENT_POLICY_NOW
+    _CURRENT_POLICY = policy
+    _CURRENT_POLICY_NOW = now
+
+
+def _clear_current_policy():
+    global _CURRENT_POLICY, _CURRENT_POLICY_NOW
+    _CURRENT_POLICY = None
+    _CURRENT_POLICY_NOW = None
 
 
 RF_DB_MAX_BYTES = _parse_max_bytes_env("DECK_RF_DB_MAX_BYTES", _DEFAULT_RF_DB_MAX_BYTES)
@@ -396,12 +786,32 @@ def wifiscan_poll(db, oui, st):
             return True
     return False
 
-def wifi_poll(db, oui, st):
-    global _LAST_DUMPSYS_DISCONNECTED
+def wifi_poll(db, oui, st, *, policy=None, now=None):
+    global _LAST_DUMPSYS_DISCONNECTED, _LAST_DUMPSYS_TS
     if wifiscan_poll(db, oui, st):
         return
     r = wpa("SCAN_RESULTS")
     if r.startswith("ERR") or "FAIL" in r or not r.strip():
+        active_policy = _CURRENT_POLICY if policy is None else policy
+        if active_policy is not None:
+            if not active_policy.dumpsys_enabled:
+                st["wifi"] = "STANDBY_PASSIVE"
+                return
+            min_dumpsys_iv = active_policy.dumpsys_min_interval_s or 0
+            if min_dumpsys_iv > 0:
+                cur_now = (
+                    _CURRENT_POLICY_NOW
+                    if (now is None and _CURRENT_POLICY_NOW is not None)
+                    else (time.time() if now is None else now)
+                )
+                if (
+                    _LAST_DUMPSYS_TS is not None
+                    and cur_now >= _LAST_DUMPSYS_TS
+                    and (cur_now - _LAST_DUMPSYS_TS) < min_dumpsys_iv
+                ):
+                    st["wifi"] = "STANDBY_THROTTLED"
+                    return
+                _LAST_DUMPSYS_TS = cur_now
         _LAST_DUMPSYS_DISCONNECTED = False
         raw_rows = dumpsys_bss()
         rows = [
@@ -614,13 +1024,27 @@ def main():
     db = db_init()
     oui = load_oui()
     st = {"ts": None, "sources": {}}
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+    policy = PowerThermalPolicy()
+    decision = policy.evaluate()
+    if decision.active_scan:
+        threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
     last_prune = 0.0
+    last_active_scan_ts = None
     while True:
         t0 = time.time()
+        decision = policy.evaluate()
         try:
-            st = {"ts": time.strftime("%FT%T%z")}
-            wifi_poll(db, oui, st)
+            st = {
+                "ts": time.strftime("%FT%T%z"),
+                "power_tier": decision.tier,
+                "scan_interval_s": decision.scan_interval_s,
+                "active_scan": decision.active_scan,
+            }
+            _set_current_policy(decision, now=t0)
+            try:
+                wifi_poll(db, oui, st)
+            finally:
+                _clear_current_policy()
             usb_poll(db, st)
             lte_poll(db, st)
             if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
@@ -632,7 +1056,16 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(st, f)
             os.replace(tmp, OUT)
-            wpa("SCAN")
+            if decision.active_scan:
+                min_iv = decision.active_scan_min_interval_s or 0
+                if (
+                    min_iv <= 0
+                    or last_active_scan_ts is None
+                    or t0 < last_active_scan_ts
+                    or (t0 - last_active_scan_ts) >= min_iv
+                ):
+                    wpa("SCAN")
+                    last_active_scan_ts = t0
         except Exception as e:
             try:
                 db.rollback()
@@ -640,7 +1073,7 @@ def main():
                 pass
             log("loop error:", e)
         finally:
-            time.sleep(max(1, SCAN_S - (time.time() - t0)))
+            time.sleep(max(1, decision.scan_interval_s - (time.time() - t0)))
 
 if __name__ == "__main__":
     main()

@@ -681,13 +681,22 @@ def alive(path, snapshot=None, proc_root="/proc"):
     return is_python_daemon_alive(path, snapshot)
 
 
-def is_shell_daemon_alive(script_path, snapshot):
-    """Return True only if a shell interpreter is directly executing script_path (not sh -c)."""
-    for _pid, argv in snapshot:
+def find_shell_daemon_pids(script_path, snapshot):
+    """Return all PIDs (as ints) whose cmdline directly executes script_path via a shell interpreter."""
+    pids = []
+    for pid, argv in snapshot:
         if len(argv) >= 2 and os.path.basename(argv[0]) in ("sh", "bash", "dash", "ash"):
             if argv[1] == script_path:
-                return True
-    return False
+                try:
+                    pids.append(int(pid))
+                except ValueError:
+                    continue
+    return pids
+
+
+def is_shell_daemon_alive(script_path, snapshot):
+    """Return True only if a shell interpreter is directly executing script_path (not sh -c)."""
+    return bool(find_shell_daemon_pids(script_path, snapshot))
 
 
 def find_kiosk_pid(package, snapshot):
@@ -786,7 +795,10 @@ def _evaluate_battery_shedding(
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
-        log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+        log_line(
+            "[SUP] battery cap=%d%% shed_daemons: %s ble_poll.sh"
+            % (cap, " ".join(SHED_DAEMON_REL))
+        )
         for rel in SHED_DAEMON_REL:
             daemon_path = os.path.join(base_deck, rel)
             for pid in find_python_daemon_pids(daemon_path, snapshot):
@@ -796,6 +808,14 @@ def _evaluate_battery_shedding(
                     pass
                 except OSError as exc:
                     log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+        ble_script = os.path.join(base_deck, "ble_poll.sh")
+        for pid in find_shell_daemon_pids(ble_script, snapshot):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                log_line("[SUP] battery shed_daemons failed SIGTERM ble_poll.sh pid=%d: %s" % (pid, exc))
 
     if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
         shed_state["shed_ui"] = False
@@ -914,7 +934,9 @@ def run_cycle(
 
     # 3. Optional BLE presence daemon (ble_poll.sh)
     ble_script = os.path.join(base_deck, "ble_poll.sh")
-    if is_shell_daemon_alive(ble_script, snapshot):
+    if bstate.get("shed_daemons"):
+        _clear_refusal("ble_poll", state)
+    elif is_shell_daemon_alive(ble_script, snapshot):
         _clear_refusal("ble_poll", state)
     else:
         ok, err = check_ble_poll_target(ble_script, legacy_ble=legacy_ble, expected_uid=uid)

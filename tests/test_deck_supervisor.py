@@ -869,6 +869,63 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
 
+    def test_drop_to_7_sheds_ble_poll_and_restores_at_22_while_keeping_rf_collector(self):
+        self.assertNotIn("rf_collector.py", deck_supervisor.SHED_DAEMON_REL)
+        ble_script = os.path.join(self.deck, "ble_poll.sh")
+        _make_script(ble_script, 0o700, content="#!/system/bin/sh\n")
+
+        # Populate all core daemons + running ble_poll.sh
+        self._populate_procs(include_kiosk=True)
+        ble_pid = 260
+        _make_fake_proc(
+            self.proc_root,
+            {str(ble_pid): [deck_supervisor.SH_BIN, ble_script]},
+        )
+
+        self._set_capacity("7\n")
+        refusal_state = {}
+        shed_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertIn((ble_pid, signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # After ble_poll.sh exits, supervisor must NOT relaunch it at 7% or 21%
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        for cap_val in ("7\n", "21\n"):
+            self._set_capacity(cap_val)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                self._run_once(refusal_state, shed_state)
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertEqual(m_call.call_count, 0)
+
+        # At 22%, supervisor restores core shed daemons and relaunches ble_poll.sh
+        self._set_capacity("22\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 8200 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state)
+
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertIn([deck_supervisor.SH_BIN, ble_script], spawned)
+
     def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
         default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT
         self.assertGreater(default, 0)
