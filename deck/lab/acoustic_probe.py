@@ -553,6 +553,7 @@ def run_capture_probe(
         "active_mode": bool(active_mode),
         "status": None,
         "returncode": None,
+        "play_returncode": None,
         "clean_sigint_exit": False,
         "n_frames": 0,
         "non_zero_frames": 0,
@@ -575,12 +576,7 @@ def run_capture_probe(
         base["detail"] = "yielded on stop signal"
         return base
 
-    lock_fh = acquire_alsa_lock_nb(alsa_lock)
-    if lock_fh is None:
-        base["status"] = STANDBY_ALSA_BUSY
-        base["detail"] = "lock held: %s" % alsa_lock
-        return base
-
+    lock_fh = None
     cap_proc = None
     play_proc = None
     cap_wav = None
@@ -600,6 +596,17 @@ def run_capture_probe(
                 freq_start_hz=carrier_hz,
                 freq_end_hz=chirp_end_hz,
             )
+
+        if stop_requested():
+            base["status"] = STANDBY_ALSA_BUSY
+            base["detail"] = "yielded on stop signal"
+            return base
+
+        lock_fh = acquire_alsa_lock_nb(alsa_lock)
+        if lock_fh is None:
+            base["status"] = STANDBY_ALSA_BUSY
+            base["detail"] = "lock held: %s" % alsa_lock
+            return base
 
         cap_cmd = [
             tinycap_bin,
@@ -636,18 +643,38 @@ def run_capture_probe(
                     break
                 if cap_proc.poll() is not None:
                     break
+                if play_proc is not None:
+                    play_poll = play_proc.poll()
+                    if play_poll is not None and play_poll != 0:
+                        break
                 time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
         base["returncode"] = rc
         base["clean_sigint_exit"] = (rc == 0)
 
+        play_ok = True
         if play_proc is not None:
-            _stop_child(play_proc, prefer_sigint=False)
+            play_terminated_by_us = play_proc.poll() is None
+            play_rc = _stop_child(play_proc, prefer_sigint=False)
+            play_proc = None
+            base["play_returncode"] = play_rc
+            play_ok = (play_rc == 0) or (
+                play_terminated_by_us and play_rc == -signal.SIGTERM
+            )
+
+        release_alsa_lock(lock_fh)
+        lock_fh = None
 
         if stop_requested():
             base["status"] = STANDBY_ALSA_BUSY
             base["detail"] = "yielded on stop signal"
+            return base
+
+        if active_mode and not play_ok:
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            base["detail"] = "tinyplay exited with code %s" % base["play_returncode"]
             return base
 
         if rc != 0:
@@ -683,6 +710,7 @@ def run_capture_probe(
         _stop_child(play_proc, prefer_sigint=False)
         _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         release_alsa_lock(lock_fh)
+        lock_fh = None
         for path in (cap_wav, (cap_wav + ".ready") if cap_wav else None, stim_wav):
             if path and os.path.exists(path):
                 try:
@@ -834,7 +862,12 @@ def run_probe_suite(
         "ts": time.strftime("%FT%T%z"),
         "status": overall,
         "mode": "active" if active_mode else "passive",
-        "alsa_device": {"card": card, "capture_dev": capture_dev, "lock": alsa_lock},
+        "alsa_device": {
+            "card": card,
+            "capture_dev": capture_dev,
+            "play_dev": play_dev,
+            "lock": alsa_lock,
+        },
         "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
         "probes": probes,
         "active_probe": active_result,
@@ -891,6 +924,24 @@ def parse_args(argv=None):
     )
     parser.add_argument("--tinycap", default=TINYCAP, help="Path to tinycap binary")
     parser.add_argument("--tinyplay", default=TINYPLAY, help="Path to tinyplay binary")
+    parser.add_argument(
+        "--card",
+        type=int,
+        default=ALSA_CARD,
+        help=f"ALSA card number (default: {ALSA_CARD})",
+    )
+    parser.add_argument(
+        "--capture-dev",
+        type=int,
+        default=ALSA_CAPTURE_DEV,
+        help=f"ALSA capture PCM device number (default: {ALSA_CAPTURE_DEV})",
+    )
+    parser.add_argument(
+        "--play-dev",
+        type=int,
+        default=None,
+        help="Optional ALSA playback PCM device number for tinyplay -d",
+    )
     parser.add_argument("--lock", default=ALSA_LOCK, help="Shared ALSA lock file path")
     parser.add_argument(
         "--output",
@@ -919,6 +970,9 @@ def main(argv=None):
         tinyplay_bin=args.tinyplay,
         alsa_lock=args.lock,
         out_path=args.output,
+        card=args.card,
+        capture_dev=args.capture_dev,
+        play_dev=args.play_dev,
     )
     sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return 0
