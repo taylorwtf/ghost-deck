@@ -1840,5 +1840,585 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
+# ==============================================================================
+# 15. boot/99-deck.sh Wi-Fi scan bind mount hardening
+# ==============================================================================
+BOOT_99_CONTENT=$(cat "$REPO_ROOT/boot/99-deck.sh")
+assert_not_contains "99-deck.sh has no hardcoded uid 10154" "10154" "$BOOT_99_CONTENT"
+
+# 15a. get_gid() returns numeric gid and fails closed on missing/invalid paths
+_gid_actual=$(get_gid "$TMPDIR_ROOT") || _gid_actual=""
+case "$_gid_actual" in
+  ''|*[!0-9]*) fail "get_gid returns numeric gid for existing dir" "got '$_gid_actual'" ;;
+  *) pass "get_gid returns numeric gid for existing dir" ;;
+esac
+if get_gid "$TMPDIR_ROOT/does_not_exist_gid" >/dev/null 2>&1; then
+  fail "get_gid fails closed for missing path" "returned 0"
+else
+  pass "get_gid fails closed for missing path"
+fi
+
+# 15b. Normal bind mount (absent files dir) uses dynamic UID/GID and is idempotent
+setup_case "wifiscan_mount_dynamic_uid_and_idempotent"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() mounts wifiscan dir when package is present"
+else
+  fail "prep() mounts wifiscan dir when package is present" "returned non-zero: $MOUNT_ERR"
+fi
+if [ -d "$WS_SRC" ] && [ ! -L "$WS_SRC" ]; then
+  pass "prep() creates absent wifiscan files dir"
+else
+  fail "prep() creates absent wifiscan files dir" "directory missing"
+fi
+CHOWN_LOG_CONTENT=$(cat "$STATE_DIR/chown.log")
+CHMOD_LOG_CONTENT=$(cat "$STATE_DIR/chmod.log")
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() chowns new wifiscan files dir with -h and dynamic uid:gid" "-h 10234:10234 $WS_SRC" "$CHOWN_LOG_CONTENT"
+assert_not_contains "prep() never chowns with hardcoded uid 10154" "10154" "$CHOWN_LOG_CONTENT"
+assert_contains "prep() chmods new wifiscan files dir to 755" "755 $WS_SRC" "$CHMOD_LOG_CONTENT"
+assert_contains "prep() bind-mounts wifiscan source to chroot destination" "-o bind $WS_SRC $WS_DST" "$MOUNT_LOG_CONTENT"
+
+# Second prep() call must be idempotent (0 additional mount/chown/chmod calls)
+: > "$STATE_DIR/mount.log"
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+if prep; then
+  pass "prep() is idempotent when wifiscan mount is already present"
+else
+  fail "prep() is idempotent when wifiscan mount is already present" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() invokes mount 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+assert_eq "second prep() invokes chown 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "second prep() invokes chmod 0 times for wifiscan" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 15c. Existing files dir: matching UID skips chown; mismatched UID repairs with chown -h
+setup_case "wifiscan_existing_files_matching_uid"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() mounts existing wifiscan files dir with matching uid"
+else
+  fail "prep() mounts existing wifiscan files dir with matching uid" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "existing matching-uid files dir skips chown" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "existing matching-uid files dir skips chmod" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+assert_contains "existing matching-uid files dir is bind-mounted" "-o bind $WS_SRC $WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_existing_files_mismatched_uid"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10288\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10288\n'
+    exit 0
+  fi
+fi
+if [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10154\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() repairs mismatched uid on existing wifiscan files dir"
+else
+  fail "prep() repairs mismatched uid on existing wifiscan files dir" "returned non-zero: $MOUNT_ERR"
+fi
+CHOWN_LOG_CONTENT=$(cat "$STATE_DIR/chown.log")
+assert_contains "mismatched uid repaired with chown -h dynamic uid:gid" "-h 10288:10288 $WS_SRC" "$CHOWN_LOG_CONTENT"
+assert_not_contains "mismatched uid repair never uses 10154" "10154" "$CHOWN_LOG_CONTENT"
+assert_contains "repaired wifiscan files dir is bind-mounted" "-o bind $WS_SRC $WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 15d. Absent package dir skips mount cleanly without creating directories
+setup_case "wifiscan_absent_pkg"
+WS_PKG="$CASE_DIR/not_installed_pkg"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when wifiscan package is absent"
+else
+  fail "prep() returns 0 when wifiscan package is absent" "returned non-zero: $MOUNT_ERR"
+fi
+if [ ! -e "$WS_PKG" ] && [ ! -e "$WS_DST" ]; then
+  pass "absent wifiscan package creates neither host nor chroot dirs"
+else
+  fail "absent wifiscan package creates neither host nor chroot dirs" "unexpected directory created"
+fi
+assert_eq "absent wifiscan package invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_not_contains "absent wifiscan package invokes mount 0 times for wifiscan" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 15e. Symlink refusal on package dir, source dir, and target dir
+setup_case "wifiscan_symlink_pkg"
+WS_REAL="$CASE_DIR/real_pkg"
+WS_PKG="$CASE_DIR/link_pkg"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_REAL/files"
+ln -s "$WS_REAL" "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan package dir symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan package dir symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan package dir is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "symlink wifiscan package dir logs refusal warning" "wifiscan package dir" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_symlink_src"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_VICTIM="$CASE_DIR/victim_dir"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG" "$WS_VICTIM"
+ln -s "$WS_VICTIM" "$WS_SRC"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+: > "$STATE_DIR/chmod.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+cat > "$MOCK_BIN/chmod" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chmod.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chmod"
+hash -r
+
+if prep; then
+  pass "prep() stays healthy when wifiscan source symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan source symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan source is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan source invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_eq "symlink wifiscan source invokes chmod 0 times" "0" "$(wc -l < "$STATE_DIR/chmod.log" | tr -d ' ')"
+assert_contains "symlink wifiscan source logs refusal warning" "wifiscan source" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_symlink_dst"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_VICTIM="$CASE_DIR/victim_dst"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG/files" "$WS_VICTIM" "$(dirname "$WS_DST")"
+ln -s "$WS_VICTIM" "$WS_DST"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan target symlink is refused"
+else
+  fail "prep() stays healthy when wifiscan target symlink is refused" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "symlink wifiscan target is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "symlink wifiscan target invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "symlink wifiscan target logs refusal warning" "wifiscan target" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 15f. Refuses wifiscan mount when package dir is owned by uid 0 or stat fails
+setup_case "wifiscan_uid_zero_refused"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan package dir has uid 0"
+else
+  fail "prep() stays healthy when wifiscan package dir has uid 0" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "uid 0 wifiscan package dir is not mounted" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "uid 0 wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "uid 0 wifiscan package dir logs refusal warning" "owned by uid 0" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+setup_case "wifiscan_stat_failure_refused"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_PKG"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+: > "$STATE_DIR/chown.log"
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ]; then
+  exit 1
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/chown" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$STATE_DIR/chown.log"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/chown"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when stat fails on wifiscan package dir"
+else
+  fail "prep() stays healthy when stat fails on wifiscan package dir" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "stat failure on wifiscan package dir skips mount" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+assert_eq "stat failure on wifiscan package dir invokes chown 0 times" "0" "$(wc -l < "$STATE_DIR/chown.log" | tr -d ' ')"
+assert_contains "stat failure on wifiscan package dir logs refusal warning" "failed to stat uid/gid" "$(cat "$HOST_LOG")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
+# 15g. mkdir -p error on wifiscan destination logs degraded warning with stderr
+setup_case "wifiscan_dst_mkdir_failure"
+WS_PKG="$CASE_DIR/pkg_wifiscan"
+WS_SRC="$WS_PKG/files"
+WS_DST="$CH/data/adb/edge-core/wifiscan"
+mkdir -p "$WS_SRC" "$CH/data/adb"
+printf 'blocker\n' > "$CH/data/adb/edge-core"
+WIFISCAN_PKG_DIR="$WS_PKG"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+cat > "$MOCK_BIN/stat" <<EOF
+#!/bin/sh
+if [ "\$3" = "$WS_PKG" ] || [ "\$3" = "$WS_SRC" ]; then
+  if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+  if [ "\$1" = "-c" ] && [ "\$2" = "%g" ]; then
+    printf '10234\n'
+    exit 0
+  fi
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%u" ]; then
+  printf '0\n'
+  exit 0
+fi
+if [ "\$1" = "-c" ] && [ "\$2" = "%a" ]; then
+  printf '700\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/stat"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when wifiscan destination mkdir fails"
+else
+  fail "prep() stays healthy when wifiscan destination mkdir fails" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "wifiscan destination mkdir failure logs degraded warning" "WARN optional mount degraded: failed to create $WS_DST" "$LOG_CONTENT"
+assert_not_contains "wifiscan destination mkdir failure does not silence stderr" "no stderr" "$LOG_CONTENT"
+assert_not_contains "wifiscan destination mkdir failure skips mount" "$WS_DST" "$(cat "$STATE_DIR/mount.log")"
+WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+WIFISCAN_SRC=""
+WIFISCAN_DST=""
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
