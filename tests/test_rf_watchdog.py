@@ -1148,6 +1148,73 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("No space left on device", stderr_buf.getvalue())
         self.assertIn("temporary write failure", stderr_buf.getvalue())
 
+    def test_exp_backoff_progression_clamping_and_edge_cases(self):
+        # Normal progression for default 5.0s base / 60.0s cap
+        self.assertEqual(
+            [rf_watchdog.exp_backoff(5.0, 60.0, f) for f in range(1, 7)],
+            [5.0, 10.0, 20.0, 40.0, 60.0, 60.0],
+        )
+
+        # High failure counts that previously raised OverflowError on 2 ** (fails - 1)
+        for fails in (1024, 1025, 1026, 5000, 10**9):
+            self.assertEqual(rf_watchdog.exp_backoff(5.0, 60.0, fails), 60.0)
+
+        # Fractional / small base
+        self.assertAlmostEqual(rf_watchdog.exp_backoff(0.15, 1.0, 1), 0.15)
+        self.assertAlmostEqual(rf_watchdog.exp_backoff(0.15, 1.0, 2), 0.30)
+        self.assertAlmostEqual(rf_watchdog.exp_backoff(0.15, 1.0, 3), 0.60)
+        self.assertEqual(rf_watchdog.exp_backoff(0.15, 1.0, 4), 1.0)
+        self.assertEqual(rf_watchdog.exp_backoff(0.15, 1.0, 1025), 1.0)
+
+        # Edge cases: fails <= 0, base <= 0, cap <= 0, base >= cap
+        for fails in (0, -1, -100):
+            self.assertEqual(rf_watchdog.exp_backoff(5.0, 60.0, fails), 0.0)
+        for bad_base in (0.0, -5.0):
+            self.assertEqual(rf_watchdog.exp_backoff(bad_base, 60.0, 1), 0.0)
+            self.assertEqual(rf_watchdog.exp_backoff(bad_base, 60.0, 1025), 0.0)
+        for bad_cap in (0.0, -10.0):
+            self.assertEqual(rf_watchdog.exp_backoff(5.0, bad_cap, 1), 0.0)
+            self.assertEqual(rf_watchdog.exp_backoff(5.0, bad_cap, 1025), 0.0)
+        self.assertEqual(rf_watchdog.exp_backoff(60.0, 60.0, 1), 60.0)
+        self.assertEqual(rf_watchdog.exp_backoff(120.0, 60.0, 1), 60.0)
+        self.assertEqual(rf_watchdog.exp_backoff(120.0, 60.0, 1025), 60.0)
+
+    def test_main_loop_survives_over_1025_consecutive_errors_and_resets_on_recovery(self):
+        import io
+
+        initial_base = {"bssids": {}, "ssid_bss": {}}
+        sleeps = []
+        attempt = {"n": 0}
+        stderr_buf = io.StringIO()
+
+        def failing_then_recovering_cycle(base, alerts, dirty=False):
+            attempt["n"] += 1
+            n = attempt["n"]
+            if n <= 1030:
+                raise OSError("persistent outage")
+            if n == 1031:
+                return base, alerts, False
+            raise OSError("new error after recovery")
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 1032:
+                raise KeyboardInterrupt()
+
+        with mock.patch("rf_watchdog.load_base", return_value=(initial_base, False)), \
+             mock.patch("rf_watchdog.load_alerts", return_value=[]), \
+             mock.patch("rf_watchdog.run_cycle", side_effect=failing_then_recovering_cycle), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(KeyboardInterrupt):
+                rf_watchdog.main()
+
+        self.assertEqual(len(sleeps), 1032)
+        self.assertEqual(sleeps[:5], [5.0, 10.0, 20.0, 40.0, 60.0])
+        self.assertTrue(all(d == rf_watchdog.LOOP_BACKOFF_MAX for d in sleeps[5:1030]))
+        self.assertEqual(sleeps[1030], rf_watchdog.CYCLE)
+        self.assertEqual(sleeps[1031], rf_watchdog.LOOP_BACKOFF_BASE)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
@@ -1420,6 +1487,73 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+    def test_ha_deliver_high_failure_count_clamps_cooldown_and_recovers(self):
+        rf_watchdog.HA_BACKOFF_BASE = 5.0
+        rf_watchdog.HA_BACKOFF_MAX = 60.0
+        rf_watchdog._ha_consec_fails = 1024
+        rf_watchdog._ha_cooldown_until = 0.0
+
+        now_val = [1000.0]
+
+        def fake_monotonic():
+            return now_val[0]
+
+        # Failure #1025 and #1026 must not raise OverflowError and must set cooldown to now + 60.0.
+        with mock.patch("rf_watchdog.time.monotonic", side_effect=fake_monotonic), \
+             mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=OSError("unreachable")):
+            rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {"cycle": 1})
+            self.assertEqual(rf_watchdog._ha_consec_fails, 1025)
+            self.assertEqual(rf_watchdog._ha_cooldown_until, 1060.0)
+
+            # Advance past cooldown and fail again (#1026).
+            now_val[0] = 1061.0
+            rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {"cycle": 2})
+            self.assertEqual(rf_watchdog._ha_consec_fails, 1026)
+            self.assertEqual(rf_watchdog._ha_cooldown_until, 1121.0)
+
+        # Advance past cooldown and succeed -> resets failure counter and cooldown.
+        now_val[0] = 1122.0
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = b"{}"
+        with mock.patch("rf_watchdog.time.monotonic", side_effect=fake_monotonic), \
+             mock.patch("rf_watchdog.urllib.request.urlopen", return_value=resp):
+            rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {"cycle": 3})
+            self.assertEqual(rf_watchdog._ha_consec_fails, 0)
+            self.assertEqual(rf_watchdog._ha_cooldown_until, 0.0)
+
+    def test_ha_worker_loop_survives_unexpected_error_without_respawn_and_stops_cleanly(self):
+        import io
+
+        delivered = []
+        stderr_buf = io.StringIO()
+
+        def flaky_deliver(entity, state, attrs):
+            if attrs.get("boom"):
+                raise RuntimeError("unexpected delivery crash")
+            delivered.append((entity, state, attrs))
+
+        with mock.patch("rf_watchdog._ha_deliver", side_effect=flaky_deliver), \
+             mock.patch("sys.stderr", stderr_buf):
+            self.assertTrue(rf_watchdog.ha_push("sensor.rfdeck_alert", "ERR", {"boom": True}))
+            worker_before = rf_watchdog._ha_worker
+            self.assertIsNotNone(worker_before)
+            rf_watchdog._ha_queue.join()
+
+            # Worker thread must stay alive after the unexpected exception (no respawn).
+            self.assertTrue(worker_before.is_alive())
+            self.assertTrue(rf_watchdog.ha_push("sensor.rfdeck_link", "LIVE", {"ok": True}))
+            self.assertIs(rf_watchdog._ha_worker, worker_before)
+            rf_watchdog._ha_queue.join()
+
+            self.assertEqual(delivered, [("sensor.rfdeck_link", "LIVE", {"ok": True})])
+            self.assertIn("RuntimeError", stderr_buf.getvalue())
+            self.assertIn("unexpected delivery crash", stderr_buf.getvalue())
+
+            # _HA_STOP must still terminate the worker cleanly.
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+            self.assertFalse(worker_before.is_alive())
 
 
 if __name__ == "__main__":

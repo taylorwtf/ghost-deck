@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -24,6 +24,25 @@ SQLITE_TIMEOUT = 15
 SQLITE_BUSY_TIMEOUT_MS = 15000
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
+
+
+def exp_backoff(base, cap, fails):
+    """Compute capped exponential backoff without overflowing float exponents."""
+    if fails <= 0 or base <= 0 or cap <= 0:
+        return 0.0
+    base = float(base)
+    cap = float(cap)
+    if base >= cap:
+        return cap
+    shift = int(fails) - 1
+    _, be = math.frexp(base)
+    _, ce = math.frexp(cap)
+    if shift >= ce - be + 1:
+        return cap
+    try:
+        return min(cap, math.ldexp(base, shift))
+    except OverflowError:
+        return cap
 EVIL_TWIN_RECENCY_S = 300
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
@@ -96,7 +115,7 @@ def _ha_deliver(entity, state, attrs):
         _ha_cooldown_until = 0.0
     except Exception:
         _ha_consec_fails += 1
-        delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
+        delay = exp_backoff(HA_BACKOFF_BASE, HA_BACKOFF_MAX, _ha_consec_fails)
         _ha_cooldown_until = time.monotonic() + delay
 
 
@@ -108,6 +127,12 @@ def _ha_worker_loop(q):
                 return
             entity, state, attrs = item
             _ha_deliver(entity, state, attrs)
+        except Exception as exc:
+            print(
+                f"{now()} rf_watchdog ha worker error ({type(exc).__name__}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             q.task_done()
 
@@ -491,7 +516,7 @@ def main():
             delay = CYCLE
         except Exception as exc:
             consec_errs += 1
-            delay = min(LOOP_BACKOFF_MAX, LOOP_BACKOFF_BASE * (2 ** (consec_errs - 1)))
+            delay = exp_backoff(LOOP_BACKOFF_BASE, LOOP_BACKOFF_MAX, consec_errs)
             print(
                 f"{now()} rf_watchdog cycle error ({type(exc).__name__}): {exc}; retrying in {delay:.1f}s",
                 file=sys.stderr,
