@@ -330,7 +330,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         expected_cmds = [
             ["/usr/bin/python3", "-u", path] for path in self.core_paths
         ] + [
-            ["/usr/bin/python3", "-u", lab_script],
+            ["/usr/bin/python3", "-u", lab_script, "--transitions-only"],
             ["/system/bin/sh", ble_script],
         ]
         self.assertEqual(spawned, expected_cmds)
@@ -338,6 +338,37 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
             am_calls,
             [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
         )
+
+    def test_wifi_motion_lab_log_samples_env_override(self):
+        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
+        _make_script(lab_script, 0o700)
+        self._populate_all_core_and_kiosk_running()
+
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 4321
+            return m
+
+        with mock.patch.dict(os.environ, {"DECK_WIFI_MOTION_LAB_LOG_SAMPLES": "1"}), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=True,
+            )
+
+        self.assertEqual(spawned, [["/usr/bin/python3", "-u", lab_script]])
 
     def test_refuses_untrusted_core_daemon_and_untrusted_lab_flag(self):
         # Make talk_ptt.py world-writable -> must be refused, not spawned
@@ -442,7 +473,14 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         _make_fake_proc(self.proc_root, procs)
         return pid_by_rel
 
-    def _run_once(self, refusal_state, shed_state, cap_path=None, log_path=None):
+    def _run_once(
+        self,
+        refusal_state,
+        shed_state,
+        cap_path=None,
+        log_path=None,
+        enable_wifi_motion_lab=False,
+    ):
         deck_supervisor.run_cycle(
             deck_dir=self.deck,
             log_path=self.log_path if log_path is None else log_path,
@@ -453,7 +491,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             refusal_state=refusal_state,
             run_periodic=False,
             kiosk_wait=0,
-            enable_wifi_motion_lab=False,
+            enable_wifi_motion_lab=enable_wifi_motion_lab,
             battery_capacity_path=self.cap_path if cap_path is None else cap_path,
             shed_state=shed_state,
         )
@@ -563,8 +601,12 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         self.assertTrue(shed_state["shed_ui"])
         self.assertTrue(shed_state["shed_daemons"])
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
         expected_killed = [
-            (pid_by_rel[rel], signal.SIGTERM) for rel in deck_supervisor.SHED_DAEMON_REL
+            (pid_by_rel[rel], signal.SIGTERM) for rel in core_shed_rels
         ]
         self.assertEqual(killed, expected_killed)
         # Never invokes deck_cycle.py
@@ -638,9 +680,13 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_ui"])
         self.assertFalse(shed_state["shed_daemons"])
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
         expected_spawned = [
             ["/usr/bin/python3", "-u", os.path.join(self.deck, rel)]
-            for rel in deck_supervisor.SHED_DAEMON_REL
+            for rel in core_shed_rels
         ]
         self.assertEqual(spawned, expected_spawned)
         self.assertEqual(
@@ -676,7 +722,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         self.assertFalse(fresh_shed_state["shed_ui"])
         self.assertFalse(fresh_shed_state["shed_daemons"])
-        self.assertEqual(len(spawned), len(deck_supervisor.SHED_DAEMON_REL))
+        core_shed_rels = [
+            rel for rel in deck_supervisor.SHED_DAEMON_REL
+            if rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        self.assertEqual(len(spawned), len(core_shed_rels))
         self.assertEqual(
             calls,
             [["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"]],
@@ -760,6 +810,65 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         with open(self.kmsg_path, "r", encoding="utf-8") as fh:
             kmsg_text = fh.read()
         self.assertIn("[ghost-deck] [SUP] battery cap=14% shed_ui", kmsg_text)
+
+    def test_drop_to_7_sheds_wifi_motion_lab_and_restores_at_22(self):
+        self.assertIn("lab/wifi_motion_lab.py", deck_supervisor.SHED_DAEMON_REL)
+        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
+        _make_script(lab_script, 0o700, content="#!/usr/bin/env python3\n")
+
+        # Populate all core daemons + running wifi_motion_lab.py (launched with --transitions-only)
+        pid_by_rel = self._populate_procs(include_kiosk=True)
+        lab_pid = 250
+        _make_fake_proc(
+            self.proc_root,
+            {str(lab_pid): ["/usr/bin/python3", "-u", lab_script, "--transitions-only"]},
+        )
+
+        self._set_capacity("7\n")
+        refusal_state = {}
+        shed_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertIn((lab_pid, signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # After shed daemons (including wifi_motion_lab.py) exit, supervisor must NOT
+        # relaunch wifi_motion_lab.py at 7% or 21% even though opted in.
+        self._populate_procs(exclude_rels=deck_supervisor.SHED_DAEMON_REL, include_kiosk=False)
+        for cap_val in ("7\n", "21\n"):
+            self._set_capacity(cap_val)
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+                 mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+                self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+            self.assertEqual(m_popen.call_count, 0)
+            self.assertEqual(m_call.call_count, 0)
+
+        # At 22%, supervisor restores core shed daemons and relaunches wifi_motion_lab.py
+        # with --transitions-only.
+        self._set_capacity("22\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 8100 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once(refusal_state, shed_state, enable_wifi_motion_lab=True)
+
+        self.assertFalse(shed_state["shed_daemons"])
+        self.assertIn(["/usr/bin/python3", "-u", lab_script, "--transitions-only"], spawned)
 
     def test_android_cmd_timeout_parser_falls_back_on_invalid_values(self):
         default = deck_supervisor.ANDROID_CMD_DEFAULT_TIMEOUT

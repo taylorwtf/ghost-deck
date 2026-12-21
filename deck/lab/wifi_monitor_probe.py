@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+"""Isolated opt-in prima con_mode=4 radiotap capture probe for TB-X704V.
+
+Captures raw IEEE 802.11 radiotap frames while ``prima`` (``qcacld-1.0`` on
+kernel ``3.18.140``) is temporarily placed in monitor mode via
+``/sys/module/wlan/parameters/con_mode = 4`` and persists per-frame summaries
+or 100 ms binned per-BSSID RSSI vectors into
+``/data/local/lab/wifi_monitor_probe/`` via ``RotatingJsonlWriter``.
+
+Guardrails:
+- STRICTLY OPT-IN: Requires ``--allow-monitor-mode`` and a bounded
+  ``--duration-s``. Never auto-started by ``deck_supervisor.py`` or
+  ``deck_watchdog.sh``, and never touches ``rf.db`` or ``:8400``.
+- ZERO-MOCK: Pure stdlib parsing of real radiotap + 802.11 MAC headers. Never
+  fabricates frames, BSSIDs, RSSI, noise, or modulation fields. Missing sysfs,
+  insufficient privileges, or lock contention degrade cleanly to ``STANDBY``.
+- OFFLINE-FIRST: Python 3 standard library only; zero external dependencies
+  and zero network calls.
+- SELF-HEALING: Restores ``con_mode`` to its prior value (typically ``0`` STA
+  mode) via ``try/finally``, ``SIGINT``/``SIGTERM`` handlers, an ``atexit``
+  safety net, and a persisted ``con_mode_state.json`` crash-recovery watchdog.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import dataclasses
+import errno
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+        load_json_opt,
+        utc_iso,
+        write_json_atomic,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_path,
+        load_json_opt,
+        utc_iso,
+        write_json_atomic,
+    )
+
+MODULE_NAME = "wifi_monitor_probe"
+DEFAULT_IFACE = "wlan0"
+DEFAULT_CON_MODE_PATH = "/sys/module/wlan/parameters/con_mode"
+CON_MODE_STA = 0
+CON_MODE_MONITOR = 4
+
+DEFAULT_DURATION_S = 60.0
+MAX_DURATION_S = 600.0
+DEFAULT_BIN_MS = 100
+DEFAULT_POLL_TIMEOUT_S = 0.1
+DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
+DEFAULT_JSONL_BACKUPS_COUNT = DEFAULT_JSONL_BACKUPS
+
+DEFAULT_LOCKFILE = str(lab_runtime_path(MODULE_NAME, "wifi_monitor_probe.lock"))
+DEFAULT_STATE_FILE = str(lab_runtime_path(MODULE_NAME, "con_mode_state.json"))
+DEFAULT_JSONL_FILE = str(lab_runtime_path(MODULE_NAME, "radiotap_capture.jsonl"))
+
+# Status / reason constants
+STATUS_LIVE = "LIVE"
+STATUS_STANDBY = "STANDBY"
+REASON_OK = "OK"
+REASON_OPT_IN_REQUIRED = "MONITOR_MODE_OPT_IN_REQUIRED"
+REASON_CON_MODE_UNAVAILABLE = "CON_MODE_UNAVAILABLE"
+REASON_RAW_SOCKET_UNAVAILABLE = "RAW_SOCKET_UNAVAILABLE"
+REASON_WATCHDOG_RESTORED = "WATCHDOG_RESTORED"
+REASON_WATCHDOG_CLEAN = "WATCHDOG_CLEAN"
+
+# On-device hardware assumptions tracked explicitly for TB-X704V prima 3.18.140
+UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
+    "Live prima (qcacld-1.0) con_mode=4 transition latency and wlan0 interface "
+    "re-up behavior after returning to con_mode=0 require on-device verification.",
+    "Exact radiotap present-field bitmask emitted by TB-X704V prima 3.18.140 "
+    "(e.g., presence of dBm noise, MCS, and VHT fields) requires on-device capture.",
+)
+
+# Radiotap standard field table: bit -> (align, size)
+# Reference: https://www.radiotap.org/fields/defined and Linux net/wireless/radiotap.c
+_RADIOTAP_FIELD_SPECS: Dict[int, Tuple[int, int]] = {
+    0: (8, 8),    # TSFT (u64 microseconds)
+    1: (1, 1),    # Flags (u8)
+    2: (1, 1),    # Rate (u8, units of 500 kbps)
+    3: (2, 4),    # Channel (u16 freq MHz, u16 flags)
+    4: (2, 2),    # FHSS (u8 hop set, u8 hop pattern)
+    5: (1, 1),    # dBm Antenna Signal (s8)
+    6: (1, 1),    # dBm Antenna Noise (s8)
+    7: (2, 2),    # Lock Quality (u16)
+    8: (2, 2),    # TX Attenuation (u16)
+    9: (2, 2),    # dB TX Attenuation (u16)
+    10: (1, 1),   # dBm TX Power (s8)
+    11: (1, 1),   # Antenna (u8)
+    12: (1, 1),   # dB Antenna Signal (u8)
+    13: (1, 1),   # dB Antenna Noise (u8)
+    14: (2, 2),   # RX Flags (u16)
+    15: (2, 2),   # TX Flags (u16)
+    16: (1, 1),   # RTS Retries (u8)
+    17: (1, 1),   # Data Retries (u8)
+    # Bit 18 is unassigned/deprecated XChannel; intentionally omitted so parser stops safely.
+    19: (1, 3),   # MCS (u8 known, u8 flags, u8 mcs)
+    20: (4, 8),   # A-MPDU status (u32 ref, u16 flags, u8 delim_crc, u8 reserved)
+    21: (2, 12),  # VHT (u16 known, u8 flags, u8 bw, u8[4] mcs_nss, u8 coding, u8 gid, u16 paid)
+    22: (8, 12),  # Timestamp (u64 ts, u16 accuracy, u8 unit_pos, u8 flags)
+    23: (2, 12),  # HE (6 x u16)
+    24: (2, 12),  # HE-MU (u16 flags1, u16 flags2, 4 x u8, 2 x u16)
+}
+
+_FRAME_TYPE_NAMES: Dict[int, str] = {
+    0: "mgmt",
+    1: "ctrl",
+    2: "data",
+    3: "ext",
+}
+
+_MCS_BW_MAP: Dict[int, str] = {
+    0: "20",
+    1: "40",
+    2: "20L",
+    3: "20U",
+}
+
+_VHT_BW_MAP: Dict[int, str] = {
+    0: "20",
+    1: "40",
+    4: "80",
+    11: "160",
+}
+
+
+def _align_offset(offset: int, align: int) -> int:
+    if align <= 1:
+        return offset
+    rem = offset % align
+    return offset if rem == 0 else offset + (align - rem)
+
+
+def _format_mac(raw: bytes) -> str:
+    return ":".join(f"{b:02x}" for b in raw)
+
+
+@dataclasses.dataclass(frozen=True)
+class RadiotapHeader:
+    """Parsed IEEE 802.11 radiotap header fields (None when absent)."""
+
+    header_len: int
+    present_mask: int
+    tsft_us: Optional[int] = None
+    flags: Optional[int] = None
+    rate_mbps: Optional[float] = None
+    freq_mhz: Optional[int] = None
+    channel_flags: Optional[int] = None
+    signal_dbm: Optional[int] = None
+    noise_dbm: Optional[int] = None
+    antenna: Optional[int] = None
+    rx_flags: Optional[int] = None
+    mcs: Optional[Dict[str, Any]] = None
+    vht: Optional[Dict[str, Any]] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class Dot11Header:
+    """Parsed IEEE 802.11 MAC header fields."""
+
+    frame_type: int
+    frame_type_name: str
+    frame_subtype: int
+    to_ds: bool
+    from_ds: bool
+    ra: Optional[str] = None
+    ta: Optional[str] = None
+    bssid: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class RadiotapFrame:
+    """Combined radiotap + 802.11 MAC frame summary."""
+
+    ts: float
+    tsft_us: Optional[int]
+    freq_mhz: Optional[int]
+    channel_flags: Optional[int]
+    signal_dbm: Optional[int]
+    noise_dbm: Optional[int]
+    snr_db: Optional[int]
+    rate_mbps: Optional[float]
+    mcs: Optional[Dict[str, Any]]
+    vht: Optional[Dict[str, Any]]
+    antenna: Optional[int]
+    flags: Optional[int]
+    frame_type: Optional[int]
+    frame_type_name: Optional[str]
+    frame_subtype: Optional[int]
+    ta: Optional[str]
+    bssid: Optional[str]
+    ra: Optional[str]
+    frame_len: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": "frame",
+            "ts": self.ts,
+            "tsft_us": self.tsft_us,
+            "freq_mhz": self.freq_mhz,
+            "channel_flags": self.channel_flags,
+            "signal_dbm": self.signal_dbm,
+            "noise_dbm": self.noise_dbm,
+            "snr_db": self.snr_db,
+            "rate_mbps": self.rate_mbps,
+            "mcs": self.mcs,
+            "vht": self.vht,
+            "antenna": self.antenna,
+            "flags": self.flags,
+            "frame_type": self.frame_type,
+            "frame_type_name": self.frame_type_name,
+            "frame_subtype": self.frame_subtype,
+            "ta": self.ta,
+            "bssid": self.bssid,
+            "ra": self.ra,
+            "frame_len": self.frame_len,
+        }
+
+
+def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
+    """Parse an IEEE 802.11 radiotap header using stdlib struct only.
+
+    Returns ``None`` on malformed or truncated headers without raising.
+    """
+    if not isinstance(packet, (bytes, bytearray, memoryview)):
+        return None
+    pkt_len = len(packet)
+    if pkt_len < 8:
+        return None
+
+    it_version, _it_pad, it_len, first_present = struct.unpack_from("<BBHI", packet, 0)
+    if it_version != 0:
+        return None
+    if it_len < 8 or it_len > pkt_len:
+        return None
+
+    # Consume any extended it_present bitmasks (bit 31 set).
+    present_words = [first_present]
+    offset = 8
+    cur_present = first_present
+    while cur_present & 0x80000000:
+        if offset + 4 > it_len:
+            return None
+        (cur_present,) = struct.unpack_from("<I", packet, offset)
+        present_words.append(cur_present)
+        offset += 4
+
+    tsft_us: Optional[int] = None
+    flags: Optional[int] = None
+    rate_mbps: Optional[float] = None
+    freq_mhz: Optional[int] = None
+    channel_flags: Optional[int] = None
+    signal_dbm: Optional[int] = None
+    noise_dbm: Optional[int] = None
+    antenna: Optional[int] = None
+    rx_flags: Optional[int] = None
+    mcs: Optional[Dict[str, Any]] = None
+    vht: Optional[Dict[str, Any]] = None
+
+    # Parse standard radiotap namespace fields from the primary present word (bits 0..28).
+    primary_mask = present_words[0]
+    for bit in range(29):
+        if not (primary_mask & (1 << bit)):
+            continue
+        spec = _RADIOTAP_FIELD_SPECS.get(bit)
+        if spec is None:
+            # Unknown field layout: stop parsing subsequent fields safely,
+            # preserving parsed fields and header_len for 802.11 MAC parsing.
+            break
+        align, size = spec
+        offset = _align_offset(offset, align)
+        if offset + size > it_len:
+            return None
+
+        if bit == 0:
+            (tsft_us,) = struct.unpack_from("<Q", packet, offset)
+        elif bit == 1:
+            (flags,) = struct.unpack_from("<B", packet, offset)
+        elif bit == 2:
+            (raw_rate,) = struct.unpack_from("<B", packet, offset)
+            rate_mbps = raw_rate * 0.5
+        elif bit == 3:
+            freq_mhz, channel_flags = struct.unpack_from("<HH", packet, offset)
+        elif bit == 5:
+            (signal_dbm,) = struct.unpack_from("<b", packet, offset)
+        elif bit == 6:
+            (noise_dbm,) = struct.unpack_from("<b", packet, offset)
+        elif bit == 11:
+            (antenna,) = struct.unpack_from("<B", packet, offset)
+        elif bit == 14:
+            (rx_flags,) = struct.unpack_from("<H", packet, offset)
+        elif bit == 19:
+            known, mcs_flags, mcs_idx = struct.unpack_from("<BBB", packet, offset)
+            mcs_info: Dict[str, Any] = {"known": known}
+            if known & 0x02:
+                mcs_info["index"] = mcs_idx
+            if known & 0x01:
+                mcs_info["bandwidth"] = _MCS_BW_MAP.get(mcs_flags & 0x03)
+            if known & 0x04:
+                mcs_info["short_gi"] = bool(mcs_flags & 0x04)
+            mcs = mcs_info
+        elif bit == 21:
+            vht_known, vht_flags, vht_bw = struct.unpack_from("<HBB", packet, offset)
+            mcs_nss_bytes = packet[offset + 4 : offset + 8]
+            vht_info: Dict[str, Any] = {"known": vht_known}
+            if vht_known & 0x0040:
+                vht_info["bandwidth"] = _VHT_BW_MAP.get(vht_bw, str(vht_bw))
+            if vht_known & 0x0004:
+                vht_info["short_gi"] = bool(vht_flags & 0x04)
+            user0 = mcs_nss_bytes[0]
+            nss = user0 & 0x0F
+            vht_mcs = (user0 >> 4) & 0x0F
+            if nss > 0:
+                vht_info["nss"] = nss
+                vht_info["mcs"] = vht_mcs
+            vht = vht_info
+
+        offset += size
+
+    return RadiotapHeader(
+        header_len=it_len,
+        present_mask=primary_mask,
+        tsft_us=tsft_us,
+        flags=flags,
+        rate_mbps=rate_mbps,
+        freq_mhz=freq_mhz,
+        channel_flags=channel_flags,
+        signal_dbm=signal_dbm,
+        noise_dbm=noise_dbm,
+        antenna=antenna,
+        rx_flags=rx_flags,
+        mcs=mcs,
+        vht=vht,
+    )
+
+
+def parse_dot11_header(payload: bytes) -> Optional[Dot11Header]:
+    """Parse an IEEE 802.11 MAC header to extract frame type, TA, and BSSID."""
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        return None
+    plen = len(payload)
+    if plen < 2:
+        return None
+
+    (fc,) = struct.unpack_from("<H", payload, 0)
+    proto_ver = fc & 0x03
+    if proto_ver != 0:
+        return None
+
+    frame_type = (fc >> 2) & 0x03
+    frame_subtype = (fc >> 4) & 0x0F
+    to_ds = bool((fc >> 8) & 0x01)
+    from_ds = bool((fc >> 9) & 0x01)
+
+    addr1 = _format_mac(bytes(payload[4:10])) if plen >= 10 else None
+    addr2 = _format_mac(bytes(payload[10:16])) if plen >= 16 else None
+    addr3 = _format_mac(bytes(payload[16:22])) if plen >= 22 else None
+
+    ra = addr1
+    ta: Optional[str] = None
+    bssid: Optional[str] = None
+
+    if frame_type == 0:  # Management: Addr1=DA, Addr2=SA/TA, Addr3=BSSID
+        ta = addr2
+        bssid = addr3
+    elif frame_type == 2:  # Data
+        ta = addr2
+        if not to_ds and not from_ds:
+            bssid = addr3  # IBSS
+        elif not to_ds and from_ds:
+            bssid = addr2  # From AP
+        elif to_ds and not from_ds:
+            bssid = addr1  # To AP
+        else:
+            bssid = None   # WDS (4-address frame has no single BSSID)
+    elif frame_type == 1:  # Control
+        if frame_subtype in (12, 13):  # CTS (12), ACK (13): only RA (Addr1)
+            ta = None
+            bssid = None
+        else:
+            ta = addr2
+            if frame_subtype == 10:  # PS-Poll: Addr1 is BSSID
+                bssid = addr1
+
+    return Dot11Header(
+        frame_type=frame_type,
+        frame_type_name=_FRAME_TYPE_NAMES.get(frame_type, "unknown"),
+        frame_subtype=frame_subtype,
+        to_ds=to_ds,
+        from_ds=from_ds,
+        ra=ra,
+        ta=ta,
+        bssid=bssid,
+    )
+
+
+def parse_radiotap_frame(
+    packet: bytes,
+    *,
+    ts: Optional[float] = None,
+) -> Optional[RadiotapFrame]:
+    """Parse a raw radiotap + 802.11 packet into a ``RadiotapFrame`` summary."""
+    rt = parse_radiotap_header(packet)
+    if rt is None:
+        return None
+
+    mac_payload = packet[rt.header_len :]
+    dot11 = parse_dot11_header(mac_payload)
+
+    snr_db: Optional[int] = None
+    if rt.signal_dbm is not None and rt.noise_dbm is not None:
+        snr_db = rt.signal_dbm - rt.noise_dbm
+
+    return RadiotapFrame(
+        ts=time.time() if ts is None else float(ts),
+        tsft_us=rt.tsft_us,
+        freq_mhz=rt.freq_mhz,
+        channel_flags=rt.channel_flags,
+        signal_dbm=rt.signal_dbm,
+        noise_dbm=rt.noise_dbm,
+        snr_db=snr_db,
+        rate_mbps=rt.rate_mbps,
+        mcs=rt.mcs,
+        vht=rt.vht,
+        antenna=rt.antenna,
+        flags=rt.flags,
+        frame_type=dot11.frame_type if dot11 else None,
+        frame_type_name=dot11.frame_type_name if dot11 else None,
+        frame_subtype=dot11.frame_subtype if dot11 else None,
+        ta=dot11.ta if dot11 else None,
+        bssid=dot11.bssid if dot11 else None,
+        ra=dot11.ra if dot11 else None,
+        frame_len=len(packet),
+    )
+
+
+class RssiBinAggregator:
+    """Aggregates parsed radiotap frames into fixed-width per-BSSID RSSI bins."""
+
+    def __init__(self, bin_ms: int = DEFAULT_BIN_MS) -> None:
+        if bin_ms <= 0:
+            raise ValueError("bin_ms must be > 0")
+        self.bin_ms = int(bin_ms)
+        self._bin_s = self.bin_ms / 1000.0
+        self._current_bin_idx: Optional[int] = None
+        self._frame_count = 0
+        self._unattributed_frames = 0
+        self._per_bssid: Dict[str, Dict[str, Any]] = {}
+
+    def _new_bucket(self) -> Dict[str, Any]:
+        return {
+            "count": 0,
+            "rssi_vals": [],
+            "noise_vals": [],
+            "freqs": set(),
+            "rates": set(),
+            "tas": set(),
+        }
+
+    def add_frame(self, frame: RadiotapFrame) -> Optional[Dict[str, Any]]:
+        """Add one frame; returns a completed bin dict when the window rolls over."""
+        bin_idx = int(frame.ts // self._bin_s)
+        emitted: Optional[Dict[str, Any]] = None
+        if self._current_bin_idx is not None and bin_idx != self._current_bin_idx:
+            emitted = self.flush()
+        if self._current_bin_idx is None:
+            self._current_bin_idx = bin_idx
+
+        self._frame_count += 1
+        if not frame.bssid:
+            self._unattributed_frames += 1
+            return emitted
+
+        bucket = self._per_bssid.get(frame.bssid)
+        if bucket is None:
+            bucket = self._new_bucket()
+            self._per_bssid[frame.bssid] = bucket
+
+        bucket["count"] += 1
+        if frame.signal_dbm is not None:
+            bucket["rssi_vals"].append(frame.signal_dbm)
+        if frame.noise_dbm is not None:
+            bucket["noise_vals"].append(frame.noise_dbm)
+        if frame.freq_mhz is not None:
+            bucket["freqs"].add(frame.freq_mhz)
+        if frame.rate_mbps is not None:
+            bucket["rates"].add(frame.rate_mbps)
+        if frame.ta is not None:
+            bucket["tas"].add(frame.ta)
+
+        return emitted
+
+    def flush(self) -> Optional[Dict[str, Any]]:
+        """Flush and return the current bin dict, or None if empty."""
+        if self._current_bin_idx is None or self._frame_count == 0:
+            self._current_bin_idx = None
+            return None
+
+        bin_start = round(self._current_bin_idx * self._bin_s, 6)
+        bin_end = round(bin_start + self._bin_s, 6)
+        bssids_out: Dict[str, Dict[str, Any]] = {}
+        for bssid, bucket in sorted(self._per_bssid.items()):
+            rssi_vals = bucket["rssi_vals"]
+            noise_vals = bucket["noise_vals"]
+            freqs = sorted(bucket["freqs"])
+            bssids_out[bssid] = {
+                "count": bucket["count"],
+                "rssi_mean_dbm": (
+                    round(sum(rssi_vals) / len(rssi_vals), 2) if rssi_vals else None
+                ),
+                "rssi_min_dbm": min(rssi_vals) if rssi_vals else None,
+                "rssi_max_dbm": max(rssi_vals) if rssi_vals else None,
+                "noise_mean_dbm": (
+                    round(sum(noise_vals) / len(noise_vals), 2) if noise_vals else None
+                ),
+                "freq_mhz": freqs[0] if len(freqs) == 1 else (freqs if freqs else None),
+                "rates_mbps": sorted(bucket["rates"]),
+                "ta_count": len(bucket["tas"]),
+            }
+
+        record = {
+            "kind": "rssi_bin",
+            "bin_start_ts": bin_start,
+            "bin_end_ts": bin_end,
+            "bin_ms": self.bin_ms,
+            "frame_count": self._frame_count,
+            "unattributed_frames": self._unattributed_frames,
+            "bssid_count": len(bssids_out),
+            "bssids": bssids_out,
+        }
+        self._current_bin_idx = None
+        self._frame_count = 0
+        self._unattributed_frames = 0
+        self._per_bssid = {}
+        return record
+
+
+def _read_con_mode_value(path: str) -> Tuple[Optional[int], Optional[str]]:
+    """Read integer value from sysfs con_mode file. Returns (value, error_detail)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except FileNotFoundError:
+        return None, "missing"
+    except PermissionError:
+        return None, "permission_denied"
+    except OSError as exc:
+        return None, f"os_error:{exc.errno}"
+    if not raw:
+        return None, "empty"
+    try:
+        return int(raw, 0), None
+    except ValueError:
+        return None, f"invalid_value:{raw}"
+
+
+def _write_con_mode_value(path: str, value: int) -> Optional[str]:
+    """Write integer value to sysfs con_mode file. Returns error_detail or None."""
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{int(value)}\n")
+            fh.flush()
+    except FileNotFoundError:
+        return "missing"
+    except PermissionError:
+        return "permission_denied"
+    except OSError as exc:
+        return f"os_error:{exc.errno}"
+    return None
+
+
+class ConModeController:
+    """Guarded sysfs ``con_mode`` manager with crash-recovery watchdog."""
+
+    def __init__(
+        self,
+        con_mode_path: str = DEFAULT_CON_MODE_PATH,
+        state_path: str = DEFAULT_STATE_FILE,
+    ) -> None:
+        self.con_mode_path = os.fspath(con_mode_path)
+        self.state_path = os.fspath(state_path)
+        self._original_mode: Optional[int] = None
+        self._in_monitor: bool = False
+        self._atexit_registered: bool = False
+
+    @property
+    def original_mode(self) -> Optional[int]:
+        return self._original_mode
+
+    @property
+    def in_monitor_mode(self) -> bool:
+        return self._in_monitor
+
+    def check_available(self) -> Tuple[bool, Optional[int], str]:
+        """Verify con_mode sysfs file exists and is both readable and writable."""
+        val, err = _read_con_mode_value(self.con_mode_path)
+        if err is not None:
+            return False, None, err
+        if not os.access(self.con_mode_path, os.W_OK):
+            return False, val, "permission_denied"
+        return True, val, "ok"
+
+    def _clear_state_file(self) -> None:
+        try:
+            os.unlink(self.state_path)
+        except OSError:
+            pass
+
+    def watchdog_restore(self) -> Dict[str, Any]:
+        """Recover from a prior crashed run that left ``con_mode == 4``.
+
+        Must be called while holding ``LabInstanceLock`` so no active probe
+        instance is disturbed.
+        """
+        state = load_json_opt(self.state_path)
+        cur_val, read_err = _read_con_mode_value(self.con_mode_path)
+        if read_err is not None:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "detail": read_err,
+                "restored": False,
+                "con_mode_path": self.con_mode_path,
+            }
+
+        stale_active = bool(state and state.get("active"))
+        stuck_monitor = cur_val == CON_MODE_MONITOR
+
+        if not stale_active and not stuck_monitor:
+            if state is not None:
+                self._clear_state_file()
+            return {
+                "status": STATUS_LIVE,
+                "reason": REASON_WATCHDOG_CLEAN,
+                "restored": False,
+                "current_con_mode": cur_val,
+                "con_mode_path": self.con_mode_path,
+            }
+
+        target_restore = CON_MODE_STA
+        if state and isinstance(state.get("original_con_mode"), int):
+            candidate = int(state["original_con_mode"])
+            if candidate != CON_MODE_MONITOR:
+                target_restore = candidate
+
+        write_err = _write_con_mode_value(self.con_mode_path, target_restore)
+        if write_err is not None:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "detail": write_err,
+                "restored": False,
+                "con_mode_path": self.con_mode_path,
+            }
+
+        self._clear_state_file()
+        after_val, _ = _read_con_mode_value(self.con_mode_path)
+        return {
+            "status": STATUS_LIVE,
+            "reason": REASON_WATCHDOG_RESTORED,
+            "restored": True,
+            "previous_con_mode": cur_val,
+            "restored_con_mode": after_val,
+            "stale_pid": state.get("pid") if state else None,
+            "con_mode_path": self.con_mode_path,
+        }
+
+    def enter_monitor_mode(self) -> Tuple[bool, str]:
+        """Record prior con_mode, persist crash-recovery breadcrumb, and set con_mode=4."""
+        available, cur_val, detail = self.check_available()
+        if not available or cur_val is None:
+            return False, detail
+
+        # Never record monitor mode (4) as the restore target; fall back to STA (0)
+        # or a prior breadcrumb's original value.
+        restore_target = cur_val
+        if restore_target == CON_MODE_MONITOR:
+            prior_state = load_json_opt(self.state_path)
+            if prior_state and isinstance(prior_state.get("original_con_mode"), int):
+                cand = int(prior_state["original_con_mode"])
+                restore_target = cand if cand != CON_MODE_MONITOR else CON_MODE_STA
+            else:
+                restore_target = CON_MODE_STA
+
+        self._original_mode = restore_target
+
+        write_json_atomic(
+            self.state_path,
+            {
+                "active": True,
+                "pid": os.getpid(),
+                "con_mode_path": self.con_mode_path,
+                "original_con_mode": restore_target,
+                "target_con_mode": CON_MODE_MONITOR,
+                "ts": time.time(),
+                "utc": utc_iso(),
+            },
+        )
+
+        write_err = _write_con_mode_value(self.con_mode_path, CON_MODE_MONITOR)
+        if write_err is not None:
+            self._clear_state_file()
+            self._original_mode = None
+            return False, write_err
+
+        self._in_monitor = True
+        if not self._atexit_registered:
+            atexit.register(self._atexit_restore)
+            self._atexit_registered = True
+        return True, "ok"
+
+    def restore(self) -> Dict[str, Any]:
+        """Restore ``con_mode`` to its recorded prior value (idempotent)."""
+        if not self._in_monitor and self._original_mode is None:
+            return {"restored": False, "target": None, "error": None}
+
+        target = CON_MODE_STA if self._original_mode is None else self._original_mode
+        err = _write_con_mode_value(self.con_mode_path, target)
+        self._in_monitor = False
+        self._original_mode = None
+        if err is None:
+            self._clear_state_file()
+        after_val, _ = _read_con_mode_value(self.con_mode_path)
+        return {
+            "restored": err is None,
+            "target": target,
+            "verified_con_mode": after_val,
+            "error": err,
+        }
+
+    def _atexit_restore(self) -> None:  # pragma: no cover - interpreter shutdown safety net
+        if self._in_monitor:
+            try:
+                self.restore()
+            except Exception:
+                pass
+
+
+class RawPacketSource:
+    """Linux AF_PACKET SOCK_RAW reader for radiotap frames on monitor interfaces."""
+
+    def __init__(self, iface: str = DEFAULT_IFACE, bufsize: int = 65535) -> None:
+        self.iface = iface
+        self.bufsize = int(bufsize)
+        self._sock: Optional[socket.socket] = None
+
+    def open(self) -> None:
+        if not hasattr(socket, "AF_PACKET"):
+            raise OSError(errno.EAFNOSUPPORT, "AF_PACKET unsupported on this platform")
+        sock = socket.socket(
+            socket.AF_PACKET,
+            socket.SOCK_RAW,
+            socket.htons(0x0003),  # ETH_P_ALL
+        )
+        try:
+            sock.bind((self.iface, 0))
+            sock.setblocking(False)
+        except Exception:
+            sock.close()
+            raise
+        self._sock = sock
+
+    def recv(self, timeout_s: float = DEFAULT_POLL_TIMEOUT_S) -> Optional[Tuple[float, bytes]]:
+        if self._sock is None:
+            return None
+        try:
+            readable, _, _ = select.select([self._sock], [], [], max(0.0, timeout_s))
+        except InterruptedError:
+            return None
+        if not readable:
+            return None
+        try:
+            data = self._sock.recv(self.bufsize)
+        except (BlockingIOError, InterruptedError):
+            return None
+        if not data:
+            return None
+        return time.time(), data
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
+def run_capture(
+    *,
+    allow_monitor_mode: bool = False,
+    duration_s: float = DEFAULT_DURATION_S,
+    mode: str = "binned",
+    bin_ms: int = DEFAULT_BIN_MS,
+    iface: str = DEFAULT_IFACE,
+    con_mode_path: str = DEFAULT_CON_MODE_PATH,
+    lockfile: str = DEFAULT_LOCKFILE,
+    state_file: str = DEFAULT_STATE_FILE,
+    jsonl_path: Optional[str] = DEFAULT_JSONL_FILE,
+    jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
+    jsonl_backups: int = DEFAULT_JSONL_BACKUPS_COUNT,
+    watchdog_only: bool = False,
+    packet_source: Optional[Any] = None,
+    poll_timeout_s: float = DEFAULT_POLL_TIMEOUT_S,
+    install_signal_handlers: bool = True,
+) -> Dict[str, Any]:
+    """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
+    if mode not in ("binned", "frames"):
+        raise ValueError(f"Unsupported capture mode: {mode!r}")
+    if not watchdog_only and (duration_s <= 0.0 or duration_s > MAX_DURATION_S):
+        raise ValueError(
+            f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
+        )
+
+    writer = (
+        RotatingJsonlWriter(
+            jsonl_path,
+            max_total_bytes=jsonl_max_bytes,
+            backup_count=jsonl_backups,
+        )
+        if jsonl_path
+        else None
+    )
+
+    lock = LabInstanceLock(lockfile)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        summary = {
+            "kind": "summary",
+            "ts": time.time(),
+            "utc": utc_iso(),
+            "status": STATUS_STANDBY,
+            "reason": lock_res.reason,
+            "lockfile": lockfile,
+            "owner_pid": lock_res.owner_pid,
+            "frames_parsed": 0,
+            "frames_malformed": 0,
+            "records_written": 0,
+        }
+        return summary
+
+    controller = ConModeController(con_mode_path=con_mode_path, state_path=state_file)
+    try:
+        # Always run crash-recovery check while holding the exclusive lock.
+        watchdog_res = controller.watchdog_restore()
+        if watchdog_only:
+            summary = {
+                "kind": "watchdog",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                **watchdog_res,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
+        if not allow_monitor_mode:
+            summary = {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": REASON_OPT_IN_REQUIRED,
+                "detail": "Pass --allow-monitor-mode to enable bounded con_mode=4 capture",
+                "watchdog": watchdog_res,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
+        available, _, avail_detail = controller.check_available()
+        if not available:
+            summary = {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": REASON_CON_MODE_UNAVAILABLE,
+                "detail": avail_detail,
+                "con_mode_path": con_mode_path,
+                "watchdog": watchdog_res,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
+        stop_flag = False
+        received_signal: Optional[int] = None
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            nonlocal stop_flag, received_signal
+            stop_flag = True
+            received_signal = signum
+
+        old_sigint = None
+        old_sigterm = None
+        if install_signal_handlers:
+            old_sigint = signal.getsignal(signal.SIGINT)
+            old_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, _handle_signal)
+            signal.signal(signal.SIGTERM, _handle_signal)
+
+        source = packet_source if packet_source is not None else RawPacketSource(iface=iface)
+        frames_parsed = 0
+        frames_malformed = 0
+        records_written = 0
+        bssids_seen: set[str] = set()
+        status = STATUS_LIVE
+        reason = REASON_OK
+        detail = "ok"
+        restore_info: Dict[str, Any] = {"restored": False, "target": None, "error": None}
+        t_start = time.monotonic()
+
+        try:
+            entered, enter_detail = controller.enter_monitor_mode()
+            if not entered:
+                status = STATUS_STANDBY
+                reason = REASON_CON_MODE_UNAVAILABLE
+                detail = enter_detail
+            else:
+                try:
+                    source.open()
+                except OSError as exc:
+                    status = STATUS_STANDBY
+                    reason = REASON_RAW_SOCKET_UNAVAILABLE
+                    detail = f"{type(exc).__name__}:{exc.errno}"
+                else:
+                    aggregator = RssiBinAggregator(bin_ms=bin_ms) if mode == "binned" else None
+                    deadline = time.monotonic() + float(duration_s)
+                    try:
+                        while not stop_flag:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            item = source.recv(min(poll_timeout_s, rem))
+                            if item is None:
+                                continue
+                            pkt_ts, raw_pkt = item
+                            parsed = parse_radiotap_frame(raw_pkt, ts=pkt_ts)
+                            if parsed is None:
+                                frames_malformed += 1
+                                continue
+                            frames_parsed += 1
+                            if parsed.bssid:
+                                bssids_seen.add(parsed.bssid)
+                            if mode == "frames":
+                                if writer is not None:
+                                    writer.append(parsed.to_dict())
+                                    records_written += 1
+                            elif aggregator is not None:
+                                completed_bin = aggregator.add_frame(parsed)
+                                if completed_bin is not None and writer is not None:
+                                    writer.append(completed_bin)
+                                    records_written += 1
+                    finally:
+                        if aggregator is not None:
+                            final_bin = aggregator.flush()
+                            if final_bin is not None and writer is not None:
+                                writer.append(final_bin)
+                                records_written += 1
+                        source.close()
+        finally:
+            restore_info = controller.restore()
+            if install_signal_handlers:
+                if old_sigint is not None:
+                    signal.signal(signal.SIGINT, old_sigint)
+                if old_sigterm is not None:
+                    signal.signal(signal.SIGTERM, old_sigterm)
+
+        elapsed_s = round(time.monotonic() - t_start, 3)
+        summary = {
+            "kind": "summary",
+            "ts": time.time(),
+            "utc": utc_iso(),
+            "status": status,
+            "reason": reason,
+            "detail": detail,
+            "mode": mode,
+            "bin_ms": bin_ms if mode == "binned" else None,
+            "iface": iface,
+            "con_mode_path": con_mode_path,
+            "duration_s": duration_s,
+            "elapsed_s": elapsed_s,
+            "received_signal": received_signal,
+            "frames_parsed": frames_parsed,
+            "frames_malformed": frames_malformed,
+            "bssid_count": len(bssids_seen),
+            "records_written": records_written,
+            "watchdog": watchdog_res,
+            "restore": restore_info,
+        }
+        if writer is not None:
+            writer.append(summary)
+        return summary
+    finally:
+        lock.release()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Isolated opt-in prima con_mode=4 radiotap capture probe for TB-X704V "
+            "(pure Python stdlib, bounded duration, guaranteed con_mode restoration)."
+        )
+    )
+    parser.add_argument(
+        "--allow-monitor-mode",
+        action="store_true",
+        help="explicit opt-in required to toggle prima con_mode=4",
+    )
+    parser.add_argument(
+        "--duration-s",
+        type=float,
+        default=DEFAULT_DURATION_S,
+        help=f"bounded capture duration in seconds (0 < duration <= {MAX_DURATION_S})",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("binned", "frames"),
+        default="binned",
+        help="persist 100 ms binned per-BSSID RSSI vectors ('binned') or per-frame summaries ('frames')",
+    )
+    parser.add_argument(
+        "--bin-ms",
+        type=int,
+        default=DEFAULT_BIN_MS,
+        help="aggregation window width in milliseconds for --mode binned",
+    )
+    parser.add_argument(
+        "--iface",
+        default=DEFAULT_IFACE,
+        help="wireless interface name for raw radiotap capture (default: wlan0)",
+    )
+    parser.add_argument(
+        "--con-mode-path",
+        default=DEFAULT_CON_MODE_PATH,
+        help="sysfs path to prima con_mode parameter",
+    )
+    parser.add_argument(
+        "--jsonl",
+        default=DEFAULT_JSONL_FILE,
+        help="rotating JSONL output path under /data/local/lab/wifi_monitor_probe/",
+    )
+    parser.add_argument(
+        "--jsonl-max-bytes",
+        type=int,
+        default=DEFAULT_JSONL_MAX_BYTES,
+        help="maximum aggregate byte cap for rotating JSONL output",
+    )
+    parser.add_argument(
+        "--jsonl-backups",
+        type=int,
+        default=DEFAULT_JSONL_BACKUPS_COUNT,
+        help="number of rotated JSONL backup segments",
+    )
+    parser.add_argument(
+        "--lockfile",
+        default=DEFAULT_LOCKFILE,
+        help="non-blocking flock single-instance lockfile path",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=DEFAULT_STATE_FILE,
+        help="crash-recovery con_mode breadcrumb state file path",
+    )
+    parser.add_argument(
+        "--watchdog-restore",
+        action="store_true",
+        help="run crash-recovery check to restore stale con_mode=4 and exit",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="emit_json",
+        help="emit structured JSON summary to stdout",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        summary = run_capture(
+            allow_monitor_mode=args.allow_monitor_mode,
+            duration_s=args.duration_s,
+            mode=args.mode,
+            bin_ms=args.bin_ms,
+            iface=args.iface,
+            con_mode_path=args.con_mode_path,
+            lockfile=args.lockfile,
+            state_file=args.state_file,
+            jsonl_path=args.jsonl,
+            jsonl_max_bytes=args.jsonl_max_bytes,
+            jsonl_backups=args.jsonl_backups,
+            watchdog_only=args.watchdog_restore,
+        )
+    except ValueError as exc:
+        print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
+        return 2
+
+    if args.emit_json:
+        print(json.dumps(summary, sort_keys=True), flush=True)
+    else:
+        print(
+            f"[wifi_monitor_probe] status={summary.get('status')} "
+            f"reason={summary.get('reason')} frames={summary.get('frames_parsed', 0)} "
+            f"bssids={summary.get('bssid_count', 0)} records={summary.get('records_written', 0)}",
+            flush=True,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

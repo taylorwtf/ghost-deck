@@ -74,7 +74,7 @@ REASON_UNSAFE_SYMLINK = "STANDBY_UNSAFE_SYMLINK"
 
 # Six zero-risk Tier-1 Kconfig feature groups and their required flags
 TIER1_FEATURE_GROUPS = {
-    "modules": ("CONFIG_MODULES", "CONFIG_MODVERSIONS"),
+    "modules": ("CONFIG_MODULES", "CONFIG_MODULE_UNLOAD", "CONFIG_MODVERSIONS"),
     "function_tracer": (
         "CONFIG_FUNCTION_TRACER",
         "CONFIG_FUNCTION_GRAPH_TRACER",
