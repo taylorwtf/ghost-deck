@@ -86,6 +86,8 @@ def _parse_v4l2_capability(buf: bytes) -> Optional[Dict[str, Any]]:
         "<16s32s32sIII", buf[:92]
     )
     effective_caps = dev_caps if (caps & V4L2_CAP_DEVICE_CAPS) else caps
+    supports_single_plane_capture = bool(effective_caps & V4L2_CAP_VIDEO_CAPTURE)
+    supports_mplane_capture = bool(effective_caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE)
     return {
         "driver": driver_b.split(b"\x00", 1)[0].decode("utf-8", "replace"),
         "card": card_b.split(b"\x00", 1)[0].decode("utf-8", "replace"),
@@ -95,9 +97,10 @@ def _parse_v4l2_capability(buf: bytes) -> Optional[Dict[str, Any]]:
         ),
         "capabilities_hex": hex(caps),
         "device_caps_hex": hex(effective_caps),
-        "supports_video_capture": bool(
-            effective_caps
-            & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE)
+        "supports_single_plane_capture": supports_single_plane_capture,
+        "supports_mplane_capture": supports_mplane_capture,
+        "supports_video_capture": (
+            supports_single_plane_capture or supports_mplane_capture
         ),
         "supports_readwrite": bool(effective_caps & V4L2_CAP_READWRITE),
         "supports_streaming": bool(effective_caps & V4L2_CAP_STREAMING),
@@ -368,7 +371,8 @@ def classify_camera_ownership(
         for n in video_nodes
         if n.get("open_ok")
         and isinstance(n.get("v4l2_caps"), dict)
-        and n["v4l2_caps"].get("supports_video_capture")
+        and n["v4l2_caps"].get("supports_single_plane_capture")
+        and n["v4l2_caps"].get("supports_readwrite")
     ]
     busy_nodes = [n for n in video_nodes if n.get("open_error") == "EBUSY"]
     denied_nodes = [
