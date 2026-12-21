@@ -693,6 +693,83 @@ else
   fail "stage2-service.sh did not rotate stage2-boot.log on startup"
 fi
 
+# 3b. Copy/chmod failure aborts truncation and symlinked .1 is refused in both 99-deck.sh and stage2-service.sh
+FAIL_CP_BIN="$TMPDIR_ROOT/fail_cp_bin"
+FAIL_CHMOD_BIN="$TMPDIR_ROOT/fail_chmod_bin"
+mkdir -p "$FAIL_CP_BIN" "$FAIL_CHMOD_BIN"
+cat > "$FAIL_CP_BIN/cp" <<'EOF'
+#!/bin/sh
+printf 'cp: No space left on device\n' >&2
+exit 1
+EOF
+cat > "$FAIL_CHMOD_BIN/chmod" <<'EOF'
+#!/bin/sh
+printf 'chmod: Operation not permitted\n' >&2
+exit 1
+EOF
+chmod 755 "$FAIL_CP_BIN/cp" "$FAIL_CHMOD_BIN/chmod"
+
+for _rot_script_name in 99-deck stage2-service; do
+  _rot_case="$TMPDIR_ROOT/rot_fail_${_rot_script_name}"
+  mkdir -p "$_rot_case"
+  chmod 700 "$_rot_case"
+  if [ "$_rot_script_name" = "99-deck" ]; then
+    _rot_src="DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
+  else
+    _rot_src="DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+  fi
+
+  # Simulated ENOSPC during cp leaves live deck.log untruncated and existing .1 intact
+  _flog="$_rot_case/cp_fail.log"
+  printf 'CRITICAL_LIVE_PAYLOAD_%s\n' "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > "$_flog"
+  printf 'EXISTING_BACKUP_1\n' > "${_flog}.1"
+  chmod 600 "$_flog" "${_flog}.1"
+  _orig_sz=$(get_size "$_flog")
+  PATH="$FAIL_CP_BIN:$_ORIG_PATH" sh -c "$_rot_src; rotate_log \"$_flog\" 32 3"
+  _cp_rc=$?
+  _after_sz=$(get_size "$_flog")
+  assert_eq "$_rot_script_name cp failure returns non-zero" "1" "$_cp_rc"
+  assert_eq "$_rot_script_name cp failure leaves deck.log untruncated" "$_orig_sz" "$_after_sz"
+  assert_file_contains "$_rot_script_name cp failure preserves deck.log content" "$_flog" "CRITICAL_LIVE_PAYLOAD_"
+  assert_file_contains "$_rot_script_name cp failure preserves existing .1 backup" "${_flog}.1" "EXISTING_BACKUP_1"
+  if [ ! -e "${_flog}.rotate.lock" ]; then
+    pass "$_rot_script_name cp failure cleans up rotate lock"
+  else
+    fail "$_rot_script_name cp failure left rotate lock behind"
+  fi
+
+  # Simulated chmod failure leaves live deck.log untruncated
+  _clog="$_rot_case/chmod_fail.log"
+  printf 'CHMOD_LIVE_PAYLOAD_%s\n' "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" > "$_clog"
+  chmod 600 "$_clog"
+  _c_orig_sz=$(get_size "$_clog")
+  PATH="$FAIL_CHMOD_BIN:$_ORIG_PATH" sh -c "$_rot_src; rotate_log \"$_clog\" 32 3"
+  _chmod_rc=$?
+  _c_after_sz=$(get_size "$_clog")
+  assert_eq "$_rot_script_name chmod failure returns non-zero" "1" "$_chmod_rc"
+  assert_eq "$_rot_script_name chmod failure leaves deck.log untruncated" "$_c_orig_sz" "$_c_after_sz"
+  if [ ! -e "${_clog}.1" ]; then
+    pass "$_rot_script_name chmod failure does not install unhardened .1 backup"
+  else
+    fail "$_rot_script_name chmod failure created .1 backup"
+  fi
+
+  # Symlinked deck.log.1 is refused without following target or truncating deck.log
+  _slog="$_rot_case/sym_b1.log"
+  _canary="$_rot_case/canary.txt"
+  printf 'CANARY_UNTOUCHED\n' > "$_canary"
+  printf 'SYM_LIVE_PAYLOAD_%s\n' "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC" > "$_slog"
+  chmod 600 "$_slog" "$_canary"
+  ln -s "$_canary" "${_slog}.1"
+  _s_orig_sz=$(get_size "$_slog")
+  sh -c "$_rot_src; rotate_log \"$_slog\" 32 3"
+  _sym_rc=$?
+  _s_after_sz=$(get_size "$_slog")
+  assert_eq "$_rot_script_name symlinked .1 returns non-zero" "1" "$_sym_rc"
+  assert_eq "$_rot_script_name symlinked .1 leaves deck.log untruncated" "$_s_orig_sz" "$_s_after_sz"
+  assert_eq "$_rot_script_name symlinked .1 leaves canary target untouched" "CANARY_UNTOUCHED" "$(cat "$_canary")"
+done
+
 # ============================================================================
 # 4. Static check: zero active /data/local/deck.log references in target files
 # ============================================================================

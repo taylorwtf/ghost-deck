@@ -1840,5 +1840,70 @@ BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
 BATTERY_SYSFS_DST=""
 teardown_case
 
+# ==============================================================================
+# 15. boot/99-deck.sh prep() rejects symlinked mount targets before mkdir/mount
+# ==============================================================================
+for _sym_rel in proc dev dev/pts; do
+  _sym_safe=$(printf '%s' "$_sym_rel" | tr '/' '_')
+  setup_case "prep_symlink_req_${_sym_safe}"
+  ESCAPE_DIR="$CASE_DIR/escape_${_sym_safe}"
+  mkdir -p "$ESCAPE_DIR"
+  if [ "$_sym_rel" = "dev/pts" ]; then
+    mkdir -p "$CH/dev"
+  fi
+  ln -s "$ESCAPE_DIR" "$CH/$_sym_rel"
+
+  cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/mount"
+
+  if prep; then
+    fail "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel" "returned 0"
+  else
+    pass "99-deck.sh prep() refuses symlinked \$CH/$_sym_rel"
+  fi
+  MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+  assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/$_sym_rel" "$CH/$_sym_rel" "$MOUNT_LOG_CONTENT"
+  assert_contains "99-deck.sh prep() sets MOUNT_ERR for symlinked \$CH/$_sym_rel" "symlink" "$MOUNT_ERR"
+  teardown_case
+done
+
+setup_case "prep_symlink_wifi_sockets"
+ESCAPE_WIFI="$CASE_DIR/escape_wifi"
+mkdir -p "$ESCAPE_WIFI" "$CH/data/misc/wifi"
+ln -s "$ESCAPE_WIFI" "$CH/data/misc/wifi/sockets"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/no_vendor"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/real_legacy_wifi"
+mkdir -p "$WIFI_SOCKETS_LEGACY_SRC"
+WIFI_SOCKETS_SRC=""
+WIFI_SOCKETS_DST=""
+WIFI_SOCKETS_VENDOR_DST=""
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "99-deck.sh prep() continues when optional wifi sockets target is a symlink"
+else
+  fail "99-deck.sh prep() continues when optional wifi sockets target is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "99-deck.sh prep() does not mount symlinked \$CH/data/misc/wifi/sockets" "$CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "99-deck.sh prep() logs optional mount refusal for symlinked wifi sockets target" "optional mount refused" "$LOG_CONTENT"
+WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+teardown_case
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
