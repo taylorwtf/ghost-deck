@@ -820,6 +820,146 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             self.assertIn("sensing_mode", ev)
             self.assertIn("ambient_bssid_count", ev)
 
+    def test_unassociated_scan_fallback_on_signal_poll_fail_and_rssi_missing(self):
+        td = tempfile.mkdtemp(prefix="mlab_spfail_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        missing_proc = os.path.join(td, "no_such_proc_wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        scan_reply = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+            "aa:bb:cc:dd:ee:02\t2437\t-62\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+        )
+        mode = {
+            "signal_poll": "FAIL\n",
+            "status": "wpa_state=DISCONNECTED\n",
+        }
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return mode["signal_poll"]
+            if cmd == "STATUS":
+                return mode["status"]
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                return scan_reply
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 200.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.15, client_dir=td)
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=3, ambient_short_window_s=20.0)
+        )
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.addCleanup(sampler.close)
+
+        # 1. SIGNAL_POLL=FAIL + unreadable /proc/net/wireless + STATUS=DISCONNECTED -> scans & warms up to STILL
+        for step_idx in range(3):
+            doc = daemon.step()
+            clock["t"] += 5.0
+        self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(doc["link_status"], "LIVE")
+        self.assertEqual(doc["sensing_mode"], "unassociated_scan")
+        self.assertEqual(doc["ambient_bssid_count"], 2)
+        self.assertGreaterEqual(server.received_cmds.count("STATUS"), 3)
+        self.assertEqual(server.received_cmds.count("SCAN"), 3)
+
+        # 2. SIGNAL_POLL missing RSSI line (WPA_RSSI_MISSING) + minimal STATUS ({}) -> still scans
+        mode["signal_poll"] = "LINKSPEED=0\nFREQUENCY=2412\n"
+        mode["status"] = "FAIL\n"
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertIsNotNone(reading)
+        self.assertEqual(reading["sensing_mode"], "unassociated_scan")
+        self.assertEqual(len(reading["ambient_bssids"]), 2)
+
+        # 3. STATUS reports wpa_state=COMPLETED -> do NOT scan; fall through to combined error
+        scans_before = server.received_cmds.count("SCAN")
+        mode["signal_poll"] = "FAIL\n"
+        mode["status"] = "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+        clock["t"] += 5.0
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_SIGNAL_POLL_FAIL_AND_PROC_WIRELESS_UNAVAILABLE")
+        self.assertEqual(server.received_cmds.count("SCAN"), scans_before)
+
+        # Also verify WPA_RSSI_MISSING with wpa_state=COMPLETED falls through
+        mode["signal_poll"] = "LINKSPEED=72\n"
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_RSSI_MISSING_AND_PROC_WIRELESS_UNAVAILABLE")
+        self.assertEqual(server.received_cmds.count("SCAN"), scans_before)
+
+        # 4. unassociated_scan_mode=False -> does not query STATUS or scan
+        mode["signal_poll"] = "FAIL\n"
+        mode["status"] = "wpa_state=DISCONNECTED\n"
+        status_before = server.received_cmds.count("STATUS")
+        scans_before = server.received_cmds.count("SCAN")
+        sampler_off = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            iface="wlan0",
+            unassociated_scan_mode=False,
+        )
+        reading, err = sampler_off.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_SIGNAL_POLL_FAIL_AND_PROC_WIRELESS_UNAVAILABLE")
+        self.assertEqual(server.received_cmds.count("STATUS"), status_before)
+        self.assertEqual(server.received_cmds.count("SCAN"), scans_before)
+
+        # 5. STATUS timeout -> returns WPA_CTRL_UNRESPONSIVE without scanning
+        scans_before = server.received_cmds.count("SCAN")
+        mode["status"] = None  # FakeWpaServer drops reply -> triggers socket timeout
+        clock["t"] += 5.0
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_CTRL_UNRESPONSIVE")
+        self.assertEqual(server.received_cmds.count("SCAN"), scans_before)
+
+        # 6. Socket vanishes between SIGNAL_POLL and STATUS -> returns WPA_SOCKET_MOUNT_MISSING without scanning
+        def handle_vanish_on_status(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "FAIL\n"
+            if cmd == "STATUS":
+                try:
+                    os.unlink(sock_path)
+                except OSError:
+                    pass
+                return None
+            return "FAIL\n"
+
+        server.set_replies(handle_vanish_on_status)
+        scans_before = server.received_cmds.count("SCAN")
+        clock["t"] += 5.0
+        reading, err = sampler.sample()
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WPA_SOCKET_MOUNT_MISSING")
+        self.assertEqual(server.received_cmds.count("SCAN"), scans_before)
+
     def test_end_to_end_ap_roam_over_unix_socket_and_cli_flags(self):
         td = tempfile.mkdtemp(prefix="mlab_roam_e2e_")
         self.addCleanup(shutil.rmtree, td, True)
