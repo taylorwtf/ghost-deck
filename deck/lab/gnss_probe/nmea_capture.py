@@ -23,6 +23,7 @@ import sys
 import termios
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -986,22 +987,19 @@ class SelfHealingGnssCapture:
 
         self._stop_event = threading.Event()
         self._active_reader: Optional[Any] = None
+        self.run_id: str = uuid.uuid4().hex
         self.fix_count = 0
         self.last_state: str = STATE_STANDBY_NO_USB_SERIAL
         self.backoff_history: List[float] = []
 
     def request_stop(self, _signum: Optional[int] = None, _frame: object = None) -> None:
         self._stop_event.set()
-        if self._active_reader is not None:
-            try:
-                self._active_reader.close()
-            except OSError:
-                pass
 
     def _log_event(self, event: str, state: str, **extra: Any) -> None:
         rec: Dict[str, Any] = {
             "ts": round(time.time(), 3),
             "utc_time": utc_iso(),
+            "run_id": self.run_id,
             "event": event,
             "state": state,
         }
@@ -1106,6 +1104,7 @@ class SelfHealingGnssCapture:
         install_signals: bool = False,
     ) -> Dict[str, Any]:
         """Run the self-healing capture loop until duration/cycles expire or stop is requested."""
+        self.run_id = uuid.uuid4().hex
         prev_sigterm = None
         prev_sigint = None
         if install_signals:
@@ -1221,6 +1220,8 @@ class SelfHealingGnssCapture:
                         if duration_seconds == 0:
                             break
                 except (SerialDisconnectError, OSError) as exc:
+                    if self._stop_event.is_set():
+                        break
                     self._log_event(
                         "device_disconnected",
                         state=STATE_STANDBY_NO_USB_SERIAL,

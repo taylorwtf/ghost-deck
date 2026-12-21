@@ -35,7 +35,7 @@ from deck.lab.gnss_probe import (
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
 )
-from deck.lab.gnss_probe.gates import evaluate_all_gates
+from deck.lab.gnss_probe.gates import evaluate_all_gates, evaluate_gate_1
 from deck.lab.gnss_probe.io_utils import (
     acquire_exclusive_lock,
     append_jsonl,
@@ -70,6 +70,7 @@ from deck.lab.gnss_probe.verify import (
     verify_consecutive_fixes,
     verify_geojson_projection,
     verify_run,
+    verify_unplug_replug_recovery,
 )
 
 
@@ -1460,6 +1461,222 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
             snap = cap.run(duration_seconds=None, max_cycles=7)
             self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
             self.assertEqual(cap.backoff_history, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_sigterm_during_active_pty_read_chunk_exits_cleanly_without_false_disconnect(self) -> None:
+        master_fd, slave_fd = pty.openpty()
+        slave_name = os.ttyname(slave_fd)
+        timers: List[threading.Timer] = []
+        created_readers: List[PosixSerialReader] = []
+        sigterm_sent = threading.Event()
+
+        class _SigtermDuringReadPtyReader(PosixSerialReader):
+            def __init__(self, device: str, baud: int = 9600) -> None:
+                super().__init__(device, baud)
+                self._read_calls = 0
+
+            def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                self._read_calls += 1
+                if self._read_calls == 2:
+                    def _send_sigterm() -> None:
+                        sigterm_sent.set()
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                    t = threading.Timer(0.05, _send_sigterm)
+                    timers.append(t)
+                    t.start()
+                return super().read_chunk(timeout=timeout, max_bytes=max_bytes)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "out"
+                os.write(master_fd, self._nmea_fix_burst(2, start_sec=10))
+
+                def _factory(dev: str, baud: int) -> PosixSerialReader:
+                    r = _SigtermDuringReadPtyReader(dev, baud)
+                    created_readers.append(r)
+                    return r
+
+                cap = SelfHealingGnssCapture(
+                    out_dir=out_dir,
+                    device_finder=lambda: (slave_name, "USB_SERIAL_READY"),
+                    reader_factory=_factory,
+                    read_timeout_s=0.3,
+                )
+                snap = cap.run(duration_seconds=None, install_signals=True)
+
+                self.assertTrue(sigterm_sent.is_set())
+                self.assertEqual(len(created_readers), 1)
+                self.assertIsNone(created_readers[0].fd)
+                self.assertEqual(cap.fix_count, 2)
+                self.assertEqual(snap["state"], STATE_LIVE_USB_NMEA)
+
+                status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+                self.assertEqual(status["state"], STATE_LIVE_USB_NMEA)
+                self.assertIsNotNone(status["lat"])
+                self.assertIsNotNone(status["lon"])
+                self.assertEqual(status["fix_count"], 2)
+
+                events = [
+                    json.loads(line)
+                    for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertGreaterEqual(len(events), 2)
+                self.assertTrue(all(ev.get("run_id") == cap.run_id for ev in events))
+                self.assertFalse(any(ev.get("event") == "device_disconnected" for ev in events))
+                self.assertFalse(
+                    any(ev.get("state") == STATE_STANDBY_NO_USB_SERIAL for ev in events)
+                )
+        finally:
+            for t in timers:
+                t.cancel()
+                t.join(timeout=1.0)
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def test_gate_1_rejects_cross_run_sigterm_restart_and_accepts_single_run_recovery(self) -> None:
+        # 1. Two consecutive PTY captures separated by SIGTERM (no unplug) must FAIL Gate 1
+        master_fd, slave_fd = pty.openpty()
+        slave_name = os.ttyname(slave_fd)
+        timers: List[threading.Timer] = []
+
+        class _SigtermAfterBurstPtyReader(PosixSerialReader):
+            def __init__(self, device: str, baud: int = 9600) -> None:
+                super().__init__(device, baud)
+                self._read_calls = 0
+
+            def read_chunk(self, timeout: float = 0.5, max_bytes: int = 4096) -> bytes:
+                self._read_calls += 1
+                if self._read_calls == 2:
+                    t = threading.Timer(0.05, os.kill, args=(os.getpid(), signal.SIGTERM))
+                    timers.append(t)
+                    t.start()
+                return super().read_chunk(timeout=timeout, max_bytes=max_bytes)
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_dir = Path(tmp) / "out"
+                run_ids: List[str] = []
+
+                for start_sec in (10, 20):
+                    os.write(master_fd, self._nmea_fix_burst(6, start_sec=start_sec))
+                    cap = SelfHealingGnssCapture(
+                        out_dir=out_dir,
+                        device_finder=lambda: (slave_name, "USB_SERIAL_READY"),
+                        reader_factory=lambda dev, baud: _SigtermAfterBurstPtyReader(dev, baud),
+                        read_timeout_s=0.3,
+                    )
+                    snap = cap.run(duration_seconds=None, install_signals=True)
+                    self.assertEqual(snap["state"], STATE_LIVE_USB_NMEA)
+                    run_ids.append(cap.run_id)
+
+                self.assertEqual(len(set(run_ids)), 2)
+                events = [
+                    json.loads(line)
+                    for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual({ev.get("run_id") for ev in events}, set(run_ids))
+                self.assertFalse(any(ev.get("event") == "device_disconnected" for ev in events))
+
+                g1_restart = evaluate_gate_1(out_dir)
+                self.assertEqual(g1_restart["status"], "FAIL")
+                self.assertEqual(g1_restart["max_consecutive_3d_fixes"], 12)
+                self.assertEqual(g1_restart["recovery_stage"], 1)
+        finally:
+            for t in timers:
+                t.cancel()
+                t.join(timeout=1.0)
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        # 2. Direct verify_unplug_replug_recovery scoping & legacy fallback checks
+        # Non-disconnect state_transition to STANDBY_NO_USB_SERIAL does not count as unplug
+        non_disconnect_events = [
+            {"run_id": "r1", "event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+            {"run_id": "r1", "event": "state_transition", "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"run_id": "r1", "event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+        ]
+        res_non_disc = verify_unplug_replug_recovery(non_disconnect_events)
+        self.assertFalse(res_non_disc["passed"])
+        self.assertEqual(res_non_disc["stage_reached"], 1)
+
+        # Disconnect in run 1 followed by live in run 2 must not combine across run_ids
+        cross_run_events = [
+            {"run_id": "r1", "event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+            {"run_id": "r1", "event": "device_disconnected", "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"run_id": "r2", "event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+        ]
+        res_cross = verify_unplug_replug_recovery(cross_run_events)
+        self.assertFalse(res_cross["passed"])
+        self.assertEqual(res_cross["stage_reached"], 2)
+
+        # Legacy events.jsonl without run_id still passes when real device_disconnected is present
+        legacy_pass_events = [
+            {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+            {"event": "device_disconnected", "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+        ]
+        res_legacy_pass = verify_unplug_replug_recovery(legacy_pass_events)
+        self.assertTrue(res_legacy_pass["passed"])
+        self.assertEqual(res_legacy_pass["stage_reached"], 3)
+
+        # Legacy events.jsonl without run_id fails without device_disconnected
+        legacy_fail_events = [
+            {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+            {"event": "state_transition", "state": STATE_STANDBY_NO_USB_SERIAL},
+            {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+        ]
+        res_legacy_fail = verify_unplug_replug_recovery(legacy_fail_events)
+        self.assertFalse(res_legacy_fail["passed"])
+        self.assertEqual(res_legacy_fail["stage_reached"], 1)
+
+        # 3. Real single-run unplug-replug recovery still passes Gate 1
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            device_sequence: List[Tuple[Optional[str], str]] = [
+                ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                (None, STATE_STANDBY_NO_USB_SERIAL),
+                ("/dev/ttyACM0", "USB_SERIAL_READY"),
+            ]
+            readers: List[_ScriptedSerialReader] = []
+
+            def _finder() -> Tuple[Optional[str], str]:
+                if device_sequence:
+                    return device_sequence.pop(0)
+                return None, STATE_STANDBY_NO_USB_SERIAL
+
+            def _factory(_dev: str, _baud: int) -> _ScriptedSerialReader:
+                if not readers:
+                    r = _ScriptedSerialReader(
+                        [
+                            self._nmea_fix_burst(5, start_sec=10),
+                            SerialDisconnectError(errno.EIO, "USB receiver unplugged"),
+                        ]
+                    )
+                else:
+                    r = _ScriptedSerialReader([self._nmea_fix_burst(5, start_sec=20)])
+                readers.append(r)
+                return r
+
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=_finder,
+                reader_factory=_factory,
+                sleep_fn=lambda _s: None,
+            )
+            cap.run(max_cycles=3)
+
+            g1_real = evaluate_gate_1(out_dir)
+            self.assertEqual(g1_real["status"], "PASS")
+            self.assertEqual(g1_real["max_consecutive_3d_fixes"], 10)
+            self.assertEqual(g1_real["recovery_stage"], 3)
 
 
 if __name__ == "__main__":

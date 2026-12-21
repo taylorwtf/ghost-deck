@@ -116,28 +116,47 @@ def verify_consecutive_fixes(
 
 
 def verify_unplug_replug_recovery(events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Verify LIVE_USB_* -> STANDBY_NO_USB_SERIAL -> LIVE_USB_* recovery sequence."""
-    states = [str(ev.get("state", "")) for ev in events if ev.get("state")]
-    stage = 0  # 0: waiting LIVE, 1: saw LIVE waiting STANDBY_NO_USB_SERIAL, 2: saw STANDBY waiting LIVE
-    for st in states:
-        if stage == 0 and st in LIVE_STATES:
-            stage = 1
-        elif stage == 1 and st == STATE_STANDBY_NO_USB_SERIAL:
-            stage = 2
-        elif stage == 2 and st in LIVE_STATES:
-            stage = 3
+    """Verify LIVE_USB_* -> device_disconnected (STANDBY_NO_USB_SERIAL) -> LIVE_USB_* per run."""
+    grouped: Dict[Optional[str], List[Dict[str, Any]]] = {}
+    for ev in events:
+        raw_run_id = ev.get("run_id")
+        run_key: Optional[str] = None
+        if raw_run_id is not None:
+            stripped = str(raw_run_id).strip()
+            if stripped:
+                run_key = stripped
+        grouped.setdefault(run_key, []).append(ev)
+
+    best_stage = 0
+    for group_events in grouped.values():
+        stage = 0  # 0: waiting LIVE, 1: saw LIVE waiting device_disconnected, 2: saw disconnect waiting LIVE
+        for ev in group_events:
+            st = str(ev.get("state", ""))
+            if not st:
+                continue
+            ev_type = str(ev.get("event", ""))
+            if stage == 0 and st in LIVE_STATES:
+                stage = 1
+            elif stage == 1 and ev_type == "device_disconnected" and st == STATE_STANDBY_NO_USB_SERIAL:
+                stage = 2
+            elif stage == 2 and st in LIVE_STATES:
+                stage = 3
+                break
+        if stage > best_stage:
+            best_stage = stage
+        if best_stage == 3:
             break
 
-    passed = stage == 3
+    passed = best_stage == 3
     return {
         "passed": passed,
         "reason": (
             "verified clean unplug-replug recovery (LIVE -> STANDBY_NO_USB_SERIAL -> LIVE)"
             if passed
-            else f"unplug-replug recovery incomplete (stage={stage}/3)"
+            else f"unplug-replug recovery incomplete (stage={best_stage}/3)"
         ),
         "event_count": len(events),
-        "stage_reached": stage,
+        "stage_reached": best_stage,
     }
 
 
