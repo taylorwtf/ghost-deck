@@ -245,7 +245,8 @@ def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"
         pr = lte_decode.parse_ext(log_payload)
         if not pr:
             return None
-        phy, freq, sfn, chtype, body = pr
+        phy, freq, sfn, chtype, body, ev = pr
+        ch_name = lte_decode.resolve_lte_channel(ev, chtype)
         return {
             "type": "rrc_ota_0xb0c0",
             "log_code": "0xB0C0",
@@ -256,7 +257,7 @@ def decode_log_record(log_type, qc_ts_raw, log_payload, rx_ts=None, sim="ABSENT"
             "earfcn": freq,
             "sfn": sfn,
             "chtype": chtype,
-            "ch": lte_decode.CH_NAMES.get(chtype, hex(chtype)),
+            "ch": ch_name if ch_name is not None else hex(chtype),
             "msg_len": len(body),
             "msg_hex": body.hex(),
         }
