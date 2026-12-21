@@ -706,6 +706,27 @@ def sqlite_db_bytes(db_path: Union[str, os.PathLike[str]]) -> int:
     return total
 
 
+def _sqlite_live_bytes(
+    conn: sqlite3.Connection, db_path: Union[str, os.PathLike[str]]
+) -> int:
+    """Estimate post-VACUUM SQLite DB bytes from live (non-freelist) pages plus ``-shm``."""
+    try:
+        page_count_row = conn.execute("PRAGMA page_count").fetchone()
+        freelist_row = conn.execute("PRAGMA freelist_count").fetchone()
+        page_size_row = conn.execute("PRAGMA page_size").fetchone()
+    except sqlite3.Error:
+        return sqlite_db_bytes(db_path)
+    if not page_count_row or not freelist_row or not page_size_row:
+        return sqlite_db_bytes(db_path)
+    live_pages = max(0, int(page_count_row[0]) - int(freelist_row[0]))
+    live_bytes = live_pages * int(page_size_row[0])
+    try:
+        live_bytes += os.path.getsize(os.fspath(db_path) + "-shm")
+    except OSError:
+        pass
+    return live_bytes
+
+
 def prune_sqlite_tables(
     conn: sqlite3.Connection,
     tables: Sequence[Union[str, Tuple[str, str], Tuple[str, str, float]]],
@@ -825,35 +846,37 @@ def prune_sqlite_tables(
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.OperationalError:
                 pass
-        for _ in range(rounds_lim):
-            if sqlite_db_bytes(resolved_path) <= ceiling:
-                break
-            round_deleted = 0
-            for tbl, col, _ in active:
-                cur = conn.execute(
-                    f"DELETE FROM {tbl} WHERE rowid IN ("
-                    f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
-                    f")",
-                    (batch_lim,),
-                )
-                deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
-                conn.commit()
-                per_table[tbl] += deleted
-                total_deleted += deleted
-                size_pruned += deleted
-                round_deleted += deleted
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except sqlite3.OperationalError:
-                pass
-            if sqlite_db_bytes(resolved_path) > ceiling and round_deleted > 0:
+        if sqlite_db_bytes(resolved_path) > ceiling:
+            for _ in range(rounds_lim):
+                if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+                    break
+                round_deleted = 0
+                for tbl, col, _ in active:
+                    cur = conn.execute(
+                        f"DELETE FROM {tbl} WHERE rowid IN ("
+                        f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
+                        f")",
+                        (batch_lim,),
+                    )
+                    deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                    conn.commit()
+                    per_table[tbl] += deleted
+                    total_deleted += deleted
+                    size_pruned += deleted
+                    round_deleted += deleted
+                if round_deleted == 0:
+                    break
+            if size_pruned > 0:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.OperationalError:
+                    pass
+            if (size_pruned > 0 or total_deleted > 0) and sqlite_db_bytes(resolved_path) > ceiling:
                 try:
                     conn.execute("VACUUM")
                     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 except sqlite3.OperationalError:
                     pass
-            if round_deleted == 0:
-                break
 
     return {
         "skipped": False,
