@@ -61,17 +61,17 @@ partition names) — audit them before transplanting to other hardware.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  ANDROID HOST                                                     │
+│  ANDROID HOST                                                    │
 │  LineageOS 18.1 (Android 11)  +  Magisk 27.0 root                │
-│                                                                   │
+│                                                                  │
 │   /data/adb/service.d/99-deck.sh      <- boot hook               │
 │     1. prepare chroot mounts   (proc · /dev · devpts · sockets)  │
-│     2. supervise watchdog       (relaunch if dead, every 20 s)    │
+│     2. supervise watchdog       (relaunch if dead, every 20 s)   │
 ├──────────────────────────────────────────────────────────────────┤
 │  CHROOT   /data/local/linux      Ubuntu 22.04 arm64              │
-│                                                                   │
+│                                                                  │
 │   deck_watchdog.sh  ──>  python3 daemons from /root/deck         │
-│                                                                   │
+│                                                                  │
 │     deck_server      :8400   deck UI + telemetry API             │
 │     qcsuper          :9999   LTE DIAG capture (pcap / dlf)       │
 │     sshd             :2222   key-auth shell                      │
