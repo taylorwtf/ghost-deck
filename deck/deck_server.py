@@ -208,6 +208,8 @@ def _validate_ha_proxy_request(method, raw_target):
 
 DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
+DEFAULT_REQUEST_TIMEOUT = 15.0
+DEFAULT_MAX_CONCURRENT_REQUESTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
@@ -402,6 +404,32 @@ def get_bind_port():
         return int(os.environ.get("DECK_PORT", str(DEFAULT_PORT)))
     except ValueError:
         return DEFAULT_PORT
+
+
+def get_request_timeout():
+    raw = os.environ.get("DECK_HTTP_TIMEOUT")
+    if raw is None:
+        return DEFAULT_REQUEST_TIMEOUT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REQUEST_TIMEOUT
+    if not math.isfinite(val) or val <= 0:
+        return DEFAULT_REQUEST_TIMEOUT
+    return val
+
+
+def get_max_concurrent_requests():
+    raw = os.environ.get("DECK_MAX_CONCURRENT_REQUESTS")
+    if raw is None:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    if val <= 0:
+        return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return val
 
 
 def init_auth_token(bind_host=None, token_file=None):
@@ -2647,6 +2675,13 @@ def field_bundle():
             "watch": watch}
 
 class H(BaseHTTPRequestHandler):
+    timeout = DEFAULT_REQUEST_TIMEOUT
+
+    def setup(self):
+        if self.timeout == DEFAULT_REQUEST_TIMEOUT or "DECK_HTTP_TIMEOUT" in os.environ:
+            self.timeout = get_request_timeout()
+        super().setup()
+
     def _is_ha_authorized(self, authed_tok=None):
         if self._client_is_loopback():
             return True
@@ -3006,7 +3041,8 @@ class H(BaseHTTPRequestHandler):
                 if not chunk: break
                 try:
                     self.wfile.write(chunk)
-                except BrokenPipeError:
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    self.close_connection = True
                     break
                 rem -= len(chunk)
     def _op_active(self):
@@ -3631,6 +3667,51 @@ def kiosk_watch_loop():
         last = m
         time.sleep(20)
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 16
+    _overload_write_timeout = 1.0
+    _OVERLOAD_BODY = b'{"ok":false,"err":"server_busy"}'
+    _OVERLOAD_RESPONSE = (
+        b"HTTP/1.1 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Cache-Control: no-store\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(_OVERLOAD_BODY)}\r\n\r\n".encode("ascii")
+        + _OVERLOAD_BODY
+    )
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None):
+        if max_workers is None:
+            max_workers = get_max_concurrent_requests()
+        elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
+            raise ValueError("max_workers must be a positive integer")
+        self.max_workers = max_workers
+        self._sem = threading.BoundedSemaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.settimeout(self._overload_write_timeout)
+                request.sendall(self._OVERLOAD_RESPONSE)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 if __name__ == "__main__":
     import sys
     try:
@@ -3647,4 +3728,4 @@ if __name__ == "__main__":
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
-    ThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
+    BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
