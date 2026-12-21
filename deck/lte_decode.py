@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
@@ -13,6 +13,12 @@ from state_io import atomic_update_json, atomic_write_json
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
+
+
+def _manifest_name(ring, path):
+    if os.path.basename(os.path.normpath(ring)) == "usb_ring":
+        return "usb__" + path
+    return path
 
 def ensure_pycrate():
     try:
@@ -55,14 +61,108 @@ def qc_ts(q):
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "CCCH", CH_DL_DCCH: "DL_DCCH"}
+            CH_PCCH: "PCCH", CH_CCCH: "DL_CCCH", CH_DL_DCCH: "DL_DCCH"}
+
+# Qualcomm 0xB0C0 LTE RRC OTA channel tables matching qcsuper
+# (deck/lte/qcsuper/src/qcsuper/protocol/log_types.py & modules/pcap_dump.py)
+_LTE_CH_NB = {
+    45: "BCCH_BCH",
+    46: "BCCH_DL_SCH",
+    47: "PCCH",
+    48: "DL_CCCH",
+    49: "DL_DCCH",
+    50: "UL_CCCH",
+    52: "UL_DCCH",
+}
+_LTE_CH_V9 = {
+    8: "BCCH_BCH",
+    9: "BCCH_DL_SCH",
+    10: "MCCH",
+    11: "PCCH",
+    12: "DL_CCCH",
+    13: "DL_DCCH",
+    14: "UL_CCCH",
+    15: "UL_DCCH",
+}
+_LTE_CH_V0 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    3: "MCCH",
+    4: "PCCH",
+    5: "DL_CCCH",
+    6: "DL_DCCH",
+    7: "UL_CCCH",
+    8: "UL_DCCH",
+}
+_LTE_CH_V14 = {
+    1: "BCCH_BCH",
+    2: "BCCH_DL_SCH",
+    4: "MCCH",
+    5: "PCCH",
+    6: "DL_CCCH",
+    7: "DL_DCCH",
+    8: "UL_CCCH",
+    9: "UL_DCCH",
+}
+_LTE_CH_V19 = {
+    1: "BCCH_BCH",
+    3: "BCCH_DL_SCH",
+    6: "MCCH",
+    7: "PCCH",
+    8: "DL_CCCH",
+    9: "DL_DCCH",
+    10: "UL_CCCH",
+    11: "UL_DCCH",
+}
+
+_LTE_CH_TABLE_V9 = {**_LTE_CH_NB, **_LTE_CH_V9}
+_LTE_CH_TABLE_V14 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V14}
+_LTE_CH_TABLE_V19 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V19}
+_LTE_CH_TABLE_V0 = {**_LTE_CH_TABLE_V9, **_LTE_CH_V0}
+
+
+def resolve_lte_channel(ext_header_ver, chtype):
+    """Map Qualcomm 0xB0C0 (ext_header_ver, chtype) to canonical logical channel name."""
+    if chtype in (254, 255):
+        return None
+    if 52 < chtype <= 61:
+        chtype -= 9
+    if ext_header_ver in (14, 15, 16, 20, 24, 25):
+        table = _LTE_CH_TABLE_V14
+    elif ext_header_ver == 19 or ext_header_ver >= 26:
+        table = _LTE_CH_TABLE_V19
+    elif ext_header_ver in (9, 12):
+        table = _LTE_CH_TABLE_V9
+    else:
+        table = _LTE_CH_TABLE_V0
+    return table.get(chtype)
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
+LOCK_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
 LOG_PCCH_V9 = 0xB0CB
+
+EXIT_OK = 0
+EXIT_ERR = 1
+EXIT_BUSY = 2
+
+
+def _decode_lock_path():
+    if LOCK_F is not None:
+        return LOCK_F
+    return os.path.abspath(STATE_F) + ".lock"
+
+
+def _exit_code_for_result(res):
+    if isinstance(res, dict):
+        if res.get("busy"):
+            return EXIT_BUSY
+        if not res.get("ok", True):
+            return EXIT_ERR
+    return EXIT_OK
 
 import copy
 _rspec = None
@@ -121,17 +221,14 @@ def mib_facts(val):
             "part_earfcn": str(pe_s)}
 
 def page_count(val):
-    try:
-        p = val["message"][1][1]
-    except Exception:
-        try:
-            p = val["message"]["c1"][1]
-        except Exception:
-            return 0
-    try:
-        return len((p.get("nonCriticalExtension") or p).get("paging-RecordList") or [])
-    except Exception:
+    if not isinstance(val, dict):
         return 0
+    c1 = _choice_get(val.get("message"), "c1")
+    p = _choice_get(c1, "paging")
+    if not isinstance(p, dict):
+        return 0
+    recs = p.get("pagingRecordList")
+    return len(recs) if isinstance(recs, list) else 0
 
 def parse_ext(payload):
     if len(payload) < 6:
@@ -156,8 +253,63 @@ def parse_ext(payload):
     if len(payload) < off + hsz:
         return None
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
+    if chtype in (254, 255):
+        return None
     body = payload[off + hsz: off + hsz + ln]
-    return phy, freq, sfn, chtype, body
+    return phy, freq, sfn, chtype, body, ev
+
+
+def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
+    """Parse and strictly dispatch a 0xB0C0 LTE RRC OTA frame by resolved logical channel."""
+    pr = parse_ext(body)
+    if not pr:
+        return None
+    phy, freq, sfn, chtype, msg, ev = pr
+    ch_name = resolve_lte_channel(ev, chtype)
+    if ch_name is None:
+        return None
+    if now is None:
+        now = time.time()
+    if adec_fn is None:
+        adec_fn = _adec
+    if dl_sch_fn is None:
+        dl_sch_fn = dl_sch_facts
+    rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+    mib_obs = None
+    pages = 0
+    page_recs = 0
+    sib1_row = None
+    if msg:
+        if ch_name == "BCCH_BCH":
+            v = adec_fn("BCCH_BCH_Message", msg, 2)
+            if v:
+                mfp = mib_facts(v)
+                if mfp:
+                    mib_obs = (qc_ts(qc_ts_raw), mfp)
+        elif ch_name == "PCCH":
+            v = adec_fn("PCCH_Message", msg, 2)
+            if v:
+                pages = 1
+                page_recs = page_count(v)
+        elif ch_name == "BCCH_DL_SCH":
+            f2 = dl_sch_fn(msg)
+            if f2:
+                rec.update(f2)
+                if f2.get("cell_id") is not None:
+                    sib1_row = (now, phy, freq, json.dumps(f2))
+    return {
+        "phy": phy,
+        "freq": freq,
+        "sfn": sfn,
+        "ev": ev,
+        "chtype": chtype,
+        "ch": ch_name,
+        "rec": rec,
+        "mib": mib_obs,
+        "pages": pages,
+        "page_recs": page_recs,
+        "sib1_row": sib1_row,
+    }
 
 def _choice_get(obj, key):
     if isinstance(obj, tuple) and len(obj) == 2:
@@ -295,6 +447,7 @@ def _sha256_file(path, chunk_size=65536):
 _RFDB_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
     "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
     "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
     "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
     "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
@@ -348,7 +501,31 @@ def db_upsert_obs(ts, sim, data):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
 
 def decode_once():
+    lock_path = _decode_lock_path()
+    lock_parent = os.path.dirname(os.path.abspath(lock_path))
+    if lock_parent:
+        os.makedirs(lock_parent, exist_ok=True)
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                print("decode_busy", file=sys.stderr)
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            raise
+        try:
+            return _decode_once_locked()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_fh.close()
+
+
+def _decode_once_locked():
     latest = []
+    db_err = None
+    decode_err = None
     try:
         st = load_state()
         known = {}
@@ -372,8 +549,14 @@ def decode_once():
         mib_rows = []
         paging_rows = []
         cells_rows = []
-        ring_files = [(ring, path) for ring in RINGS if os.path.isdir(ring)
-                     for path in sorted(os.listdir(ring))]
+        ring_files = []
+        for ring in RINGS:
+            try:
+                names = sorted(os.listdir(ring))
+            except OSError:
+                continue
+            for path in names:
+                ring_files.append((ring, path))
         ring_set = {ring + ":" + path for ring, path in ring_files}
         for k in list(_sha_cache):
             if k not in ring_set:
@@ -428,69 +611,35 @@ def decode_once():
                             pages += 1
                             page_recs += page_count(v)
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                        pr = parse_ext(body)
-                        if pr:
-                            phy, freq, sfn, chtype, msg = pr
-                            ev = body[0]
-                            rec = {"pci": phy, "earfcn": freq, "src": "diag",
-                                   "ch": CH_NAMES.get(chtype, hex(chtype)),
-                                   "t": time.time()}
-                            if msg:
-                                if ev > 0 and chtype in CH_NAMES:
-                                    if chtype == CH_BCCH_BCH:
-                                        v = _adec("BCCH_BCH_Message", msg, 2)
-                                        if v:
-                                            mfp = mib_facts(v)
-                                            if mfp:
-                                                mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                                    elif chtype == CH_PCCH:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pages += 1
-                                            page_recs += page_count(v)
-                                    elif chtype == CH_BCCH_DLSCH:
-                                        f2 = dl_sch_facts(msg)
-                                        if f2:
-                                            rec.update(f2)
-                                            if f2.get("cell_id") is not None:
-                                                sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                                else:
-                                    # chtype unreliable in v0 logs or unknown; strict UPER class-tries
-                                    v = _adec("BCCH_BCH_Message", msg, 2)
-                                    if v:
-                                        mfp = mib_facts(v)
-                                        if mfp:
-                                            mibs.append((qc_ts(struct.unpack("<Q", h[4:12])[0]), mfp))
-                                    else:
-                                        v = _adec("PCCH_Message", msg, 2)
-                                        if v:
-                                            pages += 1
-                                            page_recs += page_count(v)
-                                        else:
-                                            f2 = dl_sch_facts(msg)
-                                            if f2:
-                                                rec.update(f2)
-                                                if f2.get("cell_id") is not None:
-                                                    sib1_rows.append((time.time(), phy, freq, json.dumps(f2)))
-                            cells[(phy, freq)] = rec
+                        dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
+                        if dispatched:
+                            if dispatched["mib"] is not None:
+                                mibs.append(dispatched["mib"])
+                            pages += dispatched["pages"]
+                            page_recs += dispatched["page_recs"]
+                            if dispatched["sib1_row"] is not None:
+                                sib1_rows.append(dispatched["sib1_row"])
+                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
                             n_parsed += 1
+            ring_key = ring + ":" + path
             if hasher is not None:
-                _sha_cache[ring + ":" + path] = (ino, hashed_off, hasher)
+                _sha_cache[ring_key] = (ino, hashed_off, hasher)
             else:
-                _sha_cache.pop(ring + ":" + path, None)
-            pending_offsets[ring + ":" + path] = off
-            if off >= sz and st.setdefault("sha", {}).get(path) != sz:
+                _sha_cache.pop(ring_key, None)
+            pending_offsets[ring_key] = off
+            if off >= sz and st.setdefault("sha", {}).get(ring_key) != sz:
                 try:
                     if hasher is not None and hashed_off == sz and off == sz:
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((path, sz, hsh, time.time()))
-                    manifest_shas[path] = sz
+                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time()))
+                    manifest_shas[ring_key] = sz
                 except Exception:
                     pass
+        fresh_cells = cells
         if n_parsed > 0:
-            known.update(cells)
+            known.update(fresh_cells)
         cells = known
         if phy_samples:
             samples = list(phy_samples)
@@ -523,13 +672,16 @@ def decode_once():
             for r in known.values():
                 r["paging_win"] = pages
                 r["paging_recs"] = page_recs
-        try:
-            atomic_write_json(CELLS_F, list(known.values())[-200:])
-        except Exception:
-            pass
+        if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
+            try:
+                atomic_write_json(CELLS_F, list(known.values())[-200:])
+            except Exception:
+                pass
         if cells:
             latest = sorted(cells.values(), key=lambda r: r["t"], reverse=True)[:40]
-            cells_rows = [(time.time(), "ABSENT", json.dumps(latest))]
+        if n_parsed > 0 and fresh_cells:
+            fresh_latest = sorted(fresh_cells.values(), key=lambda r: r["t"], reverse=True)[:40]
+            cells_rows = [(time.time(), "ABSENT", json.dumps(fresh_latest))]
         try:
             flushed = _flush_rfdb(sib1_rows=sib1_rows, manifest_rows=manifest_rows,
                                   phy_rows=phy_rows, mib_rows=mib_rows,
@@ -538,9 +690,11 @@ def decode_once():
             if flushed and manifest_shas:
                 st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
+            db_err = str(e)
             print("db_err", e, file=sys.stderr)
         save_state(st)
     except Exception as e:
+        decode_err = str(e)
         st = None
         cells = {}
         latest = []
@@ -568,16 +722,35 @@ def decode_once():
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
+    err_msg = None
+    if decode_err is not None:
+        err_msg = "decode_err: " + decode_err
+    elif db_err is not None:
+        err_msg = "db_err: " + db_err
+    return {
+        "ok": err_msg is None,
+        "busy": False,
+        "db_err": db_err,
+        "decode_err": decode_err,
+        "err": err_msg,
+        "rrc_parsed": n_parsed,
+        "cells": len(cells),
+        "mibs": len(mibs),
+        "pages": pages,
+    }
 
 def loop():
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
-        decode_once()
+        try:
+            decode_once()
+        except Exception as e:
+            print("loop_err", e, file=sys.stderr, flush=True)
         time.sleep(120)
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
-        decode_once()
+        sys.exit(_exit_code_for_result(decode_once()))
     else:
         loop()

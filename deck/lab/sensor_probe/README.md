@@ -4,26 +4,83 @@ Isolated R&D lab under `deck/lab/sensor_probe/` for verifying 9-DOF inertial ori
 
 ## Guardrails
 
-- **ZERO-MOCK**: Absent hardware or unmounted `/sys` always reports explicit `STANDBY_*` status (`STANDBY_NO_HARDWARE`, `STANDBY_SYSFS_UNAVAILABLE`, `STANDBY_ENABLE_FAILED`, `STANDBY_NO_DATA`, `STANDBY_READ_ERROR`) with `null` values.
+- **ZERO-MOCK**: Absent hardware, unmounted `/sys`, or missing/stale/malformed bridge snapshots always report explicit `STANDBY_*` status (`STANDBY_NO_HARDWARE`, `STANDBY_SYSFS_UNAVAILABLE`, `STANDBY_ENABLE_FAILED`, `STANDBY_NO_DATA`, `STANDBY_READ_ERROR`, `STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`) with `null` values.
 - **OFFLINE-FIRST**: Pure Python 3 standard library only (zero third-party packages).
-- **SELF-HEALING**: Single-instance `flock` (`/data/local/lab/sensor_probe.lock`), atomic JSON state snapshots (`/data/local/lab/sensor_state.json`), clean sensor disable on `SIGINT`/`SIGTERM`, and FD-safe re-scan on transient read errors.
+- **SELF-HEALING**: Single-instance `flock` (`/data/local/lab/sensor_probe/sensor_probe.lock`), atomic JSON state snapshots (`/data/local/lab/sensor_probe/sensor_state.json`), clean sensor disable on `SIGINT`/`SIGTERM`, and FD-safe re-scan on transient read errors.
+
+## Android SensorManager Bind-Mount Bridge
+
+On TB-X704V (`MSM8953`, kernel `3.18.140`), kernel IIO is disabled (`CONFIG_IIO=n`) and inertial sensors run through SLPI/QMI userspace services, while `/sys` is unmounted inside the default chroot. To expose live accelerometer, gyroscope, magnetometer, and optional barometer samples without modifying the kernel or production daemons (`boot/99-deck.sh`, `deck_watchdog.sh`, `:8400`, `/dev/diag`), `deck/lab/sensor_probe/android_helper/` provides an isolated Android `SensorManager` helper (`com.local.sensorbridge`) mirroring the `com.local.wifiscan` bind-mount pattern:
+
+- Android helper writes bounded JSON (`<= 64 KiB`) atomically (`tmp` + `fsync` + `renameTo`) to `/data/data/com.local.sensorbridge/files/sensor_bridge.json`.
+- `android_helper/sensor_bridge_ctl.sh` bind-mounts that directory into the chroot at `/data/adb/edge-core/sensor_bridge/` (overridable via `--bridge-dir` or `DECK_LAB_SENSOR_BRIDGE_DIR`).
+- `SensorBridgeBackend` reads `sensor_bridge.json` with `lstat` directory checks, `O_NOFOLLOW | O_NONBLOCK`, `fstat` regular-file verification, strict 64 KiB size caps, SI unit validation, and staleness detection (`STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`).
+
+### Bounded JSON Schema (`sensor_bridge.json`, max 64 KiB)
+
+```json
+{
+  "schema_version": 1,
+  "ts": 1766198400.25,
+  "source": "android_sensor_manager",
+  "status": "LIVE",
+  "stale_after_s": 5.0,
+  "accel": {
+    "x": 0.02,
+    "y": -0.05,
+    "z": 9.81,
+    "unit": "m/s^2",
+    "ts": 1766198400.24,
+    "accuracy": 3,
+    "stale": false,
+    "sensor_name": "BMI160 Accelerometer"
+  },
+  "gyro": {
+    "x": 0.001,
+    "y": -0.002,
+    "z": 0.0,
+    "unit": "rad/s",
+    "ts": 1766198400.24,
+    "accuracy": 3,
+    "stale": false,
+    "sensor_name": "BMI160 Gyroscope"
+  },
+  "mag": {
+    "x": 22.5,
+    "y": -4.1,
+    "z": -41.2,
+    "unit": "uT",
+    "ts": 1766198400.23,
+    "accuracy": 2,
+    "stale": false,
+    "sensor_name": "AK09911 Magnetometer"
+  },
+  "baro": null
+}
+```
 
 ## Usage (inside TB-X704V chroot)
 
-### 1. Hardware feasibility probe
+### 1. Hardware feasibility probe (read-only)
 
 ```sh
-python3 /root/deck/lab/sensor_probe/probe.py
+# Auto-detects both sysfs/evdev/IIO and Android SensorManager bridge
+python3 /root/deck/lab/sensor_probe/probe.py --json
+# Explicit bridge directory override
+python3 /root/deck/lab/sensor_probe/probe.py --json --bridge-dir /data/adb/edge-core/sensor_bridge
 # Optional: test enabling/disabling sysfs sensor nodes safely
 python3 /root/deck/lab/sensor_probe/probe.py --test-enable --json
 ```
 
-If `/sys` is not mounted inside the chroot (default in `boot/99-deck.sh`), the probe reports `STANDBY_SYSFS_UNAVAILABLE` rather than fabricating data. For lab testing only, bind-mount `/sys` manually from Android root before launching the probe.
+If `/sys` is not mounted inside the chroot (default in `boot/99-deck.sh`) and the Android bridge is not active, the probe reports `STANDBY_SYSFS_UNAVAILABLE` rather than fabricating data.
 
 ### 2. Run the isolated 9-DOF fusion daemon
 
 ```sh
+# Auto-selects sysfs/evdev/IIO or Android SensorManager bridge
 python3 /root/deck/lab/sensor_probe/fusion_daemon.py
+# Or explicitly force the Android SensorManager bridge backend
+python3 /root/deck/lab/sensor_probe/fusion_daemon.py --backend bridge --bridge-dir /data/adb/edge-core/sensor_bridge
 ```
 
 Outputs:

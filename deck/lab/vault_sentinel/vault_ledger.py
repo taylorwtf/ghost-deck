@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import select
 import sqlite3
 import stat
@@ -40,9 +41,21 @@ from . import (
     VAULT_HASH_CHUNK_SIZE,
     VAULT_MAX_FILE_BYTES,
 )
-from .io_utils import append_jsonl, load_json_opt, utc_iso, write_json_atomic
+from .io_utils import append_jsonl_durable, load_json_opt, utc_iso, write_json_atomic
 
 KEY_ALGORITHM = "HMAC-SHA256"
+CHECKPOINT_ROW_TYPE = "checkpoint"
+CHECKPOINT_CORE_FIELDS = (
+    "row_type",
+    "seq",
+    "prev_epoch_file",
+    "prev_epoch_seq",
+    "prev_chain_hash",
+    "ts",
+    "hwrng_nonce",
+    "key_id",
+    "algorithm",
+)
 
 
 class HwrngUnavailableError(RuntimeError):
@@ -58,6 +71,16 @@ def _is_valid_vault_name(name: Any) -> bool:
     return os.path.basename(name) == name
 
 
+def _is_usb_ring_dir(d: Union[str, Path]) -> bool:
+    d_str = str(d)
+    if not d_str:
+        return False
+    return (
+        os.path.basename(os.path.normpath(d_str)) == "usb_ring"
+        or os.path.normpath(d_str) == os.path.normpath(DEFAULT_USB_RING_DIR)
+    )
+
+
 def hash_confined_ring_file(
     name: Any,
     ring_dirs: Sequence[Union[str, Path]],
@@ -67,16 +90,27 @@ def hash_confined_ring_file(
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
+    if name.startswith("usb__"):
+        target_name = name[5:]
+        if not _is_valid_vault_name(target_name):
+            return {"ok": False, "err": "invalid_name", "name": name}
+        search_dirs: Sequence[Union[str, Path]] = [
+            d for d in ring_dirs if d and _is_usb_ring_dir(d)
+        ]
+    else:
+        target_name = name
+        search_dirs = ring_dirs
+
     fp: Optional[str] = None
     matched_dir: Optional[str] = None
-    for d in ring_dirs:
+    for d in search_dirs:
         if not d:
             continue
         d_str = str(d)
         if not os.path.isdir(d_str):
             continue
         base_real = os.path.realpath(d_str)
-        cand = os.path.join(base_real, name)
+        cand = os.path.join(base_real, target_name)
         if os.path.islink(cand):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
@@ -404,20 +438,79 @@ def read_ring_manifest_rows(
     return out
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    """Best-effort fsync on a directory after atomic rename."""
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def discover_ledger_epochs(ledger_path: Union[str, Path]) -> List[Path]:
+    """Return all ledger epoch files in chronological order, ending with ``ledger_path``."""
+    active = Path(ledger_path)
+    parent = active.parent
+    archived: List[Tuple[int, Path]] = []
+    if parent.is_dir():
+        pattern = re.compile(
+            rf"^{re.escape(active.stem)}\.(\d+){re.escape(active.suffix)}$"
+        )
+        for entry in parent.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            m = pattern.match(entry.name)
+            if m:
+                archived.append((int(m.group(1)), entry))
+    archived.sort(key=lambda item: (item[0], item[1].name))
+    epochs = [p for _, p in archived]
+    if active.is_file() and not active.is_symlink():
+        epochs.append(active)
+    return epochs
+
+
+def _next_epoch_archive_path(ledger_path: Path) -> Path:
+    """Return the next sequential archived epoch filename for ``ledger_path``."""
+    parent = ledger_path.parent
+    pattern = re.compile(
+        rf"^{re.escape(ledger_path.stem)}\.(\d+){re.escape(ledger_path.suffix)}$"
+    )
+    max_num = 0
+    if parent.is_dir():
+        for entry in parent.iterdir():
+            m = pattern.match(entry.name)
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    next_num = max_num + 1
+    return parent / f"{ledger_path.stem}.{next_num:06d}{ledger_path.suffix}"
+
+
 def _load_existing_ledger(ledger_path: Path) -> Tuple[List[Dict[str, Any]], int, str]:
-    """Load existing ledger rows and return ``(rows, last_seq, last_chain_hash)``."""
-    if not ledger_path.is_file():
+    """Load existing ledger rows across all epochs and return ``(rows, last_seq, last_chain_hash)``."""
+    epoch_paths = discover_ledger_epochs(ledger_path)
+    if not epoch_paths:
         return [], 0, LEDGER_GENESIS_HASH
     rows: List[Dict[str, Any]] = []
-    with open(ledger_path, "r", encoding="utf-8") as fh:
-        for line_no, raw in enumerate(fh, start=1):
-            text = raw.strip()
-            if not text:
-                continue
-            obj = json.loads(text)
-            if not isinstance(obj, dict):
-                raise ValueError(f"ledger line {line_no} is not a JSON object")
-            rows.append(obj)
+    for epoch_path in epoch_paths:
+        with open(epoch_path, "r", encoding="utf-8") as fh:
+            for line_no, raw in enumerate(fh, start=1):
+                text = raw.strip()
+                if not text:
+                    continue
+                obj = json.loads(text)
+                if not isinstance(obj, dict):
+                    raise ValueError(
+                        f"ledger {epoch_path.name} line {line_no} is not a JSON object"
+                    )
+                rows.append(obj)
     if not rows:
         return [], 0, LEDGER_GENESIS_HASH
     last = rows[-1]
@@ -431,6 +524,7 @@ def seal_ring_manifest(
     hwrng_path: Union[str, Path] = DEFAULT_HWRNG_PATH,
     max_file_bytes: int = VAULT_MAX_FILE_BYTES,
     hwrng_timeout_sec: float = 1.0,
+    max_epoch_bytes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Seal newly completed ``ring_manifest`` segments into the signed hash-chained ledger.
 
@@ -443,7 +537,13 @@ def seal_ring_manifest(
 
     manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
     existing_rows, last_seq, prev_chain_hash = _load_existing_ledger(ledger_path)
-    already_sealed = {str(r.get("file_name")) for r in existing_rows}
+    existing_segment_rows = [
+        r for r in existing_rows if r.get("row_type") != CHECKPOINT_ROW_TYPE
+    ]
+    existing_sealed_count = len(existing_segment_rows)
+    already_sealed = {
+        str(r["file_name"]) for r in existing_segment_rows if "file_name" in r
+    }
 
     try:
         key_bytes, key_meta = anchor_or_load_signing_key(
@@ -457,7 +557,7 @@ def seal_ring_manifest(
             "state": STATE_STANDBY_NO_HWRNG,
             "reason": str(exc),
             "sealed_new": 0,
-            "total_sealed": len(existing_rows),
+            "total_sealed": existing_sealed_count,
             "skipped": [],
             "key_id": None,
             "ledger_path": str(ledger_path),
@@ -505,13 +605,14 @@ def seal_ring_manifest(
                 "state": STATE_STANDBY_NO_HWRNG,
                 "reason": str(exc),
                 "sealed_new": sealed_new,
-                "total_sealed": len(existing_rows) + sealed_new,
+                "total_sealed": existing_sealed_count + sealed_new,
                 "skipped": skipped,
                 "key_id": key_id,
                 "ledger_path": str(ledger_path),
                 "synthetic_records": 0,
             }
 
+        ts_now = utc_iso()
         seq = last_seq + 1
         entry_core: Dict[str, Any] = {
             "seq": seq,
@@ -519,7 +620,7 @@ def seal_ring_manifest(
             "size": int(hashed["size"]),
             "sha256": str(hashed["sha256"]),
             "prev_chain_hash": prev_chain_hash,
-            "ts": utc_iso(),
+            "ts": ts_now,
             "hwrng_nonce": nonce.hex(),
             "key_id": key_id,
             "algorithm": KEY_ALGORITHM,
@@ -530,7 +631,84 @@ def seal_ring_manifest(
         full_entry["chain_hash"] = chain_hash
         full_entry["signature"] = signature
 
-        append_jsonl(ledger_path, full_entry)
+        if max_epoch_bytes is not None and max_epoch_bytes > 0 and ledger_path.is_file():
+            try:
+                cur_size = ledger_path.stat().st_size
+            except OSError:
+                cur_size = 0
+            probe_len = len(
+                (json.dumps(full_entry, sort_keys=True, separators=(",", ":")) + "\n").encode(
+                    "utf-8"
+                )
+            )
+            if cur_size > 0 and (cur_size + probe_len) > max_epoch_bytes:
+                try:
+                    ckpt_nonce = read_hwrng_bytes(
+                        hwrng_path=hwrng_path,
+                        nbytes=HWRNG_NONCE_BYTES,
+                        timeout_sec=hwrng_timeout_sec,
+                    )
+                except HwrngUnavailableError as exc:
+                    return {
+                        "ts": utc_iso(),
+                        "state": STATE_STANDBY_NO_HWRNG,
+                        "reason": str(exc),
+                        "sealed_new": sealed_new,
+                        "total_sealed": existing_sealed_count + sealed_new,
+                        "skipped": skipped,
+                        "key_id": key_id,
+                        "ledger_path": str(ledger_path),
+                        "synthetic_records": 0,
+                    }
+
+                archive_path = _next_epoch_archive_path(ledger_path)
+                os.replace(str(ledger_path), str(archive_path))
+                _fsync_dir(ledger_path.parent)
+
+                ckpt_seq = last_seq + 1
+                ckpt_core: Dict[str, Any] = {
+                    "row_type": CHECKPOINT_ROW_TYPE,
+                    "seq": ckpt_seq,
+                    "prev_epoch_file": archive_path.name,
+                    "prev_epoch_seq": last_seq,
+                    "prev_chain_hash": prev_chain_hash,
+                    "ts": utc_iso(),
+                    "hwrng_nonce": ckpt_nonce.hex(),
+                    "key_id": key_id,
+                    "algorithm": KEY_ALGORITHM,
+                }
+                ckpt_chain_hash = compute_chain_hash(ckpt_core)
+                ckpt_signature = compute_entry_signature(
+                    key_bytes, ckpt_core, ckpt_chain_hash
+                )
+                ckpt_entry = dict(ckpt_core)
+                ckpt_entry["chain_hash"] = ckpt_chain_hash
+                ckpt_entry["signature"] = ckpt_signature
+                append_jsonl_durable(ledger_path, ckpt_entry)
+
+                last_seq = ckpt_seq
+                prev_chain_hash = ckpt_chain_hash
+
+                # Recompute segment row linked to the new checkpoint
+                seq = last_seq + 1
+                entry_core = {
+                    "seq": seq,
+                    "file_name": fname,
+                    "size": int(hashed["size"]),
+                    "sha256": str(hashed["sha256"]),
+                    "prev_chain_hash": prev_chain_hash,
+                    "ts": ts_now,
+                    "hwrng_nonce": nonce.hex(),
+                    "key_id": key_id,
+                    "algorithm": KEY_ALGORITHM,
+                }
+                chain_hash = compute_chain_hash(entry_core)
+                signature = compute_entry_signature(key_bytes, entry_core, chain_hash)
+                full_entry = dict(entry_core)
+                full_entry["chain_hash"] = chain_hash
+                full_entry["signature"] = signature
+
+        append_jsonl_durable(ledger_path, full_entry)
         already_sealed.add(fname)
         last_seq = seq
         prev_chain_hash = chain_hash
@@ -539,9 +717,9 @@ def seal_ring_manifest(
     return {
         "ts": utc_iso(),
         "state": STATE_LIVE_VAULT_SEALED,
-        "reason": f"sealed {sealed_new} new segment(s) ({len(existing_rows) + sealed_new} total)",
+        "reason": f"sealed {sealed_new} new segment(s) ({existing_sealed_count + sealed_new} total)",
         "sealed_new": sealed_new,
-        "total_sealed": len(existing_rows) + sealed_new,
+        "total_sealed": existing_sealed_count + sealed_new,
         "skipped": skipped,
         "key_id": key_id,
         "head_chain_hash": prev_chain_hash,

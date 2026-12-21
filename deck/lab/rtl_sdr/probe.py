@@ -18,14 +18,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB, STATE_STANDBY
@@ -69,122 +72,249 @@ _RE_FATAL_USB = re.compile(
 )
 
 
+_MAX_LINE_BYTES = 65536
+_MAX_FATAL_ERRORS = 100
+_RAW_TAIL_LINES = 25
+
+
+class _RtlTestMetricsAccumulator:
+    """Incrementally parses rtl_test output lines with bounded memory."""
+
+    def __init__(self, tail_lines: int = _RAW_TAIL_LINES) -> None:
+        self.devices_found: Optional[int] = None
+        self.using_device: Optional[str] = None
+        self.tuner: Optional[str] = None
+        self.gain_count: Optional[int] = None
+        self.sampling_rate_hz: Optional[int] = None
+        self.lost_bytes_events: int = 0
+        self.total_lost_bytes: int = 0
+        self.total_lost_samples_direct: int = 0
+        self.ppm_samples_count: int = 0
+        self.ppm_samples_sum: float = 0.0
+        self.cumulative_ppm: Optional[float] = None
+        self.real_sample_rate_last_hz: Optional[int] = None
+        self.fatal_errors: List[str] = []
+        self.raw_tail: Deque[str] = deque(maxlen=tail_lines)
+
+    def feed_line(self, raw_line: str) -> None:
+        self.raw_tail.append(raw_line)
+        line = raw_line.strip()
+        if not line:
+            return
+        m = _RE_FOUND_DEVICES.search(line)
+        if m:
+            self.devices_found = int(m.group(1))
+        m = _RE_USING_DEVICE.search(line)
+        if m:
+            self.using_device = m.group(2).strip()
+        m = _RE_TUNER.search(line)
+        if m:
+            self.tuner = m.group(1).strip()
+        m = _RE_GAINS.search(line)
+        if m:
+            self.gain_count = int(m.group(1))
+        m = _RE_SAMPLE_RATE.search(line)
+        if m:
+            self.sampling_rate_hz = int(m.group(1))
+        m = _RE_LOST_BYTES.search(line)
+        if m:
+            self.lost_bytes_events += 1
+            self.total_lost_bytes += int(m.group(1))
+        m = _RE_LOST_SAMPLES.search(line)
+        if m:
+            self.total_lost_samples_direct += int(m.group(1))
+        m = _RE_PPM_CURRENT.search(line)
+        if m:
+            self.ppm_samples_count += 1
+            self.ppm_samples_sum += float(m.group(1))
+        m = _RE_PPM_CUMULATIVE.search(line)
+        if m:
+            self.cumulative_ppm = float(m.group(1))
+        m = _RE_REAL_RATE.search(line)
+        if m:
+            self.real_sample_rate_last_hz = int(m.group(1))
+        if _RE_FATAL_USB.search(line) and len(self.fatal_errors) < _MAX_FATAL_ERRORS:
+            self.fatal_errors.append(line)
+
+    def finalize(
+        self,
+        requested_sample_rate: int = 2048000,
+        elapsed_sec: float = 0.0,
+    ) -> Dict[str, Any]:
+        # RTL2832U outputs 2 bytes per IQ sample (8-bit I + 8-bit Q).
+        total_lost_samples = (self.total_lost_bytes // 2) + self.total_lost_samples_direct
+        effective_rate = self.sampling_rate_hz or requested_sample_rate
+        expected_samples = (
+            max(1, int(effective_rate * max(elapsed_sec, 0.0))) if elapsed_sec > 0 else 0
+        )
+        sample_loss_pct: Optional[float] = None
+        if expected_samples > 0:
+            sample_loss_pct = round((total_lost_samples / expected_samples) * 100.0, 6)
+
+        ppm_offset = self.cumulative_ppm
+        if ppm_offset is None and self.ppm_samples_count > 0:
+            ppm_offset = round(self.ppm_samples_sum / self.ppm_samples_count, 2)
+
+        return {
+            "devices_found": self.devices_found,
+            "using_device": self.using_device,
+            "tuner": self.tuner,
+            "gain_count": self.gain_count,
+            "sampling_rate_hz": self.sampling_rate_hz,
+            "real_sample_rate_last_hz": self.real_sample_rate_last_hz,
+            "ppm_offset": ppm_offset,
+            "ppm_samples_count": self.ppm_samples_count,
+            "lost_bytes_events": self.lost_bytes_events,
+            "total_lost_bytes": self.total_lost_bytes,
+            "total_lost_samples": total_lost_samples,
+            "sample_loss_pct": sample_loss_pct,
+            "fatal_usb_errors": list(self.fatal_errors),
+        }
+
+
 def parse_rtl_test_output(
     output: str,
     requested_sample_rate: int = 2048000,
     elapsed_sec: float = 0.0,
 ) -> Dict[str, Any]:
     """Parse stdout+stderr from rtl_test into structured feasibility metrics."""
-    devices_found: Optional[int] = None
-    using_device: Optional[str] = None
-    tuner: Optional[str] = None
-    gain_count: Optional[int] = None
-    sampling_rate_hz: Optional[int] = None
-    lost_bytes_events: List[int] = []
-    lost_samples_events: List[int] = []
-    ppm_samples: List[float] = []
-    cumulative_ppm: Optional[float] = None
-    real_sample_rates: List[int] = []
-    fatal_errors: List[str] = []
-
+    acc = _RtlTestMetricsAccumulator()
     for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if not line:
+        acc.feed_line(raw_line)
+    return acc.finalize(requested_sample_rate=requested_sample_rate, elapsed_sec=elapsed_sec)
+
+
+def _flush_line_buffer(buf: bytearray, on_line: Callable[[str], None]) -> None:
+    if not buf:
+        return
+    line = bytes(buf).rstrip(b"\r").decode("utf-8", errors="replace")
+    buf.clear()
+    on_line(line)
+
+
+def _drain_fd_nonblocking(
+    fd: int,
+    buf: bytearray,
+    on_line: Callable[[str], None],
+    max_line_bytes: int = _MAX_LINE_BYTES,
+) -> bool:
+    """Drain currently available bytes from a non-blocking fd.
+
+    Returns True on EOF or closed fd, False when EAGAIN/BlockingIOError is reached.
+    """
+    while True:
+        try:
+            chunk = os.read(fd, 8192)
+        except InterruptedError:
             continue
-        m = _RE_FOUND_DEVICES.search(line)
-        if m:
-            devices_found = int(m.group(1))
-        m = _RE_USING_DEVICE.search(line)
-        if m:
-            using_device = m.group(2).strip()
-        m = _RE_TUNER.search(line)
-        if m:
-            tuner = m.group(1).strip()
-        m = _RE_GAINS.search(line)
-        if m:
-            gain_count = int(m.group(1))
-        m = _RE_SAMPLE_RATE.search(line)
-        if m:
-            sampling_rate_hz = int(m.group(1))
-        m = _RE_LOST_BYTES.search(line)
-        if m:
-            lost_bytes_events.append(int(m.group(1)))
-        m = _RE_LOST_SAMPLES.search(line)
-        if m:
-            lost_samples_events.append(int(m.group(1)))
-        m = _RE_PPM_CURRENT.search(line)
-        if m:
-            ppm_samples.append(float(m.group(1)))
-        m = _RE_PPM_CUMULATIVE.search(line)
-        if m:
-            cumulative_ppm = float(m.group(1))
-        m = _RE_REAL_RATE.search(line)
-        if m:
-            real_sample_rates.append(int(m.group(1)))
-        if _RE_FATAL_USB.search(line):
-            fatal_errors.append(line)
+        except BlockingIOError:
+            return False
+        except OSError:
+            _flush_line_buffer(buf, on_line)
+            return True
 
-    # RTL2832U outputs 2 bytes per IQ sample (8-bit I + 8-bit Q).
-    total_lost_bytes = sum(lost_bytes_events)
-    total_lost_samples = (total_lost_bytes // 2) + sum(lost_samples_events)
-    effective_rate = sampling_rate_hz or requested_sample_rate
-    expected_samples = max(1, int(effective_rate * max(elapsed_sec, 0.0))) if elapsed_sec > 0 else 0
-    sample_loss_pct: Optional[float] = None
-    if expected_samples > 0:
-        sample_loss_pct = round((total_lost_samples / expected_samples) * 100.0, 6)
+        if chunk == b"":
+            _flush_line_buffer(buf, on_line)
+            return True
 
-    ppm_offset = cumulative_ppm
-    if ppm_offset is None and ppm_samples:
-        ppm_offset = round(sum(ppm_samples) / len(ppm_samples), 2)
+        buf.extend(chunk)
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                break
+            line_bytes = bytes(buf[:nl]).rstrip(b"\r")
+            del buf[: nl + 1]
+            on_line(line_bytes.decode("utf-8", errors="replace"))
 
-    return {
-        "devices_found": devices_found,
-        "using_device": using_device,
-        "tuner": tuner,
-        "gain_count": gain_count,
-        "sampling_rate_hz": sampling_rate_hz,
-        "real_sample_rate_last_hz": real_sample_rates[-1] if real_sample_rates else None,
-        "ppm_offset": ppm_offset,
-        "ppm_samples_count": len(ppm_samples),
-        "lost_bytes_events": len(lost_bytes_events),
-        "total_lost_bytes": total_lost_bytes,
-        "total_lost_samples": total_lost_samples,
-        "sample_loss_pct": sample_loss_pct,
-        "fatal_usb_errors": fatal_errors,
-    }
+        while len(buf) > max_line_bytes:
+            part = bytes(buf[:max_line_bytes]).rstrip(b"\r")
+            del buf[:max_line_bytes]
+            on_line(part.decode("utf-8", errors="replace"))
 
 
-def _terminate_process_cleanly(proc: subprocess.Popen[str], grace_sec: float = 5.0) -> Tuple[str, int]:
-    """Send SIGINT (so rtl_test prints summary and closes libusb), escalate if needed."""
-    if proc.poll() is not None:
-        out, _ = proc.communicate(timeout=2)
-        return out or "", proc.returncode
+def _wait_while_draining(
+    proc: subprocess.Popen[bytes],
+    stdout_fd: Optional[int],
+    buf: bytearray,
+    on_line: Callable[[str], None],
+    timeout_sec: float,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Wait up to timeout_sec for proc to exit while continuously draining stdout_fd."""
+    deadline = time.monotonic() + max(0.0, timeout_sec)
+    while True:
+        if stdout_fd is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            wait_t = min(0.1, remaining)
+            try:
+                ready, _, _ = select.select([stdout_fd], [], [], wait_t)
+            except (InterruptedError, ValueError, OSError):
+                ready = []
+            if ready:
+                if _drain_fd_nonblocking(stdout_fd, buf, on_line):
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    stdout_fd = None
 
-    try:
-        proc.send_signal(signal.SIGINT)
-    except OSError:
-        pass
+        rc = proc.poll()
+        if rc is not None:
+            return rc, stdout_fd
 
-    try:
-        out, _ = proc.communicate(timeout=grace_sec)
-        return out or "", proc.returncode
-    except subprocess.TimeoutExpired:
-        pass
+        if time.monotonic() >= deadline:
+            return None, stdout_fd
 
-    try:
-        proc.terminate()
-    except OSError:
-        pass
-    try:
-        out, _ = proc.communicate(timeout=3.0)
-        return out or "", proc.returncode
-    except subprocess.TimeoutExpired:
+        if stdout_fd is None:
+            time.sleep(min(0.05, max(0.005, deadline - time.monotonic())))
+
+
+def _terminate_process_cleanly(
+    proc: subprocess.Popen[bytes],
+    on_line: Callable[[str], None],
+    line_buf: bytearray,
+    stdout_fd: Optional[int],
+    grace_sec: float = 5.0,
+) -> int:
+    """Send SIGINT (so rtl_test prints summary and closes libusb), escalate if needed,
+    continuously draining stdout_fd throughout teardown."""
+    rc = proc.poll()
+    if rc is None:
+        try:
+            proc.send_signal(signal.SIGINT)
+        except OSError:
+            pass
+        rc, stdout_fd = _wait_while_draining(proc, stdout_fd, line_buf, on_line, grace_sec)
+
+    if rc is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        rc, stdout_fd = _wait_while_draining(proc, stdout_fd, line_buf, on_line, 3.0)
+
+    if rc is None:
         try:
             proc.kill()
         except OSError:
             pass
-        out, _ = proc.communicate(timeout=2.0)
-        return out or "", proc.returncode
+        rc, stdout_fd = _wait_while_draining(proc, stdout_fd, line_buf, on_line, 2.0)
+
+    # Final non-blocking drain after process exit
+    if stdout_fd is not None:
+        _drain_fd_nonblocking(stdout_fd, line_buf, on_line)
+        _flush_line_buffer(line_buf, on_line)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    else:
+        _flush_line_buffer(line_buf, on_line)
+
+    if rc is None:
+        rc = proc.poll()
+    return rc if rc is not None else -9
 
 
 def run_rtl_test_probe(
@@ -215,8 +345,6 @@ def run_rtl_test_probe(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
         )
     except OSError as exc:
         return {
@@ -229,20 +357,66 @@ def run_rtl_test_probe(
             "metrics": {},
         }
 
+    stdout_fd: Optional[int] = None
+    if proc.stdout is not None:
+        stdout_fd = proc.stdout.fileno()
+        os.set_blocking(stdout_fd, False)
+
+    acc = _RtlTestMetricsAccumulator()
+    line_buf = bytearray()
     early_exit = False
     deadline = t0 + max(0.5, duration_sec)
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            early_exit = True
-            break
-        rss_now = sample_pipeline_rss(extra_pids=[proc.pid])
-        if not peak_rss or rss_now["total_rss_mb"] > peak_rss.get("total_rss_mb", 0.0):
-            peak_rss = rss_now
-        time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+    last_rss_sample = t0 - 1.0
 
-    output, returncode = _terminate_process_cleanly(proc)
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+
+            if (now - last_rss_sample) >= 1.0:
+                last_rss_sample = now
+                rss_now = sample_pipeline_rss(extra_pids=[proc.pid])
+                if not peak_rss or rss_now["total_rss_mb"] > peak_rss.get("total_rss_mb", 0.0):
+                    peak_rss = rss_now
+
+            if stdout_fd is not None:
+                wait_t = min(0.25, max(0.01, deadline - now))
+                try:
+                    ready, _, _ = select.select([stdout_fd], [], [], wait_t)
+                except (InterruptedError, ValueError, OSError):
+                    ready = []
+                if ready:
+                    if _drain_fd_nonblocking(stdout_fd, line_buf, acc.feed_line):
+                        if proc.stdout is not None:
+                            try:
+                                proc.stdout.close()
+                            except OSError:
+                                pass
+                        stdout_fd = None
+
+            if proc.poll() is not None:
+                early_exit = True
+                break
+
+            if stdout_fd is None:
+                time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+
+        returncode = _terminate_process_cleanly(
+            proc,
+            on_line=acc.feed_line,
+            line_buf=line_buf,
+            stdout_fd=stdout_fd,
+        )
+    finally:
+        if proc.stdout is not None and not proc.stdout.closed:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
     elapsed = round(time.monotonic() - t0, 2)
-    metrics = parse_rtl_test_output(output, requested_sample_rate=sample_rate, elapsed_sec=elapsed)
+    metrics = acc.finalize(requested_sample_rate=sample_rate, elapsed_sec=elapsed)
 
     reasons: List[str] = []
     if metrics["fatal_usb_errors"]:
@@ -270,7 +444,7 @@ def run_rtl_test_probe(
         "elapsed_sec": elapsed,
         "metrics": metrics,
         "peak_rss": peak_rss,
-        "raw_tail": output.splitlines()[-25:],
+        "raw_tail": list(acc.raw_tail),
     }
 
 
@@ -313,6 +487,12 @@ def run_probe(
 
     # Evaluate individual gate checks
     dev_usb = env_checks["dev_bus_usb"]
+    sysfs_usb = env_checks["sysfs_usb"]
+    unreadable_usb_without_sysfs = (
+        not rtl_devices_pre
+        and not sysfs_usb.get("visible")
+        and dev_usb.get("inaccessible_nodes", 0) > 0
+    )
     if not dev_usb["exists"]:
         dev_perm_status = "FAIL"
         dev_perm_reason = "/dev/bus/usb missing in chroot"
@@ -323,6 +503,12 @@ def run_probe(
             "RTL2832U /dev/bus/usb node(s) readable and writable"
             if rw_ok
             else "RTL2832U /dev/bus/usb node lacks R/W permission in chroot"
+        )
+    elif unreadable_usb_without_sysfs:
+        dev_perm_status = "FAIL"
+        dev_perm_reason = (
+            f"{dev_usb['inaccessible_nodes']} unreadable /dev/bus/usb node(s) with "
+            "/sys/bus/usb/devices unavailable (cannot verify RTL2832U presence)"
         )
     else:
         dev_perm_status = "PASS" if dev_usb["accessible"] else "FAIL"
@@ -336,7 +522,18 @@ def run_probe(
     rtl_test_result: Dict[str, Any]
     vbus_post: Optional[Dict[str, Any]] = None
 
-    if not rtl_devices_pre:
+    if unreadable_usb_without_sysfs:
+        overall_status = "FAIL"
+        overall_reason = dev_perm_reason
+        vbus_status = "UNVERIFIED"
+        rtl_test_result = {
+            "status": "FAIL",
+            "reason": "skipped: /dev/bus/usb node permissions denied",
+            "duration_requested_sec": duration_sec,
+            "elapsed_sec": 0.0,
+            "metrics": {},
+        }
+    elif not rtl_devices_pre:
         overall_status = STATE_STANDBY
         overall_reason = "no RTL2832U dongle attached (zero-mock STANDBY)"
         vbus_status = STATE_STANDBY
@@ -424,6 +621,18 @@ def run_probe(
         rss_post["total_rss_mb"],
         rtl_test_result.get("peak_rss", {}).get("total_rss_mb", 0.0),
     )
+    rss_budget_check = {
+        "status": "PASS" if peak_rss_mb < RSS_BUDGET_MB else "FAIL",
+        "budget_mb": RSS_BUDGET_MB,
+        "peak_total_rss_mb": round(peak_rss_mb, 2),
+        "pre": rss_pre,
+        "post": rss_post,
+    }
+    if peak_rss_mb >= RSS_BUDGET_MB and overall_status in ("PASS", "PARTIAL"):
+        overall_status = "FAIL"
+        overall_reason = (
+            f"RSS budget exceeded: peak {rss_budget_check['peak_total_rss_mb']} MB >= {RSS_BUDGET_MB} MB"
+        )
 
     report: Dict[str, Any] = {
         "schema_version": 1,
@@ -452,13 +661,7 @@ def run_probe(
                 "details": env_checks["libusb"],
             },
             "rtl_test": rtl_test_result,
-            "rss_budget": {
-                "status": "PASS" if peak_rss_mb < RSS_BUDGET_MB else "FAIL",
-                "budget_mb": RSS_BUDGET_MB,
-                "peak_total_rss_mb": round(peak_rss_mb, 2),
-                "pre": rss_pre,
-                "post": rss_post,
-            },
+            "rss_budget": rss_budget_check,
         },
         "rtl_devices": rtl_devices_pre,
     }

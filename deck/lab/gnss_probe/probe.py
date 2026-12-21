@@ -384,7 +384,7 @@ def run_probe(
         chosen_dev, dev_state = _find_device()
         rss_mb = preflight["rss"]["combined_rss_mb"]
 
-        if preflight_only or not chosen_dev:
+        if preflight_only or capture_seconds == 0 or not chosen_dev:
             final_state = (
                 STATE_STANDBY_NO_USB_SERIAL
                 if dev_state == STATE_STANDBY_NO_USB_SERIAL

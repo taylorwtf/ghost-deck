@@ -5,16 +5,20 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import io
 import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -269,6 +273,68 @@ class TestOpticalMetrics(unittest.TestCase):
         self.assertIsNone(metrics.extract_luma_grid_from_buffer(b"\x00\x01", 4, 2, "YUYV"))
         self.assertIsNone(metrics.extract_luma_grid_from_buffer(b"\x00" * 64, 4, 2, "MJPG"))
 
+    def test_pixel_format_decoders_with_bytesperline_stride(self) -> None:
+        # GREY / NV12: 4x2 pixels with bytesperline=8 (4 bytes data + 4 bytes 0xFF padding)
+        grey_row0 = bytes([40, 50, 60, 70, 255, 255, 255, 255])
+        grey_row1 = bytes([80, 90, 100, 110, 255, 255, 255, 255])
+        res_grey = metrics.extract_luma_grid_from_buffer(
+            grey_row0 + grey_row1, 4, 2, "GREY", bytesperline=8
+        )
+        self.assertIsNotNone(res_grey)
+        self.assertEqual(res_grey[2], [40, 50, 60, 70, 80, 90, 100, 110])
+
+        # Short buffer relative to strided frame size must return None
+        self.assertIsNone(
+            metrics.extract_luma_grid_from_buffer(
+                grey_row0 + bytes([80, 90, 100, 110]), 4, 2, "GREY", bytesperline=8
+            )
+        )
+
+        # YUYV: 4x2 pixels (min row = 8 bytes), bytesperline=12 (4 bytes padding)
+        yuyv_row0 = bytes([100, 128, 102, 128, 104, 128, 106, 128, 255, 255, 255, 255])
+        yuyv_row1 = bytes([110, 128, 112, 128, 114, 128, 116, 128, 255, 255, 255, 255])
+        res_yuyv = metrics.extract_luma_grid_from_buffer(
+            yuyv_row0 + yuyv_row1, 4, 2, "YUYV", bytesperline=12
+        )
+        self.assertIsNotNone(res_yuyv)
+        self.assertEqual(res_yuyv[2], [100, 102, 104, 106, 110, 112, 114, 116])
+        self.assertIsNone(
+            metrics.extract_luma_grid_from_buffer(
+                yuyv_row0 + yuyv_row1[:-1], 4, 2, "YUYV", bytesperline=12
+            )
+        )
+
+        # UYVY: 4x2 pixels, bytesperline=12
+        uyvy_row0 = bytes([128, 30, 128, 32, 128, 34, 128, 36, 255, 255, 255, 255])
+        uyvy_row1 = bytes([128, 40, 128, 42, 128, 44, 128, 46, 255, 255, 255, 255])
+        res_uyvy = metrics.extract_luma_grid_from_buffer(
+            uyvy_row0 + uyvy_row1, 4, 2, "UYVY", bytesperline=12
+        )
+        self.assertIsNotNone(res_uyvy)
+        self.assertEqual(res_uyvy[2], [30, 32, 34, 36, 40, 42, 44, 46])
+
+        # RGB24 / BGR24: 2x2 pixels (min row = 6 bytes), bytesperline=8 (2 bytes padding)
+        rgb_row0 = bytes([100, 100, 100, 150, 150, 150, 0, 0])
+        rgb_row1 = bytes([200, 200, 200, 250, 250, 250, 0, 0])
+        res_rgb = metrics.extract_luma_grid_from_buffer(
+            rgb_row0 + rgb_row1, 2, 2, "RGB24", bytesperline=8
+        )
+        self.assertIsNotNone(res_rgb)
+        self.assertEqual(res_rgb[2], [100, 150, 200, 250])
+        res_bgr = metrics.extract_luma_grid_from_buffer(
+            rgb_row0 + rgb_row1, 2, 2, "BGR24", bytesperline=8
+        )
+        self.assertIsNotNone(res_bgr)
+        self.assertEqual(res_bgr[2], [100, 150, 200, 250])
+
+        # bytesperline smaller than min row width falls back to tightly packed width
+        packed = bytes([55] * 8)
+        res_packed = metrics.extract_luma_grid_from_buffer(
+            packed, 4, 2, "GREY", bytesperline=2
+        )
+        self.assertIsNotNone(res_packed)
+        self.assertEqual(res_packed[2], [55] * 8)
+
 
 class TestStageBBackendsAndCorrelator(unittest.TestCase):
     def setUp(self) -> None:
@@ -340,6 +406,162 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertAlmostEqual(s2.mean_luma, 70.0, places=3)
         self.assertAlmostEqual(s2.motion_energy, 50.0, places=3)
 
+    def test_android_helper_contract_16x12_schema_and_standby_compatibility(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.25
+
+        # Exact 16x12 contract payload produced by com.local.camera2bridge
+        frame_1 = {
+            "ts": now,
+            "status": "LIVE",
+            "camera_id": "0",
+            "width": 16,
+            "height": 12,
+            "pixel_format": "CAMERA2_LUMA",
+            "luma_grid": [140] * 192,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(frame_1, fh)
+
+        s1 = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s1.status, STATUS_LIVE)
+        self.assertEqual(s1.reason, "OK")
+        self.assertEqual(s1.camera_id, "0")
+        self.assertEqual(s1.frame_width, 16)
+        self.assertEqual(s1.frame_height, 12)
+        self.assertEqual(s1.pixel_format, "CAMERA2_LUMA")
+        self.assertAlmostEqual(s1.mean_luma, 140.0, places=3)
+        self.assertIsNone(s1.motion_energy)
+
+        # Second 16x12 frame with half-frame drop -> computes real motion energy
+        frame_2 = {
+            "ts": now + 1.0,
+            "status": "LIVE",
+            "camera_id": "0",
+            "width": 16,
+            "height": 12,
+            "pixel_format": "CAMERA2_LUMA",
+            "luma_grid": [140] * 96 + [40] * 96,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(frame_2, fh)
+
+        s2 = backend.read_sample(now=now + 1.1)
+        self.assertEqual(s2.status, STATUS_LIVE)
+        self.assertAlmostEqual(s2.mean_luma, 90.0, places=3)
+        self.assertAlmostEqual(s2.motion_energy, 50.0, places=3)
+        self.assertAlmostEqual(s2.changed_fraction, 0.5, places=3)
+
+        # Explicit STANDBY payload from helper propagates cleanly (ZERO-MOCK)
+        standby_doc = {
+            "ts": now + 2.0,
+            "status": "STANDBY",
+            "reason": "STANDBY_CAMERA_BUSY",
+            "camera_id": "0",
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(standby_doc, fh)
+
+        s3 = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s3.status, STATUS_STANDBY)
+        self.assertEqual(s3.reason, "STANDBY_CAMERA_BUSY")
+        self.assertEqual(s3.camera_id, "0")
+        self.assertIsNone(s3.mean_luma)
+
+    def test_android_helper_java_producer_output_compatible_with_backend(self) -> None:
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        if not javac or not java:
+            self.skipTest("JDK (javac/java) not available in test environment")
+
+        helper_dir = REPO_ROOT / "deck" / "lab" / "optical_probe" / "android_helper"
+        classes_dir = os.path.join(self.tmpdir, "java_classes")
+        os.makedirs(classes_dir, exist_ok=True)
+
+        compile_proc = subprocess.run(
+            [
+                javac,
+                "-d",
+                classes_dir,
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "LumaDownsampler.java"),
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "OpticalFrameWriter.java"),
+                str(helper_dir / "test" / "OpticalBridgeContractTest.java"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            compile_proc.returncode,
+            0,
+            f"javac failed:\n{compile_proc.stderr}",
+        )
+
+        # Run Java self-tests first
+        self_test = subprocess.run(
+            [java, "-cp", classes_dir, "com.local.camera2bridge.OpticalBridgeContractTest"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(self_test.returncode, 0, f"Java self-test failed:\n{self_test.stderr}")
+
+        # Emit real dark -> lit -> wave -> standby fixtures via Java OpticalFrameWriter
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        base_ts = 1_766_198_400.0
+
+        def _emit(mode: str, ts: float) -> None:
+            proc = subprocess.run(
+                [
+                    java,
+                    "-cp",
+                    classes_dir,
+                    "com.local.camera2bridge.OpticalBridgeContractTest",
+                    "--emit-fixture",
+                    self.bridge_dir,
+                    mode,
+                    f"{ts:.3f}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"emit-fixture {mode} failed:\n{proc.stderr}")
+
+        _emit("dark", base_ts)
+        s_dark = backend.read_sample(now=base_ts + 0.1)
+        self.assertEqual(s_dark.status, STATUS_LIVE)
+        self.assertEqual(s_dark.frame_width, 16)
+        self.assertEqual(s_dark.frame_height, 12)
+        self.assertEqual(s_dark.pixel_format, "CAMERA2_LUMA")
+        self.assertAlmostEqual(s_dark.mean_luma, 8.0, places=2)
+
+        _emit("lit", base_ts + 1.0)
+        s_lit = backend.read_sample(now=base_ts + 1.1)
+        self.assertEqual(s_lit.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_lit.mean_luma, 148.0, places=2)
+        self.assertGreater(s_lit.mean_luma - s_dark.mean_luma, 120.0)
+
+        _emit("wave", base_ts + 2.0)
+        s_wave = backend.read_sample(now=base_ts + 2.1)
+        self.assertEqual(s_wave.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_wave.mean_luma, 88.0, places=2)
+        self.assertAlmostEqual(s_wave.motion_energy, 60.0, places=2)
+
+        _emit("standby", base_ts + 3.0)
+        s_standby = backend.read_sample(now=base_ts + 3.1)
+        self.assertEqual(s_standby.status, STATUS_STANDBY)
+        self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
+        self.assertIsNone(s_standby.mean_luma)
+
     def test_v4l2_backend_missing_node_returns_clean_standby(self) -> None:
         v = backends.V4L2Backend(
             device_path=os.path.join(self.tmpdir, "video99")
@@ -395,6 +617,335 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
             self.assertAlmostEqual(rec["optical_window"]["nearest_sample_delta_s"], 1.5, places=2)
             self.assertAlmostEqual(rec["optical_window"]["mean_luma"], 132.5, places=2)
             self.assertAlmostEqual(rec["optical_window"]["peak_motion_energy"], 18.2, places=2)
+
+    def test_parse_alert_timestamp_compact_offsets_and_non_finite(self) -> None:
+        # Compact %z offsets emitted by deck/rf_watchdog.py (must work on Python 3.10 & 3.12)
+        ts_utc = correlator.parse_alert_timestamp("2026-12-20T20:00:36+0000")
+        ts_est = correlator.parse_alert_timestamp("2026-12-20T15:00:36-0500")
+        ts_colon = correlator.parse_alert_timestamp("2026-12-20T20:00:36+00:00")
+        ts_z = correlator.parse_alert_timestamp("2026-12-20T20:00:36Z")
+        ts_frac = correlator.parse_alert_timestamp("2026-12-20T20:00:36.500000+0000")
+
+        self.assertIsNotNone(ts_utc)
+        self.assertAlmostEqual(ts_utc, 1797796836.0, places=3)
+        self.assertAlmostEqual(ts_est, ts_utc, places=3)
+        self.assertAlmostEqual(ts_colon, ts_utc, places=3)
+        self.assertAlmostEqual(ts_z, ts_utc, places=3)
+        self.assertAlmostEqual(ts_frac, ts_utc + 0.5, places=3)
+
+        # Numeric Unix epochs (float and string)
+        self.assertAlmostEqual(correlator.parse_alert_timestamp(1797796836.0), 1797796836.0, places=3)
+        self.assertAlmostEqual(correlator.parse_alert_timestamp("1797796836.25"), 1797796836.25, places=3)
+
+        # Reject non-finite and negative numeric timestamps
+        for bad in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1.0,
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "-10",
+            True,
+            False,
+            None,
+            "",
+        ):
+            self.assertIsNone(
+                correlator.parse_alert_timestamp(bad),
+                f"Expected None for invalid timestamp {bad!r}",
+            )
+
+        # Correlate compact-offset alerts against live samples inside window_sec
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr.add_sample(
+            {
+                "ts": ts_utc + 2.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 110.0,
+                "motion_energy": 9.5,
+            }
+        )
+        for raw_ts in ("2026-12-20T20:00:36+0000", "2026-12-20T15:00:36-0500"):
+            rec = corr.correlate_alert(
+                {"ts": raw_ts, "rule": "EVIL_TWIN", "sev": "HIGH", "key": "k1"},
+                now=ts_utc + 3.0,
+            )
+            self.assertTrue(rec["optical_window"]["correlated"])
+            self.assertAlmostEqual(rec["alert"]["ts_epoch"], ts_utc, places=3)
+
+    def test_v4l2_backend_multi_node_fallback_readwrite_and_stride(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev")
+        os.makedirs(dev_root, exist_ok=True)
+        nodes = {}
+        for name in ("video0", "video1", "video2", "video10"):
+            p = os.path.join(dev_root, name)
+            open(p, "wb").close()
+            nodes[name] = p
+
+        opened_paths = []
+        fd_to_path = {}
+        next_fd = [100]
+
+        def fake_open(path, flags):
+            opened_paths.append(path)
+            fd = next_fd[0]
+            next_fd[0] += 1
+            fd_to_path[fd] = path
+            return fd
+
+        def fake_close(fd):
+            fd_to_path.pop(fd, None)
+
+        def pack_caps(caps_flags: int) -> bytes:
+            buf = bytearray(104)
+            struct.pack_into(
+                "<16s32s32sIII",
+                buf,
+                0,
+                b"testdrv",
+                b"testcard",
+                b"bus0",
+                0x00010000,
+                caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                caps_flags,
+            )
+            return bytes(buf)
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        # 4x2 YUYV with bytesperline=16 (8 bytes pixel data + 8 bytes 0xFF padding)
+        row0 = bytes([80, 128, 80, 128, 80, 128, 80, 128] + [255] * 8)
+        row1 = bytes([100, 128, 100, 128, 100, 128, 100, 128] + [255] * 8)
+        strided_frame = row0 + row1
+
+        def fake_ioctl(fd, req, buf, mutate=False):
+            path = fd_to_path[fd]
+            if req == probe.VIDIOC_QUERYCAP:
+                if path == nodes["video0"]:
+                    raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
+                if path == nodes["video1"]:
+                    # Capture capable, but NO V4L2_CAP_READWRITE -> must skip
+                    buf[:104] = pack_caps(
+                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                    )
+                    return 0
+                if path == nodes["video2"]:
+                    buf[:104] = pack_caps(
+                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_READWRITE
+                    )
+                    return 0
+                raise AssertionError(f"Unexpected probe of {path}")
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    16,  # bytesperline > 4 * 2
+                    len(strided_frame),
+                )
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req}")
+
+        v = backends.V4L2Backend(dev_root=dev_root)
+        # Verify numeric ordering places video2 before video10
+        self.assertEqual(
+            v._candidate_device_paths(),
+            [nodes["video0"], nodes["video1"], nodes["video2"], nodes["video10"]],
+        )
+
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([102], [], [])), \
+             mock.patch("deck.lab.optical_probe.backends.os.read", return_value=strided_frame):
+            sample = v.read_sample(now=1_766_198_400.0)
+            v.close()
+
+        self.assertEqual(
+            opened_paths, [nodes["video0"], nodes["video1"], nodes["video2"]]
+        )
+        self.assertEqual(sample.status, STATUS_LIVE)
+        self.assertEqual(sample.source, nodes["video2"])
+        self.assertEqual(sample.pixel_format, "YUYV")
+        # Row 0 luma = 80, Row 1 luma = 100 -> mean = 90.0 (no 255 padding bleed)
+        self.assertAlmostEqual(sample.mean_luma, 90.0, places=3)
+        self.assertAlmostEqual(sample.min_luma, 80.0, places=3)
+        self.assertAlmostEqual(sample.max_luma, 100.0, places=3)
+
+    def test_auto_backend_sticky_latch_and_cooldown_reprobe(self) -> None:
+        empty_dev = os.path.join(self.tmpdir, "empty_dev")
+        os.makedirs(empty_dev, exist_ok=True)
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_198_400.0
+
+        auto = backends.AutoOpticalBackend(
+            dev_root=empty_dev,
+            bridge_dir=self.bridge_dir,
+            stale_sec=10.0,
+            v4l2_retry_cooldown_s=30.0,
+        )
+
+        v4l2_calls = [0]
+        v4l2_live = [False]
+
+        def fake_v4l2_read(now=None):
+            v4l2_calls[0] += 1
+            ts = t0 if now is None else float(now)
+            if v4l2_live[0]:
+                return backends.OpticalSample(
+                    ts=ts,
+                    status=STATUS_LIVE,
+                    reason="OK",
+                    backend="v4l2",
+                    source="/dev/video1",
+                    mean_luma=125.0,
+                )
+            return backends.OpticalSample(
+                ts=ts,
+                status=STATUS_STANDBY,
+                reason=REASON_NO_CAMERA_NODES,
+                backend="v4l2",
+                source=None,
+            )
+
+        auto.v4l2.read_sample = fake_v4l2_read  # type: ignore[method-assign]
+
+        # 5-poll sequence at 1 Hz while Camera2 bridge is live -> V4L2 probed at most once
+        for i in range(5):
+            now = t0 + float(i)
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump({"ts": now, "mean_luma": 100.0 + i}, fh)
+            s = auto.read_sample(now=now)
+            self.assertEqual(s.status, STATUS_LIVE)
+            self.assertEqual(s.backend, "camera2_bridge")
+        self.assertEqual(v4l2_calls[0], 1)
+
+        # Even after cooldown expires, do not re-probe V4L2 while bridge stays LIVE
+        t_after_cd = t0 + 45.0
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t_after_cd, "mean_luma": 110.0}, fh)
+        s_still_live = auto.read_sample(now=t_after_cd)
+        self.assertEqual(s_still_live.status, STATUS_LIVE)
+        self.assertEqual(s_still_live.backend, "camera2_bridge")
+        self.assertEqual(v4l2_calls[0], 1)
+
+        # If bridge goes stale BEFORE cooldown expires, do not re-probe V4L2
+        auto._v4l2_failed_at = t_after_cd
+        s_stale_in_cd = auto.read_sample(now=t_after_cd + 15.0)
+        self.assertEqual(s_stale_in_cd.status, STATUS_STANDBY)
+        self.assertIn(REASON_BRIDGE_STALE, s_stale_in_cd.reason)
+        self.assertEqual(v4l2_calls[0], 1)
+
+        # Once cooldown expires AND bridge is missing/stale, re-probe V4L2
+        os.remove(frame_path)
+        v4l2_live[0] = True
+        s_recovered = auto.read_sample(now=t_after_cd + 35.0)
+        self.assertEqual(v4l2_calls[0], 2)
+        self.assertEqual(s_recovered.status, STATUS_LIVE)
+        self.assertEqual(s_recovered.backend, "v4l2")
+        auto.close()
+
+    def test_camera2_bridge_rejects_non_finite_and_sanitizes_out_of_range_scalars(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.0
+
+        # Non-finite and negative timestamps must return STANDBY_BRIDGE_INVALID
+        for raw_json in (
+            '{"ts": NaN, "mean_luma": 120.0}',
+            '{"ts": Infinity, "mean_luma": 120.0}',
+            '{"ts": -Infinity, "mean_luma": 120.0}',
+            '{"ts": -5.0, "mean_luma": 120.0}',
+        ):
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                fh.write(raw_json)
+            sample = backend.read_sample(now=now)
+            self.assertEqual(sample.status, STATUS_STANDBY, raw_json)
+            self.assertTrue(
+                sample.reason.startswith(REASON_BRIDGE_INVALID),
+                f"Expected {REASON_BRIDGE_INVALID} for {raw_json}, got {sample.reason}",
+            )
+
+        # Non-finite mean_luma must return STANDBY_BRIDGE_INVALID
+        for raw_json in (
+            f'{{"ts": {now}, "mean_luma": NaN}}',
+            f'{{"ts": {now}, "mean_luma": Infinity}}',
+            f'{{"ts": {now}, "mean_luma": -Infinity}}',
+        ):
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                fh.write(raw_json)
+            sample = backend.read_sample(now=now)
+            self.assertEqual(sample.status, STATUS_STANDBY, raw_json)
+            self.assertTrue(sample.reason.startswith(REASON_BRIDGE_INVALID))
+
+        # Out-of-range or non-finite optional scalar fields are sanitized to None
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'{{"ts": {now}, "mean_luma": 120.0, '
+                '"min_luma": -1.0, "max_luma": 300.0, "luma_std": -0.5, '
+                '"motion_energy": -4.2, "max_pixel_delta": 260.0, '
+                '"changed_fraction": 1.5}'
+            )
+        s_oob = backend.read_sample(now=now)
+        self.assertEqual(s_oob.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_oob.mean_luma, 120.0, places=3)
+        self.assertIsNone(s_oob.min_luma)
+        self.assertIsNone(s_oob.max_luma)
+        self.assertIsNone(s_oob.luma_std)
+        self.assertIsNone(s_oob.motion_energy)
+        self.assertIsNone(s_oob.max_pixel_delta)
+        self.assertIsNone(s_oob.changed_fraction)
+
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f'{{"ts": {now}, "mean_luma": 120.0, '
+                '"min_luma": NaN, "max_luma": Infinity, "luma_std": Infinity, '
+                '"motion_energy": NaN, "max_pixel_delta": -Infinity, '
+                '"changed_fraction": -0.1}'
+            )
+        s_nan = backend.read_sample(now=now)
+        self.assertEqual(s_nan.status, STATUS_LIVE)
+        self.assertIsNone(s_nan.min_luma)
+        self.assertIsNone(s_nan.max_luma)
+        self.assertIsNone(s_nan.luma_std)
+        self.assertIsNone(s_nan.motion_energy)
+        self.assertIsNone(s_nan.max_pixel_delta)
+        self.assertIsNone(s_nan.changed_fraction)
+
+        # Valid boundary optional fields are preserved
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now,
+                    "mean_luma": 120.0,
+                    "min_luma": 0.0,
+                    "max_luma": 255.0,
+                    "luma_std": 0.0,
+                    "motion_energy": 0.0,
+                    "max_pixel_delta": 255.0,
+                    "changed_fraction": 1.0,
+                },
+                fh,
+            )
+        s_ok = backend.read_sample(now=now)
+        self.assertEqual(s_ok.status, STATUS_LIVE)
+        self.assertEqual(s_ok.min_luma, 0.0)
+        self.assertEqual(s_ok.max_luma, 255.0)
+        self.assertEqual(s_ok.luma_std, 0.0)
+        self.assertEqual(s_ok.motion_energy, 0.0)
+        self.assertEqual(s_ok.max_pixel_delta, 255.0)
+        self.assertEqual(s_ok.changed_fraction, 1.0)
+        self.assertTrue(math.isfinite(s_ok.motion_energy))
 
 
 class TestStageBWitnessGuardsAndVerification(unittest.TestCase):

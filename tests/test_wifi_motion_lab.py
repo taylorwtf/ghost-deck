@@ -385,6 +385,375 @@ class TestMotionDetectorLogic(unittest.TestCase):
                 saw_motion = True
         self.assertTrue(saw_motion, "Expected MOTION during ambient walk-through")
 
+    def test_proc_wireless_fallback_during_roam_resets_window_to_warmup(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Warm up on AP1 with BSSID roam guard active -> STILL
+        t = 100.0
+        for i in range(6):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertIs(res["roam_guard_active"], True)
+        self.assertEqual(det.current_bssid, "aa:bb:cc:dd:ee:01")
+
+        # Fallback to /proc/net/wireless (bssid=None, roam_guard_active=False) during an AP roam (-72 dBm)
+        t_fb = t + 6 * 0.5
+        fb_states = []
+        for i in range(5):
+            res = det.update(
+                t_fb + i * 0.5,
+                {"rssi_dbm": -72.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+            )
+            fb_states.append((res["state"], res["reason"]))
+            if i == 0:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertEqual(res["link_status"], "LIVE")
+                self.assertEqual(res["ewma_dbm"], -72.0)
+                self.assertEqual(res["window_samples"], 1)
+                self.assertIs(res["roam_guard_active"], False)
+                self.assertIsNone(det.current_bssid)
+                self.assertTrue(res["state_changed"])
+            elif i < 3:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+            else:
+                self.assertEqual(res["state"], "STILL")
+                self.assertEqual(res["reason"], "OK")
+        self.assertNotIn("MOTION", [s for s, _ in fb_states])
+
+        # Transition back from unguarded proc_wireless to BSSID-guarded signal_poll -> resets to WARMUP
+        t_back = t_fb + 5 * 0.5
+        back_states = []
+        for i in range(5):
+            res = det.update(
+                t_back + i * 0.5,
+                {"rssi_dbm": -58.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:02"},
+            )
+            back_states.append((res["state"], res["reason"]))
+            if i == 0:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+                self.assertEqual(res["window_samples"], 1)
+                self.assertIs(res["roam_guard_active"], True)
+                self.assertEqual(det.current_bssid, "aa:bb:cc:dd:ee:02")
+        self.assertNotIn("MOTION", [s for s, _ in back_states])
+        self.assertEqual(back_states[-1], ("STILL", "OK"))
+
+    def test_continuous_proc_wireless_warms_up_once_and_classifies_normally(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        t = 200.0
+        for i in range(8):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -60.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+            )
+            if i < 3:
+                self.assertEqual(res["state"], "STANDBY")
+                self.assertEqual(res["reason"], "WARMUP")
+            else:
+                self.assertEqual(res["state"], "STILL")
+                self.assertEqual(res["window_samples"], i + 1)
+
+        # Perturbation triggers MOTION normally without spurious resets
+        res = det.update(
+            t + 8 * 0.5,
+            {"rssi_dbm": -70.0, "source": "proc_wireless", "bssid": None, "roam_guard_active": False},
+        )
+        self.assertEqual(res["state"], "MOTION")
+
+    def test_hysteresis_hold_reason_in_associated_and_unassociated_modes(self):
+        # 1. Associated mode: variance decays into hysteresis band with near-zero z-score
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=4,
+            variance_threshold=2.0,
+            z_threshold=2.5,
+            hysteresis_ratio=0.7,
+        )
+        det = wml.MotionDetector(cfg)
+
+        t = 300.0
+        for i in range(6):
+            res = det.update(
+                t + i * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "STILL")
+
+        # Induce variance-driven MOTION
+        t_m = t + 6 * 0.5
+        for idx, rssi in enumerate([-59.0, -51.0, -59.0, -51.0]):
+            res = det.update(
+                t_m + idx * 0.5,
+                {"rssi_dbm": rssi, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "VARIANCE_EXCEEDED")
+
+        # Return to steady -55.0 so short_var decays through [1.4, 2.0) while |z_score| < 2.5
+        t_decay = t_m + 4 * 0.5
+        saw_hysteresis_hold = False
+        for idx in range(30):
+            res = det.update(
+                t_decay + idx * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": "aa:bb:cc:dd:ee:01"},
+            )
+            if (
+                res["state"] == "MOTION"
+                and res["variance"] < cfg.variance_threshold
+                and abs(res["z_score"]) < cfg.z_threshold
+            ):
+                self.assertEqual(res["reason"], "HYSTERESIS_HOLD")
+                saw_hysteresis_hold = True
+        self.assertTrue(saw_hysteresis_hold, "Expected HYSTERESIS_HOLD during associated variance decay")
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+
+        # 2. Unassociated scan mode: aggregate variance decays into hysteresis band
+        ucfg = wml.DetectorConfig(
+            window_s=60.0,
+            short_window_s=10.0,
+            ambient_short_window_s=36.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=2,
+            variance_threshold=2.0,
+            z_threshold=2.5,
+            hysteresis_ratio=0.7,
+        )
+        udet = wml.MotionDetector(ucfg)
+
+        def make_scan(r1: float, r2: float):
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": r1},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": r2},
+                ],
+            }
+
+        ut = 10.0
+        for i in range(4):
+            res = udet.update(ut + i * 2.0, make_scan(-55.0, -65.0))
+        self.assertEqual(res["state"], "STILL")
+
+        # Induce variance-driven MOTION across ambient APs
+        ut += 8.0
+        for i, (r1, r2) in enumerate([(-59.0, -61.0), (-51.0, -69.0)]):
+            res = udet.update(ut + i * 2.0, make_scan(r1, r2))
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "VARIANCE_EXCEEDED")
+
+        # Steady scans decay agg_var through [1.4, 2.0) while agg_z < 2.5
+        ut += 4.0
+        saw_ambient_hold = False
+        for i in range(30):
+            res = udet.update(ut + i * 2.0, make_scan(-55.0, -65.0))
+            if (
+                res["state"] == "MOTION"
+                and res["variance"] < ucfg.variance_threshold
+                and abs(res["z_score"]) < ucfg.z_threshold
+            ):
+                self.assertEqual(res["reason"], "HYSTERESIS_HOLD")
+                saw_ambient_hold = True
+        self.assertTrue(saw_ambient_hold, "Expected HYSTERESIS_HOLD during unassociated variance decay")
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+
+    def test_associated_zscore_exceeded_at_n6_from_prior_baseline(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ewma_alpha=0.15,
+            warmup_samples=6,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # 5 stationary samples during warmup at -55.0 dBm
+        t = 100.0
+        for idx in range(5):
+            res = det.update(t + idx * 0.5, {"rssi_dbm": -55.0, "source": "signal_poll"})
+            self.assertEqual(res["state"], "STANDBY")
+            self.assertEqual(res["reason"], "WARMUP")
+
+        # 6th sample (N=6): 2.0 dB step stays below variance_threshold (0.6667 < 1.5)
+        # but must exceed z_threshold (|z| = 4.0 > 2.5) using prior-only baseline_std
+        res = det.update(t + 5 * 0.5, {"rssi_dbm": -57.0, "source": "signal_poll"})
+        self.assertEqual(res["window_samples"], 6)
+        self.assertEqual(res["short_window_samples"], 6)
+        self.assertTrue(res["warmup_complete"])
+        self.assertLess(res["variance"], cfg.variance_threshold)
+        self.assertGreater(abs(res["z_score"]), cfg.z_threshold)
+        self.assertAlmostEqual(res["z_score"], -4.0, places=4)
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["reason"], "ZSCORE_EXCEEDED")
+
+    def test_unassociated_scan_zscore_exceeded_for_n3_through_n6(self):
+        for n_samples in (3, 4, 5, 6):
+            with self.subTest(n_samples=n_samples):
+                cfg = wml.DetectorConfig(
+                    window_s=30.0,
+                    short_window_s=10.0,
+                    ambient_short_window_s=20.0,
+                    ambient_warmup_samples=3,
+                    ambient_top_k=3,
+                    variance_threshold=1.5,
+                    z_threshold=2.5,
+                    min_std_dbm=0.5,
+                )
+                det = wml.MotionDetector(cfg)
+
+                # N-1 stationary scans at 5 s cadence across 3 ambient BSSIDs
+                base_entries = [
+                    ("aa:bb:cc:dd:ee:01", -55.0),
+                    ("aa:bb:cc:dd:ee:02", -62.0),
+                    ("aa:bb:cc:dd:ee:03", -70.0),
+                ]
+                for idx in range(n_samples - 1):
+                    det.update(
+                        10.0 + idx * 5.0,
+                        {
+                            "source": "scan_results",
+                            "sensing_mode": "unassociated_scan",
+                            "scan_fresh": True,
+                            "ambient_bssids": [
+                                {"bssid": b, "rssi_dbm": r} for b, r in base_entries
+                            ],
+                        },
+                    )
+
+                # Nth scan: 2.0 dB step across all 3 BSSIDs stays below variance_threshold
+                # (1.3333 at N=3 down to 0.6667 at N=6) but triggers ZSCORE_EXCEEDED
+                res = det.update(
+                    10.0 + (n_samples - 1) * 5.0,
+                    {
+                        "source": "scan_results",
+                        "sensing_mode": "unassociated_scan",
+                        "scan_fresh": True,
+                        "ambient_bssids": [
+                            {"bssid": b, "rssi_dbm": r - 2.0} for b, r in base_entries
+                        ],
+                    },
+                )
+                self.assertTrue(res["warmup_complete"])
+                self.assertLess(res["variance"], cfg.variance_threshold)
+                self.assertGreater(res["z_score"], cfg.z_threshold)
+                self.assertAlmostEqual(res["z_score"], 4.0, places=4)
+                self.assertEqual(res["state"], "MOTION")
+                self.assertEqual(res["reason"], "ZSCORE_EXCEEDED")
+
+    def test_prior_baseline_std_fallback_after_window_eviction(self):
+        # Associated mode with 0 prior samples remaining after window eviction
+        cfg_zero = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=1,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_zero = wml.MotionDetector(cfg_zero)
+        res0 = det_zero.update(10.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        self.assertEqual(res0["state"], "STILL")
+
+        # Gap > window_s evicts prior sample so 0 prior samples remain; falls back to min_std_dbm
+        res1 = det_zero.update(50.0, {"rssi_dbm": -57.0, "source": "signal_poll"})
+        self.assertEqual(res1["window_samples"], 1)
+        self.assertAlmostEqual(res1["z_score"], -4.0, places=4)
+        self.assertEqual(res1["state"], "MOTION")
+        self.assertEqual(res1["reason"], "ZSCORE_EXCEEDED")
+
+        # Associated mode with 1 prior sample remaining after window eviction
+        cfg_one = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            warmup_samples=2,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_one = wml.MotionDetector(cfg_one)
+        det_one.update(0.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        det_one.update(28.0, {"rssi_dbm": -55.0, "source": "signal_poll"})
+        # At t=35.0, cutoff=5.0 evicts t=0.0, leaving 1 prior sample (t=28.0)
+        res_one = det_one.update(35.0, {"rssi_dbm": -56.5, "source": "signal_poll"})
+        self.assertEqual(res_one["window_samples"], 2)
+        self.assertLess(res_one["variance"], cfg_one.variance_threshold)
+        self.assertAlmostEqual(res_one["z_score"], -3.0, places=4)
+        self.assertEqual(res_one["state"], "MOTION")
+        self.assertEqual(res_one["reason"], "ZSCORE_EXCEEDED")
+
+        # Unassociated scan mode with 1 prior sample remaining after window eviction
+        cfg_amb = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=2,
+            ambient_top_k=3,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            min_std_dbm=0.5,
+        )
+        det_amb = wml.MotionDetector(cfg_amb)
+        base_entries = [
+            ("aa:bb:cc:dd:ee:01", -55.0),
+            ("aa:bb:cc:dd:ee:02", -62.0),
+            ("aa:bb:cc:dd:ee:03", -70.0),
+        ]
+        for ts in (0.0, 25.0):
+            det_amb.update(
+                ts,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [{"bssid": b, "rssi_dbm": r} for b, r in base_entries],
+                },
+            )
+        # At t=35.0, cutoff=5.0 evicts t=0.0, leaving 1 prior sample (t=25.0) per BSSID
+        res_amb = det_amb.update(
+            35.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": b, "rssi_dbm": r - 1.5} for b, r in base_entries
+                ],
+            },
+        )
+        self.assertTrue(res_amb["warmup_complete"])
+        self.assertLess(res_amb["variance"], cfg_amb.variance_threshold)
+        self.assertAlmostEqual(res_amb["z_score"], 3.0, places=4)
+        self.assertEqual(res_amb["state"], "MOTION")
+        self.assertEqual(res_amb["reason"], "ZSCORE_EXCEEDED")
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
@@ -929,6 +1298,197 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertEqual(doc_missing["state"], "STANDBY")
         self.assertEqual(doc_missing["reason"], "WPA_SOCKET_MOUNT_MISSING")
         self.assertIsNone(doc_missing["rssi_dbm"])
+
+    def test_steady_state_throttles_atomic_writes_and_transitions_flush_immediately(self):
+        from unittest import mock
+
+        td = tempfile.mkdtemp(prefix="mlab_throttle_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        def set_rssi(dbm: int):
+            with open(proc_file, "w", encoding="utf-8") as fh:
+                fh.write(f" wlan0: 0000   55.  {dbm}.  -94.  0 0 0 0 0 0\n")
+
+        set_rssi(-55)
+        clock = {"t": 100.0}
+        client = wml.WpaSignalClient(sock_path=os.path.join(td, "no_sock"), timeout_s=0.1, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=3))
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["t"],
+            wall_time_fn=lambda: 1700000000.0 + (clock["t"] - 100.0),
+        )
+        self.addCleanup(sampler.close)
+
+        real_atomic_write = wml.atomic_write_json
+        writes = []
+
+        def spy_write(path, payload):
+            writes.append((clock["t"], payload["state"], payload["samples_total"]))
+            return real_atomic_write(path, payload)
+
+        with mock.patch.object(wml, "atomic_write_json", side_effect=spy_write):
+            # t=100.0: sample 1 (first sample -> immediate flush)
+            daemon.step()
+            self.assertEqual(len(writes), 1)
+
+            # t=100.5: sample 2 (still STANDBY warmup -> throttled)
+            clock["t"] = 100.5
+            daemon.step()
+            self.assertEqual(len(writes), 1)
+
+            # t=101.0: sample 3 (transitions STANDBY -> STILL -> immediate flush)
+            clock["t"] = 101.0
+            doc = daemon.step()
+            self.assertEqual(doc["state"], "STILL")
+            self.assertEqual(len(writes), 2)
+
+            # t=101.5 .. 103.5: 5 steady STILL ticks (< 3.0s since t=101.0 -> all throttled)
+            for t in (101.5, 102.0, 102.5, 103.0, 103.5):
+                clock["t"] = t
+                daemon.step()
+            self.assertEqual(len(writes), 2)
+
+            # t=104.0: elapsed 3.0s since t=101.0 -> heartbeat flush
+            clock["t"] = 104.0
+            daemon.step()
+            self.assertEqual(len(writes), 3)
+            self.assertEqual(writes[-1], (104.0, "STILL", 9))
+
+            # t=104.5, 105.0: steady STILL ticks -> throttled
+            for t in (104.5, 105.0):
+                clock["t"] = t
+                daemon.step()
+            self.assertEqual(len(writes), 3)
+
+            # t=105.5: strong RSSI jump -> MOTION transition flushes immediately (< 3.0s)
+            set_rssi(-75)
+            clock["t"] = 105.5
+            doc_motion = daemon.step()
+            self.assertEqual(doc_motion["state"], "MOTION")
+            self.assertEqual(len(writes), 4)
+            self.assertEqual(writes[-1][1], "MOTION")
+
+        persisted = wml.read_motion_state(state_file)
+        self.assertEqual(persisted["state"], "MOTION")
+        self.assertEqual(persisted["samples_total"], 12)
+
+        # Transitions-only mode should emit zero per-sample records
+        events = wml.read_motion_events(events_file, limit=50)
+        self.assertTrue(len(events) >= 2)
+        self.assertTrue(all(ev["event"] == "state_transition" for ev in events))
+
+    def test_run_flushes_final_dirty_state_on_max_samples_and_stop(self):
+        from unittest import mock
+
+        td = tempfile.mkdtemp(prefix="mlab_final_flush_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   55.  -55.  -94.  0 0 0 0 0 0\n")
+
+        def make_daemon(clock, on_sleep=None):
+            client = wml.WpaSignalClient(sock_path=os.path.join(td, "no_sock"), timeout_s=0.1, client_dir=td)
+            sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=proc_file, iface="wlan0")
+            detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=1))
+            writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+
+            def fake_sleep(dt):
+                clock["t"] += dt
+                if on_sleep is not None:
+                    on_sleep()
+
+            return wml.WifiMotionLabDaemon(
+                sampler=sampler,
+                detector=detector,
+                state_path=state_file,
+                events_writer=writer,
+                poll_hz=2.0,
+                log_samples=False,
+                state_heartbeat_s=3.0,
+                monotonic_fn=lambda: clock["t"],
+                sleep_fn=fake_sleep,
+            )
+
+        real_atomic_write = wml.atomic_write_json
+
+        # 1. --max-samples=5: sample 1 writes immediately, samples 2-5 throttled, finally flushes sample 5 once
+        clock1 = {"t": 10.0}
+        writes1 = []
+        d1 = make_daemon(clock1)
+        with mock.patch.object(
+            wml,
+            "atomic_write_json",
+            side_effect=lambda p, d: (writes1.append(d["samples_total"]), real_atomic_write(p, d)),
+        ):
+            d1.run(max_samples=5)
+        self.assertEqual(writes1, [1, 5])
+        self.assertEqual(wml.read_motion_state(state_file)["samples_total"], 5)
+
+        # 2. request_stop() (SIGTERM path) on dirty tick flushes latest state in finally
+        clock2 = {"t": 20.0}
+        writes2 = []
+        holder = {}
+
+        def stop_after_two():
+            if holder["d"].samples_total >= 2:
+                holder["d"].request_stop()
+
+        d2 = make_daemon(clock2, on_sleep=stop_after_two)
+        holder["d"] = d2
+        with mock.patch.object(
+            wml,
+            "atomic_write_json",
+            side_effect=lambda p, d: (writes2.append(d["samples_total"]), real_atomic_write(p, d)),
+        ):
+            d2.run()
+        self.assertEqual(writes2, [1, 2])
+        self.assertEqual(wml.read_motion_state(state_file)["samples_total"], 2)
+
+        # 3. Exit on already-flushed tick (max_samples=1) does NOT double-write in finally
+        clock3 = {"t": 30.0}
+        writes3 = []
+        d3 = make_daemon(clock3)
+        with mock.patch.object(
+            wml,
+            "atomic_write_json",
+            side_effect=lambda p, d: (writes3.append(d["samples_total"]), real_atomic_write(p, d)),
+        ):
+            d3.run(max_samples=1)
+        self.assertEqual(writes3, [1])
+
+    def test_state_heartbeat_and_log_samples_cli_flags(self):
+        parser = wml.build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertEqual(default_args.state_heartbeat_s, 3.0)
+        self.assertFalse(default_args.transitions_only)
+
+        hb_args = parser.parse_args(["--state-heartbeat-s", "1.5", "--transitions-only"])
+        self.assertEqual(hb_args.state_heartbeat_s, 1.5)
+        self.assertTrue(hb_args.transitions_only)
+
+        override_args = parser.parse_args(["--transitions-only", "--log-samples"])
+        self.assertFalse(override_args.transitions_only)
+
+        with self.assertRaises(ValueError):
+            wml.WifiMotionLabDaemon(
+                sampler=wml.RssiSampler(wpa_client=wml.WpaSignalClient(sock_path="/nonexistent")),
+                detector=wml.MotionDetector(),
+                state_heartbeat_s=-1.0,
+            )
 
 
 if __name__ == "__main__":
