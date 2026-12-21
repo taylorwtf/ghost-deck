@@ -269,6 +269,9 @@ def run_cycle(base, alerts, dirty=False):
         reset_stat = None
     if reset_stat is not None:
         next_base = {"bssids": {}, "ssid_bss": {}}
+        prior_watch_state = base.get("watch_state") if isinstance(base, dict) else None
+        if isinstance(prior_watch_state, dict) and prior_watch_state:
+            next_base["watch_state"] = copy.deepcopy(prior_watch_state)
         next_alerts = [{"ts": now(), "sev": "INFO", "rule": "BASELINE", "data": "cleared by operator"}]
         next_dirty = True
     else:
@@ -319,57 +322,22 @@ def run_cycle(base, alerts, dirty=False):
                 if k not in wk:
                     del wl[k]
                     next_dirty = True
+            if reset_stat is not None and not next_base.get("watch_state"):
+                next_base.pop("watch_state", None)
         except sqlite3.OperationalError:
             raise
         except Exception:
             pass
 
-        for bssid, ssid, mhz, rssi, cipher, last in rows:
-            if bssid not in next_base["bssids"]:
-                next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
-                next_dirty = True
-                # flood control: cap NEW_BSSID alerts, DB event always logged
-                n_nb = sum(1 for a in next_alerts if a.get("rule") == "NEW_BSSID")
-                if n_nb < 10:
-                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
-                                        "data": f"{ssid} {bssid} ch{mhz}"})
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "wifi", "NEW_BSSID", bssid))
-            if _is_named_ssid(ssid):
-                ssid_map = next_base["ssid_bss"].get(ssid)
-                if not isinstance(ssid_map, dict):
-                    ssid_map = {}
-                    next_base["ssid_bss"][ssid] = ssid_map
-                    next_dirty = True
-                if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
-                    for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
-                            continue
-                        b2_last = wifi_last.get(b2)
-                        if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
-                            continue
-                        b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
-                        key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in next_alerts):
-                            _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                  "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
-                                next_alerts.append(_d)
-                                db.execute("INSERT INTO events VALUES(?,?,?,?)",
-                                           (ts, "watchdog", "EVIL_TWIN", _d["data"]))
-                if ssid_map.get(bssid) != mhz:
-                    ssid_map[bssid] = mhz
-                    next_dirty = True
-            if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
-                _day = int(ts // 86400)
-                _ce = next_base.get("cipher_evt")
-                if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
-                    next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
-                    next_dirty = True
-                    db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
         cells = st.get("cells") or []
-        if cells:
+        if reset_stat is not None:
+            _day = int(ts // 86400)
+            for bssid, ssid, mhz, rssi, cipher, last in rows:
+                next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
+                if _is_named_ssid(ssid):
+                    next_base["ssid_bss"].setdefault(ssid, {})[bssid] = mhz
+                if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
+                    next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
             for c in cells:
                 pci = c.get("pci")
                 if pci is None:
@@ -378,61 +346,131 @@ def run_cycle(base, alerts, dirty=False):
                 key_id = "%s:%s" % (pci, tac if tac is not None else "?")
                 if key_id not in next_base.get("cells", {}):
                     next_base.setdefault("cells", {})[key_id] = c.get("t", ts)
+            mob = None
+            try:
+                with open(MIB_OBS) as f:
+                    mob = json.load(f)
+            except (OSError, ValueError):
+                pass
+            fp = mob.get("last") if isinstance(mob, dict) else None
+            if isinstance(fp, dict) and fp:
+                next_base["mib"] = fp
+            try:
+                with open(PAGING_OBS) as f:
+                    pob = json.load(f)
+                if isinstance(pob, dict) and "recs" in pob:
+                    next_base["paging_recs"] = pob["recs"]
+            except Exception:
+                pass
+        else:
+            for bssid, ssid, mhz, rssi, cipher, last in rows:
+                if bssid not in next_base["bssids"]:
+                    next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
                     next_dirty = True
-                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
-                                        "key": "CELL:" + key_id,
-                                        "data": "PCI %s TAC %s EARFCN %s" % (
-                                            pci, tac or "unknown", c.get("earfcn"))})
+                    # flood control: cap NEW_BSSID alerts, DB event always logged
+                    n_nb = sum(1 for a in next_alerts if a.get("rule") == "NEW_BSSID")
+                    if n_nb < 10:
+                        next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
+                                            "data": f"{ssid} {bssid} ch{mhz}"})
                     db.execute("insert into events values(?,?,?,?)",
-                               (ts, "watchdog", "NEW_CELL", key_id))
-        # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
-        mob = None
-        try:
-            with open(MIB_OBS) as f:
-                mob = json.load(f)
-        except (OSError, ValueError):
-            pass
-        fp = mob.get("last") if isinstance(mob, dict) else None
-        if isinstance(fp, dict) and fp:
-            prev = next_base.get("mib")
-            if prev is None:
-                next_base["mib"] = fp
-                next_dirty = True
-                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
-                                    "key": "MIB",
-                                    "data": "dl_bw %s phich %s partEARFCN %s" % (
-                                        fp.get("dl_bw"), fp.get("phich"),
-                                        fp.get("part_earfcn"))})
-            elif prev != fp:
-                prev_d = prev if isinstance(prev, dict) else {}
-                _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
-                      "key": "MIB",
-                      "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
-                          prev_d.get("dl_bw"), fp.get("dl_bw"),
-                          prev_d.get("phich"), fp.get("phich"),
-                          prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
-                if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
-                    next_alerts.append(_d)
-                db.execute("insert into events values(?,?,?,?)",
-                           (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
-                next_base["mib"] = fp
-                next_dirty = True
-        # --- paging volume: attach/paging traffic evidence per window
-        try:
-            with open(PAGING_OBS) as f:
-                pob = json.load(f)
-            if pob.get("recs", 0) > 0 and next_base.get("paging_recs") and \
-                    pob["recs"] > 5 * next_base.get("paging_recs", 0):
-                next_alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
-                                    "key": "PAGING",
-                                    "data": "paging records %s vs baseline %s" % (
-                                        pob["recs"], next_base.get("paging_recs"))})
-            new_paging_recs = pob.get("recs", next_base.get("paging_recs", 0))
-            if "paging_recs" not in next_base or next_base.get("paging_recs") != new_paging_recs:
-                next_base["paging_recs"] = new_paging_recs
-                next_dirty = True
-        except Exception:
-            pass
+                               (ts, "wifi", "NEW_BSSID", bssid))
+                if _is_named_ssid(ssid):
+                    ssid_map = next_base["ssid_bss"].get(ssid)
+                    if not isinstance(ssid_map, dict):
+                        ssid_map = {}
+                        next_base["ssid_bss"][ssid] = ssid_map
+                        next_dirty = True
+                    if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
+                        for b2, m2 in ssid_map.items():
+                            if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                                continue
+                            b2_last = wifi_last.get(b2)
+                            if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                                continue
+                            b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
+                            key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
+                            if not any(a.get("key") == key for a in next_alerts):
+                                _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
+                                      "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                                if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
+                                    next_alerts.append(_d)
+                                    db.execute("INSERT INTO events VALUES(?,?,?,?)",
+                                               (ts, "watchdog", "EVIL_TWIN", _d["data"]))
+                    if ssid_map.get(bssid) != mhz:
+                        ssid_map[bssid] = mhz
+                        next_dirty = True
+                if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
+                    _day = int(ts // 86400)
+                    _ce = next_base.get("cipher_evt")
+                    if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
+                        next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
+                        next_dirty = True
+                        db.execute("insert into events values(?,?,?,?)",
+                                   (ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
+            if cells:
+                for c in cells:
+                    pci = c.get("pci")
+                    if pci is None:
+                        continue
+                    tac = c.get("tac")
+                    key_id = "%s:%s" % (pci, tac if tac is not None else "?")
+                    if key_id not in next_base.get("cells", {}):
+                        next_base.setdefault("cells", {})[key_id] = c.get("t", ts)
+                        next_dirty = True
+                        next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_CELL",
+                                            "key": "CELL:" + key_id,
+                                            "data": "PCI %s TAC %s EARFCN %s" % (
+                                                pci, tac or "unknown", c.get("earfcn"))})
+                        db.execute("insert into events values(?,?,?,?)",
+                                   (ts, "watchdog", "NEW_CELL", key_id))
+            # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
+            mob = None
+            try:
+                with open(MIB_OBS) as f:
+                    mob = json.load(f)
+            except (OSError, ValueError):
+                pass
+            fp = mob.get("last") if isinstance(mob, dict) else None
+            if isinstance(fp, dict) and fp:
+                prev = next_base.get("mib")
+                if prev is None:
+                    next_base["mib"] = fp
+                    next_dirty = True
+                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "MIB_BASELINE",
+                                        "key": "MIB",
+                                        "data": "dl_bw %s phich %s partEARFCN %s" % (
+                                            fp.get("dl_bw"), fp.get("phich"),
+                                            fp.get("part_earfcn"))})
+                elif prev != fp:
+                    prev_d = prev if isinstance(prev, dict) else {}
+                    _d = {"ts": now(), "sev": "HIGH", "rule": "CELL_RECONFIG",
+                          "key": "MIB",
+                          "data": "MIB fingerprint changed: dl_bw %s->%s phich %s->%s partEARFCN %s->%s" % (
+                              prev_d.get("dl_bw"), fp.get("dl_bw"),
+                              prev_d.get("phich"), fp.get("phich"),
+                              prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
+                    if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
+                        next_alerts.append(_d)
+                    db.execute("insert into events values(?,?,?,?)",
+                               (ts, "watchdog", "CELL_RECONFIG", json.dumps(fp)))
+                    next_base["mib"] = fp
+                    next_dirty = True
+            # --- paging volume: attach/paging traffic evidence per window
+            try:
+                with open(PAGING_OBS) as f:
+                    pob = json.load(f)
+                if pob.get("recs", 0) > 0 and next_base.get("paging_recs") and \
+                        pob["recs"] > 5 * next_base.get("paging_recs", 0):
+                    next_alerts.append({"ts": now(), "sev": "INFO", "rule": "PAGING_SPIKE",
+                                        "key": "PAGING",
+                                        "data": "paging records %s vs baseline %s" % (
+                                            pob["recs"], next_base.get("paging_recs"))})
+                new_paging_recs = pob.get("recs", next_base.get("paging_recs", 0))
+                if "paging_recs" not in next_base or next_base.get("paging_recs") != new_paging_recs:
+                    next_base["paging_recs"] = new_paging_recs
+                    next_dirty = True
+            except Exception:
+                pass
         db.commit()
     finally:
         db.close()

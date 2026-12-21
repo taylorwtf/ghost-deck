@@ -1148,6 +1148,159 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("No space left on device", stderr_buf.getvalue())
         self.assertIn("temporary write failure", stderr_buf.getvalue())
 
+    def test_wd_reset_silently_reseeds_baseline_and_preserves_watchlist_seen(self):
+        t0 = 1_700_000_000.0
+        day0 = int(t0 // 86400)
+        watched_bssid = "de:ad:be:ef:00:01"
+        watched_key = "w:" + watched_bssid
+        offline_watched_key = "w:de:ad:be:ef:00:02"
+
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "HomeWiFi", 1, 2412, -50, "WPA2", "Vendor", t0 - 864000, t0 - 86400),
+            ("aa:bb:cc:dd:ee:02", "OpenCafe", 6, 2437, -55, "OPEN", "Vendor", t0 - 3600, t0 - 20),
+            ("aa:bb:cc:dd:ee:03", "LegacyPSK", 11, 2462, -60, "WPA-PSK", "Vendor", t0 - 7200, t0 - 30),
+            ("aa:bb:cc:dd:ee:04", "<hidden>", 1, 2412, -70, "OPEN", "Vendor", t0 - 1000, t0 - 10),
+            (watched_bssid, "TargetNet", 6, 2437, -52, "WPA2", "Vendor", t0 - 5000, t0 - 10),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", (watched_key, t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", (offline_watched_key, t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "cells": [
+                    {"pci": 101, "tac": 202, "earfcn": 1950, "t": t0 - 5},
+                    {"pci": None, "tac": 202, "earfcn": 1950, "t": t0 - 5},
+                ]
+            }, f)
+        mib_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": mib_fp}, f)
+        with open(self.paging_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"recs": 100}, f)
+
+        base = {
+            "bssids": {"ff:ff:ff:ff:ff:ff": {"ssid": "StaleGoneNet", "first": t0 - 99999}},
+            "ssid_bss": {"StaleGoneNet": {"ff:ff:ff:ff:ff:ff": 2412}},
+            "cells": {"999:888": t0 - 99999},
+            "paging_recs": 10,
+            "watch_state": {
+                watched_key: {"last": t0 - 2710},  # 45m offline gap -> triggers WATCHLIST_SEEN
+                offline_watched_key: {"last": t0 - 500},
+            },
+        }
+        prior_alerts = [
+            {"ts": "t-old", "sev": "INFO", "rule": "NEW_BSSID", "data": "old", "_pushed": t0 - 100},
+        ]
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t0))
+
+        pushes = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushes.append((entity, state, attrs))
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, prior_alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+
+        # Baseline maps are silently re-seeded with current contacts, dropping stale ones.
+        self.assertNotIn("ff:ff:ff:ff:ff:ff", base["bssids"])
+        self.assertEqual(len(base["bssids"]), 5)
+        self.assertEqual(base["bssids"]["aa:bb:cc:dd:ee:01"], {"ssid": "HomeWiFi", "first": t0 - 86400})
+        self.assertEqual(base["ssid_bss"], {
+            "HomeWiFi": {"aa:bb:cc:dd:ee:01": 2412},
+            "OpenCafe": {"aa:bb:cc:dd:ee:02": 2437},
+            "LegacyPSK": {"aa:bb:cc:dd:ee:03": 2462},
+            "TargetNet": {watched_bssid: 2437},
+        })
+        self.assertEqual(base["cipher_evt"], {
+            "aa:bb:cc:dd:ee:02|OPEN": day0,
+            "aa:bb:cc:dd:ee:03|WPA-PSK": day0,
+        })
+        self.assertEqual(base["cells"], {"101:202": t0 - 5})
+        self.assertEqual(base["mib"], mib_fp)
+        self.assertEqual(base["paging_recs"], 100)
+        self.assertAlmostEqual(base["watch_state"][watched_key]["last"], t0 - 10, places=3)
+        self.assertAlmostEqual(base["watch_state"][offline_watched_key]["last"], t0 - 500, places=3)
+
+        # Only BASELINE and WATCHLIST_SEEN alerts and HA alert pushes are emitted.
+        self.assertEqual([a["rule"] for a in alerts], ["BASELINE", "WATCHLIST_SEEN"])
+        alert_pushes = [p[1] for p in pushes if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(alert_pushes, ["BASELINE", "WATCHLIST_SEEN"])
+
+        # Only WATCHLIST_SEEN is inserted into SQLite events (zero replay rows).
+        evts = self._fetch_events()
+        self.assertEqual([(e[1], e[2], e[3]) for e in evts], [("watch", "WATCHLIST_SEEN", watched_key)])
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_state = json.load(f)
+        self.assertEqual(out_state["baseline_bssids"], 5)
+        self.assertIn("LTE:CELLWATCH_ACTIVE", out_state["rules_active"])
+
+        # Next normal cycle with unchanged data must emit zero replay alerts/events/pushes and skip BASE write.
+        pushes.clear()
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base2, alerts2, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertFalse(wrote2)
+        self.assertEqual([a["rule"] for a in alerts2], ["BASELINE", "WATCHLIST_SEEN"])
+        self.assertEqual([p for p in pushes if p[0] == "sensor.rfdeck_alert"], [])
+        self.assertEqual(len(self._fetch_events()), 1)
+
+    def test_wd_reset_defers_active_evil_twin_to_next_cycle(self):
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0 - 60, t0 - 5),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0 - 60, t0 - 5),
+        ])
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t0))
+
+        base = {"bssids": {}, "ssid_bss": {}}
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertEqual([a["rule"] for a in alerts], ["BASELINE"])
+        self.assertEqual(self._fetch_events(), [])
+        self.assertEqual(
+            base["ssid_bss"]["CafeWiFi"],
+            {"aa:00:00:00:00:01": 2412, "aa:00:00:00:00:02": 2437},
+        )
+
+        # Next 10s cycle evaluates active EVIL_TWIN pair and fires it.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertEqual([a["rule"] for a in alerts], ["BASELINE", "EVIL_TWIN"])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+    def test_wd_reset_omits_optional_keys_when_empty(self):
+        t0 = 1_700_000_000.0
+        base = {
+            "bssids": {"aa:bb:cc:dd:ee:01": {"ssid": "OldNet", "first": t0 - 100}},
+            "ssid_bss": {"OldNet": {"aa:bb:cc:dd:ee:01": 2412}},
+            "watch_state": {"w:aa:bb:cc:dd:ee:01": {"last": t0 - 100}},
+            "cipher_evt": {"aa:bb:cc:dd:ee:01|OPEN": int(t0 // 86400)},
+            "cells": {"101:202": t0 - 100},
+            "mib": {"dl_bw": 50, "phich": 1, "part_earfcn": 1950},
+            "paging_recs": 10,
+        }
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t0))
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertEqual([a["rule"] for a in alerts], ["BASELINE"])
+        with open(self.base_path, "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"bssids": {}, "ssid_bss": {}})
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
