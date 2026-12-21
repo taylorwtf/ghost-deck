@@ -2,10 +2,12 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, hmac, importlib, json, ntpath, os, re, shutil, stat, struct, subprocess, sys, tempfile, threading, time
 import sqlite3
 
-for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
+PYLIBS_DIR = "/root/deck/pylibs"
+
+for p in (os.path.dirname(os.path.abspath(__file__)), PYLIBS_DIR):
     if p and p not in sys.path:
         sys.path.insert(0, p)
 
@@ -14,11 +16,174 @@ from state_io import atomic_update_json, atomic_write_json
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
+PYCRATE_WHEEL_CANDIDATES = (
+    "pycrate-0.8.1-py2.py3-none-any.whl",
+    "pycrate.whl",
+)
+PYCRATE_MAX_WHEEL_BYTES = 25 * 1024 * 1024
+PYCRATE_MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+PYCRATE_MAX_ARCHIVE_MEMBERS = 4096
+PYCRATE_HTTP_TIMEOUT = 20
+# Pinned SHA-256 digest(s) for verified pycrate wheels (pycrate-0.7.11 from qcsuper/uv.lock).
+# Operators can override with PYCRATE_WHEEL_SHA256 (comma/whitespace-separated 64-hex digests).
+PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset(
+    {
+        "2f4169b132aad12693c628fe4a373d8ad35e52f9e8289edf8c7c30d1ed2386b3",
+    }
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
 
 def _manifest_name(ring, path):
     if os.path.basename(os.path.normpath(ring)) == "usb_ring":
         return "usb__" + path
     return path
+
+
+def _allowed_pycrate_sha256():
+    """Return allowed lowercase SHA-256 digests, failing closed on malformed env override."""
+    override = os.environ.get("PYCRATE_WHEEL_SHA256", "").strip()
+    if override:
+        raw_items = [tok for tok in re.split(r"[\s,]+", override) if tok]
+        if not raw_items or any(not _SHA256_HEX_RE.match(tok) for tok in raw_items):
+            print(
+                "pycrate_bootstrap_err: invalid PYCRATE_WHEEL_SHA256 override",
+                file=sys.stderr,
+                flush=True,
+            )
+            return frozenset()
+        return frozenset(tok.lower() for tok in raw_items)
+    return frozenset(
+        tok.lower() for tok in PYCRATE_WHEEL_SHA256_ALLOWLIST if _SHA256_HEX_RE.match(tok)
+    )
+
+
+def _resolve_within_target(dest_real, *parts):
+    """Return resolved path strictly within dest_real, or raise ValueError."""
+    candidate = os.path.join(dest_real, *parts)
+    real_candidate = os.path.realpath(candidate)
+    try:
+        if (
+            os.path.commonpath([dest_real, real_candidate]) != dest_real
+            or real_candidate == dest_real
+        ):
+            raise ValueError(f"Path escapes target directory: {candidate!r}")
+    except ValueError as exc:
+        raise ValueError(f"Path escapes target directory: {candidate!r}") from exc
+    return real_candidate
+
+
+def _safe_extract_wheel(
+    wheel_path,
+    dest_dir,
+    max_bytes=PYCRATE_MAX_EXTRACTED_BYTES,
+    max_members=PYCRATE_MAX_ARCHIVE_MEMBERS,
+):
+    """Extract a zip/wheel member-by-member, rejecting ZipSlip, symlinks, and zip bombs."""
+    import zipfile
+
+    os.makedirs(dest_dir, exist_ok=True)
+    real_dest = os.path.realpath(dest_dir)
+    total_extracted = 0
+
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > max_members:
+            raise ValueError(
+                f"Archive member count {len(infos)} exceeds limit {max_members}"
+            )
+        for info in infos:
+            name = info.filename
+            if not name or "\x00" in name or "\\" in name:
+                raise ValueError(f"Unsafe zip member name: {name!r}")
+            drive, _ = ntpath.splitdrive(name)
+            if drive or name.startswith("/") or os.path.isabs(name):
+                raise ValueError(f"Absolute zip member path rejected: {name!r}")
+
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Symlink zip member rejected: {name!r}")
+            file_type = stat.S_IFMT(mode)
+            if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError(f"Special file zip member rejected: {name!r}")
+
+            raw_parts = name.rstrip("/").split("/")
+            if any(part == ".." for part in raw_parts):
+                raise ValueError(f"Path traversal zip member rejected: {name!r}")
+            parts = [part for part in raw_parts if part and part != "."]
+
+            if info.is_dir():
+                if not parts:
+                    continue
+                target_dir = _resolve_within_target(real_dest, *parts)
+                os.makedirs(target_dir, exist_ok=True)
+                continue
+
+            if not parts:
+                raise ValueError(f"Invalid empty zip member path: {name!r}")
+
+            if info.file_size < 0 or total_extracted + info.file_size > max_bytes:
+                raise ValueError(
+                    f"Declared extracted size exceeds limit {max_bytes}: {name!r}"
+                )
+
+            target_path = _resolve_within_target(real_dest, *parts)
+            parent_dir = os.path.dirname(target_path)
+            os.makedirs(parent_dir, exist_ok=True)
+            real_parent = os.path.realpath(parent_dir)
+            if os.path.commonpath([real_dest, real_parent]) != real_dest:
+                raise ValueError(f"Parent directory escapes target: {name!r}")
+
+            with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                while True:
+                    remaining = max_bytes - total_extracted
+                    chunk = src.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    total_extracted += len(chunk)
+                    if total_extracted > max_bytes:
+                        raise ValueError(
+                            f"Extracted wheel size exceeds limit {max_bytes}"
+                        )
+                    dst.write(chunk)
+
+
+def _install_staged_dir(src_dir, dest_dir):
+    """Copy validated staged files into dest_dir with strict path containment."""
+    os.makedirs(dest_dir, exist_ok=True)
+    real_dest = os.path.realpath(dest_dir)
+    real_src = os.path.realpath(src_dir)
+
+    for root, dirs, files in os.walk(real_src, followlinks=False):
+        rel_root = os.path.relpath(root, real_src)
+        rel_parts = [] if rel_root == "." else rel_root.split(os.sep)
+
+        for dname in dirs:
+            dpath = os.path.join(root, dname)
+            if os.path.islink(dpath):
+                raise ValueError(f"Refusing symlink directory in stage: {dname!r}")
+            target_dir = _resolve_within_target(real_dest, *rel_parts, dname)
+            os.makedirs(target_dir, exist_ok=True)
+
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if os.path.islink(fpath):
+                raise ValueError(f"Refusing symlink file in stage: {fname!r}")
+            target_file = _resolve_within_target(real_dest, *rel_parts, fname)
+            if os.path.islink(target_file):
+                raise ValueError(f"Refusing to overwrite symlink target: {target_file!r}")
+            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+            tmp_target = f"{target_file}.tmp.{os.getpid()}"
+            try:
+                shutil.copyfile(fpath, tmp_target)
+                os.replace(tmp_target, target_file)
+            except Exception:
+                try:
+                    os.unlink(tmp_target)
+                except OSError:
+                    pass
+                raise
+
 
 def ensure_pycrate():
     try:
@@ -26,28 +191,72 @@ def ensure_pycrate():
         return True
     except Exception:
         pass
-    import urllib.request, zipfile
-    try:
-        for name in ("sys.py", "pycrate-0.8.1-py2.py3-none-any.whl", "pycrate.whl"):
-            try:
-                data = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-            except Exception:
-                continue
-            os.makedirs("/root/deck/pylibs", exist_ok=True)
-            if name == "sys.py":
-                open("/root/deck/pylibs/sys.py", "wb").write(data)
-                continue
-            wp = "/root/deck/pylibs/pycrate.whl"
-            open(wp, "wb").write(data)
-            zipfile.ZipFile(wp).extractall("/root/deck/pylibs")
-            try:
-                import pycrate_lte  # noqa
-                return True
-            except Exception:
-                return False
-    except Exception:
+
+    from usb_pull import _build_url, _open_authenticated, _read_bounded, load_token
+
+    token = load_token()
+    if not token:
+        print(
+            "pycrate_bootstrap_err: missing or untrusted USB pull token",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
+
+    allowed_digests = _allowed_pycrate_sha256()
+    if not allowed_digests:
+        print(
+            "pycrate_bootstrap_err: no pinned pycrate SHA-256 digests configured",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+    for name in PYCRATE_WHEEL_CANDIDATES:
+        stage_dir = None
+        try:
+            url = _build_url(name)
+            resp = _open_authenticated(url, token, timeout=PYCRATE_HTTP_TIMEOUT)
+            with resp:
+                data = _read_bounded(resp, PYCRATE_MAX_WHEEL_BYTES)
+
+            digest = hashlib.sha256(data).hexdigest()
+            if not any(hmac.compare_digest(digest, exp) for exp in allowed_digests):
+                print(
+                    f"pycrate_bootstrap_err: {name}: sha256 mismatch ({digest})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+
+            stage_dir = tempfile.mkdtemp(prefix="pycrate_stage_")
+            wheel_path = os.path.join(stage_dir, "pycrate.whl")
+            extract_dir = os.path.join(stage_dir, "extract")
+            with open(wheel_path, "wb") as wf:
+                wf.write(data)
+            _safe_extract_wheel(
+                wheel_path,
+                extract_dir,
+                max_bytes=PYCRATE_MAX_EXTRACTED_BYTES,
+                max_members=PYCRATE_MAX_ARCHIVE_MEMBERS,
+            )
+            _install_staged_dir(extract_dir, PYLIBS_DIR)
+
+            if PYLIBS_DIR and PYLIBS_DIR not in sys.path:
+                sys.path.insert(0, PYLIBS_DIR)
+            importlib.invalidate_caches()
+            import pycrate_lte  # noqa
+            return True
+        except Exception as exc:
+            print(
+                f"pycrate_bootstrap_err: {name}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        finally:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
     return False
 
 LOG_RRC_OTA = 0xB0C0

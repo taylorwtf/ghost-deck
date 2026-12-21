@@ -1434,5 +1434,409 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertEqual(results["ld_test"], expected)
 
 
+def _make_wheel_bytes(entries):
+    """Build an in-memory zip/wheel archive from a list of (filename, content, external_attr) tuples."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for entry in entries:
+            if len(entry) == 2:
+                name, content = entry
+                ext_attr = 0o100644 << 16
+            else:
+                name, content, ext_attr = entry
+            zi = zipfile.ZipInfo(name)
+            zi.external_attr = ext_attr
+            zf.writestr(zi, content)
+    return buf.getvalue()
+
+
+class _PycrateMockServer:
+    """Local HTTP server speaking the usb_pull mutual HMAC-SHA256 protocol for bootstrap tests."""
+
+    def __init__(self, routes, token="test-secret-token", auth_mode="hmac", omit_content_length=False, redirect_to=None):
+        import http.server
+        import threading
+        import usb_pull
+
+        self.routes = dict(routes)
+        self.token = token
+        self.auth_mode = auth_mode
+        self.omit_content_length = omit_content_length
+        self.redirect_to = redirect_to
+        self.requests_seen = []
+        server_ref = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                req_headers = {k.lower(): v for k, v in self.headers.items()}
+                server_ref.requests_seen.append((self.path, req_headers))
+
+                if server_ref.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", server_ref.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                if self.path not in server_ref.routes:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                payload = server_ref.routes[self.path]
+                nonce = self.headers.get(usb_pull.HEADER_NONCE, "")
+                client_auth = self.headers.get(usb_pull.HEADER_AUTH, "")
+
+                if server_ref.auth_mode == "hmac" and server_ref.token:
+                    expected_req = usb_pull._compute_hmac(server_ref.token, "REQ", self.path, nonce)
+                    if not nonce or client_auth.lower() != expected_req.lower():
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        return
+                    resp_mac = usb_pull._compute_hmac(server_ref.token, "RESP", self.path, nonce)
+                    self.send_response(200)
+                    self.send_header(usb_pull.HEADER_AUTH, resp_mac)
+                elif server_ref.auth_mode == "bad_hmac":
+                    self.send_response(200)
+                    self.send_header(usb_pull.HEADER_AUTH, "0" * 64)
+                elif server_ref.auth_mode == "none":
+                    self.send_response(200)
+                else:
+                    self.send_response(200)
+
+                self.send_header("Content-Type", "application/octet-stream")
+                if server_ref.omit_content_length:
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        for off in range(0, len(payload), 1024):
+                            self.wfile.write(payload[off : off + 1024])
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    self.close_connection = True
+                else:
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                    except OSError:
+                        pass
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = self._httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}/"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2)
+        return False
+
+
+class TestEnsurePycrateBootstrap(unittest.TestCase):
+    def setUp(self):
+        import usb_pull
+
+        self._usb_pull = usb_pull
+        self.tmpdir = tempfile.mkdtemp(prefix="pycrate_boot_test_")
+        self.pylibs_dir = os.path.join(self.tmpdir, "pylibs")
+        self._orig_pylibs = lte_decode.PYLIBS_DIR
+        self._orig_base = usb_pull.BASE
+        self._orig_token_file = usb_pull.TOKEN_FILE
+        self._orig_allowlist = lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST
+        self._orig_max_wheel = lte_decode.PYCRATE_MAX_WHEEL_BYTES
+        self._orig_max_extracted = lte_decode.PYCRATE_MAX_EXTRACTED_BYTES
+        self._orig_sys_path = list(sys.path)
+        self._orig_pycrate_mod = sys.modules.pop("pycrate_lte", None)
+
+        lte_decode.PYLIBS_DIR = self.pylibs_dir
+        usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "missing_token")
+
+    def tearDown(self):
+        lte_decode.PYLIBS_DIR = self._orig_pylibs
+        self._usb_pull.BASE = self._orig_base
+        self._usb_pull.TOKEN_FILE = self._orig_token_file
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = self._orig_allowlist
+        lte_decode.PYCRATE_MAX_WHEEL_BYTES = self._orig_max_wheel
+        lte_decode.PYCRATE_MAX_EXTRACTED_BYTES = self._orig_max_extracted
+        sys.modules.pop("pycrate_lte", None)
+        if self._orig_pycrate_mod is not None:
+            sys.modules["pycrate_lte"] = self._orig_pycrate_mod
+        sys.path[:] = self._orig_sys_path
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _run_without_installed_pycrate(self, fn):
+        """Block any pre-installed pycrate_lte outside self.pylibs_dir during a test."""
+        import builtins
+
+        real_import = builtins.__import__
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "pycrate_lte":
+                pkg_init = os.path.join(self.pylibs_dir, "pycrate_lte", "__init__.py")
+                if not os.path.isfile(pkg_init):
+                    raise ImportError("No module named 'pycrate_lte'")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with mock.patch("builtins.__import__", side_effect=guarded_import):
+            return fn()
+
+    def test_installed_pycrate_fast_path_makes_no_network_or_token_calls(self):
+        import types
+
+        fake_mod = types.ModuleType("pycrate_lte")
+        with mock.patch.dict(sys.modules, {"pycrate_lte": fake_mod}), \
+             mock.patch.object(self._usb_pull, "load_token") as spy_token, \
+             mock.patch.object(self._usb_pull, "_open_authenticated") as spy_open:
+            self.assertTrue(lte_decode.ensure_pycrate())
+            spy_token.assert_not_called()
+            spy_open.assert_not_called()
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+
+    def test_missing_token_fails_closed_without_network_or_disk_writes(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"MARKER = 1\n")])
+        with _PycrateMockServer({"/pycrate.whl": wheel}) as srv:
+            self._usb_pull.BASE = srv.base_url
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("USB_PULL_TOKEN", None)
+                with redirect_stderr(stderr):
+                    ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+            self.assertFalse(ok)
+            self.assertEqual(srv.requests_seen, [])
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+            self.assertIn("missing or untrusted USB pull token", stderr.getvalue())
+
+    def test_valid_mutual_hmac_and_pinned_sha256_installs_pycrate_without_sys_py(self):
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"BOOT_OK = 'verified'\n")])
+        digest = hashlib.sha256(wheel).hexdigest()
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({digest})
+
+        routes = {
+            "/sys.py": b"raise RuntimeError('should never be fetched')\n",
+            "/pycrate-0.8.1-py2.py3-none-any.whl": wheel,
+        }
+        with _PycrateMockServer(routes, token="s3cr3t-tok", auth_mode="hmac") as srv:
+            self._usb_pull.BASE = srv.base_url
+            with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "s3cr3t-tok"}, clear=False):
+                ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+
+            self.assertTrue(ok)
+            # Never requested sys.py
+            requested_paths = [p for p, _ in srv.requests_seen]
+            self.assertEqual(requested_paths, ["/pycrate-0.8.1-py2.py3-none-any.whl"])
+            self.assertNotIn("/sys.py", requested_paths)
+            # Sent mutual HMAC headers (and never leaked raw token)
+            _, hdrs = srv.requests_seen[0]
+            self.assertIn("x-usb-pull-nonce", hdrs)
+            self.assertIn("x-usb-pull-auth", hdrs)
+            self.assertNotIn("x-usb-pull-token", hdrs)
+            # Extracted pycrate_lte, did not create sys.py or leave pycrate.whl behind
+            self.assertTrue(os.path.isfile(os.path.join(self.pylibs_dir, "pycrate_lte", "__init__.py")))
+            self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "sys.py")))
+            self.assertFalse(os.path.exists(os.path.join(self.pylibs_dir, "pycrate.whl")))
+            self.assertEqual(sys.modules["pycrate_lte"].BOOT_OK, "verified")
+
+    def test_sha256_env_override_accepts_valid_and_fails_closed_on_malformed(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"ENV_OK = True\n")])
+        digest = hashlib.sha256(wheel).hexdigest()
+
+        with _PycrateMockServer({"/pycrate.whl": wheel}, token="tok-env") as srv:
+            self._usb_pull.BASE = srv.base_url
+
+            # Malformed override must fail closed with zero requests
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"USB_PULL_TOKEN": "tok-env", "PYCRATE_WHEEL_SHA256": "not-a-sha256"},
+                clear=False,
+            ), redirect_stderr(stderr):
+                self.assertFalse(self._run_without_installed_pycrate(lte_decode.ensure_pycrate))
+            self.assertEqual(srv.requests_seen, [])
+            self.assertIn("invalid PYCRATE_WHEEL_SHA256", stderr.getvalue())
+
+            # Valid override succeeds
+            with mock.patch.dict(
+                os.environ,
+                {"USB_PULL_TOKEN": "tok-env", "PYCRATE_WHEEL_SHA256": digest.upper()},
+                clear=False,
+            ):
+                self.assertTrue(self._run_without_installed_pycrate(lte_decode.ensure_pycrate))
+            self.assertTrue(sys.modules["pycrate_lte"].ENV_OK)
+
+    def test_bad_server_hmac_and_unauthenticated_response_rejected(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"BAD_AUTH = 1\n")])
+        digest = hashlib.sha256(wheel).hexdigest()
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({digest})
+
+        for mode in ("bad_hmac", "none"):
+            with _PycrateMockServer({"/pycrate.whl": wheel}, token="tok-auth", auth_mode=mode) as srv:
+                self._usb_pull.BASE = srv.base_url
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-auth"}, clear=False), \
+                     redirect_stderr(stderr):
+                    ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+                self.assertFalse(ok)
+                self.assertFalse(os.path.exists(self.pylibs_dir))
+                self.assertIn("authentication", stderr.getvalue().lower())
+
+    def test_cross_origin_redirect_rejected(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"REDIR = 1\n")])
+        digest = hashlib.sha256(wheel).hexdigest()
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({digest})
+
+        with _PycrateMockServer({"/pycrate.whl": wheel}, token="tok-r", auth_mode="hmac") as target_srv, \
+             _PycrateMockServer({}, token="tok-r", redirect_to=target_srv.base_url + "pycrate.whl") as redir_srv:
+            self._usb_pull.BASE = redir_srv.base_url
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-r"}, clear=False), \
+                 redirect_stderr(stderr):
+                ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+            self.assertIn("cross-origin redirect", stderr.getvalue().lower())
+
+    def test_sha256_digest_mismatch_rejected_without_touching_pylibs(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"TAMPERED = 1\n")])
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({"a" * 64})
+
+        with _PycrateMockServer({"/pycrate.whl": wheel}, token="tok-hash") as srv:
+            self._usb_pull.BASE = srv.base_url
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-hash"}, clear=False), \
+                 redirect_stderr(stderr):
+                ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+            self.assertIn("sha256 mismatch", stderr.getvalue())
+
+    def test_oversized_wheel_response_rejected(self):
+        import io
+        from contextlib import redirect_stderr
+
+        wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"X" * 4096)])
+        digest = hashlib.sha256(wheel).hexdigest()
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({digest})
+        lte_decode.PYCRATE_MAX_WHEEL_BYTES = 128
+
+        for omit_cl in (False, True):
+            with _PycrateMockServer(
+                {"/pycrate.whl": wheel},
+                token="tok-size",
+                omit_content_length=omit_cl,
+            ) as srv:
+                self._usb_pull.BASE = srv.base_url
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-size"}, clear=False), \
+                     redirect_stderr(stderr):
+                    ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+                self.assertFalse(ok)
+                self.assertFalse(os.path.exists(self.pylibs_dir))
+                self.assertIn("exceeds limit", stderr.getvalue())
+
+    def test_zipslip_and_absolute_path_members_rejected(self):
+        import io
+        from contextlib import redirect_stderr
+
+        escape_path = os.path.join(self.tmpdir, "escaped.txt")
+        malicious_cases = [
+            [("../escaped.txt", b"pwned"), ("pycrate_lte/__init__.py", b"OK = 1\n")],
+            [("pycrate_lte/../../escaped.txt", b"pwned"), ("pycrate_lte/__init__.py", b"OK = 1\n")],
+            [("/etc/evil.py", b"pwned"), ("pycrate_lte/__init__.py", b"OK = 1\n")],
+        ]
+        for entries in malicious_cases:
+            wheel = _make_wheel_bytes(entries)
+            digest = hashlib.sha256(wheel).hexdigest()
+            lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset({digest})
+
+            with _PycrateMockServer({"/pycrate.whl": wheel}, token="tok-zip") as srv:
+                self._usb_pull.BASE = srv.base_url
+                stderr = io.StringIO()
+                with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-zip"}, clear=False), \
+                     redirect_stderr(stderr):
+                    ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+                self.assertFalse(ok)
+                self.assertFalse(os.path.exists(escape_path))
+                self.assertFalse(os.path.exists(self.pylibs_dir))
+                self.assertIn("rejected", stderr.getvalue().lower())
+
+    def test_symlink_member_and_zip_bomb_rejected(self):
+        import io
+        import stat
+        from contextlib import redirect_stderr
+
+        # Symlink member (S_IFLNK in external_attr)
+        symlink_wheel = _make_wheel_bytes([
+            ("pycrate_lte/__init__.py", b"OK = 1\n"),
+            ("pycrate_lte/link.py", b"/etc/passwd", (stat.S_IFLNK | 0o777) << 16),
+        ])
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset(
+            {hashlib.sha256(symlink_wheel).hexdigest()}
+        )
+        with _PycrateMockServer({"/pycrate.whl": symlink_wheel}, token="tok-sym") as srv:
+            self._usb_pull.BASE = srv.base_url
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-sym"}, clear=False), \
+                 redirect_stderr(stderr):
+                ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+            self.assertIn("symlink", stderr.getvalue().lower())
+
+        # Decompressed size exceeding PYCRATE_MAX_EXTRACTED_BYTES
+        bomb_wheel = _make_wheel_bytes([("pycrate_lte/__init__.py", b"A" * 8192)])
+        lte_decode.PYCRATE_WHEEL_SHA256_ALLOWLIST = frozenset(
+            {hashlib.sha256(bomb_wheel).hexdigest()}
+        )
+        lte_decode.PYCRATE_MAX_EXTRACTED_BYTES = 1024
+        with _PycrateMockServer({"/pycrate.whl": bomb_wheel}, token="tok-bomb") as srv:
+            self._usb_pull.BASE = srv.base_url
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"USB_PULL_TOKEN": "tok-bomb"}, clear=False), \
+                 redirect_stderr(stderr):
+                ok = self._run_without_installed_pycrate(lte_decode.ensure_pycrate)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(self.pylibs_dir))
+            self.assertIn("exceeds limit", stderr.getvalue().lower())
+
+    def test_ld_test_ensure_pycrate_delegates_to_lte_decode(self):
+        self.assertIs(ld_test.ensure_pycrate, lte_decode.ensure_pycrate)
+
+
 if __name__ == "__main__":
     unittest.main()
