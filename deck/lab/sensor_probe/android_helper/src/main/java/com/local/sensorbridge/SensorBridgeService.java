@@ -14,6 +14,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.SystemClock;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -35,6 +37,7 @@ import java.nio.charset.StandardCharsets;
  * - ZERO-MOCK: absent or unreceived sensors are emitted as JSON null; never invents values.
  */
 public final class SensorBridgeService extends Service implements SensorEventListener {
+    private static final String TAG = "SensorBridgeService";
     private static final String CHANNEL_ID = "sensor_bridge";
     private static final int NOTIFICATION_ID = 7041;
 
@@ -42,6 +45,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private static final String TEMP_FILENAME = "sensor_bridge.json.tmp";
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024;
     private static final long WRITE_INTERVAL_MS = 50L; // 20 Hz bounded snapshot cadence
+    private static final long LOG_WARN_INTERVAL_MS = 10_000L;
     private static final double DEFAULT_STALE_AFTER_S = 5.0;
 
     private static final class SensorSlot {
@@ -76,6 +80,14 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private Handler workerHandler;
     private volatile boolean running;
 
+    private double anchorWallSec;
+    private long anchorMonoNs;
+    private boolean hasTimeAnchor;
+    private double eventAnchorWallSec;
+    private long eventAnchorNs;
+    private boolean hasEventTimeAnchor;
+    private long lastWriteWarnMonoMs;
+
     private final Runnable writerTask = new Runnable() {
         @Override
         public void run() {
@@ -97,6 +109,9 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         workerThread = new HandlerThread("SensorBridgeWriter");
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
+        synchronized (lock) {
+            ensureTimeAnchorLocked();
+        }
         registerSensors();
         running = true;
         workerHandler.post(writerTask);
@@ -192,6 +207,45 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         }
     }
 
+    private void ensureTimeAnchorLocked() {
+        if (!hasTimeAnchor) {
+            anchorWallSec = System.currentTimeMillis() / 1000.0;
+            anchorMonoNs = SystemClock.elapsedRealtimeNanos();
+            hasTimeAnchor = true;
+        }
+    }
+
+    private double currentAnchoredWallSecLocked() {
+        ensureTimeAnchorLocked();
+        return anchorWallSec + ((SystemClock.elapsedRealtimeNanos() - anchorMonoNs) / 1_000_000_000.0);
+    }
+
+    private double eventTimestampToWallSecLocked(long eventTimestampNs) {
+        double nowSec = currentAnchoredWallSecLocked();
+        if (eventTimestampNs <= 0L) {
+            return nowSec;
+        }
+        if (!hasEventTimeAnchor) {
+            eventAnchorNs = eventTimestampNs;
+            eventAnchorWallSec = nowSec;
+            hasEventTimeAnchor = true;
+            return nowSec;
+        }
+        return eventAnchorWallSec + ((eventTimestampNs - eventAnchorNs) / 1_000_000_000.0);
+    }
+
+    private void logWriteWarningRateLimited(String message, Throwable exc) {
+        long nowMonoMs = SystemClock.elapsedRealtime();
+        if (lastWriteWarnMonoMs == 0L || (nowMonoMs - lastWriteWarnMonoMs) >= LOG_WARN_INTERVAL_MS) {
+            lastWriteWarnMonoMs = nowMonoMs;
+            if (exc != null) {
+                Log.w(TAG, message, exc);
+            } else {
+                Log.w(TAG, message);
+            }
+        }
+    }
+
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (event == null || event.sensor == null || event.values == null) {
@@ -201,7 +255,6 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         if (slot == null) {
             return;
         }
-        double nowSec = System.currentTimeMillis() / 1000.0;
         synchronized (lock) {
             if (slot.isVector3) {
                 if (event.values.length < 3) {
@@ -227,7 +280,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
                 slot.scalar = p;
             }
             slot.accuracy = event.accuracy;
-            slot.lastTsSec = nowSec;
+            slot.lastTsSec = eventTimestampToWallSecLocked(event.timestamp);
             slot.hasValue = true;
         }
     }
@@ -270,17 +323,17 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     }
 
     private void writeAtomicSnapshot() {
-        double nowSec = System.currentTimeMillis() / 1000.0;
         byte[] payload;
         try {
             JSONObject root = new JSONObject();
             root.put("schema_version", 1);
-            root.put("ts", nowSec);
             root.put("source", "android_sensor_manager");
             root.put("status", "LIVE");
             root.put("stale_after_s", DEFAULT_STALE_AFTER_S);
 
             synchronized (lock) {
+                double nowSec = currentAnchoredWallSecLocked();
+                root.put("ts", nowSec);
                 putNullable(root, accelSlot.key, serializeSlot(accelSlot, nowSec));
                 putNullable(root, gyroSlot.key, serializeSlot(gyroSlot, nowSec));
                 putNullable(root, magSlot.key, serializeSlot(magSlot, nowSec));
@@ -288,6 +341,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             }
             payload = (root.toString() + "\n").getBytes(StandardCharsets.UTF_8);
         } catch (JSONException exc) {
+            logWriteWarningRateLimited("Failed serializing sensor bridge snapshot", exc);
             return;
         }
 
@@ -306,14 +360,23 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             fos = new FileOutputStream(tmpFile, false);
             fos.write(payload);
             fos.flush();
-            fos.getFD().sync();
             fos.close();
             fos = null;
+            // Ensure chroot readers can read across UID boundaries via bind mount.
+            tmpFile.setReadable(true, false);
             if (!tmpFile.renameTo(targetFile)) {
                 tmpFile.delete();
+                logWriteWarningRateLimited(
+                        "Failed to atomically rename " + tmpFile + " -> " + targetFile,
+                        null
+                );
             }
         } catch (IOException exc) {
             tmpFile.delete();
+            logWriteWarningRateLimited(
+                    "Failed writing sensor bridge snapshot to " + targetFile,
+                    exc
+            );
         } finally {
             if (fos != null) {
                 try {
