@@ -201,7 +201,7 @@ const ICON = {
   undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
 };
 const STYLE = `
-.amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
+.amap{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
  font:13px/1.45 'JetBrains Mono','SF Mono',SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.02em;
  user-select:none;-webkit-user-select:none;touch-action:none;overflow:hidden}
 .amap *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -243,9 +243,9 @@ const STYLE = `
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
-.amap #stage::after{content:"";position:absolute;inset:0;pointer-events:none;
+.amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
-.amap svg.map{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+.amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
 .amap .grid path{stroke:${P.line2};stroke-width:1;fill:none;opacity:.42}
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}
@@ -296,15 +296,14 @@ const STYLE = `
 @keyframes amapvp{0%,100%{opacity:1}50%{opacity:.45}}
 .amap .halo{pointer-events:none}
 .amap .pulse{pointer-events:none}
-.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,transform .12s;
- transform-box:fill-box;transform-origin:center}
+.amap .ring{fill:none;stroke:${P.off};stroke-width:2;transition:stroke .18s,stroke-width .18s,opacity .12s}
 .amap .core{stroke:none;fill:${P.off};transition:fill .18s}
 .amap .arc{fill:none;stroke:${P.lamp};stroke-width:2.5;stroke-linecap:round;pointer-events:none}
 .amap g.lit .ring{stroke:${P.lamp}}
 .amap g.lit .core{fill:${P.lamp}}
 .amap g.lamp{cursor:pointer}
 .amap g.lamp:hover .ring,.amap g.lamp.sel .ring{stroke:${P.ui};stroke-width:2.5}
-.amap g.lamp.press .ring{transform:scale(1.18);stroke-width:3}
+.amap g.lamp.press .ring{stroke:${P.ui};stroke-width:3;opacity:1}
 .amap .lbl{fill:${P.txt};font-size:11px;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
 .amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
@@ -331,9 +330,10 @@ const STYLE = `
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
-.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
+.amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(11,17,27,.95);
  border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
+@supports (backdrop-filter:blur(1px)){.amap #sheet{background:rgba(10,14,21,.94);backdrop-filter:blur(14px)}}
 .amap #sheet.show{transform:translateY(0)}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
@@ -361,8 +361,9 @@ const STYLE = `
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
-.amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achips{display:flex;margin-top:9px;flex-wrap:wrap}
+.amap .achips>*{margin:0 6px 6px 0}
+.amap .achip{flex:1 1 calc(20% - 6px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -374,7 +375,7 @@ const STYLE = `
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .amap #toast.bad{border-color:${P.bad};color:${P.bad}}
 .amap dialog{background:${P.panel};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:6px;padding:20px;
- min-width:min(520px,92vw);font-family:inherit}
+ width:92vw;max-width:520px;min-width:280px;font-family:inherit}
 .amap dialog::backdrop{background:rgba(3,5,8,.7)}
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
@@ -1823,6 +1824,8 @@ class MapCore {
       };
       if (lamp) {
         lamp.classList.add("press");
+        const ringEl = lamp.querySelector(".ring");
+        if (ringEl) ringEl.setAttribute("r", "15.3");
         this.act.b0 = this.brightness(lamp.dataset.light) || 100;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
           if (this.act && !this.act.moved) {
@@ -1887,7 +1890,11 @@ class MapCore {
     const finish = (ev) => {
       const a = this.act;
       this.act = null;
-      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => x.classList.remove("press"));
+      this.wrap.querySelectorAll("g.lamp.press").forEach((x) => {
+        x.classList.remove("press");
+        const ringEl = x.querySelector(".ring");
+        if (ringEl) ringEl.setAttribute("r", "13");
+      });
       if (a && a.hold) clearTimeout(a.hold);
       if (!a) return;
       if (a.kind === "vtx") {
