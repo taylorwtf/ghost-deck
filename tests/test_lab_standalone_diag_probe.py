@@ -979,6 +979,269 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertIn("aarch64-linux-android", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
         self.assertIn("adb_bridge", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
 
+    def _write_valid_dlf(self, path: str, rssi_dbm: int = -89, pad_bytes: int = 0) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(_make_dlf_record(probe_mod.LOG_LTE_RRC_OTA, b"\x01\x02\x03\x04"))
+            fh.write(
+                _make_dlf_record(
+                    probe_mod.LOG_PHY_SERVING_RSSI, _make_phy_rssi_payload(rssi_dbm)
+                )
+            )
+            if pad_bytes > 0:
+                fh.write(_make_dlf_record(0x1234, b"\x00" * pad_bytes))
+
+    def test_inspect_dlf_paths_scopes_to_given_files_and_skips_symlinks(self):
+        os.makedirs(self.ring_dir, exist_ok=True)
+        stale_dlf = os.path.join(self.ring_dir, "stale.dlf")
+        current_dlf = os.path.join(self.ring_dir, "current.dlf")
+        link_dlf = os.path.join(self.ring_dir, "link.dlf")
+        missing_dlf = os.path.join(self.ring_dir, "missing.dlf")
+
+        self._write_valid_dlf(stale_dlf, rssi_dbm=-75)
+        self._write_valid_dlf(current_dlf, rssi_dbm=-95)
+        os.symlink(stale_dlf, link_dlf)
+
+        scoped = probe_mod.inspect_dlf_paths([current_dlf, link_dlf, missing_dlf, current_dlf])
+        self.assertEqual(scoped["rrc_mib_0xb0c0"], 1)
+        self.assertEqual(scoped["phy_rssi_0xb112"], 1)
+        self.assertEqual(scoped["phy_rssi_dbm_min"], -95)
+        self.assertEqual(scoped["phy_rssi_dbm_max"], -95)
+
+        ring_totals = probe_mod.inspect_ring_dlfs(self.ring_dir)
+        self.assertEqual(ring_totals["rrc_mib_0xb0c0"], 2)
+        self.assertEqual(ring_totals["phy_rssi_0xb112"], 2)
+        self.assertEqual(ring_totals["phy_rssi_dbm_min"], -95)
+        self.assertEqual(ring_totals["phy_rssi_dbm_max"], -75)
+
+    def test_stale_ring_dlf_does_not_mask_empty_capture(self):
+        stale_dlf = os.path.join(self.ring_dir, "lab_cap_20250101_000000.dlf")
+        self._write_valid_dlf(stale_dlf, rssi_dbm=-82)
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_stale_empty.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_stale_empty.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    open(args[args.index('--dlf-dump') + 1], 'wb').close()\n"
+                "    open(args[args.index('--pcap-dump') + 1], 'wb').close()\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=1.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "MISSING_REAL_SIGNAL")
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 0)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 0)
+
+    def test_stale_ring_dlf_does_not_mask_crashing_capture(self):
+        stale_dlf = os.path.join(self.ring_dir, "lab_cap_20250101_000000.dlf")
+        self._write_valid_dlf(stale_dlf, rssi_dbm=-84)
+
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_crash.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_crash.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    sys.stderr.write('Could not communicate with the DIAG device through TCP\\n')\n"
+                "    sys.exit(2)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=2.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "CAPTURE_FAILED")
+        self.assertEqual(report["capture_exit_code"], 2)
+        self.assertIn("exited unexpectedly with code 2", report["capture_error"])
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 0)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 0)
+
+    def test_early_ring_rotation_retains_trimmed_window_frames_in_verdict(self):
+        invocations_log = os.path.join(self.tmpdir, "rotate_verdict_invocations.txt")
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_rot.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_rot_verdict.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, struct, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                f"inv_file = {invocations_log!r}\n"
+                "count = 0\n"
+                "if os.path.exists(inv_file):\n"
+                "    with open(inv_file, 'r', encoding='utf-8') as f:\n"
+                "        count = len([ln for ln in f if ln.strip()])\n"
+                "with open(inv_file, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{dlf}\\n')\n"
+                "if count == 0:\n"
+                "    open(pcap, 'wb').write(b'P' * 2048)\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-88) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "        df.write(struct.pack('<HHQ', 12 + 2048, 0x1234, 3) + b'X' * 2048)\n"
+                "    time.sleep(30)\n"
+                "else:\n"
+                "    open(pcap, 'wb').write(b'P' * 64)\n"
+                "    open(dlf, 'wb').close()\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=2048,
+            capture_seconds=5.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["reason"], "REAL_SIGNAL_VERIFIED")
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_dbm_min"], -88)
+        self.assertGreaterEqual(report["ring"]["trimmed"], 1)
+
+    def test_efs_probe_stderr_only_exit_zero_fails_verdict(self):
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_efs_stderr.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_efs_stderr.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                "    sys.stdin.read()\n"
+                "    sys.stderr.write('ERROR: Could not communicate with the DIAG device through TCP\\n')\n"
+                "    sys.exit(0)\n"
+                "if '--dlf-dump' in args:\n"
+                "    dlf = args[args.index('--dlf-dump') + 1]\n"
+                "    pcap = args[args.index('--pcap-dump') + 1]\n"
+                "    open(pcap, 'wb').write(b'PCAP')\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-93) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=2.0,
+            efs_probe=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "EFS_PROBE_FAILED")
+        self.assertEqual(report["frames"]["rrc_mib_0xb0c0"], 1)
+        self.assertEqual(report["frames"]["phy_rssi_0xb112"], 1)
+        self.assertIs(report["efs_probe"]["verified"], False)
+        self.assertEqual(report["efs_probe"]["output_excerpt"], "")
+        self.assertIn("Could not communicate", report["efs_probe"]["stderr_excerpt"])
+        self.assertIn("no stdout", report["efs_probe"]["error"])
+
+    def test_efs_probe_nonzero_exit_fails_verdict_even_with_valid_signal(self):
+        mock_bridge = os.path.join(self.tmpdir, "mock_adb_bridge_efs_rc1.sh")
+        with open(mock_bridge, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'Connection to Diag established'\nsleep 30\n")
+        os.chmod(mock_bridge, 0o700)
+
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_efs_rc1.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import struct, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--info' in args:\n"
+                "    print('Chipset: MSM8953 Firmware: MPSS.TA.2.3.c1')\n"
+                "    sys.exit(0)\n"
+                "if '--efs-shell' in args:\n"
+                "    sys.stdin.read()\n"
+                "    print('partial stdout before failure')\n"
+                "    sys.stderr.write('EFS2 handshake failed\\n')\n"
+                "    sys.exit(1)\n"
+                "if '--dlf-dump' in args:\n"
+                "    dlf = args[args.index('--dlf-dump') + 1]\n"
+                "    pcap = args[args.index('--pcap-dump') + 1]\n"
+                "    open(pcap, 'wb').write(b'PCAP')\n"
+                "    phy = bytearray(32)\n"
+                "    phy[17] = (-90) & 0xFF\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(struct.pack('<HHQ', 16, 0xB0C0, 1) + b'ABCD')\n"
+                "        df.write(struct.pack('<HHQ', 12 + len(phy), 0xB112, 2) + bytes(phy))\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            bridge_src=mock_bridge,
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=2.0,
+            efs_probe=True,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "EFS_PROBE_FAILED")
+        self.assertIs(report["efs_probe"]["verified"], False)
+        self.assertEqual(report["efs_probe"]["returncode"], 1)
+        self.assertIn("EFS2 handshake failed", report["efs_probe"]["stderr_excerpt"])
+        self.assertIn("exited with code 1", report["efs_probe"]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

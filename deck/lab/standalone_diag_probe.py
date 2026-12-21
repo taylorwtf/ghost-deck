@@ -529,36 +529,61 @@ def inspect_dlf_file(dlf_path: str) -> Dict[str, object]:
     }
 
 
-def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
-    """Aggregate real-signal DLF counts across all ``.dlf`` files in ``ring_dir``."""
-    total_rrc = 0
-    total_phy = 0
-    rssi_min: Optional[int] = None
-    rssi_max: Optional[int] = None
+def _empty_frame_stats() -> Dict[str, object]:
+    return {
+        "rrc_mib_0xb0c0": 0,
+        "phy_rssi_0xb112": 0,
+        "phy_rssi_dbm_min": None,
+        "phy_rssi_dbm_max": None,
+    }
 
-    if os.path.isdir(ring_dir):
-        for name in sorted(os.listdir(ring_dir)):
-            if not name.endswith(".dlf"):
-                continue
-            path = os.path.join(ring_dir, name)
-            if os.path.islink(path) or not os.path.isfile(path):
-                continue
-            stats = inspect_dlf_file(path)
-            total_rrc += int(stats["rrc_mib_0xb0c0"])
-            total_phy += int(stats["phy_rssi_0xb112"])
-            f_min = stats["phy_rssi_dbm_min"]
-            f_max = stats["phy_rssi_dbm_max"]
-            if f_min is not None:
-                rssi_min = f_min if rssi_min is None else min(rssi_min, int(f_min))
-            if f_max is not None:
-                rssi_max = f_max if rssi_max is None else max(rssi_max, int(f_max))
 
+def _merge_frame_stats(
+    acc: Dict[str, object], stats: Dict[str, object]
+) -> Dict[str, object]:
+    total_rrc = int(acc["rrc_mib_0xb0c0"]) + int(stats["rrc_mib_0xb0c0"])
+    total_phy = int(acc["phy_rssi_0xb112"]) + int(stats["phy_rssi_0xb112"])
+    rssi_min = acc["phy_rssi_dbm_min"]
+    rssi_max = acc["phy_rssi_dbm_max"]
+    f_min = stats["phy_rssi_dbm_min"]
+    f_max = stats["phy_rssi_dbm_max"]
+    if f_min is not None:
+        rssi_min = int(f_min) if rssi_min is None else min(int(rssi_min), int(f_min))
+    if f_max is not None:
+        rssi_max = int(f_max) if rssi_max is None else max(int(rssi_max), int(f_max))
     return {
         "rrc_mib_0xb0c0": total_rrc,
         "phy_rssi_0xb112": total_phy,
         "phy_rssi_dbm_min": rssi_min,
         "phy_rssi_dbm_max": rssi_max,
     }
+
+
+def inspect_dlf_paths(dlf_paths: Iterable[str]) -> Dict[str, object]:
+    """Aggregate real-signal DLF counts across the specified ``.dlf`` file paths."""
+    totals = _empty_frame_stats()
+    seen: Set[str] = set()
+    for path in dlf_paths:
+        if not path or os.path.islink(path) or not os.path.isfile(path):
+            continue
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        totals = _merge_frame_stats(totals, inspect_dlf_file(path))
+    return totals
+
+
+def inspect_ring_dlfs(ring_dir: str) -> Dict[str, object]:
+    """Aggregate real-signal DLF counts across all ``.dlf`` files in ``ring_dir``."""
+    if not os.path.isdir(ring_dir):
+        return _empty_frame_stats()
+    paths = [
+        os.path.join(ring_dir, name)
+        for name in sorted(os.listdir(ring_dir))
+        if name.endswith(".dlf")
+    ]
+    return inspect_dlf_paths(paths)
 
 
 def validate_readonly_efs_commands(commands: Sequence[str]) -> List[str]:
@@ -746,6 +771,10 @@ class StandaloneDiagProbe:
             port=config.tcp_port,
             enabled=config.enable_iptables_guard,
         )
+        self._last_capture_dlf_paths: List[str] = []
+        self._last_capture_frames: Dict[str, object] = _empty_frame_stats()
+        self._last_capture_exit_code: Optional[int] = None
+        self._last_capture_error: Optional[str] = None
 
     def _register_child(self, proc: subprocess.Popen) -> None:
         with self._children_lock:
@@ -849,13 +878,17 @@ class StandaloneDiagProbe:
         window_idx = 0
         pcap_path = ""
         dlf_path = ""
+        self._last_capture_dlf_paths = []
+        self._last_capture_frames = _empty_frame_stats()
+        self._last_capture_exit_code = None
+        self._last_capture_error = None
 
         while not self._stop_event.is_set():
             ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
             suffix = f"_{window_idx}" if window_idx > 0 else ""
             pcap_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}{suffix}.pcap")
             dlf_path = os.path.join(self.config.ring_dir, f"lab_cap_{ts}{suffix}.dlf")
-            if os.path.exists(pcap_path) or os.path.exists(dlf_path):
+            while os.path.exists(pcap_path) or os.path.exists(dlf_path):
                 window_idx += 1
                 pcap_path = os.path.join(
                     self.config.ring_dir, f"lab_cap_{ts}_{window_idx}.pcap"
@@ -914,7 +947,24 @@ class StandaloneDiagProbe:
                     break
                 time.sleep(0.2)
 
+            early_rc = proc.poll()
+            if (
+                early_rc is not None
+                and early_rc != 0
+                and not self._stop_event.is_set()
+                and not rotated_early
+            ):
+                self._last_capture_exit_code = early_rc
+                self._last_capture_error = (
+                    f"qcsuper capture exited unexpectedly with code {early_rc}"
+                )
+
             terminate_process_group(proc)
+            self._last_capture_dlf_paths.append(dlf_path)
+            self._last_capture_frames = _merge_frame_stats(
+                self._last_capture_frames,
+                inspect_dlf_paths((dlf_path,)),
+            )
             trimmed += trim_ring(self.config.ring_dir, self.config.ring_cap_bytes)
 
             if not rotated_early or time.monotonic() >= deadline:
@@ -932,28 +982,55 @@ class StandaloneDiagProbe:
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
         self._register_child(proc)
         script = "\n".join(validated + ["quit"]) + "\n"
+        stdout_text = ""
+        stderr_text = ""
+        returncode: Optional[int] = None
+        timed_out = False
         try:
-            out_bytes, _ = proc.communicate(
+            out_bytes, err_bytes = proc.communicate(
                 input=script.encode("utf-8"),
                 timeout=self.config.efs_timeout,
             )
-            text = out_bytes.decode("utf-8", "replace")
-            ok = proc.returncode == 0 and bool(text.strip())
+            stdout_text = out_bytes.decode("utf-8", "replace")
+            stderr_text = err_bytes.decode("utf-8", "replace")
+            returncode = proc.returncode
+            ok = returncode == 0 and bool(stdout_text.strip())
         except subprocess.TimeoutExpired:
             terminate_process_group(proc)
-            text = ""
+            stderr_text = f"efs probe timed out after {self.config.efs_timeout}s"
+            timed_out = True
             ok = False
-        return {
+        result: Dict[str, object] = {
             "enabled": True,
             "verified": ok,
             "commands": validated,
-            "output_excerpt": text.strip()[:512],
+            "output_excerpt": stdout_text.strip()[:512],
+            "stderr_excerpt": stderr_text.strip()[:512],
+            "returncode": returncode,
         }
+        if not ok:
+            if timed_out:
+                result["error"] = stderr_text
+            elif returncode not in (None, 0):
+                detail = stderr_text.strip() or stdout_text.strip()
+                if detail:
+                    result["error"] = (
+                        f"efs probe exited with code {returncode}: {detail[:256]}"
+                    )
+                else:
+                    result["error"] = f"efs probe exited with code {returncode}"
+            elif stderr_text.strip():
+                result["error"] = (
+                    f"efs probe produced no stdout (stderr: {stderr_text.strip()[:256]})"
+                )
+            else:
+                result["error"] = "efs probe produced no stdout"
+        return result
 
     def run(self) -> Tuple[int, Dict[str, object]]:
         """Execute the gated standalone DIAG probe and return ``(exit_code, report)``."""
@@ -1052,7 +1129,7 @@ class StandaloneDiagProbe:
 
             # 8. Capture DLF + PCAP into size-capped lab ring.
             _, _, trimmed = self._run_capture_window()
-            frames = inspect_ring_dlfs(self.config.ring_dir)
+            frames = dict(self._last_capture_frames)
 
             # 9. Optional read-only EFS2 probe.
             efs_result: Dict[str, object] = {
@@ -1068,20 +1145,36 @@ class StandaloneDiagProbe:
                 status = "STOPPED"
                 reason = "TERMINATED"
                 exit_code = 0
+            elif self._last_capture_error is not None:
+                status = "FAIL"
+                reason = "CAPTURE_FAILED"
+                exit_code = 1
             else:
                 real_signal_ok = (
                     bool(dms_info["verified"])
                     and int(frames["rrc_mib_0xb0c0"]) > 0
                     and int(frames["phy_rssi_0xb112"]) > 0
                 )
-                status = "PASS" if real_signal_ok else "FAIL"
-                reason = "REAL_SIGNAL_VERIFIED" if real_signal_ok else "MISSING_REAL_SIGNAL"
-                exit_code = 0 if real_signal_ok else 1
+                if not real_signal_ok:
+                    status = "FAIL"
+                    reason = "MISSING_REAL_SIGNAL"
+                    exit_code = 1
+                elif self.config.efs_probe and not bool(efs_result["verified"]):
+                    status = "FAIL"
+                    reason = "EFS_PROBE_FAILED"
+                    exit_code = 1
+                else:
+                    status = "PASS"
+                    reason = "REAL_SIGNAL_VERIFIED"
+                    exit_code = 0
 
             report = _base_report(status, reason, self.config)
             report["dms_info"] = dms_info
             report["frames"] = frames
             report["efs_probe"] = efs_result
+            if self._last_capture_error is not None:
+                report["capture_error"] = self._last_capture_error
+                report["capture_exit_code"] = self._last_capture_exit_code
             report["exposure_guard"]["iptables_guard_active"] = guard_active
             ring_files = (
                 [

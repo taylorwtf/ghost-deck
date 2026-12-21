@@ -292,6 +292,27 @@ class TestLteWatchUnixSocket(unittest.TestCase):
                 p.close()
             tcp_srv.close()
 
+    def test_tcp_connector_exits_nonzero_on_socket_errors(self):
+        TcpConnector = _load_tcp_connector()
+
+        with self.assertRaises(SystemExit) as ctx_empty:
+            TcpConnector("unix:")
+        self.assertEqual(ctx_empty.exception.code, 1)
+
+        missing_sock = os.path.join(self.tmpdir, "does_not_exist.sock")
+        with self.assertRaises(SystemExit) as ctx_unix:
+            TcpConnector("unix:" + missing_sock)
+        self.assertEqual(ctx_unix.exception.code, 1)
+
+        probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_sock.bind(("127.0.0.1", 0))
+        unused_port = probe_sock.getsockname()[1]
+        probe_sock.close()
+
+        with self.assertRaises(SystemExit) as ctx_tcp:
+            TcpConnector(f"127.0.0.1:{unused_port}")
+        self.assertEqual(ctx_tcp.exception.code, 1)
+
     def test_capture_window_reaps_subprocess_on_rotation_timeout(self):
         t0 = time.time()
         rotated = lte_watch._run_capture_window(
