@@ -198,7 +198,8 @@ const ICON = {
   gear: ico('<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M21 12h-2.4M5.4 12H3M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7M18.4 18.4l-1.7-1.7M7.3 7.3 5.6 5.6"/>'),
   moon: ico('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5z"/>'),
   film: ico('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14M16 5v14M3 12h18"/>'),
-  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>')
+  undo: ico('<path d="M9 14 4 9l5-5"/><path d="M4 9h9a6 6 0 1 1 0 12H8"/>'),
+  menu: ico('<path d="M4 7h16M4 12h16M4 17h16"/>')
 };
 const STYLE = `
 .amap{position:absolute;inset:0;display:flex;flex-direction:column;background:${P.bg};color:${P.txt};
@@ -228,8 +229,8 @@ const STYLE = `
 .amap .chips .warn{color:${P.lamp}}
 .amap .spacer{flex:1 1 auto;min-width:8px}
 .amap button{font:inherit;letter-spacing:.1em;text-transform:uppercase;font-size:11.5px;color:${P.txt};
- background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;height:44px;
- display:inline-flex;align-items:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+ background:transparent;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:0 14px;min-width:44px;min-height:44px;height:44px;
+ display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
 .amap button>*+*{margin-left:7px}
 .amap button:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8);background:${P.panel2}}
 .amap button:active{background:#16202d}
@@ -240,6 +241,7 @@ const STYLE = `
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
 .amap button.on{border-color:${P.ui};color:${P.ui}}
+.amap button.hdr-menu{display:none}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
@@ -327,7 +329,7 @@ const STYLE = `
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
-.amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
+.amap .item input{flex:1;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
@@ -379,7 +381,7 @@ const STYLE = `
 .amap dialog b{letter-spacing:.16em;text-transform:uppercase;font-size:12px}
 .amap dialog label{display:block;color:${P.faint};font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin:14px 0 5px}
 .amap dialog input,.amap dialog select,.amap dialog textarea{width:100%;background:${P.bg};color:${P.txt};
- border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:38px;touch-action:auto}
+ border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;padding:9px;font:inherit;min-height:44px;touch-action:auto}
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
@@ -405,6 +407,17 @@ const STYLE = `
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
 }
+@media (max-width:600px){
+ .amap header{padding:4px 10px}
+ .amap header>*{margin:2px 6px 2px 0}
+ .amap .brand{margin-right:auto}
+ .amap button.hdr-menu{display:inline-flex}
+ .amap header:not(.drawer-open) #bHermes,
+ .amap header:not(.drawer-open) #sceneBtns button,
+ .amap header:not(.drawer-open) #bAllOff,
+ .amap header:not(.drawer-open) #bEdit{display:none}
+ .amap .chips{order:10;margin:2px 0 0 0}
+}
 `;
 const SKELETON = `
 <header>
@@ -418,6 +431,7 @@ const SKELETON = `
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
+  <button id="bMenu" class="icon hdr-menu" title="Toggle map controls" aria-expanded="false">${ICON.menu}</button>
   <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
@@ -616,6 +630,7 @@ class MapCore {
     this.undoStack = [];
     this.VB = { x: -25, y: -25, w: 1400, h: 850 };
     this.BASE = { x: -25, y: -25, w: 1400, h: 850 };
+    this._userMovedVB = false;
     this.build();
     this.paint();
   }
@@ -650,11 +665,19 @@ class MapCore {
       this.el("#bEdit").classList.add("hide");
       this.el("#bAllOff").classList.add("hide");
     }
-    this.applyVB();
+    this.homeVB();
     this.bindHeader();
     this.bindPointer();
     this.bindDialogs();
     this.bindTray();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (!this._userMovedVB) this.homeVB();
+      });
+    }
+    window.addEventListener("resize", () => {
+      if (!this._userMovedVB) this.homeVB();
+    });
     this.clock();
     setInterval(() => this.clock(), 1e4);
     this.lastAct = Date.now();
@@ -1507,7 +1530,7 @@ class MapCore {
         defs.appendChild(grad);
         const halos = makeHalos(kind, gid);
         const g = this.el0("g", { class: "lamp", "data-light": l.e });
-        const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
+        const hit = this.el0("circle", { cx: l.x, cy: l.y, r: this.lampHitRadius(), fill: "transparent", stroke: "none" });
         const ring = this.el0("circle", { cx: l.x, cy: l.y, r: 13, class: "ring" });
         const arc = this.el0("circle", { cx: l.x, cy: l.y, r: 19, class: "arc", display: "none" });
         const core = this.el0("circle", { cx: l.x, cy: l.y, r: 3.5, class: "core" });
@@ -1878,6 +1901,7 @@ class MapCore {
         const pct = Math.max(0, Math.min(100, Math.round(a.b0 - dy * 0.28 * this.pxToUnit())));
         this.setRing(a.e, pct);
       } else if (a.mode === "pan") {
+        this._userMovedVB = true;
         const sc = this.pxToUnit();
         this.VB.x = a.vx - dx * sc;
         this.VB.y = a.vy - dy * sc;
@@ -1931,6 +1955,7 @@ class MapCore {
     svg.addEventListener("pointercancel", finish);
     svg.addEventListener("wheel", (ev) => {
       ev.preventDefault();
+      this._userMovedVB = true;
       const w = this.toWorld(ev), k = ev.deltaY > 0 ? 1.12 : 0.89;
       this.VB.w = Math.max(320, Math.min(3200, this.VB.w * k));
       this.VB.h = this.VB.w * this.BASE.h / this.BASE.w;
@@ -1946,11 +1971,45 @@ class MapCore {
     } catch (e) {
     }
   }
+  lampHitRadius() {
+    const stage = this.el("#stage") || this.svg;
+    const sw = stage ? stage.clientWidth : 0;
+    const sh = stage ? stage.clientHeight : 0;
+    if (!sw || !sh || !this.VB || !this.VB.w || !this.VB.h) return 30;
+    const scale = Math.max(0.1, Math.min(sw / this.VB.w, sh / this.VB.h));
+    return Math.max(30, Math.min(44, Math.ceil(13 / scale)));
+  }
+  syncLampHitRadii() {
+    if (!this._lampEls) return;
+    const r = this.lampHitRadius();
+    for (const id in this._lampEls) {
+      if (Object.prototype.hasOwnProperty.call(this._lampEls, id) && this._lampEls[id].hit) {
+        this._lampEls[id].hit.setAttribute("r", r);
+      }
+    }
+  }
+  computeHomeVB() {
+    const base = this.BASE;
+    const stage = this.el("#stage") || this.svg;
+    const sw = stage ? stage.clientWidth : 0;
+    const sh = stage ? stage.clientHeight : 0;
+    if (!sw || !sh) return Object.assign({}, base);
+    const minScale = 0.44;
+    const baseScale = Math.min(sw / base.w, sh / base.h);
+    if (baseScale >= minScale) return Object.assign({}, base);
+    const w = sw / minScale;
+    const h = sh / minScale;
+    const cx = base.x + base.w / 2;
+    const cy = base.y + base.h / 2;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  }
   applyVB() {
     this.svg.setAttribute("viewBox", `${this.VB.x} ${this.VB.y} ${this.VB.w} ${this.VB.h}`);
+    this.syncLampHitRadii();
   }
   homeVB() {
-    this.VB = Object.assign({}, this.BASE);
+    this._userMovedVB = false;
+    this.VB = this.computeHomeVB();
     this.applyVB();
   }
   /* One handle per corner coordinate. Dragging it moves every room that owns that corner,
@@ -2081,7 +2140,7 @@ class MapCore {
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
+      <div class="bar sat" id="barS" style="height:44px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
@@ -2223,6 +2282,17 @@ class MapCore {
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
+    const bMenu = this.el("#bMenu");
+    if (bMenu) {
+      bMenu.onclick = () => {
+        const hdr = this.el("header");
+        if (!hdr) return;
+        const open = hdr.classList.toggle("drawer-open");
+        bMenu.classList.toggle("on", open);
+        bMenu.setAttribute("aria-expanded", open ? "true" : "false");
+        if (!this._userMovedVB) this.homeVB();
+      };
+    }
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();
