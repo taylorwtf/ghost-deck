@@ -20,7 +20,7 @@ import json
 import math
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
@@ -32,6 +32,11 @@ from deck.lab.sensor_probe import (
     STATUS_LIVE,
 )
 from deck.lab.sensor_probe.io_utils import is_lock_held
+from deck.lab.terminal_layout import (
+    render_banner,
+    render_kv_section,
+    resolve_terminal_width,
+)
 
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
@@ -330,6 +335,113 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_gravity_check(grav: Mapping[str, Any]) -> str:
+    status = "PASS" if grav.get("passed") else "FAIL"
+    parts: List[str] = []
+    if grav.get("reason"):
+        parts.append(str(grav["reason"]))
+    samples = grav.get("sample_count")
+    if samples is not None:
+        in_bounds = grav.get("in_bounds_count")
+        if in_bounds is not None:
+            parts.append(f"in_bounds={in_bounds}/{samples}")
+        else:
+            parts.append(f"samples={samples}")
+    mean_g = grav.get("mean_gravity_mps2")
+    if mean_g is not None:
+        parts.append(f"mean={mean_g} m/s^2")
+    max_s = grav.get("max_consecutive_s")
+    req_s = grav.get("required_consecutive_s")
+    if max_s is not None:
+        if req_s is not None:
+            parts.append(f"span={max_s}s/{req_s}s")
+        else:
+            parts.append(f"span={max_s}s")
+    return f"{status} ({', '.join(parts)})" if parts else status
+
+
+def _format_heading_check(heading: Mapping[str, Any]) -> str:
+    status = "PASS" if heading.get("passed") else "FAIL"
+    parts: List[str] = []
+    if heading.get("reason"):
+        parts.append(str(heading["reason"]))
+    samples = heading.get("sample_count")
+    if samples is not None:
+        parts.append(f"samples={samples}")
+    if heading.get("net_sweep_deg") is not None:
+        parts.append(f"sweep={heading['net_sweep_deg']} deg")
+    if heading.get("max_step_deg") is not None:
+        parts.append(f"max_step={heading['max_step_deg']} deg")
+    cardinals = heading.get("cardinal_min_error_deg")
+    if isinstance(cardinals, Mapping) and cardinals:
+        card_str = " ".join(f"{k}:{v}" for k, v in cardinals.items())
+        parts.append(f"cardinals={card_str}")
+    return f"{status} ({', '.join(parts)})" if parts else status
+
+
+def _format_barometer_check(baro: Mapping[str, Any]) -> str:
+    status = "PASS" if baro.get("passed") else "FAIL"
+    parts: List[str] = []
+    if baro.get("mode"):
+        parts.append(f"mode={baro['mode']}")
+    if baro.get("reason"):
+        parts.append(str(baro["reason"]))
+    if baro.get("sample_count") is not None:
+        parts.append(f"samples={baro['sample_count']}")
+    if baro.get("delta_hpa") is not None:
+        req = baro.get("required_delta_hpa")
+        if req is not None:
+            parts.append(f"delta={baro['delta_hpa']}/{req} hPa")
+        else:
+            parts.append(f"delta={baro['delta_hpa']} hPa")
+    statuses = baro.get("statuses")
+    if isinstance(statuses, list) and statuses:
+        parts.append(f"statuses={','.join(str(s) for s in statuses)}")
+    return f"{status} ({', '.join(parts)})" if parts else status
+
+
+def _format_shutdown_check(shutdown: Mapping[str, Any]) -> str:
+    status = "PASS" if shutdown.get("passed") else "FAIL"
+    if shutdown.get("skipped"):
+        return f"{status} (skipped)"
+    parts: List[str] = []
+    if "lock_released" in shutdown:
+        parts.append(f"lock_released={shutdown['lock_released']}")
+    if "enable_nodes_disabled" in shutdown:
+        parts.append(f"nodes_disabled={shutdown['enable_nodes_disabled']}")
+    checks = shutdown.get("enable_checks")
+    if isinstance(checks, list) and checks:
+        disabled_n = sum(1 for item in checks if isinstance(item, Mapping) and item.get("disabled"))
+        parts.append(f"nodes={disabled_n}/{len(checks)}")
+    return f"{status} ({', '.join(parts)})" if parts else status
+
+
+def format_verification_report(
+    report: Mapping[str, Any],
+    width: Optional[int] = None,
+) -> str:
+    """Format a 9-DOF & barometer verification report without raw dict dumps."""
+    w = resolve_terminal_width(width)
+    status = "PASS" if report.get("passed") else "FAIL"
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            f"Lab 9-DOF & Barometer Verification: {status}",
+            width=w,
+            compact_title=f"9-DOF & Baro Verify: {status}",
+        )
+    )
+    kv_items = [
+        ("Ticks analyzed", report.get("tick_count", 0)),
+        ("Gravity check", _format_gravity_check(report.get("gravity") or {})),
+        ("Heading sweep", _format_heading_check(report.get("heading_sweep") or {})),
+        ("Barometer", _format_barometer_check(report.get("barometer") or {})),
+        ("Shutdown clean", _format_shutdown_check(report.get("shutdown_cleanup") or {})),
+    ]
+    lines.extend(render_kv_section(kv_items, width=w, label_width=14))
+    return "\n".join(lines)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     report = verify_run(
@@ -343,13 +455,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        status = "PASS" if report["passed"] else "FAIL"
-        print(f"=== Lab 9-DOF & Barometer Verification: {status} ===")
-        print(f"Ticks analyzed : {report['tick_count']}")
-        print(f"Gravity check  : {'PASS' if report['gravity']['passed'] else 'FAIL'} ({report['gravity']})")
-        print(f"Heading sweep  : {'PASS' if report['heading_sweep']['passed'] else 'FAIL'} ({report['heading_sweep']})")
-        print(f"Barometer      : {'PASS' if report['barometer']['passed'] else 'FAIL'} ({report['barometer']})")
-        print(f"Shutdown clean : {'PASS' if report['shutdown_cleanup']['passed'] else 'FAIL'} ({report['shutdown_cleanup']})")
+        print(format_verification_report(report))
     return 0 if report["passed"] else 1
 
 

@@ -20,15 +20,29 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 try:
     from deck.lab.runtime import load_json_opt
+    from deck.lab.terminal_layout import (
+        TableColumn,
+        render_banner,
+        render_kv_section,
+        render_table,
+        resolve_terminal_width,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
     from runtime import load_json_opt  # type: ignore
+    from terminal_layout import (  # type: ignore
+        TableColumn,
+        render_banner,
+        render_kv_section,
+        render_table,
+        resolve_terminal_width,
+    )
 
 DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
@@ -173,6 +187,54 @@ def assemble_gate_report(
     }
 
 
+def format_gate_report(
+    result: Mapping[str, Any],
+    banner: str,
+    width: Optional[int] = None,
+) -> str:
+    """Format a graduation gate report for terminal output within resolved width."""
+    w = resolve_terminal_width(width)
+    lines: List[str] = []
+    lines.extend(render_banner(banner, width=w))
+
+    meta_items: List[tuple[str, Any]] = [
+        ("Graduation Ready", result.get("graduation_ready", False)),
+    ]
+    if result.get("out_dir"):
+        meta_items.append(("Out Dir", result["out_dir"]))
+    lines.extend(render_kv_section(meta_items, width=w, label_width=16))
+
+    gates = result.get("gates") or []
+    columns = [
+        TableColumn("gate", "GATE", min_width=4, max_width=6, weight=1, wrap=False),
+        TableColumn("name", "NAME", min_width=10, max_width=24, weight=2, wrap=True),
+        TableColumn("status", "STATUS", min_width=7, max_width=8, weight=1, wrap=False),
+        TableColumn("reason", "REASON", min_width=16, max_width=None, weight=5, wrap=True),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for g in gates:
+        rows.append(
+            {
+                "gate": f"Gate {g.get('gate', '?')}",
+                "name": str(g.get("name", "")),
+                "status": str(g.get("status", "")),
+                "reason": str(g.get("reason", "")),
+            }
+        )
+
+    lines.append("")
+    lines.extend(
+        render_table(
+            columns,
+            rows,
+            width=w,
+            card_title_key="gate",
+            empty_message="No gates evaluated.",
+        )
+    )
+    return "\n".join(lines)
+
+
 def run_gates_cli(
     *,
     description: str,
@@ -199,9 +261,7 @@ def run_gates_cli(
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
-        print(f"[{banner}] graduation_ready={result['graduation_ready']}")
-        for g in result["gates"]:
-            print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
+        print(format_gate_report(result, banner))
     return 0 if result["graduation_ready"] else 1
 
 
@@ -210,5 +270,6 @@ __all__ = [
     "DEFAULT_RSS_BUDGET_MB",
     "assemble_gate_report",
     "evaluate_soak_gate",
+    "format_gate_report",
     "run_gates_cli",
 ]

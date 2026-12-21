@@ -22,7 +22,7 @@ import os
 import statistics
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -43,6 +43,12 @@ from deck.lab.optical_probe import (
     TARGET_ALERT_RULES,
 )
 from deck.lab.runtime import is_lock_held
+from deck.lab.terminal_layout import (
+    TableColumn,
+    render_banner,
+    render_table,
+    resolve_terminal_width,
+)
 
 DEFAULT_MIN_LUMA_DELTA = 25.0
 DEFAULT_MIN_MOTION_DELTA = 5.0
@@ -354,6 +360,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def format_verification_report(
+    report: Mapping[str, Any],
+    width: Optional[int] = None,
+) -> str:
+    """Format an optical probe verification report across wide, compact, and narrow tiers."""
+    w = resolve_terminal_width(width)
+    status = str(report.get("status") or ("PASS" if report.get("passed") else "FAIL"))
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            f"Optical Probe Real-Signal Verification: {status}",
+            width=w,
+            compact_title=f"Optical Verify: {status}",
+        )
+    )
+
+    checks = report.get("checks") or {}
+    columns = [
+        TableColumn("check", "CHECK", min_width=12, max_width=24, weight=2, wrap=True),
+        TableColumn("status", "STATUS", min_width=6, max_width=6, weight=1, wrap=False),
+        TableColumn("reason", "REASON", min_width=16, max_width=None, weight=5, wrap=True),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for name, detail in checks.items():
+        rows.append(
+            {
+                "check": str(name),
+                "status": "PASS" if detail.get("passed") else "FAIL",
+                "reason": str(detail.get("reason", "")),
+            }
+        )
+
+    lines.append("")
+    lines.extend(
+        render_table(
+            columns,
+            rows,
+            width=w,
+            card_title_key="check",
+            empty_message="No checks evaluated.",
+        )
+    )
+    return "\n".join(lines)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
     report = run_verification(
@@ -369,10 +420,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(f"=== Optical Probe Real-Signal Verification: {report['status']} ===")
-        for name, detail in report["checks"].items():
-            mark = "PASS" if detail["passed"] else "FAIL"
-            print(f"  [{mark}] {name}: {detail['reason']}")
+        print(format_verification_report(report))
     return 0 if report["passed"] else 1
 
 

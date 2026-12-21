@@ -22,7 +22,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -46,6 +46,13 @@ from deck.lab.gnss_probe.io_utils import is_lock_held
 from deck.lab.runtime import (
     load_json_opt,
     load_jsonl as _runtime_load_jsonl,
+)
+from deck.lab.terminal_layout import (
+    TableColumn,
+    render_banner,
+    render_kv_section,
+    render_table,
+    resolve_terminal_width,
 )
 
 MIN_CONSECUTIVE_3D_FIXES = 10
@@ -315,6 +322,53 @@ def verify_run(
     }
 
 
+def format_verification_report(
+    report: Mapping[str, Any],
+    width: Optional[int] = None,
+) -> str:
+    """Format a GNSS verification report across wide, compact, and narrow tiers."""
+    w = resolve_terminal_width(width)
+    status = "PASS" if report.get("passed") else "FAIL"
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            f"GNSS Lab Verification: {status}",
+            width=w,
+            compact_title=f"GNSS Verify: {status}",
+        )
+    )
+    if report.get("out_dir"):
+        lines.extend(render_kv_section([("Out Dir", report["out_dir"])], width=w, label_width=8))
+
+    checks = report.get("checks") or {}
+    columns = [
+        TableColumn("check", "CHECK", min_width=12, max_width=24, weight=2, wrap=True),
+        TableColumn("status", "STATUS", min_width=6, max_width=6, weight=1, wrap=False),
+        TableColumn("reason", "REASON", min_width=16, max_width=None, weight=5, wrap=True),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for name, chk in checks.items():
+        rows.append(
+            {
+                "check": str(name),
+                "status": "PASS" if chk.get("passed") else "FAIL",
+                "reason": str(chk.get("reason", "")),
+            }
+        )
+
+    lines.append("")
+    lines.extend(
+        render_table(
+            columns,
+            rows,
+            width=w,
+            card_title_key="check",
+            empty_message="No checks evaluated.",
+        )
+    )
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Offline verification for deck/lab/gnss_probe/ recorded runs."
@@ -337,9 +391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
-        print(f"[GNSS-LAB VERIFY] passed={result['passed']}")
-        for name, chk in result["checks"].items():
-            print(f"  {name}: {'PASS' if chk['passed'] else 'FAIL'} — {chk['reason']}")
+        print(format_verification_report(result))
     return 0 if result["passed"] else 1
 
 

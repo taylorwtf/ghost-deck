@@ -47,6 +47,13 @@ try:
         utc_iso,
         write_json_atomic,
     )
+    from deck.lab.terminal_layout import (
+        TIER_NARROW,
+        render_banner,
+        render_kv_section,
+        resolve_terminal_width,
+        select_layout_tier,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
@@ -62,6 +69,13 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         load_json_opt,
         utc_iso,
         write_json_atomic,
+    )
+    from terminal_layout import (  # type: ignore
+        TIER_NARROW,
+        render_banner,
+        render_kv_section,
+        resolve_terminal_width,
+        select_layout_tier,
     )
 
 # Isolated lab output paths (all under /data/local/lab/rf_room_map/)
@@ -1648,18 +1662,75 @@ def build_summary(
     return out
 
 
-def format_summary(summary: Mapping[str, Any]) -> str:
+def format_summary(
+    summary: Mapping[str, Any],
+    width: Optional[int] = None,
+) -> str:
     """Format a read-only room-map summary for terminal output."""
-    return "\n".join(
-        [
-            "=== RF Room Map Summary (read-only) ===",
-            f"Status      : {summary.get('status')} (reason={summary.get('reason')})",
-            f"Zone        : {summary.get('occupancy_zone')} | Confidence: {summary.get('confidence')}",
-            f"Sectors     : {summary.get('active_sectors') or []}",
-            f"Calibrated  : {summary.get('calibrated')} (baseline_bssids={summary.get('baseline_bssid_count', 0)}, live_bssids={summary.get('bssid_count', 0)})",
-            f"Position 2D : {summary.get('position_2d')} | 3D: {summary.get('position_3d')}",
-        ]
+    w = resolve_terminal_width(width)
+    tier = select_layout_tier(w)
+
+    def _fmt(val: Any) -> str:
+        return "--" if val is None else str(val)
+
+    def _fmt_sectors(sectors: Any) -> str:
+        if isinstance(sectors, (list, tuple)) and sectors:
+            return ", ".join(str(s) for s in sectors)
+        return "none"
+
+    def _fmt_pos_2d(pos: Any) -> str:
+        if isinstance(pos, Mapping) and ("x" in pos or "y" in pos):
+            return f"x={_fmt(pos.get('x'))}, y={_fmt(pos.get('y'))}"
+        return "--"
+
+    def _fmt_pos_3d(pos: Any) -> str:
+        if isinstance(pos, Mapping) and any(k in pos for k in ("x", "y", "z_layer")):
+            return (
+                f"x={_fmt(pos.get('x'))}, y={_fmt(pos.get('y'))}, "
+                f"z={_fmt(pos.get('z_layer'))}"
+            )
+        return "--"
+
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            "RF Room Map Summary (read-only)",
+            width=w,
+            compact_title="RF Room Map Summary",
+        )
     )
+
+    sectors_str = _fmt_sectors(summary.get("active_sectors"))
+    pos_2d_str = _fmt_pos_2d(summary.get("position_2d"))
+    pos_3d_str = _fmt_pos_3d(summary.get("position_3d"))
+    base_n = summary.get("baseline_bssid_count", 0)
+    live_n = summary.get("bssid_count", 0)
+
+    if tier == TIER_NARROW:
+        narrow_items = [
+            ("Status", _fmt(summary.get("status"))),
+            ("Reason", _fmt(summary.get("reason"))),
+            ("Zone", _fmt(summary.get("occupancy_zone"))),
+            ("Confidence", _fmt(summary.get("confidence"))),
+            ("Sectors", sectors_str),
+            ("Calibrated", _fmt(summary.get("calibrated"))),
+            ("BSSIDs", f"baseline={base_n} live={live_n}"),
+            ("Position 2D", pos_2d_str),
+            ("Position 3D", pos_3d_str),
+        ]
+        lines.extend(render_kv_section(narrow_items, width=w))
+    else:
+        kv_items = [
+            ("Status", f"{_fmt(summary.get('status'))} (reason={_fmt(summary.get('reason'))})"),
+            ("Zone", f"{_fmt(summary.get('occupancy_zone'))} | Confidence: {_fmt(summary.get('confidence'))}"),
+            ("Sectors", sectors_str),
+            ("Calibrated", f"{_fmt(summary.get('calibrated'))} (baseline_bssids={base_n}, live_bssids={live_n})"),
+            ("Position 2D", pos_2d_str),
+            ("Position 3D", pos_3d_str),
+        ]
+        lines.extend(render_kv_section(kv_items, width=w, label_width=11))
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

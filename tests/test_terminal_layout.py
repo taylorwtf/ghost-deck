@@ -16,19 +16,25 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from deck.lab import gates as lab_gates  # noqa: E402
+from deck.lab import rf_room_map  # noqa: E402
 from deck.lab import terminal_layout as tl  # noqa: E402
 from deck.lab import wifi_motion_lab as wml  # noqa: E402
+from deck.lab.gnss_probe import verify as gnss_verify  # noqa: E402
 from deck.lab.optical_probe import (  # noqa: E402
     OWNERSHIP_ANDROID_DAEMON_LOCKED,
     REASON_DAEMON_LOCKED,
     STATUS_STANDBY,
     UNVERIFIED_ON_DEVICE_ASSUMPTIONS,
     probe as optical_probe,
+    verify as optical_verify,
 )
+from deck.lab.rtl_sdr import probe as rtl_probe  # noqa: E402
 from deck.lab.sensor_probe import (  # noqa: E402
     STATUS_READY,
     STATUS_STANDBY_NO_HARDWARE,
     probe as sensor_probe,
+    verify as sensor_verify,
 )
 
 
@@ -176,6 +182,187 @@ def _sample_optical_report() -> dict:
         ],
         "camera_daemons": [{"name": "mm-qcamera-daemon", "pid": 512}],
         "unverified_on_device_assumptions": list(UNVERIFIED_ON_DEVICE_ASSUMPTIONS),
+    }
+
+
+def _sample_gate_report() -> dict:
+    return {
+        "out_dir": "/data/local/lab/rfmap/out",
+        "graduation_ready": False,
+        "gates": [
+            {
+                "gate": 1,
+                "name": "stationary_calibration",
+                "status": "PASS",
+                "reason": "baseline calibrated with 8 BSSIDs across 2.4 GHz and 5 GHz bands",
+            },
+            {
+                "gate": 2,
+                "name": "soak_20min_budget",
+                "status": "PENDING",
+                "reason": "no soak report found at /data/local/lab/rfmap/out/latest_soak.json",
+            },
+            {
+                "gate": 3,
+                "name": "offline_verification",
+                "status": "FAIL",
+                "reason": "peak total RSS 362.4 MB >= 350.0 MB budget; 1 OOM event(s) detected",
+            },
+            {
+                "gate": 4,
+                "name": "production_promotion",
+                "status": "BLOCKED",
+                "reason": "blocked until Gates 1, 2, and 3 all PASS",
+            },
+        ],
+    }
+
+
+def _sample_sensor_verify_report() -> dict:
+    return {
+        "passed": True,
+        "tick_count": 320,
+        "gravity": {
+            "passed": True,
+            "reason": "ok",
+            "sample_count": 320,
+            "in_bounds_count": 318,
+            "out_of_bounds_count": 2,
+            "mean_gravity_mps2": 9.8072,
+            "max_consecutive_s": 31.8,
+            "required_consecutive_s": 30.0,
+        },
+        "heading_sweep": {
+            "passed": True,
+            "reason": "ok",
+            "sample_count": 180,
+            "cardinal_min_error_deg": {"0": 1.2, "90": 2.4, "180": 0.9, "270": 3.1},
+            "net_sweep_deg": 358.4,
+            "max_step_deg": 12.5,
+        },
+        "barometer": {
+            "passed": True,
+            "mode": "LIVE",
+            "reason": "ok",
+            "statuses": ["LIVE"],
+            "sample_count": 120,
+            "min_hpa": 1012.31,
+            "max_hpa": 1012.48,
+            "delta_hpa": 0.17,
+            "required_delta_hpa": 0.05,
+        },
+        "shutdown_cleanup": {
+            "passed": True,
+            "lock_released": True,
+            "enable_nodes_disabled": True,
+            "enable_checks": [
+                {
+                    "enable_path": "/sys/class/sensors/bmi160-accel/enable",
+                    "current_value": "0",
+                    "disabled": True,
+                }
+            ],
+        },
+    }
+
+
+def _sample_rf_room_map_summary() -> dict:
+    return {
+        "status": "LIVE",
+        "reason": "MULTI_BSSID_PERTURBATION",
+        "occupancy_zone": "MULTI_SECTOR_TRANSIT",
+        "confidence": 0.78,
+        "active_sectors": ["N", "NE", "E"],
+        "bssid_count": 6,
+        "calibrated": True,
+        "baseline_bssid_count": 8,
+        "position_2d": {"x": 0.4215, "y": -0.1832},
+        "position_3d": {
+            "x": 0.4215,
+            "y": -0.1832,
+            "z_layer": "MID_TORSO_LINE_OF_SIGHT",
+        },
+    }
+
+
+def _sample_rtl_probe_report() -> dict:
+    return {
+        "schema_version": 1,
+        "ts": "2026-12-21T12:00:00Z",
+        "overall_status": "PASS",
+        "overall_reason": "sustained rtl_test passed within RSS and USB stability budgets",
+        "power_mode": "powered-y-cable",
+        "checks": {
+            "otg_vbus": {"status": "PASS", "usb_reset_detected": False},
+            "dev_bus_usb_permissions": {
+                "status": "PASS",
+                "reason": "rw access verified on /dev/bus/usb/001/002",
+            },
+            "sysfs_usb_visibility": {"status": "PASS"},
+            "libusb_enumeration": {"status": "PASS"},
+            "rtl_test": {
+                "status": "PASS",
+                "elapsed_sec": 60.0,
+                "metrics": {
+                    "tuner": "Rafael Micro R820T",
+                    "ppm_offset": -1.5,
+                    "total_lost_bytes": 0,
+                },
+            },
+            "rss_budget": {
+                "status": "PASS",
+                "peak_total_rss_mb": 148.2,
+                "budget_mb": 350.0,
+            },
+        },
+        "rtl_devices": [{"vid_pid": "0bda:2838"}],
+        "report_file": "/data/local/lab/rtl_sdr/out/probe_20261221T120000Z.json",
+    }
+
+
+def _sample_gnss_verify_report() -> dict:
+    return {
+        "out_dir": "/data/local/lab/gnss_probe/out",
+        "passed": False,
+        "checks": {
+            "consecutive_3d_fixes": {
+                "passed": True,
+                "reason": "verified 14 consecutive valid 3D fixes (required >= 10)",
+            },
+            "unplug_replug_recovery": {
+                "passed": False,
+                "reason": "unplug-replug recovery incomplete (stage=1/3)",
+            },
+            "zero_mock_status": {
+                "passed": True,
+                "reason": "zero-mock status valid (state=LIVE_USB_NMEA)",
+            },
+            "modem_audit": {
+                "passed": True,
+                "reason": "read-only modem audit verified (diag_state=DIAG_BUSY_SKIPPED)",
+            },
+            "geojson_projection": {
+                "passed": True,
+                "reason": "projected 14 valid GeoJSON Point feature(s) via gnss table schema",
+            },
+            "lockfile_released": {
+                "passed": True,
+                "reason": "lockfile cleanly released",
+            },
+        },
+    }
+
+
+def _sample_optical_verify_report() -> dict:
+    return {
+        "status": "FAIL",
+        "passed": False,
+        "checks": {
+            "luminance_delta": {"passed": True, "reason": "ok"},
+            "motion_energy_spike": {"passed": False, "reason": "motion_spike_below_threshold"},
+            "alert_correlation": {"passed": False, "reason": "no_aligned_rf_optical_witness"},
+            "storage_and_lock": {"passed": True, "reason": "ok"},
+        },
     }
 
 
@@ -327,6 +514,122 @@ class TestProbeFormatterWidthCompliance(unittest.TestCase):
         narrow = optical_probe.format_report_table(report, width=40)
         self.assertIn("Stage A Optical Probe", narrow)
 
+    def test_gate_report_all_tiers(self) -> None:
+        report = _sample_gate_report()
+        for banner in (
+            "RFMAP-LAB GATES",
+            "VAULT-SENTINEL GATES",
+            "GNSS-LAB GATES",
+            "RTL-LAB GATES",
+        ):
+            for w in (40, 60, 79, 80, 120):
+                rendered = lab_gates.format_gate_report(report, banner, width=w)
+                self._assert_all_lines_fit(rendered, w, f"gates:{banner}")
+                self.assertEqual(
+                    rendered,
+                    lab_gates.format_gate_report(report, banner, width=w),
+                )
+                self.assertIn("BLOCKED", rendered)
+                self.assertIn("PASS", rendered)
+
+        narrow = lab_gates.format_gate_report(report, "RFMAP-LAB GATES", width=40)
+        self.assertIn("[Gate 1]", narrow)
+        self.assertNotIn("GATE ", narrow)
+
+        wide = lab_gates.format_gate_report(report, "RFMAP-LAB GATES", width=80)
+        self.assertIn("GATE", wide)
+        self.assertIn("STATUS", wide)
+        self.assertIn("REASON", wide)
+
+    def test_sensor_verify_report_all_tiers_and_no_raw_dicts(self) -> None:
+        report = _sample_sensor_verify_report()
+        for w in (40, 60, 79, 80, 120):
+            rendered = sensor_verify.format_verification_report(report, width=w)
+            self._assert_all_lines_fit(rendered, w, "sensor_verify")
+            self.assertEqual(
+                rendered,
+                sensor_verify.format_verification_report(report, width=w),
+            )
+            self.assertNotIn("{", rendered)
+            self.assertNotIn("}", rendered)
+            self.assertIn("PASS", rendered)
+
+        narrow = sensor_verify.format_verification_report(report, width=40)
+        self.assertIn("9-DOF & Baro Verify: PASS", narrow)
+        wide = sensor_verify.format_verification_report(report, width=80)
+        self.assertIn("Lab 9-DOF & Barometer Verification: PASS", wide)
+
+    def test_rf_room_map_summary_all_tiers_and_no_raw_dicts(self) -> None:
+        summary = _sample_rf_room_map_summary()
+        for w in (40, 60, 79, 80, 120):
+            rendered = rf_room_map.format_summary(summary, width=w)
+            self._assert_all_lines_fit(rendered, w, "rf_room_map")
+            self.assertEqual(rendered, rf_room_map.format_summary(summary, width=w))
+            self.assertNotIn("{", rendered)
+            self.assertNotIn("}", rendered)
+            self.assertNotIn("['", rendered)
+            self.assertIn("N, NE, E", rendered)
+            self.assertIn("x=0.4215, y=-0.1832", rendered)
+
+        narrow = rf_room_map.format_summary(summary, width=40)
+        self.assertIn("Reason: MULTI_BSSID_PERTURBATION", narrow)
+        self.assertIn("Confidence: 0.78", narrow)
+
+        wide = rf_room_map.format_summary(summary, width=80)
+        self.assertIn("RF Room Map Summary (read-only)", wide)
+        self.assertIn("Confidence: 0.78", wide)
+
+    def test_rtl_sdr_probe_summary_all_tiers(self) -> None:
+        report = _sample_rtl_probe_report()
+        for w in (40, 60, 79, 80, 120):
+            rendered = rtl_probe.format_summary(report, width=w)
+            self._assert_all_lines_fit(rendered, w, "rtl_sdr_probe")
+            self.assertEqual(rendered, rtl_probe.format_summary(report, width=w))
+            self.assertIn("0bda:2838", rendered)
+            self.assertIn("R820T", rendered)
+
+        narrow = rtl_probe.format_summary(report, width=40)
+        self.assertIn("RTL-SDR Probe: PASS", narrow)
+        wide = rtl_probe.format_summary(report, width=80)
+        self.assertIn("RTL-SDR Lab Probe: PASS", wide)
+
+    def test_gnss_verify_report_all_tiers(self) -> None:
+        report = _sample_gnss_verify_report()
+        for w in (40, 60, 79, 80, 120):
+            rendered = gnss_verify.format_verification_report(report, width=w)
+            self._assert_all_lines_fit(rendered, w, "gnss_verify")
+            self.assertEqual(
+                rendered,
+                gnss_verify.format_verification_report(report, width=w),
+            )
+            self.assertIn("consecutive_3d_fixes", rendered)
+            self.assertIn("modem_audit", rendered)
+
+        narrow = gnss_verify.format_verification_report(report, width=40)
+        self.assertIn("[consecutive_3d_fixes]", narrow)
+        self.assertIn("[unplug_replug_recovery]", narrow)
+        wide = gnss_verify.format_verification_report(report, width=80)
+        self.assertIn("CHECK", wide)
+        self.assertIn("REASON", wide)
+        self.assertIn("unplug_replug_recovery", wide)
+
+    def test_optical_verify_report_all_tiers(self) -> None:
+        report = _sample_optical_verify_report()
+        for w in (40, 60, 79, 80, 120):
+            rendered = optical_verify.format_verification_report(report, width=w)
+            self._assert_all_lines_fit(rendered, w, "optical_verify")
+            self.assertEqual(
+                rendered,
+                optical_verify.format_verification_report(report, width=w),
+            )
+            self.assertIn("luminance_delta", rendered)
+            self.assertIn("motion_energy_spike", rendered)
+
+        narrow = optical_verify.format_verification_report(report, width=40)
+        self.assertIn("[luminance_delta]", narrow)
+        wide = optical_verify.format_verification_report(report, width=80)
+        self.assertIn("Optical Probe Real-Signal Verification: FAIL", wide)
+
 
 class TestCliEnvAndJsonInvariance(unittest.TestCase):
     def test_cli_columns_env_and_json_invariance(self) -> None:
@@ -433,6 +736,166 @@ class TestCliEnvAndJsonInvariance(unittest.TestCase):
             self.assertEqual(
                 parsed_40,
                 parsed_120,
+                f"{name} --json output differed across terminal widths",
+            )
+
+    def test_migrated_lab_clis_columns_env_and_json_invariance(self) -> None:
+        td = tempfile.mkdtemp(prefix="term_layout_migrated_")
+        self.addCleanup(shutil.rmtree, td, True)
+
+        empty_jsonl = os.path.join(td, "empty.jsonl")
+        with open(empty_jsonl, "w", encoding="utf-8") as fh:
+            fh.write("")
+        missing_state = os.path.join(td, "missing_state.json")
+        missing_baseline = os.path.join(td, "missing_baseline.json")
+        lock_file = os.path.join(td, "test.lock")
+        out_dir = os.path.join(td, "out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        base_env = dict(os.environ)
+        base_env.pop("PYTHONPATH", None)
+
+        cases = [
+            (
+                "rfmap.gates",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "rfmap", "gates.py"),
+                    "--out-dir",
+                    out_dir,
+                ],
+                {0, 1},
+            ),
+            (
+                "vault_sentinel.gates",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "vault_sentinel", "gates.py"),
+                    "--out-dir",
+                    out_dir,
+                ],
+                {0, 1},
+            ),
+            (
+                "gnss_probe.gates",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "gnss_probe", "gates.py"),
+                    "--out-dir",
+                    out_dir,
+                ],
+                {0, 1},
+            ),
+            (
+                "rtl_sdr.gates",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "rtl_sdr", "gates.py"),
+                    "--out-dir",
+                    out_dir,
+                ],
+                {0, 1},
+            ),
+            (
+                "sensor_probe.verify",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "verify.py"),
+                    "--jsonl-file",
+                    empty_jsonl,
+                    "--state-file",
+                    missing_state,
+                    "--lock-file",
+                    lock_file,
+                ],
+                {0, 1},
+            ),
+            (
+                "rf_room_map.summary",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "rf_room_map.py"),
+                    "--summary",
+                    "--state-file",
+                    missing_state,
+                    "--baseline-file",
+                    missing_baseline,
+                ],
+                {0},
+            ),
+            (
+                "gnss_probe.verify",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "gnss_probe", "verify.py"),
+                    "--out-dir",
+                    out_dir,
+                ],
+                {0, 1},
+            ),
+            (
+                "optical_probe.verify",
+                [
+                    sys.executable,
+                    os.path.join(REPO_ROOT, "deck", "lab", "optical_probe", "verify.py"),
+                    "--samples-jsonl",
+                    empty_jsonl,
+                    "--witness-jsonl",
+                    empty_jsonl,
+                    "--lock-file",
+                    lock_file,
+                ],
+                {0, 1},
+            ),
+        ]
+
+        for name, cmd, valid_rcs in cases:
+            for cols in (40, 80):
+                env_cols = dict(base_env, COLUMNS=str(cols))
+                cp_text = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    env=env_cols,
+                    check=False,
+                )
+                self.assertIn(
+                    cp_text.returncode,
+                    valid_rcs,
+                    f"{name} exited {cp_text.returncode}: {cp_text.stderr}",
+                )
+                self.assertTrue(cp_text.stdout.strip(), f"{name} produced empty stdout")
+                for line in cp_text.stdout.splitlines():
+                    self.assertLessEqual(
+                        tl.display_width(line),
+                        cols,
+                        f"{name} CLI text overflowed COLUMNS={cols}: {line!r}",
+                    )
+                if name in ("sensor_probe.verify", "rf_room_map.summary"):
+                    self.assertNotIn("{", cp_text.stdout)
+                    self.assertNotIn("}", cp_text.stdout)
+
+            env_40 = dict(base_env, COLUMNS="40")
+            env_120 = dict(base_env, COLUMNS="120")
+            cp_json_40 = subprocess.run(
+                cmd + ["--json"],
+                capture_output=True,
+                text=True,
+                env=env_40,
+                check=False,
+            )
+            cp_json_120 = subprocess.run(
+                cmd + ["--json"],
+                capture_output=True,
+                text=True,
+                env=env_120,
+                check=False,
+            )
+            self.assertIn(cp_json_40.returncode, valid_rcs)
+            self.assertEqual(cp_json_40.returncode, cp_json_120.returncode)
+            self.assertEqual(
+                json.loads(cp_json_40.stdout),
+                json.loads(cp_json_120.stdout),
                 f"{name} --json output differed across terminal widths",
             )
 

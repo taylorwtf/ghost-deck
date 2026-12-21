@@ -28,7 +28,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB, STATE_STANDBY
@@ -38,6 +38,11 @@ try:
         sample_pipeline_rss,
     )
     from ..runtime import write_json_atomic as _runtime_write_json_atomic
+    from ..terminal_layout import (
+        render_banner,
+        render_kv_section,
+        resolve_terminal_width,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _pkg_dir = Path(__file__).resolve().parent
     _lab_dir = _pkg_dir.parent
@@ -52,6 +57,11 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sample_pipeline_rss,
     )
     from runtime import write_json_atomic as _runtime_write_json_atomic  # type: ignore
+    from terminal_layout import (  # type: ignore
+        render_banner,
+        render_kv_section,
+        resolve_terminal_width,
+    )
 
 
 _RE_FOUND_DEVICES = re.compile(r"Found\s+(\d+)\s+device\(s\)", re.IGNORECASE)
@@ -676,27 +686,61 @@ def run_probe(
     return report
 
 
-def _print_summary(report: Dict[str, Any]) -> None:
-    checks = report["checks"]
-    rtl = checks["rtl_test"]
+def format_summary(
+    report: Mapping[str, Any],
+    width: Optional[int] = None,
+) -> str:
+    """Format an RTL-SDR hardware feasibility probe report for terminal output."""
+    w = resolve_terminal_width(width)
+    checks = report.get("checks") or {}
+    rtl = checks.get("rtl_test") or {}
     metrics = rtl.get("metrics") or {}
-    print(f"[RTL-LAB PROBE] overall={report['overall_status']} ({report['overall_reason']})")
-    print(f"  power_mode       : {report['power_mode']}")
-    print(f"  rtl_devices      : {len(report['rtl_devices'])} ({', '.join(d['vid_pid'] for d in report['rtl_devices']) or 'none'})")
-    print(f"  otg_vbus         : {checks['otg_vbus']['status']}")
-    print(f"  /dev/bus/usb     : {checks['dev_bus_usb_permissions']['status']} ({checks['dev_bus_usb_permissions']['reason']})")
-    print(f"  /sys/bus/usb     : {checks['sysfs_usb_visibility']['status']}")
-    print(f"  libusb           : {checks['libusb_enumeration']['status']}")
-    print(
-        f"  rtl_test         : {rtl['status']} "
-        f"(elapsed={rtl.get('elapsed_sec', 0)}s, tuner={metrics.get('tuner')}, "
-        f"ppm={metrics.get('ppm_offset')}, lost_bytes={metrics.get('total_lost_bytes')})"
+    devices = report.get("rtl_devices") or []
+    dev_perm = checks.get("dev_bus_usb_permissions") or {}
+    rss = checks.get("rss_budget") or {}
+    overall = report.get("overall_status", "UNKNOWN")
+
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            f"RTL-SDR Lab Probe: {overall}",
+            width=w,
+            compact_title=f"RTL-SDR Probe: {overall}",
+        )
     )
-    print(
-        f"  rss_budget       : {checks['rss_budget']['status']} "
-        f"(peak={checks['rss_budget']['peak_total_rss_mb']} MB / {checks['rss_budget']['budget_mb']} MB)"
-    )
-    print(f"  report           : {report.get('report_file')}")
+    kv_items = [
+        ("Overall", f"{overall} ({report.get('overall_reason', '--')})"),
+        ("Power mode", report.get("power_mode", "--")),
+        (
+            "RTL devices",
+            f"{len(devices)} ({', '.join(d['vid_pid'] for d in devices) or 'none'})",
+        ),
+        ("OTG VBUS", (checks.get("otg_vbus") or {}).get("status", "--")),
+        (
+            "/dev/bus/usb",
+            f"{dev_perm.get('status', '--')} ({dev_perm.get('reason', '--')})",
+        ),
+        ("/sys/bus/usb", (checks.get("sysfs_usb_visibility") or {}).get("status", "--")),
+        ("libusb", (checks.get("libusb_enumeration") or {}).get("status", "--")),
+        (
+            "rtl_test",
+            f"{rtl.get('status', '--')} "
+            f"(elapsed={rtl.get('elapsed_sec', 0)}s, tuner={metrics.get('tuner')}, "
+            f"ppm={metrics.get('ppm_offset')}, lost_bytes={metrics.get('total_lost_bytes')})",
+        ),
+        (
+            "RSS budget",
+            f"{rss.get('status', '--')} "
+            f"(peak={rss.get('peak_total_rss_mb')} MB / {rss.get('budget_mb')} MB)",
+        ),
+        ("Report", report.get("report_file") or "--"),
+    ]
+    lines.extend(render_kv_section(kv_items, width=w, label_width=12))
+    return "\n".join(lines)
+
+
+def _print_summary(report: Dict[str, Any], width: Optional[int] = None) -> None:
+    print(format_summary(report, width=width))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
