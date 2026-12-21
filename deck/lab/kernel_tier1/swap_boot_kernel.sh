@@ -199,8 +199,10 @@ MAGISKBOOT_ABS=$(resolve_existing_path "$MAGISKBOOT")
 if [ "$DRY_RUN" -eq 0 ]; then
   OUT_DIR_PARENT=$(dirname -- "$OUT_IMG")
   [ -d "$OUT_DIR_PARENT" ] || die "output directory does not exist: $OUT_DIR_PARENT"
-  OUT_IMG_ABS="$(CDPATH= cd -- "$OUT_DIR_PARENT" && pwd)/$(basename -- "$OUT_IMG")"
+  OUT_DIR_PARENT_ABS=$(CDPATH= cd -- "$OUT_DIR_PARENT" && pwd)
+  OUT_IMG_ABS="$OUT_DIR_PARENT_ABS/$(basename -- "$OUT_IMG")"
 else
+  OUT_DIR_PARENT_ABS=""
   OUT_IMG_ABS=""
 fi
 
@@ -220,14 +222,25 @@ STOCK_SIZE=$(wc -c < "$BOOT_IMG_ABS" | tr -d ' ')
 
 # Step 2: Unpack boot.img in an isolated temporary directory and verify ramdisk entries
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/deck_tier1_swap.XXXXXX")
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+ARCHIVED_TMP=""
+OUT_TMP=""
+cleanup() {
+  rm -rf "$WORK_DIR"
+  if [ -n "$ARCHIVED_TMP" ]; then
+    rm -f "$ARCHIVED_TMP"
+  fi
+  if [ -n "$OUT_TMP" ]; then
+    rm -f "$OUT_TMP"
+  fi
+}
+trap cleanup EXIT INT TERM
 
 UNPACK_DIR="$WORK_DIR/unpack"
 mkdir -p "$UNPACK_DIR"
 
 (
   cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" unpack "$BOOT_IMG_ABS" >/dev/null
+  "$MAGISKBOOT_ABS" unpack -n "$BOOT_IMG_ABS" >/dev/null
   [ -f ramdisk.cpio ] || die "magiskboot unpack did not produce ramdisk.cpio"
 
   # Verify overlay.d ADB key restore entries (from boot/patch-boot-adb-keys.sh:L188-L206)
@@ -252,6 +265,12 @@ mkdir -p "$UNPACK_DIR"
 )
 
 RAMDISK_SHA_BEFORE=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
+
+# Remove any split stock kernel_dtb so magiskboot repack never re-appends a stale DTB
+# on top of our verified appended-DTB Image.gz-dtb payload.
+if [ -e "$UNPACK_DIR/kernel_dtb" ] || [ -L "$UNPACK_DIR/kernel_dtb" ]; then
+  rm -f "$UNPACK_DIR/kernel_dtb"
+fi
 
 # Swap ONLY the kernel payload
 cp "$KERNEL_IMG_ABS" "$UNPACK_DIR/kernel"
@@ -291,21 +310,51 @@ refuse_symlink "$ARCHIVED_STOCK" "archived stock_boot.img"
 refuse_symlink "$SHA_MANIFEST" "stock_boot.sha256"
 refuse_symlink "$ROLLBACK_MANIFEST" "rollback_manifest.json"
 
-cp "$BOOT_IMG_ABS" "$ARCHIVED_STOCK"
-chmod 0600 "$ARCHIVED_STOCK"
-ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_STOCK")
+ARCHIVED_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.img.tmp.XXXXXX")
+cp "$BOOT_IMG_ABS" "$ARCHIVED_TMP"
+chmod 0600 "$ARCHIVED_TMP"
+ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_TMP")
 [ "$ARCHIVED_SHA256" = "$STOCK_SHA256" ] || \
   die "archived stock_boot.img SHA-256 mismatch ($ARCHIVED_SHA256 != $STOCK_SHA256)"
+mv -f "$ARCHIVED_TMP" "$ARCHIVED_STOCK"
+ARCHIVED_TMP=""
 
 printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST"
 
-# Step 4: Repack boot image with swapped kernel and untouched ramdisk.cpio
+# Step 4: Repack boot image into a staged temp file, verify embedded kernel & ramdisk, then mv atomically
+OUT_TMP=$(mktemp "$OUT_DIR_PARENT_ABS/.$(basename -- "$OUT_IMG_ABS").tmp.XXXXXX")
 (
   cd "$UNPACK_DIR"
-  "$MAGISKBOOT_ABS" repack "$BOOT_IMG_ABS" "$OUT_IMG_ABS" >/dev/null
+  "$MAGISKBOOT_ABS" repack "$BOOT_IMG_ABS" "$OUT_TMP" >/dev/null
 )
 
-[ -f "$OUT_IMG_ABS" ] || die "magiskboot repack did not produce $OUT_IMG_ABS"
+[ -f "$OUT_TMP" ] || die "magiskboot repack did not produce staged image $OUT_TMP"
+
+VERIFY_DIR="$WORK_DIR/verify"
+mkdir -p "$VERIFY_DIR"
+(
+  cd "$VERIFY_DIR"
+  "$MAGISKBOOT_ABS" unpack -n "$OUT_TMP" >/dev/null
+  [ -f kernel ] || die "post-repack verification failed: unpacked image missing kernel"
+  [ -f ramdisk.cpio ] || die "post-repack verification failed: unpacked image missing ramdisk.cpio"
+)
+
+if [ -f "$VERIFY_DIR/kernel_dtb" ]; then
+  cat "$VERIFY_DIR/kernel" "$VERIFY_DIR/kernel_dtb" > "$VERIFY_DIR/kernel_reconstructed"
+  REPACKED_KERNEL_SHA=$(sha256_file "$VERIFY_DIR/kernel_reconstructed")
+else
+  REPACKED_KERNEL_SHA=$(sha256_file "$VERIFY_DIR/kernel")
+fi
+[ "$REPACKED_KERNEL_SHA" = "$KERNEL_SHA256" ] || \
+  die "post-repack verification failed: kernel SHA-256 mismatch ($REPACKED_KERNEL_SHA != $KERNEL_SHA256)"
+
+REPACKED_RAMDISK_SHA=$(sha256_file "$VERIFY_DIR/ramdisk.cpio")
+[ "$REPACKED_RAMDISK_SHA" = "$RAMDISK_SHA_BEFORE" ] || \
+  die "post-repack verification failed: ramdisk.cpio SHA-256 mismatch ($REPACKED_RAMDISK_SHA != $RAMDISK_SHA_BEFORE)"
+
+mv -f "$OUT_TMP" "$OUT_IMG_ABS"
+OUT_TMP=""
+
 OUT_SHA256=$(sha256_file "$OUT_IMG_ABS")
 TS_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
 

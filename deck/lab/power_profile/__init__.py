@@ -15,11 +15,12 @@ from pathlib import Path
 try:
     from deck.lab.runtime import lab_runtime_dir
 except ImportError:  # pragma: no cover - direct script execution inside chroot
-    _lab_dir = Path(__file__).resolve().parent.parent
-    if str(_lab_dir) not in sys.path:
-        sys.path.append(str(_lab_dir))
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
     from runtime import lab_runtime_dir  # type: ignore
 
+MODULE_NAME = "power_profile"
 ENV_OPT_IN = "DECK_LAB_POWER_PROFILE"
 
 # High-level status values
@@ -43,8 +44,13 @@ VERIFY_UNVERIFIED = "unverified"
 
 # Default paths
 PACKAGE_DIR = Path(__file__).resolve().parent
-DEFAULT_OUT_DIR = str(lab_runtime_dir("power_profile"))
-DEFAULT_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, "power_profile.lock")
+DEFAULT_OUT_DIR = str(lab_runtime_dir(MODULE_NAME))
+DEFAULT_PROFILES_LOCK_NAME = "profiles.lock"
+DEFAULT_BATTERY_GUARD_LOCK_NAME = "battery_guard.lock"
+DEFAULT_PROFILES_LOCK_PATH = os.path.join(DEFAULT_OUT_DIR, DEFAULT_PROFILES_LOCK_NAME)
+DEFAULT_BATTERY_GUARD_LOCK_PATH = os.path.join(
+    DEFAULT_OUT_DIR, DEFAULT_BATTERY_GUARD_LOCK_NAME
+)
 DEFAULT_MANIFEST_PATH = os.path.join(DEFAULT_OUT_DIR, "capability_manifest.json")
 DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.jsonl")
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")

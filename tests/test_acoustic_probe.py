@@ -11,6 +11,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -261,7 +262,7 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         res = acoustic_probe.run_capture_probe(
             rate=96000,
             channels=2,
-            window_s=0.1,
+            window_s=0.25,
             tinycap_bin=fail_cap,
             alsa_lock=self.lock_path,
         )
@@ -287,7 +288,7 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         res = acoustic_probe.run_capture_probe(
             rate=48000,
             channels=1,
-            window_s=0.1,
+            window_s=0.25,
             tinycap_bin=zero_cap,
             alsa_lock=self.lock_path,
         )
@@ -301,18 +302,21 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
         hung_cap = _write_executable(
             os.path.join(self.tmpdir, "hung_cap.py"),
             "#!/usr/bin/env python3\n"
-            "import os, signal, time\n"
+            "import os, signal, sys, time\n"
+            "out = sys.argv[1]\n"
             "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
             f"with open({pid_file!r}, 'w') as fh:\n"
             "    fh.write(str(os.getpid()))\n"
+            "with open(out + '.ready', 'w') as fh:\n"
+            "    fh.write('ready')\n"
             "while True:\n"
             "    time.sleep(1)\n",
         )
         res = acoustic_probe.run_capture_probe(
             rate=48000,
             channels=1,
-            window_s=0.1,
+            window_s=0.2,
             tinycap_bin=hung_cap,
             alsa_lock=self.lock_path,
         )
@@ -343,6 +347,71 @@ class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):
             alsa_lock=self.lock_path,
         )
         self.assertEqual(res["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+
+    def test_slow_starting_tinycap_waits_for_readiness_before_sigint(self):
+        slow_cap = _write_executable(
+            os.path.join(self.tmpdir, "slow_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "time.sleep(0.25)\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(b'')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = int(rate * 0.1)\n"
+            "buf = [int(round(0.35 * 32767 * math.sin(2*math.pi*19000*i/float(rate)))) for i in range(n)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(buf), *buf))\n"
+            "sys.exit(0)\n",
+        )
+        res = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            tinycap_bin=slow_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(res["returncode"], 0)
+        self.assertTrue(res["clean_sigint_exit"])
+        self.assertGreater(res["non_zero_frames"], 0)
+
+    def test_stop_signal_interrupts_startup_wait_immediately(self):
+        silent_cap = _write_executable(
+            os.path.join(self.tmpdir, "silent_cap.py"),
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            "time.sleep(5)\n",
+        )
+        timer = threading.Timer(0.1, acoustic_probe._handle_stop_signal, args=(15, None))
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            res = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=1.5,
+                tinycap_bin=silent_cap,
+                alsa_lock=self.lock_path,
+            )
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+        self.assertLess(elapsed, 0.8)
 
 
 class TestAcousticSignalMathAndFixtures(unittest.TestCase):
@@ -486,6 +555,11 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
             "    global running\n"
             "    running = False\n"
             "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(ch)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(rate)\n"
+            "    wf.writeframes(b'')\n"
             "while running:\n"
             "    time.sleep(0.02)\n"
             "rng = random.Random(7)\n"
@@ -512,7 +586,7 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
         res = acoustic_probe.run_probe_suite(
             rates=(48000, 96000),
             channels=(1, 2),
-            window_s=0.15,
+            window_s=0.2,
             carrier_hz=19000.0,
             active_mode=True,
             stimulus_waveform="sine",

@@ -193,6 +193,37 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertLessEqual(runtime.sqlite_db_bytes(db_path), 65536)
         conn.close()
 
+    def test_sqlite_pruner_per_table_retention_and_skip_missing(self) -> None:
+        db_path = os.path.join(self.tmpdir, "per_table.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE short_t (ts REAL)")
+        conn.execute("CREATE TABLE long_t (last REAL)")
+        now = 1_750_000_000.0
+        conn.executemany("INSERT INTO short_t VALUES(?)", [(now - 2000,), (now - 100,)])
+        conn.executemany("INSERT INTO long_t VALUES(?)", [(now - 20000,), (now - 5000,)])
+        conn.commit()
+
+        res = runtime.prune_sqlite_tables(
+            conn,
+            [
+                ("short_t", "ts", 1000.0),
+                ("long_t", "last", 10000.0),
+                ("missing_t", "ts", 1000.0),
+            ],
+            now=now,
+            max_db_bytes=10 * 1024 * 1024,
+            db_path=db_path,
+            skip_missing_tables=True,
+        )
+        self.assertFalse(res["skipped"])
+        self.assertEqual(res["per_table"]["short_t"], 1)
+        self.assertEqual(res["per_table"]["long_t"], 1)
+        self.assertEqual(res["per_table"]["missing_t"], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM short_t").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM long_t").fetchone()[0], 1)
+        conn.close()
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -200,6 +231,38 @@ class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_wifi_phy_probe_creates_ts_indexes_used_by_prune_queries(self) -> None:
+        db_path = os.path.join(self.tmpdir, "wifi_phy_idx.db")
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            for tbl in wifi_phy_probe.LAB_DB_TABLES:
+                idx_name = f"idx_{tbl}_ts"
+                self.assertIn(idx_name, indexes)
+                ret_plan = " ".join(
+                    str(r[-1])
+                    for r in conn.execute(
+                        f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} WHERE ts < ? LIMIT ?",
+                        (1_750_000_000.0, 100),
+                    ).fetchall()
+                )
+                self.assertIn(idx_name, ret_plan)
+                cap_plan = " ".join(
+                    str(r[-1])
+                    for r in conn.execute(
+                        f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} ORDER BY ts ASC, rowid ASC LIMIT ?",
+                        (100,),
+                    ).fetchall()
+                )
+                self.assertIn(idx_name, cap_plan)
+        finally:
+            conn.close()
 
     def test_wifi_phy_probe_prunes_all_tables_and_caps_jsonl(self) -> None:
         db_path = os.path.join(self.tmpdir, "wifi_phy.db")

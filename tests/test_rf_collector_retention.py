@@ -65,6 +65,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertIn("idx_rssi_hist_ts", indexes)
         self.assertIn("idx_events_ts", indexes)
         self.assertIn("idx_cells_ts", indexes)
+        self.assertIn("idx_gnss_ts", indexes)
+        self.assertIn("idx_wifi_last", indexes)
 
     def test_prune_db_removes_expired_rows_and_preserves_recent_and_operator_tables(self):
         self._create_lazy_lte_tables()
@@ -89,26 +91,36 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 8 * DAY, 1, 2))
         self.db.execute("INSERT INTO paging VALUES(?, ?, ?)", (now - 6 * DAY, 3, 4))
 
-        # 30-day retention table (events): expired (31d old), mid-age (10d old), recent (1d old)
+        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 8 * DAY, 37.7, -122.4, 10.0, 8, 35.0))
+        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (now - 6 * DAY, 37.8, -122.5, 12.0, 9, 36.0))
+
+        # 30-day retention tables (events, wifi by last, ring_manifest by ts)
         self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 31 * DAY, "wifi", "old", "a"))
         self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 10 * DAY, "wifi", "mid", "b"))
         self.db.execute("INSERT INTO events VALUES(?, ?, ?, ?)", (now - 1 * DAY, "wifi", "new", "c"))
 
-        # Operator-managed tables: very old rows (90d old) must never be pruned
-        old_ts = now - 90 * DAY
         self.db.execute(
             "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("aa:bb:cc:dd:ee:ff", "Home", 6, 2437, -55, "WPA2", "Vendor", old_ts, old_ts),
+            ("aa:bb:cc:dd:ee:01", "OldAP", 6, 2437, -75, "WPA2", "Vendor", now - 90 * DAY, now - 31 * DAY),
         )
+        self.db.execute(
+            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:02", "ActiveAP", 6, 2437, -55, "WPA2", "Vendor", now - 90 * DAY, now - 5 * DAY),
+        )
+
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/old.pcap", 123, "abc", now - 31 * DAY))
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/new.pcap", 456, "def", now - 5 * DAY))
+
+        # Operator-managed tables: very old rows (90d old) must never be pruned
+        old_ts = now - 90 * DAY
         self.db.execute("INSERT INTO watch VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:ff", old_ts))
         self.db.execute("INSERT INTO notes VALUES(?, ?)", ("w:aa:bb:cc:dd:ee:ff", "keep me"))
-        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/a.pcap", 123, "abc", old_ts))
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
 
-        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging"):
+        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging", "gnss"):
             rows = self.db.execute(f"SELECT ts FROM {table}").fetchall()
             self.assertEqual(len(rows), 1, f"expected 1 remaining row in {table}")
             self.assertAlmostEqual(rows[0][0], now - 6 * DAY)
@@ -119,16 +131,21 @@ class TestRfCollectorRetention(unittest.TestCase):
         ]
         self.assertEqual(event_kinds, ["mid", "new"])
 
+        wifi_bssids = [r[0] for r in self.db.execute("SELECT bssid FROM wifi").fetchall()]
+        self.assertEqual(wifi_bssids, ["aa:bb:cc:dd:ee:02"])
+
+        manifest_paths = [r[0] for r in self.db.execute("SELECT path FROM ring_manifest").fetchall()]
+        self.assertEqual(manifest_paths, ["/tmp/new.pcap"])
+
         # Operator-managed tables remain untouched
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM wifi").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM watch").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 1)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()[0], 1)
 
-        # Lazy LTE timestamp indexes were created
+        # All lazy LTE and timestamp indexes exist
         indexes = self._index_names()
-        for table in ("phy", "sib1", "mib", "paging"):
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest", "gnss"):
             self.assertIn(f"idx_{table}_ts", indexes)
+        self.assertIn("idx_wifi_last", indexes)
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
@@ -136,16 +153,16 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
-        # None of phy, sib1, mib, paging exist yet
+        # None of phy, sib1, mib, paging, ring_manifest exist yet
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
 
         indexes = self._index_names()
-        for table in ("phy", "sib1", "mib", "paging"):
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest"):
             self.assertNotIn(f"idx_{table}_ts", indexes)
 
-    def test_prune_db_runs_passive_wal_checkpoint(self):
+    def test_prune_db_runs_truncate_wal_checkpoint(self):
         now = 1_700_000_000.0
         # Populate WAL with writes
         self.db.executemany(
@@ -173,7 +190,82 @@ class TestRfCollectorRetention(unittest.TestCase):
         proxy = _ProxyDB(self.db)
         ok = rf_collector.prune_db(proxy, now)
         self.assertTrue(ok)
-        self.assertIn("PRAGMA wal_checkpoint(PASSIVE)", executed_sql)
+        self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", executed_sql)
+
+    def test_prune_db_skips_when_clock_unsynced_below_min_synced_epoch(self):
+        self._create_lazy_lte_tables()
+        self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:aa", 100.0, -60.0))
+        self.db.execute("INSERT INTO gnss VALUES(?, ?, ?, ?, ?, ?)", (100.0, 37.7, -122.4, 10.0, 6, 30.0))
+        self.db.execute(
+            "INSERT INTO wifi VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:01", "EarlyAP", 6, 2437, -70, "WPA2", "V", 100.0, 100.0),
+        )
+        self.db.execute("INSERT INTO ring_manifest VALUES(?, ?, ?, ?)", ("/tmp/e.pcap", 10, "aaa", 100.0))
+        self.db.commit()
+
+        ok = rf_collector.prune_db(self.db, now=rf_collector.MIN_SYNCED_EPOCH_S - 10.0)
+        self.assertTrue(ok)
+        for tbl in ("rssi_hist", "gnss", "wifi", "ring_manifest"):
+            self.assertEqual(self.db.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0], 1)
+
+    def test_prune_db_enforces_max_db_bytes_ceiling(self):
+        now = 1_750_000_000.0
+        self.db.executemany(
+            "INSERT INTO events VALUES(?, ?, ?, ?)",
+            [(now - 60 + i, "rf", "bulk", "X" * 2048) for i in range(150)],
+        )
+        self.db.commit()
+
+        from lab import runtime as lab_runtime
+
+        ceiling = 131072
+        before = lab_runtime.sqlite_db_bytes(self.db_path)
+        self.assertGreater(before, ceiling)
+
+        ok = rf_collector.prune_db(
+            self.db,
+            now=now + 10,
+            batch_size=40,
+            max_batches=20,
+            max_db_bytes=ceiling,
+            db_path=self.db_path,
+        )
+        self.assertTrue(ok)
+        self.assertLessEqual(lab_runtime.sqlite_db_bytes(self.db_path), ceiling)
+
+    def test_explain_query_plan_uses_indexes_for_all_rf_db_tables(self):
+        self._create_lazy_lte_tables()
+        now = 1_750_000_000.0
+        ok = rf_collector.prune_db(self.db, now=now)
+        self.assertTrue(ok)
+
+        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 10)
+        for tbl in rf_collector.TABLE_RETENTION_S:
+            col = rf_collector.TABLE_TS_COL.get(tbl, "ts")
+            ret_plan = " ".join(
+                str(r[-1])
+                for r in self.db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} WHERE {col} < ? LIMIT ?",
+                    (now, 100),
+                ).fetchall()
+            )
+            self.assertIn(
+                f"idx_{tbl}_{col}",
+                ret_plan,
+                f"expected index idx_{tbl}_{col} in retention plan for {tbl}: {ret_plan}",
+            )
+            cap_plan = " ".join(
+                str(r[-1])
+                for r in self.db.execute(
+                    f"EXPLAIN QUERY PLAN SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?",
+                    (100,),
+                ).fetchall()
+            )
+            self.assertIn(
+                f"idx_{tbl}_{col}",
+                cap_plan,
+                f"expected index idx_{tbl}_{col} in size-cap plan for {tbl}: {cap_plan}",
+            )
 
     def test_prune_db_handles_locked_database_without_crashing(self):
         now = 1_700_000_000.0
