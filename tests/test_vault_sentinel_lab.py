@@ -42,11 +42,13 @@ from deck.lab.vault_sentinel.io_utils import (
 )
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
+    MAX_PARTIAL_LINE_BYTES,
     RollingRateDetector,
     TracepointSentinel,
     collect_cpufreq_snapshot,
     collect_devfreq_snapshot,
     parse_trace_event_counts,
+    probe_debugfs_tracing,
 )
 from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_ROW_TYPE,
@@ -104,7 +106,9 @@ def _create_fake_hwrng(path: Path, size: int = 4096) -> Path:
     return path
 
 
-def _create_fake_tracing_dir(root: Path) -> Path:
+def _create_fake_tracing_dir(
+    root: Path, include_trace_pipe: bool = False
+) -> Path:
     """Create a simulated debugfs tracing tree with curated tracepoints."""
     tracing = root / "tracing"
     events = tracing / "events"
@@ -114,6 +118,8 @@ def _create_fake_tracing_dir(root: Path) -> Path:
             ev_dir.mkdir(parents=True, exist_ok=True)
             (ev_dir / "enable").write_text("0\n", encoding="ascii")
     (tracing / "trace").write_text("# tracer: nop\n", encoding="ascii")
+    if include_trace_pipe:
+        os.mkfifo(tracing / "trace_pipe")
     return tracing
 
 
@@ -206,7 +212,7 @@ class TestVaultSentinelOptInAndGuards(unittest.TestCase):
 
     def test_preflight_ready_when_all_interfaces_available(self) -> None:
         hwrng = _create_fake_hwrng(self.root / "hwrng")
-        tracing = _create_fake_tracing_dir(self.root)
+        tracing = _create_fake_tracing_dir(self.root, include_trace_pipe=True)
         sys_root = _create_fake_sysfs(self.root / "sys")
         ring_dir = self.root / "ring"
         rfdb = self.root / "rf.db"
@@ -1001,6 +1007,256 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         )
         self.assertEqual(fixture_sentinel._read_and_clear_trace(trace_file), payload)
         self.assertEqual(trace_file.read_text(encoding="ascii"), "")
+
+    def test_probe_debugfs_tracing_requires_trace_pipe_readable(self) -> None:
+        # Only trace exists (no trace_pipe): must NOT report DEBUGFS_READY
+        res_no_pipe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(res_no_pipe["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(res_no_pipe["reason"], "trace_pipe_unreadable")
+        self.assertTrue(res_no_pipe["trace_readable"])
+        self.assertFalse(res_no_pipe["trace_pipe_readable"])
+
+        # Once readable trace_pipe is present, report DEBUGFS_READY
+        os.mkfifo(self.tracing / "trace_pipe")
+        res_with_pipe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(res_with_pipe["state"], "DEBUGFS_READY")
+        self.assertEqual(res_with_pipe["reason"], "debugfs_tracing_ready")
+        self.assertTrue(res_with_pipe["trace_pipe_readable"])
+
+    def test_trace_pipe_oserror_does_not_fallback_to_trace(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        stale_trace = (
+            "\n".join(
+                f"  kworker/0:1-12 [000] d..1 1.00{i}: sched_switch: prev=a next=b"
+                for i in range(5)
+            )
+            + "\n"
+        )
+        (self.tracing / "trace").write_text(stale_trace, encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        with mock.patch("os.open", side_effect=PermissionError(errno.EACCES, "denied")):
+            for _ in range(3):
+                self.assertEqual(
+                    sentinel._read_and_clear_trace(self.tracing / "trace"), ""
+                )
+        self.assertEqual(sentinel._trace_pipe_errors, 3)
+
+    def test_fixture_trace_fallback_tracks_byte_offset_and_resets_on_shrink(
+        self,
+    ) -> None:
+        trace_file = self.tracing / "trace"
+        line1 = "  kworker-1 [000] d..1 1.001: sched_switch: prev=a next=b\n"
+        line2 = "  kworker-1 [000] d..1 1.002: sched_switch: prev=b next=c\n"
+        trace_file.write_text(line1, encoding="ascii")
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        # First poll reads line1; second poll does NOT double-count it
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line1)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), "")
+
+        # Appending line2 reads only line2
+        with open(trace_file, "a", encoding="ascii") as fh:
+            fh.write(line2)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line2)
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), "")
+
+        # Shrinking/truncating the file resets offset to 0
+        trace_file.write_text(line1, encoding="ascii")
+        self.assertEqual(sentinel._read_and_clear_trace(trace_file), line1)
+
+    def test_split_ftrace_lines_across_max_trace_read_bytes_preserved_and_bounded(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        lines = [
+            f"  kworker/0:1-12 [000] d..1 100.000{i:03d}: sched_switch: "
+            f"prev_comm=worker_{i:02d} prev_pid={100 + i} next_comm=swapper/0"
+            for i in range(20)
+        ]
+        payload = ("\n".join(lines) + "\n").encode("ascii")
+        # Ensure payload exceeds max_trace_read_bytes=1024 so a line splits mid-chunk
+        self.assertGreater(len(payload), 1024)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            max_trace_read_bytes=1024,
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer_fd, payload)
+            total_sched = 0
+            for _ in range(5):
+                chunk = sentinel._read_and_clear_trace(pipe_path)
+                total_sched += parse_trace_event_counts(chunk, ("sched_switch",))[
+                    "sched_switch"
+                ]
+            self.assertEqual(total_sched, 20)
+            self.assertEqual(sentinel._trace_partial_line, b"")
+
+            # A stream with no newlines must clamp carry-over buffer to MAX_PARTIAL_LINE_BYTES
+            no_newline = b"X" * (MAX_PARTIAL_LINE_BYTES + 2048)
+            out = sentinel._extract_complete_trace_lines(no_newline)
+            self.assertEqual(out, "")
+            self.assertEqual(len(sentinel._trace_partial_line), MAX_PARTIAL_LINE_BYTES)
+        finally:
+            os.close(writer_fd)
+
+    def test_run_keeps_trace_pipe_fd_open_across_polls_and_closes_in_finally(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        (self.tracing / "trace").unlink()
+
+        real_open = os.open
+        pipe_open_count = 0
+
+        def _counting_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+            nonlocal pipe_open_count
+            if Path(path) == pipe_path:
+                pipe_open_count += 1
+            return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+            )
+            with mock.patch("os.open", side_effect=_counting_open):
+                report = sentinel.run(duration_seconds=0.18, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertGreaterEqual(report["polls"], 2)
+        self.assertEqual(pipe_open_count, 1)
+        self.assertIsNone(sentinel._trace_pipe_fd)
+        self.assertEqual(sentinel._trace_partial_line, b"")
+
+    def test_dmesg_oom_delta_fails_soak_and_gate_2(self) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        oom_snapshots = iter(
+            [
+                {
+                    "accessible": True,
+                    "oom_events": ["[10.0] Out of memory: Killed process 100 (old)"],
+                },
+                {
+                    "accessible": True,
+                    "oom_events": [
+                        "[10.0] Out of memory: Killed process 100 (old)",
+                        "[99.5] Out of memory: Killed process 4242 (qcsuper)",
+                    ],
+                },
+            ]
+        )
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                poll_interval=0.05,
+                oom_fn=lambda: next(oom_snapshots),
+            )
+            report = sentinel.run(duration_seconds=0.06, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertTrue(report["dmesg_accessible"])
+        self.assertEqual(
+            report["new_oom_events"],
+            ["[99.5] Out of memory: Killed process 4242 (qcsuper)"],
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        # Verify Gate 2 fails when latest_soak.json records new_oom_events
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        gates = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=())
+        self.assertEqual(gates["gates"][1]["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
+
+    def test_vmstat_oom_fallback_when_dmesg_inaccessible_fails_soak_and_gate_2(
+        self,
+    ) -> None:
+        pipe_path = self.tracing / "trace_pipe"
+        os.mkfifo(pipe_path)
+        fake_proc = self.root / "proc"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        vmstat_path = fake_proc / "vmstat"
+        vmstat_path.write_text("nr_free_pages 1000\noom_kill 3\n", encoding="ascii")
+
+        call_count = 0
+
+        def _inaccessible_dmesg() -> dict[str, object]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                # Simulate an OOM kill occurring during the soak window
+                vmstat_path.write_text(
+                    "nr_free_pages 900\noom_kill 5\n", encoding="ascii"
+                )
+            return {"accessible": False, "oom_events": []}
+
+        writer_fd = os.open(str(pipe_path), os.O_RDWR | os.O_NONBLOCK)
+        try:
+            sentinel = TracepointSentinel(
+                out_dir=self.out_dir,
+                tracing_dir=self.tracing,
+                sys_root=self.sys_root,
+                proc_root=fake_proc,
+                poll_interval=0.05,
+                oom_fn=_inaccessible_dmesg,
+            )
+            report = sentinel.run(duration_seconds=0.06, install_signals=False)
+        finally:
+            os.close(writer_fd)
+
+        self.assertFalse(report["dmesg_accessible"])
+        self.assertEqual(len(report["new_oom_events"]), 1)
+        self.assertIn("oom_kill increased by 2", report["new_oom_events"][0])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_oom_detected")
+
+        # Verify Gate 2 fails on the recorded vmstat OOM delta
+        soak_path = self.out_dir / "latest_soak.json"
+        saved = json.loads(soak_path.read_text(encoding="utf-8"))
+        saved["elapsed_sec"] = 1205.0
+        saved["lab_cpu_pct"] = 0.2
+        saved["peak_total_rss_mb"] = 120.0
+        write_json_atomic(soak_path, saved)
+        gates = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=())
+        self.assertEqual(gates["gates"][1]["status"], "FAIL")
+        self.assertIn("OOM event(s) detected", gates["gates"][1]["reason"])
 
 
 class TestGraduationGates(unittest.TestCase):
