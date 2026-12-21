@@ -14,7 +14,7 @@
 /* Brand & Signal: WTF Cold #2DCCD3 (live RF energy) | Cold Dark #009CA6 | WTF Hot #E21B79 (alert / target lock / CTA) | Hot Light #F57EB6 */
 /* Ink: #FFFFFF (hero) | #E8ECF4 (primary) | #94A0B8 (secondary) | #8B97AD (muted/metadata) */
 
-:root{--ink-muted:#8b97ad;--ink-secondary:#94a0b8;--accent-hot:#ff4d9e;--ink-on-hot-hover:#05080f;--accent-cold:#2dccd3}
+:root{--ink-muted:#8b97ad;--ink-secondary:#94a0b8;--ink-acked:#8b97ad;--ink-acked-state:#8390a8;--ink-acked-act:#26aeb4;--accent-hot:#ff4d9e;--ink-on-hot-hover:#05080f;--accent-cold:#2dccd3}
 
 :root{
  --ui-border-default:#627394;
@@ -53,7 +53,10 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .fp-card.probe{border:2px dashed #e21b79;padding:7px 9px}
 .alr-act{cursor:pointer;color:#2dccd3;color:var(--accent-cold);margin-left:10px;font-weight:700;font-size:9px;letter-spacing:.6px}
 .alr-act:hover{color:#ff4d9e;color:var(--accent-hot)}
-.alr-acked{opacity:.45}
+.alr-acked{color:#8b97ad;color:var(--ink-acked)}
+.alr-acked .at,.alr-acked .ar,.alr-acked>div:last-child,#alrBox .alr.alr-acked>div:last-child{color:#8b97ad;color:var(--ink-acked)}
+.alr-acked .alr-state{color:#8390a8;color:var(--ink-acked-state)}
+.alr-acked .alr-act{color:#26aeb4;color:var(--ink-acked-act)}
 .alr-state{color:#8b97ad;color:var(--ink-muted);margin-left:8px;font-size:9px}
 #watermark{display:none}
 
@@ -338,6 +341,7 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 #toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);background:#121828;border:1px solid #2dccd3;border-radius:2px;
  color:#ffffff;padding:10px 18px;font-size:12px;display:none;z-index:50;max-width:860px;box-shadow:0 12px 32px rgba(0,0,0,.7)}
 body.night #stage > *,body.night #deckAuthOverlay{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
+body.night .eb-tag,body.night .fp-badge,body.night .sev-HIGHchip,body.night .btn.op-go,body.night .btn.op-go:disabled,body.night .btn.warn:hover,body.night .op-mini.hot:hover{background:#a60f56;color:#ffffff}
 
 /* ==== SPECTRUM FIELD / PRESENCE / GRAPH ==== */
 #v-field{padding:12px 16px;overflow:hidden}
@@ -621,13 +625,13 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
 
 <div id="stage">
  <div id="watermark">TAYLOR.WTF</div>
- <div id="top">
-  <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
+ <header id="top">
+  <h1 id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></h1>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button></div>
+  <div id="tbtns"><span class="tb" id="findBtn" aria-expanded="false">FIND</span><span class="tb" id="opBtn" aria-expanded="false">OP</span><span class="tb on" id="sndBtn" aria-pressed="true">SND</span><span class="tb" id="eyeBtn" aria-pressed="false">EYE</span><span class="tb" id="nightBtn" aria-pressed="false">NIGHT</span><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
- </div>
+ </header>
  <div id="tmrail" style="display:none">
   <span id="tmlbl">TIME MACHINE</span>
   <span id="tmv">LIVE</span>
@@ -637,7 +641,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   <span id="tmlv" class="tmbtn hot">LIVE</span>
  </div>
  <div id="workspace">
-  <div id="tabs">
+  <nav id="tabs" aria-label="Deck views">
    <div class="tab on" data-v="hud"><span class="nav-num">01</span><span class="nav-lbl">HUD</span></div>
    <div class="tab" data-v="wifi"><span class="nav-num">02</span><span class="nav-lbl">WI-FI</span></div>
    <div class="tab" data-v="lte"><span class="nav-num">03</span><span class="nav-lbl">LTE</span></div>
@@ -647,8 +651,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    <div class="tab" data-v="pres"><span class="nav-num">07</span><span class="nav-lbl">PRES</span></div>
    <div class="tab" data-v="graph"><span class="nav-num">08</span><span class="nav-lbl">GRAPH</span></div>
    <div class="tab" data-v="act"><span class="nav-num">09</span><span class="nav-lbl">ACT</span></div>
-  </div>
-  <div id="main">
+  </nav>
+  <main id="main">
    <div class="view on scroll-region" id="v-hud" tabindex="0" role="region" aria-label="HUD view">
     <div id="scopeBay">
      <div id="scopeHead">
@@ -657,8 +661,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <span class="sc-key"><i class="sk-c" aria-hidden="true"></i><em class="sk-ln sk-ln-c" aria-hidden="true"></em>LIVE<i class="sk-h" aria-hidden="true"></i><em class="sk-ln sk-ln-h" aria-hidden="true"></em>[LOCK] WATCH / LOCK</span>
       <div id="occ"></div>
      </div>
-     <canvas id="hudScopeC" width="1818" height="404"></canvas>
-     <div id="tlcWrap"><canvas id="tlc" width="1818" height="58"></canvas></div>
+     <canvas id="hudScopeC" width="1818" height="404" role="img" aria-label="Live RF spectrum and emitter scope"></canvas>
+     <div id="tlcWrap"><canvas id="tlc" width="1818" height="58" role="img" aria-label="RF activity timeline"></canvas></div>
     </div>
     <div id="estateBar">
       <span class="eb-t">ESTATE</span>
@@ -689,8 +693,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       </div>
      </div>
      <div id="opDock">
-      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
-      <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
+      <div class="pan-hd"><h2 id="opTitle" style="font:inherit;letter-spacing:inherit;margin:0">OP &middot; RECON01</h2><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
+      <div id="opStage"><canvas id="opCanvas" width="276" height="316" role="img" aria-label="Reactive operator visual avatar"></canvas></div>
       <div id="opBio">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
        <div class="op-row"><span class="op-k">PEAK RX</span><span class="op-v" id="opPeak">-- dBm</span></div>
@@ -701,12 +705,12 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      </div>
      <div class="hudR">
       <div id="phyMod">
-       <div class="pan-hd"><span>PHY OSCILLOSCOPE &middot; 0xB112</span><span class="r">antenna RX &middot; dBm</span></div>
+       <h2 class="pan-hd"><span>PHY OSCILLOSCOPE &middot; 0xB112</span><span class="r">antenna RX &middot; dBm</span></h2>
        <div id="pTiles"></div>
-       <div class="spkcard"><canvas id="spk" width="524" height="132"></canvas></div>
+       <div class="spkcard"><canvas id="spk" width="524" height="132" role="img" aria-label="PHY oscilloscope antenna RX sparkline"></canvas></div>
       </div>
       <div id="alrMod">
-       <div class="pan-hd"><span>ANOMALY STREAM</span><span class="r">watchdog rules &middot; newest first</span></div>
+       <h2 class="pan-hd"><span>ANOMALY STREAM</span><span class="r">watchdog rules &middot; newest first</span></h2>
        <div id="alrBox" class="scroll-region" tabindex="0" role="group" aria-label="Anomaly stream"></div>
        <div id="alrFoot"><span>WATCHDOG TELEMETRY</span><span id="alrCount">0 EVENTS</span><span class="alr-act" id="alrExport">EXPORT LEDGER</span></div>
       </div>
@@ -715,15 +719,15 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
    <div class="view scroll-region" id="v-wifi" tabindex="0" role="region" aria-label="Wi-Fi view">
     <div id="heatBay">
-     <div class="h2">AIRSPACE OCCUPANCY HEATMAP <span class="r" id="heatMeta">6H · 5-MIN BUCKETS</span></div>
-     <canvas id="heatC" width="1818" height="240"></canvas>
+     <h2 class="h2">AIRSPACE OCCUPANCY HEATMAP <span class="r" id="heatMeta">6H · 5-MIN BUCKETS</span></h2>
+     <canvas id="heatC" width="1818" height="240" role="img" aria-label="Airspace occupancy heatmap"></canvas>
     </div>
     <div class="grid3" id="sensorCards"></div>
     <div id="fpBay">
-     <div class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">bss ledger + probe-only macs</span></div>
+     <h2 class="h2">DEVICE FINGERPRINTS <span class="r" id="fpMeta">bss ledger + probe-only macs</span></h2>
      <div id="fpGrid"></div>
     </div>
-    <div class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></div>
+    <h2 class="h2" style="margin-top:16px">WI-FI BSS OBSERVATIONS <span class="r">live scan set, sorted by RSSI</span></h2>
     <div class="tbl-scroll scroll-region" tabindex="0" role="region" aria-label="Wi-Fi BSS observations table"><div class="tbl-inner">
      <div class="row conhead">
       <div class="rt">BSSID</div><div class="ri">SSID</div>
@@ -739,97 +743,97 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    <div class="view scroll-region" id="v-lte" tabindex="0" role="region" aria-label="LTE view">
     <div class="grid2">
      <div class="card">
-      <div class="h2">DECODED CELLS <span class="r">diag-sourced, persists across churn</span></div>
+      <h2 class="h2">DECODED CELLS <span class="r">diag-sourced, persists across churn</span></h2>
       <div id="lteCells"></div>
-      <div class="h2" style="margin-top:16px">RING FILES <span class="r" id="ringCount"></span></div>
+      <h2 class="h2" style="margin-top:16px">RING FILES <span class="r" id="ringCount"></span></h2>
       <div id="ringList" class="kv scroll-region" tabindex="0" role="group" aria-label="Ring files" style="max-height:170px;overflow-y:auto"></div>
      </div>
      <div class="card">
-      <div class="h2">PHY RSSI &middot; 24H <span class="r">0xB112 antenna RX level, dBm</span></div>
-      <canvas id="phyBig" width="820" height="230"></canvas>
-      <div class="h2" style="margin-top:16px">DECODE STATS</div>
+      <h2 class="h2">PHY RSSI &middot; 24H <span class="r">0xB112 antenna RX level, dBm</span></h2>
+      <canvas id="phyBig" width="820" height="230" role="img" aria-label="24-hour PHY RSSI antenna RX chart"></canvas>
+      <h2 class="h2" style="margin-top:16px">DECODE STATS</h2>
       <div id="decStats" class="kv"></div>
       </div>
       </div>
       <div class="card" id="lteTruthBay">
-      <div class="h2">MODEM TRUTH LEDGER <span class="r" id="lteTruthMeta">24H CELL TIMELINE · SIM HONESTY</span></div>
-      <canvas id="lteC" width="1782" height="190"></canvas>
+      <h2 class="h2">MODEM TRUTH LEDGER <span class="r" id="lteTruthMeta">24H CELL TIMELINE · SIM HONESTY</span></h2>
+      <canvas id="lteC" width="1782" height="190" role="img" aria-label="24-hour modem truth ledger LTE cell timeline"></canvas>
       <div id="lteTruthKv" class="kv" style="margin-top:10px"></div>
       </div>
    </div>
    <div class="view scroll-region" id="v-alr" tabindex="0" role="region" aria-label="Alerts view">
     <div class="grid2">
      <div class="card">
-      <div class="h2">RULES ARMED <span class="r">watchdog engine</span></div>
+      <h2 class="h2">RULES ARMED <span class="r">watchdog engine</span></h2>
       <div id="rulesList"></div>
-      <div class="h2" style="margin-top:18px">HOME ASSISTANT</div>
+      <h2 class="h2" style="margin-top:18px">HOME ASSISTANT</h2>
       <div id="haBox" class="kv"></div>
      </div>
      <div class="card scroll-region" tabindex="0" role="group" aria-label="Alerts list" style="max-height:920px;overflow-y:auto">
-      <div class="h2">ALERTS <span class="r">every alert carries sev, rule, time</span></div>
+      <h2 class="h2">ALERTS <span class="r">every alert carries sev, rule, time</span></h2>
       <div id="alertRows"></div>
      </div>
     </div>
    </div>
    <div class="view scroll-region" id="v-fx" tabindex="0" role="region" aria-label="Forensics view">
     <div class="card" style="margin-bottom:14px">
-     <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></div>
+     <h2 class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></h2>
      <div class="fx-key" id="wfLegend"></div>
-     <canvas id="wf" width="1660" height="300"></canvas>
+     <canvas id="wf" width="1660" height="300" role="img" aria-label="60-minute Wi-Fi band waterfall"></canvas>
     </div>
     <div class="card" style="margin-bottom:14px">
-     <div class="h2">PRESENCE HEAT <span class="r">7 days x 24 hours &middot; numeric detections per hour</span></div>
+     <h2 class="h2">PRESENCE HEAT <span class="r">7 days x 24 hours &middot; numeric detections per hour</span></h2>
      <div class="fx-key" id="heatLegend"></div>
-     <canvas id="heat" width="1660" height="160"></canvas>
+     <canvas id="heat" width="1660" height="160" role="img" aria-label="7-day by 24-hour presence heat matrix"></canvas>
     </div>
     <div class="card" style="margin-bottom:14px">
-     <div class="h2">CAPTURE EVIDENCE <span class="r">SHA256 manifest per completed ring file + nightly CSV export bundles</span></div>
+     <h2 class="h2">CAPTURE EVIDENCE <span class="r">SHA256 manifest per completed ring file + nightly CSV export bundles</span></h2>
      <div class="legend" style="margin-bottom:10px" id="fxLegend"></div>
      <div class="btn" id="btnExport">EXPORT NOW (CSV + HASH MANIFEST)</div>
     </div>
     <div class="card">
-     <div class="h2">EXPORT BUNDLES <span class="r">click a table to download its CSV</span></div>
+     <h2 class="h2">EXPORT BUNDLES <span class="r">click a table to download its CSV</span></h2>
      <div id="exportsList"></div>
     </div>
     <div class="card">
-     <div class="h2">PROVENANCE VAULT <span class="r" id="vaultMeta">ring manifest · sha256 re-verify</span></div>
+     <h2 class="h2">PROVENANCE VAULT <span class="r" id="vaultMeta">ring manifest · sha256 re-verify</span></h2>
      <div id="vaultRows" class="kv scroll-region" tabindex="0" role="group" aria-label="Provenance vault" style="max-height:260px;overflow-y:auto"></div>
     </div>
    </div>
    <div class="view" id="v-field">
-    <div id="fpBay2" class="h2" style="margin-bottom:8px">FIELD PROVENANCE <span class="r" id="fpProvMeta">gnss honesty + evidence counts</span></div>
+    <h2 id="fpBay2" class="h2" style="margin-bottom:8px">FIELD PROVENANCE <span class="r" id="fpProvMeta">gnss honesty + evidence counts</span></h2>
     <div id="fpProv" class="kv" style="margin-bottom:10px"></div>
     <div id="fbar">
-     <span class="tb on" data-l="wifi">WI-FI</span><span class="tb on" data-l="lte">LTE</span><span class="tb on" data-l="evt">EVENTS</span><span class="tb on" data-l="watch">WATCH</span>
+     <span class="tb on" data-l="wifi" aria-pressed="true">WI-FI</span><span class="tb on" data-l="lte" aria-pressed="true">LTE</span><span class="tb on" data-l="evt" aria-pressed="true">EVENTS</span><span class="tb on" data-l="watch" aria-pressed="true">WATCH</span>
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
-    <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
+    <div id="fieldWrap"><canvas id="field" width="1864" height="1010" role="img" aria-label="24-hour frequency versus time RF spectrum field"></canvas></div>
    </div>
    <div class="view scroll-region" id="v-pres" tabindex="0" role="region" aria-label="Presence view">
-    <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
+    <h2 class="h2">PRESENCE <span class="r" id="presCount"></span></h2>
     <div id="presNow"></div>
     <div class="fx-key" id="presLegend"></div>
     <div id="presGrid" class="scroll-region" tabindex="0" role="group" aria-label="Presence grid"></div>
-    <div class="h2" style="margin-top:14px">PRESENCE LEDGER <span class="r" id="presLedgerMeta">who · when · how long · labeled</span></div>
+    <h2 class="h2" style="margin-top:14px">PRESENCE LEDGER <span class="r" id="presLedgerMeta">who · when · how long · labeled</span></h2>
     <div id="presLedger" class="kv scroll-region" tabindex="0" role="group" aria-label="Presence ledger" style="max-height:260px;overflow-y:auto"></div>
    </div>
    <div class="view scroll-region" id="v-graph" tabindex="0" role="region" aria-label="Graph view">
-    <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
-    <canvas id="graphC" width="1816" height="940"></canvas>
-    <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
+    <h2 class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></h2>
+    <canvas id="graphC" width="1816" height="940" role="img" aria-label="Co-presence relationship network graph"></canvas>
+    <h2 class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></h2>
     <label class="sr-only" for="sigSel">Signal Lab contact</label>
     <select id="sigSel" class="ui-ctrl ui-select"></select>
-    <canvas id="sigC" width="1816" height="260"></canvas>
+    <canvas id="sigC" width="1816" height="260" role="img" aria-label="Selected contact RSSI signal history chart"></canvas>
    </div>
    <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
-    <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
-    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:11px;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
+    <h2 class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></h2>
+    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:11px;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol" aria-pressed="false">PATROL</span><span class="btn sm" data-s="hunt" aria-pressed="false">HUNT</span><span class="btn sm" data-s="sleep" aria-pressed="false">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
-    <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
+    <h2 class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></h2>
     <div id="actLog" class="kv scroll-region" tabindex="0" role="group" aria-label="Command receipts" style="max-height:240px;overflow-y:auto"></div>
    </div>
-  </div>
+  </main>
  </div>
  <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Shift report">
   <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
@@ -840,8 +844,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  <div id="drawer" class="ovl scroll-region" tabindex="0" role="region" aria-label="Contact details">
   <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
   <div id="dwB"></div>
-  <canvas id="dwC" width="860" height="160"></canvas>
-  <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
+  <canvas id="dwC" width="860" height="160" role="img" aria-label="Contact dossier RSSI signal history chart"></canvas>
+  <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS" aria-pressed="false">WATCH</span></div>
   <div id="dwNErr" class="field-err" role="alert"></div>
  </div>
  <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Contact search">
@@ -1841,8 +1845,8 @@ function renderLte(){var s=M.state||{},i;
  for(i=0;i<cells.length;i++){var c=cells[i];
   var bd=bandOf(c.earfcn),fr=bandFreq(bd,c.earfcn);
   var mib=c.mib||{};
-  html+='<div class="card" style="margin-bottom:14px"><div class="h2">PCI '+(c.pci!=null?c.pci:"?")+
-   ' - EARFCN '+(c.earfcn!=null?c.earfcn:"?")+' ('+bd+(fr?" "+fr.dl+"/"+fr.ul+" MHz":"")+')</div>'+
+  html+='<div class="card" style="margin-bottom:14px"><h2 class="h2">PCI '+(c.pci!=null?c.pci:"?")+
+   ' - EARFCN '+(c.earfcn!=null?c.earfcn:"?")+' ('+bd+(fr?" "+fr.dl+"/"+fr.ul+" MHz":"")+')</h2>'+
    '<div class="kv"><div class="k">RSRP</div><div class="v">'+(c.rsrp!=null?c.rsrp+" dBm":"not decoded (SIM-less)")+'</div>'+
    '<div class="k">TAC</div><div class="v">'+esc(c.tac!=null?c.tac:"not decoded")+'</div>'+
    '<div class="k">MIB fingerprint</div><div class="v">'+(mib.dl_bw?("dl-BW "+mib.dl_bw+" / PHICH "+mib.phich+" / schedBR "+mib.sched_br+" / partEARFCN "+mib.part_earfcn):"no MIB yet")+'</div>'+
@@ -1899,7 +1903,7 @@ function renderFx(){var s=M.state||{},i;
   for(var t in tabs){if(tabs.hasOwnProperty(t)){
    links+='<a class="btn sm" href="/api/exportfile?dir='+encodeURIComponent(e.dir)+'&table='+encodeURIComponent(t)+'">'+t.toUpperCase()+
     ' ('+tabs[t][0]+')</a>';}}
-  html+='<div class="card" style="margin-bottom:14px"><div class="h2">'+esc(e.dir)+'</div>'+links+'</div>';}
+  html+='<div class="card" style="margin-bottom:14px"><h2 class="h2">'+esc(e.dir)+'</h2>'+links+'</div>';}
  if(!html)html='<div class="quiet">NO EXPORTS YET - run one above or wait for 00:00</div>';
  $("exportsList").innerHTML=html;}
 var FXLOADED=false,FXEXPORTS=null,FXEXPORTS_TOTAL=0,FXEXPORTS_RETURNED=0;
@@ -2089,11 +2093,11 @@ function saveKeysEnabled(on){
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
  var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
- if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";return;}
+ if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";if($("findBtn"))$("findBtn").setAttribute("aria-expanded","false");var opd=$("opDrawer");if(opd)opd.style.display="none";if($("opBtn"))$("opBtn").setAttribute("aria-expanded","false");return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
  if(ev.ctrlKey||ev.metaKey)return;
  if(!KEYS_ENABLED&&!ev.altKey)return;
- if(ev.key==="/"){ev.preventDefault();$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
+ if(ev.key==="/"){ev.preventDefault();$("pal").style.display="block";if($("findBtn"))$("findBtn").setAttribute("aria-expanded","true");$("palI").value="";palList("");$("palI").focus();return;}
  if(/^[1-9]$/.test(ev.key)){
   var order=getViewOrder(),idx=Number(ev.key)-1;
   if(idx>=0&&idx<order.length){
@@ -2730,7 +2734,7 @@ function openDrawer(skey,opts){if(!skey)return;
    clearFieldError(dwN,dwNErr);
    DW_NOTE_DIRTY=false;
   }
-  $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
+  $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";$("dwS").setAttribute("aria-pressed",d.watch?"true":"false");DW.watch=d.watch;
   $("drawer").style.display="block";drawDW();}).catch(function(){});}
 function drawDW(){var c=$("dwC");if(!c||!DW)return;var x=c.getContext("2d");var pts=(DW.hist||[]).slice().sort(function(a,b){return a[0]-b[0];});
  x.fillStyle="#000";x.fillRect(0,0,860,160);
@@ -2760,6 +2764,7 @@ $("dwS").onclick=function(){if(!DW)return;
    if(DW&&DW.key===targetKey){
     DW.watch=nextWatch;
     $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
+    $("dwS").setAttribute("aria-pressed",nextWatch?"true":"false");
     clearFieldError(inp,errEl);
    }
    fm();
@@ -2807,15 +2812,15 @@ function palList(q){var cons=normContacts(),out=[],i;
  $("palL").innerHTML=out.join("")||"";}
 $("palL").onclick=function(ev){var t=ev.target;
  while(t&&t!==$("palL")&&!t.getAttribute("data-k")&&!t.getAttribute("data-c"))t=t.parentNode;
- if(t&&t.getAttribute("data-k")){$("pal").style.display="none";openDrawer(t.getAttribute("data-k"));}
- else if(t&&t.getAttribute("data-c")){$("pal").style.display="none";runCmd(t.getAttribute("data-c"));}};
-$("findBtn").onclick=function(){$("pal").style.display="block";$("palI").value="";palList("");};
-$("palX").onclick=function(){$("pal").style.display="none";};
+ if(t&&t.getAttribute("data-k")){$("pal").style.display="none";if($("findBtn"))$("findBtn").setAttribute("aria-expanded","false");openDrawer(t.getAttribute("data-k"));}
+ else if(t&&t.getAttribute("data-c")){$("pal").style.display="none";if($("findBtn"))$("findBtn").setAttribute("aria-expanded","false");runCmd(t.getAttribute("data-c"));}};
+$("findBtn").onclick=function(){$("pal").style.display="block";this.setAttribute("aria-expanded","true");$("palI").value="";palList("");};
+$("palX").onclick=function(){$("pal").style.display="none";if($("findBtn"))$("findBtn").setAttribute("aria-expanded","false");};
 $("palI").onkeyup=function(ev){palList(this.value);
  if(ev.key==="Enter"){var f=$("palL").querySelector(".pr");if(f)f.click();}};
-$("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");if(SND)sfx("detent");};
-$("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");sfx("detent");};
-$("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.classList.toggle("night",NIGHT);this.className="tb"+(NIGHT?" on":"");sfx("detent");};
+$("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");this.setAttribute("aria-pressed",SND?"true":"false");if(SND)sfx("detent");};
+$("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");this.setAttribute("aria-pressed",EYE?"true":"false");sfx("detent");};
+$("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.classList.toggle("night",NIGHT);this.className="tb"+(NIGHT?" on":"");this.setAttribute("aria-pressed",NIGHT?"true":"false");sfx("detent");};
 function syncKeysBtn(){
  var kb=$("keysBtn");if(!kb)return;
  kb.textContent=KEYS_ENABLED?"KEYS":"KEYS OFF";
@@ -3188,7 +3193,7 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
 setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
-  FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
+  FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");el.setAttribute("aria-pressed",FL[k]?"true":"false");
   if(k==="wifi"||k==="lte")buildField();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F)return;
  var r=this.getBoundingClientRect();
@@ -3700,12 +3705,15 @@ function drawGraph(){if(!GN)return;var c=$("graphC"),x=c.getContext("2d"),W=c.wi
 })();
 // ================= W5 SCENES =================
 var SCENE=localStorage.getItem("deck_scene")||"patrol";
+function syncSceneBtns(sc){var sbs=document.querySelectorAll("#sceneRow .btn[data-s]");for(var i=0;i<sbs.length;i++){sbs[i].setAttribute("aria-pressed",sbs[i].getAttribute("data-s")===sc?"true":"false");}}
 function applyScene(sc){SCENE=sc;localStorage.setItem("deck_scene",sc);
  var lb=$("sceneLbl");if(lb)lb.textContent=" // "+sc.toUpperCase();
+ syncSceneBtns(sc);
  document.body.classList.toggle("sleep",sc==="sleep");
  if(sc==="patrol"){setView("hud");if(!SND)$("sndBtn").click();}
  if(sc==="hunt"){setView("graph");if(!SND)$("sndBtn").click();}
  if(sc==="sleep"){setView("hud");if(SND)$("sndBtn").click();}}
+syncSceneBtns(SCENE);
 var sr=$("sceneRow");if(sr)sr.onclick=function(ev){var t=ev.target;
  while(t&&t!==sr&&!t.getAttribute("data-s"))t=t.parentNode;
  if(t){var m={"data-s":"patrol"};applyScene(t.getAttribute("data-s"));}};
@@ -3890,8 +3898,8 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
- function closeOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="none";}
+ function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="block";var ob=$("opBtn");if(ob&&ob.setAttribute)ob.setAttribute("aria-expanded","true");loadOperators();}
+ function closeOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="none";var ob=$("opBtn");if(ob&&ob.setAttribute)ob.setAttribute("aria-expanded","false");}
  var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
  var og=$("opGenBtn");if(og)og.onclick=openOpDrawer;
  var ox=$("opDrwX");if(ox)ox.onclick=closeOpDrawer;

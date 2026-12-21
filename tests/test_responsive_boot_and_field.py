@@ -166,7 +166,7 @@ class TestStaticConstraints(unittest.TestCase):
         self.assertNotRegex(style, r"display\s*:\s*grid\b")
         self.assertNotRegex(style, r"aspect-ratio\s*:")
         self.assertNotIn("ResizeObserver", html)
-        self.assertIn('<canvas id="field" width="1864" height="1010"></canvas>', html)
+        self.assertRegex(html, r'<canvas id="field" width="1864" height="1010"(?:\s+[^>]*)?></canvas>')
         self.assertIn("function syncBootLayout()", html)
         self.assertIn("orientationchange", html)
 

@@ -189,7 +189,7 @@ const DEFAULT = {
     { name: "Movie", rooms: { living_room: 20, dining_room: 0, kitchen: 0, hallway: 4, bedroom: 0 } }
   ]
 };
-const ico = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const ico = (d, extra) => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const ICON = {
   home: ico('<path d="M3 21h18M6 21V9l6-5 6 5v12"/>'),
   power: ico('<path d="M12 3v9"/><path d="M6.6 6.6a8 8 0 1 0 10.8 0"/>'),
@@ -216,6 +216,7 @@ const STYLE = `
 .amap #sceneBtns>button{margin:3px 10px 3px 0}
 .amap .brand{display:flex;align-items:center;flex-shrink:0;color:${P.txt};font-weight:600;letter-spacing:.22em;
  text-transform:uppercase;font-size:11px}
+.amap .brand .ttl{margin:0;font:inherit;letter-spacing:inherit}
 .amap .brand>*+*{margin-left:8px}
 .amap .brand svg{width:14px;height:14px;color:${P.ui};flex-shrink:0}
 .amap .chips{display:flex;flex-wrap:wrap;align-items:center;color:${P.dim};font-size:13px;letter-spacing:.06em;
@@ -327,6 +328,7 @@ const STYLE = `
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item:hover .sub{color:#8fa2b4}
 .amap .item input{flex:1;min-height:28px;padding:4px 6px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
@@ -358,6 +360,7 @@ const STYLE = `
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
+.amap .swatch.dk{color:#f8fafc}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
@@ -367,7 +370,7 @@ const STYLE = `
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
-.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
+.amap .achip.stop{background:${P.panel2};color:#f0716c;min-width:60px;flex:0 0 auto;padding:0 14px}
 .amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:11px;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
@@ -408,27 +411,27 @@ const STYLE = `
 `;
 const SKELETON = `
 <header>
-  <div class="brand"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><span class="ttl"></span></div>
+  <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M3 21V7l9-4 9 4v14"/><path d="M9 21v-6h6v6"/></svg><h1 class="ttl"></h1></div>
   <div class="chips" id="chips"></div>
-  <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
+  <button id="bHermes" class="hermes" aria-pressed="false" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
-  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
+  <button id="bUndo" class="icon hide" aria-label="Undo" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
   <span id="sceneBtns"></span>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
-  <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
+  <button id="bEdit" aria-pressed="false" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <button id="bGear" class="icon hide" aria-label="Connection settings" title="Connection">${ICON.gear}</button>
+  <button id="bHome" class="icon" aria-label="Reset view" title="Reset view">${ICON.home}</button>
 </header>
 <main>
   <div id="stage">
-    <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
+    <svg class="map" id="svg" role="img" aria-label="Apartment floorplan and lighting map" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
       <defs id="gDefs"></defs>
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
-    <div id="toast"></div>
+    <div id="toast" role="status" aria-live="polite"></div>
     <div id="sheet"></div>
   </div>
   <aside id="aside">
@@ -440,18 +443,19 @@ const SKELETON = `
 <dialog id="dlgSettings">
   <b>Connection</b>
   <div id="connState" style="color:${P.dim};font-size:11px;margin:10px 0 2px"></div>
-  <label>Access token (blank = reuse the HA browser session)</label>
+  <label for="tok">Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
-  <label>Origin (blank = same server as this page)</label>
+  <label for="origin">Origin (blank = same server as this page)</label>
   <input id="origin" placeholder="http://192.168.0.127:8123" autocapitalize="none">
-  <label>Brightness mode</label>
+  <label for="bmode">Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
 </dialog>
 <dialog id="dlgImport">
   <b>Import layout</b>
-  <label>Paste layout JSON, or load a file</label>
+  <label for="fileIn">Load layout JSON file</label>
   <input id="fileIn" type="file" accept=".json,application/json">
+  <label for="jsonIn">Paste layout JSON</label>
   <textarea id="jsonIn" rows="8" style="font-size:11px"></textarea>
   <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
 </dialog>`;
@@ -488,8 +492,8 @@ const SWATCHES = [
   { n: "Green", h: 132, s: 85 },
   { n: "Teal", h: 176, s: 85 },
   { n: "Sky", h: 200, s: 85 },
-  { n: "Blue", h: 225, s: 92 },
-  { n: "Violet", h: 266, s: 80 },
+  { n: "Blue", h: 225, s: 92, dk: true },
+  { n: "Violet", h: 266, s: 80, dk: true },
   { n: "Magenta", h: 305, s: 88 },
   { n: "Pink", h: 332, s: 62 }
 ];
@@ -780,6 +784,7 @@ class MapCore {
       this._vRendered = next;
       b.classList.remove("st-idle", "st-listening", "st-transcribing", "st-thinking", "st-speaking", "st-offline");
       b.classList.add("st-" + next);
+      if (b.setAttribute) b.setAttribute("aria-pressed", next === "listening" ? "true" : "false");
       const htx = b.querySelector(".htx");
       if (htx) {
         htx.textContent = {
@@ -2082,7 +2087,7 @@ class MapCore {
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
       <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
+      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? (w.dk ? " dk" : "") : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
@@ -2196,7 +2201,9 @@ class MapCore {
     this.EDIT = on;
     this.selected = null;
     this.wrap.classList.toggle("edit", on);
-    this.el("#bEdit").classList.toggle("hide", on);
+    const bEdit = this.el("#bEdit");
+    bEdit.classList.toggle("hide", on);
+    if (bEdit.setAttribute) bEdit.setAttribute("aria-pressed", on ? "true" : "false");
     this.el("#bDone").classList.toggle("hide", !on);
     this.el("#bUndo").classList.toggle("hide", on ? !this.undoStack.length : true);
     this.el("#hint").textContent = on ? HINT_EDIT : HINT_LIVE;

@@ -130,9 +130,9 @@ if (!Array.prototype.flatMap) {
     ov.innerHTML =
       '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
         '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
-        '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
+        '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>' +
         '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:10px">' +
-        '<div id="deckAuthErr" style="color:#e2554f;font-size:12px;min-height:18px;margin-bottom:10px"></div>' +
+        '<div id="deckAuthErr" role="alert" style="color:#e2554f;font-size:12px;min-height:18px;margin-bottom:10px"></div>' +
         '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
       '</div>';
     document.body.appendChild(ov);
