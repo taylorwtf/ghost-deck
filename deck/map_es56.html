@@ -20,7 +20,7 @@
   #deckAuthInput{border:1px solid #627394;border-color:var(--ui-border-default,#627394)}
   #deckAuthInput:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
   #deckAuthBtn{border:1px solid #2dccd3;border-color:var(--ui-border-active,#2dccd3)}
-  .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,#tray:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+  .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap .room:focus,.amap g.lamp:focus,#tray:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
   #tray:focus{outline-offset:-2px}
   .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
@@ -121,11 +121,138 @@ if (!Array.prototype.flatMap) {
   var origFetch = window.fetch;
   var authPromptOpen = false;
 
+  var MapModalFocus = (function () {
+    var FOCUS_SEL = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+    var stack = [];
+    function isVisible(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (document.body && !document.body.contains(el)) return false;
+      if (window.getComputedStyle) {
+        var st = window.getComputedStyle(el);
+        if (!st || st.display === "none" || st.visibility === "hidden") return false;
+      }
+      return el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0);
+    }
+    function getFocusable(container) {
+      if (!container || !container.querySelectorAll) return [];
+      var nodes = container.querySelectorAll(FOCUS_SEL), out = [], i;
+      for (i = 0; i < nodes.length; i++) {
+        if (isVisible(nodes[i])) out.push(nodes[i]);
+      }
+      return out;
+    }
+    function prune() {
+      var next = [], i;
+      for (i = 0; i < stack.length; i++) {
+        var item = stack[i];
+        if (item && item.el && isVisible(item.el)) next.push(item);
+      }
+      stack = next;
+    }
+    function findIdx(el) {
+      for (var i = 0; i < stack.length; i++) { if (stack[i].el === el) return i; }
+      return -1;
+    }
+    function top() {
+      prune();
+      return stack.length ? stack[stack.length - 1] : null;
+    }
+    function open(el, opts) {
+      if (!el) return;
+      opts = opts || {};
+      var idx = findIdx(el);
+      var opener = opts.opener !== undefined ? opts.opener : (idx >= 0 ? stack[idx].opener : document.activeElement);
+      var entry = {
+        el: el,
+        opener: opener,
+        resolveOpener: typeof opts.resolveOpener === "function" ? opts.resolveOpener : null,
+        onClose: typeof opts.onClose === "function" ? opts.onClose : null,
+        dismissOnEscape: opts.dismissOnEscape !== false
+      };
+      if (idx >= 0) stack.splice(idx, 1);
+      stack.push(entry);
+      if (opts.focus !== false) {
+        var target = opts.initialFocus || null;
+        if (!target || !isVisible(target)) {
+          var list = getFocusable(el);
+          target = list.length ? list[0] : el;
+        }
+        if (target && typeof target.focus === "function") {
+          try { target.focus(); } catch (e) {}
+        }
+      }
+    }
+    function close(el, opts) {
+      opts = opts || {};
+      var idx = findIdx(el);
+      if (idx < 0) return null;
+      var entry = stack.splice(idx, 1)[0];
+      var opener = entry ? entry.opener : null;
+      if (opts.restoreFocus !== false) {
+        var target = opener;
+        if ((!target || (document.body && !document.body.contains(target))) && entry && entry.resolveOpener) {
+          try { target = entry.resolveOpener(); } catch (e) { target = null; }
+        }
+        if (target && typeof target.focus === "function" && (!document.body || document.body.contains(target))) {
+          try { target.focus(); } catch (e) {}
+        }
+      }
+      return opener;
+    }
+    function isOpen(el) {
+      prune();
+      if (el) return findIdx(el) >= 0;
+      return stack.length > 0;
+    }
+    document.addEventListener("keydown", function (ev) {
+      var cur = top();
+      if (!cur) return;
+      var key = ev.key || "";
+      var code = ev.keyCode || 0;
+      if (key === "Escape" || code === 27) {
+        if (cur.dismissOnEscape) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (cur.onClose) cur.onClose();
+          else close(cur.el);
+        }
+        return;
+      }
+      if (key === "Tab" || code === 9) {
+        var list = getFocusable(cur.el);
+        if (!list.length) {
+          ev.preventDefault();
+          if (cur.el && typeof cur.el.focus === "function") { try { cur.el.focus(); } catch (e) {} }
+          return;
+        }
+        var first = list[0], last = list[list.length - 1], act = document.activeElement;
+        if (ev.shiftKey) {
+          if (act === first || act === cur.el || !cur.el.contains(act)) {
+            ev.preventDefault();
+            try { last.focus(); } catch (e) {}
+          }
+        } else {
+          if (act === last || !cur.el.contains(act)) {
+            ev.preventDefault();
+            try { first.focus(); } catch (e) {}
+          }
+        }
+      }
+    }, true);
+    return { open: open, close: close, isOpen: isOpen, getFocusable: getFocusable };
+  })();
+  window.MapModalFocus = MapModalFocus;
+
   function showDeckAuthPrompt() {
     if (authPromptOpen || document.getElementById("deckAuthOverlay")) return;
     authPromptOpen = true;
+    var authOpener = document.activeElement;
     var ov = document.createElement("div");
     ov.id = "deckAuthOverlay";
+    ov.setAttribute("role", "dialog");
+    ov.setAttribute("aria-modal", "true");
+    ov.setAttribute("aria-label", "Map authentication required");
+    ov.setAttribute("tabindex", "-1");
     ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
       '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
@@ -206,7 +333,10 @@ if (!Array.prototype.flatMap) {
       inp.onkeydown = function (ev) {
         if (ev && (ev.key === "Enter" || ev.keyCode === 13)) submit();
       };
+      MapModalFocus.open(ov, { opener: authOpener, initialFocus: inp, dismissOnEscape: false });
       setTimeout(function () { try { inp.focus(); } catch (e) {} }, 50);
+    } else {
+      MapModalFocus.open(ov, { opener: authOpener, dismissOnEscape: false });
     }
   }
 

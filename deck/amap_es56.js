@@ -250,7 +250,7 @@ const STYLE = `
 .amap .grid path.major{stroke:${P.line2};opacity:.72}
 .amap .room{stroke-width:2;fill-opacity:.09;stroke-opacity:.72;transition:fill-opacity .18s,stroke-opacity .18s;cursor:pointer}
 .amap .room.lit{fill-opacity:.20;stroke-opacity:1}
-.amap .room:hover{fill-opacity:.15}
+.amap .room:hover,.amap .room:focus{fill-opacity:.18;stroke-opacity:1}
 .amap .room.sel{stroke:${P.ui};stroke-opacity:1;fill-opacity:.22;stroke-dasharray:6 4}
 .amap .roomtex{pointer-events:none;stroke:none}
 .amap .door-gap{stroke:${P.stage};stroke-width:6;stroke-linecap:butt}
@@ -303,11 +303,11 @@ const STYLE = `
 .amap g.lit .ring{stroke:${P.lamp}}
 .amap g.lit .core{fill:${P.lamp}}
 .amap g.lamp{cursor:pointer}
-.amap g.lamp:hover .ring,.amap g.lamp.sel .ring{stroke:${P.ui};stroke-width:2.5}
+.amap g.lamp:hover .ring,.amap g.lamp:focus .ring,.amap g.lamp.sel .ring{stroke:${P.ui};stroke-width:2.5}
 .amap g.lamp.press .ring{transform:scale(1.18);stroke-width:3}
 .amap .lbl{fill:${P.txt};font-size:11px;letter-spacing:.6px;pointer-events:none;opacity:0;transition:opacity .15s;
  paint-order:stroke;stroke:${P.stage};stroke-width:4px}
-.amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
+.amap g.lamp:hover .lbl,.amap g.lamp:focus .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}
 .amap .vtx{fill:${P.stage};stroke:${P.ui};stroke-width:1.5;cursor:move}
 .amap .vtx:hover{fill:${P.ui}}
 .amap .vtx.shared{fill:${P.ui};stroke:${P.stage}}
@@ -321,7 +321,9 @@ const STYLE = `
 .amap #tray{overflow-y:auto;flex:1 1 auto;touch-action:pan-y}
 .amap .item{position:relative;display:flex;align-items:center;gap:10px;padding:0 14px;height:52px;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
-.amap .item:hover{background:${P.panel2}}
+.amap button.item{appearance:none;-webkit-appearance:none;width:100%;height:52px;display:flex;align-items:center;padding:0 14px;background:transparent;border:0;border-bottom:1px solid #0E141D;border-radius:0;text-transform:none;letter-spacing:normal;font-size:inherit;text-align:left;color:inherit;flex-shrink:0}
+.amap button.item>*+*{margin-left:10px}
+.amap .item:hover,.amap button.item:hover{background:${P.panel2};border-color:#0E141D}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
@@ -332,9 +334,9 @@ const STYLE = `
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:10.5px;letter-spacing:.04em;border-top:1px solid ${P.line};
  flex:0 0 auto;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.94);backdrop-filter:blur(14px);
- border-top:1px solid ${P.line2};transform:translateY(100%);transition:transform .2s cubic-bezier(.2,.7,.2,1);
+ border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility .2s;
  padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
-.amap #sheet.show{transform:translateY(0)}
+.amap #sheet.show{transform:translateY(0);visibility:visible}
 .amap #sheet .hd{display:flex;align-items:baseline;gap:12px;margin-bottom:16px;flex-wrap:wrap}
 .amap #sheet .hd b{font-size:15px;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:11px;letter-spacing:.08em;text-transform:uppercase}
@@ -353,18 +355,18 @@ const STYLE = `
 .amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
-.amap .swatch{flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+.amap .swatch{appearance:none;-webkit-appearance:none;flex:1 1 0;min-width:54px;height:46px;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
  display:flex;align-items:flex-end;justify-content:center;padding:5px 0 6px;font-size:9px;letter-spacing:.1em;
- text-transform:uppercase;color:#05080C;font-weight:600}
+ text-transform:uppercase;color:#05080C;font-weight:600;flex-shrink:1}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
 .amap .swatch.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .animsec{margin-top:14px;border-top:1px solid ${P.line};padding-top:12px}
 .amap .animsec .ac{font-size:9.5px;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
-.amap .achip{flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
- display:flex;align-items:center;justify-content:center;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
- font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
+.amap .achip{appearance:none;-webkit-appearance:none;flex:1 1 calc(20% - 5px);min-width:70px;height:34px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+ display:flex;align-items:center;justify-content:center;padding:0 6px;font-size:9px;letter-spacing:.08em;text-transform:uppercase;
+ font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer;flex-shrink:1}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
@@ -383,7 +385,7 @@ const STYLE = `
 .amap dialog input:hover,.amap dialog select:hover,.amap dialog textarea:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .trow{display:flex;gap:8px;margin-top:16px}
 .amap .trow button{flex:1;justify-content:center}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap .room:focus,.amap g.lamp:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
 .amap #tray:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
@@ -429,7 +431,7 @@ const SKELETON = `
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
-    <div id="sheet"></div>
+    <div id="sheet" role="dialog" aria-modal="true" aria-label="Light controls" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
@@ -1023,13 +1025,19 @@ class MapCore {
       const t = barH.querySelector(".thumb");
       if (t) t.style.left = (this.sheetH / 3.6).toFixed(2) + "%";
       const p = barH.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetH) + "\xB0";
+      const hDeg = Math.round(this.sheetH);
+      if (p) p.textContent = hDeg + "\xB0";
+      barH.setAttribute("aria-valuenow", String(hDeg));
+      barH.setAttribute("aria-valuetext", hDeg + "\xB0");
     }
     if (barS) {
       const t = barS.querySelector(".thumb");
       if (t) t.style.left = this.sheetS.toFixed(1) + "%";
       const p = barS.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetS) + "%";
+      const sPct = Math.round(this.sheetS);
+      if (p) p.textContent = sPct + "%";
+      barS.setAttribute("aria-valuenow", String(sPct));
+      barS.setAttribute("aria-valuetext", sPct + "%");
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
     }
@@ -1211,7 +1219,7 @@ class MapCore {
   }
   animSectionHtml(e) {
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
-    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</div></div></div>`;
+    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<button type="button" class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</button>`).join("") + `<button type="button" class="achip stop${this.anims.has(e) ? "" : " hide"}" data-anim="stop">Stop</button></div></div>`;
   }
   refreshAnimChips() {
     const s = this.el("#sheet");
@@ -1369,7 +1377,10 @@ class MapCore {
         class: "room" + (this.EDIT && this.selected === r.id ? " sel" : ""),
         fill: this.roomColor(r),
         stroke: this.roomColor(r),
-        "data-room": r.id
+        "data-room": r.id,
+        tabindex: "0",
+        role: "button",
+        "aria-label": (r.name || r.id) + " room"
       });
       g.appendChild(poly);
       g.appendChild(this.el0("polygon", { points: pts, class: "roomtex", fill: "url(#floorDither)" }));
@@ -1435,6 +1446,8 @@ class MapCore {
       if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
       const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
       if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+      const roomAria = (r.name || r.id) + " room, " + statTxt;
+      if (els.poly.getAttribute("aria-label") !== roomAria) els.poly.setAttribute("aria-label", roomAria);
     });
   }
   paintFurn() {
@@ -1506,7 +1519,7 @@ class MapCore {
         grad.appendChild(s2);
         defs.appendChild(grad);
         const halos = makeHalos(kind, gid);
-        const g = this.el0("g", { class: "lamp", "data-light": l.e });
+        const g = this.el0("g", { class: "lamp", "data-light": l.e, tabindex: "0", role: "button", "aria-label": this.nameFor(l.e) });
         const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
         const ring = this.el0("circle", { cx: l.x, cy: l.y, r: 13, class: "ring" });
         const arc = this.el0("circle", { cx: l.x, cy: l.y, r: 19, class: "arc", display: "none" });
@@ -1634,6 +1647,8 @@ class MapCore {
       setAttr(entry.lbl, "class", "lbl" + (ur ? " off-marks" : ""));
       const txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
       if (entry.lbl.textContent !== txt) entry.lbl.textContent = txt;
+      const lampAria = this.nameFor(l.e) + (ur ? ", no link" : on ? ", on " + this.brightness(l.e) + "%" : ", off");
+      setAttr(entry.g, "aria-label", lampAria);
     });
     const cachedKeys = Object.keys(this._lampEls);
     for (let i = 0; i < cachedKeys.length; i++) {
@@ -1673,7 +1688,8 @@ class MapCore {
       tray.appendChild(h);
       grp.forEach((l) => {
         const ur = this.unreachable(l.e), on = this.isOn(l.e) && !ur, b = this.brightness(l.e), c = on ? this.lampHex(l.e) : null;
-        const d = document.createElement("div");
+        const d = document.createElement("button");
+        d.type = "button";
         d.className = "item";
         d.dataset.light = l.e;
         const sw = document.createElement("span");
@@ -1939,6 +1955,27 @@ class MapCore {
       this.applyVB();
     }, { passive: false });
     svg.addEventListener("dblclick", () => this.homeVB());
+    svg.addEventListener("keydown", (ev) => {
+      const key = ev.key || "";
+      const code = ev.keyCode || 0;
+      if (key !== "Enter" && key !== " " && key !== "Spacebar" && code !== 13 && code !== 32) return;
+      const lamp = ev.target && ev.target.closest ? ev.target.closest("g[data-light]") : null;
+      if (lamp) {
+        ev.preventDefault();
+        this.openLightSheet(lamp.dataset.light, lamp);
+        return;
+      }
+      const room = ev.target && ev.target.closest ? ev.target.closest("polygon.room") : null;
+      if (room) {
+        ev.preventDefault();
+        if (this.EDIT) {
+          this.selected = room.dataset.room;
+          this.paint();
+        } else {
+          this.openRoomSheet(room.dataset.room, room);
+        }
+      }
+    });
   }
   cap(node, ev) {
     try {
@@ -2069,7 +2106,81 @@ class MapCore {
     else this.turnOn(e, pct);
   }
   /* ---------- sheets ---------- */
-  openLightSheet(e) {
+  _modalFocus() {
+    if (window.MapModalFocus) return window.MapModalFocus;
+    if (!this._fallbackModalFocus) {
+      const FOCUS_SEL = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+      let active = null;
+      const isVisible = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (document.body && !document.body.contains(el)) return false;
+        const st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+        if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+        return el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0);
+      };
+      const getFocusable = (c) => c ? Array.from(c.querySelectorAll(FOCUS_SEL)).filter(isVisible) : [];
+      document.addEventListener("keydown", (ev) => {
+        if (!active || !isVisible(active.el)) return;
+        if (ev.key === "Escape" || ev.keyCode === 27) {
+          if (active.dismissOnEscape !== false) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (active.onClose) active.onClose();
+          }
+          return;
+        }
+        if (ev.key === "Tab" || ev.keyCode === 9) {
+          const list = getFocusable(active.el);
+          if (!list.length) {
+            ev.preventDefault();
+            try { active.el.focus(); } catch (e) {}
+            return;
+          }
+          const first = list[0], last = list[list.length - 1], act = document.activeElement;
+          if (ev.shiftKey) {
+            if (act === first || act === active.el || !active.el.contains(act)) {
+              ev.preventDefault();
+              try { last.focus(); } catch (e) {}
+            }
+          } else {
+            if (act === last || !active.el.contains(act)) {
+              ev.preventDefault();
+              try { first.focus(); } catch (e) {}
+            }
+          }
+        }
+      }, true);
+      this._fallbackModalFocus = {
+        open(el, opts) {
+          opts = opts || {};
+          active = { el, opener: opts.opener !== undefined ? opts.opener : document.activeElement, resolveOpener: opts.resolveOpener || null, onClose: opts.onClose || null, dismissOnEscape: opts.dismissOnEscape !== false };
+          const list = getFocusable(el);
+          const t = opts.initialFocus && isVisible(opts.initialFocus) ? opts.initialFocus : (list[0] || el);
+          if (t && typeof t.focus === "function") { try { t.focus(); } catch (e) {} }
+        },
+        close(el, opts) {
+          opts = opts || {};
+          if (!active || active.el !== el) return null;
+          const prev = active;
+          active = null;
+          if (opts.restoreFocus !== false) {
+            let t = prev.opener;
+            if ((!t || (document.body && !document.body.contains(t))) && prev.resolveOpener) {
+              try { t = prev.resolveOpener(); } catch (e) { t = null; }
+            }
+            if (t && typeof t.focus === "function" && (!document.body || document.body.contains(t))) {
+              try { t.focus(); } catch (e) {}
+            }
+          }
+          return prev.opener;
+        }
+      };
+    }
+    return this._fallbackModalFocus;
+  }
+  openLightSheet(e, opener) {
+    const prevOpener = opener || document.activeElement;
+    const openerInTray = !!(prevOpener && prevOpener.closest && prevOpener.closest("#tray"));
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
     const seed = this.hsOf(e);
@@ -2077,19 +2188,25 @@ class MapCore {
     this.sheetS = seed ? seed[1] : 0;
     const s = this.el("#sheet"), on = this.isOn(e), b = this.brightness(e) || 100;
     const col = this.canColor(e);
+    const bVal = on ? b : 0;
+    const kVal = this.sheetK || Math.round(2e3 + 4535 * 0.6);
+    const hVal = Math.round(this.sheetH);
+    const sVal = Math.round(this.sheetS);
+    s.setAttribute("aria-label", this.nameFor(e) + " controls");
+    s.removeAttribute("aria-hidden");
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${on ? "on " + b + "%" : "off"}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${on ? b : 0}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${Math.round(this.sheetS)}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
+      <div class="bar" id="barB" tabindex="0" role="slider" aria-label="Brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bVal}" aria-valuetext="${on ? b + "%" : "0%"}"><div class="cap">Brightness</div><div class="fill" style="width:${bVal}%"></div><div class="pct">${on ? b + "%" : "\u2014"}</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" tabindex="0" role="slider" aria-label="Color temperature" aria-valuemin="2000" aria-valuemax="6535" aria-valuenow="${kVal}" aria-valuetext="${kVal}K" style="height:46px;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${this.sheetK ? (this.sheetK - 2e3) / 4535 * 100 : 60}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:15px">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" tabindex="0" role="slider" aria-label="Hue" aria-valuemin="0" aria-valuemax="359" aria-valuenow="${hVal}" aria-valuetext="${hVal}\xB0" style="height:54px;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:15px">${hVal}\xB0</div></div>
+      <div class="bar sat" id="barS" tabindex="0" role="slider" aria-label="Saturation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${sVal}" aria-valuetext="${sVal}%" style="height:38px;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:15px">${sVal}%</div></div>
+      <div class="swatches">${SWATCHES.map((w) => `<button type="button" class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</button>`).join("")}</div>` : ""}
       <div class="row">
-        <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">On</button><button type="button" data-act="off">Off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.classList.add("show");
-    this.bindBar("#barB", on ? b : 0, (v) => {
+    this.bindBar("#barB", bVal, (v) => {
       if (v <= 0) this.call("turn_off", { entity_id: e });
       else this.turnOn(e, v, this.sheetK, col ? [this.sheetH, this.sheetS] : null);
     });
@@ -2099,7 +2216,7 @@ class MapCore {
       if (this.isOn(e)) this.call("turn_on", { entity_id: e, kelvin: this.sheetK });
     });
     if (col) {
-      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
+      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, Math.min(359, Math.round(v * 3.6)), this.sheetS), null, (v) => Math.min(359, Math.round(v * 3.6)) + "\xB0");
       this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
       s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => this.pickHs(e, +w.dataset.hue, +w.dataset.sat));
       this.paintHs();
@@ -2111,19 +2228,33 @@ class MapCore {
       else this.startAnim(e, id);
     });
     this.paintLamps();
+    this._modalFocus().open(s, {
+      opener: prevOpener,
+      initialFocus: this.el("#barB"),
+      onClose: () => this.closeSheet(),
+      resolveOpener: () => {
+        const escId = window.CSS && window.CSS.escape ? window.CSS.escape(e) : e.replace(/"/g, '\\"');
+        return openerInTray
+          ? this.el(`#tray .item[data-light="${escId}"]`) || this.gLamps.querySelector(`g[data-light="${escId}"]`)
+          : this.gLamps.querySelector(`g[data-light="${escId}"]`) || this.el(`#tray .item[data-light="${escId}"]`);
+      }
+    });
   }
-  openRoomSheet(roomId) {
+  openRoomSheet(roomId, opener) {
     const r = this.L.rooms.find((x) => x.id === roomId);
     if (!r) return;
+    const prevOpener = opener || document.activeElement;
     const ls = this.roomLights(roomId), lit = ls.filter((l) => this.isOn(l.e));
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
+    s.setAttribute("aria-label", r.name + " controls");
+    s.removeAttribute("aria-hidden");
     s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
+      <div class="bar" id="barR" tabindex="0" role="slider" aria-label="Room brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${avg}" aria-valuetext="${avg}%"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
-        <button data-act="on">All on</button><button data-act="off">All off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
+        <button type="button" data-act="on">All on</button><button type="button" data-act="off">All off</button>
+        <button type="button" data-act="25">25%</button><button type="button" data-act="50">50%</button><button type="button" data-act="100">100%</button>
+        <button type="button" data-act="close">Close</button></div>
       <div style="color:${P.faint};font-size:10.5px;margin-top:14px;letter-spacing:.06em">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.classList.add("show");
@@ -2137,6 +2268,15 @@ class MapCore {
       (v) => this.roomAction(roomId, v <= 0 ? "off" : "on", v)
     );
     this.bindSheetButtons("room", roomId);
+    this._modalFocus().open(s, {
+      opener: prevOpener,
+      initialFocus: this.el("#barR"),
+      onClose: () => this.closeSheet(),
+      resolveOpener: () => {
+        const escId = window.CSS && window.CSS.escape ? window.CSS.escape(roomId) : roomId.replace(/"/g, '\\"');
+        return this.gRooms.querySelector(`polygon[data-room="${escId}"]`);
+      }
+    });
   }
   bindSheetButtons(kind, id) {
     this.el("#sheet").querySelectorAll("[data-act]").forEach((b) => {
@@ -2158,24 +2298,51 @@ class MapCore {
     });
   }
   closeSheet() {
-    this.el("#sheet").classList.remove("show");
+    const s = this.el("#sheet");
+    const wasOpen = !!(s && s.classList.contains("show"));
+    if (s) {
+      s.classList.remove("show");
+      s.setAttribute("aria-hidden", "true");
+    }
     this.sheetE = null;
     this.paintLamps();
+    if (wasOpen) this._modalFocus().close(s);
   }
   bindBar(sel, start, cb, cbUp, fmt) {
     const bar = this.el(sel);
     if (!bar) return;
-    let last = start, fired = 0;
+    let last = Math.max(0, Math.min(100, Number(start) || 0)), fired = 0;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
+    const syncAria = (v) => {
+      let nowVal, txtVal;
+      if (sel === "#barK") {
+        nowVal = Math.round(2e3 + 4535 * v / 100);
+        txtVal = nowVal + "K";
+      } else if (sel === "#barH") {
+        nowVal = Math.min(359, Math.round(v * 3.6));
+        txtVal = nowVal + "\xB0";
+      } else {
+        nowVal = Math.round(v);
+        txtVal = nowVal + "%";
+      }
+      bar.setAttribute("aria-valuenow", String(nowVal));
+      bar.setAttribute("aria-valuetext", txtVal);
+      return txtVal;
+    };
+    const applyVisual = (v) => {
+      last = Math.max(0, Math.min(100, v));
+      if (thumb) thumb.style.left = last + "%";
+      else if (fill) fill.style.width = last + "%";
+      const txtVal = syncAria(last);
+      if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
+        pctEl.textContent = fmt ? fmt(last) : txtVal;
+      return last;
+    };
     const set = (ev) => {
       const r = bar.getBoundingClientRect();
       const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
-      last = v;
-      if (thumb) thumb.style.left = v + "%";
-      else if (fill) fill.style.width = v + "%";
-      if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
-        pctEl.textContent = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
+      applyVisual(v);
       const now = Date.now();
       if (now - fired > 200) {
         fired = now;
@@ -2190,6 +2357,30 @@ class MapCore {
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", () => (cbUp || cb)(last));
+    bar.addEventListener("keydown", (ev) => {
+      const key = ev.key || "";
+      const code = ev.keyCode || 0;
+      let next = null;
+      const small = 5, big = 10;
+      if (key === "ArrowRight" || key === "Right" || code === 39 || key === "ArrowUp" || key === "Up" || code === 38) {
+        next = Math.min(100, last + small);
+      } else if (key === "ArrowLeft" || key === "Left" || code === 37 || key === "ArrowDown" || key === "Down" || code === 40) {
+        next = Math.max(0, last - small);
+      } else if (key === "PageUp" || code === 33) {
+        next = Math.min(100, last + big);
+      } else if (key === "PageDown" || code === 34) {
+        next = Math.max(0, last - big);
+      } else if (key === "Home" || code === 36) {
+        next = 0;
+      } else if (key === "End" || code === 35) {
+        next = 100;
+      }
+      if (next === null) return;
+      ev.preventDefault();
+      applyVisual(next);
+      cb(last);
+      if (cbUp && cbUp !== cb) cbUp(last);
+    });
   }
   /* ---------- header ---------- */
   setEdit(on) {
@@ -2286,7 +2477,7 @@ class MapCore {
   bindTray() {
     this.el("#tray").addEventListener("click", (ev) => {
       const it = ev.target.closest(".item[data-light]");
-      if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
+      if (it && !this.EDIT) this.openLightSheet(it.dataset.light, it);
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
       if (!this.EDIT) return;
