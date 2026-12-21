@@ -41,6 +41,9 @@ BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
+USB_PULL_AUTH_SRC="${USB_PULL_AUTH_SRC:-/data/adb/edge-core/usb_pull_auth}"
+USB_PULL_AUTH_DST="${USB_PULL_AUTH_DST:-}"
+USB_PULL_AUTH_EXPECTED_UID="${USB_PULL_AUTH_EXPECTED_UID:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1251,6 +1254,78 @@ prep() {
         boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
       else
         mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      fi
+    fi
+  fi
+
+  # 9. Dedicated USB pull auth token directory bind mount (optional; keeps /data/adb/edge-core unmounted)
+  _usb_auth_src="${USB_PULL_AUTH_SRC:-/data/adb/edge-core/usb_pull_auth}"
+  _usb_auth_dst="${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb_pull_auth}"
+  _usb_auth_uid="${USB_PULL_AUTH_EXPECTED_UID:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  _usb_auth_src_parent=$(dirname "$_usb_auth_src")
+  if [ -L "$_usb_auth_src" ] || [ -L "$_usb_auth_src_parent" ]; then
+    boot_log "[BOOT] WARN optional mount refused: usb_pull_auth source $_usb_auth_src or parent is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$_usb_auth_dst"; then
+    boot_log "[BOOT] WARN optional mount refused: usb_pull_auth target $_usb_auth_dst ($TRUST_ERR)"
+  elif ! is_mounted "$_usb_auth_dst"; then
+    _usb_auth_ok=1
+    if [ -e "$_usb_auth_src_parent" ] && ! verify_trusted_dir "$_usb_auth_src_parent" "$_usb_auth_uid"; then
+      boot_log "[BOOT] WARN optional mount refused: usb_pull_auth source parent $_usb_auth_src_parent ($TRUST_ERR)"
+      _usb_auth_ok=0
+    fi
+    if [ "$_usb_auth_ok" -eq 1 ] && [ ! -e "$_usb_auth_src" ]; then
+      _prep_mkdir_err=$( ( umask 077 && mkdir -p "$_usb_auth_src" ) 2>&1 )
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_usb_auth_src (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+        _usb_auth_ok=0
+      else
+        chmod 700 "$_usb_auth_src" 2>/dev/null || true
+        if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+          chown 0:0 "$_usb_auth_src" 2>/dev/null || true
+        fi
+      fi
+    fi
+    if [ "$_usb_auth_ok" -eq 1 ]; then
+      if ! verify_trusted_dir "$_usb_auth_src" "$_usb_auth_uid"; then
+        boot_log "[BOOT] WARN optional mount refused: usb_pull_auth source $_usb_auth_src ($TRUST_ERR)"
+        _usb_auth_ok=0
+      else
+        _usb_auth_mode=$(get_mode "$_usb_auth_src") || _usb_auth_mode=""
+        case "$_usb_auth_mode" in
+          *00) ;;
+          *)
+            boot_log "[BOOT] WARN optional mount refused: usb_pull_auth source $_usb_auth_src has unsafe mode ${_usb_auth_mode:-unknown}"
+            _usb_auth_ok=0
+            ;;
+        esac
+      fi
+    fi
+    if [ "$_usb_auth_ok" -eq 1 ]; then
+      if [ -e "$_usb_auth_dst" ] && [ ! -d "$_usb_auth_dst" ]; then
+        boot_log "[BOOT] WARN optional mount refused: usb_pull_auth target $_usb_auth_dst is not a directory"
+        _usb_auth_ok=0
+      elif [ ! -e "$_usb_auth_dst" ]; then
+        _prep_mkdir_err=$(mkdir -p "$_usb_auth_dst" 2>&1)
+        _prep_mkdir_rc=$?
+        if [ "$_prep_mkdir_rc" -ne 0 ]; then
+          _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+          boot_log "[BOOT] WARN optional mount degraded: failed to create $_usb_auth_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          _usb_auth_ok=0
+        else
+          chmod 700 "$_usb_auth_dst" 2>/dev/null || true
+          if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+            chown 0:0 "$_usb_auth_dst" 2>/dev/null || true
+          fi
+        fi
+      fi
+    fi
+    if [ "$_usb_auth_ok" -eq 1 ]; then
+      if ! verify_trusted_dir "$_usb_auth_dst" "$_usb_auth_uid"; then
+        boot_log "[BOOT] WARN optional mount refused: usb_pull_auth target $_usb_auth_dst ($TRUST_ERR)"
+      else
+        mount_with_retry "$_usb_auth_dst" optional -o bind "$_usb_auth_src" "$_usb_auth_dst" || true
       fi
     fi
   fi

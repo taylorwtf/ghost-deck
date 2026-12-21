@@ -4,11 +4,14 @@
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"
 STAGE2_HEALTH_FILE="${STAGE2_HEALTH_FILE:-$EDGE_CORE_DIR/stage2-health.state}"
-USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
+USB_PULL_AUTH_SRC="${USB_PULL_AUTH_SRC:-$EDGE_CORE_DIR/usb_pull_auth}"
+USB_PULL_TOKEN_FILE="${USB_PULL_TOKEN_FILE:-$USB_PULL_AUTH_SRC/usb_pull_token}"
+USB_PULL_LEGACY_TOKEN_FILE="${USB_PULL_LEGACY_TOKEN_FILE:-$EDGE_CORE_DIR/usb_pull_token}"
 BOOT_HEALTH_EXPECTED_UID="${BOOT_HEALTH_EXPECTED_UID:-0}"
 STAGE2_LOG_MAX_BYTES="${STAGE2_LOG_MAX_BYTES:-1048576}"
 STAGE2_LOG_MAX_BACKUPS="${STAGE2_LOG_MAX_BACKUPS:-3}"
 CH="${CH:-/data/local/linux}"
+USB_PULL_AUTH_DST="${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb_pull_auth}"
 DECK_LOG_DIR="${DECK_LOG_DIR:-$CH/root/deck/logs}"
 HOST_DECK_LOG="${HOST_DECK_LOG:-$DECK_LOG_DIR/deck.log}"
 STAGE2_DECK_LOG="${STAGE2_DECK_LOG:-$HOST_DECK_LOG}"
@@ -609,9 +612,147 @@ _s2_generate_hex_secret_32() {
   return 0
 }
 
+_s2_ensure_usb_pull_auth_mount() {
+  _ua_src="${1:-${USB_PULL_AUTH_SRC:-$EDGE_CORE_DIR/usb_pull_auth}}"
+  _ua_dst="${2:-${USB_PULL_AUTH_DST:-$CH/data/adb/edge-core/usb_pull_auth}}"
+  _ua_uid="${3:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+
+  if [ -z "$_ua_src" ] || [ -z "$_ua_dst" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: empty source or target path"
+    return 1
+  fi
+
+  _ua_src_parent=$(dirname "$_ua_src")
+  if [ -L "$_ua_src" ] || [ -L "$_ua_src_parent" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: source $_ua_src or parent is a symlink"
+    return 1
+  fi
+
+  if [ -e "$_ua_src_parent" ]; then
+    if command -v verify_trusted_dir >/dev/null 2>&1; then
+      verify_trusted_dir "$_ua_src_parent" "$_ua_uid"
+    else
+      _s2_verify_trusted_dir "$_ua_src_parent" "$_ua_uid"
+    fi
+    if [ $? -ne 0 ]; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: source parent $_ua_src_parent (TRUST_ERR=${TRUST_ERR:-untrusted parent dir})"
+      return 1
+    fi
+  fi
+
+  if [ ! -e "$_ua_src" ]; then
+    if ! ( umask 077 && mkdir -p "$_ua_src" ) 2>/dev/null; then
+      _s2_log "[STAGE2] WARN: failed to create usb_pull_auth source dir $_ua_src"
+      return 1
+    fi
+    chmod 700 "$_ua_src" 2>/dev/null || {
+      _s2_log "[STAGE2] WARN: failed to chmod 0700 on $_ua_src"
+      return 1
+    }
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_ua_src" 2>/dev/null || true
+    fi
+  fi
+
+  if command -v verify_trusted_dir >/dev/null 2>&1; then
+    verify_trusted_dir "$_ua_src" "$_ua_uid"
+  else
+    _s2_verify_trusted_dir "$_ua_src" "$_ua_uid"
+  fi
+  if [ $? -ne 0 ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: source $_ua_src (TRUST_ERR=${TRUST_ERR:-untrusted dir})"
+    return 1
+  fi
+
+  _ua_src_mode=$(_s2_get_mode "$_ua_src") || {
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: failed to stat mode for $_ua_src"
+    return 1
+  }
+  case "$_ua_src_mode" in
+    *00) ;;
+    *)
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: source $_ua_src has unsafe mode $_ua_src_mode (must be root-only 0700)"
+      return 1
+      ;;
+  esac
+
+  if command -v _check_mount_target_not_symlink >/dev/null 2>&1; then
+    if ! _check_mount_target_not_symlink "$CH" "$_ua_dst"; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: target $_ua_dst (TRUST_ERR=${TRUST_ERR:-symlink target})"
+      return 1
+    fi
+  else
+    if [ -L "$_ua_dst" ]; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: target $_ua_dst is a symlink"
+      return 1
+    fi
+    case "$_ua_dst" in
+      "$CH"/*)
+        _ua_cur=$(dirname "$_ua_dst")
+        while [ "$_ua_cur" != "$CH" ] && [ "$_ua_cur" != "/" ] && [ "$_ua_cur" != "." ]; do
+          if [ -L "$_ua_cur" ]; then
+            _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: target parent $_ua_cur is a symlink"
+            return 1
+          fi
+          _ua_next=$(dirname "$_ua_cur")
+          [ "$_ua_next" != "$_ua_cur" ] || break
+          _ua_cur="$_ua_next"
+        done
+        ;;
+    esac
+  fi
+
+  if is_mounted "$_ua_dst"; then
+    return 0
+  fi
+
+  if [ -e "$_ua_dst" ] && [ ! -d "$_ua_dst" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: target $_ua_dst is not a directory"
+    return 1
+  fi
+
+  if [ ! -e "$_ua_dst" ]; then
+    _ua_mkdir_err=$(mkdir -p "$_ua_dst" 2>&1)
+    _ua_mkdir_rc=$?
+    if [ "$_ua_mkdir_rc" -ne 0 ]; then
+      _ua_mkdir_err=$(printf '%s' "$_ua_mkdir_err" | tr '\r\n' '  ')
+      _s2_log "[STAGE2] WARN: failed to create $_ua_dst (rc=$_ua_mkdir_rc: ${_ua_mkdir_err:-no stderr})"
+      return 1
+    fi
+    chmod 700 "$_ua_dst" 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_ua_dst" 2>/dev/null || true
+    fi
+  fi
+
+  if command -v verify_trusted_dir >/dev/null 2>&1; then
+    verify_trusted_dir "$_ua_dst" "$_ua_uid"
+  else
+    _s2_verify_trusted_dir "$_ua_dst" "$_ua_uid"
+  fi
+  if [ $? -ne 0 ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_auth mount: target $_ua_dst (TRUST_ERR=${TRUST_ERR:-untrusted target})"
+    return 1
+  fi
+
+  if ! mount_with_retry "$_ua_dst" optional -o bind "$_ua_src" "$_ua_dst"; then
+    _s2_log "[STAGE2] WARN: usb_pull_auth bind mount failed: ${MOUNT_ERR:-unknown error}"
+    return 1
+  fi
+
+  return 0
+}
+
 _s2_provision_usb_pull_token() {
   _tok_file="${1:-${USB_PULL_TOKEN_FILE:-}}"
   _tok_uid="${2:-${BOOT_HEALTH_EXPECTED_UID:-0}}"
+  if [ $# -ge 3 ]; then
+    _legacy_tok="$3"
+  elif [ -z "${1:-}" ]; then
+    _legacy_tok="${USB_PULL_LEGACY_TOKEN_FILE:-}"
+  else
+    _legacy_tok=""
+  fi
 
   if [ -z "$_tok_file" ]; then
     _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning: empty token path"
@@ -623,17 +764,29 @@ _s2_provision_usb_pull_token() {
     return 1
   fi
 
+  _tok_dir=$(dirname "$_tok_file")
+  if [ -L "$_tok_dir" ]; then
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): parent dir $_tok_dir is a symlink"
+    return 1
+  fi
+
   if [ -e "$_tok_file" ]; then
     if [ ! -f "$_tok_file" ]; then
       _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): not a regular file"
       return 1
     fi
+    if ! _s2_verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): TRUST_ERR=${TRUST_ERR:-untrusted parent dir}"
+      return 1
+    fi
     return 0
   fi
 
-  _tok_dir=$(dirname "$_tok_file")
-  if [ ! -e "$_tok_dir" ] && [ ! -L "$_tok_dir" ]; then
-    mkdir -p "$_tok_dir" 2>/dev/null && chmod 700 "$_tok_dir" 2>/dev/null || true
+  if [ ! -e "$_tok_dir" ]; then
+    ( umask 077 && mkdir -p "$_tok_dir" ) 2>/dev/null && chmod 700 "$_tok_dir" 2>/dev/null || true
+    if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+      chown 0:0 "$_tok_dir" 2>/dev/null || true
+    fi
   fi
 
   if ! _s2_verify_trusted_dir "$_tok_dir" "$_tok_uid"; then
@@ -641,10 +794,46 @@ _s2_provision_usb_pull_token() {
     return 1
   fi
 
-  _tok_val=$(_s2_generate_hex_secret_32) || {
-    _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+  _tok_dir_mode=$(_s2_get_mode "$_tok_dir") || {
+    _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): failed to stat parent mode"
     return 1
   }
+  case "$_tok_dir_mode" in
+    *00) ;;
+    *)
+      _s2_log "[STAGE2] WARN: REFUSED usb_pull_token provisioning ($_tok_file): parent dir $_tok_dir has unsafe mode $_tok_dir_mode (must be root-only 0700)"
+      return 1
+      ;;
+  esac
+
+  _tok_val=""
+  _tok_migrated=0
+  if [ -n "$_legacy_tok" ] && [ "$_legacy_tok" != "$_tok_file" ] && [ -f "$_legacy_tok" ] && [ ! -L "$_legacy_tok" ]; then
+    if _s2_verify_trusted_file "$_legacy_tok" "$_tok_uid"; then
+      _legacy_mode=$(_s2_get_mode "$_legacy_tok") || _legacy_mode=""
+      case "$_legacy_mode" in
+        *00)
+          _legacy_val=$(tr -d '\r\n' < "$_legacy_tok" 2>/dev/null)
+          if [ -n "$_legacy_val" ] && [ "${#_legacy_val}" -le 4096 ]; then
+            _tok_val="$_legacy_val"
+            _tok_migrated=1
+          fi
+          ;;
+        *)
+          _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_tok): unsafe mode ${_legacy_mode:-unknown}"
+          ;;
+      esac
+    else
+      _s2_log "[STAGE2] WARN: ignoring legacy usb_pull_token ($_legacy_tok): TRUST_ERR=${TRUST_ERR:-untrusted file}"
+    fi
+  fi
+
+  if [ -z "$_tok_val" ]; then
+    _tok_val=$(_s2_generate_hex_secret_32) || {
+      _s2_log "[STAGE2] WARN: failed to generate random 32-byte hex secret for usb_pull_token"
+      return 1
+    }
+  fi
 
   _tok_tmp="${_tok_file}.tmp.$$"
   if [ -L "$_tok_tmp" ] || [ -e "$_tok_tmp" ]; then
@@ -683,7 +872,11 @@ _s2_provision_usb_pull_token() {
   fi
 
   sync 2>/dev/null || true
-  stage2_log "provisioned usb_pull_token (0600)"
+  if [ "$_tok_migrated" -eq 1 ]; then
+    stage2_log "migrated legacy usb_pull_token to $_tok_file (0600)"
+  else
+    stage2_log "provisioned usb_pull_token (0600)"
+  fi
   return 0
 }
 
@@ -980,7 +1173,14 @@ stage2_main() {
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rf_watchdog"
     fi
   fi
-  _s2_provision_usb_pull_token || true
+  if ! _s2_ensure_usb_pull_auth_mount; then
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull_auth_mount"
+  fi
+  if ! _s2_provision_usb_pull_token; then
+    _s2_refused_count=$((_s2_refused_count + 1))
+    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull_token"
+  fi
   if ! pgrep -f usb_pull >/dev/null; then
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))

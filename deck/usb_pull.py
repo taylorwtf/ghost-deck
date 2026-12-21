@@ -6,7 +6,7 @@ Pulls `.pcap` and `.dlf` capture files from the companion host HTTP server
 
 Authentication protocol (mutual shared-token auth):
 - Shared secret token is loaded from `USB_PULL_TOKEN` env var or the root-only
-  file `TOKEN_FILE` (`/data/adb/edge-core/usb_pull_token`, mode 0600/0400).
+  file `TOKEN_FILE` (`/data/adb/edge-core/usb_pull_auth/usb_pull_token`, mode 0600/0400).
   Fails closed when missing or untrusted.
 - Each request sends:
     X-USB-Pull-Nonce: <32-char hex random nonce>
@@ -49,7 +49,7 @@ _DEFAULT_STATE = os.environ.get(
 STATE = _DEFAULT_STATE
 STATE_FILE = _DEFAULT_STATE
 TOKEN_FILE = os.environ.get(
-    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_token"
+    "USB_PULL_TOKEN_FILE", "/data/adb/edge-core/usb_pull_auth/usb_pull_token"
 )
 
 CAP = 250 * 1024 * 1024
