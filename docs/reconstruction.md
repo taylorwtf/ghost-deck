@@ -385,22 +385,27 @@ dd if="$MISC" bs=2048 count=1 2>/dev/null | sha256sum
 
 ### Automatic tablet provisioning (`boot/stage2-service.sh`)
 
-During stage-2 boot, `boot/stage2-service.sh` creates
-`/data/adb/edge-core/usb_pull_token` with a random 32-byte hex secret (`root:root`,
-mode `0600`) whenever the file does not already exist. Existing regular token
-files are preserved across reboots, and symlinks or group/world-writable parent
-directories are rejected fail-closed.
+During stage-2 boot, `boot/stage2-service.sh` creates the canonical chroot token
+at `/data/local/linux/data/adb/edge-core/usb_pull_token` (which `usb_pull.py`
+reads as `/data/adb/edge-core/usb_pull_token` inside the Linux chroot) with a
+random 32-byte hex secret (`root:root`, mode `0600`) whenever the file does not
+already exist. If the chroot token is absent and a valid root-owned `0600`/`0400`
+legacy host token exists at `/data/adb/edge-core/usb_pull_token`, Stage 2
+migrates it once without rotating the secret. Valid existing regular token files
+are preserved across reboots; symlinks, group/world-writable parent directories,
+unsafe file modes, wrong ownership, or empty token files are rejected fail-closed
+and record `DEGRADED` in `/data/adb/edge-core/stage2-health.state`.
 
 ### One-time token sync to the tethered host (`C:\diag\cap_sync.ps1`)
 
 After the first boot on a newly provisioned tablet (or whenever you intentionally
-reprovision `/data/adb/edge-core/usb_pull_token`), copy the shared secret once to
-the tethered Windows capture host so `C:\diag\cap_sync.ps1` and `usb_pull.py`
-share the same key:
+reprovision `/data/local/linux/data/adb/edge-core/usb_pull_token`), copy the
+shared secret once to the tethered Windows capture host so `C:\diag\cap_sync.ps1`
+and `usb_pull.py` share the same key:
 
 ```powershell
-# 1. Read the root-only token provisioned on the tablet over USB ADB
-$token = (adb shell su -c "cat /data/adb/edge-core/usb_pull_token").Trim()
+# 1. Read the root-only token provisioned inside the tablet chroot over USB ADB
+$token = (adb shell su -c "cat /data/local/linux/data/adb/edge-core/usb_pull_token").Trim()
 if (-not $token) { throw "Failed to read usb_pull_token from tablet" }
 
 # 2. Write the token to C:\diag\usb_pull_token with restricted NTFS permissions
