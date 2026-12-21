@@ -518,6 +518,7 @@ _TELEMETRY_WAKE = threading.Event()
 
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
+MAX_POST_BYTES = 1_048_576
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -1354,36 +1355,78 @@ def do_action(p, auth_token=None):
     if a == "governor":
         g = p.get("value")
         if g not in ("powersave", "interactive", "performance"): return {"ok": False}
-        for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
-            open(c, "w").write(g)
-        evt("CTRL", f"governor -> {g}")
-        return {"ok": True, "gov": g}
+        try:
+            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+                with open(c, "w") as f:
+                    f.write(g)
+            evt("CTRL", f"governor -> {g}")
+            return {"ok": True, "gov": g}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "brightness":
-        v = int(p.get("value", 128)); mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
-        v = max(10, min(mx, v))
-        open("/sys/class/leds/lcd-backlight/brightness", "w").write(str(v))
-        evt("CTRL", f"brightness -> {v}/{mx}")
-        return {"ok": True, "v": v}
+        try:
+            raw_val = p.get("value", 128)
+            if isinstance(raw_val, bool):
+                raise ValueError("invalid brightness value")
+            v = int(raw_val)
+            mx = int(rd("/sys/class/leds/lcd-backlight/max_brightness", 255))
+            v = max(10, min(mx, v))
+            with open("/sys/class/leds/lcd-backlight/brightness", "w") as f:
+                f.write(str(v))
+            evt("CTRL", f"brightness -> {v}/{mx}")
+            return {"ok": True, "v": v}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "guard_toggle":
-        pidf = f"{SENT}/guard-daemon.pid"
-        pid = rd(pidf)
-        if p.get("value") == "off" and pid:
-            subprocess.run(["kill", pid]); open(pidf, "w").write("")
-            with open(f"{SENT}/guard.state", "w") as f: f.write("off 0 now")
-            evt("CTRL", "guard OFF"); return {"ok": True}
-        subprocess.run(["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
-                       start_new_session=True)
-        evt("CTRL", "guard ON"); return {"ok": True}
+        try:
+            pidf = f"{SENT}/guard-daemon.pid"
+            pid = rd(pidf)
+            if p.get("value") == "off" and pid:
+                subprocess.run(["kill", pid], timeout=5)
+                with open(pidf, "w") as f:
+                    f.write("")
+                with open(f"{SENT}/guard.state", "w") as f:
+                    f.write("off 0 now")
+                evt("CTRL", "guard OFF"); return {"ok": True}
+            subprocess.Popen(
+                ["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "guard ON"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "restart_chroot":
         # detached: deck_server must not pkill itself mid-handler
-        subprocess.run(["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
-                       start_new_session=True)
-        evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        try:
+            subprocess.Popen(
+                ["sh", "-c", "sleep 1; pkill -f deck_server; sh /data/adb/modules/tb-x704v-edge/chroot-up.sh"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "chroot+sshd restart requested"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "reload_kiosk":
-        subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"])
-        subprocess.run(["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
-                       start_new_session=True)
-        evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        try:
+            try:
+                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], timeout=5)
+            except Exception:
+                pass
+            subprocess.Popen(
+                ["sh", "-c", "sleep 2; /system/bin/am start -n com.local.deckkiosk/.MainActivity"],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            evt("CTRL", "kiosk reloaded"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
@@ -1517,8 +1560,17 @@ def do_action(p, auth_token=None):
     if a == "webhook":
         if not WEBHOOK_URL: return {"ok": False, "err": "no webhook configured"}
         import urllib.request
-        urllib.request.urlopen(urllib.request.Request(WEBHOOK_URL, data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(), headers={"Content-Type": "application/json"}), timeout=5)
-        evt("CTRL", "webhook fired"); return {"ok": True}
+        try:
+            req = urllib.request.Request(
+                WEBHOOK_URL,
+                data=json.dumps({"tablet": "TB-X704V", "ts": time.time()}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            evt("CTRL", "webhook fired"); return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "err": str(e)}
     return {"ok": False}
 
 
@@ -3310,7 +3362,21 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
-        n = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            n = 0
+        else:
+            try:
+                n = int(raw_cl)
+            except (TypeError, ValueError):
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+            if n < 0:
+                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
+                return
+        if n > MAX_POST_BYTES:
+            self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+            return
         path_only = self.path.split("?", 1)[0]
         if path_only.startswith("/ham/"):
             if not self._is_ha_authorized(authed_tok=authed_tok):
@@ -3422,19 +3488,25 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
-        try:
-            p = json.loads(self.rfile.read(n))
-            res = do_action(p, auth_token=authed_tok)
+        if path_only == "/api/action":
             try:
-                append_actlog({"ts": time.time(),
-                               "action": p.get("action"),
-                               "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
-                               "result": res})
-            except Exception:
-                pass
-            self._send(200, json.dumps(res))
-        except Exception as e:
-            self._send(400, json.dumps({"ok": False, "err": str(e)}))
+                p = json.loads(self.rfile.read(n) if n else b"{}")
+                if not isinstance(p, dict):
+                    self._send(400, json.dumps({"ok": False, "err": "invalid payload"}))
+                    return
+                res = do_action(p, auth_token=authed_tok)
+                try:
+                    append_actlog({"ts": time.time(),
+                                   "action": p.get("action"),
+                                   "params": dict((k, str(v)[:80]) for k, v in p.items() if k != "action"),
+                                   "result": res})
+                except Exception:
+                    pass
+                self._send(200, json.dumps(res))
+            except Exception as e:
+                self._send(400, json.dumps({"ok": False, "err": str(e)}))
+            return
+        self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
 
