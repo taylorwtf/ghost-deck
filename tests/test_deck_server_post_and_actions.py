@@ -115,17 +115,133 @@ class TestDoActionHardening(unittest.TestCase):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")
         with open(gov_file, "w", encoding="utf-8") as f:
             f.write("interactive")
-        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[gov_file]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True, "gov": "powersave"})
+        self.assertEqual(res, {"ok": True, "gov": "powersave", "updated": 1})
+        mock_evt.assert_called_once_with("CTRL", "governor -> powersave")
         with open(gov_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "powersave")
 
         missing_file = os.path.join(self.tmpdir, "no_such_dir", "scaling_governor")
-        with mock.patch.object(deck_server.glob, "glob", return_value=[missing_file]):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[missing_file]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
         self.assertFalse(res["ok"])
         self.assertIn("err", res)
+        self.assertEqual(res["rolled_back"], 0)
+        mock_evt.assert_not_called()
+
+    def test_governor_empty_glob_fails_closed_without_evt(self):
+        with mock.patch.object(deck_server.glob, "glob", return_value=[]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "no cpufreq scaling_governor nodes found"})
+        mock_evt.assert_not_called()
+
+    def test_governor_invalid_value_rejects_before_touching_sysfs(self):
+        with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "invalid"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False})
+        mock_glob.assert_not_called()
+        mock_evt.assert_not_called()
+
+    def test_governor_multi_node_success_reports_updated_count(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        for path, val in ((cpu0, "interactive\n"), (cpu1, "interactive\n"), (cpu2, "powersave\n")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(val)
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": True, "gov": "performance", "updated": 3})
+        mock_evt.assert_called_once_with("CTRL", "governor -> performance")
+        for path in (cpu0, cpu1, cpu2):
+            with open(path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "performance")
+
+    def test_governor_mid_loop_os_error_rolls_back_in_reverse_order(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        with open(cpu0, "w", encoding="utf-8") as f:
+            f.write("interactive\n")
+        with open(cpu1, "w", encoding="utf-8") as f:
+            f.write("ondemand\n")
+        with open(cpu2, "w", encoding="utf-8") as f:
+            f.write("schedutil\n")
+
+        real_open = open
+        write_order = []
+
+        def _fake_open(path, mode="r", *args, **kwargs):
+            if mode == "w":
+                write_order.append(path)
+                if path == cpu2:
+                    raise PermissionError("cpu2 read-only")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
+             mock.patch("builtins.open", side_effect=_fake_open), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("cpu2 read-only", res["err"])
+        self.assertEqual(res["rolled_back"], 2)
+        mock_evt.assert_not_called()
+        # Sorted forward writes: cpu0, cpu1, cpu2 (fails); reverse rollback: cpu1, cpu0
+        self.assertEqual(write_order, [cpu0, cpu1, cpu2, cpu1, cpu0])
+        with open(cpu0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+        with open(cpu1, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "ondemand")
+        with open(cpu2, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "schedutil\n")
+
+    def test_governor_rollback_ignores_secondary_os_error_and_unreadable_prior(self):
+        cpu0 = os.path.join(self.tmpdir, "cpu0_scaling_governor")
+        cpu1 = os.path.join(self.tmpdir, "cpu1_scaling_governor")
+        cpu2 = os.path.join(self.tmpdir, "cpu2_scaling_governor")
+        cpu3 = os.path.join(self.tmpdir, "cpu3_scaling_governor")
+        for path, val in ((cpu0, "interactive"), (cpu1, "ondemand"), (cpu2, "powersave"), (cpu3, "interactive")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(val)
+
+        real_open = open
+        cpu1_writes = 0
+
+        def _fake_open(path, mode="r", *args, **kwargs):
+            nonlocal cpu1_writes
+            if path == cpu2 and mode == "r":
+                raise PermissionError("cpu2 unreadable")
+            if path == cpu3 and mode == "w":
+                raise OSError("cpu3 write failed")
+            if path == cpu1 and mode == "w":
+                cpu1_writes += 1
+                if cpu1_writes == 2:
+                    raise OSError("cpu1 rollback write failed")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(deck_server.glob, "glob", return_value=[cpu0, cpu1, cpu2, cpu3]), \
+             mock.patch("builtins.open", side_effect=_fake_open), \
+             mock.patch.object(deck_server, "evt") as mock_evt:
+            res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("cpu3 write failed", res["err"])
+        # cpu2 had no prior snapshot, cpu1 rollback failed, cpu0 rolled back -> 1
+        self.assertEqual(res["rolled_back"], 1)
+        mock_evt.assert_not_called()
+        with open(cpu0, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "interactive")
+        with open(cpu1, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
+        with open(cpu2, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "performance")
 
     def test_brightness_invalid_values_and_os_error_return_err_dict(self):
         for bad_val in ("notanint", None, True, False, [], {}):

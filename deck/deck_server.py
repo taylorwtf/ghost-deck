@@ -1587,13 +1587,36 @@ def do_action(p, auth_token=None):
     a = p.get("action")
     if a == "governor":
         g = p.get("value")
-        if g not in ("powersave", "interactive", "performance"): return {"ok": False}
+        if g not in ("powersave", "interactive", "performance"):
+            return {"ok": False}
+        written = []
         try:
-            for c in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"))
+            if not paths:
+                return {"ok": False, "err": "no cpufreq scaling_governor nodes found"}
+            for c in paths:
+                prev = None
+                try:
+                    with open(c, "r") as rf:
+                        prev = rf.read().strip()
+                except OSError:
+                    prev = None
                 with open(c, "w") as f:
                     f.write(g)
+                if prev:
+                    written.append((c, prev))
             evt("CTRL", f"governor -> {g}")
-            return {"ok": True, "gov": g}
+            return {"ok": True, "gov": g, "updated": len(paths)}
+        except OSError as e:
+            rolled_back = 0
+            for prev_path, prev_gov in reversed(written):
+                try:
+                    with open(prev_path, "w") as rf:
+                        rf.write(prev_gov)
+                    rolled_back += 1
+                except OSError:
+                    pass
+            return {"ok": False, "err": str(e), "rolled_back": rolled_back}
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "brightness":
