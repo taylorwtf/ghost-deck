@@ -638,6 +638,8 @@ _ACTLOG_LOCK = threading.Lock()
 RING_MANIFEST = "/data/local/linux/root/deck/lte/ring_manifest.txt"
 TALK_DIR = "/data/local/talk"
 ESTATE_MAC_FILE = "/data/local/estate_mac.json"
+RNDIS_STATUS_FILE = os.environ.get("RNDIS_KEEP_STATUS_PATH", "/root/deck/run/rndis_keep.status.json")
+RNDIS_STATUS_MAX_BYTES = 16384
 
 
 def append_actlog(record, path=None, max_bytes=None, backup_count=None):
@@ -868,7 +870,7 @@ DAEMON_NAMES = {
     "lte_watch": "lte/lte_watch.py", "lte_decode": "lte_decode.py",
     "usb_pull": "usb_pull.py", "gnss_log": "gnss_log.py",
     "talk_ptt": "talk_ptt.py", "watchdog": "deck_supervisor.py",
-    "ble_poll": "ble_poll.sh",
+    "ble_poll": "ble_poll.sh", "rndis_keep": "rndis_keep.py",
 }
 DAEMON_SCAN_TTL = 5.0
 _DAEMON_CACHE_LOCK = threading.Lock()
@@ -1034,6 +1036,28 @@ def field_prov():
     d["alerts_n"] = alerts_count()
     return d
 
+def _read_rndis_status(path=None):
+    target = RNDIS_STATUS_FILE if path is None else path
+    if not target:
+        return None
+    try:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > RNDIS_STATUS_MAX_BYTES:
+                return None
+            raw = f.read(RNDIS_STATUS_MAX_BYTES + 1)
+        if len(raw) > RNDIS_STATUS_MAX_BYTES:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def estate():
     d = {"ts": time.time()}
     try: d["battery_pct"] = int(rd("/sys/class/power_supply/battery/capacity", -1))
@@ -1059,6 +1083,7 @@ def estate():
         with open(ESTATE_MAC_FILE) as f:
             d["mac"] = json.loads(f.read())
     except Exception: d["mac"] = None
+    d["rndis"] = _read_rndis_status()
     return d
 
 def heat(hours=6, bucket=300):

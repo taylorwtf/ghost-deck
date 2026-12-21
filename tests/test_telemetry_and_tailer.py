@@ -91,6 +91,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.talk_dir = os.path.join(self.tmpdir, "talk")
         os.makedirs(self.talk_dir, exist_ok=True)
         self.estate_mac_path = os.path.join(self.tmpdir, "estate_mac.json")
+        self.rndis_status_path = os.path.join(self.tmpdir, "rndis_keep.status.json")
 
         self.token = "test-perf-token-0123456789abcdef0123456789"
         self.token_file = os.path.join(self.tmpdir, "deck_token")
@@ -107,6 +108,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
             "RING_MANIFEST": deck_server.RING_MANIFEST,
             "TALK_DIR": deck_server.TALK_DIR,
             "ESTATE_MAC_FILE": deck_server.ESTATE_MAC_FILE,
+            "RNDIS_STATUS_FILE": deck_server.RNDIS_STATUS_FILE,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "DECK_TOKEN_FILE": deck_server.DECK_TOKEN_FILE,
             "_TELEMETRY_SNAPSHOT": deck_server._TELEMETRY_SNAPSHOT,
@@ -123,6 +125,7 @@ class TestTelemetryAndTailer(unittest.TestCase):
         deck_server.RING_MANIFEST = self.ring_manifest_path
         deck_server.TALK_DIR = self.talk_dir
         deck_server.ESTATE_MAC_FILE = self.estate_mac_path
+        deck_server.RNDIS_STATUS_FILE = self.rndis_status_path
         deck_server.AUTH_TOKEN = self.token
         deck_server.DECK_TOKEN_FILE = self.token_file
         deck_server._TELEMETRY_SNAPSHOT = None
@@ -531,6 +534,52 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_down["daemons"]["rf_watchdog"], 0)
         self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
+
+    def test_estate_tracks_rndis_keep_daemon_and_status_payload(self):
+        self.assertEqual(deck_server.DAEMON_NAMES.get("rndis_keep"), "rndis_keep.py")
+
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        rndis_down = dict(all_up)
+        rndis_down["rndis_keep"] = 0
+
+        deck_server.DAEMON_SCAN_TTL = 0.0
+        # Missing status file -> rndis is None
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=rndis_down):
+            e_missing = deck_server.estate()
+        self.assertEqual(e_missing["daemons"]["rndis_keep"], 0)
+        self.assertEqual(e_missing["daemons_total"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_missing["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
+        self.assertIsNone(e_missing["rndis"])
+
+        # Populated status file -> surfaced in /api/estate
+        status_payload = {
+            "ts": 1700000000.0,
+            "interface": "rndis0",
+            "cidr": "10.77.77.2/24",
+            "interface_present": True,
+            "cidr_present": True,
+            "ok": True,
+            "last_success_ts": 1700000000.0,
+            "last_error": None,
+            "pid": 4242,
+        }
+        with open(self.rndis_status_path, "w", encoding="utf-8") as fh:
+            json.dump(status_payload, fh)
+        os.chmod(self.rndis_status_path, 0o600)
+
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_up = deck_server.estate()
+        self.assertEqual(e_up["daemons"]["rndis_keep"], 1)
+        self.assertEqual(e_up["daemons_up"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_up["rndis"], status_payload)
+
+        # Symlinked status file -> refused via O_NOFOLLOW (returns None)
+        sym_path = os.path.join(self.tmpdir, "sym_rndis.status.json")
+        os.symlink(self.rndis_status_path, sym_path)
+        deck_server.RNDIS_STATUS_FILE = sym_path
+        with mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_sym = deck_server.estate()
+        self.assertIsNone(e_sym["rndis"])
 
     def test_no_file_descriptor_leak_over_100_calls(self):
         with open(self.gnss_path, "w", encoding="utf-8") as f:

@@ -985,6 +985,59 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
 
+    def test_rndis_keep_is_supervised_core_daemon_and_never_shed(self):
+        self.assertIn("rndis_keep.py", deck_supervisor.CORE_DAEMON_REL)
+        self.assertNotIn("rndis_keep.py", deck_supervisor.SHED_DAEMON_REL)
+
+        # 1. Relaunches rndis_keep.py when absent from /proc
+        self._populate_procs(exclude_rels=("rndis_keep.py",), include_kiosk=True)
+        self._set_capacity("80\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 9301
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, {})
+
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "rndis_keep.py")]],
+        )
+
+        # 2. Never sheds rndis_keep.py at low battery (7%), and relaunches it if absent while shed
+        pid_by_rel = self._populate_procs(include_kiosk=True)
+        self._set_capacity("7\n")
+        shed_state = {}
+        killed = []
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=lambda p, s: killed.append((p, s))), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, shed_state)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertNotIn((pid_by_rel["rndis_keep.py"], signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # If rndis_keep.py crashes while shed, supervisor still relaunches it
+        self._populate_procs(
+            exclude_rels=tuple(deck_supervisor.SHED_DAEMON_REL) + ("rndis_keep.py",),
+            include_kiosk=False,
+        )
+        spawned.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, shed_state)
+
+        self.assertEqual(
+            spawned,
+            [["/usr/bin/python3", "-u", os.path.join(self.deck, "rndis_keep.py")]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

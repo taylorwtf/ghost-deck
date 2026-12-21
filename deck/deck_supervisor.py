@@ -88,6 +88,7 @@ CORE_DAEMON_REL = (
     "modem_log.py",
     "gnss_log.py",
     "talk_ptt.py",
+    "rndis_keep.py",
 )
 
 SHED_DAEMON_REL = (
