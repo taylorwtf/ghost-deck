@@ -1364,6 +1364,42 @@ class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
                 os.path.isfile(os.path.join(custom_out, "battery_guard.jsonl"))
             )
 
+    def test_default_guard_state_path_unified_and_honors_env_override(self) -> None:
+        import importlib
+        import deck.lab.power_profile as power_profile_pkg
+        from deck.lab.power_profile import (
+            DEFAULT_GUARD_STATE_PATH,
+            ENV_GUARD_STATE_PATH,
+            guard_state_path,
+        )
+        from deck.lab.power_profile.battery_guard import _build_parser
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_GUARD_STATE_PATH, None)
+            self.assertEqual(DEFAULT_GUARD_STATE_PATH, "/data/adb/edge-core/guard.state")
+            self.assertEqual(guard_state_path(), "/data/adb/edge-core/guard.state")
+            self.assertEqual(
+                BatteryGuard().guard_state_path, "/data/adb/edge-core/guard.state"
+            )
+            self.assertEqual(
+                _build_parser().parse_args([]).guard_state_path,
+                "/data/adb/edge-core/guard.state",
+            )
+
+        custom_state = "/tmp/custom-edge-core/guard.state"
+        with mock.patch.dict(os.environ, {ENV_GUARD_STATE_PATH: custom_state}):
+            self.assertEqual(guard_state_path(), custom_state)
+            self.assertEqual(BatteryGuard().guard_state_path, custom_state)
+            self.assertEqual(
+                _build_parser().parse_args([]).guard_state_path, custom_state
+            )
+            reloaded = importlib.reload(power_profile_pkg)
+            try:
+                self.assertEqual(reloaded.DEFAULT_GUARD_STATE_PATH, custom_state)
+            finally:
+                os.environ.pop(ENV_GUARD_STATE_PATH, None)
+                importlib.reload(power_profile_pkg)
+
 
 if __name__ == "__main__":
     unittest.main()

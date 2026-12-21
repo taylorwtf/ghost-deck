@@ -25,8 +25,12 @@ READF_ALLOWED_FILENAMES = (
     "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+GUARD_PYTHON_BIN = "/usr/bin/python3"
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
+GUARD_STALE_SECONDS = 90
+GUARD_ACTIVE_MODES = ("paused", "charging")
+GUARD_LOCK_PATH = None
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
@@ -360,7 +364,7 @@ def _write_op_key(key_file, api_key):
         raise
 
 
-def _write_op_file_atomic(fp, raw_bytes):
+def _write_op_file_atomic(fp, raw_bytes, mode=None):
     parent = os.path.dirname(fp)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".opimg.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
@@ -369,6 +373,8 @@ def _write_op_file_atomic(fp, raw_bytes):
             out.write(raw_bytes)
             out.flush()
             os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
         os.replace(tmp, fp)
     except Exception:
         try:
@@ -570,15 +576,118 @@ def zram_stats():
     return {"orig_mb": orig >> 20, "compr_mb": compr >> 20, "same_pages": same,
             "used_mb": mem_used >> 20, "ratio": round(orig / max(compr + same, 1), 2)}
 
+def _guard_state_path():
+    override = os.environ.get("POWER_PROFILE_GUARD_STATE_PATH", "").strip()
+    if override:
+        return override
+    return f"{SENT}/guard.state"
+
+
+def _guard_enabled_path():
+    return f"{SENT}/guard.enabled"
+
+
+def _import_lab_runtime_helpers():
+    try:
+        from deck.lab.runtime import is_lock_held, lab_runtime_dir
+        return is_lock_held, lab_runtime_dir
+    except ImportError:
+        try:
+            from lab.runtime import is_lock_held, lab_runtime_dir
+            return is_lock_held, lab_runtime_dir
+        except ImportError:
+            parent = os.path.dirname(DECK_DIR)
+            if parent not in sys.path:
+                sys.path.insert(0, parent)
+            from deck.lab.runtime import is_lock_held, lab_runtime_dir
+            return is_lock_held, lab_runtime_dir
+
+
+def _guard_lock_path():
+    if GUARD_LOCK_PATH:
+        return GUARD_LOCK_PATH
+    try:
+        _is_lock_held, lab_runtime_dir = _import_lab_runtime_helpers()
+        return os.path.join(str(lab_runtime_dir("power_profile")), "battery_guard.lock")
+    except Exception:
+        return "/data/local/lab/power_profile/battery_guard.lock"
+
+
+def _is_guard_pid_cmdline(pid, proc_root="/proc"):
+    try:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    argv = [p.decode("utf-8", "replace") for p in raw.rstrip(b"\0").split(b"\0")]
+    if len(argv) < 2:
+        return False
+    exe = os.path.basename(argv[0])
+    if not exe.startswith("python"):
+        return False
+    guard_norm = os.path.normpath(GUARD_SCRIPT)
+    for arg in argv[1:]:
+        if os.path.normpath(arg) == guard_norm or os.path.basename(arg) == "battery_guard.py":
+            return True
+    return False
+
+
+def _is_guard_live(proc_root="/proc", lock_path=None):
+    target_lock = _guard_lock_path() if lock_path is None else lock_path
+    try:
+        is_lock_held, _lab_runtime_dir = _import_lab_runtime_helpers()
+        if target_lock and is_lock_held(target_lock):
+            return True
+    except Exception:
+        pass
+    pid = _parse_guard_pid(rd(f"{SENT}/guard-daemon.pid"))
+    if pid is not None and _is_guard_pid_alive(pid) and _is_guard_pid_cmdline(pid, proc_root=proc_root):
+        return True
+    return False
+
+
+def _read_guard_telemetry(now=None, proc_root="/proc", lock_path=None):
+    state_path = _guard_state_path()
+    try:
+        with open(state_path, "r", encoding="utf-8", errors="replace") as fh:
+            parts = fh.read().split()
+    except OSError:
+        parts = []
+    if not parts:
+        configured = (
+            os.path.lexists(_guard_enabled_path())
+            or os.environ.get("DECK_ENABLE_BATTERY_GUARD", "0") == "1"
+        )
+        return "stale" if configured else "off"
+
+    token = parts[0]
+    if token == "off":
+        return "off"
+    if token in GUARD_ACTIVE_MODES:
+        if not _is_guard_live(proc_root=proc_root, lock_path=lock_path):
+            return "stale"
+        if len(parts) < 3:
+            return "stale"
+        try:
+            ts = int(parts[2])
+        except (TypeError, ValueError):
+            return "stale"
+        cur = time.time() if now is None else float(now)
+        if (cur - ts) > GUARD_STALE_SECONDS:
+            return "stale"
+        return token
+    return token
+
+
 def battery():
     d = {k: rd(f"{B}/{k}") for k in
          ("capacity", "voltage_now", "current_now", "temp", "status", "charge_full")}
     try:
         d["mW"] = int(int(d["current_now"]) * int(d["voltage_now"]) / 1e9)  # uV*uA -> mW
     except Exception: d["mW"] = None
-    try:
-        with open(f"{SENT}/guard.state") as f: d["guard"] = f.read().split()[0]
-    except Exception: d["guard"] = STATE["guard"]
+    d["guard"] = _read_guard_telemetry()
     return d
 
 def wifi(proc_path="/proc/net/wireless"):
@@ -1519,10 +1628,19 @@ def _read_battery_capacity():
 
 def _handle_guard_toggle(value):
     pidf = f"{SENT}/guard-daemon.pid"
-    statef = f"{SENT}/guard.state"
+    statef = _guard_state_path()
+    enabledf = _guard_enabled_path()
     pid = _parse_guard_pid(rd(pidf))
 
     if value == "off":
+        # Remove desired-state marker atomically BEFORE SIGTERM so deck_supervisor
+        # cannot race and respawn battery_guard.py during shutdown.
+        try:
+            os.unlink(enabledf)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            LOGGER.warning("failed to remove %s: %s", enabledf, exc)
         stopped_live = False
         if pid is not None and _is_guard_pid_alive(pid):
             try:
@@ -1533,7 +1651,7 @@ def _handle_guard_toggle(value):
             except PermissionError as exc:
                 return {"ok": False, "err": f"permission denied stopping guard pid {pid}: {exc}"}
         try:
-            _write_op_file_atomic(pidf, b"")
+            _write_op_file_atomic(pidf, b"", mode=0o600)
         except OSError as exc:
             LOGGER.warning("failed to clear %s: %s", pidf, exc)
         if not stopped_live:
@@ -1545,13 +1663,18 @@ def _handle_guard_toggle(value):
         return {"ok": True}
 
     if pid is not None and _is_guard_pid_alive(pid):
+        try:
+            _write_op_file_atomic(enabledf, b"1\n", mode=0o600)
+        except OSError as exc:
+            LOGGER.warning("failed to persist %s: %s", enabledf, exc)
         evt("CTRL", f"guard already running (pid {pid})")
         return {"ok": True, "pid": pid, "already_running": True}
 
     child_env = os.environ.copy()
     child_env["DECK_LAB_POWER_PROFILE"] = "1"
     cmd = [
-        sys.executable or "/usr/bin/python3",
+        GUARD_PYTHON_BIN,
+        "-u",
         GUARD_SCRIPT,
         "--guard-state-path",
         statef,
@@ -1570,7 +1693,11 @@ def _handle_guard_toggle(value):
     except OSError as exc:
         return {"ok": False, "err": str(exc)}
     try:
-        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
+        _write_op_file_atomic(enabledf, b"1\n", mode=0o600)
+    except OSError as exc:
+        LOGGER.warning("failed to persist %s: %s", enabledf, exc)
+    try:
+        _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"), mode=0o600)
     except OSError as exc:
         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
     evt("CTRL", f"guard ON (pid {proc.pid})")

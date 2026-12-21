@@ -11,8 +11,9 @@ Safety guarantees:
   - Uses ONLY PMIC attributes confirmed writable by Stage 1 ``probe.py``:
     ``charging_enabled``, ``input_suspend``, or ``constant_charge_current_max``.
   - Enters ``STANDBY`` with a clear diagnostic if no writable PMIC node exists.
-  - Writes ``/var/log/sentinel/guard.state`` (configurable) in the whitespace-
-    delimited format expected by ``deck/deck_server.py:L343``
+  - Writes ``/data/adb/edge-core/guard.state`` (configurable via
+    ``POWER_PROFILE_GUARD_STATE_PATH`` or ``--guard-state-path``) in the
+    whitespace-delimited format expected by ``deck/deck_server.py``
     (``<state_token> <capacity> <unix_ts>``).
   - Restores the original PMIC attribute value on ``SIGINT``/``SIGTERM`` or
     daemon exit so charging is never left stuck disabled.
@@ -51,6 +52,7 @@ from deck.lab.power_profile import (
     STANDBY_WRITE_ERROR,
     STATUS_OK,
     STATUS_STANDBY,
+    guard_state_path as resolve_guard_state_path,
     lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
@@ -184,7 +186,7 @@ class BatteryGuard:
         proc_root: str = "/proc",
         out_dir: Optional[str] = None,
         lock_path: Optional[str] = None,
-        guard_state_path: str = DEFAULT_GUARD_STATE_PATH,
+        guard_state_path: Optional[str] = None,
         log_path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         access_fn: Callable[[str, int], bool] = os.access,
@@ -209,7 +211,11 @@ class BatteryGuard:
             if lock_path is not None
             else os.path.join(resolved_out_dir, DEFAULT_BATTERY_GUARD_LOCK_NAME)
         )
-        self.guard_state_path = guard_state_path
+        self.guard_state_path = (
+            guard_state_path
+            if guard_state_path is not None
+            else resolve_guard_state_path(env=env)
+        )
         self.log_path = (
             log_path
             if log_path is not None
@@ -564,10 +570,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Single-writer flock path (default: {default_lock_path}).",
     )
+    default_guard_state_path = resolve_guard_state_path()
     parser.add_argument(
         "--guard-state-path",
-        default=DEFAULT_GUARD_STATE_PATH,
-        help=f"Path to guard.state (default: {DEFAULT_GUARD_STATE_PATH}).",
+        default=default_guard_state_path,
+        help=f"Path to guard.state (default: {default_guard_state_path}).",
     )
     parser.add_argument(
         "--log-path",

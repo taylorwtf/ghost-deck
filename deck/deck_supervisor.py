@@ -98,6 +98,19 @@ SHED_DAEMON_REL = (
     "lab/wifi_motion_lab.py",
 )
 
+BATTERY_GUARD_REL = os.path.join("lab", "power_profile", "battery_guard.py")
+GUARD_SENT_DIR = os.environ.get("DECK_GUARD_SENT_DIR", "/data/adb/edge-core")
+GUARD_ENABLED_PATH = os.environ.get(
+    "DECK_GUARD_ENABLED_PATH", os.path.join(GUARD_SENT_DIR, "guard.enabled")
+)
+GUARD_PID_PATH = os.environ.get(
+    "DECK_GUARD_PID_PATH", os.path.join(GUARD_SENT_DIR, "guard-daemon.pid")
+)
+GUARD_STATE_PATH = os.environ.get(
+    "POWER_PROFILE_GUARD_STATE_PATH",
+    os.path.join(GUARD_SENT_DIR, "guard.state"),
+)
+
 
 def verify_trusted_dir(path, expected_uid=0):
     """Verify a directory is not a symlink, exists as a dir, is owned by expected_uid,
@@ -205,6 +218,59 @@ def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     if not ok:
         return False, "deck %s" % err
     return verify_trusted_script(lab_script, expected_uid=expected_uid)
+
+
+def check_battery_guard_target(guard_script, expected_uid=0):
+    """Validate optional deck/lab/power_profile/battery_guard.py behind full trust checks."""
+    if not guard_script:
+        return False, "empty battery guard script path"
+    pkg_dir = os.path.dirname(guard_script)
+    lab_dir = os.path.dirname(pkg_dir)
+    deck_dir = os.path.dirname(lab_dir)
+    ok, err = verify_trusted_dir(deck_dir, expected_uid=expected_uid)
+    if not ok:
+        return False, "deck %s" % err
+    ok, err = verify_trusted_dir(lab_dir, expected_uid=expected_uid)
+    if not ok:
+        return False, "lab %s" % err
+    return verify_trusted_script(guard_script, expected_uid=expected_uid)
+
+
+def _resolve_guard_state_path(guard_state_path=None):
+    if guard_state_path:
+        return guard_state_path
+    override = os.environ.get("POWER_PROFILE_GUARD_STATE_PATH", "").strip()
+    if override:
+        return override
+    return GUARD_STATE_PATH
+
+
+def _write_pid_file_atomic(pid_path, pid):
+    """Atomically write a daemon PID file with 0600 mode, refusing symlinks."""
+    if not pid_path or os.path.islink(pid_path):
+        raise OSError("refusing symlink or empty pid path: %s" % pid_path)
+    parent = os.path.dirname(pid_path)
+    if parent:
+        if os.path.islink(parent):
+            raise OSError("refusing symlink pid parent: %s" % parent)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp_path = "%s.tmp.%d.%d" % (pid_path, os.getpid(), time.monotonic_ns())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        try:
+            os.write(fd, ("%d\n" % int(pid)).encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, pid_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def ensure_log_dir(log_path=None, expected_uid=None):
@@ -716,17 +782,19 @@ def _clear_refusal(key, refusal_state):
     refusal_state.pop(key, None)
 
 
-def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, env=None):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
         out = lf if lf is not None else subprocess.DEVNULL
-        return subprocess.Popen(
-            cmd,
-            stdout=out,
-            stderr=out,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        kwargs = {
+            "stdout": out,
+            "stderr": out,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if env is not None:
+            kwargs["env"] = env
+        return subprocess.Popen(cmd, **kwargs)
     finally:
         if lf is not None:
             lf.close()
@@ -818,6 +886,10 @@ def run_cycle(
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
     shed_state=None,
+    enable_battery_guard=None,
+    guard_enabled_path=None,
+    guard_pid_path=None,
+    guard_state_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -911,6 +983,59 @@ def run_cycle(
                 _record_refusal("wifi_motion_lab", lab_script, err, state, log_line)
     else:
         _clear_refusal("wifi_motion_lab", state)
+
+    # 2b. Optional battery guard daemon: enabled only via explicit env or trusted guard.enabled marker.
+    # Intentionally excluded from SHED_DAEMON_REL so low-battery load shedding never kills charge protection.
+    if enable_battery_guard is None:
+        guard_env_opt_in = os.environ.get("DECK_ENABLE_BATTERY_GUARD", "0") == "1"
+    else:
+        guard_env_opt_in = bool(enable_battery_guard)
+    marker_path = GUARD_ENABLED_PATH if guard_enabled_path is None else guard_enabled_path
+    marker_opted_in = False
+    if marker_path and os.path.lexists(marker_path):
+        ok_marker, err_marker = verify_trusted_script(marker_path, expected_uid=uid)
+        if ok_marker:
+            marker_opted_in = True
+            _clear_refusal("battery_guard_marker", state)
+        else:
+            _record_refusal("battery_guard_marker", marker_path, err_marker, state, log_line)
+    else:
+        _clear_refusal("battery_guard_marker", state)
+
+    if guard_env_opt_in or marker_opted_in:
+        guard_script = os.path.join(base_deck, BATTERY_GUARD_REL)
+        if is_python_daemon_alive(guard_script, snapshot):
+            _clear_refusal("battery_guard", state)
+        else:
+            ok, err = check_battery_guard_target(guard_script, expected_uid=uid)
+            if ok:
+                resolved_guard_state = _resolve_guard_state_path(guard_state_path)
+                guard_cmd = [
+                    PYTHON_BIN,
+                    "-u",
+                    guard_script,
+                    "--guard-state-path",
+                    resolved_guard_state,
+                ]
+                child_env = os.environ.copy()
+                child_env["DECK_LAB_POWER_PROFILE"] = "1"
+                try:
+                    p = _spawn_daemon(guard_cmd, target_log, kmsg_path, uid, env=child_env)
+                except OSError as exc:
+                    _record_refusal("battery_guard", guard_script, "spawn failed: %s" % exc, state, log_line)
+                else:
+                    _clear_refusal("battery_guard", state)
+                    target_pid_path = GUARD_PID_PATH if guard_pid_path is None else guard_pid_path
+                    if target_pid_path:
+                        try:
+                            _write_pid_file_atomic(target_pid_path, p.pid)
+                        except OSError as exc:
+                            log_line("[SUP] battery_guard pid update failed (%s): %s" % (target_pid_path, exc))
+                    log_line("[SUP] relaunched %s pid=%d" % (guard_script, p.pid))
+            else:
+                _record_refusal("battery_guard", guard_script, err, state, log_line)
+    else:
+        _clear_refusal("battery_guard", state)
 
     # 3. Optional BLE presence daemon (ble_poll.sh)
     ble_script = os.path.join(base_deck, "ble_poll.sh")

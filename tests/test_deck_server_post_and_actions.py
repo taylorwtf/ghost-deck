@@ -88,7 +88,9 @@ class TestDoActionHardening(unittest.TestCase):
         mock_run.assert_not_called()
         mock_popen.assert_called_once()
         args, kwargs = mock_popen.call_args
-        self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
+        self.assertEqual(args[0][0], deck_server.GUARD_PYTHON_BIN)
+        self.assertEqual(args[0][1], "-u")
+        self.assertEqual(args[0][2], deck_server.GUARD_SCRIPT)
         self.assertIn("--guard-state-path", args[0])
         self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
         self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")

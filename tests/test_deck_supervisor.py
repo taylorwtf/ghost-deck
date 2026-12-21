@@ -986,5 +986,364 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertNotIn("kiosk", refusal_state)
 
 
+class TestDeckSupervisorBatteryGuardSupervision(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.sent_dir = os.path.join(self.tmpdir.name, "edge-core")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        for d in (self.log_dir, self.proc_root, self.sent_dir):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        os.chmod(self.deck, 0o700)
+
+        self.core_paths = [
+            os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        for path in self.core_paths:
+            _make_script(path, 0o700, content="#!/usr/bin/env python3\n")
+
+        self.guard_script = os.path.join(self.deck, deck_supervisor.BATTERY_GUARD_REL)
+        _make_script(self.guard_script, 0o700, content="#!/usr/bin/env python3\n")
+        os.chmod(os.path.join(self.deck, "lab"), 0o700)
+        os.chmod(os.path.dirname(self.guard_script), 0o700)
+
+        self.guard_enabled_path = os.path.join(self.sent_dir, "guard.enabled")
+        self.guard_pid_path = os.path.join(self.sent_dir, "guard-daemon.pid")
+        self.guard_state_path = os.path.join(self.sent_dir, "guard.state")
+
+    def _populate_core_and_kiosk(self, include_guard=False):
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        procs = {}
+        for idx, path in enumerate(self.core_paths, start=100):
+            procs[str(idx)] = ["/usr/bin/python3", "-u", path]
+        procs["500"] = [deck_supervisor.KIOSK_PKG]
+        if include_guard:
+            procs["600"] = [
+                "/usr/bin/python3",
+                "-u",
+                self.guard_script,
+                "--guard-state-path",
+                self.guard_state_path,
+            ]
+        _make_fake_proc(self.proc_root, procs)
+
+    def test_skips_battery_guard_when_not_opted_in(self):
+        self._populate_core_and_kiosk(include_guard=False)
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            os.environ.pop("DECK_ENABLE_BATTERY_GUARD", None)
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+        self.assertFalse(os.path.exists(self.guard_pid_path))
+
+    def test_launches_battery_guard_via_trusted_marker_and_updates_pid(self):
+        self._populate_core_and_kiosk(include_guard=False)
+        _make_script(self.guard_enabled_path, 0o600, content="1\n")
+
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            m = mock.MagicMock()
+            m.pid = 7777
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+
+        self.assertEqual(len(spawned), 1)
+        cmd, kwargs = spawned[0]
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/python3",
+                "-u",
+                self.guard_script,
+                "--guard-state-path",
+                self.guard_state_path,
+            ],
+        )
+        self.assertEqual(kwargs["env"]["DECK_LAB_POWER_PROFILE"], "1")
+        with open(self.guard_pid_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), "7777")
+
+        # Steady state: once running in /proc snapshot, zero forks occur
+        self._populate_core_and_kiosk(include_guard=True)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call") as m_call:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertEqual(m_call.call_count, 0)
+
+    def test_launches_battery_guard_via_env_opt_in(self):
+        self._populate_core_and_kiosk(include_guard=False)
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            m = mock.MagicMock()
+            m.pid = 8888
+            return m
+
+        custom_state = os.path.join(self.tmpdir.name, "env_guard.state")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DECK_ENABLE_BATTERY_GUARD": "1",
+                "POWER_PROFILE_GUARD_STATE_PATH": custom_state,
+            },
+        ), mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+            )
+
+        self.assertEqual(len(spawned), 1)
+        cmd, kwargs = spawned[0]
+        self.assertEqual(
+            cmd,
+            [
+                "/usr/bin/python3",
+                "-u",
+                self.guard_script,
+                "--guard-state-path",
+                custom_state,
+            ],
+        )
+        self.assertEqual(kwargs["env"]["DECK_LAB_POWER_PROFILE"], "1")
+
+    def test_refuses_untrusted_marker_and_untrusted_or_symlinked_script(self):
+        self._populate_core_and_kiosk(include_guard=False)
+
+        # 1. Symlinked guard.enabled marker -> refused
+        real_marker = os.path.join(self.tmpdir.name, "real_marker")
+        _make_script(real_marker, 0o600, content="1\n")
+        os.symlink(real_marker, self.guard_enabled_path)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                enable_battery_guard=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+        os.unlink(self.guard_enabled_path)
+
+        # 2. World-writable guard.enabled marker -> refused
+        _make_script(self.guard_enabled_path, 0o666, content="1\n")
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                enable_battery_guard=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+        os.chmod(self.guard_enabled_path, 0o600)
+
+        # 3. World-writable battery_guard.py script -> refused
+        os.chmod(self.guard_script, 0o777)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+
+        # 4. Symlinked battery_guard.py script -> refused
+        os.unlink(self.guard_script)
+        os.symlink(real_marker, self.guard_script)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state={},
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+        self.assertEqual(m_popen.call_count, 0)
+
+    def test_low_battery_shed_keeps_battery_guard_running_and_eligible_for_respawn(self):
+        self.assertNotIn("lab/power_profile/battery_guard.py", deck_supervisor.SHED_DAEMON_REL)
+        self._populate_core_and_kiosk(include_guard=True)
+        _make_script(self.guard_enabled_path, 0o600, content="1\n")
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("7\n")
+
+        shed_state = {}
+        refusal_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state=refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state=shed_state,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+
+        self.assertTrue(shed_state["shed_daemons"])
+        # Shed daemons were SIGTERMed, but battery_guard.py (pid 600) was NOT killed
+        self.assertTrue(len(killed) > 0)
+        self.assertNotIn((600, signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # Now simulate battery_guard.py dying while still at 7% SoC (shed_daemons=True)
+        self._populate_core_and_kiosk(include_guard=False)
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            m = mock.MagicMock()
+            m.pid = 9999
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            deck_supervisor.run_cycle(
+                deck_dir=self.deck,
+                log_path=self.log_path,
+                kmsg_path=self.kmsg_path,
+                proc_root=self.proc_root,
+                expected_uid=self.uid,
+                legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+                refusal_state=refusal_state,
+                run_periodic=False,
+                kiosk_wait=0,
+                enable_wifi_motion_lab=False,
+                battery_capacity_path=self.cap_path,
+                shed_state=shed_state,
+                guard_enabled_path=self.guard_enabled_path,
+                guard_pid_path=self.guard_pid_path,
+                guard_state_path=self.guard_state_path,
+            )
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(spawned[0][0][2], self.guard_script)
+        self.assertEqual(spawned[0][1]["env"]["DECK_LAB_POWER_PROFILE"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()

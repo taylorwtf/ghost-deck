@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Mapping, Optional
 
 try:
     from deck.lab.runtime import lab_runtime_dir
@@ -22,6 +23,17 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 MODULE_NAME = "power_profile"
 ENV_OPT_IN = "DECK_LAB_POWER_PROFILE"
+ENV_GUARD_STATE_PATH = "POWER_PROFILE_GUARD_STATE_PATH"
+DEFAULT_GUARD_STATE_PATH_FALLBACK = "/data/adb/edge-core/guard.state"
+
+
+def guard_state_path(env: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve the unified guard.state path, honoring POWER_PROFILE_GUARD_STATE_PATH."""
+    src = os.environ if env is None else env
+    override = str(src.get(ENV_GUARD_STATE_PATH, "")).strip()
+    if override:
+        return override
+    return DEFAULT_GUARD_STATE_PATH_FALLBACK
 
 # High-level status values
 STATUS_OK = "OK"
@@ -56,7 +68,7 @@ DEFAULT_BENCHMARK_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_benchmark.j
 DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")
 DEFAULT_PROFILE_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_session.jsonl")
 DEFAULT_GUARD_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.jsonl")
-DEFAULT_GUARD_STATE_PATH = "/var/log/sentinel/guard.state"
+DEFAULT_GUARD_STATE_PATH = guard_state_path()
 
 # Target sysfs attribute groups
 PMIC_CONTROL_ATTRS = (

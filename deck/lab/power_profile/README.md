@@ -15,7 +15,7 @@ Isolated Python 3 standard-library R&D spike for tuning field battery endurance,
    - Logs real mW and thermal deltas to offline JSONL (`out/profile_session.jsonl`).
 3. **Versioned Battery-Ceiling Guard (`battery_guard.py`)**:
    - Applies 40%–80% charge hysteresis using only PMIC attributes confirmed writable by Stage 1 (`charging_enabled`, `input_suspend`, or `constant_charge_current_max`).
-   - Atomically updates `/var/log/sentinel/guard.state` in the whitespace-delimited format expected by `deck/deck_server.py:L343` (`<state_token> <capacity> <unix_ts>`).
+   - Atomically updates `/data/adb/edge-core/guard.state` (overridable via `POWER_PROFILE_GUARD_STATE_PATH` or `--guard-state-path`) in the whitespace-delimited format expected by `deck/deck_server.py` (`<state_token> <capacity> <unix_ts>`).
    - Enters `STANDBY` with a clear diagnostic if no writable PMIC attribute exists, and restores original PMIC charging control on `SIGINT`/`SIGTERM` or daemon exit.
 
 ## Guardrails
