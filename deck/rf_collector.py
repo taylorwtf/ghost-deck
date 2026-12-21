@@ -67,7 +67,14 @@ TABLE_TS_COL = {
 }
 LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
 
-def log(*a): print("[collector]", *a, flush=True)
+try:
+    from deck.brand import format_tag as _brand_tag
+except ImportError:
+    from brand import format_tag as _brand_tag
+
+_LOG_TAG = _brand_tag("collector")
+
+def log(*a): print(_LOG_TAG, *a, flush=True)
 
 def _table_has_key_pk(conn, table):
     rows = conn.execute(f"PRAGMA table_info({table})").fetchall()

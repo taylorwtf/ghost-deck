@@ -28,6 +28,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = Path(__file__).resolve().parents[2]
+    if str(_deck_dir) not in sys.path:
+        sys.path.append(str(_deck_dir))
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
+try:
     from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB, STATE_STANDBY
     from .usb_env import (
         discover_rtl_devices,
@@ -473,11 +481,19 @@ def run_probe(
     return report
 
 
-def _print_summary(report: Dict[str, Any]) -> None:
+def _print_summary(report: Dict[str, Any], *, quiet: bool = False, no_banner: bool = False, json_mode: bool = False) -> None:
     checks = report["checks"]
     rtl = checks["rtl_test"]
     metrics = rtl.get("metrics") or {}
-    print(f"[RTL-LAB PROBE] overall={report['overall_status']} ({report['overall_reason']})")
+    summary = f"overall={report['overall_status']} ({report['overall_reason']})"
+    if not print_banner(
+        "rtl-lab-probe",
+        summary,
+        quiet=quiet,
+        no_banner=no_banner,
+        json_mode=json_mode,
+    ):
+        print(format_status("rtl-lab-probe", summary))
     print(f"  power_mode       : {report['power_mode']}")
     print(f"  rtl_devices      : {len(report['rtl_devices'])} ({', '.join(d['vid_pid'] for d in report['rtl_devices']) or 'none'})")
     print(f"  otg_vbus         : {checks['otg_vbus']['status']}")
@@ -545,6 +561,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print full JSON report to stdout.",
     )
+    add_banner_args(p)
     return p
 
 
@@ -561,8 +578,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        _print_summary(report)
+    elif not args.quiet:
+        _print_summary(report, quiet=args.quiet, no_banner=args.no_banner, json_mode=args.json)
     return 0 if report["overall_status"] in ("PASS", STATE_STANDBY, "PARTIAL") else 1
 
 

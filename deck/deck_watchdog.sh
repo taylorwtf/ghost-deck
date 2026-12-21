@@ -9,6 +9,26 @@ LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
 TRUST_ERR=""
+BRAND_HELPER="${BRAND_HELPER:-$DECK/brand.sh}"
+if [ -f "$BRAND_HELPER" ] && [ ! -L "$BRAND_HELPER" ] && [ -r "$BRAND_HELPER" ]; then
+  # shellcheck source=./brand.sh
+  . "$BRAND_HELPER"
+else
+  ghost_deck_tag() {
+    _gd_tool="${1:-watchdog}"
+    shift 2>/dev/null || true
+    if [ "$#" -gt 0 ]; then
+      printf '[ghost-deck:%s] %s\n' "$_gd_tool" "$*"
+    else
+      printf '[ghost-deck:%s]\n' "$_gd_tool"
+    fi
+  }
+  ghost_deck_banner() {
+    [ -t 1 ] || return 0
+    [ "${GHOST_DECK_NO_BANNER:-0}" = "1" ] && return 0
+    ghost_deck_tag "$@"
+  }
+fi
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -182,7 +202,7 @@ get_size() {
 kmsg_log() {
   _msg="$1"
   if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+    ghost_deck_tag "watchdog" "$_msg" >> "$KMSG" 2>/dev/null || true
   fi
   return 0
 }

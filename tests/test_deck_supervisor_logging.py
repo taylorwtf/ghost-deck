@@ -93,7 +93,7 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         )
         self.assertFalse(ok)
         with open(kmsg_path, "r", encoding="utf-8") as fh:
-            self.assertIn("[ghost-deck] [SUP] symlink refusal test", fh.read())
+            self.assertIn("[ghost-deck:supervisor] [SUP] symlink refusal test", fh.read())
 
     def test_write_log_falls_back_to_stderr_when_kmsg_unwritable(self):
         # Create a file where the log dir should be so ensure_log_dir raises OSError
@@ -123,7 +123,7 @@ class TestDeckSupervisorLogging(unittest.TestCase):
         fh = deck_supervisor.open_daemon_log(log_path=bad_log, kmsg_path=kmsg_path)
         self.assertIsNone(fh)
         with open(kmsg_path, "r", encoding="utf-8") as kf:
-            self.assertIn("[ghost-deck] [SUP] failed to open log", kf.read())
+            self.assertIn("[ghost-deck:supervisor] [SUP] failed to open log", kf.read())
 
     def test_deck_server_persist_decode_uses_unified_log_path(self):
         server_path = os.path.join(DECK_DIR, "deck_server.py")

@@ -1,4 +1,8 @@
 import os,termios,tty,select,time,sys
+try:
+    from deck.brand import format_status
+except ImportError:
+    from brand import format_status
 PORT='/dev/at_usb0'
 CMDS=['AT','ATI','AT+GMR','AT+GSN','AT+CGSN','AT+CSQ','AT+CFUN?','AT+COPS?','AT+XCAP?','AT+QCFG?','AT+EMST?','AT+RB?','AT+XRES?','AT+DCAP?']
 try:
@@ -31,4 +35,4 @@ for c in CMDS:
     print(resp if resp else '(no response)')
 try: os.close(fd)
 except Exception: pass
-print('=== ATDRV DONE ===')
+print(format_status('atdrv', 'done'))

@@ -43,6 +43,14 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.append(_deck_dir)
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
+try:
     from deck.lab.runtime import (
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -1271,7 +1279,7 @@ def format_summary(summary: Dict[str, Any]) -> str:
         return f"{val}{suffix}"
 
     lines = [
-        "=== Wi-Fi Motion Lab Summary (read-only) ===",
+        format_status("wifi-motion-lab", "Wi-Fi Motion Lab Summary (read-only)"),
         f"State       : {summary.get('state')} (link={summary.get('link_status')}, reason={summary.get('reason')})",
         f"Mode        : {summary.get('sensing_mode')} | BSSID: {_fmt(summary.get('bssid'))} | Roams: {_fmt(summary.get('roam_count'))} | Ambient BSSIDs: {_fmt(summary.get('ambient_bssid_count'))}",
         f"Source      : {summary.get('source')} | Updated: {_fmt(summary.get('ts'))} (age={_fmt(summary.get('age_s'), 's')}{' STALE' if summary.get('stale') else ''})",
@@ -1513,6 +1521,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Output summary as JSON (used with --summary)")
     p.add_argument("--recent", type=int, default=10, help="Number of recent transitions to display in --summary")
     p.add_argument("--watch", action="store_true", help="Continuously refresh --summary every 1 s")
+    add_banner_args(p)
     return p
 
 
@@ -1520,6 +1529,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
     if args.summary:
+        banner_printed = False
         try:
             while True:
                 summary = build_summary(
@@ -1529,8 +1539,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 if args.json:
                     print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
-                else:
-                    print(format_summary(summary), flush=True)
+                elif not args.quiet:
+                    table = format_summary(summary)
+                    if not banner_printed and print_banner(
+                        "wifi-motion-lab",
+                        "Wi-Fi Motion Lab Summary (read-only)",
+                        quiet=args.quiet,
+                        no_banner=args.no_banner,
+                        json_mode=args.json,
+                    ):
+                        banner_printed = True
+                        body = table.split("\n", 1)[1] if "\n" in table else ""
+                        if body:
+                            print(body, flush=True)
+                    else:
+                        print(table, flush=True)
                 if not args.watch:
                     return 0
                 time.sleep(1.0)
@@ -1540,11 +1563,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     lock = LabInstanceLock(args.lockfile)
     lock_res = lock.try_acquire()
     if not lock_res.acquired:
-        print(
-            f"[wifi_motion_lab] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
-        )
+        if not args.quiet:
+            print(
+                format_status(
+                    "wifi-motion-lab",
+                    f"status={lock_res.status} reason={lock_res.reason} "
+                    f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+                ),
+                flush=True,
+            )
         return 0
 
     verify_socks_available(args.sock)

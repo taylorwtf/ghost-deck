@@ -41,6 +41,8 @@ if __package__ in (None, ""):
         ),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
+
 from deck.lab.optical_probe import (
     DEFAULT_CAPABILITY_REPORT,
     OWNERSHIP_ANDROID_DAEMON_LOCKED,
@@ -504,7 +506,7 @@ def run_stage_a_probe(
 def format_report_table(report: Dict[str, Any]) -> str:
     own = report["ownership"]
     lines = [
-        "=== Ghost Deck Lab Stage A Optical Capability Probe (Read-Only) ===",
+        format_status("optical-probe", "Stage A Optical Capability Probe (Read-Only)"),
         f"Status               : {report['status']} ({report['reason']})",
         f"Ownership Class      : {own['ownership_class']}",
         f"Recommended Backend  : {own['recommended_backend']}",
@@ -545,6 +547,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(e.g. {DEFAULT_CAPABILITY_REPORT})."
         ),
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -559,8 +562,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         atomic_write_json(args.output, report)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(format_report_table(report))
+    elif not args.quiet:
+        table = format_report_table(report)
+        if print_banner(
+            "optical-probe",
+            "Stage A Optical Capability Probe (Read-Only)",
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            body = table.split("\n", 1)[1] if "\n" in table else ""
+            if body:
+                print(body)
+        else:
+            print(table)
     return 0
 
 

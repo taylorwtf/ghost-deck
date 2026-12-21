@@ -17,6 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = Path(__file__).resolve().parents[2]
+    if str(_deck_dir) not in sys.path:
+        sys.path.append(str(_deck_dir))
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
+try:
     from . import DEFAULT_OUT_DIR, RSS_BUDGET_MB
     from .usb_env import sample_pipeline_rss
     from ..runtime import write_json_atomic as _runtime_write_json_atomic
@@ -128,6 +136,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=float, default=60.0, help="Seconds between samples (default: 60.0).")
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for soak reports.")
     p.add_argument("--rss-budget-mb", type=float, default=RSS_BUDGET_MB, help="Total RSS budget in MB (default: 350).")
+    add_banner_args(p)
     return p
 
 
@@ -139,11 +148,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out_dir=args.out_dir,
         rss_budget_mb=args.rss_budget_mb,
     )
-    print(
-        f"[RTL-LAB SOAK] status={report['status']} peak_total={report['peak_total_rss_mb']}MB "
-        f"(budget={report['rss_budget_mb']}MB) oom={len(report['new_oom_events'])} "
-        f"report={report['soak_file']}"
-    )
+    if not args.quiet:
+        summary = (
+            f"status={report['status']} peak_total={report['peak_total_rss_mb']}MB "
+            f"(budget={report['rss_budget_mb']}MB) oom={len(report['new_oom_events'])} "
+            f"report={report['soak_file']}"
+        )
+        if not print_banner(
+            "rtl-lab-soak",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        ):
+            print(format_status("rtl-lab-soak", summary))
     return 0 if report["status"] == "PASS" else 1
 
 

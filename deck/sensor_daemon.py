@@ -23,6 +23,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
+from brand import format_status as _brand_status
 
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
@@ -103,10 +104,10 @@ def main():
     try:
         lock = acquire_lock(LOCK)
     except OSError as e:
-        print("[sensor_daemon] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        print(_brand_status("sensor-daemon", "failed to open lockfile %s: %s" % (LOCK, e)), file=sys.stderr, flush=True)
         sys.exit(1)
     if lock is None:
-        print("[sensor_daemon] another instance holds %s — exiting" % LOCK, flush=True)
+        print(_brand_status("sensor-daemon", "another instance holds %s — exiting" % LOCK), flush=True)
         sys.exit(0)
 
     m = input_map()

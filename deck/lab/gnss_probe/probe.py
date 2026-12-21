@@ -29,6 +29,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.gnss_probe import (
     DEFAULT_LOCK_PATH,
     DEFAULT_MODEM_AUDIT_PATH,
@@ -477,6 +478,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--sys-root", default="/sys")
     parser.add_argument("--diag-path", default=DEFAULT_DIAG_PATH)
     parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout.")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     exit_code, report = run_probe(
@@ -493,11 +495,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(
-            f"[GNSS-LAB PROBE] state={report['state']} "
+    elif not args.quiet:
+        summary = (
+            f"state={report['state']} "
             f"reason={report['reason']} synthetic_rows={report['synthetic_rows']}"
         )
+        if not print_banner(
+            "gnss-lab-probe",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("gnss-lab-probe", summary))
     return exit_code
 
 

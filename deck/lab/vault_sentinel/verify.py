@@ -27,6 +27,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.vault_sentinel import (
     DEFAULT_KEY_PATH,
     DEFAULT_LEDGER_PATH,
@@ -448,6 +449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Also run non-destructive 1-byte file and ledger tamper self-check on temp copies.",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     ledger_path = args.ledger or (args.out_dir / DEFAULT_LEDGER_PATH.name)
@@ -478,11 +480,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(
-            f"[VAULT-VERIFY] passed={ok} verified={result['verified_count']}/{result['total_rows']} "
+    elif not args.quiet:
+        summary = (
+            f"passed={ok} verified={result['verified_count']}/{result['total_rows']} "
             f"key_id={result['key_id']} errors={len(result['errors'])}"
         )
+        if not print_banner(
+            "vault-sentinel-verify",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("vault-sentinel-verify", summary))
     return 0 if ok else 1
 
 

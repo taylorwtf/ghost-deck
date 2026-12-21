@@ -34,6 +34,8 @@ if __package__ in (None, ""):
         ),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
+
 from deck.lab.optical_probe import (
     DEFAULT_LOCK_FILE,
     DEFAULT_MAX_JSONL_BYTES,
@@ -351,6 +353,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON verification report.",
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -368,8 +371,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(f"=== Optical Probe Real-Signal Verification: {report['status']} ===")
+    elif not args.quiet:
+        subtitle = f"Real-Signal Verification: {report['status']}"
+        if not print_banner(
+            "optical-probe-verify",
+            subtitle,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("optical-probe-verify", subtitle))
         for name, detail in report["checks"].items():
             mark = "PASS" if detail["passed"] else "FAIL"
             print(f"  [{mark}] {name}: {detail['reason']}")

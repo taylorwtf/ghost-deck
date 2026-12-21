@@ -29,6 +29,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = Path(__file__).resolve().parents[2]
+    if str(_deck_dir) not in sys.path:
+        sys.path.append(str(_deck_dir))
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
+try:
     from . import (
         DEFAULT_LOCK_FILE,
         DEFAULT_OUT_DIR,
@@ -688,6 +696,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_RSS_CEILING_MB,
         help=f"Combined production+lab RSS ceiling in MB (default: {DEFAULT_RSS_CEILING_MB}).",
     )
+    add_banner_args(p)
     return p
 
 
@@ -714,11 +723,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     summary = runner.run(once=args.once, max_session_sec=args.duration)
-    print(
-        f"[RTL-LAB CAPTURE] state={summary['state']} reason={summary['reason']} "
-        f"mode={summary['mode']} frames={summary['frames_captured']} "
-        f"disconnects={summary['disconnect_count']}"
-    )
+    if not args.quiet:
+        text = (
+            f"state={summary['state']} reason={summary['reason']} "
+            f"mode={summary['mode']} frames={summary['frames_captured']} "
+            f"disconnects={summary['disconnect_count']}"
+        )
+        if not print_banner(
+            "rtl-lab-capture",
+            text,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        ):
+            print(format_status("rtl-lab-capture", text))
     return 0
 
 

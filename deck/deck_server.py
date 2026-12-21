@@ -3830,7 +3830,20 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    import argparse
     import sys
+    try:
+        from deck.brand import add_banner_args, format_status, print_banner
+    except ImportError:
+        _deck_dir = os.path.dirname(os.path.abspath(__file__))
+        if _deck_dir not in sys.path:
+            sys.path.insert(0, _deck_dir)
+        from brand import add_banner_args, format_status, print_banner
+
+    _parser = add_banner_args(
+        argparse.ArgumentParser(description="Ghost Deck telemetry HTTP server.")
+    )
+    _args = _parser.parse_args()
     try:
         with open("/proc/self/oom_score_adj", "w") as f: f.write("-16")
     except Exception: pass
@@ -3839,10 +3852,13 @@ if __name__ == "__main__":
     try:
         init_auth_token(bind_host=bind_host)
     except Exception as e:
-        print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
+        print(format_status("deck-server", f"AUTH INIT FAILED: {e}"), file=sys.stderr, flush=True)
         sys.exit(1)
     threading.Thread(target=telemetry_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
-    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
+    _listen_msg = f"listening on {bind_host}:{bind_port}"
+    if not _args.quiet:
+        if not print_banner("deck-server", _listen_msg, quiet=_args.quiet, no_banner=_args.no_banner):
+            print(format_status("deck-server", _listen_msg), flush=True)
     BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

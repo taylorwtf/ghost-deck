@@ -457,13 +457,21 @@ def rotate_log(
 
 
 def kmsg_fallback(msg, kmsg_path=None):
-    """Best-effort fallback to /dev/kmsg (tagged [ghost-deck]), then stderr."""
+    """Best-effort fallback to /dev/kmsg (tagged [ghost-deck:supervisor]), then stderr."""
+    try:
+        from deck.brand import format_status as _brand_status
+    except ImportError:
+        _deck_dir = os.path.dirname(os.path.abspath(__file__))
+        if _deck_dir not in sys.path:
+            sys.path.insert(0, _deck_dir)
+        from brand import format_status as _brand_status
+
     target = KMSG if kmsg_path is None else kmsg_path
     text = msg.rstrip("\n")
     if target:
         try:
             with open(target, "a", encoding="utf-8") as kf:
-                kf.write("[ghost-deck] %s\n" % text)
+                kf.write("%s\n" % _brand_status("supervisor", text))
                 kf.flush()
             return True
         except OSError:

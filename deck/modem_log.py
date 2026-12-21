@@ -43,6 +43,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
         sys.path.insert(0, _p)
 import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused, not duplicated
 from state_io import RotatingJsonlWriter, atomic_write_json
+from brand import format_status as _brand_status
 
 # EARFCN -> band: exact triples from the deck UI band table (index.html)
 BAND_TABLE = [
@@ -268,13 +269,13 @@ def main():
     try:
         lf = acquire_lock(LOCK)
     except OSError as e:
-        print("[modem_log] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        print(_brand_status("modem-log", "failed to open lockfile %s: %s" % (LOCK, e)), file=sys.stderr, flush=True)
         sys.exit(1)
     if lf is None:
-        print("[modem_log] another instance holds %s — exiting" % LOCK, flush=True)
+        print(_brand_status("modem-log", "another instance holds %s — exiting" % LOCK), flush=True)
         sys.exit(0)
 
-    print("[modem_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    print(_brand_status("modem-log", "start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT)), flush=True)
     state = jload(STATE_F, {"off": {}, "cells_seen": {}})
     state.setdefault("cells_seen", {})
     fh = open_log_writer()
@@ -397,7 +398,7 @@ def main():
                                    "0xB112 field table; see init verdict",
                       "feed": ring_feed_status()})
         except Exception as e:
-            print("[modem_log] cycle error: %r" % e, flush=True)
+            print(_brand_status("modem-log", "cycle error: %r" % e), flush=True)
 
         # state save
         try:
@@ -407,8 +408,8 @@ def main():
 
         cycles += 1
         if time.time() - last_hb >= 600:
-            print("[modem_log] heartbeat pid=%d cycles=%d changes=%d cells_seen=%d"
-                  % (os.getpid(), cycles, changes, len(state["cells_seen"])), flush=True)
+            print(_brand_status("modem-log", "heartbeat pid=%d cycles=%d changes=%d cells_seen=%d"
+                  % (os.getpid(), cycles, changes, len(state["cells_seen"]))), flush=True)
             last_hb = time.time()
 
         dt = time.time() - t0

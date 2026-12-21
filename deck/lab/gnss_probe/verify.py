@@ -30,6 +30,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.gnss_probe import (
     DEFAULT_EVENTS_PATH,
     DEFAULT_JSONL_PATH,
@@ -327,6 +328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Do not require unplug-replug recovery events for pass.",
     )
     parser.add_argument("--json", action="store_true")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     result = verify_run(
@@ -336,8 +338,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"[GNSS-LAB VERIFY] passed={result['passed']}")
+    elif not args.quiet:
+        summary = f"passed={result['passed']}"
+        if not print_banner(
+            "gnss-lab-verify",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("gnss-lab-verify", summary))
         for name, chk in result["checks"].items():
             print(f"  {name}: {'PASS' if chk['passed'] else 'FAIL'} — {chk['reason']}")
     return 0 if result["passed"] else 1

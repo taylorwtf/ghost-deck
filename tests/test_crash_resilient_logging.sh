@@ -146,7 +146,7 @@ if [ ! -e "$PSTORE_ARCHIVE_DIR/20200101T000001Z_console-ramoops-0" ]; then
 else
   fail "oldest pstore archive was not pruned"
 fi
-assert_file_contains "pstore harvest mirrored to kmsg" "$KMSG" "[ghost-deck] [BOOT] harvested 2 pstore file(s)"
+assert_file_contains "pstore harvest mirrored to kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] harvested 2 pstore file(s)"
 assert_file_contains "pstore harvest written to host deck.log" "$HOST_LOG" "[BOOT] harvested 2 pstore file(s)"
 
 # Helper to reset an isolated pstore test case environment
@@ -225,7 +225,7 @@ else
 fi
 assert_eq "pstore sequence state file has mode 600" "600" "$(get_mode "$PSTORE_ARCHIVE_DIR/.pstore_seq")"
 assert_eq "pstore hash index file has mode 600" "600" "$(get_mode "$PSTORE_ARCHIVE_DIR/.pstore_hashes")"
-assert_file_contains "1970-clock harvest logged true count to kmsg" "$KMSG" "[ghost-deck] [BOOT] harvested 1 pstore file(s)"
+assert_file_contains "1970-clock harvest logged true count to kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] harvested 1 pstore file(s)"
 assert_file_contains "1970-clock harvest logged true count to deck.log" "$HOST_LOG" "[BOOT] harvested 1 pstore file(s)"
 
 # Continue adding 3 more unique dumps under 1970 clock to verify legacy-first then ascending-seq pruning
@@ -311,7 +311,7 @@ else
 fi
 assert_eq "symlinked .pstore_seq writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
 assert_file_contains "symlinked .pstore_seq refusal logged to deck.log" "$HOST_LOG" "[BOOT] REFUSED pstore sequence state"
-assert_file_contains "symlinked .pstore_seq refusal logged to kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED pstore sequence state"
+assert_file_contains "symlinked .pstore_seq refusal logged to kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] REFUSED pstore sequence state"
 
 setup_pstore_case "bad_seq_corrupt" 3
 printf 'PAYLOAD_B\n' > "$PSTORE_DIR/console-ramoops-0"
@@ -336,7 +336,7 @@ else
 fi
 assert_eq "symlinked .pstore_hashes writes zero archive files" "0" "$(count_pstore_archives "$PSTORE_ARCHIVE_DIR")"
 assert_file_contains "symlinked .pstore_hashes refusal logged to deck.log" "$HOST_LOG" "[BOOT] REFUSED pstore hash index"
-assert_file_contains "symlinked .pstore_hashes refusal logged to kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED pstore hash index"
+assert_file_contains "symlinked .pstore_hashes refusal logged to kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] REFUSED pstore hash index"
 
 setup_pstore_case "bad_hash_corrupt" 3
 printf 'PAYLOAD_D\n' > "$PSTORE_DIR/console-ramoops-0"
@@ -427,8 +427,8 @@ HOST_LOG="$LOG_DIR/deck.log"
 if ! verify_chroot_paths "$CH" "$CURRENT_UID"; then
   boot_log "[BOOT] REFUSED chroot: $TRUST_ERR" "$CURRENT_UID" 2>/dev/null
 fi
-assert_file_contains "verify_chroot_paths refusal reaches kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED chroot:"
-assert_file_contains "prepare_host_log refusal reaches kmsg" "$KMSG" "[ghost-deck] [BOOT] REFUSED host_log:"
+assert_file_contains "verify_chroot_paths refusal reaches kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] REFUSED chroot:"
+assert_file_contains "prepare_host_log refusal reaches kmsg" "$KMSG" "[ghost-deck:boot] [BOOT] REFUSED host_log:"
 chmod 755 "$BAD_CH"
 
 # 1f. Read-only or missing /dev/kmsg never fails, blocks, or leaks stderr
@@ -493,7 +493,7 @@ KMSG_PATH="$FALLBACK_KMSG"
 _km_stderr=$(kmsg_log "fallback to KMSG_PATH message" 2>&1)
 _km_rc=$?
 if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ]; then
-  assert_file_contains "kmsg_log falls back to KMSG_PATH when KMSG=/dev/kmsg" "$FALLBACK_KMSG" "[ghost-deck] fallback to KMSG_PATH message"
+  assert_file_contains "kmsg_log falls back to KMSG_PATH when KMSG=/dev/kmsg" "$FALLBACK_KMSG" "[ghost-deck:boot] fallback to KMSG_PATH message"
 else
   fail "kmsg_log failed or leaked stderr on KMSG_PATH fallback (rc=$_km_rc stderr='$_km_stderr')"
 fi
@@ -503,7 +503,7 @@ KMSG_PATH="$FALLBACK_KMSG"
 _km_stderr=$(kmsg_log "KMSG override wins" 2>&1)
 _km_rc=$?
 if [ "$_km_rc" -eq 0 ] && [ -z "$_km_stderr" ] && [ ! -s "$FALLBACK_KMSG" ]; then
-  assert_file_contains "explicit KMSG override takes precedence over KMSG_PATH" "$OVERRIDE_KMSG" "[ghost-deck] KMSG override wins"
+  assert_file_contains "explicit KMSG override takes precedence over KMSG_PATH" "$OVERRIDE_KMSG" "[ghost-deck:boot] KMSG override wins"
 else
   fail "explicit KMSG override did not take precedence over KMSG_PATH (rc=$_km_rc stderr='$_km_stderr')"
 fi
@@ -546,7 +546,7 @@ fi
 # Untrusted log dir falls back to kmsg
 chmod 777 "$LOG_DIR"
 log_msg "[SUP] REFUSED untrusted test" "$CURRENT_UID" 2>/dev/null
-assert_file_contains "deck_watchdog.sh untrusted log dir falls back to kmsg" "$KMSG" "[ghost-deck] [SUP] REFUSED untrusted test"
+assert_file_contains "deck_watchdog.sh untrusted log dir falls back to kmsg" "$KMSG" "[ghost-deck:watchdog] [SUP] REFUSED untrusted test"
 chmod 700 "$LOG_DIR"
 
 # ============================================================================
@@ -641,8 +641,8 @@ else
   fail "stage2-service.sh failed to create edge-core dir or stage2-boot.log"
 fi
 
-assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] ==== stage2 service"
-assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
+assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck:stage2] [STAGE2] stage2 service"
+assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck:stage2] [STAGE2] stage2 service complete"
 if grep -F "99-deck:" "$S2_KMSG" >/dev/null 2>&1; then
   fail "stage2-service.sh leaked legacy 99-deck: prefix to kmsg after sourcing boot/99-deck.sh"
 else
@@ -659,7 +659,7 @@ _s2_ps_stderr=$(
 )
 _s2_ps_rc=$?
 if [ "$_s2_ps_rc" -eq 0 ] && [ -z "$_s2_ps_stderr" ]; then
-  assert_file_contains "Stage 2 keeps [ghost-deck] KMSG logging after sourcing boot/99-deck.sh" "$S2_POST_SOURCE_KMSG" "[ghost-deck] [STAGE2] post-source kmsg check"
+  assert_file_contains "Stage 2 keeps [ghost-deck:boot] KMSG logging after sourcing boot/99-deck.sh" "$S2_POST_SOURCE_KMSG" "[ghost-deck:boot] [STAGE2] post-source kmsg check"
 else
   fail "Stage 2 post-source kmsg_log failed or leaked stderr (rc=$_s2_ps_rc stderr='$_s2_ps_stderr')"
 fi

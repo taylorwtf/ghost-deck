@@ -40,6 +40,27 @@ BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
 TRUST_ERR=""
 MOUNT_ERR=""
+BRAND_HELPER="${BRAND_HELPER:-$DECK_DIR/brand.sh}"
+
+if [ -f "$BRAND_HELPER" ] && [ ! -L "$BRAND_HELPER" ] && [ -r "$BRAND_HELPER" ]; then
+  # shellcheck source=../deck/brand.sh
+  . "$BRAND_HELPER"
+else
+  ghost_deck_tag() {
+    _gd_tool="${1:-boot}"
+    shift 2>/dev/null || true
+    if [ "$#" -gt 0 ]; then
+      printf '[ghost-deck:%s] %s\n' "$_gd_tool" "$*"
+    else
+      printf '[ghost-deck:%s]\n' "$_gd_tool"
+    fi
+  }
+  ghost_deck_banner() {
+    [ -t 1 ] || return 0
+    [ "${GHOST_DECK_NO_BANNER:-0}" = "1" ] && return 0
+    ghost_deck_tag "$@"
+  }
+fi
 
 # Portable stat helpers supporting Toybox, BusyBox, GNU coreutils (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -411,7 +432,7 @@ kmsg_log() {
   fi
   if [ -n "$_km_target" ] && [ ! -L "$_km_target" ] && [ -w "$_km_target" ]; then
     if [ -c "$_km_target" ] || [ -f "$_km_target" ]; then
-      printf '[ghost-deck] %s\n' "$_km_msg" 2>/dev/null >> "$_km_target" || true
+      ghost_deck_tag "${GHOST_DECK_TOOL:-boot}" "$_km_msg" 2>/dev/null >> "$_km_target" || true
     fi
   fi
   return 0

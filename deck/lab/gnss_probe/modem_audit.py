@@ -31,6 +31,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.gnss_probe import (
     DEFAULT_MODEM_AUDIT_PATH,
     DEFAULT_OUT_DIR,
@@ -283,6 +284,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--proc-root", default=DEFAULT_PROC_ROOT)
     parser.add_argument("--no-write", action="store_true", help="Do not write modem_audit.json.")
     parser.add_argument("--json", action="store_true", help="Print full JSON report.")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     report = run_modem_audit(
@@ -296,14 +298,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
+    elif not args.quiet:
         diag = report["diag_gnss"]
         qmi = report["qmi_loc"]
-        print(
-            f"[GNSS-LAB MODEM AUDIT] qmi_loc={qmi['readiness']} "
+        summary = (
+            f"qmi_loc={qmi['readiness']} "
             f"smdcntl={qmi['smdcntl_count']} diag_state={diag['state']} "
             f"diag_busy={diag['diag_busy']}"
         )
+        if not print_banner(
+            "gnss-lab-modem-audit",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("gnss-lab-modem-audit", summary))
     return 0
 
 

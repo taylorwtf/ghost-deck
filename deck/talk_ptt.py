@@ -16,6 +16,13 @@ import time
 import fcntl
 import subprocess
 import signal
+try:
+    from deck.brand import format_status as _brand_status
+except ImportError:
+    _deck_dir = os.path.dirname(os.path.abspath(__file__))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import format_status as _brand_status
 
 LOCK = "/root/deck/talk_ptt.lock"
 ALSA_LOCK = "/root/deck/alsa_pcm0c8.lock"
@@ -289,10 +296,10 @@ def main():
     try:
         lock = acquire_lock(LOCK)
     except OSError as e:
-        print("[talk_ptt] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        print(_brand_status("talk-ptt", "failed to open lockfile %s: %s" % (LOCK, e)), file=sys.stderr, flush=True)
         sys.exit(1)
     if lock is None:
-        print("[talk_ptt] another instance holds %s — exiting" % LOCK, flush=True)
+        print(_brand_status("talk-ptt", "another instance holds %s — exiting" % LOCK), flush=True)
         sys.exit(0)
 
     os.makedirs(TALK_DIR, exist_ok=True)

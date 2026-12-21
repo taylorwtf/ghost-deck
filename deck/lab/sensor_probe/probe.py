@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_STALE_SEC,
     SENSOR_TYPES,
@@ -40,7 +41,7 @@ def format_inventory_table(report: Dict[str, Any]) -> str:
     else:
         bridge_line = "android brg : DISABLED (sysfs-only mode)"
     lines = [
-        "=== Ghost Deck Lab 9-DOF & Barometer Hardware Feasibility Probe ===",
+        format_status("sensor-probe", "9-DOF & Barometer Hardware Feasibility Probe"),
         f"sysfs mount : {'OK' if sysfs['mounted'] else 'UNAVAILABLE'} ({sysfs['sys_root']} - {sysfs['reason']})",
         bridge_line,
         f"input devs  : {len(report['discovered_input_devices'])}",
@@ -171,6 +172,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to atomically write JSON inventory report.",
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -189,8 +191,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         atomic_write_json(args.output, report)
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(format_inventory_table(report))
+    elif not args.quiet:
+        table = format_inventory_table(report)
+        if print_banner(
+            "sensor-probe",
+            "9-DOF & Barometer Hardware Feasibility Probe",
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            body = table.split("\n", 1)[1] if "\n" in table else ""
+            if body:
+                print(body)
+        else:
+            print(table)
     return 0
 
 

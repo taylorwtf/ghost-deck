@@ -12,6 +12,7 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 from state_io import atomic_update_json
 import trusted_io
+from brand import format_tag as _brand_tag
 
 DIAG = "/dev/diag"
 LOCKFILE = "/dev/diag"           # flock on the diag fd itself
@@ -30,7 +31,8 @@ TAP_QUEUE_MAX_ENV = "LTE_DIAG_TAP_QUEUE_MAX"
 DEFAULT_TAP_QUEUE_MAX = 256
 CTRL_QUEUE_MAX_ENV = "LTE_DIAG_CTRL_QUEUE_MAX"
 DEFAULT_CTRL_QUEUE_MAX = 512
-log = lambda *a: print("[lte_watch]", *a, flush=True)
+_LOG_TAG = _brand_tag("lte-watch")
+log = lambda *a: print(_LOG_TAG, *a, flush=True)
 
 def parse_tap_port(val=None):
     raw = os.environ.get(TAP_PORT_ENV, "") if val is None else str(val)

@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_STALE_SEC,
     DEFAULT_JSONL_BACKUPS,
@@ -554,7 +555,7 @@ class LabFusionDaemon:
         try:
             lock.acquire()
         except LockBusyError as exc:
-            sys.stderr.write(f"[sensor_probe] {exc}\n")
+            sys.stderr.write(f"{format_status('sensor-probe', str(exc))}\n")
             return 2
 
         old_sigint = None
@@ -691,11 +692,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Optional per-sensor SI scale override, e.g. --scale accel=0.00980665",
     )
+    add_banner_args(parser)
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    print_banner(
+        "sensor-probe",
+        "9-DOF & Barometer Fusion Daemon",
+        quiet=args.quiet,
+        no_banner=args.no_banner,
+    )
     overrides = _parse_scale_overrides(args.scale)
     daemon = LabFusionDaemon(
         sys_root=args.sys_root,

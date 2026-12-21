@@ -30,6 +30,14 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sys.path.append(_lab_dir)
     from runtime import load_json_opt  # type: ignore
 
+try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.append(_deck_dir)
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
 DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
 
@@ -193,13 +201,22 @@ def run_gates_cli(
     if extra_args_fn is not None:
         extra_args_fn(parser)
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     result = evaluate_fn(args)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(f"[{banner}] graduation_ready={result['graduation_ready']}")
+    elif not args.quiet:
+        summary = f"graduation_ready={result['graduation_ready']}"
+        if not print_banner(
+            banner,
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status(banner, summary))
         for g in result["gates"]:
             print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
     return 0 if result["graduation_ready"] else 1

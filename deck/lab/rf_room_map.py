@@ -35,6 +35,14 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
+    from deck.brand import add_banner_args, format_status, print_banner
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.append(_deck_dir)
+    from brand import add_banner_args, format_status, print_banner  # type: ignore
+
+try:
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -1652,7 +1660,7 @@ def format_summary(summary: Mapping[str, Any]) -> str:
     """Format a read-only room-map summary for terminal output."""
     return "\n".join(
         [
-            "=== RF Room Map Summary (read-only) ===",
+            format_status("rf-room-map", "RF Room Map Summary (read-only)"),
             f"Status      : {summary.get('status')} (reason={summary.get('reason')})",
             f"Zone        : {summary.get('occupancy_zone')} | Confidence: {summary.get('confidence')}",
             f"Sectors     : {summary.get('active_sectors') or []}",
@@ -1699,6 +1707,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cycles", type=int, default=None, help="Optional max inference cycles")
     p.add_argument("--summary", action="store_true", help="Read-only summary mode (no lock required)")
     p.add_argument("--json", action="store_true", help="Emit JSON output (with --summary, --once, or --calibrate)")
+    add_banner_args(p)
     return p
 
 
@@ -1712,18 +1721,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if args.json:
             print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
-        else:
-            print(format_summary(summary), flush=True)
+        elif not args.quiet:
+            table = format_summary(summary)
+            if print_banner(
+                "rf-room-map",
+                "RF Room Map Summary (read-only)",
+                quiet=args.quiet,
+                no_banner=args.no_banner,
+                json_mode=args.json,
+            ):
+                body = table.split("\n", 1)[1] if "\n" in table else ""
+                if body:
+                    print(body, flush=True)
+            else:
+                print(table, flush=True)
         return 0
 
     lock = LabInstanceLock(args.lockfile)
     lock_res = lock.try_acquire()
     if not lock_res.acquired:
-        print(
-            f"[rf_room_map] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
-        )
+        if not args.quiet:
+            print(
+                format_status(
+                    "rf-room-map",
+                    f"status={lock_res.status} reason={lock_res.reason} "
+                    f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+                ),
+                flush=True,
+            )
         return 0
 
     writer = RotatingJsonlWriter(

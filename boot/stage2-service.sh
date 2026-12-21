@@ -16,6 +16,27 @@ LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
 LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 KMSG="${KMSG:-/dev/kmsg}"
+GHOST_DECK_TOOL="${GHOST_DECK_TOOL:-stage2}"
+BRAND_HELPER="${BRAND_HELPER:-$CH/root/deck/brand.sh}"
+if [ -f "$BRAND_HELPER" ] && [ ! -L "$BRAND_HELPER" ] && [ -r "$BRAND_HELPER" ]; then
+  # shellcheck source=../deck/brand.sh
+  . "$BRAND_HELPER"
+else
+  ghost_deck_tag() {
+    _gd_tool="${1:-stage2}"
+    shift 2>/dev/null || true
+    if [ "$#" -gt 0 ]; then
+      printf '[ghost-deck:%s] %s\n' "$_gd_tool" "$*"
+    else
+      printf '[ghost-deck:%s]\n' "$_gd_tool"
+    fi
+  }
+  ghost_deck_banner() {
+    [ -t 1 ] || return 0
+    [ "${GHOST_DECK_NO_BANNER:-0}" = "1" ] && return 0
+    ghost_deck_tag "$@"
+  }
+fi
 PROC_MOUNTS="${PROC_MOUNTS:-/proc/mounts}"
 PROC_NET_TCP="${PROC_NET_TCP:-/proc/net/tcp}"
 PROC_NET_TCP6="${PROC_NET_TCP6:-/proc/net/tcp6}"
@@ -55,7 +76,7 @@ esac
 stage2_kmsg_log() {
   _msg="$1"
   if [ -n "$KMSG" ] && [ -w "$KMSG" ]; then
-    printf '[ghost-deck] %s\n' "$_msg" >> "$KMSG" 2>/dev/null || true
+    ghost_deck_tag "stage2" "$_msg" >> "$KMSG" 2>/dev/null || true
   fi
   return 0
 }
@@ -611,7 +632,9 @@ stage2_main() {
     fi
   fi
 
-  stage2_log "==== stage2 service $(date -u '+%F %T') ===="
+  _s2_start_ts="$(date -u '+%F %T')"
+  ghost_deck_banner "stage2" "stage2 service $_s2_start_ts"
+  stage2_log "stage2 service $_s2_start_ts"
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0

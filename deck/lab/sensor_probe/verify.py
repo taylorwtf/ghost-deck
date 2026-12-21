@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.sensor_probe import (
     DEFAULT_JSONL_FILE,
     DEFAULT_LOCK_FILE,
@@ -327,6 +328,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-baro-delta", type=float, default=0.05)
     parser.add_argument("--skip-shutdown-check", action="store_true")
     parser.add_argument("--json", action="store_true")
+    add_banner_args(parser)
     return parser
 
 
@@ -342,9 +344,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
+    elif not args.quiet:
         status = "PASS" if report["passed"] else "FAIL"
-        print(f"=== Lab 9-DOF & Barometer Verification: {status} ===")
+        subtitle = f"9-DOF & Barometer Verification: {status}"
+        if not print_banner(
+            "sensor-probe-verify",
+            subtitle,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("sensor-probe-verify", subtitle))
         print(f"Ticks analyzed : {report['tick_count']}")
         print(f"Gravity check  : {'PASS' if report['gravity']['passed'] else 'FAIL'} ({report['gravity']})")
         print(f"Heading sweep  : {'PASS' if report['heading_sweep']['passed'] else 'FAIL'} ({report['heading_sweep']})")

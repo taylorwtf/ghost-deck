@@ -14,4 +14,15 @@ pgrep -f "[m]odem_log.py" >/dev/null 2>&1 || \
 pgrep -f "[g]nss_log.py" >/dev/null 2>&1 || \
   setsid /usr/bin/python3 -u /root/deck/gnss_log.py >> "$LOG" 2>&1 </dev/null &
 sleep 1
-echo "[launch_loggers] modem_log pid=$(pgrep -f '[m]odem_log.py' | head -1) gnss_log pid=$(pgrep -f '[g]nss_log.py' | head -1)" >> "$LOG"
+BRAND_HELPER="${BRAND_HELPER:-/root/deck/brand.sh}"
+if [ -f "$BRAND_HELPER" ] && [ ! -L "$BRAND_HELPER" ] && [ -r "$BRAND_HELPER" ]; then
+  # shellcheck source=./brand.sh
+  . "$BRAND_HELPER"
+else
+  ghost_deck_tag() {
+    _gd_tool="${1:-launch-loggers}"
+    shift 2>/dev/null || true
+    printf '[ghost-deck:%s] %s\n' "$_gd_tool" "$*"
+  }
+fi
+ghost_deck_tag "launch-loggers" "modem_log pid=$(pgrep -f '[m]odem_log.py' | head -1) gnss_log pid=$(pgrep -f '[g]nss_log.py' | head -1)" >> "$LOG"

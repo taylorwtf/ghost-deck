@@ -20,6 +20,13 @@
 #   /data/local/linux/data/local/gnss.jsonl; symlinked at /data/local/gnss.jsonl
 #   for adb pull without chroot). Cadence 10 s. Single instance: /root/deck lockfile.
 import errno, fcntl, json, math, os, re, sqlite3, subprocess, sys, time
+try:
+    from deck.brand import format_status as _brand_status
+except ImportError:
+    _deck_dir = os.path.dirname(os.path.abspath(__file__))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import format_status as _brand_status
 
 CADENCE_S = 10
 OUT = "/data/local/gnss.jsonl"
@@ -189,13 +196,13 @@ def main():
     try:
         lf = acquire_lock(LOCK)
     except OSError as e:
-        print("[gnss_log] failed to open lockfile %s: %s" % (LOCK, e), file=sys.stderr, flush=True)
+        print(_brand_status("gnss-log", "failed to open lockfile %s: %s" % (LOCK, e)), file=sys.stderr, flush=True)
         sys.exit(1)
     if lf is None:
-        print("[gnss_log] another instance holds %s — exiting" % LOCK, flush=True)
+        print(_brand_status("gnss-log", "another instance holds %s — exiting" % LOCK), flush=True)
         sys.exit(0)
 
-    print("[gnss_log] start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT), flush=True)
+    print(_brand_status("gnss-log", "start pid=%d cadence=%ds out=%s" % (os.getpid(), CADENCE_S, OUT)), flush=True)
     fh = open_log_writer()
     emit(fh, {"type": "init", "pid": os.getpid(), "cadence_s": CADENCE_S,
               "source": "dumpsys_location",
@@ -237,12 +244,12 @@ def main():
                 emit(fh, {"type": "nofix", "fix": 0, "src": "dumpsys_location"})
                 n_nofix += 1
         except Exception as e:
-            print("[gnss_log] cycle error: %r" % e, flush=True)
+            print(_brand_status("gnss-log", "cycle error: %r" % e), flush=True)
 
         cycles += 1
         if time.time() - last_hb >= HEARTBEAT_S:
-            print("[gnss_log] heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
-                  % (os.getpid(), cycles, n_fix, n_nofix), flush=True)
+            print(_brand_status("gnss-log", "heartbeat pid=%d cycles=%d fixes=%d nofix=%d"
+                  % (os.getpid(), cycles, n_fix, n_nofix)), flush=True)
             last_hb = time.time()
 
         dt = time.time() - t0

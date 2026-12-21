@@ -8,6 +8,21 @@ LAB_RUNTIME_ROOT="${DECK_LAB_RUNTIME_ROOT:-/data/local/lab}"
 LAB_LOG_DIR="$LAB_RUNTIME_ROOT/wifi_motion_lab"
 LAB_LOG="$LAB_LOG_DIR/wifi_motion_lab.log"
 TRUST_ERR=""
+BRAND_HELPER="${BRAND_HELPER:-$DECK/brand.sh}"
+if [ -f "$BRAND_HELPER" ] && [ ! -L "$BRAND_HELPER" ] && [ -r "$BRAND_HELPER" ]; then
+  # shellcheck source=../brand.sh
+  . "$BRAND_HELPER"
+else
+  ghost_deck_tag() {
+    _gd_tool="${1:-wifi-motion-lab}"
+    shift 2>/dev/null || true
+    if [ "$#" -gt 0 ]; then
+      printf '[ghost-deck:%s] %s\n' "$_gd_tool" "$*"
+    else
+      printf '[ghost-deck:%s]\n' "$_gd_tool"
+    fi
+  }
+fi
 
 get_uid() {
   _path="$1"
@@ -140,12 +155,12 @@ launch_wifi_motion_lab() {
   _lab_enable_flag="$DECK/lab/.enable_wifi_motion_lab"
 
   if [ "${DECK_ENABLE_WIFI_MOTION_LAB:-0}" != "1" ] && ! verify_trusted_script "$_lab_enable_flag" "$_expected_uid"; then
-    printf '[LAB] STANDBY: opt-in required (set DECK_ENABLE_WIFI_MOTION_LAB=1)\n' >&2
+    ghost_deck_tag "wifi-motion-lab" "STANDBY: opt-in required (set DECK_ENABLE_WIFI_MOTION_LAB=1)" >&2
     return 0
   fi
 
   if ! check_wifi_motion_lab_target "$_lab_script" "$_expected_uid"; then
-    printf '[LAB] REFUSED %s: %s\n' "$_lab_script" "$TRUST_ERR" >&2
+    ghost_deck_tag "wifi-motion-lab" "REFUSED $_lab_script: $TRUST_ERR" >&2
     return 1
   fi
 

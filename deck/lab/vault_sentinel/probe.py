@@ -31,6 +31,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.vault_sentinel import (
     DEFAULT_HWRNG_PATH,
     DEFAULT_LOCK_PATH,
@@ -330,6 +331,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--json", action="store_true", help="Emit JSON report to stdout."
     )
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     ring_dirs = (
@@ -354,11 +356,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(
-            f"[VAULT-SENTINEL PROBE] state={report['state']} "
+    elif not args.quiet:
+        summary = (
+            f"state={report['state']} "
             f"reason={report['reason']} synthetic_records={report['synthetic_records']}"
         )
+        if not print_banner(
+            "vault-sentinel-probe",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("vault-sentinel-probe", summary))
     return exit_code
 
 

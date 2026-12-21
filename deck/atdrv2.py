@@ -1,4 +1,8 @@
 import os,termios,tty,select,time,sys
+try:
+    from deck.brand import format_status
+except ImportError:
+    from brand import format_status
 PORT='/dev/at_usb0'
 print('PHASE1 open test',flush=True); t0=time.time()
 try:
@@ -25,4 +29,4 @@ for c in ['AT','ATI','AT+CSQ','AT+GSN']:
     print('>> '+c,flush=True)
     r=ask(c).decode('utf8','replace').strip()
     print(r if r else '(none)',flush=True)
-print('=== DONE ===',flush=True)
+print(format_status('atdrv2', 'done'),flush=True)

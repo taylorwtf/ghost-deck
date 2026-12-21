@@ -36,6 +36,7 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.brand import add_banner_args, format_status, print_banner
 from deck.lab.chronometer import (
     DEFAULT_CAPABILITIES_PATH,
     DEFAULT_DECODE_STATE_PATH,
@@ -342,6 +343,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print final status snapshot as JSON to stdout.",
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -374,14 +376,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
-    else:
-        print(
-            f"[CHRONOMETER-LAB] state={result.get('state')} "
+    elif not args.quiet:
+        summary = (
+            f"state={result.get('state')} "
             f"source={result.get('active_source')} "
             f"stratum={result.get('stratum')} "
             f"offset_s={result.get('offset_s')} "
             f"mode={(result.get('discipline') or {}).get('mode')}"
         )
+        if not print_banner(
+            "chronometer-lab",
+            summary,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+            json_mode=args.json,
+        ):
+            print(format_status("chronometer-lab", summary))
     return 0
 
 
