@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import resource
@@ -69,6 +70,15 @@ PROTECTED_OUT_FILES = frozenset(
     }
 )
 
+PROTECTED_LEDGER_EPOCH_GLOB = "vault_ledger.*.jsonl"
+
+
+def is_protected_out_file(name: str) -> bool:
+    """Return True if ``name`` is a protected provenance or ledger epoch file."""
+    if name in PROTECTED_OUT_FILES:
+        return True
+    return fnmatch.fnmatchcase(name, PROTECTED_LEDGER_EPOCH_GLOB)
+
 
 def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True iff ``DECK_LAB_VAULT_SENTINEL=1`` is explicitly set."""
@@ -82,6 +92,24 @@ def write_json_atomic(
 ) -> None:
     """Atomically write JSON to ``path`` via sibling temp file + ``os.fsync`` + ``os.replace``."""
     _runtime_write_json_atomic(path, payload, mode=mode)
+
+
+def append_jsonl_durable(
+    path: Union[str, Path],
+    record: Dict[str, Any],
+) -> int:
+    """Append a single compact JSON record without rotation, flushing and fsyncing per row."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+    encoded = line.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o644)
+    with os.fdopen(fd, "ab") as fh:
+        fh.write(encoded)
+        fh.flush()
+        os.fsync(fh.fileno())
+    return len(encoded)
 
 
 def append_jsonl(
@@ -165,7 +193,7 @@ def enforce_out_cap(
     for entry in root.iterdir():
         if not entry.is_file() or entry.is_symlink():
             continue
-        if entry.name in PROTECTED_OUT_FILES:
+        if is_protected_out_file(entry.name):
             continue
         try:
             st = entry.stat()
@@ -227,14 +255,17 @@ def measure_pipeline_rss_mb(
 
 
 __all__ = [
+    "PROTECTED_LEDGER_EPOCH_GLOB",
     "PROTECTED_OUT_FILES",
     "acquire_exclusive_lock",
     "append_bounded_jsonl",
     "append_jsonl",
+    "append_jsonl_durable",
     "compute_cpu_overhead_pct",
     "enforce_out_cap",
     "is_lock_held",
     "is_opt_in_enabled",
+    "is_protected_out_file",
     "load_json_opt",
     "load_jsonl",
     "measure_pipeline_rss_mb",
