@@ -2602,7 +2602,11 @@ def field_bundle():
     evts = []
     prev_fp = {}
     import re as _re
-    with contextlib.closing(s2_db()) as c:
+    try:
+        conn = s2_db()
+    except sqlite3.OperationalError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
+    with contextlib.closing(conn) as c:
         for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
             if b and mhz:
                 b_norm = str(b).strip().lower()
@@ -3305,7 +3309,11 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
-            self._send(200, json.dumps(field_prov()))
+            try:
+                self._send(200, json.dumps(field_prov()))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
             name = os.path.basename(path_only)
             if name.startswith("usb__"):
