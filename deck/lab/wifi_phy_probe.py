@@ -15,6 +15,7 @@ Guardrails:
 """
 
 import argparse
+import itertools
 import json
 import os
 import signal
@@ -67,6 +68,7 @@ DEFAULT_SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DEFAULT_DB = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock"))
 DEFAULT_TIMEOUT = 1.5
+DEFAULT_WPA_BUFSIZE = 65535
 DEFAULT_INTERVAL = 15.0
 DEFAULT_MAX_BSS = 64
 DEFAULT_RETENTION_S = DEFAULT_SQLITE_RETENTION_S
@@ -101,77 +103,168 @@ def _safe_int(val):
         return None
 
 
+def is_valid_dbm(val):
+    """Return True if val is a physically plausible Wi-Fi dBm reading in [-120, -1]."""
+    return isinstance(val, int) and not isinstance(val, bool) and -120 <= val <= -1
+
+
+_SESSION_SEQ = itertools.count(1)
+
+
+def _recv_dgram(sock, bufsize=DEFAULT_WPA_BUFSIZE):
+    """Receive a single datagram and detect kernel-level MSG_TRUNC truncation."""
+    msg_trunc_flag = getattr(socket, "MSG_TRUNC", 0)
+    if msg_trunc_flag and hasattr(sock, "recvmsg"):
+        data, _ancdata, flags, _addr = sock.recvmsg(bufsize)
+        return data, bool(flags & msg_trunc_flag)
+    return sock.recv(bufsize), False
+
+
+class WpaCtrlSession:
+    """Context-managed Unix SOCK_DGRAM client session for wpa_supplicant ctrl sockets.
+
+    Binds and unlinks a single local client socket across all commands issued
+    during the session (e.g. SIGNAL_POLL, SCAN_RESULTS, and BSS queries in one
+    probe cycle) and reads complete datagrams up to ``bufsize`` bytes (default
+    65535) with explicit ``MSG_TRUNC`` truncation detection where supported.
+    """
+
+    def __init__(
+        self,
+        sock_path=None,
+        timeout=DEFAULT_TIMEOUT,
+        candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+        bufsize=DEFAULT_WPA_BUFSIZE,
+    ):
+        self.sock_path = sock_path
+        self.timeout = timeout
+        self.candidates = candidates
+        self.bufsize = bufsize
+        self.resolved_sock = None
+        self._sock = None
+        self._client_path = None
+        self._connect_err = None
+
+    def open(self):
+        if self._sock is not None:
+            return self
+        self._connect_err = None
+        resolved_sock = resolve_wpa_socket(self.sock_path, candidates=self.candidates)
+        self.resolved_sock = resolved_sock
+        if not resolved_sock:
+            return self
+
+        sock_dir = os.path.dirname(resolved_sock) or "/tmp"
+        client_path = os.path.join(
+            sock_dir,
+            f"wpc_lab_{os.getpid()}_{threading.get_ident()}_{next(_SESSION_SEQ)}",
+        )
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            try:
+                os.unlink(client_path)
+            except OSError:
+                pass
+            s.settimeout(self.timeout)
+            s.bind(client_path)
+            try:
+                os.chmod(client_path, 0o666)
+            except OSError:
+                pass
+            s.connect(resolved_sock)
+            self._sock = s
+            self._client_path = client_path
+        except OSError as exc:
+            try:
+                s.close()
+            except OSError:
+                pass
+            try:
+                os.unlink(client_path)
+            except OSError:
+                pass
+            self._connect_err = "ERR " + str(exc)
+        return self
+
+    def close(self):
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._client_path is not None:
+            try:
+                os.unlink(self._client_path)
+            except OSError:
+                pass
+            self._client_path = None
+        self._connect_err = None
+
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        self.close()
+        return False
+
+    def cmd(self, command, timeout=None, bufsize=None):
+        """Send a single wpa_supplicant control command over the active session.
+
+        Returns (status, payload) where status is 'OK' or 'STANDBY'.
+        """
+        if self._sock is None:
+            if self._connect_err is not None:
+                return "STANDBY", self._connect_err
+            self.open()
+            if self._sock is None:
+                if self._connect_err is not None:
+                    return "STANDBY", self._connect_err
+                return "STANDBY", "ERR socket_absent"
+
+        effective_timeout = self.timeout if timeout is None else timeout
+        effective_bufsize = self.bufsize if bufsize is None else bufsize
+        try:
+            self._sock.settimeout(effective_timeout)
+            self._sock.sendall(command.encode("utf-8"))
+            data, truncated = _recv_dgram(self._sock, effective_bufsize)
+        except socket.timeout:
+            self.close()
+            return "STANDBY", "ERR wpa_ctrl_timeout"
+        except OSError as exc:
+            self.close()
+            return "STANDBY", "ERR " + str(exc)
+
+        if truncated:
+            return "STANDBY", "ERR wpa_ctrl_truncated"
+        if not data:
+            return "STANDBY", "ERR empty_reply"
+        text = data.decode("utf-8", "replace")
+        if not text.strip():
+            return "STANDBY", "ERR empty_reply"
+        return "OK", text
+
+
 def wpa_cmd(
     cmd,
     sock_path=None,
     timeout=DEFAULT_TIMEOUT,
     candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    bufsize=DEFAULT_WPA_BUFSIZE,
 ):
     """Send a single wpa_supplicant control command with a bounded timeout.
 
     Resolves vendor-first Unix sockets via stat.S_ISSOCK when sock_path is omitted.
     Returns (status, payload) where status is 'OK' or 'STANDBY', distinguishing
-    'ERR socket_absent' from 'ERR wpa_ctrl_timeout'.
+    'ERR socket_absent', 'ERR wpa_ctrl_timeout', and 'ERR wpa_ctrl_truncated'.
     """
-    resolved_sock = resolve_wpa_socket(sock_path, candidates=candidates)
-    if not resolved_sock:
-        return "STANDBY", "ERR socket_absent"
-
-    sock_dir = os.path.dirname(resolved_sock) or "/tmp"
-    client_path = os.path.join(
-        sock_dir,
-        f"wpc_lab_{os.getpid()}_{threading.get_ident()}",
-    )
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    try:
-        try:
-            os.unlink(client_path)
-        except OSError:
-            pass
-        s.settimeout(timeout)
-        s.bind(client_path)
-        try:
-            os.chmod(client_path, 0o666)
-        except OSError:
-            pass
-        s.connect(resolved_sock)
-        s.sendall(cmd.encode("utf-8"))
-        chunks = []
-        timed_out = False
-        deadline = time.monotonic() + timeout
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                timed_out = True
-                break
-            s.settimeout(rem)
-            try:
-                data = s.recv(4096)
-            except socket.timeout:
-                timed_out = True
-                break
-            if not data:
-                break
-            chunks.append(data.decode("utf-8", "replace"))
-            if len(data) < 4096:
-                break
-        text = "".join(chunks)
-        if not text.strip():
-            if timed_out:
-                return "STANDBY", "ERR wpa_ctrl_timeout"
-            return "STANDBY", "ERR empty_reply"
-        return "OK", text
-    except OSError as exc:
-        return "STANDBY", "ERR " + str(exc)
-    finally:
-        try:
-            s.close()
-        except OSError:
-            pass
-        try:
-            os.unlink(client_path)
-        except OSError:
-            pass
+    with WpaCtrlSession(
+        sock_path=sock_path,
+        timeout=timeout,
+        candidates=candidates,
+        bufsize=bufsize,
+    ) as session:
+        return session.cmd(cmd)
 
 
 def parse_scan_results(raw):
@@ -262,10 +355,19 @@ def parse_ies(ie_hex):
         if tag == 61 and len(val) >= 2:  # HT Operation (0x3d)
             # Byte 1 bit 2 (0x04): STA Channel Width (0 = 20 MHz, 1 = any/40 MHz)
             ht_width = "40 MHz" if (val[1] & 0x04) else "20 MHz"
-        elif tag == 192 and len(val) >= 1:  # VHT Operation (0xc0)
+        elif tag == 192 and len(val) >= 3:  # VHT Operation (0xc0)
             cw = val[0]
+            ccfs0 = val[1]
+            ccfs1 = val[2]
             if cw == 1:
-                vht_width = "80 MHz"
+                if ccfs1 == 0:
+                    vht_width = "80 MHz"
+                elif abs(ccfs1 - ccfs0) == 8:
+                    vht_width = "160 MHz"
+                elif abs(ccfs1 - ccfs0) > 16:
+                    vht_width = "80+80 MHz"
+                else:
+                    vht_width = "80 MHz"
             elif cw == 2:
                 vht_width = "160 MHz"
             elif cw == 3:
@@ -312,22 +414,39 @@ def parse_bss(raw, fallback_bssid=None):
     if not kv:
         return None
     ie_hex = kv.get("ie") or None
+    beacon_ie_hex = kv.get("beacon_ie") or None
     ie_info = parse_ies(ie_hex)
-    width = kv.get("width") or kv.get("WIDTH") or ie_info["width"]
+    beacon_info = parse_ies(beacon_ie_hex)
+    ie_width = ie_info["width"] if ie_info["width"] is not None else beacon_info["width"]
+    ftm_responder = (
+        ie_info["ftm_responder"]
+        if ie_info["ftm_responder"] is not None
+        else beacon_info["ftm_responder"]
+    )
+    ftm_initiator = (
+        ie_info["ftm_initiator"]
+        if ie_info["ftm_initiator"] is not None
+        else beacon_info["ftm_initiator"]
+    )
+    width = kv.get("width") or kv.get("WIDTH") or ie_width
     bssid = kv.get("bssid") or fallback_bssid
+    raw_rssi = _safe_int(kv.get("level"))
+    rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
+    raw_noise = _safe_int(kv.get("noise"))
+    noise = raw_noise if is_valid_dbm(raw_noise) else None
     return {
         "bssid": bssid,
         "ssid": kv.get("ssid") or "<hidden>",
         "freq": _safe_int(kv.get("freq")),
-        "rssi": _safe_int(kv.get("level")),
-        "noise": _safe_int(kv.get("noise")),
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("snr")),
         "age": _safe_int(kv.get("age")),
         "tsf": _safe_int(kv.get("tsf")),
         "width": width,
-        "ie": ie_hex,
-        "ftm_responder": ie_info["ftm_responder"],
-        "ftm_initiator": ie_info["ftm_initiator"],
+        "ie": ie_hex or beacon_ie_hex,
+        "ftm_responder": ftm_responder,
+        "ftm_initiator": ftm_initiator,
         "raw_keys": sorted(kv.keys()),
     }
 
@@ -376,6 +495,9 @@ def init_lab_db(db_path=DEFAULT_DB):
             ftm_initiator INTEGER,
             raw_keys TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_probe_cycles_ts ON probe_cycles(ts);
+        CREATE INDEX IF NOT EXISTS idx_signal_poll_ts ON signal_poll(ts);
+        CREATE INDEX IF NOT EXISTS idx_bss_phy_ts ON bss_phy(ts);
         """
     )
     conn.commit()
@@ -392,6 +514,8 @@ def prune_lab_db(
     max_batches=20,
 ):
     """Prune expired rows across probe_cycles, signal_poll, and bss_phy."""
+    for tbl in LAB_DB_TABLES:
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_ts ON {tbl}(ts)")
     return prune_sqlite_tables(
         conn,
         LAB_DB_TABLES,
@@ -443,21 +567,22 @@ def probe_once(
         status = "STANDBY"
         reason = "WPA_SOCKET_MOUNT_MISSING"
     else:
-        sig_status, sig_raw = wpa_cmd("SIGNAL_POLL", sock_path=resolved_sock, timeout=timeout)
-        signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
+        with WpaCtrlSession(sock_path=resolved_sock, timeout=timeout) as session:
+            sig_status, sig_raw = session.cmd("SIGNAL_POLL")
+            signal_data = parse_signal_poll(sig_raw if sig_status == "OK" else "")
 
-        scan_status, scan_raw = wpa_cmd("SCAN_RESULTS", sock_path=resolved_sock, timeout=timeout)
-        scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
+            scan_status, scan_raw = session.cmd("SCAN_RESULTS")
+            scan_rows = parse_scan_results(scan_raw) if scan_status == "OK" else []
 
-        bss_records = []
-        for row in scan_rows[:max_bss]:
-            bssid = row["bssid"]
-            b_status, b_raw = wpa_cmd("BSS " + bssid, sock_path=resolved_sock, timeout=timeout)
-            if b_status != "OK":
-                continue
-            parsed = parse_bss(b_raw, fallback_bssid=bssid)
-            if parsed is not None:
-                bss_records.append(parsed)
+            bss_records = []
+            for row in scan_rows[:max_bss]:
+                bssid = row["bssid"]
+                b_status, b_raw = session.cmd("BSS " + bssid)
+                if b_status != "OK":
+                    continue
+                parsed = parse_bss(b_raw, fallback_bssid=bssid)
+                if parsed is not None:
+                    bss_records.append(parsed)
 
         if sig_status == "STANDBY" and scan_status == "STANDBY":
             status = "STANDBY"

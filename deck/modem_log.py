@@ -128,13 +128,14 @@ def scan_ring_dirs(state):
                         except Exception:
                             pr = None
                         if pr:
-                            phy, freq, sfn, chtype, msg = pr
+                            phy, freq, sfn, chtype, msg, ev = pr
+                            ch_name = lte_decode.resolve_lte_channel(ev, chtype)
                             if isinstance(phy, int) and isinstance(freq, int):
                                 k = (phy, freq)
                                 e = cells_new.setdefault(k, {"ch": None, "recs": 0})
                                 e["recs"] += 1
                                 if e["ch"] is None:
-                                    e["ch"] = lte_decode.CH_NAMES.get(chtype, hex(chtype))
+                                    e["ch"] = ch_name if ch_name is not None else hex(chtype)
                     elif lt == LOG_PHY_SERING and len(body) >= PHY_RSSI2_OFF + 1:
                         try:
                             q = struct.unpack("<Q", h[4:12])[0]

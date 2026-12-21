@@ -97,6 +97,12 @@ else
   fail "boot/stage2-service.sh passes sh -n syntax check" "syntax error"
 fi
 
+if grep -nE '(^|[^A-Za-z0-9_])KMSG[_]PATH=|\$[{]?KMSG[_]PATH([^A-Za-z0-9_]|$)' "$SCRIPT_DIR/test_boot_backoff_health.sh" >/dev/null 2>&1; then
+  fail "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references" "found unbound KMSG_PATH reference"
+else
+  pass "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references"
+fi
+
 # Source boot/99-deck.sh library helpers
 DECK_BOOT_LIB_ONLY=1
 # shellcheck source=../boot/99-deck.sh
@@ -107,9 +113,9 @@ DECK_BOOT_LIB_ONLY=1
 # ==============================================================================
 BH_DIR="$TMPDIR_ROOT/bh_trust/edge-core"
 BOOT_HEALTH_FILE="$BH_DIR/boot-health.state"
-KMSG_PATH="$TMPDIR_ROOT/bh_trust/kmsg"
+KMSG="$TMPDIR_ROOT/bh_trust/kmsg"
 mkdir -p "$TMPDIR_ROOT/bh_trust"
-: > "$KMSG_PATH"
+: > "$KMSG"
 
 if write_boot_health "stage1_prep" "DEGRADED" 3 "mount /proc busy" "$CURRENT_UID"; then
   pass "write_boot_health creates missing parent dir and writes state file atomically"
@@ -210,7 +216,6 @@ setup_case() {
   DECK_DIR="$CH/root/deck"
   LOG_DIR="$DECK_DIR/logs"
   HOST_LOG="$LOG_DIR/deck.log"
-  KMSG_PATH="$CASE_DIR/kmsg"
   KMSG="$CASE_DIR/kmsg"
   PROC_MOUNTS="$CASE_DIR/proc_mounts"
   BOOT_HEALTH_FILE="$EDGE_CORE_DIR/boot-health.state"
@@ -240,7 +245,7 @@ setup_case() {
   : > "$PROC_MOUNTS"
   : > "$HOST_LOG"
   chmod 600 "$HOST_LOG"
-  : > "$KMSG_PATH"
+  : > "$KMSG"
   : > "$STATE_DIR/sleep.log"
   : > "$STATE_DIR/sync.log"
   : > "$STATE_DIR/chroot.log"
@@ -327,9 +332,9 @@ assert_eq "chroot failure records consecutive_failures=6" "6" "$(get_health_fiel
 assert_contains "chroot failure records symlink error reason" "symlink" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
 
 # Verify concise transition logging (3 transitions: STARTING->RETRYING, RETRYING->DEGRADED, DEGRADED->HUNG)
-TRANS_COUNT=$(grep -c '\[BOOT\] health ' "$KMSG_PATH" || true)
+TRANS_COUNT=$(grep -c '\[BOOT\] health ' "$KMSG" || true)
 assert_eq "chroot failure emits only 3 state transition log lines across 6 cycles" "3" "$TRANS_COUNT"
-REFUSED_COUNT=$(grep -c '\[BOOT\] REFUSED chroot:' "$KMSG_PATH" || true)
+REFUSED_COUNT=$(grep -c '\[BOOT\] REFUSED chroot:' "$KMSG" || true)
 assert_eq "chroot failure logs REFUSED chroot once without spamming every cycle" "1" "$REFUSED_COUNT"
 SYNC_COUNT=$(wc -l < "$STATE_DIR/sync.log" | tr -d ' ')
 if [ "$SYNC_COUNT" -ge 6 ]; then
@@ -502,7 +507,7 @@ assert_eq "recovery sets health phase to stage1_supervise" "stage1_supervise" "$
 assert_eq "recovery sets health status to HEALTHY" "HEALTHY" "$(get_health_field "$BOOT_HEALTH_FILE" status)"
 assert_eq "recovery resets consecutive_failures to 0" "0" "$(get_health_field "$BOOT_HEALTH_FILE" consecutive_failures)"
 assert_eq "recovery resets last_error to none" "none" "$(get_health_field "$BOOT_HEALTH_FILE" last_error)"
-HEALTHY_LOGS=$(grep -c 'DEGRADED->HEALTHY' "$KMSG_PATH" || true)
+HEALTHY_LOGS=$(grep -c 'DEGRADED->HEALTHY' "$KMSG" || true)
 assert_eq "recovery emits single DEGRADED->HEALTHY transition log" "1" "$HEALTHY_LOGS"
 teardown_case
 
@@ -593,7 +598,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -648,7 +652,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -692,7 +695,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -766,7 +768,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -805,7 +806,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -843,7 +843,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -880,7 +879,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
   WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -921,7 +919,6 @@ if [ "$CURRENT_UID" != "0" ]; then
     LOG_DIR="$LOG_DIR" \
     HOST_LOG="$HOST_LOG" \
     KMSG="$KMSG" \
-    KMSG_PATH="$KMSG_PATH" \
     PROC_MOUNTS="$PROC_MOUNTS" \
     WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
     WIFI_SOCKETS_DST="$WIFI_DST" \
@@ -1265,7 +1262,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_V4" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1306,7 +1302,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_EMPTY" \
   PROC_NET_TCP6="$P8400_TCP_V6" \
@@ -1347,7 +1342,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1385,7 +1379,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1427,7 +1420,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_NON_LISTEN" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1470,7 +1462,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \

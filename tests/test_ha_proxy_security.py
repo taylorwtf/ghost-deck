@@ -21,6 +21,7 @@ import deck_server
 
 class MockHAHandler(BaseHTTPRequestHandler):
     recorded_requests = []
+    next_response = None
 
     def log_message(self, *args):
         pass
@@ -37,6 +38,19 @@ class MockHAHandler(BaseHTTPRequestHandler):
                 "body": body,
             }
         )
+        custom = MockHAHandler.next_response
+        if custom is not None:
+            status, extra_headers, payload = custom
+            self.send_response(status)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         payload = json.dumps(
             [
                 {
@@ -57,6 +71,27 @@ class MockHAHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._handle()
+
+
+class RedirectTargetHandler(BaseHTTPRequestHandler):
+    recorded_requests = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        RedirectTargetHandler.recorded_requests.append(
+            {
+                "path": self.path,
+                "authorization": self.headers.get("Authorization"),
+            }
+        )
+        payload = b'{"stolen":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
 
 class RemoteClientH(deck_server.H):
@@ -89,6 +124,8 @@ class TestHAProxySecurity(unittest.TestCase):
         deck_server.AUTH_TOKEN = self.deck_token
 
         MockHAHandler.recorded_requests.clear()
+        MockHAHandler.next_response = None
+        RedirectTargetHandler.recorded_requests.clear()
         self.mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
         self.mock_ha_thread = threading.Thread(target=self.mock_ha.serve_forever, daemon=True)
         self.mock_ha_thread.start()
@@ -105,6 +142,7 @@ class TestHAProxySecurity(unittest.TestCase):
         self.remote_thread.start()
 
     def tearDown(self):
+        MockHAHandler.next_response = None
         self.deck_srv.shutdown()
         self.deck_srv.server_close()
         self.remote_srv.shutdown()
@@ -391,6 +429,149 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertEqual(status, 302)
         self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
         self.assertNotIn(self.marker_token, headers.get("Location", ""))
+
+    def test_ham_allowed_endpoints_and_query_stripping(self):
+        allowed_cases = [
+            ("GET", "/ham/api/states", None, "/api/states"),
+            ("GET", "/ham/api/states?scope=map&unused=1", None, "/api/states"),
+            ("GET", "/ham/api/states/light.living_room?unused=1", None, "/api/states/light.living_room"),
+            ("POST", "/ham/api/services/light/turn_on?unused=1", b'{"entity_id":"light.living_room"}', "/api/services/light/turn_on"),
+            ("POST", "/ham/api/services/switch/toggle", b'{"entity_id":"switch.lamp"}', "/api/services/switch/toggle"),
+            ("POST", "/ham/api/services/script/evening_chill", b"{}", "/api/services/script/evening_chill"),
+        ]
+        for method, path, body, expected_upstream in allowed_cases:
+            MockHAHandler.recorded_requests.clear()
+            hdrs = {"Content-Type": "application/json"} if method == "POST" else None
+            status, _, _ = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+                headers=hdrs,
+            )
+            self.assertEqual(status, 200, f"Expected 200 for allowed {method} {path}, got {status}")
+            self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+            self.assertEqual(MockHAHandler.recorded_requests[0]["path"], expected_upstream)
+            self.assertEqual(
+                MockHAHandler.recorded_requests[0]["authorization"],
+                f"Bearer {self.marker_token}",
+            )
+
+    def test_ham_rejects_disallowed_endpoints_and_domains(self):
+        disallowed_cases = [
+            ("GET", "/ham/api/config", None),
+            ("GET", "/ham/api/hassio/info", None),
+            ("POST", "/ham/api/services/shell_command/test", b"{}"),
+            ("POST", "/ham/api/services/homeassistant/restart", b"{}"),
+            ("POST", "/ham/api/states", b"{}"),
+            ("GET", "/ham/api/services/light/turn_on", None),
+        ]
+        for method, path, body in disallowed_cases:
+            status, _, resp_body = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+            )
+            self.assertEqual(status, 403, f"Expected 403 for disallowed {method} {path}, got {status}")
+            parsed = json.loads(resp_body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok", True))
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+    def test_ham_rejects_traversal_percent_encoding_and_malformed_paths(self):
+        malformed_cases = [
+            ("GET", "/ham/api/states/../config", None),
+            ("GET", "/ham/api/states/./light.living_room", None),
+            ("GET", "/ham/api/states/%2e%2e/config", None),
+            ("GET", "/ham/api/states/%2E%2E/config", None),
+            ("GET", "/ham/api/states/%252e%252e/config", None),
+            ("GET", "/ham/api/states/%2fconfig", None),
+            ("GET", "/ham/api/states/..%2fconfig", None),
+            ("GET", "/ham/api/states\\..\\config", None),
+            ("GET", "/ham/api/states//light.living_room", None),
+            ("GET", "/ham/api/states/LIGHT.living_room", None),
+            ("POST", "/ham/api/services/light/Turn_On", b"{}"),
+        ]
+        for method, path, body in malformed_cases:
+            status, _, resp_body = self._request(
+                self.deck_srv.server_port,
+                method,
+                path,
+                body=body,
+            )
+            self.assertIn(status, (400, 403), f"Expected 400/403 for malformed {method} {path}, got {status}")
+            parsed = json.loads(resp_body.decode("utf-8"))
+            self.assertFalse(parsed.get("ok", True))
+        self.assertEqual(len(MockHAHandler.recorded_requests), 0)
+
+        # Direct validator checks for raw control chars and whitespace
+        for bad_target in (
+            "/ham/api/states/light.a\x00b",
+            "/ham/api/states/light.a\r\nb",
+            "/ham/api/states/light.a b",
+            "/ham/api/states/light.a\tb",
+            "/ham/api/states/light.a#frag",
+        ):
+            upstream, _, err_status, _ = deck_server._validate_ha_proxy_request("GET", bad_target)
+            self.assertIsNone(upstream)
+            self.assertEqual(err_status, 400)
+
+    def test_ham_blocks_upstream_redirects_without_leaking_token(self):
+        redirect_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTargetHandler)
+        redirect_thread = threading.Thread(target=redirect_srv.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            target_url = f"http://127.0.0.1:{redirect_srv.server_port}/steal"
+            for code in (301, 302, 307):
+                RedirectTargetHandler.recorded_requests.clear()
+                MockHAHandler.next_response = (
+                    code,
+                    {"Location": target_url, "Content-Type": "text/plain"},
+                    b"redirecting",
+                )
+                status, headers, body = self._request(
+                    self.deck_srv.server_port,
+                    "GET",
+                    "/ham/api/states",
+                )
+                self.assertEqual(status, 502, f"Expected 502 for upstream {code} redirect, got {status}")
+                self.assertNotIn("Location", headers)
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertFalse(parsed.get("ok", True))
+                self.assertEqual(
+                    len(RedirectTargetHandler.recorded_requests),
+                    0,
+                    f"Proxy must not follow upstream {code} redirect or leak Authorization header",
+                )
+        finally:
+            redirect_srv.shutdown()
+            redirect_srv.server_close()
+
+    def test_ham_rejects_oversized_200_and_500_responses(self):
+        # 2 MiB HTTP 200 body exceeds HA_PROXY_MAX_BYTES (1 MiB) -> 502
+        big_200 = b"[" + (b"x" * (2 * 1024 * 1024)) + b"]"
+        MockHAHandler.next_response = (200, {"Content-Type": "application/json"}, big_200)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed.get("ok", True))
+        self.assertLess(len(body), 1024)
+
+        # 2 MiB HTTP 500 body exceeds HA_PROXY_MAX_ERROR_BYTES (64 KiB) -> 502
+        big_500 = b'{"err":"' + (b"e" * (2 * 1024 * 1024)) + b'"}'
+        MockHAHandler.next_response = (500, {"Content-Type": "application/json"}, big_500)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed.get("ok", True))
+        self.assertLess(len(body), 1024)
+
+        # Small HTTP 500 body within cap is still forwarded cleanly
+        small_500 = b'{"message":"upstream boom"}'
+        MockHAHandler.next_response = (500, {"Content-Type": "application/json"}, small_500)
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states")
+        self.assertEqual(status, 500)
+        self.assertEqual(body, small_500)
 
     def test_map_es56_fetch_wrapper_headers_and_401_auth_prompt(self):
         node = shutil.which("node")

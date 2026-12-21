@@ -411,6 +411,7 @@ class TestDeckServerAuth(unittest.TestCase):
             "decoded_cells.json": '{"decoded": true}',
             "decode_state.json": '{"status": "idle"}',
             "watchdog_state.json": '{"ok": 1}',
+            "usb_pull_state.json": '{"status": "auth_unconfigured", "pulled": 0}',
         }
         for fname, content in payloads.items():
             with open(os.path.join(self.edge_core_dir, fname), "w", encoding="utf-8") as fh:
@@ -539,6 +540,41 @@ class TestDeckServerAuth(unittest.TestCase):
         )
         self.assertFalse(res_missing["ok"])
         self.assertIn("err", res_missing)
+
+    def test_readf_rejects_usb_pull_token_directly_and_via_symlink(self):
+        token_secret = "deadbeef" * 8
+        token_path = os.path.join(self.edge_core_dir, "usb_pull_token")
+        with open(token_path, "w", encoding="utf-8") as fh:
+            fh.write(token_secret + "\n")
+        os.chmod(token_path, 0o600)
+
+        hdrs = {
+            "Authorization": f"Bearer {self.token}",
+            "Origin": f"http://127.0.0.1:{self.port}",
+        }
+        for key in ("edge-core/usb_pull_token", "/data/adb/edge-core/usb_pull_token"):
+            code, body, _ = self._request(
+                "POST",
+                "/api/action",
+                body={"action": "readf", "file": key},
+                headers=hdrs,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+            self.assertNotIn(token_secret, body.decode("utf-8"))
+
+        # Even if usb_pull_state.json is replaced with a symlink to usb_pull_token, O_NOFOLLOW rejects it
+        state_link = os.path.join(self.edge_core_dir, "usb_pull_state.json")
+        os.symlink(token_path, state_link)
+        code, body, _ = self._request(
+            "POST",
+            "/api/action",
+            body={"action": "readf", "file": "edge-core/usb_pull_state.json"},
+            headers=hdrs,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "not whitelisted"})
+        self.assertNotIn(token_secret, body.decode("utf-8"))
 
     def test_unauth_unique_user_agents_do_not_grow_state_or_stdout(self):
         deck_server.STATE.pop("_uas", None)

@@ -381,10 +381,9 @@ def run_probe(
                 return scan["usable_devices"][0], "USB_SERIAL_READY"
             return None, scan["state"]
 
-        chosen_dev, dev_state = _find_device()
-        rss_mb = preflight["rss"]["combined_rss_mb"]
-
-        if preflight_only or not chosen_dev:
+        if preflight_only or capture_seconds == 0:
+            chosen_dev, dev_state = _find_device()
+            rss_mb = preflight["rss"]["combined_rss_mb"]
             final_state = (
                 STATE_STANDBY_NO_USB_SERIAL
                 if dev_state == STATE_STANDBY_NO_USB_SERIAL

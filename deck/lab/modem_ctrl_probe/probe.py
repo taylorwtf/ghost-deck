@@ -8,8 +8,9 @@ Stage 1 (always passive, zero device writes):
   ``lte_watch.py``, or other processes).
 
 Stage 2 (opt-in only, gated by ``DECK_LAB_MODEM_PROBE=1`` and exclusive ``flock``):
-- Skips any node held by ``rild``, ``qmuxd``, ``lte_watch.py``, or any other
-  process with ``STANDBY_NODE_BUSY``.
+- Skips any exclusive character device held by ``rild``, ``qmuxd``, ``lte_watch.py``,
+  or any other process with ``STANDBY_NODE_BUSY``; allows client connects to shared
+  ``qmuxd``-held Unix domain sockets (``qmux_socket``).
 - Probes uncontested serial nodes using the strict read-only AT allowlist
   (``AT``, ``ATI``, ``AT+CGMR``, ``AT+CSQ``, ``AT+CFUN?``) bounded to 1.5s via
   ``select``.
@@ -35,6 +36,7 @@ from . import (
     DEFAULT_QMI_TIMEOUT,
     DEFAULT_QMUX_SOCKET_GLOBS,
     DEFAULT_REPORT_PATH,
+    DEFAULT_SMD_AT_PORTS,
     DEFAULT_SMD_GLOBS,
     ENV_OPT_IN,
     GRADUATION_CRITERIA,
@@ -42,13 +44,14 @@ from . import (
     STANDBY_LOCK_CONTENDED,
     STANDBY_NODE_ABSENT,
     STANDBY_NODE_BUSY,
+    STANDBY_NO_LISTENER,
     STANDBY_OPT_IN_REQUIRED,
     STANDBY_PERMISSION_DENIED,
     STANDBY_UNSUPPORTED,
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
 )
 from .at_probe import probe_at_serial_node, validate_at_commands
-from .inventory import run_stage1_inventory
+from .inventory import find_node_holders, is_node_busy, run_stage1_inventory
 from .qmi_qmux import probe_qmi_smdcntl_endpoint, probe_qmuxd_socket_endpoint
 
 try:
@@ -77,6 +80,7 @@ class ProbeConfig:
     lockfile: str = DEFAULT_LOCKFILE
     report_path: Optional[str] = DEFAULT_REPORT_PATH
     smd_globs: Tuple[str, ...] = DEFAULT_SMD_GLOBS
+    smd_at_ports: Tuple[str, ...] = DEFAULT_SMD_AT_PORTS
     qmux_socket_globs: Tuple[str, ...] = DEFAULT_QMUX_SOCKET_GLOBS
     proc_root: str = "/proc"
     at_commands: Tuple[str, ...] = READONLY_AT_COMMANDS
@@ -144,6 +148,8 @@ def _aggregate_stage2_status(
     statuses = [str(r.get("status", STANDBY_UNSUPPORTED)) for r in stage2_results]
     if statuses and all(s == STANDBY_NODE_BUSY for s in statuses):
         return STANDBY_NODE_BUSY, STANDBY_NODE_BUSY
+    if statuses and all(s == STANDBY_NO_LISTENER for s in statuses):
+        return STANDBY_NO_LISTENER, STANDBY_NO_LISTENER
     if statuses and all(s == STANDBY_PERMISSION_DENIED for s in statuses):
         return STANDBY_PERMISSION_DENIED, STANDBY_PERMISSION_DENIED
     if statuses and all(s == STANDBY_NODE_ABSENT for s in statuses):
@@ -177,6 +183,7 @@ class ModemCtrlProbe:
             smd_globs=self.config.smd_globs,
             qmux_socket_globs=self.config.qmux_socket_globs,
             proc_root=self.config.proc_root,
+            smd_at_ports=self.config.smd_at_ports,
         )
 
         # Stage 2 opt-in gate.
@@ -226,22 +233,11 @@ class ModemCtrlProbe:
 
                 path = str(node["path"])
                 kind = str(node["kind"])
-                holders = list(node.get("holders", []))  # type: ignore[arg-type]
-
-                if node.get("busy") or holders:
-                    stage2_results.append(
-                        {
-                            "path": path,
-                            "kind": kind,
-                            "protocol": "SKIPPED",
-                            "status": STANDBY_NODE_BUSY,
-                            "holders": holders,
-                            "raw_excerpts": {},
-                            "parsed_telemetry": {"verified": False},
-                            "client_ids_released": [],
-                        }
-                    )
-                    continue
+                is_shared_socket = bool(
+                    node.get("shared_socket")
+                    or kind == "qmux_socket"
+                    or node.get("file_type") == "socket"
+                )
 
                 if not node.get("exists"):
                     stage2_results.append(
@@ -251,6 +247,43 @@ class ModemCtrlProbe:
                             "protocol": "SKIPPED",
                             "status": STANDBY_NODE_ABSENT,
                             "holders": [],
+                            "raw_excerpts": {},
+                            "parsed_telemetry": {"verified": False},
+                            "client_ids_released": [],
+                        }
+                    )
+                    continue
+
+                if kind not in ("at_usb", "smd_at", "qmi_smdcntl", "qmux_socket"):
+                    stage2_results.append(
+                        {
+                            "path": path,
+                            "kind": kind,
+                            "protocol": "SKIPPED",
+                            "status": STANDBY_UNSUPPORTED,
+                            "holders": list(node.get("holders", [])),  # type: ignore[arg-type]
+                            "raw_excerpts": {},
+                            "parsed_telemetry": {"verified": False},
+                            "client_ids_released": [],
+                        }
+                    )
+                    continue
+
+                # Re-scan /proc/<pid>/fd under the exclusive flock immediately before
+                # opening or connecting to this candidate node so mid-run daemon claims
+                # (rild, qmuxd, lte_watch.py, etc.) are never disturbed.
+                fresh_holders = find_node_holders(
+                    [path],
+                    proc_root=self.config.proc_root,
+                ).get(path, [])
+                if is_node_busy(fresh_holders, is_shared_socket):
+                    stage2_results.append(
+                        {
+                            "path": path,
+                            "kind": kind,
+                            "protocol": "SKIPPED",
+                            "status": STANDBY_NODE_BUSY,
+                            "holders": fresh_holders,
                             "raw_excerpts": {},
                             "parsed_telemetry": {"verified": False},
                             "client_ids_released": [],
@@ -277,15 +310,6 @@ class ModemCtrlProbe:
                         timeout=self.config.qmi_timeout,
                         stop_event=self._stop_event,
                     )
-                else:
-                    res = {
-                        "path": path,
-                        "protocol": "UNKNOWN",
-                        "status": STANDBY_UNSUPPORTED,
-                        "raw_excerpts": {},
-                        "parsed_telemetry": {"verified": False},
-                        "client_ids_released": [],
-                    }
 
                 res["kind"] = kind
                 stage2_results.append(res)
@@ -337,6 +361,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override/add Stage 1 SMD/AT device glob pattern (repeatable).",
     )
     parser.add_argument(
+        "--smd-at-port",
+        action="append",
+        dest="smd_at_ports",
+        default=None,
+        help=(
+            "Override allowlisted /dev/smd* AT port basenames for Stage 2 "
+            f"(repeatable; defaults to {', '.join(DEFAULT_SMD_AT_PORTS)})."
+        ),
+    )
+    parser.add_argument(
         "--qmux-glob",
         action="append",
         dest="qmux_socket_globs",
@@ -360,6 +394,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         lockfile=args.lockfile,
         report_path=args.report_path,
         smd_globs=tuple(args.smd_globs) if args.smd_globs else DEFAULT_SMD_GLOBS,
+        smd_at_ports=(
+            tuple(args.smd_at_ports) if args.smd_at_ports else DEFAULT_SMD_AT_PORTS
+        ),
         qmux_socket_globs=(
             tuple(args.qmux_socket_globs)
             if args.qmux_socket_globs

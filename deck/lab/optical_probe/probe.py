@@ -57,6 +57,14 @@ from deck.lab.optical_probe import (
     UNVERIFIED_ON_DEVICE_ASSUMPTIONS,
     atomic_write_json,
 )
+from deck.lab.terminal_layout import (
+    TIER_NARROW,
+    render_banner,
+    render_kv_section,
+    resolve_terminal_width,
+    select_layout_tier,
+    wrap_text,
+)
 
 # Linux V4L2 VIDIOC_QUERYCAP (_IOR('V', 0, struct v4l2_capability))
 # struct v4l2_capability is 104 bytes on both 32-bit and 64-bit Linux.
@@ -501,27 +509,63 @@ def run_stage_a_probe(
     }
 
 
-def format_report_table(report: Dict[str, Any]) -> str:
+def format_report_table(report: Dict[str, Any], width: Optional[int] = None) -> str:
+    w = resolve_terminal_width(width)
+    tier = select_layout_tier(w)
     own = report["ownership"]
-    lines = [
-        "=== Ghost Deck Lab Stage A Optical Capability Probe (Read-Only) ===",
-        f"Status               : {report['status']} ({report['reason']})",
-        f"Ownership Class      : {own['ownership_class']}",
-        f"Recommended Backend  : {own['recommended_backend']}",
-        f"On-Device Verified   : {own['on_device_verified']}",
-        f"/dev/video* nodes    : {len(report['dev_video'])}",
-        f"/dev/media* nodes    : {len(report['dev_media'])}",
-        f"/sys/class/video4linux: {len(report['sysfs_video4linux'])}",
-        f"dumpsys media.camera : {'OK' if report['dumpsys_media_camera']['available'] else report['dumpsys_media_camera']['error']}",
-        f"/sys/class/leds/*    : {len(report['sysfs_leds'])} "
-        f"(flash candidates: {sum(1 for l in report['sysfs_leds'] if l['is_camera_flash_candidate'])})",
-        f"Camera daemons       : {len(report['camera_daemons'])}",
+    flash_candidates = sum(
+        1 for led in report["sysfs_leds"] if led["is_camera_flash_candidate"]
+    )
+    dumpsys_val = (
+        "OK"
+        if report["dumpsys_media_camera"]["available"]
+        else report["dumpsys_media_camera"]["error"]
+    )
+
+    lines: List[str] = []
+    lines.extend(
+        render_banner(
+            "Ghost Deck Lab Stage A Optical Capability Probe (Read-Only)",
+            width=w,
+            compact_title="Stage A Optical Probe",
+        )
+    )
+    kv_items = [
+        ("Status", f"{report['status']} ({report['reason']})"),
+        ("Ownership Class", own["ownership_class"]),
+        ("Recommended Backend", own["recommended_backend"]),
+        ("On-Device Verified", own["on_device_verified"]),
+        ("/dev/video* nodes", len(report["dev_video"])),
+        ("/dev/media* nodes", len(report["dev_media"])),
+        ("/sys/class/video4linux", len(report["sysfs_video4linux"])),
+        ("dumpsys media.camera", dumpsys_val),
+        (
+            "/sys/class/leds/*",
+            f"{len(report['sysfs_leds'])} (flash candidates: {flash_candidates})",
+        ),
+        ("Camera daemons", len(report["camera_daemons"])),
     ]
+    lines.extend(render_kv_section(kv_items, width=w, label_width=22))
+
     if report["unverified_on_device_assumptions"]:
         lines.append("")
-        lines.append("Unverified TB-X704V Assumptions (run Stage A on live tablet):")
+        lines.extend(
+            wrap_text(
+                "Unverified TB-X704V Assumptions (run Stage A on live tablet):",
+                w,
+            )
+        )
+        bullet_init = "- " if tier == TIER_NARROW else "  - "
+        bullet_sub = "  " if tier == TIER_NARROW else "    "
         for item in report["unverified_on_device_assumptions"]:
-            lines.append(f"  - {item}")
+            lines.extend(
+                wrap_text(
+                    item,
+                    w,
+                    initial_indent=bullet_init,
+                    subsequent_indent=bullet_sub,
+                )
+            )
     return "\n".join(lines)
 
 

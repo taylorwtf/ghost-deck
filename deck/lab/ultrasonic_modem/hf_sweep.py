@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -324,12 +325,7 @@ def run_sequential_half_duplex_probe(
         result["detail"] = "yielded on stop signal"
         return result
 
-    lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
-    if lock_fh is None:
-        result["status"] = STANDBY_ALSA_BUSY
-        result["detail"] = f"lock held: {alsa_lock}"
-        return result
-
+    lock_fh = None
     play_proc = None
     cap_proc = None
     stim_wav = None
@@ -348,6 +344,17 @@ def run_sequential_half_duplex_probe(
             freq_start_hz=tone_hz,
             amplitude=amplitude,
         )
+
+        if acoustic_probe.stop_requested():
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = "yielded on stop signal"
+            return result
+
+        lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if lock_fh is None:
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = f"lock held: {alsa_lock}"
+            return result
 
         # Turn 1: transmit via tinyplay and wait for completion
         play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
@@ -368,10 +375,14 @@ def run_sequential_half_duplex_probe(
         result["play_returncode"] = play_rc
 
         if acoustic_probe.stop_requested():
+            acoustic_probe.release_alsa_lock(lock_fh)
+            lock_fh = None
             result["status"] = STANDBY_ALSA_BUSY
             result["detail"] = "yielded on stop signal during sequential playback"
             return result
         if play_rc != 0:
+            acoustic_probe.release_alsa_lock(lock_fh)
+            lock_fh = None
             result["status"] = STANDBY_UNSUPPORTED_RATE
             result["detail"] = f"tinyplay exited with code {play_rc}"
             return result
@@ -407,6 +418,9 @@ def run_sequential_half_duplex_probe(
         result["capture_returncode"] = cap_rc
         result["clean_sigint_exit"] = cap_rc == 0
 
+        acoustic_probe.release_alsa_lock(lock_fh)
+        lock_fh = None
+
         if acoustic_probe.stop_requested():
             result["status"] = STANDBY_ALSA_BUSY
             result["detail"] = "yielded on stop signal during sequential capture"
@@ -439,6 +453,7 @@ def run_sequential_half_duplex_probe(
         acoustic_probe._stop_child(play_proc, prefer_sigint=False)
         acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         acoustic_probe.release_alsa_lock(lock_fh)
+        lock_fh = None
         for path in (stim_wav, cap_wav):
             if path and os.path.exists(path):
                 try:
@@ -489,12 +504,7 @@ def run_concurrent_duplex_probe(
         result["detail"] = "yielded on stop signal"
         return result
 
-    lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
-    if lock_fh is None:
-        result["status"] = STANDBY_ALSA_BUSY
-        result["detail"] = f"lock held: {alsa_lock}"
-        return result
-
+    lock_fh = None
     play_proc = None
     cap_proc = None
     stim_wav = None
@@ -513,6 +523,17 @@ def run_concurrent_duplex_probe(
             freq_start_hz=tone_hz,
             amplitude=amplitude,
         )
+
+        if acoustic_probe.stop_requested():
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = "yielded on stop signal"
+            return result
+
+        lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        if lock_fh is None:
+            result["status"] = STANDBY_ALSA_BUSY
+            result["detail"] = f"lock held: {alsa_lock}"
+            return result
 
         cap_cmd = [
             tinycap_bin,
@@ -545,19 +566,34 @@ def run_concurrent_duplex_probe(
                 break
             if cap_proc.poll() is not None:
                 break
+            play_poll = play_proc.poll()
+            if play_poll is not None and play_poll != 0:
+                break
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         cap_proc = None
+        play_terminated_by_us = play_proc.poll() is None
         play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
         play_proc = None
         result["capture_returncode"] = cap_rc
         result["play_returncode"] = play_rc
         result["clean_sigint_exit"] = cap_rc == 0
 
+        acoustic_probe.release_alsa_lock(lock_fh)
+        lock_fh = None
+
+        play_ok = (play_rc == 0) or (
+            play_terminated_by_us and play_rc == -signal.SIGTERM
+        )
+
         if acoustic_probe.stop_requested():
             result["status"] = STANDBY_ALSA_BUSY
             result["detail"] = "yielded on stop signal"
+            return result
+        if not play_ok:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"tinyplay exited with code {play_rc}"
             return result
         if cap_rc != 0:
             result["status"] = STANDBY_UNSUPPORTED_RATE
@@ -587,6 +623,7 @@ def run_concurrent_duplex_probe(
         acoustic_probe._stop_child(play_proc, prefer_sigint=False)
         acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         acoustic_probe.release_alsa_lock(lock_fh)
+        lock_fh = None
         for path in (stim_wav, cap_wav):
             if path and os.path.exists(path):
                 try:
@@ -848,7 +885,12 @@ def run_hf_sweep(
             "rates_hz": [int(r) for r in rates],
             "freqs_hz": [float(f) for f in freqs_hz],
             "window_s": win,
-            "alsa_device": {"card": card, "capture_dev": capture_dev, "lock": alsa_lock},
+            "alsa_device": {
+                "card": card,
+                "capture_dev": capture_dev,
+                "play_dev": play_dev,
+                "lock": alsa_lock,
+            },
             "duplex_probe": duplex_matrix,
             "sweep_bins": bin_results,
             "passband": passband,
@@ -917,6 +959,24 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--tinycap", default=TINYCAP, help="Path to tinycap binary")
     parser.add_argument("--tinyplay", default=TINYPLAY, help="Path to tinyplay binary")
+    parser.add_argument(
+        "--card",
+        type=int,
+        default=acoustic_probe.ALSA_CARD,
+        help=f"ALSA card number (default: {acoustic_probe.ALSA_CARD})",
+    )
+    parser.add_argument(
+        "--capture-dev",
+        type=int,
+        default=acoustic_probe.ALSA_CAPTURE_DEV,
+        help=f"ALSA capture PCM device number (default: {acoustic_probe.ALSA_CAPTURE_DEV})",
+    )
+    parser.add_argument(
+        "--play-dev",
+        type=int,
+        default=None,
+        help="Optional ALSA playback PCM device number for tinyplay -d",
+    )
     parser.add_argument("--alsa-lock", default=ALSA_LOCK, help="Shared ALSA lock path")
     parser.add_argument("--lockfile", default=DEFAULT_LOCK_FILE, help="Lab instance lock path")
     parser.add_argument(
@@ -962,6 +1022,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         report_path=args.report,
         jsonl_path=args.jsonl,
         max_jsonl_bytes=args.max_jsonl_bytes,
+        card=args.card,
+        capture_dev=args.capture_dev,
+        play_dev=args.play_dev,
     )
     sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return 0

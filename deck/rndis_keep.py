@@ -26,12 +26,12 @@ def acquire_lock(lock_path=None):
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         os.chmod(lock_dir, 0o700)
 
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            if exc.errno in (errno.EACCES, errno.EAGAIN):
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 os.close(fd)
                 return None
             raise
@@ -97,7 +97,11 @@ def main(lock_path=None, poll_interval=POLL_INTERVAL, timeout=IP_TIMEOUT):
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    lock_fd = acquire_lock(lock_path)
+    try:
+        lock_fd = acquire_lock(lock_path)
+    except OSError as exc:
+        logger.error("rndis_keep: failed to open lockfile: %s", exc)
+        return 1
     if lock_fd is None:
         return 0
 

@@ -160,12 +160,16 @@ class TestHudKeyedReconciliation(unittest.TestCase):
         scope_end = main_js.index("var HUD_BINS=")
         occ_start = main_js.index("var _hudOccSlots=")
         occ_end = main_js.index("var cbEl=")
+        hit_start = main_js.index('(function(){var sc=$("hudScopeC");')
+        hit_end = main_js.index("function chirp(")
         modified_js = (
             main_js[start:end]
             + "\n"
             + main_js[scope_start:scope_end]
             + "\n"
             + main_js[occ_start:occ_end]
+            + "\n"
+            + main_js[hit_start:hit_end]
         )
         cleaned = _strip_js_strings_and_comments(modified_js)
         forbidden = [
@@ -509,6 +513,144 @@ class TestHudKeyedReconciliation(unittest.TestCase):
             self.assertTrue(hover_res["stillSame"])
             self.assertTrue(hover_res["hasHiAfter"])
             self.assertTrue(hover_res["removedOnLeave"])
+
+            # Direct tap sc.onclick with HUD_HOVER = null opens drawer for tapped peak
+            page.evaluate(
+                """() => {
+                    window.HUD_HOVER = null;
+                    window.DRAWK = null;
+                    var dw = document.getElementById('drawer');
+                    if (dw) dw.style.display = 'none';
+                    var pk = window.HUD_PEAKS[0];
+                    var sc = document.getElementById('hudScopeC');
+                    var r = sc.getBoundingClientRect();
+                    var sw = sc.width || 1818, sh = sc.height || 404;
+                    sc.onclick({
+                        clientX: r.left + pk.x * (r.width / sw),
+                        clientY: r.top + 120 * (r.height / sh)
+                    });
+                }"""
+            )
+            page.wait_for_function(
+                "document.getElementById('drawer').style.display === 'block'"
+            )
+            tap_drawk = page.evaluate(
+                "() => ({drawk: window.DRAWK, expected: window.HUD_PEAKS[0].c.skey})"
+            )
+            self.assertEqual(tap_drawk["drawk"], tap_drawk["expected"])
+            page.locator("#dwX").click()
+
+            # Stale HUD_HOVER from #cb, out-of-bounds ruler/divider/waterfall, and zero-dimension rects
+            hit_edge_res = page.evaluate(
+                """() => {
+                    var pk = window.HUD_PEAKS[0];
+                    var sc = document.getElementById('hudScopeC');
+                    var cb = document.getElementById('cb');
+                    var r = sc.getBoundingClientRect();
+                    var sw = sc.width || 1818, sh = sc.height || 404;
+                    var toClientX = function(cx) { return r.left + cx * (r.width / sw); };
+                    var toClientY = function(cy) { return r.top + cy * (r.height / sh); };
+
+                    var opened = [];
+                    var origOpenDrawer = window.openDrawer;
+                    window.openDrawer = function(skey) { opened.push(skey); };
+
+                    try {
+                        // 1. Direct tap with HUD_HOVER = null
+                        window.HUD_HOVER = null;
+                        sc.onclick({clientX: toClientX(pk.x), clientY: toClientY(100)});
+                        var directTapOpened = opened.slice();
+
+                        // 2. Stale HUD_HOVER set via #cb onmouseover when clicking empty space
+                        opened = [];
+                        var cbRow = cb.querySelector('.row[data-k]');
+                        cb.onmouseover({target: cbRow});
+                        var staleKey = window.HUD_HOVER;
+                        var emptyX = 10;
+                        for (var xCand = 10; xCand < sw - 10; xCand += 10) {
+                            var far = true;
+                            for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                                if (Math.abs(window.HUD_PEAKS[i].x - xCand) < 30) { far = false; break; }
+                            }
+                            if (far) { emptyX = xCand; break; }
+                        }
+                        sc.onclick({clientX: toClientX(emptyX), clientY: toClientY(120)});
+                        var staleEmptyClickOpened = opened.slice();
+
+                        // 3. Moves and clicks over top ruler (my < 8), divider (my === 332), and waterfall (my = 360)
+                        opened = [];
+                        // First highlight a peak so we verify out-of-bounds mousemove clears HUD_HOVER and .hi
+                        sc.onmousemove({clientX: toClientX(pk.x), clientY: toClientY(100)});
+                        var activeBeforeRuler = window.HUD_HOVER;
+                        sc.onmousemove({clientX: toClientX(pk.x), clientY: toClientY(4)});
+                        var hoverOnRuler = window.HUD_HOVER;
+                        var hiOnRuler = !!document.querySelector('#cb .row.hi');
+
+                        cb.onmouseover({target: cbRow});
+                        sc.onclick({clientX: toClientX(pk.x), clientY: toClientY(4)});
+                        sc.onclick({clientX: toClientX(pk.x), clientY: toClientY(332)});
+                        sc.onclick({clientX: toClientX(pk.x), clientY: toClientY(360)});
+                        var outOfBoundsClicksOpened = opened.slice();
+
+                        sc.onmousemove({clientX: toClientX(pk.x), clientY: toClientY(100)});
+                        sc.onmousemove({clientX: toClientX(pk.x), clientY: toClientY(360)});
+                        var hoverOnWaterfall = window.HUD_HOVER;
+                        var hiOnWaterfall = !!document.querySelector('#cb .row.hi');
+
+                        // 4. Zero-dimension bounding rects (e.g. hidden #v-hud)
+                        opened = [];
+                        var origRect = sc.getBoundingClientRect;
+                        var zeroCases = [
+                            {left: 0, top: 0, width: 0, height: 0},
+                            {left: 0, top: 0, width: 100, height: 0},
+                            {left: 0, top: 0, width: 0, height: 100}
+                        ];
+                        var zeroHovers = [];
+                        for (var zi = 0; zi < zeroCases.length; zi++) {
+                            (function(zc) {
+                                sc.getBoundingClientRect = function() { return zc; };
+                            })(zeroCases[zi]);
+                            window.HUD_HOVER = staleKey;
+                            sc.onmousemove({clientX: 10, clientY: 10});
+                            zeroHovers.push(window.HUD_HOVER);
+                            window.HUD_HOVER = staleKey;
+                            sc.onclick({clientX: 10, clientY: 10});
+                        }
+                        sc.getBoundingClientRect = origRect;
+                        var zeroRectClicksOpened = opened.slice();
+
+                        // Clean up hover state
+                        sc.onmouseleave();
+                        return {
+                            expectedKey: pk.c.skey,
+                            staleKey: staleKey,
+                            directTapOpened: directTapOpened,
+                            staleEmptyClickOpened: staleEmptyClickOpened,
+                            activeBeforeRuler: activeBeforeRuler,
+                            hoverOnRuler: hoverOnRuler,
+                            hiOnRuler: hiOnRuler,
+                            outOfBoundsClicksOpened: outOfBoundsClicksOpened,
+                            hoverOnWaterfall: hoverOnWaterfall,
+                            hiOnWaterfall: hiOnWaterfall,
+                            zeroHovers: zeroHovers,
+                            zeroRectClicksOpened: zeroRectClicksOpened
+                        };
+                    } finally {
+                        window.openDrawer = origOpenDrawer;
+                    }
+                }"""
+            )
+            self.assertEqual(hit_edge_res["directTapOpened"], [hit_edge_res["expectedKey"]])
+            self.assertIsNotNone(hit_edge_res["staleKey"])
+            self.assertEqual(hit_edge_res["staleEmptyClickOpened"], [])
+            self.assertEqual(hit_edge_res["activeBeforeRuler"], hit_edge_res["expectedKey"])
+            self.assertIsNone(hit_edge_res["hoverOnRuler"])
+            self.assertFalse(hit_edge_res["hiOnRuler"])
+            self.assertEqual(hit_edge_res["outOfBoundsClicksOpened"], [])
+            self.assertIsNone(hit_edge_res["hoverOnWaterfall"])
+            self.assertFalse(hit_edge_res["hiOnWaterfall"])
+            self.assertEqual(hit_edge_res["zeroHovers"], [None, None, None])
+            self.assertEqual(hit_edge_res["zeroRectClicksOpened"], [])
 
             # 5. Empty <-> populated transitions for #cb and #alrBox
             empty_payload = _make_payload(0, wifi_count=0, lte_count=0, alert_count=0)
