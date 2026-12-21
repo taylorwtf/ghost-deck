@@ -197,6 +197,7 @@ def run_wireguard_stage2(
     registered_interfaces: Optional[List[str]] = None,
     registered_netns: Optional[List[str]] = None,
     registered_files: Optional[List[str]] = None,
+    on_plan_updated: Optional[Callable[[], None]] = None,
 ) -> Dict[str, Any]:
     """Bring up ephemeral ``wg-lab0`` (and optional loopback peer), verify handshake."""
     ip_path = which_fn("ip")
@@ -223,23 +224,42 @@ def run_wireguard_stage2(
     created_netns: List[str] = []
     key_files: List[str] = []
 
+    def _notify_plan_updated() -> None:
+        if on_plan_updated is not None:
+            on_plan_updated()
+
     def _track_iface(name: str) -> None:
+        changed = False
         if name not in created_ifaces:
             created_ifaces.append(name)
+            changed = True
         if registered_interfaces is not None and name not in registered_interfaces:
             registered_interfaces.append(name)
+            changed = True
+        if changed:
+            _notify_plan_updated()
 
     def _track_netns(name: str) -> None:
+        changed = False
         if name not in created_netns:
             created_netns.append(name)
+            changed = True
         if registered_netns is not None and name not in registered_netns:
             registered_netns.append(name)
+            changed = True
+        if changed:
+            _notify_plan_updated()
 
     def _track_file(path: str) -> None:
+        changed = False
         if path not in key_files:
             key_files.append(path)
+            changed = True
         if registered_files is not None and path not in registered_files:
             registered_files.append(path)
+            changed = True
+        if changed:
+            _notify_plan_updated()
 
     # 1. Generate ephemeral local keypair.
     local_priv, local_pub, err = generate_wg_keypair(
@@ -399,13 +419,14 @@ def run_wireguard_stage2(
         )
 
     for step, cmd in setup_cmds:
-        if step == "create_wg0":
-            _track_iface(wg_iface)
-        elif step == "create_wg1":
-            _track_iface(peer_iface)
         rc, _, stderr = run_cmd(cmd, 5.0)
-        if step == "add_netns" and rc == 0 and effective_peer_netns:
-            _track_netns(effective_peer_netns)
+        if rc == 0:
+            if step == "add_netns" and effective_peer_netns:
+                _track_netns(effective_peer_netns)
+            elif step == "create_wg0":
+                _track_iface(wg_iface)
+            elif step == "create_wg1":
+                _track_iface(peer_iface)
         if rc != 0:
             if step == "add_netns":
                 return {

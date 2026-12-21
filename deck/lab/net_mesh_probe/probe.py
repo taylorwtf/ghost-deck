@@ -87,7 +87,6 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
     from deck.lab.net_mesh_probe.htb_qos import (
         measure_control_and_bulk_phase,
         run_htb_stage2,
-        validate_htb_target_interface,
     )
     from deck.lab.net_mesh_probe.non_interference import (
         capture_non_interference_snapshot,
@@ -143,7 +142,6 @@ else:
     from .htb_qos import (
         measure_control_and_bulk_phase,
         run_htb_stage2,
-        validate_htb_target_interface,
     )
     from .non_interference import (
         capture_non_interference_snapshot,
@@ -423,32 +421,21 @@ def run_probe(
             deck_port=config.deck_port,
             diag_path=config.diag_path,
             ip_path=ip_path,
+            tc_path=tc_path,
             run_cmd=run_cmd,
             deck_probe_fn=deck_probe_fn,
         )
 
-        # Build pre-armed teardown plan so even crash/SIGKILL cleans up everything.
+        # Start teardown plan empty; register resources only once created or right before attach.
         loopback_mode = not (config.peer_endpoint and config.peer_public_key)
-        planned_ifaces: List[str] = [config.wg_iface]
-        planned_netns: List[str] = []
-        planned_peer_netns: Optional[str] = None
-        planned_files: List[str] = [os.path.join(paths["key_dir"], f"{config.wg_iface}.key")]
-        if loopback_mode:
-            planned_peer_netns = default_peer_netns_name()
-            planned_netns.append(planned_peer_netns)
-            planned_ifaces.append(config.wg_peer_iface)
-            planned_files.append(os.path.join(paths["key_dir"], f"{config.wg_peer_iface}.key"))
+        planned_peer_netns: Optional[str] = default_peer_netns_name() if loopback_mode else None
 
-        htb_allowed, _ = validate_htb_target_interface(
-            htb_target,
-            allow_rndis_qdisc=config.allow_rndis_qdisc,
-        )
         teardown_plan = TeardownPlan(
-            wg_interfaces=planned_ifaces,
-            wg_netns=planned_netns,
-            htb_interface=htb_target if htb_allowed else None,
+            wg_interfaces=[],
+            wg_netns=[],
+            htb_interface=None,
             htb_restore_kind=None,
-            ephemeral_files=planned_files,
+            ephemeral_files=[],
             ip_path=ip_path or "ip",
             tc_path=tc_path or "tc",
         )
@@ -470,24 +457,27 @@ def run_probe(
             watchdog_pid = teardown_mgr.arm()
 
             # Stage 2A: WireGuard verification.
-            wg_result = wg_runner(
-                wg_iface=config.wg_iface,
-                peer_iface=config.wg_peer_iface,
-                local_cidr=config.wg_local_cidr,
-                peer_cidr=config.wg_peer_cidr,
-                local_port=config.wg_local_port,
-                peer_port=config.wg_peer_port,
-                peer_endpoint=config.peer_endpoint,
-                peer_public_key=config.peer_public_key,
-                peer_netns=planned_peer_netns,
-                key_dir=paths["key_dir"],
-                handshake_timeout_s=min(8.0, float(config.duration_s)),
-                which_fn=which_fn,
-                run_cmd=run_cmd,
-                registered_interfaces=teardown_plan.wg_interfaces,
-                registered_netns=teardown_plan.wg_netns,
-                registered_files=teardown_plan.ephemeral_files,
-            )
+            wg_kwargs: Dict[str, Any] = {
+                "wg_iface": config.wg_iface,
+                "peer_iface": config.wg_peer_iface,
+                "local_cidr": config.wg_local_cidr,
+                "peer_cidr": config.wg_peer_cidr,
+                "local_port": config.wg_local_port,
+                "peer_port": config.wg_peer_port,
+                "peer_endpoint": config.peer_endpoint,
+                "peer_public_key": config.peer_public_key,
+                "peer_netns": planned_peer_netns,
+                "key_dir": paths["key_dir"],
+                "handshake_timeout_s": min(8.0, float(config.duration_s)),
+                "which_fn": which_fn,
+                "run_cmd": run_cmd,
+                "registered_interfaces": teardown_plan.wg_interfaces,
+                "registered_netns": teardown_plan.wg_netns,
+                "registered_files": teardown_plan.ephemeral_files,
+            }
+            if _runner_accepts_kwarg(wg_runner, "on_plan_updated"):
+                wg_kwargs["on_plan_updated"] = teardown_mgr.sync_plan
+            wg_result = wg_runner(**wg_kwargs)
             teardown_mgr.sync_plan()
 
             # In local loopback mode, start the ephemeral TOS-marked peer HTTP server
@@ -511,32 +501,73 @@ def run_probe(
                 teardown_mgr.sync_plan()
 
             # Stage 2B: HTB QoS verification.
-            effective_control_url = resolve_control_url(config)
-            effective_bulk_url = resolve_bulk_url(config)
+            # If HTB targets config.wg_iface but Stage 2A failed to create it, skip Stage 2B
+            # so HTB never mutates a pre-existing unowned interface.
+            wg_iface_owned = (config.wg_iface in teardown_plan.wg_interfaces) or (
+                isinstance(wg_result, dict)
+                and (
+                    config.wg_iface in (wg_result.get("created_interfaces") or [])
+                    or wg_result.get("status") == "VERIFIED"
+                )
+            )
+            if htb_target == config.wg_iface and not wg_iface_owned:
+                htb_result = {
+                    "status": "STANDBY",
+                    "reason": str((wg_result or {}).get("reason") or "STANDBY_WG_SETUP_FAILED"),
+                    "detail": f"skipped Stage 2B because {config.wg_iface} was not created by Stage 2A",
+                    "interface": htb_target,
+                    "qdisc_attached": False,
+                    "pre_qdisc": None,
+                    "route_validation": None,
+                    "unshaped": None,
+                    "shaped": None,
+                    "tc_class_stats": [],
+                    "class_counter_verification": None,
+                }
+            else:
+                effective_control_url = resolve_control_url(config)
+                effective_bulk_url = resolve_bulk_url(config)
 
-            def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
-                teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
-                teardown_mgr.sync_plan()
-
-            htb_kwargs: Dict[str, Any] = {
-                "target_iface": htb_target,
-                "allow_rndis_qdisc": config.allow_rndis_qdisc,
-                "control_url": effective_control_url,
-                "bulk_url": effective_bulk_url,
-                "samples": config.benchmark_samples,
-                "which_fn": which_fn,
-                "run_cmd": run_cmd,
-                "phase_runner": htb_phase_runner,
-            }
-            if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
-                htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
-
-            htb_result = htb_runner(**htb_kwargs)
-            if isinstance(htb_result, dict) and isinstance(htb_result.get("pre_qdisc"), dict):
-                root_kind = htb_result["pre_qdisc"].get("root_kind")
-                if root_kind != teardown_plan.htb_restore_kind:
-                    teardown_plan.htb_restore_kind = root_kind
+                def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
+                    teardown_plan.htb_interface = htb_target
+                    teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
                     teardown_mgr.sync_plan()
+
+                htb_kwargs: Dict[str, Any] = {
+                    "target_iface": htb_target,
+                    "allow_rndis_qdisc": config.allow_rndis_qdisc,
+                    "control_url": effective_control_url,
+                    "bulk_url": effective_bulk_url,
+                    "samples": config.benchmark_samples,
+                    "which_fn": which_fn,
+                    "run_cmd": run_cmd,
+                    "phase_runner": htb_phase_runner,
+                }
+                if _runner_accepts_kwarg(htb_runner, "on_pre_qdisc"):
+                    htb_kwargs["on_pre_qdisc"] = _on_pre_qdisc
+
+                htb_result = htb_runner(**htb_kwargs)
+                if isinstance(htb_result, dict):
+                    if htb_result.get("qdisc_attached") is False:
+                        if (
+                            teardown_plan.htb_interface is not None
+                            or teardown_plan.htb_restore_kind is not None
+                        ):
+                            teardown_plan.htb_interface = None
+                            teardown_plan.htb_restore_kind = None
+                            teardown_mgr.sync_plan()
+                    else:
+                        plan_changed = False
+                        if htb_result.get("qdisc_attached") is True and teardown_plan.htb_interface != htb_target:
+                            teardown_plan.htb_interface = htb_target
+                            plan_changed = True
+                        if isinstance(htb_result.get("pre_qdisc"), dict):
+                            root_kind = htb_result["pre_qdisc"].get("root_kind")
+                            if root_kind != teardown_plan.htb_restore_kind:
+                                teardown_plan.htb_restore_kind = root_kind
+                                plan_changed = True
+                        if plan_changed:
+                            teardown_mgr.sync_plan()
         finally:
             teardown_res = teardown_mgr.teardown()
 
@@ -548,6 +579,7 @@ def run_probe(
             deck_port=config.deck_port,
             diag_path=config.diag_path,
             ip_path=ip_path,
+            tc_path=tc_path,
             run_cmd=run_cmd,
             deck_probe_fn=deck_probe_fn,
         )

@@ -761,10 +761,6 @@ def run_htb_stage2(
             "class_counter_verification": None,
         }
 
-    # Notify caller immediately after pre_qdisc is captured and BEFORE replacing root qdisc.
-    if on_pre_qdisc is not None:
-        on_pre_qdisc(pre_qdisc)
-
     # 2. Measure unshaped baseline before attaching HTB.
     unshaped = phase_runner(
         control_url=control_url,
@@ -780,6 +776,10 @@ def run_htb_stage2(
         tc_path=tc_path,
         control_port=control_port,
     )
+    # Notify caller immediately before replacing the root qdisc (htb_cmds[0]) so
+    # teardown and the deadman watchdog are armed only once HTB attachment begins.
+    if on_pre_qdisc is not None:
+        on_pre_qdisc(pre_qdisc)
     for idx, cmd in enumerate(htb_cmds):
         rc, _, stderr = run_cmd(cmd, 5.0)
         if rc != 0:

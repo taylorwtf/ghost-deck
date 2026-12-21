@@ -1240,10 +1240,304 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             wg_runner=fake_wg,
         )
         self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(observed_plan_before_htb_replace.get("htb_interface"), "rndis0")
         self.assertEqual(observed_plan_before_htb_replace.get("htb_restore_kind"), "pfifo_fast")
         self.assertIn(
             os.path.join(self.tmpdir, "extra.key"),
             observed_plan_before_htb_replace.get("ephemeral_files", []),
+        )
+
+    def test_existing_wg0_file_exists_skips_stage2b_and_preserves_unowned_link(self) -> None:
+        seen_cmds: List[List[str]] = []
+        expected_ns = wireguard.default_peer_netns_name()
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        htb_called = False
+
+        def fail_if_htb_called(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal htb_called
+            htb_called = True
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "4: rndis0: <UP>\n    inet 10.77.77.2/24 scope global rndis0\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:6] == ["link", "add", "dev", "wg0", "type"]:
+                return 2, "", "RTNETLINK answers: File exists"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        plan_updates: List[int] = []
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            orig_cb = kwargs.get("on_plan_updated")
+
+            def _wrapped_cb() -> None:
+                plan_updates.append(1)
+                if orig_cb is not None:
+                    orig_cb()
+
+            kwargs["on_plan_updated"] = _wrapped_cb
+            return wireguard.run_wireguard_stage2(
+                **kwargs,
+                pubkey_runner=lambda _wg, _priv: (
+                    0,
+                    "cHVibGlja2V5YmFzZTY0Zm9ydGVzdGluZ29ubHkxMjM=\n",
+                    "",
+                ),
+                udp_probe_fn=lambda _ip, _port, _payload: None,
+            )
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            wg_iface="wg0",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=fail_if_htb_called,
+        )
+
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], net_mesh_probe.STANDBY_WG_SETUP_FAILED)
+        self.assertFalse(htb_called, "Stage 2B must be skipped when wg0 was not created")
+        self.assertEqual(report["stage2"]["wireguard"]["created_interfaces"], [])
+        self.assertFalse(report["stage2"]["htb_qos"]["qdisc_attached"])
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        # Unowned wg0 must never be deleted or have its root qdisc stripped.
+        self.assertNotIn(["/usr/bin/ip", "link", "del", "dev", "wg0"], seen_cmds)
+        self.assertNotIn(["/usr/bin/tc", "qdisc", "del", "dev", "wg0", "root"], seen_cmds)
+        # Created peer netns and ephemeral key files must still be cleaned up.
+        self.assertIn(["/usr/bin/ip", "netns", "del", expected_ns], seen_cmds)
+        self.assertGreaterEqual(len(report["teardown"]["removed_files"]), 2)
+        self.assertGreaterEqual(len(plan_updates), 3)
+
+    def test_rndis0_route_mismatch_does_not_arm_or_strip_rndis0_qdisc(self) -> None:
+        seen_cmds: List[List[str]] = []
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            if cmd[1:3] == ["addr", "show"]:
+                return (
+                    0,
+                    "4: rndis0: <UP>\n    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                    "",
+                )
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.77.77.1 dev wlan0 src 192.168.1.5\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            return 0, "", ""
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+            control_url="http://10.77.77.1:8400/api/meta",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+        )
+
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertTrue(
+            report["reason"].startswith(net_mesh_probe.STANDBY_BENCHMARK_ROUTE_MISMATCH)
+        )
+        self.assertFalse(report["stage2"]["htb_qos"]["qdisc_attached"])
+        self.assertFalse(report["non_interference"]["interference_detected"])
+        self.assertTrue(report["teardown"]["verification"]["clean"])
+        # No tc qdisc del or replace should ever run on rndis0 after route mismatch.
+        self.assertFalse(
+            any(c[0].endswith("tc") and c[1:3] in (["qdisc", "del"], ["qdisc", "replace"]) for c in seen_cmds),
+            f"Unexpected tc qdisc mutation on route mismatch: {seen_cmds}",
+        )
+
+    def test_failed_tc_qdisc_replace_disarms_htb_teardown_while_partial_attach_restores(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+
+        # Case 1: htb_cmds[0] (`tc qdisc replace`) fails -> qdisc_attached=False -> no teardown qdisc del.
+        cmds_case1: List[List[str]] = []
+        plan_seen_at_replace: Dict[str, Any] = {}
+        runtime_dir = os.path.join(self.tmpdir, "net_mesh_probe")
+
+        def _read_active_plan() -> Optional[Dict[str, Any]]:
+            if not os.path.isdir(runtime_dir):
+                return None
+            for name in os.listdir(runtime_dir):
+                if name.startswith(".teardown_plan_") and name.endswith(".json"):
+                    with open(os.path.join(runtime_dir, name), "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+            return None
+
+        def fake_run_replace_fail(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            cmds_case1.append(list(cmd))
+            if cmd[1:3] == ["addr", "show"]:
+                return 0, "4: rndis0: <UP>\n    inet 10.77.77.2/24 scope global rndis0\n", ""
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.77.77.1 dev rndis0 src 10.77.77.2\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:4] == ["qdisc", "replace", "dev"] and "htb" in cmd:
+                disk_plan = _read_active_plan()
+                if disk_plan is not None:
+                    plan_seen_at_replace.update(disk_plan)
+                return 2, "", "RTNETLINK answers: No such file or directory"
+            return 0, "", ""
+
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=15,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+            control_url="http://10.77.77.1:8400/api/meta",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        rep1 = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run_replace_fail,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+        )
+        self.assertEqual(rep1["status"], "STANDBY")
+        self.assertEqual(rep1["reason"], net_mesh_probe.STANDBY_HTB_SETUP_FAILED)
+        self.assertFalse(rep1["stage2"]["htb_qos"]["qdisc_attached"])
+        # Crash recovery: watchdog plan was armed immediately before htb_cmds[0].
+        self.assertEqual(plan_seen_at_replace.get("htb_interface"), "rndis0")
+        self.assertEqual(plan_seen_at_replace.get("htb_restore_kind"), "pfifo_fast")
+        # Clean failure of htb_cmds[0] disarms HTB teardown so rndis0 root qdisc is untouched.
+        self.assertNotIn(["/sbin/tc", "qdisc", "del", "dev", "rndis0", "root"], cmds_case1)
+        self.assertTrue(rep1["teardown"]["verification"]["clean"])
+
+        # Case 2: htb_cmds[0] succeeds, htb_cmds[1] (`tc class replace`) fails -> qdisc_attached=True -> teardown restores pfifo_fast.
+        cmds_case2: List[List[str]] = []
+
+        def fake_run_class_fail(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            cmds_case2.append(list(cmd))
+            if cmd[1:3] == ["addr", "show"]:
+                return 0, "4: rndis0: <UP>\n    inet 10.77.77.2/24 scope global rndis0\n", ""
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.77.77.1 dev rndis0 src 10.77.77.2\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n", ""
+            if cmd[1:3] == ["class", "replace"]:
+                return 2, "", "RTNETLINK answers: Invalid argument"
+            return 0, "", ""
+
+        cfg2 = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=15,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+            control_url="http://10.77.77.1:8400/api/meta",
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        rep2 = probe.run_probe(
+            cfg2,
+            env=env,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run_class_fail,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            htb_phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+        )
+        self.assertEqual(rep2["status"], "STANDBY")
+        self.assertTrue(rep2["stage2"]["htb_qos"]["qdisc_attached"])
+        self.assertIn(["/sbin/tc", "qdisc", "del", "dev", "rndis0", "root"], cmds_case2)
+        self.assertIn(
+            ["/sbin/tc", "qdisc", "replace", "dev", "rndis0", "root", "pfifo_fast"],
+            cmds_case2,
         )
 
     def test_teardown_terminates_peer_server_before_netns_del_normal_and_watchdog(self) -> None:
@@ -1452,6 +1746,61 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
             cmp_bad = non_interference.compare_non_interference(pre, post_bad)
             self.assertTrue(cmp_bad["interference_detected"])
             self.assertIn("rndis0_lost_expected_addr", cmp_bad["regressions"])
+
+            # Verify rndis0 root qdisc snapshot and regression detection when tc_path is provided.
+            def _make_qdisc_runner(qdisc_stdout: str):
+                def _run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                    if cmd[1:3] == ["qdisc", "show"]:
+                        return 0, qdisc_stdout, ""
+                    return (
+                        0,
+                        "4: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n"
+                        "    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                        "",
+                    )
+                return _run
+
+            pre_q = non_interference.capture_non_interference_snapshot(
+                deck_host="127.0.0.1",
+                deck_port=port,
+                diag_path=fake_diag,
+                ip_path="/sbin/ip",
+                tc_path="/sbin/tc",
+                run_cmd=_make_qdisc_runner("qdisc pfifo_fast 0: dev rndis0 root refcnt 2\n"),
+            )
+            self.assertTrue(pre_q["rndis0"]["qdisc_checked"])
+            self.assertEqual(pre_q["rndis0"]["root_qdisc_kind"], "pfifo_fast")
+
+            # Same qdisc kind (even with a new kernel-assigned handle) -> no regression.
+            post_q_same = non_interference.capture_non_interference_snapshot(
+                deck_host="127.0.0.1",
+                deck_port=port,
+                diag_path=fake_diag,
+                ip_path="/sbin/ip",
+                tc_path="/sbin/tc",
+                run_cmd=_make_qdisc_runner("qdisc pfifo_fast 8001: dev rndis0 root refcnt 2\n"),
+            )
+            cmp_q_same = non_interference.compare_non_interference(pre_q, post_q_same)
+            self.assertFalse(cmp_q_same["interference_detected"])
+            self.assertEqual(cmp_q_same["regressions"], [])
+
+            # Stripped or altered root qdisc (e.g. noqueue or leftover htb) -> regression detected.
+            for mutated_out in (
+                "qdisc noqueue 0: dev rndis0 root refcnt 2\n",
+                "qdisc htb 1: dev rndis0 root refcnt 2 r2q 10 default 0x20\n",
+                "",
+            ):
+                post_q_bad = non_interference.capture_non_interference_snapshot(
+                    deck_host="127.0.0.1",
+                    deck_port=port,
+                    diag_path=fake_diag,
+                    ip_path="/sbin/ip",
+                    tc_path="/sbin/tc",
+                    run_cmd=_make_qdisc_runner(mutated_out),
+                )
+                cmp_q_bad = non_interference.compare_non_interference(pre_q, post_q_bad)
+                self.assertTrue(cmp_q_bad["interference_detected"])
+                self.assertIn("rndis0_root_qdisc_changed", cmp_q_bad["regressions"])
 
             # Also verify real local HTTP benchmark phase against loopback server.
             phase = htb_qos.measure_control_and_bulk_phase(

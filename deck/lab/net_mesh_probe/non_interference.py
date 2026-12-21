@@ -23,7 +23,7 @@ from . import (
     EXPECTED_RNDIS_CIDR,
     EXPECTED_RNDIS_IFACE,
 )
-from .capabilities import CommandRunner, default_run_command
+from .capabilities import CommandRunner, default_run_command, parse_tc_qdiscs
 
 
 def snapshot_rndis0(
@@ -31,9 +31,10 @@ def snapshot_rndis0(
     iface: str = EXPECTED_RNDIS_IFACE,
     expected_cidr: str = EXPECTED_RNDIS_CIDR,
     ip_path: Optional[str] = None,
+    tc_path: Optional[str] = None,
     run_cmd: CommandRunner = default_run_command,
 ) -> Dict[str, Any]:
-    """Snapshot whether ``rndis0`` exists and holds ``10.77.77.2/24``."""
+    """Snapshot whether ``rndis0`` exists, holds ``10.77.77.2/24``, and its root qdisc."""
     resolved_ip = ip_path if ip_path is not None else shutil.which("ip")
     if not resolved_ip:
         return {
@@ -41,6 +42,10 @@ def snapshot_rndis0(
             "expected_cidr": expected_cidr,
             "present": False,
             "has_expected_addr": False,
+            "qdisc_checked": False,
+            "root_qdisc_kind": None,
+            "root_qdisc_handle": None,
+            "root_qdisc_raw": None,
             "status": "STANDBY",
             "detail": "ip binary unavailable",
         }
@@ -52,18 +57,44 @@ def snapshot_rndis0(
             "expected_cidr": expected_cidr,
             "present": False,
             "has_expected_addr": False,
+            "qdisc_checked": False,
+            "root_qdisc_kind": None,
+            "root_qdisc_handle": None,
+            "root_qdisc_raw": None,
             "status": "ABSENT",
             "detail": err.strip() or f"interface {iface} not present (rc={rc})",
         }
 
     has_addr = expected_cidr in out
     link_up = "UP" in out.splitlines()[0] if out.splitlines() else False
-    return {
+
+    qdisc_checked = False
+    root_qdisc_kind: Optional[str] = None
+    root_qdisc_handle: Optional[str] = None
+    root_qdisc_raw: Optional[str] = None
+    qdisc_error: Optional[str] = None
+    if tc_path:
+        q_rc, q_out, q_err = run_cmd([tc_path, "qdisc", "show", "dev", iface], 5.0)
+        if q_rc == 0:
+            qdisc_checked = True
+            qdiscs = parse_tc_qdiscs(q_out)
+            root_q = next((q for q in qdiscs if q.get("root")), qdiscs[0] if qdiscs else None)
+            root_qdisc_kind = root_q["kind"] if root_q else None
+            root_qdisc_handle = root_q["handle"] if root_q else None
+            root_qdisc_raw = root_q["raw"] if root_q else (q_out.strip() or None)
+        else:
+            qdisc_error = q_err.strip() or f"tc qdisc show failed (rc={q_rc})"
+
+    result: Dict[str, Any] = {
         "interface": iface,
         "expected_cidr": expected_cidr,
         "present": True,
         "link_up": link_up,
         "has_expected_addr": has_addr,
+        "qdisc_checked": qdisc_checked,
+        "root_qdisc_kind": root_qdisc_kind,
+        "root_qdisc_handle": root_qdisc_handle,
+        "root_qdisc_raw": root_qdisc_raw,
         "status": "OK" if has_addr else "DEGRADED",
         "detail": (
             f"{iface} holds {expected_cidr}"
@@ -71,6 +102,9 @@ def snapshot_rndis0(
             else f"{iface} present but missing {expected_cidr}"
         ),
     }
+    if qdisc_error is not None:
+        result["qdisc_error"] = qdisc_error
+    return result
 
 
 def snapshot_deck_server(
@@ -194,6 +228,7 @@ def capture_non_interference_snapshot(
     deck_port: int = EXPECTED_DECK_PORT,
     diag_path: str = EXPECTED_DIAG_PATH,
     ip_path: Optional[str] = None,
+    tc_path: Optional[str] = None,
     run_cmd: CommandRunner = default_run_command,
     deck_probe_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     proc_fd_dir: str = "/proc/self/fd",
@@ -206,6 +241,7 @@ def capture_non_interference_snapshot(
             iface=rndis_iface,
             expected_cidr=rndis_cidr,
             ip_path=ip_path,
+            tc_path=tc_path,
             run_cmd=run_cmd,
         ),
         "deck_server": deck_fn(host=deck_host, port=deck_port),
@@ -226,6 +262,16 @@ def compare_non_interference(
         regressions.append("rndis0_interface_disappeared")
     elif pre_r.get("has_expected_addr") and not post_r.get("has_expected_addr"):
         regressions.append("rndis0_lost_expected_addr")
+    if pre_r.get("present") and post_r.get("present"):
+        if pre_r.get("root_qdisc_kind") is not None:
+            if post_r.get("root_qdisc_kind") != pre_r.get("root_qdisc_kind"):
+                regressions.append("rndis0_root_qdisc_changed")
+        elif (
+            pre_r.get("qdisc_checked")
+            and post_r.get("qdisc_checked")
+            and post_r.get("root_qdisc_kind") is not None
+        ):
+            regressions.append("rndis0_root_qdisc_changed")
 
     pre_d = pre.get("deck_server") or {}
     post_d = post.get("deck_server") or {}
