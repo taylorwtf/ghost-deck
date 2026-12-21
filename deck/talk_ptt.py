@@ -63,6 +63,26 @@ slots = set()
 cur_slot = 0
 touch_last = 0.0
 active = False
+_STOP_REQUESTED = False
+
+
+def _handle_stop_signal(signum, _frame):
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+
+
+def install_signal_handlers():
+    signal.signal(signal.SIGTERM, _handle_stop_signal)
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+
+
+def reset_stop_flag():
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = False
+
+
+def stop_requested():
+    return _STOP_REQUESTED
 
 
 def _release_alsa_lock():
@@ -225,11 +245,23 @@ def stop_rec(now, why):
         _release_alsa_lock()
 
 
+def _next_wav_path(now):
+    total_ms = int(round(float(now) * 1000))
+    sec, ms = divmod(total_ms, 1000)
+    base_stem = "talk_%d_%03d" % (sec, ms)
+    candidate = os.path.join(TALK_DIR, "%s.wav" % base_stem)
+    suffix = 1
+    while os.path.lexists(candidate):
+        candidate = os.path.join(TALK_DIR, "%s_%d.wav" % (base_stem, suffix))
+        suffix += 1
+    return candidate
+
+
 def start_rec(now):
     global rec_proc, rec_start, rec_path, n_events, active
     os.makedirs(TALK_DIR, exist_ok=True)
     _acquire_alsa_lock()
-    rec_path = os.path.join(TALK_DIR, "talk_%d.wav" % int(now))
+    rec_path = _next_wav_path(now)
     prune_talk_wavs(active_path=rec_path)
     try:
         rec_proc = subprocess.Popen(
@@ -295,46 +327,73 @@ def main():
         print("[talk_ptt] another instance holds %s — exiting" % LOCK, flush=True)
         sys.exit(0)
 
-    os.makedirs(TALK_DIR, exist_ok=True)
-
     nodes = {}
-    for path in ("/dev/input/event1", "/dev/input/event2"):
-        try:
-            nodes[path] = open_node(path)
-        except OSError:
-            pass
+    reset_stop_flag()
+    install_signal_handlers()
+    try:
+        os.makedirs(TALK_DIR, exist_ok=True)
 
-    append_talk_jsonl({"ts": time.time(), "type": "init",
-                       "nodes": list(nodes), "gap": GAP})
+        for path in ("/dev/input/event1", "/dev/input/event2"):
+            try:
+                nodes[path] = open_node(path)
+            except OSError:
+                pass
 
-    while True:
-        now = time.time()
-        for path, f in nodes.items():
-            ev = read_ev(f)
-            while ev is not None:
-                typ, code, val = ev
-                n_events += 1
-                if path == "/dev/input/event1":
-                    if typ == 3:
-                        if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
-                            cur_slot = val
-                        elif code == TRACKING_ID:
-                            if val != -1:
-                                slots.add(cur_slot)
-                                if not active:
-                                    start_rec(now)
-                            else:
-                                slots.discard(cur_slot)
-                                if not slots and active:
-                                    stop_rec(now, "ts-up")
-                else:
-                    touch_last = time.time()
-                    if not active:
-                        start_rec(time.time())
+        append_talk_jsonl({"ts": time.time(), "type": "init",
+                           "nodes": list(nodes), "gap": GAP})
+
+        while not _STOP_REQUESTED:
+            now = time.time()
+            for path, f in nodes.items():
+                if _STOP_REQUESTED:
+                    break
                 ev = read_ev(f)
-        # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
-        check_timeouts()
-        time.sleep(0.05)
+                while ev is not None and not _STOP_REQUESTED:
+                    typ, code, val = ev
+                    n_events += 1
+                    if path == "/dev/input/event1":
+                        if typ == 3:
+                            if code == 47:  # ABS_MT_SLOT: which slot the next axis applies to
+                                cur_slot = val
+                            elif code == TRACKING_ID:
+                                if val != -1:
+                                    slots.add(cur_slot)
+                                    if not active:
+                                        start_rec(now)
+                                else:
+                                    slots.discard(cur_slot)
+                                    if not slots and active:
+                                        stop_rec(now, "ts-up")
+                    else:
+                        touch_last = time.time()
+                        if not active:
+                            start_rec(time.time())
+                    ev = read_ev(f)
+            if _STOP_REQUESTED:
+                break
+            # enforce hard MAX_DUR cap, or release when not held by touchscreen and fp silent past GAP
+            check_timeouts()
+            if not _STOP_REQUESTED:
+                time.sleep(0.05)
+    finally:
+        try:
+            if active or rec_proc is not None:
+                stop_rec(time.time(), "shutdown")
+        finally:
+            _release_alsa_lock()
+            for f in nodes.values():
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            try:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
