@@ -3476,18 +3476,23 @@ function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
  for(i=0;i<top.length&&sel.length<30;i++)if(!pick[top[i][1]]&&top[i][0]>=15)sel.push(top[i][1]);
  var nodes=sel.map(function(kk2){return {k:kk2,x:0,y:0,vx:0,vy:0,deg:0};});
  var ssidOf={},cn=normContacts();
- for(i=0;i<cn.length;i++)if(cn[i].skey&&cn[i].id2)ssidOf[cn[i].skey]=String(cn[i].id2).trim();
- var edges=[],best={};
+ for(i=0;i<cn.length;i++)if(cn[i].skey&&cn[i].skey.indexOf("w:")===0&&cn[i].id){
+  var ss=String(cn[i].id).trim();
+  if(ss&&ss!=="?"&&ss!=="<hidden>")ssidOf[cn[i].skey]=ss;}
+ var edges=[],best={},edgeSet={};
  for(i=0;i<nodes.length;i++)for(j=i+1;j<nodes.length;j++){
   var a1=buck[nodes[i].k],b1=buck[nodes[j].k],w=0,kk;
   for(kk in a1)if(b1[kk])w++;
   var ca=bcnt[nodes[i].k],cb=bcnt[nodes[j].k],lift=(ca&&cb)?(w*NB/(ca*cb)):0;
   var sameSS=ssidOf[nodes[i].k]&&ssidOf[nodes[i].k]===ssidOf[nodes[j].k];
-  if(sameSS||w>=6&&lift>=1.4){edges.push([i,j,sameSS?Math.max(w,10):w]);nodes[i].deg++;nodes[j].deg++;}
-  else if(w>=2&&bcnt[nodes[i].k]<0.5*NB){
-   var bi=best[i]||{l:-1};if(lift>bi.l)best[i]={j:j,w:w,l:lift};}}
+  if(sameSS||w>=6&&lift>=1.4){edges.push([i,j,sameSS?Math.max(w,10):w]);edgeSet[i+":"+j]=1;nodes[i].deg++;nodes[j].deg++;}
+  else if(w>=2){
+   if(ca<0.5*NB){var bi=best[i]||{l:-1};if(lift>bi.l)best[i]={j:j,w:w,l:lift};}
+   if(cb<0.5*NB){var bj=best[j]||{l:-1};if(lift>bj.l)best[j]={j:i,w:w,l:lift};}}}
  for(i=0;i<nodes.length;i++){var bb2=best[i];
-  if(bb2&&bb2.w>=2&&nodes[i].deg===0){edges.push([i,bb2.j,bb2.w]);nodes[i].deg++;nodes[bb2.j].deg++;}}
+  if(bb2&&bb2.w>=2&&nodes[i].deg===0){
+   var e0=i<bb2.j?i:bb2.j,e1=i<bb2.j?bb2.j:i,ek=e0+":"+e1;
+   if(!edgeSet[ek]){edgeSet[ek]=1;edges.push([e0,e1,bb2.w]);nodes[i].deg++;nodes[bb2.j].deg++;}}}
   var mv=[],av=[];
  for(var q9=0;q9<nodes.length;q9++){if(pick[nodes[q9].k])mv.push(q9);else av.push(q9);}
  var gc=$("graphC"),gw=gc?gc.width:1816,gh=gc?gc.height:940,cx=gw/2,cy=gh/2;
