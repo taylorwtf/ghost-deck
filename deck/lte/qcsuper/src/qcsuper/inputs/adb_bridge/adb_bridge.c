@@ -1,5 +1,10 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -8,6 +13,10 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <errno.h>
+
+#ifndef __packed
+#define __packed __attribute__((__packed__))
+#endif
 
 /**
  * This C utility will forward Qualcomm Diag data over TCP to /dev/diag, running
@@ -283,65 +292,156 @@ int number_fds = 0;
 
 pthread_mutex_t fdset_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void error(char* arg) {
+void error(const char* arg) {
     perror(arg);
     exit(1);
 }
 
-void* diag_read_thread(void* arg) {
-    char* diag_buffer = malloc(BUFFER_LEN);
+static ssize_t send_all_nosignal(int fd, const void* buf, size_t len) {
+    const char* ptr = (const char*)buf;
+    size_t remaining = len;
 
-    while(1) {
-        int bytes_read = read(diag_fd, diag_buffer, BUFFER_LEN);
-        
-        if (bytes_read < 4) error("read");
-        
-        if(*(unsigned int*) diag_buffer != USER_SPACE_DATA_TYPE) continue;
-        
-        /*for(int i = 0; i < bytes_read; i++) {
-            printf("%02x ", diag_buffer[i]);
+    while (remaining > 0) {
+        ssize_t written = send(fd, ptr, remaining, MSG_NOSIGNAL);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
         }
-        printf("\n");*/
-        
-        // Broadcast each received message
-        
-        pthread_mutex_lock(&fdset_mutex);
-        
-        unsigned int nb_msgs = *(unsigned int*)(diag_buffer + 4);
-        
-        char* send_buffer = diag_buffer + 8;
-        
-        for(int i = 0; i < nb_msgs; i++) {
-            
-            if(send_buffer < diag_buffer || send_buffer + (use_mdm ? 8 : 4) > diag_buffer + bytes_read) {
-                goto wrong_length;
-            }
-            
-            if(use_mdm && *(int*) send_buffer == -1) {
-                send_buffer += 4;
-            }
-            
-            int msg_length = *(unsigned int*) send_buffer;
-            send_buffer += 4;
-            
-            if(send_buffer + msg_length > diag_buffer + bytes_read) {
-                goto wrong_length;
-            }
-            
-            for(int j = 1; j < number_fds; j++) {
-                write(fds[j].fd, send_buffer, msg_length);
-            }
-            
-            send_buffer += msg_length;
-            continue;
-
-wrong_length:
-            fprintf(stderr, "Error: wrong length received from diag\n");
-            exit(1);
+        if (written == 0) {
+            return -1;
         }
-        
-        pthread_mutex_unlock(&fdset_mutex);
+        ptr += (size_t)written;
+        remaining -= (size_t)written;
     }
+
+    return (ssize_t)len;
+}
+
+static int add_client_fd(int client_fd) {
+    pthread_mutex_lock(&fdset_mutex);
+    if (number_fds >= FDS_LEN) {
+        pthread_mutex_unlock(&fdset_mutex);
+        fprintf(stderr, "Error: too many clients (limit=%d)\n", FDS_LEN);
+        close(client_fd);
+        return -1;
+    }
+
+    fds[number_fds].fd = client_fd;
+    fds[number_fds].events = POLLIN;
+    fds[number_fds].revents = 0;
+    number_fds++;
+    pthread_mutex_unlock(&fdset_mutex);
+    return 0;
+}
+
+static void remove_fd_locked(int index) {
+    if (index < 1 || index >= number_fds) {
+        return;
+    }
+
+    close(fds[index].fd);
+
+    int remaining = number_fds - index - 1;
+    if (remaining > 0) {
+        memmove(&fds[index], &fds[index + 1], sizeof(fds[0]) * (size_t)remaining);
+    }
+
+    number_fds--;
+    fds[number_fds].fd = -1;
+    fds[number_fds].events = 0;
+    fds[number_fds].revents = 0;
+}
+
+static int process_diag_packet(const char* diag_buffer, ssize_t bytes_read) {
+    if (bytes_read < 4) {
+        fprintf(stderr, "Warning: truncated diag read (%zd bytes)\n", bytes_read);
+        return -1;
+    }
+
+    uint32_t data_type = 0;
+    memcpy(&data_type, diag_buffer, sizeof(data_type));
+    if (data_type != USER_SPACE_DATA_TYPE) {
+        return 0;
+    }
+
+    if (bytes_read < 8) {
+        fprintf(stderr, "Warning: truncated USER_SPACE_DATA_TYPE diag read (%zd bytes)\n", bytes_read);
+        return -1;
+    }
+
+    uint32_t nb_msgs = 0;
+    memcpy(&nb_msgs, diag_buffer + 4, sizeof(nb_msgs));
+
+    size_t offset = 8;
+    size_t total_len = (size_t)bytes_read;
+    int status = 0;
+
+    pthread_mutex_lock(&fdset_mutex);
+
+    for (uint32_t i = 0; i < nb_msgs; i++) {
+        size_t header_min = use_mdm ? 8 : 4;
+        if (offset > total_len || total_len - offset < header_min) {
+            fprintf(stderr, "Warning: wrong length received from diag\n");
+            status = -1;
+            break;
+        }
+
+        if (use_mdm) {
+            int32_t mdm_marker = 0;
+            memcpy(&mdm_marker, diag_buffer + offset, sizeof(mdm_marker));
+            if (mdm_marker == -1) {
+                offset += 4;
+            }
+        }
+
+        if (total_len - offset < 4) {
+            fprintf(stderr, "Warning: wrong length received from diag\n");
+            status = -1;
+            break;
+        }
+
+        uint32_t msg_length = 0;
+        memcpy(&msg_length, diag_buffer + offset, sizeof(msg_length));
+        offset += 4;
+
+        if ((size_t)msg_length > total_len - offset) {
+            fprintf(stderr, "Warning: wrong length received from diag (msg_length=%u, remaining=%zu)\n",
+                    msg_length, total_len - offset);
+            status = -1;
+            break;
+        }
+
+        for (int j = 1; j < number_fds; j++) {
+            (void)send_all_nosignal(fds[j].fd, diag_buffer + offset, (size_t)msg_length);
+        }
+
+        offset += (size_t)msg_length;
+    }
+
+    pthread_mutex_unlock(&fdset_mutex);
+    return status;
+}
+
+void* diag_read_thread(void* arg) {
+    (void)arg;
+    char* diag_buffer = malloc(BUFFER_LEN);
+    if (!diag_buffer) error("malloc");
+
+    while (1) {
+        ssize_t bytes_read = read(diag_fd, diag_buffer, BUFFER_LEN);
+        if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error("read");
+        }
+
+        (void)process_diag_packet(diag_buffer, bytes_read);
+    }
+
+    return NULL;
 }
 
 /*
@@ -401,12 +501,17 @@ probe_ioctl_arglen (int req, size_t maxlen)
  *   Xiaomi Redmi Note 8     Android 10.0.0
  *   Samsung Galaxy A90 5G   Android 10.0.0
  */
+#ifndef ADB_BRIDGE_TESTING
 int
 pthread_create (pthread_t *thread, const pthread_attr_t *attr,
                 void *(*start_routine)(void *), void *arg) {
+    (void)attr;
+    (void)start_routine;
+    (void)arg;
     *thread = 1;
     return 0;
 }
+#endif
 
 static int
 __enable_logging_libdiag (int mode)
@@ -558,20 +663,20 @@ enable_logging (int diag_fd, int mode)
      * for now.
      */
     // Testing: get device info
-    char *board_pf_cmd = "su -c getprop ro.board.platform";
-    char board_name[256];
+    const char *board_pf_cmd = "su -c getprop ro.board.platform";
+    char board_name[256] = {0};
     FILE *fp;
     if ((fp = popen(board_pf_cmd, "r")) != NULL) {
-        while (fgets(board_name, 256, fp) != NULL) {
+        while (fgets(board_name, sizeof(board_name), fp) != NULL) {
             // printf("OUTPUT: %s\n", board_name);
         }
         pclose(fp);
     }
 
-    char *sys_ver_cmd = "su -c getprop ro.build.version.release";
-    char system_version[256];
+    const char *sys_ver_cmd = "su -c getprop ro.build.version.release";
+    char system_version[256] = {0};
     if ((fp = popen(sys_ver_cmd, "r")) != NULL) {
-        while (fgets(system_version, 256, fp) != NULL) {
+        while (fgets(system_version, sizeof(system_version), fp) != NULL) {
             // printf("OUTPUT: %s\n", system_version);
         }
         pclose(fp);
@@ -580,7 +685,7 @@ enable_logging (int diag_fd, int mode)
     long arglen = probe_ioctl_arglen(DIAG_IOCTL_SWITCH_LOGGING, sizeof(struct diag_logging_mode_param_t_q));
 
     // Added support for Android 14 since it uses the same DIAG_IOCTL_SWITCH_LOGGING structure as Android 11
-    if (strstr(board_name, "lito") != NULL && strstr(system_version, "11") != NULL || strstr(system_version, "14") != NULL){
+    if ((strstr(board_name, "lito") != NULL && strstr(system_version, "11") != NULL) || strstr(system_version, "14") != NULL){
         // printf("MATCHED.\n");
         /* Android 11.0.0 (RD1A.201105.003.C1)
          * Reference:
@@ -623,6 +728,7 @@ enable_logging (int diag_fd, int mode)
             if(ret >= 0)
                 break;
         }
+        /* fallthrough */
         case sizeof(struct diag_logging_mode_param_t): {
             /* Android 7.0 mode
              * Reference: https://android.googlesource.com/kernel/msm.git/+/android-7.1.0_r0.3/drivers/char/diag/diagchar_core.c
@@ -636,6 +742,7 @@ enable_logging (int diag_fd, int mode)
             if(ret >= 0)
               break;
         }
+        /* fallthrough */
         case sizeof(int):
             /* Android 6.0 mode
              * Reference: https://android.googlesource.com/kernel/msm.git/+/android-6.0.0_r0.9/drivers/char/diag/diagchar_core.c
@@ -651,6 +758,7 @@ enable_logging (int diag_fd, int mode)
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, &mode, 12, 0, 0, 0, 0);
             if (ret >= 0)
                 break;
+            /* fallthrough */
         case 0:
             // Yuanjie: the following works for Samsung S5
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, (long) mode);
@@ -661,6 +769,7 @@ enable_logging (int diag_fd, int mode)
             ret = ioctl(diag_fd, DIAG_IOCTL_SWITCH_LOGGING, (long) mode, 12, 0, 0, 0, 0);
             if (ret >= 0)
                 break;
+            /* fallthrough */
         default:
             LOGW("ioctl DIAG_IOCTL_SWITCH_LOGGING with arglen=%ld is not supported\n", arglen);
             ret = -8080;
@@ -723,13 +832,97 @@ next:
     return ret;
 }
 
+static void handle_poll_events(int server, char* diag_buffer) {
+    for (int i = 0; i < number_fds; i++) {
+        struct pollfd some_fd = fds[i];
+
+        if (some_fd.revents == 0) {
+            continue;
+        }
+
+        if (some_fd.fd == server) {
+            if (!(some_fd.revents & POLLIN)) {
+                continue;
+            }
+
+            struct sockaddr_in client_info = { 0 };
+            socklen_t client_info_size = sizeof(client_info);
+            int client = accept(server, (struct sockaddr *)&client_info, &client_info_size);
+
+            if (client < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
+                error("accept");
+            }
+
+            (void)add_client_fd(client);
+        } else {
+            if ((some_fd.revents & (POLLERR | POLLNVAL)) ||
+                ((some_fd.revents & POLLHUP) && !(some_fd.revents & POLLIN))) {
+                goto remove_fd;
+            }
+
+            if (!(some_fd.revents & POLLIN)) {
+                continue;
+            }
+
+            size_t header_len = use_mdm ? 8 : 4;
+            ssize_t bytes_read = read(some_fd.fd, diag_buffer + header_len, BUFFER_LEN - header_len);
+            if (bytes_read < 1) {
+                if (bytes_read < 0 && errno == EINTR) {
+                    continue;
+                }
+                goto remove_fd;
+            }
+
+            ssize_t return_value = write(diag_fd, diag_buffer, (size_t)bytes_read + header_len);
+            if (return_value < 0) {
+                if (errno != EFAULT) {
+                    error("write");
+                } else {
+                    #ifdef DEBUG
+                        printf("Note: EFAULT was encountered while writing message\n");
+                    #endif
+
+                    // EFAULT was received, simulate a DIAG_BAD_CMD_F
+                    char bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
+
+                    pthread_mutex_lock(&fdset_mutex);
+                    for (int j = 1; j < number_fds; j++) {
+                        (void)send_all_nosignal(fds[j].fd, bad_cmd, sizeof(bad_cmd));
+                    }
+                    pthread_mutex_unlock(&fdset_mutex);
+                }
+            }
+
+            #ifdef DEBUG
+                printf("Debug: transmitting message of size %zu\n", (size_t)bytes_read + header_len);
+            #endif
+
+            continue;
+
+remove_fd:
+            pthread_mutex_lock(&fdset_mutex);
+            remove_fd_locked(i);
+            pthread_mutex_unlock(&fdset_mutex);
+            i--;
+        }
+    }
+}
+
+#ifndef ADB_BRIDGE_TESTING
 int main(void)
 {
+    /* Prevent abrupt client disconnects from terminating the daemon */
+    signal(SIGPIPE, SIG_IGN);
+
     /* Set the standard output to unbuffered */
     
     setvbuf(stdout, NULL, _IONBF, 0);
     
     char* diag_buffer = malloc(BUFFER_LEN);
+    if (!diag_buffer) error("malloc");
     
     int return_value;
     
@@ -780,88 +973,23 @@ int main(void)
     
     fds[0].fd = server;
     fds[0].events = POLLIN;
+    fds[0].revents = 0;
     number_fds = 1;
     
     pthread_t diag_thread;
     real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
     real_pthread_create(&diag_thread, NULL, &diag_read_thread, NULL);
 
-    while(1) {
+    while (1) {
         return_value = poll(fds, number_fds, -1);
-        if (return_value < 0) error("poll");
-        
-        for(int i = 0; i < number_fds; i++) {
-            struct pollfd some_fd = fds[i];
-            
-            if(!(some_fd.revents & POLLIN)) {
+        if (return_value < 0) {
+            if (errno == EINTR) {
                 continue;
             }
-            
-            if(some_fd.fd == server) {
-                struct sockaddr_in client_info = { 0 };
-                
-                socklen_t client_info_size = sizeof(client_info);
-                int client = accept(server, (struct sockaddr *) &client_info, &client_info_size);
-                
-                if (client < 0) error("read");
-                
-                if(number_fds > FDS_LEN) {
-                    fprintf(stderr, "Error: too much clients\n");
-                    exit(1);
-                }
-        
-                pthread_mutex_lock(&fdset_mutex);
-        
-                fds[number_fds].fd = client;
-                fds[number_fds].events = POLLIN;
-                number_fds++;
-        
-                pthread_mutex_unlock(&fdset_mutex);
-            }
-            else {
-                int bytes_read = read(some_fd.fd, diag_buffer + (use_mdm ? 8 : 4), BUFFER_LEN - (use_mdm ? 8 : 4));
-                if(bytes_read < 1) {
-                    goto remove_fd;
-                }
-                
-                return_value = write(diag_fd, diag_buffer, bytes_read + (use_mdm ? 8 : 4));
-                if (return_value < 0) {
-                    if(errno != EFAULT) {
-                        error("write");
-                    }
-                    else {
-                        #ifdef DEBUG
-                            printf("Note: EFAULT was encountered while writing message\n");
-                        #endif
-                        
-                        // EFAULT was received, simulate a DIAG_BAD_CMD_F
-                        
-                        char bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
-        
-                        pthread_mutex_lock(&fdset_mutex);
-                        
-                        for(int j = 1; j < number_fds; j++) {
-                            write(fds[j].fd, bad_cmd, sizeof(bad_cmd));
-                        }
-        
-                        pthread_mutex_unlock(&fdset_mutex);
-                    }
-                }
-                
-                #ifdef DEBUG
-                    printf("Debug: transmitting message of size %d\n", bytes_read + (use_mdm ? 8 : 4));
-                #endif
-                
-                continue;
-
-remove_fd:
-                pthread_mutex_lock(&fdset_mutex);
-                
-                memcpy(&fds[i], &fds[i + 1], sizeof(fds[0]) * (FDS_LEN - number_fds));
-                number_fds--;
-        
-                pthread_mutex_unlock(&fdset_mutex);
-            }
+            error("poll");
         }
+
+        handle_poll_events(server, diag_buffer);
     }
 }
+#endif

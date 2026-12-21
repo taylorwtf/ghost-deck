@@ -361,7 +361,7 @@ class AdbConnector(HdlcMixin, BaseInput):
             stdin=DEVNULL,
             stdout=PIPE,
             stderr=STDOUT,
-            preexec_fn=(lambda: partial(drop_privileges, True))
+            preexec_fn=partial(drop_privileges, True)
             if drop_privileges
             else None,
             bufsize=0,
@@ -484,7 +484,7 @@ class AdbConnector(HdlcMixin, BaseInput):
         )
         gps_info = gps_info.stdout.decode('utf8')
 
-        gps_info = search(r'(\d+\.\d+),(\d+\.\d+)', gps_info)
+        gps_info = search(r'(-?\d+\.\d+),(-?\d+\.\d+)', gps_info)
         if gps_info:
             lat, lng = map(float, gps_info.groups())
 
