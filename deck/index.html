@@ -2092,7 +2092,7 @@ document.addEventListener("touchend",function(e){
 // ===== Stage3 pro layer =====
 var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DW_NOTE_DIRTY=false;
 var INS=null;
-function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){return r.json()}).then(function(d){
+function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
 var TREND_SLOPE_MIN=0.4,TREND_SLOPE_MAX=20;
 function trendBadge(slope){
@@ -2147,8 +2147,8 @@ function fm(){_LAST_FETCH.fm=Date.now();
   if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
   if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
-function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){return r.json()}).then(function(d){
- if(!d)return;
+function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+ if(!d||d.ok===false||d.err)return;
  var b=d.battery_pct||0;A11Y.setEstate($("ebBatt"),"BATT "+b+"%",b<=20?"warn":"ok");
  A11Y.setEstate($("ebUsb"),"USB "+(d.usb_online==="1"?"ON":"OFF"),d.usb_online==="1"?"ok":"warn");
  A11Y.setEstate($("ebDaemon"),"DAEM "+d.daemons_up+"/"+d.daemons_total,d.daemons_up===d.daemons_total?"ok":"warn");
