@@ -1,0 +1,1802 @@
+#!/usr/bin/env python3
+"""Isolated stationary multi-BSSID spatial perturbation & room-zone occupancy engine.
+
+Consumes per-BSSID perturbation vectors emitted by ``deck/lab/wifi_motion_lab.py``
+and per-BSS PHY metadata from ``deck/lab/wifi_phy_probe.py`` under
+``/data/local/lab/``, with optional read-only multi-radio fusion adapters for
+``lte_phy_tap``, ``rtl_sdr``, and ``sensor_probe`` stationary orientation.
+
+Operating guarantees:
+- ZERO-MOCK: Every baseline, perturbation score, correlation coefficient, sector,
+  and occupancy zone is derived strictly from live observed lab inputs. Missing,
+  empty, or stale inputs report explicit ``STANDBY`` with null/empty metrics.
+- OFFLINE-FIRST: Python 3 standard library only; zero external network calls.
+- SELF-HEALING: Bounded JSONL rotation, atomic JSON state snapshots, read-only
+  SQLite inspection, and clean recovery from missing or rotated input logs.
+- LAB-ISOLATED: Persists baselines, state, events, and lockfiles exclusively
+  under ``/data/local/lab/rf_room_map/`` via ``deck/lab/runtime.py``. Never
+  touches production ``rf.db``, ``deck_watchdog.sh``, or port 8400.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime
+import json
+import math
+import os
+import re
+import signal
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_dir,
+        lab_runtime_path,
+        load_json_opt,
+        utc_iso,
+        write_json_atomic,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_JSONL_BACKUPS,
+        DEFAULT_MAX_JSONL_BYTES,
+        LabInstanceLock,
+        RotatingJsonlWriter,
+        STANDBY_LOCK_CONTENDED,
+        lab_runtime_dir,
+        lab_runtime_path,
+        load_json_opt,
+        utc_iso,
+        write_json_atomic,
+    )
+
+# Isolated lab output paths (all under /data/local/lab/rf_room_map/)
+DEFAULT_LAB_DIR = str(lab_runtime_dir("rf_room_map"))
+DEFAULT_BASELINE_FILE = str(lab_runtime_path("rf_room_map", "room_baseline.json"))
+DEFAULT_STATE_FILE = str(lab_runtime_path("rf_room_map", "room_map_state.json"))
+DEFAULT_EVENTS_FILE = str(lab_runtime_path("rf_room_map", "room_map_events.jsonl"))
+DEFAULT_LOCKFILE = str(lab_runtime_path("rf_room_map", "rf_room_map.lock"))
+
+# Read-only upstream lab input paths (under /data/local/lab/)
+DEFAULT_MOTION_STATE_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_state.json"))
+DEFAULT_MOTION_EVENTS_FILE = str(lab_runtime_path("wifi_motion_lab", "wifi_motion_events.jsonl"))
+DEFAULT_PHY_DB_FILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
+DEFAULT_PHY_JSONL_FILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.jsonl"))
+DEFAULT_LTE_DIR = str(lab_runtime_path("lte_phy_tap", "phy_tap"))
+DEFAULT_LTE_STATE_FILE = str(lab_runtime_path("lte_phy_tap", "lte_phy_tap_state.json"))
+DEFAULT_RTL_DIR = str(lab_runtime_path("rtl_sdr"))
+DEFAULT_SENSOR_STATE_FILE = str(lab_runtime_path("sensor_probe", "sensor_state.json"))
+DEFAULT_SENSOR_JSONL_FILE = str(lab_runtime_path("sensor_probe", "sensor_fusion.jsonl"))
+
+# Band & channel-width physical sensitivity weights
+BAND_24GHZ = "2.4 GHz"
+BAND_5GHZ = "5 GHz"
+
+BAND_WEIGHT_5GHZ = 1.35
+BAND_WEIGHT_24GHZ = 1.00
+BAND_WEIGHT_UNKNOWN = 0.85
+
+WIDTH_WEIGHTS_MHZ: Dict[int, float] = {
+    20: 1.00,
+    40: 1.10,
+    80: 1.20,
+    160: 1.25,
+}
+
+# Occupancy zone classifications
+ZONE_STANDBY = "STANDBY"
+ZONE_EMPTY = "EMPTY"
+ZONE_LOCALIZED_SECTOR = "LOCALIZED_SECTOR"
+ZONE_MULTI_SECTOR_TRANSIT = "MULTI_SECTOR_TRANSIT"
+ZONE_WHOLE_ROOM_HIGH_ACTIVITY = "WHOLE_ROOM_HIGH_ACTIVITY"
+
+# Algorithm defaults
+DEFAULT_WINDOW_S = 30.0
+DEFAULT_CALIBRATION_WINDOW_S = 30.0
+DEFAULT_CALIBRATION_MIN_SAMPLES = 3
+DEFAULT_INTERVAL_S = 2.0
+DEFAULT_MAX_AGE_S = 60.0
+DEFAULT_MIN_VAR_FLOOR = 0.25
+DEFAULT_MIN_STD_FLOOR = 0.5
+DEFAULT_LINK_THRESHOLD = 1.5
+DEFAULT_CORR_THRESHOLD = 0.55
+DEFAULT_MIN_CORR_OVERLAP = 3
+DEFAULT_MAX_TILT_DELTA_DEG = 8.0
+DEFAULT_LTE_VAR_THRESHOLD = 1.5
+DEFAULT_RTL_VAR_THRESHOLD = 1.5
+DEFAULT_MAX_EVENTS_BYTES = DEFAULT_MAX_JSONL_BYTES
+DEFAULT_BACKUP_COUNT = DEFAULT_JSONL_BACKUPS
+
+_WIDTH_NUM_RE = re.compile(r"(\d+)")
+
+
+# ---------------------------------------------------------------------------
+# Pure helper utilities
+# ---------------------------------------------------------------------------
+
+
+def _coerce_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _coerce_int(value: Any) -> Optional[int]:
+    num = _coerce_float(value)
+    if num is None:
+        return None
+    return int(round(num))
+
+
+def classify_band(freq_mhz: Optional[int]) -> Optional[str]:
+    """Classify Wi-Fi center frequency into ``2.4 GHz`` or ``5 GHz`` (or None)."""
+    freq = _coerce_int(freq_mhz)
+    if freq is None:
+        return None
+    if 2400 <= freq <= 2500:
+        return BAND_24GHZ
+    if 4900 <= freq <= 5900:
+        return BAND_5GHZ
+    return None
+
+
+def parse_channel_width_mhz(width: Any) -> Optional[int]:
+    """Parse channel width label (e.g. ``'80 MHz'``, ``'80+80 MHz'``, ``40``) into MHz."""
+    if width is None or isinstance(width, bool):
+        return None
+    if isinstance(width, (int, float)):
+        val = int(round(float(width)))
+        return val if val in (20, 40, 80, 160) else None
+    text = str(width).strip().lower()
+    if not text:
+        return None
+    if "80+80" in text or "160" in text:
+        return 160
+    match = _WIDTH_NUM_RE.search(text)
+    if not match:
+        return None
+    val = int(match.group(1))
+    return val if val in (20, 40, 80, 160) else None
+
+
+def compute_link_weight(band: Optional[str], channel_width: Any = None) -> float:
+    """Compute physical band- and channel-width-weighted perturbation multiplier."""
+    if band == BAND_5GHZ:
+        band_w = BAND_WEIGHT_5GHZ
+    elif band == BAND_24GHZ:
+        band_w = BAND_WEIGHT_24GHZ
+    else:
+        band_w = BAND_WEIGHT_UNKNOWN
+
+    width_mhz = parse_channel_width_mhz(channel_width)
+    width_w = WIDTH_WEIGHTS_MHZ.get(width_mhz, 1.00) if width_mhz is not None else 1.00
+    return round(band_w * width_w, 4)
+
+
+def parse_ts_epoch(
+    record: Mapping[str, Any],
+    keys: Sequence[str] = ("ts_epoch", "rx_ts", "ts"),
+) -> Optional[float]:
+    """Extract a POSIX epoch timestamp from numeric or ISO-8601 fields."""
+    for key in keys:
+        if key not in record:
+            continue
+        raw = record.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)):
+            val = float(raw)
+            if math.isfinite(val):
+                return val
+            continue
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                continue
+            try:
+                return float(text)
+            except ValueError:
+                pass
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            try:
+                dt = datetime.datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=datetime.timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _read_jsonl_tail(path: str, limit: int = 200) -> List[Dict[str, Any]]:
+    """Read up to ``limit`` trailing valid JSON objects from a JSONL file."""
+    if limit <= 0 or not path or not os.path.isfile(path):
+        return []
+    buf: Deque[Dict[str, Any]] = collections.deque(maxlen=limit)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    buf.append(obj)
+    except OSError:
+        return []
+    return list(buf)
+
+
+def _sample_mean_var(values: Sequence[float]) -> Tuple[float, float]:
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0
+    mean = sum(values) / n
+    if n < 2:
+        return mean, 0.0
+    var = sum((x - mean) ** 2 for x in values) / (n - 1)
+    return mean, var
+
+
+def _extract_vectors_from_motion_record(rec: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Normalize per-BSSID vector rows from a wifi_motion_lab state or event record."""
+    raw_vecs = rec.get("bssid_vectors")
+    out: List[Dict[str, Any]] = []
+    if isinstance(raw_vecs, list) and raw_vecs:
+        for item in raw_vecs:
+            if not isinstance(item, Mapping):
+                continue
+            bssid = item.get("bssid")
+            rssi = _coerce_float(item.get("rssi_dbm"))
+            if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
+                continue
+            freq_mhz = _coerce_int(
+                item.get("freq_mhz")
+                if "freq_mhz" in item
+                else (item.get("frequency_mhz") if "frequency_mhz" in item else item.get("freq"))
+            )
+            out.append(
+                {
+                    "bssid": bssid.strip().lower(),
+                    "freq_mhz": freq_mhz if (freq_mhz is not None and freq_mhz > 0) else None,
+                    "rssi_dbm": rssi,
+                    "ewma_dbm": _coerce_float(item.get("ewma_dbm")),
+                    "short_var": _coerce_float(item.get("short_var")),
+                    "z_score": _coerce_float(item.get("z_score")),
+                }
+            )
+        return out
+
+    # Backward-compatible single-BSSID fallback for older wifi_motion_lab logs
+    bssid = rec.get("bssid")
+    rssi = _coerce_float(rec.get("rssi_dbm"))
+    if isinstance(bssid, str) and bssid.strip() and rssi is not None:
+        freq_mhz = _coerce_int(
+            rec.get("frequency_mhz")
+            if "frequency_mhz" in rec
+            else (rec.get("freq_mhz") if "freq_mhz" in rec else rec.get("freq"))
+        )
+        out.append(
+            {
+                "bssid": bssid.strip().lower(),
+                "freq_mhz": freq_mhz if (freq_mhz is not None and freq_mhz > 0) else None,
+                "rssi_dbm": rssi,
+                "ewma_dbm": _coerce_float(rec.get("ewma_dbm")),
+                "short_var": _coerce_float(rec.get("variance")),
+                "z_score": _coerce_float(rec.get("z_score")),
+            }
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Read-only Wi-Fi lab input readers
+# ---------------------------------------------------------------------------
+
+
+def read_wifi_motion_observations(
+    events_path: Optional[str] = DEFAULT_MOTION_EVENTS_FILE,
+    state_path: Optional[str] = DEFAULT_MOTION_STATE_FILE,
+    *,
+    window_s: float = DEFAULT_WINDOW_S,
+    now: Optional[float] = None,
+    max_records: int = 200,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Read recent multi-BSSID observations from wifi_motion_lab JSONL/JSON files.
+
+    Returns ``(observations, reason)`` where each observation has ``ts`` and
+    ``bssid_vectors``. Returns ``([], reason)`` when absent or stale (ZERO-MOCK).
+    """
+    has_events = bool(events_path and os.path.isfile(events_path))
+    has_state = bool(state_path and os.path.isfile(state_path))
+    if not has_events and not has_state:
+        return [], "WIFI_MOTION_INPUT_ABSENT"
+
+    raw_records: List[Dict[str, Any]] = []
+    if has_events and events_path:
+        raw_records.extend(_read_jsonl_tail(events_path, limit=max_records))
+    if has_state and state_path:
+        state_obj = load_json_opt(state_path)
+        if state_obj is not None:
+            raw_records.append(state_obj)
+
+    if not raw_records:
+        return [], "WIFI_MOTION_EMPTY"
+
+    parsed: List[Dict[str, Any]] = []
+    seen_ts: Set[Tuple[float, int]] = set()
+    for rec in raw_records:
+        ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
+        vecs = _extract_vectors_from_motion_record(rec)
+        if ts is None or not vecs:
+            continue
+        key = (round(ts, 3), len(vecs))
+        if key in seen_ts:
+            continue
+        seen_ts.add(key)
+        parsed.append(
+            {
+                "ts": ts,
+                "state": rec.get("state"),
+                "sensing_mode": rec.get("sensing_mode"),
+                "bssid_vectors": vecs,
+            }
+        )
+
+    if not parsed:
+        return [], "NO_LIVE_WIFI_VECTORS"
+
+    parsed.sort(key=lambda item: item["ts"])
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(window_s))
+    recent = [obs for obs in parsed if obs["ts"] >= cutoff]
+    if not recent:
+        return [], "WIFI_MOTION_STALE"
+    return recent, "OK"
+
+
+def read_wifi_phy_metadata(
+    db_path: Optional[str] = DEFAULT_PHY_DB_FILE,
+    jsonl_path: Optional[str] = DEFAULT_PHY_JSONL_FILE,
+) -> Tuple[Dict[str, Dict[str, Any]], str]:
+    """Read latest per-BSSID PHY metadata from wifi_phy_probe SQLite/JSONL (read-only).
+
+    Never creates a missing SQLite database. Returns ``(meta_by_bssid, status)``.
+    """
+    meta: Dict[str, Dict[str, Any]] = {}
+    sources_read = 0
+
+    if db_path and os.path.isfile(db_path):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            cur = conn.execute(
+                "SELECT ts, bssid, ssid, freq, rssi, noise, snr, width, "
+                "ftm_responder, ftm_initiator FROM bss_phy ORDER BY ts ASC"
+            )
+            sources_read += 1
+            for row in cur.fetchall():
+                ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
+                if not isinstance(bssid, str) or not bssid.strip():
+                    continue
+                key = bssid.strip().lower()
+                freq_int = _coerce_int(freq)
+                width_str = str(width).strip() if width is not None and str(width).strip() else None
+                meta[key] = {
+                    "bssid": key,
+                    "ssid": ssid,
+                    "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
+                    "band": classify_band(freq_int),
+                    "channel_width": width_str,
+                    "width_mhz": parse_channel_width_mhz(width_str),
+                    "rssi_dbm": _coerce_float(rssi),
+                    "noise_dbm": _coerce_float(noise),
+                    "snr_db": _coerce_float(snr),
+                    "ftm_responder": None if ftm_r is None else bool(ftm_r),
+                    "ftm_initiator": None if ftm_i is None else bool(ftm_i),
+                    "ts": _coerce_float(ts_val),
+                    "source": "wifi_phy_db",
+                }
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    if jsonl_path and os.path.isfile(jsonl_path):
+        cycles = _read_jsonl_tail(jsonl_path, limit=100)
+        if cycles:
+            sources_read += 1
+        for cycle in cycles:
+            ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
+            bss_list = cycle.get("bss")
+            if not isinstance(bss_list, list):
+                continue
+            for rec in bss_list:
+                if not isinstance(rec, Mapping):
+                    continue
+                bssid = rec.get("bssid")
+                if not isinstance(bssid, str) or not bssid.strip():
+                    continue
+                key = bssid.strip().lower()
+                prev = meta.get(key)
+                if prev is not None and prev.get("ts") is not None and ts_val is not None:
+                    if float(ts_val) < float(prev["ts"]):
+                        continue
+                freq_int = _coerce_int(rec.get("freq"))
+                raw_w = rec.get("width")
+                width_str = str(raw_w).strip() if raw_w is not None and str(raw_w).strip() else None
+                ftm_r = rec.get("ftm_responder")
+                ftm_i = rec.get("ftm_initiator")
+                meta[key] = {
+                    "bssid": key,
+                    "ssid": rec.get("ssid"),
+                    "freq_mhz": freq_int if (freq_int is not None and freq_int > 0) else None,
+                    "band": classify_band(freq_int),
+                    "channel_width": width_str,
+                    "width_mhz": parse_channel_width_mhz(width_str),
+                    "rssi_dbm": _coerce_float(rec.get("rssi")),
+                    "noise_dbm": _coerce_float(rec.get("noise")),
+                    "snr_db": _coerce_float(rec.get("snr")),
+                    "ftm_responder": None if ftm_r is None else bool(ftm_r),
+                    "ftm_initiator": None if ftm_i is None else bool(ftm_i),
+                    "ts": ts_val,
+                    "source": "wifi_phy_jsonl",
+                }
+
+    if not meta:
+        return {}, ("STANDBY_PHY_EMPTY" if sources_read > 0 else "STANDBY_PHY_ABSENT")
+    return meta, "LIVE"
+
+
+# ---------------------------------------------------------------------------
+# Optional read-only multi-radio & orientation adapters
+# ---------------------------------------------------------------------------
+
+
+def read_lte_phy_adapter(
+    lte_dir: Optional[str] = DEFAULT_LTE_DIR,
+    state_file: Optional[str] = DEFAULT_LTE_STATE_FILE,
+    *,
+    now: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    var_threshold: float = DEFAULT_LTE_VAR_THRESHOLD,
+) -> Dict[str, Any]:
+    """Read-only adapter for ``deck/lab/lte_phy_tap.py`` 0xB112 RSSI logs.
+
+    Cleanly reports ``STANDBY`` with zero confidence boost when absent or stale.
+    """
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(max_age_s))
+
+    state_obj = load_json_opt(state_file) if state_file else None
+    if state_obj is not None and str(state_obj.get("status", "")).upper() == "STANDBY":
+        if not lte_dir or not os.path.isdir(lte_dir):
+            return {
+                "adapter": "lte_phy_tap",
+                "status": "STANDBY",
+                "reason": "LTE_PHY_TAP_STANDBY",
+                "sample_count": 0,
+                "rssi_mean_dbm": None,
+                "rssi_var": None,
+                "perturbed": False,
+                "confidence_boost": 0.0,
+            }
+
+    if not lte_dir or not os.path.isdir(lte_dir):
+        return {
+            "adapter": "lte_phy_tap",
+            "status": "STANDBY",
+            "reason": "LTE_PHY_TAP_ABSENT",
+            "sample_count": 0,
+            "rssi_mean_dbm": None,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    try:
+        jsonl_files = sorted(
+            os.path.join(lte_dir, f)
+            for f in os.listdir(lte_dir)
+            if f.endswith(".jsonl")
+        )
+    except OSError:
+        jsonl_files = []
+
+    if not jsonl_files:
+        return {
+            "adapter": "lte_phy_tap",
+            "status": "STANDBY",
+            "reason": "LTE_PHY_TAP_NO_LOGS",
+            "sample_count": 0,
+            "rssi_mean_dbm": None,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    recent_rssis: List[float] = []
+    for path in jsonl_files[-2:]:
+        for rec in _read_jsonl_tail(path, limit=200):
+            if rec.get("type") != "phy_0xb112" and rec.get("log_code") != "0xB112":
+                continue
+            ts = parse_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
+            if ts is None or ts < cutoff:
+                continue
+            rssi = _coerce_float(rec.get("rssi_ant0_dbm"))
+            if rssi is not None and -140.0 <= rssi <= -20.0:
+                recent_rssis.append(rssi)
+
+    if len(recent_rssis) < 2:
+        return {
+            "adapter": "lte_phy_tap",
+            "status": "STANDBY",
+            "reason": "LTE_PHY_TAP_STALE_OR_INSUFFICIENT",
+            "sample_count": len(recent_rssis),
+            "rssi_mean_dbm": round(recent_rssis[0], 3) if recent_rssis else None,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    mean_rssi, var_rssi = _sample_mean_var(recent_rssis)
+    perturbed = var_rssi >= float(var_threshold)
+    boost = min(0.15, round(0.05 + 0.04 * (var_rssi / max(0.5, float(var_threshold))), 4)) if perturbed else 0.0
+    return {
+        "adapter": "lte_phy_tap",
+        "status": "LIVE",
+        "reason": "OK",
+        "sample_count": len(recent_rssis),
+        "rssi_mean_dbm": round(mean_rssi, 3),
+        "rssi_var": round(var_rssi, 4),
+        "perturbed": perturbed,
+        "confidence_boost": boost,
+    }
+
+
+def read_rtl_sdr_adapter(
+    rtl_dir: Optional[str] = DEFAULT_RTL_DIR,
+    *,
+    now: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    var_threshold: float = DEFAULT_RTL_VAR_THRESHOLD,
+) -> Dict[str, Any]:
+    """Read-only adapter for ``deck/lab/rtl_sdr`` capture JSONL logs.
+
+    Cleanly reports ``STANDBY`` with zero confidence boost when absent, in
+    standby, or stale.
+    """
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(max_age_s))
+
+    if not rtl_dir or not os.path.isdir(rtl_dir):
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "RTL_SDR_ABSENT",
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    status_obj = load_json_opt(os.path.join(rtl_dir, "status.json"))
+    if status_obj is not None and str(status_obj.get("state", "")).upper() == "STANDBY":
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": str(status_obj.get("reason") or "RTL_SDR_STANDBY"),
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    try:
+        capture_files = sorted(
+            os.path.join(rtl_dir, f)
+            for f in os.listdir(rtl_dir)
+            if f.startswith("capture_") and f.endswith(".jsonl")
+        )
+    except OSError:
+        capture_files = []
+
+    if not capture_files:
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "RTL_SDR_NO_CAPTURES",
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    recent_rssis: List[float] = []
+    frame_count = 0
+    for path in capture_files[-2:]:
+        for rec in _read_jsonl_tail(path, limit=200):
+            ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
+            if ts is None or ts < cutoff:
+                continue
+            frame_count += 1
+            rssi = _coerce_float(rec.get("rssi"))
+            if rssi is not None:
+                recent_rssis.append(rssi)
+
+    if frame_count == 0:
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "RTL_SDR_STALE",
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+        }
+
+    if len(recent_rssis) >= 2:
+        _, var_rssi = _sample_mean_var(recent_rssis)
+        perturbed = var_rssi >= float(var_threshold)
+        boost = min(0.12, round(0.04 + 0.03 * (var_rssi / max(0.5, float(var_threshold))), 4)) if perturbed else 0.0
+        return {
+            "adapter": "rtl_sdr",
+            "status": "LIVE",
+            "reason": "OK",
+            "sample_count": frame_count,
+            "rssi_var": round(var_rssi, 4),
+            "perturbed": perturbed,
+            "confidence_boost": boost,
+        }
+
+    return {
+        "adapter": "rtl_sdr",
+        "status": "LIVE",
+        "reason": "OK_NO_RSSI_METRIC",
+        "sample_count": frame_count,
+        "rssi_var": None,
+        "perturbed": False,
+        "confidence_boost": 0.0,
+    }
+
+
+def _angular_diff_deg(a: float, b: float) -> float:
+    diff = (a - b + 180.0) % 360.0 - 180.0
+    return abs(diff)
+
+
+def read_sensor_orientation_adapter(
+    state_file: Optional[str] = DEFAULT_SENSOR_STATE_FILE,
+    jsonl_file: Optional[str] = DEFAULT_SENSOR_JSONL_FILE,
+    *,
+    baseline_orientation: Optional[Mapping[str, Any]] = None,
+    now: Optional[float] = None,
+    max_age_s: float = DEFAULT_MAX_AGE_S,
+    max_tilt_delta_deg: float = DEFAULT_MAX_TILT_DELTA_DEG,
+) -> Dict[str, Any]:
+    """Read-only adapter for ``deck/lab/sensor_probe`` stationary orientation.
+
+    Confirms whether the tablet remained stationary relative to the baseline
+    orientation (boosting confidence when still, dampening when moved/tilted).
+    Cleanly reports ``STANDBY`` when absent, stale, or sensors lack live data.
+    """
+    ref_now = time.time() if now is None else float(now)
+    cutoff = ref_now - max(1.0, float(max_age_s))
+
+    pitch: Optional[float] = None
+    roll: Optional[float] = None
+    heading: Optional[float] = None
+    gravity: Optional[float] = None
+    sample_ts: Optional[float] = None
+
+    state_obj = load_json_opt(state_file) if state_file else None
+    if state_obj is not None:
+        ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
+        orient = state_obj.get("orientation")
+        if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
+            pitch = _coerce_float(orient.get("pitch_deg"))
+            roll = _coerce_float(orient.get("roll_deg"))
+            heading = _coerce_float(orient.get("heading_deg"))
+            gravity = _coerce_float(orient.get("gravity_mps2"))
+            sample_ts = ts_val
+
+    recent_pitches: List[float] = []
+    recent_rolls: List[float] = []
+    if jsonl_file and os.path.isfile(jsonl_file):
+        for rec in _read_jsonl_tail(jsonl_file, limit=50):
+            ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
+            if ts_val is None or ts_val < cutoff:
+                continue
+            p_val = _coerce_float(rec.get("pitch_deg"))
+            r_val = _coerce_float(rec.get("roll_deg"))
+            h_val = _coerce_float(rec.get("heading_deg"))
+            g_val = _coerce_float(rec.get("gravity_mps2"))
+            if p_val is not None:
+                recent_pitches.append(p_val)
+            if r_val is not None:
+                recent_rolls.append(r_val)
+            if sample_ts is None or ts_val >= sample_ts:
+                if p_val is not None:
+                    pitch = p_val
+                if r_val is not None:
+                    roll = r_val
+                if h_val is not None:
+                    heading = h_val
+                if g_val is not None:
+                    gravity = g_val
+                sample_ts = ts_val
+
+    if pitch is None or roll is None:
+        reason = "SENSOR_PROBE_ABSENT"
+        if (state_file and os.path.isfile(state_file)) or (jsonl_file and os.path.isfile(jsonl_file)):
+            reason = "SENSOR_PROBE_STANDBY_OR_STALE"
+        return {
+            "adapter": "sensor_probe",
+            "status": "STANDBY",
+            "reason": reason,
+            "stationary": None,
+            "tilt_delta_deg": None,
+            "orientation": None,
+            "confidence_boost": 0.0,
+        }
+
+    tilt_delta: float = 0.0
+    if isinstance(baseline_orientation, Mapping):
+        base_p = _coerce_float(baseline_orientation.get("pitch_deg"))
+        base_r = _coerce_float(baseline_orientation.get("roll_deg"))
+        deltas: List[float] = []
+        if base_p is not None:
+            deltas.append(abs(pitch - base_p))
+        if base_r is not None:
+            deltas.append(abs(roll - base_r))
+        base_h = _coerce_float(baseline_orientation.get("heading_deg"))
+        if base_h is not None and heading is not None:
+            deltas.append(_angular_diff_deg(heading, base_h))
+        if deltas:
+            tilt_delta = max(deltas)
+    elif len(recent_pitches) >= 2 and len(recent_rolls) >= 2:
+        tilt_delta = max(
+            max(recent_pitches) - min(recent_pitches),
+            max(recent_rolls) - min(recent_rolls),
+        )
+
+    stationary = tilt_delta <= float(max_tilt_delta_deg)
+    # Stationary confirmation boosts confidence slightly; device tilt dampens it
+    boost = 0.08 if stationary else -0.25
+    return {
+        "adapter": "sensor_probe",
+        "status": "LIVE",
+        "reason": "STATIONARY_CONFIRMED" if stationary else "DEVICE_ORIENTATION_SHIFTED",
+        "stationary": stationary,
+        "tilt_delta_deg": round(tilt_delta, 3),
+        "orientation": {
+            "pitch_deg": round(pitch, 3),
+            "roll_deg": round(roll, 3),
+            "heading_deg": round(heading, 3) if heading is not None else None,
+            "gravity_mps2": round(gravity, 4) if gravity is not None else None,
+        },
+        "confidence_boost": boost,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stationary empty-room baseline calibration
+# ---------------------------------------------------------------------------
+
+
+def calibrate_room_baseline(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    phy_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    sensor_adapter: Optional[Mapping[str, Any]] = None,
+    min_samples: int = DEFAULT_CALIBRATION_MIN_SAMPLES,
+    window_s: float = DEFAULT_CALIBRATION_WINDOW_S,
+    bssid_sector_map: Optional[Mapping[str, str]] = None,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build a stationary empty-room baseline from observed multi-BSSID vectors.
+
+    Records per-BSSID ``mean_rssi_dbm``, ``baseline_var``, ``band`` (``2.4 GHz``
+    or ``5 GHz``), and ``channel_width``. Returns ``status="STANDBY"`` with zero
+    fabricated links when insufficient observations exist.
+    """
+    ts_now = time.time() if now is None else float(now)
+    phy = phy_metadata or {}
+    sector_map = {k.strip().lower(): str(v) for k, v in (bssid_sector_map or {}).items()}
+
+    samples_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
+    freq_by_bssid: Dict[str, int] = {}
+
+    for obs in observations:
+        vecs = obs.get("bssid_vectors")
+        if not isinstance(vecs, list):
+            continue
+        for item in vecs:
+            if not isinstance(item, Mapping):
+                continue
+            bssid = item.get("bssid")
+            rssi = _coerce_float(item.get("rssi_dbm"))
+            if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
+                continue
+            key = bssid.strip().lower()
+            samples_by_bssid[key].append(rssi)
+            freq_val = _coerce_int(item.get("freq_mhz"))
+            if freq_val is not None and freq_val > 0:
+                freq_by_bssid[key] = freq_val
+
+    min_n = max(2, int(min_samples))
+    links: Dict[str, Dict[str, Any]] = {}
+    for bssid in sorted(samples_by_bssid.keys()):
+        vals = samples_by_bssid[bssid]
+        if len(vals) < min_n:
+            continue
+        mean_rssi, var_rssi = _sample_mean_var(vals)
+        phy_rec = phy.get(bssid, {})
+        freq_mhz = freq_by_bssid.get(bssid) or _coerce_int(phy_rec.get("freq_mhz"))
+        band = classify_band(freq_mhz) or (
+            phy_rec.get("band") if phy_rec.get("band") in (BAND_24GHZ, BAND_5GHZ) else None
+        )
+        ch_width = phy_rec.get("channel_width")
+        width_mhz = parse_channel_width_mhz(ch_width)
+        links[bssid] = {
+            "bssid": bssid,
+            "mean_rssi_dbm": round(mean_rssi, 3),
+            "baseline_var": round(var_rssi, 4),
+            "baseline_std_dbm": round(math.sqrt(var_rssi), 4),
+            "freq_mhz": freq_mhz,
+            "band": band,
+            "channel_width": ch_width,
+            "width_mhz": width_mhz,
+            "weight": compute_link_weight(band, ch_width),
+            "ftm_responder": phy_rec.get("ftm_responder"),
+            "sample_count": len(vals),
+            "sector": sector_map.get(bssid),
+        }
+
+    # Assign deterministic angular slots on unit circle for coarse 2D projection
+    sorted_bssids = sorted(links.keys())
+    total_links = len(sorted_bssids)
+    for idx, bssid in enumerate(sorted_bssids):
+        angle_deg = round((360.0 * idx) / max(1, total_links), 2)
+        links[bssid]["slot_angle_deg"] = angle_deg
+        if not links[bssid]["sector"]:
+            links[bssid]["sector"] = f"SECTOR_{chr(65 + (idx % 26))}"
+
+    orientation = None
+    if isinstance(sensor_adapter, Mapping) and sensor_adapter.get("status") == "LIVE":
+        orient = sensor_adapter.get("orientation")
+        if isinstance(orient, Mapping):
+            orientation = dict(orient)
+
+    if not links:
+        return {
+            "schema_version": 1,
+            "status": "STANDBY",
+            "reason": "INSUFFICIENT_CALIBRATION_SAMPLES",
+            "calibrated_at": utc_iso(ts_now),
+            "calibrated_at_epoch": round(ts_now, 3),
+            "window_s": float(window_s),
+            "min_samples": min_n,
+            "bssid_count": 0,
+            "links": {},
+            "reference_orientation": orientation,
+        }
+
+    return {
+        "schema_version": 1,
+        "status": "CALIBRATED",
+        "reason": "OK",
+        "calibrated_at": utc_iso(ts_now),
+        "calibrated_at_epoch": round(ts_now, 3),
+        "window_s": float(window_s),
+        "min_samples": min_n,
+        "bssid_count": len(links),
+        "links": links,
+        "reference_orientation": orientation,
+    }
+
+
+def save_room_baseline(
+    baseline: Mapping[str, Any],
+    path: str = DEFAULT_BASELINE_FILE,
+) -> None:
+    """Atomically persist the calibrated room baseline under /data/local/lab/rf_room_map/."""
+    write_json_atomic(path, dict(baseline))
+
+
+def load_room_baseline(path: str = DEFAULT_BASELINE_FILE) -> Optional[Dict[str, Any]]:
+    """Load an existing calibrated room baseline if present and valid."""
+    obj = load_json_opt(path)
+    if obj is None:
+        return None
+    if obj.get("status") != "CALIBRATED" or not isinstance(obj.get("links"), dict):
+        return None
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# Multi-link perturbation vector, correlation matrix & zone clustering
+# ---------------------------------------------------------------------------
+
+
+def compute_perturbation_vectors(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    baseline: Optional[Mapping[str, Any]] = None,
+    phy_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    min_var_floor: float = DEFAULT_MIN_VAR_FLOOR,
+    min_std_floor: float = DEFAULT_MIN_STD_FLOOR,
+    link_threshold: float = DEFAULT_LINK_THRESHOLD,
+) -> List[Dict[str, Any]]:
+    """Compute normalized band- and width-weighted perturbation vectors per BSSID."""
+    if not observations:
+        return []
+
+    base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
+    phy = phy_metadata or {}
+
+    series_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
+    latest_by_bssid: Dict[str, Dict[str, Any]] = {}
+
+    for obs in observations:
+        vecs = obs.get("bssid_vectors")
+        if not isinstance(vecs, list):
+            continue
+        for item in vecs:
+            if not isinstance(item, Mapping):
+                continue
+            bssid = item.get("bssid")
+            rssi = _coerce_float(item.get("rssi_dbm"))
+            if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
+                continue
+            key = bssid.strip().lower()
+            series_by_bssid[key].append(rssi)
+            latest_by_bssid[key] = dict(item)
+
+    if not latest_by_bssid:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for bssid in sorted(latest_by_bssid.keys()):
+        latest = latest_by_bssid[bssid]
+        vals = series_by_bssid[bssid]
+        rssi = float(latest["rssi_dbm"])
+        _, win_var = _sample_mean_var(vals)
+        short_var = _coerce_float(latest.get("short_var"))
+        effective_var = short_var if short_var is not None else win_var
+
+        base_rec = base_links.get(bssid) if isinstance(base_links, Mapping) else None
+        phy_rec = phy.get(bssid, {})
+
+        freq_mhz = (
+            _coerce_int(latest.get("freq_mhz"))
+            or (_coerce_int(base_rec.get("freq_mhz")) if isinstance(base_rec, Mapping) else None)
+            or _coerce_int(phy_rec.get("freq_mhz"))
+        )
+        band = (
+            classify_band(freq_mhz)
+            or (base_rec.get("band") if isinstance(base_rec, Mapping) else None)
+            or phy_rec.get("band")
+        )
+        ch_width = (
+            (base_rec.get("channel_width") if isinstance(base_rec, Mapping) else None)
+            or phy_rec.get("channel_width")
+        )
+        weight = compute_link_weight(band, ch_width)
+
+        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
+            base_mean = float(base_rec["mean_rssi_dbm"])
+            base_var = max(float(base_rec.get("baseline_var", 0.0)), float(min_var_floor))
+            base_std = max(math.sqrt(base_var), float(min_std_floor))
+            delta_rssi = rssi - base_mean
+            var_ratio = effective_var / base_var
+            z_from_base = abs(delta_rssi) / base_std
+            obs_z = abs(_coerce_float(latest.get("z_score")) or 0.0)
+            norm_z = max(z_from_base, obs_z)
+            calibrated = True
+        else:
+            ewma = _coerce_float(latest.get("ewma_dbm"))
+            delta_rssi = (rssi - ewma) if ewma is not None else 0.0
+            var_ratio = effective_var / max(float(min_var_floor), 0.25)
+            obs_z = abs(_coerce_float(latest.get("z_score")) or 0.0)
+            norm_z = max(abs(delta_rssi) / max(float(min_std_floor), 0.5), obs_z)
+            calibrated = False
+
+        # Normalized perturbation magnitude: combines variance ratio and deviation z-score
+        norm_perturbation = math.sqrt(max(0.0, var_ratio)) + 0.5 * norm_z
+        weighted_score = norm_perturbation * weight
+        active = weighted_score >= float(link_threshold)
+
+        results.append(
+            {
+                "bssid": bssid,
+                "freq_mhz": freq_mhz,
+                "band": band,
+                "channel_width": ch_width,
+                "rssi_dbm": round(rssi, 3),
+                "delta_rssi_dbm": round(delta_rssi, 3),
+                "short_var": round(effective_var, 4),
+                "z_score": round(norm_z, 4),
+                "norm_perturbation": round(norm_perturbation, 4),
+                "weight": weight,
+                "weighted_score": round(weighted_score, 4),
+                "active": active,
+                "calibrated": calibrated,
+                "sample_count": len(vals),
+            }
+        )
+
+    return results
+
+
+def compute_link_correlation_matrix(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    baseline: Optional[Mapping[str, Any]] = None,
+    bssids: Optional[Sequence[str]] = None,
+    min_overlap: int = DEFAULT_MIN_CORR_OVERLAP,
+) -> Dict[str, Any]:
+    """Compute pairwise Pearson correlation matrix across tracked BSSID RSSI deviations."""
+    base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
+
+    # Build per-observation maps: bssid -> delta_rssi
+    obs_maps: List[Dict[str, float]] = []
+    discovered: Set[str] = set()
+    for obs in observations:
+        vecs = obs.get("bssid_vectors")
+        if not isinstance(vecs, list):
+            continue
+        frame: Dict[str, float] = {}
+        for item in vecs:
+            if not isinstance(item, Mapping):
+                continue
+            bssid = item.get("bssid")
+            rssi = _coerce_float(item.get("rssi_dbm"))
+            if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
+                continue
+            key = bssid.strip().lower()
+            discovered.add(key)
+            base_rec = base_links.get(key) if isinstance(base_links, Mapping) else None
+            if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
+                delta = rssi - float(base_rec["mean_rssi_dbm"])
+            else:
+                delta = rssi
+            frame[key] = delta
+        if frame:
+            obs_maps.append(frame)
+
+    ordered = sorted(set(b.strip().lower() for b in bssids)) if bssids is not None else sorted(discovered)
+    n = len(ordered)
+    matrix: List[List[float]] = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    pairs: List[Dict[str, Any]] = []
+
+    req_overlap = max(2, int(min_overlap))
+    for i in range(n):
+        for j in range(i + 1, n):
+            bi, bj = ordered[i], ordered[j]
+            xs: List[float] = []
+            ys: List[float] = []
+            for frame in obs_maps:
+                if bi in frame and bj in frame:
+                    xs.append(frame[bi])
+                    ys.append(frame[bj])
+            corr = 0.0
+            if len(xs) >= req_overlap:
+                mx = sum(xs) / len(xs)
+                my = sum(ys) / len(ys)
+                num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+                dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+                dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+                if dx > 1e-9 and dy > 1e-9:
+                    corr = max(-1.0, min(1.0, num / (dx * dy)))
+            corr_r = round(corr, 4)
+            matrix[i][j] = corr_r
+            matrix[j][i] = corr_r
+            pairs.append(
+                {
+                    "bssid_a": bi,
+                    "bssid_b": bj,
+                    "corr": corr_r,
+                    "overlap": len(xs),
+                }
+            )
+
+    return {
+        "bssids": ordered,
+        "matrix": matrix,
+        "pairs": pairs,
+    }
+
+
+def cluster_perturbed_links(
+    perturbation_vectors: Sequence[Mapping[str, Any]],
+    corr_matrix: Mapping[str, Any],
+    *,
+    baseline: Optional[Mapping[str, Any]] = None,
+    corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+    heading_deg: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Cluster simultaneously perturbed & correlated AP subsets into sectors and zones."""
+    if not perturbation_vectors:
+        return {
+            "occupancy_zone": ZONE_STANDBY,
+            "clusters": [],
+            "active_sectors": [],
+            "position_2d": None,
+            "position_3d": None,
+            "wifi_confidence": 0.0,
+        }
+
+    base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
+    all_bssids = [str(v["bssid"]) for v in perturbation_vectors]
+    by_bssid = {str(v["bssid"]): v for v in perturbation_vectors}
+    active_bssids = [b for b in all_bssids if bool(by_bssid[b].get("active"))]
+
+    # Assign deterministic angular slots & sector labels
+    slot_angles: Dict[str, float] = {}
+    sector_labels: Dict[str, str] = {}
+    total_n = len(all_bssids)
+    for idx, bssid in enumerate(all_bssids):
+        base_rec = base_links.get(bssid) if isinstance(base_links, Mapping) else None
+        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("slot_angle_deg")) is not None:
+            angle = float(base_rec["slot_angle_deg"])
+        else:
+            angle = round((360.0 * idx) / max(1, total_n), 2)
+        if heading_deg is not None:
+            angle = (angle + float(heading_deg)) % 360.0
+        slot_angles[bssid] = angle
+
+        if isinstance(base_rec, Mapping) and base_rec.get("sector"):
+            sector_labels[bssid] = str(base_rec["sector"])
+        else:
+            sector_labels[bssid] = f"SECTOR_{chr(65 + (idx % 26))}"
+
+    if not active_bssids:
+        return {
+            "occupancy_zone": ZONE_EMPTY,
+            "clusters": [],
+            "active_sectors": [],
+            "position_2d": None,
+            "position_3d": None,
+            "wifi_confidence": 0.0,
+        }
+
+    # Build adjacency graph among active BSSIDs where pairwise correlation >= corr_threshold
+    pair_corr: Dict[Tuple[str, str], float] = {}
+    for p in corr_matrix.get("pairs", []):
+        if isinstance(p, Mapping):
+            a = str(p.get("bssid_a", ""))
+            b = str(p.get("bssid_b", ""))
+            c = _coerce_float(p.get("corr")) or 0.0
+            pair_corr[(a, b)] = c
+            pair_corr[(b, a)] = c
+
+    visited: Set[str] = set()
+    clusters: List[Dict[str, Any]] = []
+    for start in active_bssids:
+        if start in visited:
+            continue
+        comp: List[str] = []
+        queue: Deque[str] = collections.deque([start])
+        visited.add(start)
+        while queue:
+            cur = queue.popleft()
+            comp.append(cur)
+            for nxt in active_bssids:
+                if nxt in visited:
+                    continue
+                if pair_corr.get((cur, nxt), 0.0) >= float(corr_threshold):
+                    visited.add(nxt)
+                    queue.append(nxt)
+        comp.sort()
+        scores = [float(by_bssid[b]["weighted_score"]) for b in comp]
+        mean_score = sum(scores) / len(scores)
+        comp_sectors = sorted({sector_labels[b] for b in comp})
+        # Circular mean azimuth for the cluster
+        sin_sum = sum(math.sin(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"]) for b in comp)
+        cos_sum = sum(math.cos(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"]) for b in comp)
+        azimuth = round((math.degrees(math.atan2(sin_sum, cos_sum)) + 360.0) % 360.0, 1)
+        clusters.append(
+            {
+                "cluster_id": f"C{len(clusters) + 1}",
+                "bssids": comp,
+                "sectors": comp_sectors,
+                "mean_weighted_score": round(mean_score, 4),
+                "max_weighted_score": round(max(scores), 4),
+                "azimuth_deg": azimuth,
+            }
+        )
+
+    # Sort strongest cluster first
+    clusters.sort(key=lambda c: c["max_weighted_score"], reverse=True)
+    active_sectors = sorted({s for c in clusters for s in c["sectors"]})
+
+    # Coarse 2D centroid in [-1.0, 1.0] weighted by active link perturbation
+    total_w = sum(float(by_bssid[b]["weighted_score"]) for b in active_bssids)
+    x_2d = sum(
+        math.cos(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"])
+        for b in active_bssids
+    ) / max(1e-9, total_w)
+    y_2d = sum(
+        math.sin(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"])
+        for b in active_bssids
+    ) / max(1e-9, total_w)
+    pos_2d = {"x": round(x_2d, 4), "y": round(y_2d, 4)}
+
+    # Coarse 3D elevation layer cue from dual-band attenuation ratio (only if both bands active)
+    scores_5g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_5GHZ]
+    scores_24g = [float(by_bssid[b]["weighted_score"]) for b in active_bssids if by_bssid[b].get("band") == BAND_24GHZ]
+    z_layer: Optional[str] = None
+    if scores_5g and scores_24g:
+        ratio = (sum(scores_5g) / len(scores_5g)) / max(1e-6, (sum(scores_24g) / len(scores_24g)))
+        if ratio >= 1.5:
+            z_layer = "MID_TORSO_LINE_OF_SIGHT"
+        elif ratio >= 0.9:
+            z_layer = "MID_DIFFUSE"
+        else:
+            z_layer = "LOW_OR_OBSTRUCTED"
+    pos_3d = {"x": pos_2d["x"], "y": pos_2d["y"], "z_layer": z_layer}
+
+    # Map cluster topology to coarse occupancy zone
+    active_ratio = len(active_bssids) / max(1, total_n)
+    if total_n >= 3 and active_ratio >= 0.75:
+        zone = ZONE_WHOLE_ROOM_HIGH_ACTIVITY
+    elif len(clusters) >= 2:
+        zone = ZONE_MULTI_SECTOR_TRANSIT
+    else:
+        zone = ZONE_LOCALIZED_SECTOR
+
+    # Bounded Wi-Fi confidence in [0.0, 0.85] (leaving headroom for multi-radio fusion)
+    max_score = max(float(by_bssid[b]["weighted_score"]) for b in active_bssids)
+    coherence_bonus = 0.1 if any(len(c["bssids"]) >= 2 for c in clusters) else 0.0
+    wifi_conf = min(0.85, round(0.30 + 0.12 * min(4.0, max_score) + coherence_bonus, 4))
+
+    return {
+        "occupancy_zone": zone,
+        "clusters": clusters,
+        "active_sectors": active_sectors,
+        "position_2d": pos_2d,
+        "position_3d": pos_3d,
+        "wifi_confidence": wifi_conf,
+    }
+
+
+def infer_room_occupancy(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    baseline: Optional[Mapping[str, Any]] = None,
+    phy_metadata: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    lte_adapter: Optional[Mapping[str, Any]] = None,
+    rtl_adapter: Optional[Mapping[str, Any]] = None,
+    sensor_adapter: Optional[Mapping[str, Any]] = None,
+    min_var_floor: float = DEFAULT_MIN_VAR_FLOOR,
+    min_std_floor: float = DEFAULT_MIN_STD_FLOOR,
+    link_threshold: float = DEFAULT_LINK_THRESHOLD,
+    corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+    min_corr_overlap: int = DEFAULT_MIN_CORR_OVERLAP,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
+    ts_now = time.time() if now is None else float(now)
+
+    adapters: Dict[str, Dict[str, Any]] = {
+        "lte_phy_tap": dict(lte_adapter)
+        if isinstance(lte_adapter, Mapping)
+        else {
+            "adapter": "lte_phy_tap",
+            "status": "STANDBY",
+            "reason": "NOT_CONFIGURED",
+            "confidence_boost": 0.0,
+        },
+        "rtl_sdr": dict(rtl_adapter)
+        if isinstance(rtl_adapter, Mapping)
+        else {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "NOT_CONFIGURED",
+            "confidence_boost": 0.0,
+        },
+        "sensor_probe": dict(sensor_adapter)
+        if isinstance(sensor_adapter, Mapping)
+        else {
+            "adapter": "sensor_probe",
+            "status": "STANDBY",
+            "reason": "NOT_CONFIGURED",
+            "stationary": None,
+            "confidence_boost": 0.0,
+        },
+    }
+
+    if not observations:
+        return {
+            "ts": utc_iso(ts_now),
+            "ts_epoch": round(ts_now, 3),
+            "status": "STANDBY",
+            "reason": "NO_WIFI_OBSERVATIONS",
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "wifi_confidence": None,
+            "active_sectors": [],
+            "clusters": [],
+            "position_2d": None,
+            "position_3d": None,
+            "bssid_count": 0,
+            "perturbation_vectors": [],
+            "correlation_matrix": {"bssids": [], "matrix": [], "pairs": []},
+            "adapters": adapters,
+        }
+
+    pert_vecs = compute_perturbation_vectors(
+        observations,
+        baseline=baseline,
+        phy_metadata=phy_metadata,
+        min_var_floor=min_var_floor,
+        min_std_floor=min_std_floor,
+        link_threshold=link_threshold,
+    )
+    if not pert_vecs:
+        return {
+            "ts": utc_iso(ts_now),
+            "ts_epoch": round(ts_now, 3),
+            "status": "STANDBY",
+            "reason": "NO_VALID_BSSID_VECTORS",
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "wifi_confidence": None,
+            "active_sectors": [],
+            "clusters": [],
+            "position_2d": None,
+            "position_3d": None,
+            "bssid_count": 0,
+            "perturbation_vectors": [],
+            "correlation_matrix": {"bssids": [], "matrix": [], "pairs": []},
+            "adapters": adapters,
+        }
+
+    tracked_bssids = [v["bssid"] for v in pert_vecs]
+    corr_matrix = compute_link_correlation_matrix(
+        observations,
+        baseline=baseline,
+        bssids=tracked_bssids,
+        min_overlap=min_corr_overlap,
+    )
+
+    heading_deg: Optional[float] = None
+    if adapters["sensor_probe"].get("status") == "LIVE":
+        orient = adapters["sensor_probe"].get("orientation")
+        if isinstance(orient, Mapping):
+            heading_deg = _coerce_float(orient.get("heading_deg"))
+
+    clustered = cluster_perturbed_links(
+        pert_vecs,
+        corr_matrix,
+        baseline=baseline,
+        corr_threshold=corr_threshold,
+        heading_deg=heading_deg,
+    )
+
+    wifi_conf = float(clustered["wifi_confidence"])
+    zone = str(clustered["occupancy_zone"])
+
+    # Fuse multi-radio evidence only when Wi-Fi sees occupancy or stationary guard dampens
+    fused_conf = wifi_conf
+    if zone not in (ZONE_EMPTY, ZONE_STANDBY):
+        for name in ("lte_phy_tap", "rtl_sdr", "sensor_probe"):
+            ad = adapters[name]
+            if ad.get("status") == "LIVE":
+                fused_conf += float(ad.get("confidence_boost") or 0.0)
+    fused_conf = round(max(0.0, min(1.0, fused_conf)), 4)
+
+    reason = "OK"
+    if adapters["sensor_probe"].get("status") == "LIVE" and adapters["sensor_probe"].get("stationary") is False:
+        reason = "DEVICE_ORIENTATION_SHIFTED"
+
+    return {
+        "ts": utc_iso(ts_now),
+        "ts_epoch": round(ts_now, 3),
+        "status": "LIVE",
+        "reason": reason,
+        "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+        "occupancy_zone": zone,
+        "confidence": fused_conf,
+        "wifi_confidence": round(wifi_conf, 4),
+        "active_sectors": clustered["active_sectors"],
+        "clusters": clustered["clusters"],
+        "position_2d": clustered["position_2d"],
+        "position_3d": clustered["position_3d"],
+        "bssid_count": len(pert_vecs),
+        "perturbation_vectors": pert_vecs,
+        "correlation_matrix": corr_matrix,
+        "adapters": adapters,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Daemon & read-only summary helpers
+# ---------------------------------------------------------------------------
+
+
+class RfRoomMapDaemon:
+    """Isolated lab daemon for stationary multi-BSSID room-zone occupancy."""
+
+    def __init__(
+        self,
+        *,
+        motion_events_path: str = DEFAULT_MOTION_EVENTS_FILE,
+        motion_state_path: str = DEFAULT_MOTION_STATE_FILE,
+        phy_db_path: str = DEFAULT_PHY_DB_FILE,
+        phy_jsonl_path: str = DEFAULT_PHY_JSONL_FILE,
+        lte_dir: str = DEFAULT_LTE_DIR,
+        lte_state_path: str = DEFAULT_LTE_STATE_FILE,
+        rtl_dir: str = DEFAULT_RTL_DIR,
+        sensor_state_path: str = DEFAULT_SENSOR_STATE_FILE,
+        sensor_jsonl_path: str = DEFAULT_SENSOR_JSONL_FILE,
+        baseline_path: str = DEFAULT_BASELINE_FILE,
+        state_path: str = DEFAULT_STATE_FILE,
+        events_writer: Optional[RotatingJsonlWriter] = None,
+        window_s: float = DEFAULT_WINDOW_S,
+        max_age_s: float = DEFAULT_MAX_AGE_S,
+        link_threshold: float = DEFAULT_LINK_THRESHOLD,
+        corr_threshold: float = DEFAULT_CORR_THRESHOLD,
+        wall_time_fn: Callable[[], float] = time.time,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.motion_events_path = motion_events_path
+        self.motion_state_path = motion_state_path
+        self.phy_db_path = phy_db_path
+        self.phy_jsonl_path = phy_jsonl_path
+        self.lte_dir = lte_dir
+        self.lte_state_path = lte_state_path
+        self.rtl_dir = rtl_dir
+        self.sensor_state_path = sensor_state_path
+        self.sensor_jsonl_path = sensor_jsonl_path
+        self.baseline_path = baseline_path
+        self.state_path = state_path
+        self.events_writer = events_writer or RotatingJsonlWriter(
+            DEFAULT_EVENTS_FILE,
+            max_total_bytes=DEFAULT_MAX_EVENTS_BYTES,
+            backup_count=DEFAULT_BACKUP_COUNT,
+        )
+        self.window_s = float(window_s)
+        self.max_age_s = float(max_age_s)
+        self.link_threshold = float(link_threshold)
+        self.corr_threshold = float(corr_threshold)
+        self._wall_time = wall_time_fn
+        self._sleep = sleep_fn
+        self._stop = False
+
+    def request_stop(self) -> None:
+        self._stop = True
+
+    def run_calibration(
+        self,
+        *,
+        calibration_window_s: float = DEFAULT_CALIBRATION_WINDOW_S,
+        min_samples: int = DEFAULT_CALIBRATION_MIN_SAMPLES,
+        bssid_sector_map: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute stationary empty-room calibration and persist room_baseline.json."""
+        now = self._wall_time()
+        observations, _reason = read_wifi_motion_observations(
+            events_path=self.motion_events_path,
+            state_path=self.motion_state_path,
+            window_s=calibration_window_s,
+            now=now,
+        )
+        phy_meta, _phy_status = read_wifi_phy_metadata(
+            db_path=self.phy_db_path,
+            jsonl_path=self.phy_jsonl_path,
+        )
+        sensor_ad = read_sensor_orientation_adapter(
+            state_file=self.sensor_state_path,
+            jsonl_file=self.sensor_jsonl_path,
+            now=now,
+            max_age_s=self.max_age_s,
+        )
+        baseline = calibrate_room_baseline(
+            observations,
+            phy_metadata=phy_meta,
+            sensor_adapter=sensor_ad,
+            min_samples=min_samples,
+            window_s=calibration_window_s,
+            bssid_sector_map=bssid_sector_map,
+            now=now,
+        )
+        save_room_baseline(baseline, self.baseline_path)
+        return baseline
+
+    def step(self) -> Dict[str, Any]:
+        """Run one occupancy inference cycle, persist atomic state, and append JSONL event."""
+        now = self._wall_time()
+        baseline = load_room_baseline(self.baseline_path)
+        observations, motion_reason = read_wifi_motion_observations(
+            events_path=self.motion_events_path,
+            state_path=self.motion_state_path,
+            window_s=self.window_s,
+            now=now,
+        )
+        phy_meta, phy_status = read_wifi_phy_metadata(
+            db_path=self.phy_db_path,
+            jsonl_path=self.phy_jsonl_path,
+        )
+        lte_ad = read_lte_phy_adapter(
+            lte_dir=self.lte_dir,
+            state_file=self.lte_state_path,
+            now=now,
+            max_age_s=self.max_age_s,
+        )
+        rtl_ad = read_rtl_sdr_adapter(
+            rtl_dir=self.rtl_dir,
+            now=now,
+            max_age_s=self.max_age_s,
+        )
+        base_orient = baseline.get("reference_orientation") if isinstance(baseline, Mapping) else None
+        sensor_ad = read_sensor_orientation_adapter(
+            state_file=self.sensor_state_path,
+            jsonl_file=self.sensor_jsonl_path,
+            baseline_orientation=base_orient,
+            now=now,
+            max_age_s=self.max_age_s,
+        )
+
+        snapshot = infer_room_occupancy(
+            observations,
+            baseline=baseline,
+            phy_metadata=phy_meta,
+            lte_adapter=lte_ad,
+            rtl_adapter=rtl_ad,
+            sensor_adapter=sensor_ad,
+            link_threshold=self.link_threshold,
+            corr_threshold=self.corr_threshold,
+            now=now,
+        )
+        if snapshot["status"] == "STANDBY" and motion_reason != "OK":
+            snapshot["reason"] = motion_reason
+        snapshot["phy_status"] = phy_status
+
+        write_json_atomic(self.state_path, snapshot)
+        self.events_writer.append(
+            {
+                "event": "room_map_snapshot",
+                "ts": snapshot["ts"],
+                "ts_epoch": snapshot["ts_epoch"],
+                "status": snapshot["status"],
+                "reason": snapshot["reason"],
+                "calibrated": snapshot["calibrated"],
+                "occupancy_zone": snapshot["occupancy_zone"],
+                "confidence": snapshot["confidence"],
+                "active_sectors": snapshot["active_sectors"],
+                "position_2d": snapshot["position_2d"],
+                "position_3d": snapshot["position_3d"],
+                "bssid_count": snapshot["bssid_count"],
+            }
+        )
+        return snapshot
+
+    def run(
+        self,
+        *,
+        interval_s: float = DEFAULT_INTERVAL_S,
+        max_cycles: Optional[int] = None,
+        duration_s: Optional[float] = None,
+    ) -> int:
+        start = time.monotonic()
+        cycles = 0
+        while not self._stop:
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            if duration_s is not None and (time.monotonic() - start) >= duration_s:
+                break
+            self.step()
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            if duration_s is not None and (time.monotonic() - start) >= duration_s:
+                break
+            self._sleep(max(0.1, float(interval_s)))
+        return cycles
+
+
+def build_summary(
+    state_path: str = DEFAULT_STATE_FILE,
+    baseline_path: str = DEFAULT_BASELINE_FILE,
+) -> Dict[str, Any]:
+    """Read-only summary of latest room occupancy state and baseline."""
+    state = load_json_opt(state_path)
+    baseline = load_json_opt(baseline_path)
+    if state is None:
+        return {
+            "status": "STANDBY",
+            "reason": "STATE_FILE_MISSING",
+            "occupancy_zone": ZONE_STANDBY,
+            "confidence": None,
+            "active_sectors": [],
+            "bssid_count": 0,
+            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "baseline_bssid_count": int(baseline.get("bssid_count", 0)) if baseline else 0,
+            "state_path": state_path,
+        }
+    out = dict(state)
+    out["baseline_bssid_count"] = int(baseline.get("bssid_count", 0)) if baseline else 0
+    return out
+
+
+def format_summary(summary: Mapping[str, Any]) -> str:
+    """Format a read-only room-map summary for terminal output."""
+    return "\n".join(
+        [
+            "=== RF Room Map Summary (read-only) ===",
+            f"Status      : {summary.get('status')} (reason={summary.get('reason')})",
+            f"Zone        : {summary.get('occupancy_zone')} | Confidence: {summary.get('confidence')}",
+            f"Sectors     : {summary.get('active_sectors') or []}",
+            f"Calibrated  : {summary.get('calibrated')} (baseline_bssids={summary.get('baseline_bssid_count', 0)}, live_bssids={summary.get('bssid_count', 0)})",
+            f"Position 2D : {summary.get('position_2d')} | 3D: {summary.get('position_3d')}",
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Isolated stationary multi-BSSID spatial perturbation & room-zone occupancy engine."
+    )
+    p.add_argument("--motion-events", default=DEFAULT_MOTION_EVENTS_FILE, help="wifi_motion_lab JSONL path")
+    p.add_argument("--motion-state", default=DEFAULT_MOTION_STATE_FILE, help="wifi_motion_lab state JSON path")
+    p.add_argument("--phy-db", default=DEFAULT_PHY_DB_FILE, help="wifi_phy_probe SQLite DB path (read-only)")
+    p.add_argument("--phy-jsonl", default=DEFAULT_PHY_JSONL_FILE, help="wifi_phy_probe optional JSONL path")
+    p.add_argument("--lte-dir", default=DEFAULT_LTE_DIR, help="Optional lte_phy_tap JSONL directory")
+    p.add_argument("--lte-state", default=DEFAULT_LTE_STATE_FILE, help="Optional lte_phy_tap state JSON path")
+    p.add_argument("--rtl-dir", default=DEFAULT_RTL_DIR, help="Optional rtl_sdr lab directory")
+    p.add_argument("--sensor-state", default=DEFAULT_SENSOR_STATE_FILE, help="Optional sensor_probe state JSON path")
+    p.add_argument("--sensor-jsonl", default=DEFAULT_SENSOR_JSONL_FILE, help="Optional sensor_probe JSONL path")
+    p.add_argument("--baseline-file", default=DEFAULT_BASELINE_FILE, help="Output room baseline JSON path")
+    p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Output atomic room-map state JSON path")
+    p.add_argument("--events-file", default=DEFAULT_EVENTS_FILE, help="Output rotating JSONL events path")
+    p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
+    p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Observation sliding window seconds")
+    p.add_argument("--max-age-s", type=float, default=DEFAULT_MAX_AGE_S, help="Max age for optional adapter logs")
+    p.add_argument("--link-threshold", type=float, default=DEFAULT_LINK_THRESHOLD, help="Weighted per-link perturbation threshold")
+    p.add_argument("--corr-threshold", type=float, default=DEFAULT_CORR_THRESHOLD, help="Pairwise correlation clustering threshold")
+    p.add_argument("--max-events-bytes", type=int, default=DEFAULT_MAX_EVENTS_BYTES, help="Rotating JSONL byte cap")
+    p.add_argument("--backup-count", type=int, default=DEFAULT_BACKUP_COUNT, help="Rotating JSONL backup count")
+    p.add_argument("--calibrate", action="store_true", help="Run stationary empty-room baseline calibration and exit")
+    p.add_argument("--calibration-window-s", type=float, default=DEFAULT_CALIBRATION_WINDOW_S, help="Calibration window seconds")
+    p.add_argument("--min-calibration-samples", type=int, default=DEFAULT_CALIBRATION_MIN_SAMPLES, help="Min samples per BSSID for calibration")
+    p.add_argument("--once", action="store_true", help="Run a single inference cycle and exit")
+    p.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="Loop interval seconds")
+    p.add_argument("--duration", type=float, default=None, help="Optional max runtime seconds")
+    p.add_argument("--max-cycles", type=int, default=None, help="Optional max inference cycles")
+    p.add_argument("--summary", action="store_true", help="Read-only summary mode (no lock required)")
+    p.add_argument("--json", action="store_true", help="Emit JSON output (with --summary, --once, or --calibrate)")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    if args.summary:
+        summary = build_summary(
+            state_path=args.state_file,
+            baseline_path=args.baseline_file,
+        )
+        if args.json:
+            print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+        else:
+            print(format_summary(summary), flush=True)
+        return 0
+
+    lock = LabInstanceLock(args.lockfile)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        print(
+            f"[rf_room_map] status={lock_res.status} reason={lock_res.reason} "
+            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
+            flush=True,
+        )
+        return 0
+
+    writer = RotatingJsonlWriter(
+        path=args.events_file,
+        max_total_bytes=args.max_events_bytes,
+        backup_count=args.backup_count,
+    )
+    daemon = RfRoomMapDaemon(
+        motion_events_path=args.motion_events,
+        motion_state_path=args.motion_state,
+        phy_db_path=args.phy_db,
+        phy_jsonl_path=args.phy_jsonl,
+        lte_dir=args.lte_dir,
+        lte_state_path=args.lte_state,
+        rtl_dir=args.rtl_dir,
+        sensor_state_path=args.sensor_state,
+        sensor_jsonl_path=args.sensor_jsonl,
+        baseline_path=args.baseline_file,
+        state_path=args.state_file,
+        events_writer=writer,
+        window_s=args.window_s,
+        max_age_s=args.max_age_s,
+        link_threshold=args.link_threshold,
+        corr_threshold=args.corr_threshold,
+    )
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        daemon.request_stop()
+
+    old_sigint = signal.getsignal(signal.SIGINT)
+    old_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        if args.calibrate:
+            baseline = daemon.run_calibration(
+                calibration_window_s=args.calibration_window_s,
+                min_samples=args.min_calibration_samples,
+            )
+            if args.json:
+                print(json.dumps(baseline, indent=2, sort_keys=True), flush=True)
+            else:
+                print(
+                    f"[rf_room_map] calibration status={baseline['status']} "
+                    f"reason={baseline['reason']} bssids={baseline['bssid_count']}",
+                    flush=True,
+                )
+            return 0
+
+        if args.once:
+            snap = daemon.step()
+            if args.json:
+                print(json.dumps(snap, indent=2, sort_keys=True), flush=True)
+            else:
+                print(
+                    f"[rf_room_map] status={snap['status']} zone={snap['occupancy_zone']} "
+                    f"confidence={snap['confidence']} sectors={snap['active_sectors']}",
+                    flush=True,
+                )
+            return 0
+
+        daemon.run(
+            interval_s=args.interval,
+            max_cycles=args.max_cycles,
+            duration_s=args.duration,
+        )
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        lock.release()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

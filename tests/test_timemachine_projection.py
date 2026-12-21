@@ -27,9 +27,10 @@ def _extract_js_block(html, start_marker, end_marker):
 def _extract_tm_and_timeline_snippets():
     html = _read_index_html()
     tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+    spark_block = _extract_js_block(html, "function spark(){", "function timeline(cons,alerts){")
     timeline_block = _extract_js_block(html, "function timeline(cons,alerts){", "function renderWifi()")
     fm_block = _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
-    return tm_block, timeline_block, fm_block
+    return tm_block, spark_block, timeline_block, fm_block
 
 
 def _run_node(script_body):
@@ -48,7 +49,7 @@ def _run_node(script_body):
 
 
 def _build_harness_prefix():
-    tm_block, timeline_block, fm_block = _extract_tm_and_timeline_snippets()
+    tm_block, spark_block, timeline_block, fm_block = _extract_tm_and_timeline_snippets()
     return f"""
 var FIXED_NOW_MS = 1766000000000;
 Date.now = function() {{ return FIXED_NOW_MS; }};
@@ -57,6 +58,7 @@ var VIEW = "hud";
 var M = {{ state: {{}}, watchdog: {{ alerts: [] }} }};
 var HIST = null;
 var HISTS = {{}};
+var hist = [];
 var WATCH = {{}}, OCC = {{}}, PRES = 0, DRAWK = null;
 var _LAST_FETCH = {{}};
 var seen = {{}};
@@ -101,6 +103,8 @@ function $(id) {{
   if (!domNodes[id]) {{
     domNodes[id] = {{
       id: id,
+      width: id === "spk" ? 524 : 1818,
+      height: id === "spk" ? 132 : 58,
       style: {{}},
       textContent: "",
       value: 0,
@@ -155,6 +159,7 @@ for (var si = 0; si < sampleContacts.length; si++) {{
 }}
 
 {tm_block}
+{spark_block}
 {timeline_block}
 {fm_block}
 """
@@ -162,8 +167,8 @@ for (var si = 0; si < sampleContacts.length; si++) {{
 
 class TestTimeMachineProjection(unittest.TestCase):
     def test_es5_syntax_chrome56(self):
-        tm_block, timeline_block, _ = _extract_tm_and_timeline_snippets()
-        combined = tm_block + "\n" + timeline_block
+        tm_block, spark_block, timeline_block, _ = _extract_tm_and_timeline_snippets()
+        combined = tm_block + "\n" + spark_block + "\n" + timeline_block
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -438,6 +443,177 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertGreaterEqual(res["edgeLeftLabel"]["x"], 60)
         self.assertLessEqual(res["edgeRightLabel"]["x"], 1818 - 28)
         self.assertEqual(res["finalLineWidth"], 1)
+
+    def test_spark_diag_kb_zero_baseline_and_byte_scale_labels(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var nowS = Math.floor(FIXED_NOW_MS / 1000);
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = null;
+
+  // 1. All zero DIAG kB values: must sit flat on yBot (118), never lifted by 8px floor, with maxB=1k
+  hist = [[nowS - 60, 0, 1], [nowS - 30, 0, 1], [nowS, 0, 1]];
+  canvasOps = [];
+  spark();
+  var zeroStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+  var zeroScale = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#ff4d9e" && o.x < 40; });
+
+  // 2. Single zero DIAG kB point: flat on yBot (118)
+  hist = [[nowS, 0, 1]];
+  canvasOps = [];
+  spark();
+  var singleZeroStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+
+  // 3. Linear scaling 0..500 kB: 0 -> yBot(118), 250 -> yMid(73), 500 -> yTop(28)
+  hist = [[nowS - 60, 0, 1], [nowS - 30, 250, 1], [nowS, 500, 1]];
+  canvasOps = [];
+  spark();
+  var linStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+  var linScale = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#ff4d9e" && o.x < 40; });
+
+  // 4. Megabyte formatting (2048 kB -> 2.0M)
+  hist = [[nowS - 60, 0, 1], [nowS, 2048, 1]];
+  canvasOps = [];
+  spark();
+  var mbScale = canvasOps.filter(function(o) { return o.op === "fillText" && o.fillStyle === "#ff4d9e" && o.x < 40; });
+
+  console.log(JSON.stringify({
+    zeroYs: zeroStroke.path.map(function(p) { return p[2]; }),
+    zeroScaleTexts: zeroScale.map(function(t) { return t.txt; }),
+    singleZeroYs: singleZeroStroke.path.map(function(p) { return p[2]; }),
+    linYs: linStroke.path.map(function(p) { return p[2]; }),
+    linScaleTexts: linScale.map(function(t) { return t.txt; }),
+    mbScaleTexts: mbScale.map(function(t) { return t.txt; })
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["zeroYs"], [118, 118, 118])
+        self.assertEqual(res["zeroScaleTexts"], ["1k", "0"])
+        self.assertEqual(res["singleZeroYs"], [118, 118])
+        self.assertEqual(res["linYs"], [118, 73, 28])
+        self.assertEqual(res["linScaleTexts"], ["500k", "0"])
+        self.assertEqual(res["mbScaleTexts"], ["2.0M", "0"])
+
+    def test_spark_timestamp_alignment_and_fallbacks(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var nowS = Math.floor(FIXED_NOW_MS / 1000);
+  var xLeft = 40, xRight = 524 - 42, pW = xRight - xLeft;
+
+  // 1. Shared [tMin, tMax] across 1h HIST.phy and 10m hist (M.phy.vals empty)
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  HIST = {
+    phy: [
+      [nowS - 3600, -100],
+      [nowS - 1800, -80],
+      [nowS, -60]
+    ]
+  };
+  hist = [
+    [nowS - 600, 100, 2],
+    [nowS, 200, 2]
+  ];
+  canvasOps = [];
+  spark();
+  var diagStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+  var phyStroke = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3"; })[0];
+
+  // 2. Fallback when HIST.phy is empty/unloaded and M.phy.vals has live samples
+  HIST = { phy: [] };
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [-70, -65, -60, -55] } };
+  hist = [[nowS - 10, 50, 1], [nowS, 100, 1]];
+  canvasOps = [];
+  spark();
+  var fallbackDiag = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+  var fallbackPhy = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3"; })[0];
+
+  // 3. Identical timestamps (tMin === tMax) must not produce NaN
+  HIST = null;
+  M = { state: {}, watchdog: { alerts: [] }, phy: { vals: [] } };
+  hist = [[nowS, 0, 1], [nowS, 10, 1]];
+  canvasOps = [];
+  spark();
+  var sameTsDiag = canvasOps.filter(function(o) { return o.op === "stroke" && o.strokeStyle.indexOf("226,27,121") >= 0; })[0];
+
+  console.log(JSON.stringify({
+    expectedDiagStartX: xLeft + (3000 / 3600) * pW,
+    expectedDiagEndX: xRight,
+    expectedPhyXs: [xLeft, xLeft + 0.5 * pW, xRight],
+    diagXs: diagStroke.path.map(function(p) { return p[1]; }),
+    phyXs: phyStroke.path.map(function(p) { return p[1]; }),
+    fallbackDiagXs: fallbackDiag.path.map(function(p) { return p[1]; }),
+    fallbackPhyCount: fallbackPhy.path.length,
+    sameTsHasNaN: sameTsDiag.path.some(function(p) { return isNaN(p[1]) || isNaN(p[2]); })
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertAlmostEqual(res["diagXs"][0], res["expectedDiagStartX"], places=2)
+        self.assertAlmostEqual(res["diagXs"][1], res["expectedDiagEndX"], places=2)
+        self.assertEqual(len(res["phyXs"]), 3)
+        for got, exp in zip(res["phyXs"], res["expectedPhyXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
+        self.assertAlmostEqual(res["fallbackDiagXs"][0], 40.0, places=2)
+        self.assertAlmostEqual(res["fallbackDiagXs"][1], 482.0, places=2)
+        self.assertEqual(res["fallbackPhyCount"], 4)
+        self.assertFalse(res["sameTsHasNaN"])
+
+    def test_render_guards_hist_push_during_tm_replay(self):
+        html = _read_index_html()
+        render_block = _extract_js_block(html, "function render(){", "function shortSt(")
+        self.assertIn("if(!TM.on){hist.push(", render_block)
+
+    def test_timeline_filters_contacts_older_than_24h_and_invalid(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var W = 1818;
+  var nowS = NOW / 1000;
+  var tw = nowS - 86400;
+  function expectedPx(ts) {
+    return Math.max(56, Math.min(W - 24, (ts - tw) / 86400 * (W - 80) + 56));
+  }
+
+  var contacts = [
+    { key: "W:old:1", first: nowS - 90000 },
+    { key: "W:old:2", first: nowS - 172800 },
+    { key: "W:null", first: null },
+    { key: "W:nan", first: NaN },
+    { key: "W:missing" },
+    { key: "W:in:6h", first: nowS - 21600 },
+    { key: "W:in:1h", first: nowS - 3600 }
+  ];
+  seen = {
+    "W:old:1": nowS - 90000,
+    "W:old:2": nowS - 172800,
+    "W:null": null,
+    "W:nan": NaN,
+    "W:in:6h": nowS - 21600,
+    "W:in:1h": nowS - 3600
+  };
+  TM.on = false;
+  canvasOps = [];
+  timeline(contacts, []);
+
+  // Contact bars are cyan (#2dccd3) rects at y=25, w=3, h=14
+  var contactRects = canvasOps.filter(function(o) {
+    return o.op === "fillRect" && o.fillStyle === "#2dccd3" && o.y === 25 && o.w === 3 && o.h === 14;
+  });
+  var clampedAt56 = contactRects.filter(function(o) { return Math.abs(o.x - 55) < 0.01; });
+
+  console.log(JSON.stringify({
+    count: contactRects.length,
+    xs: contactRects.map(function(o) { return o.x; }),
+    expectedXs: [expectedPx(nowS - 21600) - 1, expectedPx(nowS - 3600) - 1],
+    clampedAt56Count: clampedAt56.length
+  }));
+})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["clampedAt56Count"], 0)
+        for got, exp in zip(res["xs"], res["expectedXs"]):
+            self.assertAlmostEqual(got, exp, places=2)
 
 
 if __name__ == "__main__":

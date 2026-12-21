@@ -806,6 +806,179 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertTrue(lines[0].startswith("-I INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
         self.assertTrue(lines[1].startswith("-D INPUT ! -i lo -p tcp --dport 43555 -j DROP"))
 
+    def test_capture_window_does_not_stall_on_large_stdout_output(self):
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_noisy.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                "with open(pcap, 'wb') as pf:\n"
+                "    pf.write(b'PCAP')\n"
+                "with open(dlf, 'wb') as df:\n"
+                "    df.write(b'DLF')\n"
+                "# Write 256 KiB (> 64 KiB Linux pipe buffer) to stdout + stderr.\n"
+                "chunk = ('QCSUPER_LOG_LINE_' + 'A' * 1007 + '\\n') * 256\n"
+                "sys.stdout.write(chunk)\n"
+                "sys.stdout.flush()\n"
+                "sys.stderr.write('STDERR_TAIL_OK\\n')\n"
+                "sys.stderr.flush()\n"
+            )
+
+        log_dir = os.path.join(self.tmpdir, "probe_logs")
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=10.0,
+            log_dir=log_dir,
+            quiet=False,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        start = time.monotonic()
+        pcap_path, dlf_path, _ = runner._run_capture_window()
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 5.0, "Capture window stalled on >128 KiB stdout output")
+        self.assertTrue(os.path.isfile(pcap_path))
+        self.assertTrue(os.path.isfile(dlf_path))
+
+        log_files = [
+            name for name in os.listdir(log_dir) if name.startswith("qcsuper_") and name.endswith(".log")
+        ]
+        self.assertEqual(len(log_files), 1)
+        log_path = os.path.join(log_dir, log_files[0])
+        self.assertGreater(os.path.getsize(log_path), 128 * 1024)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("STDERR_TAIL_OK", content)
+
+        # Quiet mode must also not stall and must not create any log files.
+        quiet_log_dir = os.path.join(self.tmpdir, "quiet_logs")
+        quiet_cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            capture_seconds=10.0,
+            log_dir=quiet_log_dir,
+            quiet=True,
+        )
+        quiet_runner = probe_mod.StandaloneDiagProbe(
+            quiet_cfg, env={probe_mod.ENV_OPT_IN: "1"}
+        )
+        start = time.monotonic()
+        quiet_runner._run_capture_window()
+        self.assertLess(time.monotonic() - start, 5.0)
+        self.assertFalse(os.path.exists(quiet_log_dir))
+
+    def test_trim_ring_excludes_active_paths(self):
+        os.makedirs(self.ring_dir, exist_ok=True)
+        base_time = time.time() - 200
+        active_pcap = os.path.join(self.ring_dir, "lab_cap_active.pcap")
+        active_dlf = os.path.join(self.ring_dir, "lab_cap_active.dlf")
+        old_file = os.path.join(self.ring_dir, "lab_cap_old.dlf")
+        newer_file = os.path.join(self.ring_dir, "lab_cap_newer.dlf")
+
+        # Give active files the OLDEST mtimes to prove exclude_paths protects them.
+        for idx, path in enumerate((active_pcap, active_dlf, old_file, newer_file)):
+            with open(path, "wb") as fh:
+                fh.write(b"Z" * 1024)
+            os.utime(path, (base_time + idx, base_time + idx))
+
+        # Pass one path via a non-normalized relative segment and one via a symlinked dir.
+        ring_symlink = os.path.join(self.tmpdir, "ring_link")
+        os.symlink(self.ring_dir, ring_symlink)
+        excluded = (
+            os.path.join(self.ring_dir, ".", "lab_cap_active.pcap"),
+            os.path.join(ring_symlink, "lab_cap_active.dlf"),
+        )
+
+        # Cap allows 2.5 KiB (active files alone are 2 KiB); both non-active files should be trimmed.
+        removed = probe_mod.trim_ring(
+            self.ring_dir, cap_bytes=2500, exclude_paths=excluded
+        )
+        self.assertEqual(removed, 2)
+        self.assertTrue(os.path.exists(active_pcap))
+        self.assertTrue(os.path.exists(active_dlf))
+        self.assertFalse(os.path.exists(old_file))
+        self.assertFalse(os.path.exists(newer_file))
+
+        # Even if cap is smaller than the active files alone, trim_ring must not delete them or loop.
+        removed_again = probe_mod.trim_ring(
+            self.ring_dir, cap_bytes=512, exclude_paths=excluded
+        )
+        self.assertEqual(removed_again, 0)
+        self.assertTrue(os.path.exists(active_pcap))
+        self.assertTrue(os.path.exists(active_dlf))
+
+    def test_capture_window_rotates_early_when_active_files_exceed_cap(self):
+        invocations_log = os.path.join(self.tmpdir, "invocations.txt")
+        mock_qcsuper = os.path.join(self.tmpdir, "mock_qcsuper_rotate.py")
+        with open(mock_qcsuper, "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "pcap = args[args.index('--pcap-dump') + 1]\n"
+                "dlf = args[args.index('--dlf-dump') + 1]\n"
+                f"inv_file = {invocations_log!r}\n"
+                "count = 0\n"
+                "if os.path.exists(inv_file):\n"
+                "    with open(inv_file, 'r', encoding='utf-8') as f:\n"
+                "        count = len([ln for ln in f if ln.strip()])\n"
+                "with open(inv_file, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{pcap}|{dlf}\\n')\n"
+                "if count == 0:\n"
+                "    # First window exceeds ring_cap_bytes (2048) and stays open.\n"
+                "    with open(pcap, 'wb') as pf:\n"
+                "        pf.write(b'P' * 2048)\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(b'D' * 2048)\n"
+                "    time.sleep(30)\n"
+                "else:\n"
+                "    # Rotated window stays within cap and exits cleanly.\n"
+                "    with open(pcap, 'wb') as pf:\n"
+                "        pf.write(b'P' * 256)\n"
+                "    with open(dlf, 'wb') as df:\n"
+                "        df.write(b'D' * 256)\n"
+                "    sys.exit(0)\n"
+            )
+
+        cfg = self._base_config(
+            qcsuper_script=mock_qcsuper,
+            ring_cap_bytes=2048,
+            capture_seconds=5.0,
+        )
+        runner = probe_mod.StandaloneDiagProbe(cfg, env={probe_mod.ENV_OPT_IN: "1"})
+        pcap_path, dlf_path, trimmed = runner._run_capture_window()
+
+        with open(invocations_log, "r", encoding="utf-8") as fh:
+            windows = [ln.strip() for ln in fh if ln.strip()]
+        self.assertEqual(len(windows), 2, f"Expected early rotation to a 2nd window, got {windows}")
+        first_pcap, first_dlf = windows[0].split("|")
+        second_pcap, second_dlf = windows[1].split("|")
+        self.assertNotEqual(first_pcap, second_pcap)
+        self.assertNotEqual(first_dlf, second_dlf)
+        self.assertEqual(pcap_path, second_pcap)
+        self.assertEqual(dlf_path, second_dlf)
+        self.assertGreaterEqual(trimmed, 1)
+        self.assertLessEqual(probe_mod.ring_size_bytes(self.ring_dir), 2048)
+
+    def test_adb_bridge_c_binds_loopback_and_documents_ndk_rebuild(self):
+        adb_bridge_c = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lte",
+            "qcsuper",
+            "src",
+            "qcsuper",
+            "inputs",
+            "adb_bridge",
+            "adb_bridge.c",
+        )
+        with open(adb_bridge_c, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("htonl(INADDR_LOOPBACK)", src)
+        self.assertNotIn("htonl(INADDR_ANY)", src)
+        self.assertIn("aarch64-linux-android", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
+        self.assertIn("adb_bridge", probe_mod.ADB_BRIDGE_NDK_REBUILD_CMD)
+
 
 if __name__ == "__main__":
     unittest.main()
