@@ -1,0 +1,55 @@
+## 2026.12.20.1 (2026-12-20 21:02 MST)
+- #503 Add isolated prima con_mode=4 radiotap capture probe 
+- #501 Redirect QCSuper logs, protect active capture files, and bind adb_bridge loopback 
+- #497 Throttle wifi_motion_lab state fsyncs and add battery shedding 
+- #285 Decouple misc device UID allowlist from backup directory UID 
+- #283 docs: align reconstruction triage table with boot scripts and deduplicate recovery section
+- #494 Enforce zero-duration preflight exit in GNSS probe and capture loop 
+- #491 Allow provenance-backed verified artifacts and catch QMI load errors 
+- #489 Merge remote-tracking branch 'origin/main' into stitch/mount-full-sysfs-direct-battery-gua
+- #487 Harden kernel_tier1 magiskboot unpack/repack, toolchain check, and Kconfig validation 
+- #485 Centralize idempotent PMIC restoration in BatteryGuard.run 
+- #482 fix(net_mesh_probe): validate interface routes, align sport u32 filter, and atomically syn
+- #480 Isolate WireGuard loopback peer in an ephemeral network namespace 
+- #478 modem_ctrl_probe: allow client connects to qmuxd-held qmux_socket endpoints 
+- #476 fix(gnss_probe): unified UBX/NMEA stream demux, passive UBX C/N0, and fixType validation 
+- #475 Split power_profile daemon lockfiles and migrate output to lab_runtime_dir 
+- #474 Fix tinycap startup race in acoustic_probe and ultrasonic_modem 
+- #472 Add Android SensorManager bind-mount bridge for sensor_probe 
+- #471 Add offline Android Camera2 bridge helper for optical_probe 
+- #470 Use non-blocking trace_pipe in vault_sentinel and fix TB-X704V SoC label 
+- #469 Replace rtl_sdr capture output-cap stall with RotatingJsonlWriter 
+- #466 Add stationary multi-BSSID RF room-map occupancy engine and bssid_vectors export 
+- #465 Fix Wi-Fi PHY probe SOCK_DGRAM truncation and per-command socket churn 
+- #455 Scope night mode filter off body and toggle body classes 
+- #449 Align HUD oscilloscope axes and filter old timeline contacts 
+- #447 Harden daemon lockfiles with O_NOFOLLOW and post-flock writes 
+- #446 Merge branch 'main' into stitch/sync-log-rotation-locks-and-trust-checks-jm1-7a0335df-5503
+- #440 Add FIELD retry scheduling, provenance guards, and server error handling 
+- #439 Diff lamp SVG nodes and gradients in place in paintLamps 
+- #436 Restore KMSG_PATH fallback, stderr redirection order, and KMSG regression checks 
+- #435 Add socket timeouts and bounded concurrency to HTTP server 
+- #433 fix(boot): align adb_keys ownership to system:shell and dir mode to 02750 
+- #432 Add shared coordinate hit testing to HUD scope handlers 
+- #431 Harden ha_proxy path allowlist, redirect blocking, and body caps 
+- #425 Fix graph SSID matching and fallback edge symmetry 
+- #416 Harden do_action controls and do_POST safety in deck_server.py 
+- #415 Unify chunked SQLite pruning, add lab indexes, and stream exports 
+- #410 Merge remote-tracking branch 'origin/main' into stitch/harden-rf-watchdog-alerts-daemon-he
+- #404 Merge branch 'main' into stitch/fix-lte-watch-state-lock-diag-silent-jm1-a48ca501-e7da-496
+- #398 Sanitize mWifiInfo parsing, filter sentinels, and persist vendor on dumpsys 
+- #397 Merge remote-tracking branch 'origin/main' into stitch/insights-24h-buckets-on-demand-hist
+- #396 Map LTE 0xB0C0 channels by header version with strict RRC dispatch 
+- #391 Fix pagingRecordList lookup and PCCH CHOICE tuple traversal in page_count 
+- #389 Use UTC datetimes for DLF reader timestamps 
+- #388 Optimize /api/hists with single indexed query, bucketed downsampling, and compact JSON 
+- #387 Guard SQLite cell writes on newly parsed RRC records 
+- #383 Harden usb_pull.py path checks, state logging, and expose usb_pull_state.json via readf 
+- #382 Fix QCSuper multi-RAT parsers, 3G SIB reassembly, and module dispatch isolation 
+- #374 Remove simulation mode and add RestBridge backoff polling with offline guard 
+- #372 Handle SIGTERM cleanly and flush capture files in QCSuper 
+- #369 Fix presence cache clobber, fm() HTTP guards, and report watchlist 
+- #367 Add primary keys and startup migration for watch and notes tables 
+- #366 Align WATCHLIST_SEEN alert schema and cooldown 
+- #365 Normalize Wi-Fi BSSID case across writers and field_bundle 
+
