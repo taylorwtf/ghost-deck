@@ -230,7 +230,7 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                     + 'QCSuper.'
                 )
 
-            except (OSError, CalledProcessError) as error:
+            except (OSError, CalledProcessError) as exc:
                 if geteuid and geteuid() != 0:
                     self._try_escalate()
 
@@ -249,8 +249,8 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
                 else:
                     warning(
                         'Cannot dynamically create an udev rule for preventing '
-                        + 'ModemManager to access the Diag port:',
-                        error,
+                        + 'ModemManager to access the Diag port: %s',
+                        exc,
                     )
 
     def __del__(self):
@@ -313,9 +313,9 @@ class UsbModemPyserialConnector(HdlcMixin, BaseInput):
             # Decapsulate and dispatch
 
             if raw_payload == self.TRAILER_CHAR:
-                error('The modem seems to be unavailable.')
+                warning('(Received an empty diag frame)')
 
-                exit()
+                continue
 
             try:
                 unframed_message = self.hdlc_decapsulate(payload=raw_payload)
