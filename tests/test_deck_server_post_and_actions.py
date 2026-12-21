@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -79,14 +80,18 @@ class TestDoActionHardening(unittest.TestCase):
         self.assertEqual(popen_kwargs.get("stderr"), subprocess.DEVNULL)
 
     def test_guard_toggle_on_uses_detached_popen(self):
-        with mock.patch.object(deck_server.subprocess, "Popen") as mock_popen, \
+        fake_proc = mock.Mock(pid=5432)
+        with mock.patch.object(deck_server.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
              mock.patch.object(deck_server.subprocess, "run") as mock_run:
             res = deck_server.do_action({"action": "guard_toggle", "value": "on"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": True})
+        self.assertEqual(res, {"ok": True, "pid": 5432})
         mock_run.assert_not_called()
         mock_popen.assert_called_once()
         args, kwargs = mock_popen.call_args
-        self.assertEqual(args[0], ["sh", "/data/adb/modules/tb-x704v-edge/guard.sh"])
+        self.assertEqual(args[0][1], deck_server.GUARD_SCRIPT)
+        self.assertIn("--guard-state-path", args[0])
+        self.assertIn(os.path.join(self.tmpdir, "guard.state"), args[0])
+        self.assertEqual(kwargs.get("env", {}).get("DECK_LAB_POWER_PROFILE"), "1")
         self.assertTrue(kwargs.get("start_new_session"))
         self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
         self.assertEqual(kwargs.get("stdout"), subprocess.DEVNULL)
@@ -94,19 +99,17 @@ class TestDoActionHardening(unittest.TestCase):
 
     def test_guard_toggle_off_kills_and_clears_pid_file(self):
         pidf = os.path.join(self.tmpdir, "guard-daemon.pid")
-        statef = os.path.join(self.tmpdir, "guard.state")
         with open(pidf, "w", encoding="utf-8") as f:
             f.write("4321")
-        with mock.patch.object(deck_server.subprocess, "run") as mock_run, \
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill") as mock_kill, \
              mock.patch.object(deck_server.subprocess, "Popen") as mock_popen:
             res = deck_server.do_action({"action": "guard_toggle", "value": "off"}, auth_token=self.token)
         self.assertEqual(res, {"ok": True})
-        mock_run.assert_called_once_with(["kill", "4321"], timeout=5)
+        mock_kill.assert_called_once_with(4321, signal.SIGTERM)
         mock_popen.assert_not_called()
         with open(pidf, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "")
-        with open(statef, "r", encoding="utf-8") as f:
-            self.assertEqual(f.read(), "off 0 now")
 
     def test_governor_writes_with_context_manager_and_handles_os_error(self):
         gov_file = os.path.join(self.tmpdir, "scaling_governor")

@@ -100,6 +100,18 @@ def _is_protected_holder(comm: str, argv: Sequence[str]) -> Tuple[bool, Optional
     return False, None
 
 
+def _is_qmuxd_holder(holder: Dict[str, object]) -> bool:
+    """Return True if a ``/proc`` holder record represents the ``qmuxd`` daemon."""
+    if holder.get("comm") == "qmuxd" or holder.get("matched_protected") == "qmuxd":
+        return True
+    cmdline = holder.get("cmdline")
+    if isinstance(cmdline, (list, tuple)):
+        for arg in cmdline:
+            if os.path.basename(str(arg)) == "qmuxd":
+                return True
+    return False
+
+
 def find_node_holders(
     candidate_paths: Sequence[str],
     proc_root: str = "/proc",
@@ -197,13 +209,15 @@ def discover_candidate_paths(
 
 def stat_candidate_node(path: str) -> Dict[str, object]:
     """Inspect a candidate path using ``os.lstat`` and ``os.stat`` ONLY (zero opens)."""
+    initial_kind = classify_node_kind(path)
     entry: Dict[str, object] = {
         "path": path,
         "realpath": path,
         "exists": False,
         "is_symlink": False,
         "file_type": "missing",
-        "kind": classify_node_kind(path),
+        "kind": initial_kind,
+        "shared_socket": initial_kind == "qmux_socket",
         "mode_octal": None,
         "uid": None,
         "gid": None,
@@ -236,7 +250,9 @@ def stat_candidate_node(path: str) -> Dict[str, object]:
     entry["exists"] = True
     file_type = _file_type_from_mode(st.st_mode)
     entry["file_type"] = file_type
-    entry["kind"] = classify_node_kind(path, is_socket=(file_type == "socket"))
+    kind = classify_node_kind(path, is_socket=(file_type == "socket"))
+    entry["kind"] = kind
+    entry["shared_socket"] = kind == "qmux_socket" or file_type == "socket"
     entry["mode_octal"] = oct(stat.S_IMODE(st.st_mode))
     entry["uid"] = st.st_uid
     entry["gid"] = st.st_gid
@@ -272,8 +288,18 @@ def run_stage1_inventory(
     for path in paths:
         node = stat_candidate_node(path)
         holders = holders_by_path.get(path, [])
+        shared_socket = bool(
+            node.get("shared_socket")
+            or node.get("kind") == "qmux_socket"
+            or node.get("file_type") == "socket"
+        )
+        node["shared_socket"] = shared_socket
         node["holders"] = holders
-        node["busy"] = len(holders) > 0
+        if shared_socket:
+            node["listener_present"] = len(holders) > 0
+            node["busy"] = any(not _is_qmuxd_holder(h) for h in holders)
+        else:
+            node["busy"] = len(holders) > 0
         node["protected_holders"] = [h for h in holders if h.get("protected")]
         inventory.append(node)
 

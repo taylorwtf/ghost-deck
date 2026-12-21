@@ -61,12 +61,16 @@ BAUD_MAP: Dict[int, int] = {
     115200: termios.B115200,
 }
 
-# UBX protocol constants (NAV-PVT: class 0x01, id 0x07, payload 92 bytes)
+# UBX protocol constants (NAV-PVT, NAV-SAT, NAV-SVINFO)
 UBX_SYNC_1 = 0xB5
 UBX_SYNC_2 = 0x62
 UBX_CLASS_NAV = 0x01
 UBX_ID_NAV_PVT = 0x07
+UBX_ID_NAV_SVINFO = 0x30
+UBX_ID_NAV_SAT = 0x35
 UBX_NAV_PVT_LEN = 92
+UBX_MAX_PAYLOAD_LEN = 4096
+NMEA_MAX_LINE_LEN = 512
 
 DISCONNECT_ERRNOS = frozenset(
     {
@@ -403,11 +407,11 @@ def parse_ubx_nav_pvt(frame: bytes) -> Optional[Dict[str, Any]]:
         if 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= sec <= 60:
             utc_time = f"{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{sec:02d}Z"
 
-    fix_valid = gnss_fix_ok and fix_type >= 2
+    fix_valid = gnss_fix_ok and fix_type in (2, 3, 4)
     if fix_valid:
         lat = round(lat_1e7 * 1e-7, 7)
         lon = round(lon_1e7 * 1e-7, 7)
-        alt = round(hmsl_mm / 1000.0, 3) if fix_type >= 3 else None
+        alt = round(hmsl_mm / 1000.0, 3) if fix_type in (3, 4) else None
     else:
         lat = None
         lon = None
@@ -425,6 +429,74 @@ def parse_ubx_nav_pvt(frame: bytes) -> Optional[Dict[str, Any]]:
     }
 
 
+def _verify_ubx_frame(
+    frame: bytes, expected_class: int, expected_id: int
+) -> Optional[bytes]:
+    """Verify UBX sync, class/id, length, and Fletcher-8 checksum; return payload."""
+    if len(frame) < 8:
+        return None
+    if frame[0] != UBX_SYNC_1 or frame[1] != UBX_SYNC_2:
+        return None
+    msg_class, msg_id, payload_len = struct.unpack_from("<BBH", frame, 2)
+    if msg_class != expected_class or msg_id != expected_id:
+        return None
+    if len(frame) < 6 + payload_len + 2:
+        return None
+    body = frame[2 : 6 + payload_len]
+    ck_a, ck_b = ubx_checksum(body)
+    if frame[6 + payload_len] != ck_a or frame[7 + payload_len] != ck_b:
+        return None
+    return frame[6 : 6 + payload_len]
+
+
+def parse_ubx_nav_sat(frame: bytes) -> Optional[Dict[str, Any]]:
+    """Verify and decode a complete UBX ``NAV-SAT`` (0x01 0x35) frame for satellite C/N0."""
+    payload = _verify_ubx_frame(frame, UBX_CLASS_NAV, UBX_ID_NAV_SAT)
+    if payload is None or len(payload) < 8:
+        return None
+    # NAV-SAT layout:
+    # 0..3: iTOW (U4), 4: version (U1), 5: numSvs (U1), 6..7: reserved1
+    # Repeated 12-byte blocks per SV starting at offset 8:
+    #   +0: gnssId (U1), +1: svId (U1), +2: cno (U1, dB-Hz), ...
+    num_svs = payload[5]
+    if len(payload) != 8 + 12 * num_svs:
+        return None
+    cn0_values: List[int] = []
+    for idx in range(num_svs):
+        cno = payload[8 + 12 * idx + 2]
+        if cno > 0:
+            cn0_values.append(int(cno))
+    return {
+        "protocol": "UBX_NAV_SAT",
+        "num_svs": num_svs,
+        "cn0_values": cn0_values,
+    }
+
+
+def parse_ubx_nav_svinfo(frame: bytes) -> Optional[Dict[str, Any]]:
+    """Verify and decode a complete UBX ``NAV-SVINFO`` (0x01 0x30) frame for satellite C/N0."""
+    payload = _verify_ubx_frame(frame, UBX_CLASS_NAV, UBX_ID_NAV_SVINFO)
+    if payload is None or len(payload) < 8:
+        return None
+    # NAV-SVINFO layout:
+    # 0..3: iTOW (U4), 4: numCh (U1), 5: globalFlags (X1), 6..7: reserved2
+    # Repeated 12-byte blocks per channel starting at offset 8:
+    #   +0: chn (U1), +1: svid (U1), +2: flags (X1), +3: quality (X1), +4: cno (U1, dB-Hz), ...
+    num_ch = payload[4]
+    if len(payload) != 8 + 12 * num_ch:
+        return None
+    cn0_values: List[int] = []
+    for idx in range(num_ch):
+        cno = payload[8 + 12 * idx + 4]
+        if cno > 0:
+            cn0_values.append(int(cno))
+    return {
+        "protocol": "UBX_NAV_SVINFO",
+        "num_ch": num_ch,
+        "cn0_values": cn0_values,
+    }
+
+
 def extract_ubx_nav_pvt_frames(buf: bytearray) -> List[Dict[str, Any]]:
     """Scan and consume any complete UBX ``NAV-PVT`` frames from ``buf``."""
     decoded: List[Dict[str, Any]] = []
@@ -433,7 +505,7 @@ def extract_ubx_nav_pvt_frames(buf: bytearray) -> List[Dict[str, Any]]:
         if buf[idx] == UBX_SYNC_1 and buf[idx + 1] == UBX_SYNC_2:
             msg_class, msg_id, payload_len = struct.unpack_from("<BBH", buf, idx + 2)
             frame_len = 6 + payload_len + 2
-            if payload_len > 1024:
+            if payload_len > UBX_MAX_PAYLOAD_LEN:
                 idx += 2
                 continue
             if idx + frame_len > len(buf):
@@ -451,6 +523,114 @@ def extract_ubx_nav_pvt_frames(buf: bytearray) -> List[Dict[str, Any]]:
         else:
             idx += 1
     return decoded
+
+
+def demux_gnss_stream(buf: bytearray) -> List[Tuple[str, Any]]:
+    """Single-pass stream demultiplexer for interleaved UBX binary frames and ASCII NMEA lines.
+
+    Scans ``buf`` from index 0, pausing when an incomplete UBX frame (with valid
+    length bound) or incomplete NMEA sentence is encountered so partial binary
+    frames containing ``0x0A`` bytes are never sliced apart.
+
+    Returns ordered ``(kind, payload)`` tuples where ``kind`` is one of:
+    - ``"ubx_nav_pvt"``: decoded ``parse_ubx_nav_pvt`` dict
+    - ``"ubx_nav_sat"``: decoded ``parse_ubx_nav_sat`` dict
+    - ``"ubx_nav_svinfo"``: decoded ``parse_ubx_nav_svinfo`` dict
+    - ``"nmea_line"``: ASCII NMEA sentence string starting with ``$``
+    """
+    events: List[Tuple[str, Any]] = []
+    ubx_sync = bytes([UBX_SYNC_1, UBX_SYNC_2])
+
+    while buf:
+        first = buf[0]
+
+        # 1. Potential UBX binary frame starting at index 0
+        if first == UBX_SYNC_1:
+            if len(buf) < 2:
+                # Could be a split 0xB5 0x62 sync header; wait for next read
+                break
+            if buf[1] != UBX_SYNC_2:
+                # Stray 0xB5 noise byte
+                del buf[:1]
+                continue
+            if len(buf) < 6:
+                # Incomplete UBX header; wait for next read
+                break
+            msg_class, msg_id, payload_len = struct.unpack_from("<BBH", buf, 2)
+            if payload_len > UBX_MAX_PAYLOAD_LEN:
+                # Exceeds valid length bound — false sync; advance past 0xB5 0x62
+                del buf[:2]
+                continue
+            frame_len = 6 + payload_len + 2
+            if len(buf) < frame_len:
+                # Valid length bound, incomplete frame — pause and wait for next read
+                break
+            frame = bytes(buf[:frame_len])
+            ck_a, ck_b = ubx_checksum(frame[2 : 6 + payload_len])
+            if frame[6 + payload_len] != ck_a or frame[7 + payload_len] != ck_b:
+                # Fletcher-8 mismatch — false sync; advance past 0xB5 0x62
+                del buf[:2]
+                continue
+            # Valid complete UBX frame — consume in full
+            del buf[:frame_len]
+            if msg_class == UBX_CLASS_NAV:
+                if msg_id == UBX_ID_NAV_PVT:
+                    parsed = parse_ubx_nav_pvt(frame)
+                    if parsed is not None:
+                        events.append(("ubx_nav_pvt", parsed))
+                elif msg_id == UBX_ID_NAV_SAT:
+                    parsed = parse_ubx_nav_sat(frame)
+                    if parsed is not None:
+                        events.append(("ubx_nav_sat", parsed))
+                elif msg_id == UBX_ID_NAV_SVINFO:
+                    parsed = parse_ubx_nav_svinfo(frame)
+                    if parsed is not None:
+                        events.append(("ubx_nav_svinfo", parsed))
+            continue
+
+        # 2. Potential ASCII NMEA sentence starting with '$' at index 0
+        if first == 0x24:  # ord("$")
+            nl = buf.find(b"\n")
+            ubx_pos = buf.find(ubx_sync, 1)
+            next_dollar = buf.find(b"$", 1)
+
+            # Determine earliest interrupting marker before '\n'
+            earliest_interrupt = -1
+            for pos in (ubx_pos, next_dollar):
+                if pos != -1 and (nl == -1 or pos < nl):
+                    if earliest_interrupt == -1 or pos < earliest_interrupt:
+                        earliest_interrupt = pos
+
+            if earliest_interrupt != -1:
+                # Truncated/corrupt NMEA prefix before next UBX frame or '$'
+                del buf[:earliest_interrupt]
+                continue
+
+            if nl == -1:
+                if len(buf) > NMEA_MAX_LINE_LEN:
+                    # Runaway non-NMEA data after stray '$'
+                    del buf[:1]
+                    continue
+                # Incomplete NMEA sentence; wait for '\n' in next read
+                break
+
+            line_bytes = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            line_str = line_bytes.decode("ascii", errors="ignore")
+            events.append(("nmea_line", line_str))
+            continue
+
+        # 3. Unrecognized leading noise byte(s) — skip to next 0xB5 or '$'
+        next_ubx = buf.find(bytes([UBX_SYNC_1]), 1)
+        next_dollar = buf.find(b"$", 1)
+        candidates = [p for p in (next_ubx, next_dollar) if p != -1]
+        if candidates:
+            del buf[: min(candidates)]
+        else:
+            buf.clear()
+            break
+
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +765,24 @@ class GnssFixAggregator:
             }
 
         return None
+
+    def feed_ubx_cn0(self, cn0_values: Sequence[int]) -> None:
+        """Update C/N0 telemetry from decoded UBX ``NAV-SAT`` or ``NAV-SVINFO`` values."""
+        valid = [int(c) for c in cn0_values if c is not None and int(c) > 0]
+        if valid:
+            self._last_cn0_mean = round(sum(valid) / len(valid), 2)
+            self._last_cn0_sv_count = len(valid)
+        else:
+            self._last_cn0_mean = None
+            self._last_cn0_sv_count = 0
+
+    def feed_ubx_nav_sat(self, sat_msg: Dict[str, Any]) -> None:
+        """Update C/N0 telemetry from a decoded UBX ``NAV-SAT`` dict."""
+        self.feed_ubx_cn0(sat_msg.get("cn0_values") or ())
+
+    def feed_ubx_nav_svinfo(self, svinfo_msg: Dict[str, Any]) -> None:
+        """Update C/N0 telemetry from a decoded UBX ``NAV-SVINFO`` dict."""
+        self.feed_ubx_cn0(svinfo_msg.get("cn0_values") or ())
 
     def feed_ubx_nav_pvt(
         self, pvt: Dict[str, Any], now_ts: Optional[float] = None
@@ -855,26 +1053,19 @@ class SelfHealingGnssCapture:
         device: str,
     ) -> List[Dict[str, Any]]:
         emitted: List[Dict[str, Any]] = []
-        # 1. Extract any complete UBX NAV-PVT frames first
-        for pvt in extract_ubx_nav_pvt_frames(raw_buf):
-            rec = aggregator.feed_ubx_nav_pvt(pvt)
-            emitted.append(rec)
-
-        # 2. Extract complete ASCII NMEA lines terminated by \n
-        while True:
-            nl = raw_buf.find(b"\n")
-            if nl == -1:
-                break
-            line_bytes = bytes(raw_buf[: nl + 1])
-            del raw_buf[: nl + 1]
-            # Find '$' start in case binary garbage preceded the sentence
-            dollar = line_bytes.find(b"$")
-            if dollar == -1:
-                continue
-            line_str = line_bytes[dollar:].decode("ascii", errors="ignore")
-            rec = aggregator.feed_nmea_line(line_str)
-            if rec is not None:
+        # Single-pass stream demultiplexer for UBX binary frames and ASCII NMEA lines
+        for kind, payload in demux_gnss_stream(raw_buf):
+            if kind == "ubx_nav_sat":
+                aggregator.feed_ubx_nav_sat(payload)
+            elif kind == "ubx_nav_svinfo":
+                aggregator.feed_ubx_nav_svinfo(payload)
+            elif kind == "ubx_nav_pvt":
+                rec = aggregator.feed_ubx_nav_pvt(payload)
                 emitted.append(rec)
+            elif kind == "nmea_line":
+                rec = aggregator.feed_nmea_line(payload)
+                if rec is not None:
+                    emitted.append(rec)
 
         # Guard against unbounded buffer growth on garbage serial streams
         if len(raw_buf) > 16384:
@@ -917,6 +1108,8 @@ class SelfHealingGnssCapture:
             if duration_seconds is not None and duration_seconds > 0
             else None
         )
+        if duration_seconds == 0:
+            max_cycles = 1 if max_cycles is None else min(max_cycles, 1)
         backoff = self.initial_backoff_s
         cycles = 0
         last_snap: Dict[str, Any] = {}
@@ -1012,6 +1205,8 @@ class SelfHealingGnssCapture:
                                     fix_count=self.fix_count,
                                     modem_audit_summary=self.modem_audit_summary,
                                 )
+                        if duration_seconds == 0:
+                            break
                 except (SerialDisconnectError, OSError) as exc:
                     self._log_event(
                         "device_disconnected",
