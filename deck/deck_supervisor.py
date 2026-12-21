@@ -57,6 +57,8 @@ PYTHON_BIN = "/usr/bin/python3"
 SH_BIN = "/system/bin/sh"
 AM_BIN = "/system/bin/am"
 INPUT_BIN = "/system/bin/input"
+ANDROID_CMD_TIMEOUT = 5
+KEYCODE_SLEEP = "223"
 KIOSK_PKG = "com.local.deckkiosk"
 KIOSK_ACTIVITY = "com.local.deckkiosk/.MainActivity"
 LEGACY_BLE_POLL = "/data/local/ble_poll.sh"
@@ -545,7 +547,7 @@ last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
-_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False, "sigterm_pids": set()}
 
 
 def read_battery_capacity(path=None):
@@ -678,6 +680,26 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _run_android_cmd(cmd, timeout=ANDROID_CMD_TIMEOUT):
+    """Run an Android host command with a bounded timeout and exit-code check."""
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "timed out after %ss" % timeout
+    except OSError as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        return False, "non-zero exit rc=%d" % res.returncode
+    return True, ""
+
+
 def _evaluate_battery_shedding(
     base_deck,
     snapshot,
@@ -689,6 +711,10 @@ def _evaluate_battery_shedding(
     """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
     shed_state.setdefault("shed_ui", False)
     shed_state.setdefault("shed_daemons", False)
+    sigterm_pids = shed_state.get("sigterm_pids")
+    if not isinstance(sigterm_pids, set):
+        sigterm_pids = set(sigterm_pids) if sigterm_pids else set()
+        shed_state["sigterm_pids"] = sigterm_pids
 
     cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
     cap, err = read_battery_capacity(cap_path)
@@ -698,40 +724,68 @@ def _evaluate_battery_shedding(
 
     _clear_refusal("battery_capacity", refusal_state)
 
+    if cap >= BATTERY_RESTORE_PCT:
+        if shed_state["shed_ui"] or shed_state["shed_daemons"]:
+            shed_state["shed_ui"] = False
+            shed_state["shed_daemons"] = False
+            sigterm_pids.clear()
+            log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+        else:
+            sigterm_pids.clear()
+        return
+
     if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
         shed_state["shed_ui"] = True
         log_line("[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s" % (cap, KIOSK_PKG))
         for cmd in (
-            [INPUT_BIN, "keyevent", "26"],
+            [INPUT_BIN, "keyevent", KEYCODE_SLEEP],
             [AM_BIN, "force-stop", KIOSK_PKG],
         ):
-            try:
-                subprocess.call(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                )
-            except OSError as exc:
-                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), exc))
+            ok, cmd_err = _run_android_cmd(cmd)
+            if not ok:
+                log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), cmd_err))
+    elif shed_state["shed_ui"] and is_kiosk_alive(KIOSK_PKG, snapshot):
+        log_line("[SUP] battery cap=%d%% shed_ui re-enforce: force-stop %s" % (cap, KIOSK_PKG))
+        cmd = [AM_BIN, "force-stop", KIOSK_PKG]
+        ok, cmd_err = _run_android_cmd(cmd)
+        if not ok:
+            log_line("[SUP] battery shed_ui command failed (%s): %s" % (" ".join(cmd), cmd_err))
 
+    entered_shed_daemons = False
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
+        entered_shed_daemons = True
         log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
+
+    if shed_state["shed_daemons"]:
+        next_sigterm_pids = set()
         for rel in SHED_DAEMON_REL:
             daemon_path = os.path.join(base_deck, rel)
             for pid in find_python_daemon_pids(daemon_path, snapshot):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
-
-    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
-        shed_state["shed_ui"] = False
-        shed_state["shed_daemons"] = False
-        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+                if pid in sigterm_pids:
+                    log_line("[SUP] battery shed_daemons escalating SIGKILL %s pid=%d" % (rel, pid))
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        log_line("[SUP] battery shed_daemons failed SIGKILL %s pid=%d: %s" % (rel, pid, exc))
+                        next_sigterm_pids.add(pid)
+                    else:
+                        next_sigterm_pids.add(pid)
+                else:
+                    if not entered_shed_daemons:
+                        log_line("[SUP] battery shed_daemons re-enforce SIGTERM %s pid=%d" % (rel, pid))
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as exc:
+                        log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+                    else:
+                        next_sigterm_pids.add(pid)
+        sigterm_pids.clear()
+        sigterm_pids.update(next_sigterm_pids)
 
 
 def run_cycle(
@@ -861,15 +915,9 @@ def run_cycle(
     elif is_kiosk_alive(KIOSK_PKG, snapshot):
         _clear_refusal("kiosk", state)
     else:
-        try:
-            subprocess.call(
-                [AM_BIN, "start", "-n", KIOSK_ACTIVITY],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-            )
-        except OSError as exc:
-            _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % exc, state, log_line)
+        ok, err = _run_android_cmd([AM_BIN, "start", "-n", KIOSK_ACTIVITY])
+        if not ok:
+            _record_refusal("kiosk", AM_BIN, "kiosk launch failed: %s" % err, state, log_line)
         else:
             _clear_refusal("kiosk", state)
             if kiosk_wait and kiosk_wait > 0:
