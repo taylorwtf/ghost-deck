@@ -3,8 +3,8 @@
 ```
  ██████╗ ██╗  ██╗ ██████╗ ███████╗████████╗    ██████╗ ███████╗ ██████╗██╗  ██╗
 ██╔════╝ ██║  ██║██╔═══██╗██╔════╝╚══██╔══╝    ██╔══██╗██╔════╝██╔════╝██║ ██╔╝
-██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝ 
-██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗ 
+██║  ███╗███████║██║   ██║███████╗   ██║       ██║  ██║█████╗  ██║     █████╔╝
+██║   ██║██╔══██║██║   ██║╚════██║   ██║       ██║  ██║██╔══╝  ██║     ██╔═██╗
 ╚██████╔╝██║  ██║╚██████╔╝███████║   ██║       ██████╔╝███████╗╚██████╗██║  ██╗
  ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝       ╚═════╝ ╚══════╝ ╚═════╝╚═╝  ╚═╝
 ```
@@ -160,11 +160,15 @@ A backup that skips any of these produces a chroot where every dynamic binary fa
 ### 3 — Deploy
 
 ```
-deck/                        ->  /root/deck                                     (inside the chroot)
-boot/10-a506-zap-pil.sh      ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh   (chmod 755)
-boot/99-deck.sh              ->  /data/adb/service.d/99-deck.sh                 (chmod 755)
-boot/bcb_hygiene.sh          ->  /data/adb/bcb_hygiene.sh                       (chown 0:0, chmod 700)
-boot/stage2-service.sh       ->  stage2 module service.sh
+deck/                    ->  /root/deck
+                             (inside the chroot)
+boot/10-a506-zap-pil.sh  ->  /data/adb/post-fs-data.d/10-a506-zap-pil.sh
+                             (chmod 755)
+boot/99-deck.sh          ->  /data/adb/service.d/99-deck.sh
+                             (chmod 755)
+boot/bcb_hygiene.sh      ->  /data/adb/bcb_hygiene.sh
+                             (chown 0:0, chmod 700)
+boot/stage2-service.sh   ->  stage2 module service.sh
 ```
 
 Stage your verified msm-variant Adreno 506 GPU firmware (`a506_zap.mdt`, `a506_zap.b00`,
@@ -228,35 +232,35 @@ ls -la /root/deck/logs/pstore/
 .
 ├── README.md
 ├── docs/
-│   └── reconstruction.md      # rebuild-from-dead-device notes + every device trap
-├── boot/                      # deployed under /data/adb  (Android side)
-│   ├── 10-a506-zap-pil.sh     #   post-fs-data.d hook: a506_zap PIL verify + restore
-│   ├── a506_zap.sha256.template #  SHA-256 manifest format template (no blobs in git)
-│   ├── bcb_hygiene.sh         #   one-shot BCB inspection + surgical clearing
-│   ├── flash-modem.sh         #   host fastboot modem wrapper + adb stage verifier
-│   ├── 99-deck.sh             #   service.d boot hook: mounts + PIL check + watchdog
-│   ├── stage2-service.sh      #   stage2 module: waits for deck, starts capture
-│   ├── restore-adb-keys.sh    #   overlay.d post-fs-data hook: restores adb_keys
-│   ├── patch-boot-adb-keys.sh #   host magiskboot helper to bundle operator adbkey.pub
+│   └── reconstruction.md        # rebuild-from-dead-device notes + device traps
+├── boot/                        # deployed under /data/adb (Android side)
+│   ├── 10-a506-zap-pil.sh       # post-fs-data.d: a506_zap PIL verify + restore
+│   ├── a506_zap.sha256.template # SHA-256 manifest template (no blobs in git)
+│   ├── bcb_hygiene.sh           # one-shot BCB inspection + surgical clearing
+│   ├── flash-modem.sh           # host fastboot modem wrapper + stage verifier
+│   ├── 99-deck.sh               # service.d hook: mounts + PIL check + watchdog
+│   ├── stage2-service.sh        # stage2 module: waits for deck, starts capture
+│   ├── restore-adb-keys.sh      # overlay.d post-fs-data: restores adb_keys
+│   ├── patch-boot-adb-keys.sh   # host magiskboot helper to bundle adbkey.pub
 │   └── overlay.d/
-│       └── init.deck_adb.rc   #   Magisk overlay.d init trigger for post-fs-data
-└── deck/                      # deployed to /root/deck    (inside the chroot)
-    ├── deck_server.py         #   telemetry server + API
-    ├── index.html             #   the deck UI (single file, offline assets)
+│       └── init.deck_adb.rc     # Magisk overlay.d init trigger (post-fs-data)
+└── deck/                        # deployed to /root/deck (inside the chroot)
+    ├── deck_server.py           # telemetry server + API
+    ├── index.html               # the deck UI (single file, offline assets)
     ├── map_es56.html · amap_es56.js
-    ├── rf_collector.py        #   sensor fusion -> rf.db
-    ├── rf_watchdog.py         #   alert engine
+    ├── rf_collector.py          # sensor fusion -> rf.db
+    ├── rf_watchdog.py           # alert engine
     ├── lte/
-    │   ├── lte_watch.py       #   diag supervisor
-    │   └── qcsuper/           #   vendored upstream capture tool (host ADB binaries stripped)
+    │   ├── lte_watch.py         # diag supervisor
+    │   └── qcsuper/             # vendored capture tool (host ADB stripped)
     ├── lte_decode.py · modem_log.py · gnss_log.py
     ├── talk_ptt.py · usb_pull.py
     ├── deck_supervisor.py · deck_cycle.py · deck_watchdog.sh
     ├── census.py · atdrv*.py · direct2.py · lte_dm.py · lte_restart.py
     ├── diag_check.py · db_inspect.py · rfdb.py · soak_sample.py
-    ├── assets/                #   operator portraits, splash video
-    ├── fonts/                 #   JetBrains Mono woff2 (offline)
-    ├── STAGE2_REPORT.md       #   measured phase-status report
+    ├── assets/                  # operator portraits, splash video
+    ├── fonts/                   # JetBrains Mono woff2 (offline)
+    ├── STAGE2_REPORT.md         # measured phase-status report
     └── STAGE2_5_REPORT.md
 ```
 
