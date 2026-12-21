@@ -1,3 +1,13 @@
+## 2026.12.21.3 (2026-12-21 15:42 MST)
+- #576 Prune prior RTL-SDR capture sessions and make signal shutdown interruptible 
+- #575 Validate DIAG log-mask replies and isolate per-equipment errors 
+- #574 Sync tinycap startup in hf_sweep and validate RX carriers early 
+- #573 optical_probe: install signal handlers before lock and align V4L2 checks 
+- #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
+- #570 Validate SIB-mask header and payload length in parse_ext 
+- #569 Add iptables-legacy fallback and idempotent loopback guard checks 
+- #566 Rebuild ARM64 adb_bridge with portable NDK build, manifest, and freshness gates 
+
 ## 2026.12.21.2 (2026-12-21 14:40 MST)
 - #572 lab(net_mesh_probe): add TOS-marked loopback peer server and pre-connect IP_TOS 
 - #570 Validate SIB-mask header and payload length in parse_ext 
