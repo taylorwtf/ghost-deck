@@ -1049,6 +1049,332 @@ class TestBatteryGuard(unittest.TestCase):
             with SingleInstanceLock(lock_path2):
                 pass
 
+    def test_pre_paused_pmic_restores_charge_value_on_exit(self) -> None:
+        cases = [
+            ("charging_enabled", "battery", "0", "0", "1"),
+            ("input_suspend", "battery", "1", "1", "0"),
+            ("input_suspend", "usb", "1", "1", "0"),
+        ]
+        for attr, supply, pre_paused_val, expected_pause, expected_charge in cases:
+            with self.subTest(pmic=f"{supply}/{attr}"):
+                with tempfile.TemporaryDirectory() as tmp:
+                    sys_root = _build_synthetic_sysfs(
+                        Path(tmp) / "sys",
+                        pmic_attr=attr,
+                        pmic_supply=supply,
+                        pmic_value=pre_paused_val,
+                        pmic_mode=0o644,
+                        capacity="85",
+                    )
+                    ctrl_file = sys_root / "class" / "power_supply" / supply / attr
+                    state_path = os.path.join(tmp, "guard.state")
+                    lock_path = os.path.join(tmp, "guard.lock")
+                    log_path = os.path.join(tmp, "guard.jsonl")
+                    writes = []
+
+                    def recording_write(path: str, value: str):
+                        writes.append((path, value))
+                        return safe_write_text(path, value)
+
+                    guard = BatteryGuard(
+                        interval_seconds=0.05,
+                        sys_root=str(sys_root),
+                        lock_path=lock_path,
+                        guard_state_path=state_path,
+                        log_path=log_path,
+                        env={ENV_OPT_IN: "1"},
+                        write_fn=recording_write,
+                        install_signals=False,
+                    )
+                    res = guard.run(max_cycles=1)
+                    self.assertEqual(res["status"], STATUS_OK)
+                    self.assertEqual(
+                        res["restored_pmic"],
+                        {
+                            "ok": True,
+                            "error": None,
+                            "path": str(ctrl_file),
+                            "value": expected_charge,
+                        },
+                    )
+                    self.assertEqual(
+                        writes,
+                        [
+                            (str(ctrl_file), expected_pause),
+                            (str(ctrl_file), expected_charge),
+                        ],
+                    )
+                    self.assertEqual(
+                        ctrl_file.read_text(encoding="utf-8").strip(), expected_charge
+                    )
+                    self.assertEqual(
+                        Path(state_path).read_text(encoding="utf-8").split()[0], "off"
+                    )
+
+    def test_normal_exit_restore_failure_reports_standby_and_logs_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            state_path = os.path.join(tmp, "guard.state")
+            lock_path = os.path.join(tmp, "guard.lock")
+            log_path = os.path.join(tmp, "guard.jsonl")
+            writes = []
+
+            guard: BatteryGuard
+
+            def fail_on_restore(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    guard._on_signal(signal.SIGTERM, None)
+                    return res
+                return False, "OSError: simulated restore write error"
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_on_restore,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res["exit_reason"], "signal_SIGTERM")
+            self.assertEqual(res["error"], "OSError: simulated restore write error")
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: simulated restore write error",
+                    "path": str(ctrl_file),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(restore_errors[0]["exit_reason"], "signal_SIGTERM")
+            self.assertEqual(
+                restore_errors[0]["error"], "OSError: simulated restore write error"
+            )
+            self.assertEqual(restore_errors[0]["value"], "1")
+            with SingleInstanceLock(lock_path):
+                pass
+
+    def test_early_standby_restore_failure_surfaces_restored_pmic_and_logs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: STANDBY_UNREADABLE_TELEMETRY with failed exit restore
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_unreadable",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            cap_file = sys_root / "class/power_supply/battery/capacity"
+            state_path = os.path.join(tmp, "guard_unreadable.state")
+            lock_path = os.path.join(tmp, "guard_unreadable.lock")
+            log_path = os.path.join(tmp, "guard_unreadable.jsonl")
+            writes = []
+
+            def fail_restore_unreadable(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 1:
+                    res = safe_write_text(path, value)
+                    os.unlink(cap_file)
+                    return res
+                return False, "OSError: restore failed after unreadable telemetry"
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=state_path,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_restore_unreadable,
+                install_signals=False,
+            )
+            res = guard.run()
+            self.assertEqual(res["status"], STATUS_STANDBY)
+            self.assertEqual(res["reason"], STANDBY_UNREADABLE_TELEMETRY)
+            self.assertEqual(
+                res["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: restore failed after unreadable telemetry",
+                    "path": str(ctrl_file),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            self.assertEqual(
+                Path(state_path).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(
+                restore_errors[0]["exit_reason"], STANDBY_UNREADABLE_TELEMETRY
+            )
+
+            # Case 2: STANDBY_WRITE_ERROR on cycle 1 with failed exit restore
+            sys_root2 = _build_synthetic_sysfs(
+                Path(tmp) / "sys_write_err",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file2 = sys_root2 / "class/power_supply/battery/charging_enabled"
+            cap_file2 = sys_root2 / "class/power_supply/battery/capacity"
+            state_path2 = os.path.join(tmp, "guard_write_err.state")
+            lock_path2 = os.path.join(tmp, "guard_write_err.lock")
+            log_path2 = os.path.join(tmp, "guard_write_err.jsonl")
+            writes2 = []
+
+            def fail_cycle1_and_restore(path: str, value: str):
+                writes2.append((path, value))
+                if len(writes2) == 1:
+                    res = safe_write_text(path, value)
+                    os.chmod(cap_file2, 0o644)
+                    cap_file2.write_text("35\n", encoding="utf-8")
+                    os.chmod(cap_file2, 0o444)
+                    return res
+                if len(writes2) == 2:
+                    return False, "OSError: cycle 1 write failed"
+                return False, "OSError: restore write also failed"
+
+            guard2 = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root2),
+                lock_path=lock_path2,
+                guard_state_path=state_path2,
+                log_path=log_path2,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_cycle1_and_restore,
+                install_signals=False,
+            )
+            res2 = guard2.run()
+            self.assertEqual(res2["status"], STATUS_STANDBY)
+            self.assertEqual(res2["reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(res2["error"], "OSError: cycle 1 write failed")
+            self.assertEqual(
+                res2["restored_pmic"],
+                {
+                    "ok": False,
+                    "error": "OSError: restore write also failed",
+                    "path": str(ctrl_file2),
+                    "value": "1",
+                },
+            )
+            self.assertEqual(
+                writes2,
+                [
+                    (str(ctrl_file2), "0"),
+                    (str(ctrl_file2), "1"),
+                    (str(ctrl_file2), "1"),
+                ],
+            )
+            self.assertEqual(
+                Path(state_path2).read_text(encoding="utf-8").split()[0], "standby"
+            )
+            log_records2 = [
+                json.loads(line)
+                for line in Path(log_path2).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors2 = [
+                rec for rec in log_records2 if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors2), 1)
+            self.assertEqual(restore_errors2[0]["exit_reason"], STANDBY_WRITE_ERROR)
+            self.assertEqual(
+                restore_errors2[0]["error"], "OSError: restore write also failed"
+            )
+
+    def test_unexpected_exception_logs_restore_failure_best_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys_exc_fail",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            ctrl_file = sys_root / "class/power_supply/battery/charging_enabled"
+            lock_path = os.path.join(tmp, "guard_exc_fail.lock")
+            log_path = os.path.join(tmp, "guard_exc_fail.jsonl")
+            writes = []
+
+            def fail_on_restore(path: str, value: str):
+                writes.append((path, value))
+                if len(writes) == 2:
+                    return False, "OSError: fallback restore failed"
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=lock_path,
+                guard_state_path=os.path.join(tmp, "guard_exc_fail.state"),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=fail_on_restore,
+                install_signals=False,
+            )
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=[
+                    {"capacity_pct": 85, "mW": 1500.0},
+                    RuntimeError("boom"),
+                ],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    guard.run()
+
+            self.assertEqual(writes, [(str(ctrl_file), "0"), (str(ctrl_file), "1")])
+            log_records = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            restore_errors = [
+                rec for rec in log_records if rec.get("event") == "pmic_restore_error"
+            ]
+            self.assertEqual(len(restore_errors), 1)
+            self.assertEqual(restore_errors[0]["exit_reason"], "unexpected_exception")
+            self.assertEqual(
+                restore_errors[0]["error"], "OSError: fallback restore failed"
+            )
+            with SingleInstanceLock(lock_path):
+                pass
+
 
 class TestDaemonLocksAndRuntimeDir(unittest.TestCase):
     def test_defaults_resolve_under_lab_runtime_dir_and_split_locks(self) -> None:
