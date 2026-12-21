@@ -1067,16 +1067,28 @@ class MapCore {
     if (!list.length) return this.toast("no controllable lamps in " + r.name, true);
     const p = what === "off" ? 0 : this.normalizePct(pct);
     const isOff = what === "off" || p <= 0;
+    let ok = 0, failed = 0;
     for (const e of list) {
-      if (isOff) await this.call("turn_off", { entity_id: e });
-      else await this.turnOn(e, p);
+      const res = isOff ? await this.call("turn_off", { entity_id: e }) : await this.turnOn(e, p);
+      if (res) ok++;
+      else failed++;
     }
-    this.toast(r.name + " \xB7 " + (isOff ? "off" : p + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
+    if (failed) {
+      this.toast(r.name + " \xB7 " + (isOff ? "off" : p + "%") + " \xB7 " + ok + "/" + list.length + " lamps (" + failed + " failed" + (skipped ? ", " + skipped + " unknown/unreachable skipped" : "") + ")", true);
+    } else {
+      this.toast(r.name + " \xB7 " + (isOff ? "off" : p + "%") + " \xB7 " + list.length + " lamps" + (skipped ? " (" + skipped + " unknown/unreachable, skipped)" : ""));
+    }
   }
   async runScene(sc) {
+    if (!sc) return;
+    const name = sc.name ? String(sc.name) : "scene";
+    if (!this.ha || !this.ha.connected) {
+      const reason = this.ha && this.ha.lastError ? this.ha.lastError : "Home Assistant offline";
+      return this.toast(name + ": " + reason, true);
+    }
     const rooms = sc.rooms || {};
     const scripts = sc.script || {};
-    let on = 0, off = 0, skip = 0;
+    let on = 0, off = 0, skip = 0, failed = 0;
     const fading = [];
     for (const id in scripts) {
       const r = this.L.rooms.find((x) => x.id === id);
@@ -1084,7 +1096,8 @@ class MapCore {
         await this.ha.callService("script", scripts[id], {});
         fading.push(r ? r.name : id);
       } catch (e) {
-        this.toast("script " + scripts[id] + " failed: " + e.message, true);
+        failed++;
+        this.toast("script " + scripts[id] + " failed: " + (e && e.message ? e.message : e), true);
       }
     }
     for (const id in rooms) {
@@ -1095,15 +1108,21 @@ class MapCore {
           continue;
         }
         if (!pct) {
-          off++;
-          await this.call("turn_off", { entity_id: l.e });
+          const ok = await this.call("turn_off", { entity_id: l.e });
+          if (ok) off++;
+          else failed++;
         } else {
-          on++;
-          await this.turnOn(l.e, pct);
+          const ok = await this.turnOn(l.e, pct);
+          if (ok) on++;
+          else failed++;
         }
       }
     }
-    this.toast(sc.name + " \xB7 " + on + " on / " + off + " off" + (skip ? " / " + skip + " unreachable skipped" : "") + (fading.length ? " / " + fading.join(",") + " fading out over 30 min" : "") + " \xB7 untouched rooms left alone");
+    if (failed) {
+      this.toast(name + " \xB7 " + on + " on / " + off + " off" + (fading.length ? " / " + fading.join(",") + " fading" : "") + " \xB7 " + failed + " failed" + (skip ? " (" + skip + " unreachable skipped)" : ""), true);
+    } else {
+      this.toast(name + " \xB7 " + on + " on / " + off + " off" + (skip ? " / " + skip + " unreachable skipped" : "") + (fading.length ? " / " + fading.join(",") + " fading out over 30 min" : "") + " \xB7 untouched rooms left alone");
+    }
   }
   /* ---------- animation engine ----------
        One job per entity; starting another replaces it; any user command preempts (see call()).
@@ -2214,8 +2233,16 @@ class MapCore {
     const ur = this.L.lights.filter((l) => this.unreachable(l.e)).length;
     if (!onList.length) return this.toast("every reachable mapped lamp is already off" + (ur ? " (" + ur + " unreachable)" : ""));
     if (requireConfirm && !confirm("Turn off all " + onList.length + " mapped lamps?")) return;
-    for (const l of onList) await this.call("turn_off", { entity_id: l.e });
-    this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    let ok = 0, failed = 0;
+    for (const l of onList) {
+      if (await this.call("turn_off", { entity_id: l.e })) ok++;
+      else failed++;
+    }
+    if (failed) {
+      this.toast("all off \xB7 " + ok + "/" + onList.length + " lamps (" + failed + " failed)" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""), true);
+    } else {
+      this.toast("all off \xB7 " + onList.length + " lamps" + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
+    }
   }
   bindHeader() {
     this.el("#bHome").onclick = () => this.homeVB();
