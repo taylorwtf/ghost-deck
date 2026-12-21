@@ -55,6 +55,8 @@ DEFAULT_BITS = 16
 DEFAULT_WINDOW_S = 1.5
 MIN_WINDOW_S = 1.0
 MAX_WINDOW_S = 2.0
+CAPTURE_STARTUP_TIMEOUT_S = 1.0
+CAPTURE_STARTUP_POLL_S = 0.01
 DEFAULT_CARRIER_HZ = 19000.0
 DEFAULT_CHIRP_END_HZ = 21000.0
 
@@ -119,6 +121,41 @@ def release_alsa_lock(fh):
         fh.close()
     except OSError:
         pass
+
+
+def _wait_capture_ready(
+    proc,
+    cap_wav,
+    startup_timeout_s=CAPTURE_STARTUP_TIMEOUT_S,
+    poll_s=CAPTURE_STARTUP_POLL_S,
+):
+    """Wait briefly for tinycap to initialize before starting the capture window.
+
+    Returns as soon as ``stop_requested()`` is set, ``proc`` exits early,
+    ``cap_wav`` becomes non-empty, or a ``<cap_wav>.ready`` marker appears,
+    bounded by ``startup_timeout_s`` so hung children still reach teardown.
+    """
+    if proc is None or startup_timeout_s <= 0.0:
+        return
+    ready_marker = (cap_wav + ".ready") if cap_wav else None
+    deadline = time.monotonic() + float(startup_timeout_s)
+    while time.monotonic() < deadline:
+        if stop_requested():
+            return
+        if proc.poll() is not None:
+            return
+        if cap_wav:
+            try:
+                if os.path.getsize(cap_wav) > 0:
+                    return
+            except OSError:
+                pass
+        if ready_marker and os.path.exists(ready_marker):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
+        time.sleep(min(poll_s, remaining))
 
 
 def _stop_child(proc, prefer_sigint=False, sigint_timeout=3.0):
@@ -582,7 +619,9 @@ def run_capture_probe(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
 
-        if active_mode:
+        _wait_capture_ready(cap_proc, cap_wav)
+
+        if active_mode and not stop_requested() and cap_proc.poll() is None:
             play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
             if play_dev is not None:
                 play_cmd.extend(["-d", str(play_dev)])
@@ -590,13 +629,14 @@ def run_capture_probe(
                 play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
             )
 
-        deadline = time.monotonic() + window_s
-        while time.monotonic() < deadline:
-            if stop_requested():
-                break
-            if cap_proc.poll() is not None:
-                break
-            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        if not stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + window_s
+            while time.monotonic() < deadline:
+                if stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
         rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
         base["returncode"] = rc
@@ -643,7 +683,7 @@ def run_capture_probe(
         _stop_child(play_proc, prefer_sigint=False)
         _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
         release_alsa_lock(lock_fh)
-        for path in (cap_wav, stim_wav):
+        for path in (cap_wav, (cap_wav + ".ready") if cap_wav else None, stim_wav):
             if path and os.path.exists(path):
                 try:
                     os.unlink(path)
