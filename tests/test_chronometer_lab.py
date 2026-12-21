@@ -25,6 +25,7 @@ from deck.lab.chronometer import (
     CAP_NET_BIND_SERVICE,
     CAP_SYS_TIME,
     ENV_OPT_IN,
+    MODEM_QC_STRATUM,
     STATE_LIVE_GNSS,
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
@@ -51,6 +52,7 @@ from deck.lab.chronometer.io_utils import (
 )
 from deck.lab.chronometer.ntp_server import (
     LanNtpServer,
+    MODEM_QC_ROOT_DISPERSION_S,
     NTP_LI_NONE,
     NTP_LI_UNSYNC,
     NTP_MODE_SERVER,
@@ -323,13 +325,28 @@ class TestChronometerLab(unittest.TestCase):
             self.assertIsNone(res0["active_source"])
             self.assertIsNone(res0["offset_s"])
 
-            # 2. Modem decode_state.json present & fresh -> LIVE_MODEM_QC (stratum 2)
+            # 2a. Legacy untagged decode_state.json (no qc_timescale) -> rejected (STANDBY)
             write_json_atomic(decode_state, {"qc_offset": -1.3, "offsets": {}})
+            os.utime(decode_state, (now - 5.0, now - 5.0))
+            res_legacy = fusion.poll(now_ts=now)
+            self.assertEqual(res_legacy["state"], STATE_STANDBY)
+            self.assertEqual(res_legacy["stratum"], 16)
+
+            # 2b. Modem decode_state.json present, UTC-tagged & fresh -> LIVE_MODEM_QC (stratum 12)
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -1.3,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
             os.utime(decode_state, (now - 5.0, now - 5.0))
             res1 = fusion.poll(now_ts=now)
             self.assertEqual(res1["state"], STATE_LIVE_MODEM_QC)
             self.assertEqual(res1["active_source"], "modem_qc")
-            self.assertEqual(res1["stratum"], 2)
+            self.assertEqual(res1["stratum"], MODEM_QC_STRATUM)
             self.assertAlmostEqual(res1["offset_s"], -1.3, places=3)
 
             # 3. GNSS status.json live & fresh overrides modem_qc -> LIVE_GNSS (stratum 1)
@@ -360,7 +377,7 @@ class TestChronometerLab(unittest.TestCase):
             )
             res3 = fusion.poll(now_ts=now)
             self.assertEqual(res3["state"], STATE_LIVE_MODEM_QC)
-            self.assertEqual(res3["stratum"], 2)
+            self.assertEqual(res3["stratum"], MODEM_QC_STRATUM)
 
             # 5. Stale decode_state.json -> STANDBY
             os.utime(decode_state, (now - 300.0, now - 300.0))
@@ -650,53 +667,50 @@ class TestChronometerLab(unittest.TestCase):
             ("clock_adjtime", ADJ_OFFSET_SINGLESHOT, -200_000),
         )
 
-        # Modem qc_offset deduplicates on (source, mtime, offset_s) even if local_ts advances
+        # Modem qc_offset NEVER triggers kernel slews even with apply_enabled=True & can_discipline=True
         modem_1 = TimeSample(
             source="modem_qc",
             state=STATE_LIVE_MODEM_QC,
-            stratum=2,
+            stratum=MODEM_QC_STRATUM,
             ref_id="LTE",
             ref_epoch=1766061300.25,
             local_ts=1766061300.0,
             offset_s=0.25,
             utc_time="2026-12-18T12:35:00.250000Z",
-            metadata={"decode_state_path": "/tmp/decode_state.json", "mtime": 1766061295.0},
+            metadata={
+                "decode_state_path": "/tmp/decode_state.json",
+                "mtime": 1766061295.0,
+                "qc_timescale": "utc",
+            },
         )
-        modem_1_repoll = TimeSample(
-            source="modem_qc",
-            state=STATE_LIVE_MODEM_QC,
-            stratum=2,
-            ref_id="LTE",
-            ref_epoch=1766061302.25,
-            local_ts=1766061302.0,
-            offset_s=0.25,
-            utc_time="2026-12-18T12:35:02.250000Z",
-            metadata={"decode_state_path": "/tmp/decode_state.json", "mtime": 1766061295.0},
-        )
-        st5 = d.apply(modem_1)
-        self.assertEqual(st5["applied_count"], 3)
-        self.assertEqual(st5["last_slew_us"], 250_000)
-        st6 = d.apply(modem_1_repoll)
-        self.assertEqual(st6["last_action"], "duplicate_sample_noop")
-        self.assertEqual(st6["applied_count"], 3)
-        self.assertEqual(len(libc_ok.calls), 3)
-
-        # Updated modem mtime triggers a new slew
         modem_2 = TimeSample(
             source="modem_qc",
             state=STATE_LIVE_MODEM_QC,
-            stratum=2,
+            stratum=MODEM_QC_STRATUM,
             ref_id="LTE",
             ref_epoch=1766061304.15,
             local_ts=1766061304.0,
             offset_s=0.15,
             utc_time="2026-12-18T12:35:04.150000Z",
-            metadata={"decode_state_path": "/tmp/decode_state.json", "mtime": 1766061303.0},
+            metadata={
+                "decode_state_path": "/tmp/decode_state.json",
+                "mtime": 1766061303.0,
+                "qc_timescale": "utc",
+            },
         )
-        st7 = d.apply(modem_2)
-        self.assertEqual(st7["applied_count"], 4)
-        self.assertEqual(st7["last_slew_us"], 150_000)
-        self.assertEqual(len(libc_ok.calls), 4)
+        st5 = d.apply(modem_1)
+        self.assertEqual(st5["last_action"], "readonly_untrusted_source")
+        self.assertEqual(st5["applied_count"], 2)
+        self.assertEqual(st5["last_slew_us"], 0)
+        self.assertEqual(st5["sample_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), 2)
+
+        st6 = d.apply(modem_2)
+        self.assertEqual(st6["last_action"], "readonly_untrusted_source")
+        self.assertEqual(st6["applied_count"], 2)
+        self.assertEqual(st6["last_slew_us"], 0)
+        self.assertEqual(st6["sample_slew_us"], 0)
+        self.assertEqual(len(libc_ok.calls), 2)
 
     def test_gnss_fix_loss_does_not_revive_older_jsonl_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -733,8 +747,16 @@ class TestChronometerLab(unittest.TestCase):
                     "sats": 0,
                 },
             )
-            # Fresh modem_qc available as Stratum 2 fallback
-            write_json_atomic(decode_state, {"qc_offset": -0.42, "offsets": {}})
+            # Fresh UTC-tagged modem_qc available as conservative Stratum 12 fallback
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.42,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "offsets": {},
+                },
+            )
             os.utime(decode_state, (now - 3.0, now - 3.0))
 
             fusion = ChronometerFusion(
@@ -749,7 +771,7 @@ class TestChronometerLab(unittest.TestCase):
             # Must fall back to LIVE_MODEM_QC immediately instead of reviving 10s-old JSONL row
             res_modem = fusion.poll(now_ts=now)
             self.assertEqual(res_modem["state"], STATE_LIVE_MODEM_QC)
-            self.assertEqual(res_modem["stratum"], 2)
+            self.assertEqual(res_modem["stratum"], MODEM_QC_STRATUM)
             self.assertEqual(res_modem["active_source"], "modem_qc")
 
             # Without fresh modem_qc, must drop to STANDBY (Stratum 16)
@@ -862,6 +884,194 @@ class TestChronometerLab(unittest.TestCase):
         malformed = bytearray(b"\xb5\x62" + b"Z" * (MAX_GNSS_STREAM_BUF_BYTES + 1024))
         self.assertIsNone(ingest_gnss_stream_bytes(malformed, local_ts=ref_epoch))
         self.assertLessEqual(len(malformed), MAX_GNSS_STREAM_BUF_BYTES)
+
+    def test_modem_qc_requires_utc_timescale_and_supports_qc_offset_ts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            decode_state = Path(tmp) / "decode_state.json"
+            now = parse_utc_iso("2026-12-18T12:35:00Z")
+            assert now is not None
+
+            # 1. Untagged legacy decode_state.json -> rejected
+            write_json_atomic(decode_state, {"qc_offset": 18.0, "offsets": {}})
+            os.utime(decode_state, (now - 2.0, now - 2.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 2. Explicit non-UTC timescale (e.g. "gps") -> rejected
+            write_json_atomic(
+                decode_state,
+                {"qc_offset": 18.0, "qc_timescale": "gps", "offsets": {}},
+            )
+            os.utime(decode_state, (now - 2.0, now - 2.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 3. UTC-tagged with stale qc_offset_ts (even with fresh file mtime) -> rejected
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": 0.1,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "qc_offset_ts": now - 300.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            self.assertIsNone(read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0))
+
+            # 4. UTC-tagged with fresh qc_offset_ts -> accepted with stratum 12 and metadata
+            write_json_atomic(
+                decode_state,
+                {
+                    "qc_offset": -0.2,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                    "qc_offset_ts": now - 10.0,
+                    "qc_offset_source": "local",
+                    "offsets": {},
+                },
+            )
+            os.utime(decode_state, (now - 1.0, now - 1.0))
+            sample = read_modem_qc_offset(decode_state, now_ts=now, max_age_s=120.0)
+            self.assertIsNotNone(sample)
+            assert sample is not None
+            self.assertEqual(sample.state, STATE_LIVE_MODEM_QC)
+            self.assertEqual(sample.stratum, MODEM_QC_STRATUM)
+            self.assertAlmostEqual(sample.offset_s, -0.2, places=6)
+            self.assertAlmostEqual(sample.age_s, 10.0, places=3)
+            self.assertEqual(sample.metadata.get("qc_timescale"), "utc")
+            self.assertEqual(sample.metadata.get("qc_leap_seconds"), 18)
+            self.assertEqual(sample.metadata.get("freshness_source"), "qc_offset_ts")
+            self.assertEqual(sample.metadata.get("qc_offset_source"), "local")
+
+    def test_ntp_reply_modem_qc_demoted_stratum_and_dispersion_zero_bias(self) -> None:
+        now = 1766061300.0
+        req = build_client_query(tx_unix=now - 0.05)
+        ref = NtpReferenceState(
+            state=STATE_LIVE_MODEM_QC,
+            stratum=MODEM_QC_STRATUM,
+            ref_id="LTE",
+            offset_s=0.0,
+            ref_epoch=now,
+        )
+        built = build_ntp_reply(req, ref, recv_unix=now, tx_unix=now + 0.001)
+        self.assertIsNotNone(built)
+        assert built is not None
+        reply_bytes, is_standby = built
+        self.assertFalse(is_standby)
+        dec = decode_ntp_packet(reply_bytes)
+        assert dec is not None
+        self.assertEqual(dec["li"], NTP_LI_NONE)
+        self.assertEqual(dec["stratum"], MODEM_QC_STRATUM)
+        self.assertGreaterEqual(dec["stratum"], 10)
+        self.assertEqual(dec["ref_id_ascii"], "LTE")
+        dispersion_s = dec["root_dispersion"] / 65536.0
+        self.assertGreaterEqual(dispersion_s, MODEM_QC_ROOT_DISPERSION_S)
+        self.assertGreaterEqual(dispersion_s, 2.0)
+        # Zero 18-second bias
+        self.assertAlmostEqual(dec["recv_unix"], now, places=4)
+        self.assertAlmostEqual(dec["tx_unix"], now + 0.001, places=4)
+
+    def test_slew_mode_ntp_server_does_not_double_apply_slewed_offset(self) -> None:
+        # Simulate CLOCK_REALTIME initially 500 ms behind UTC, then slewing +500 ms
+        clock_now = [1766061300.0]
+        true_utc = 1766061300.5
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        libc_ok = _FakeLibc(rc=0)
+        discipliner = ClockDiscipliner(apply_enabled=True, capabilities=caps_ok, libc=libc_ok)
+        server = LanNtpServer(bind_addr="127.0.0.1", port=0, clock_fn=lambda: clock_now[0])
+        self.assertTrue(server.start())
+        assert server.bound_port is not None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.0)
+            try:
+                # 1. GNSS sample with +500 ms offset -> discipliner slews +500 ms
+                gnss_sample = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc,
+                    local_ts=clock_now[0],
+                    offset_s=0.5,
+                    utc_time="2026-12-18T12:35:00.500000Z",
+                )
+                fusion_res = {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": 0.5,
+                    "sample": gnss_sample,
+                }
+                disc_st = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_st["mode"], "slew")
+                self.assertEqual(disc_st["last_slew_us"], 500_000)
+                self.assertEqual(disc_st["sample_slew_us"], 500_000)
+                server.update_reference(fusion_res, discipline_status=disc_st)
+
+                # Host CLOCK_REALTIME finishes the +500 ms slew -> now equals true_utc
+                clock_now[0] = true_utc
+                req = build_client_query(tx_unix=true_utc - 0.05)
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw, _ = sock.recvfrom(512)
+                rep = decode_ntp_packet(raw)
+                assert rep is not None
+                # Must serve true_utc (not true_utc + 0.500 double-applied!)
+                self.assertAlmostEqual(rep["tx_unix"], true_utc, places=4)
+
+                # 2. Second poll with SAME cached GNSS sample (duplicate_sample_noop)
+                # must STILL not double-apply the +500 ms offset
+                disc_st2 = discipliner.apply(gnss_sample)
+                self.assertEqual(disc_st2["last_action"], "duplicate_sample_noop")
+                self.assertEqual(disc_st2["last_slew_us"], 0)
+                self.assertEqual(disc_st2["sample_slew_us"], 500_000)
+                server.update_reference(fusion_res, discipline_status=disc_st2)
+
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw2, _ = sock.recvfrom(512)
+                rep2 = decode_ntp_packet(raw2)
+                assert rep2 is not None
+                self.assertAlmostEqual(rep2["tx_unix"], true_utc, places=4)
+
+                # 3. Larger +1.2s GNSS offset clamped to +500 ms slew -> residual +0.7s served
+                clock_now[0] = 1766061310.0
+                gnss_large = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=1766061311.2,
+                    local_ts=1766061310.0,
+                    offset_s=1.2,
+                    utc_time="2026-12-18T12:35:11.200000Z",
+                )
+                fusion_large = {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": 1.2,
+                    "sample": gnss_large,
+                }
+                disc_st3 = discipliner.apply(gnss_large)
+                self.assertEqual(disc_st3["last_slew_us"], 500_000)
+                server.update_reference(fusion_large, discipline_status=disc_st3)
+
+                # After +500 ms slew completes, host clock is 1766061310.5; +0.7s residual -> 1766061311.2
+                clock_now[0] = 1766061310.5
+                sock.sendto(req, ("127.0.0.1", server.bound_port))
+                raw3, _ = sock.recvfrom(512)
+                rep3 = decode_ntp_packet(raw3)
+                assert rep3 is not None
+                self.assertAlmostEqual(rep3["tx_unix"], 1766061311.2, places=4)
+            finally:
+                sock.close()
+        finally:
+            server.stop()
 
 
 if __name__ == "__main__":
