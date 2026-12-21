@@ -666,6 +666,278 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertTrue(os.path.isfile(room_state))
         self.assertTrue(os.path.isfile(room_events))
 
+    def test_transitions_only_steady_room_90s_calibration_correlation_and_once_cli(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+        lock_file = os.path.join(self.tmpdir, "rf_room_map.lock")
+
+        base_wall = 1_750_002_000.0
+        clock = {"mono": 100.0, "wall": base_wall}
+        scan_count = {"n": 0}
+        # Small steady correlated fluctuations (< motion thresholds) across 2 BSSIDs
+        deltas = [-0.2, 0.1, 0.3, -0.1, 0.2, -0.3]
+
+        class _SteadyTwoBssidSampler:
+            def __init__(self) -> None:
+                self._last_scan_mono = None
+                self._cached = None
+
+            def sample(self):
+                now_m = clock["mono"]
+                fresh = self._last_scan_mono is None or (now_m - self._last_scan_mono) >= 5.0
+                if fresh:
+                    self._last_scan_mono = now_m
+                    d = deltas[scan_count["n"] % len(deltas)]
+                    scan_count["n"] += 1
+                    self._cached = [
+                        {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0 + d},
+                        {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0 + d * 0.9},
+                    ]
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": fresh,
+                    "ambient_bssids": list(self._cached),
+                }, None
+
+            def close(self):
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_SteadyTwoBssidSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, ambient_warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Drive steady room at 2 Hz for 90s under --transitions-only (log_samples=False)
+        for step_i in range(181):
+            clock["mono"] = 100.0 + step_i * 0.5
+            clock["wall"] = base_wall + step_i * 0.5
+            motion_daemon.step()
+
+        # Verify wifi_motion_events.jsonl has zero per-sample writes
+        events = wml.read_motion_events(motion_events, limit=200)
+        self.assertTrue(all(ev.get("event") == "state_transition" for ev in events))
+
+        # Verify recent_observations in wifi_motion_state.json has >= 3 distinct timestamps in trailing 30s
+        persisted_state = wml.read_motion_state(motion_state)
+        recent = persisted_state.get("recent_observations", [])
+        self.assertGreaterEqual(len(recent), 3)
+        distinct_ts = {item["ts_epoch"] for item in recent}
+        self.assertEqual(len(distinct_ts), len(recent))
+        for ts_val in distinct_ts:
+            self.assertGreaterEqual(ts_val, clock["wall"] - 30.0 - 1e-6)
+
+        # Verify read_wifi_motion_observations + calibrate_room_baseline + compute_link_correlation_matrix
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=30.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(reason, "OK")
+        self.assertGreaterEqual(len(obs), 3)
+
+        direct_cal = rrm.calibrate_room_baseline(obs, min_samples=3, window_s=30.0, now=clock["wall"])
+        self.assertEqual(direct_cal["status"], "CALIBRATED")
+        self.assertEqual(direct_cal["reason"], "OK")
+        self.assertEqual(direct_cal["bssid_count"], 2)
+
+        room_daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+        cal = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertEqual(cal["reason"], "OK")
+        self.assertEqual(cal["bssid_count"], 2)
+
+        corr = rrm.compute_link_correlation_matrix(obs, baseline=cal)
+        self.assertEqual(len(corr["pairs"]), 1)
+        pair = corr["pairs"][0]
+        self.assertGreaterEqual(pair["overlap"], 3)
+        self.assertGreater(pair["corr"], 0.9)
+
+        # Verify rf_room_map.py --once succeeds on first read against steady-room state file
+        # Use wall-clock aligned timestamps for CLI (which uses time.time())
+        live_now = wml.time.time()
+        shift = live_now - clock["wall"]
+        cli_state = dict(persisted_state)
+        cli_state["ts_epoch"] = round(persisted_state["ts_epoch"] + shift, 3)
+        cli_state["recent_observations"] = [
+            dict(item, ts_epoch=round(item["ts_epoch"] + shift, 3))
+            for item in persisted_state["recent_observations"]
+        ]
+        cli_state_path = os.path.join(self.tmpdir, "cli_motion_state.json")
+        runtime.write_json_atomic(cli_state_path, cli_state)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rrm.main(
+                [
+                    "--once",
+                    "--json",
+                    "--motion-events",
+                    os.path.join(self.tmpdir, "missing_events.jsonl"),
+                    "--motion-state",
+                    cli_state_path,
+                    "--phy-db",
+                    os.path.join(self.tmpdir, "no_phy.db"),
+                    "--phy-jsonl",
+                    os.path.join(self.tmpdir, "no_phy.jsonl"),
+                    "--lte-dir",
+                    os.path.join(self.tmpdir, "no_lte"),
+                    "--rtl-dir",
+                    os.path.join(self.tmpdir, "no_rtl"),
+                    "--sensor-state",
+                    os.path.join(self.tmpdir, "no_sensor.json"),
+                    "--sensor-jsonl",
+                    os.path.join(self.tmpdir, "no_sensor.jsonl"),
+                    "--baseline-file",
+                    baseline_file,
+                    "--state-file",
+                    room_state,
+                    "--events-file",
+                    room_events,
+                    "--lockfile",
+                    lock_file,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_snap = json.loads(buf.getvalue())
+        self.assertEqual(cli_snap["status"], "LIVE")
+        self.assertEqual(cli_snap["bssid_count"], 2)
+        self.assertGreaterEqual(cli_snap["correlation_matrix"]["pairs"][0]["overlap"], 3)
+        self.assertGreater(cli_snap["correlation_matrix"]["pairs"][0]["corr"], 0.9)
+
+    def test_read_wifi_motion_observations_backward_compat_dedup_and_stale(self) -> None:
+        now = 1_750_003_000.0
+        legacy_state = os.path.join(self.tmpdir, "legacy_state.json")
+        events_path = os.path.join(self.tmpdir, "events.jsonl")
+
+        # 1. Legacy state file omitting recent_observations still works
+        runtime.write_json_atomic(
+            legacy_state,
+            {
+                "ts_epoch": now - 2.0,
+                "state": "STILL",
+                "sensing_mode": "associated",
+                "bssid": "aa:00:00:00:00:01",
+                "rssi_dbm": -55.0,
+                "frequency_mhz": 5180,
+            },
+        )
+        obs, reason = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=legacy_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(reason, "OK")
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["bssid_vectors"][0]["bssid"], "aa:00:00:00:00:01")
+
+        # 2. Stale state file returns WIFI_MOTION_STALE
+        obs_stale, reason_stale = rrm.read_wifi_motion_observations(
+            events_path=None,
+            state_path=legacy_state,
+            window_s=30.0,
+            now=now + 120.0,
+        )
+        self.assertEqual(obs_stale, [])
+        self.assertEqual(reason_stale, "WIFI_MOTION_STALE")
+
+        # 3. Deduplicates overlapping timestamps across events.jsonl, recent_observations, and top-level state
+        with open(events_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        merged_state = os.path.join(self.tmpdir, "merged_state.json")
+        runtime.write_json_atomic(
+            merged_state,
+            {
+                "ts_epoch": now - 2.0,
+                "state": "STILL",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.5},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.5},
+                ],
+                "recent_observations": [
+                    {
+                        "ts_epoch": now - 10.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                        ],
+                    },
+                    {
+                        "ts_epoch": now - 6.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.2},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.2},
+                        ],
+                    },
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "STILL",
+                        "sensing_mode": "unassociated_scan",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.5},
+                            {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.5},
+                        ],
+                    },
+                ],
+            },
+        )
+        merged_obs, merged_reason = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=merged_state,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(merged_reason, "OK")
+        self.assertEqual(len(merged_obs), 3)
+        self.assertEqual([o["ts"] for o in merged_obs], [now - 10.0, now - 6.0, now - 2.0])
+        # Richer 2-BSSID record won at duplicate timestamp now - 10.0
+        self.assertEqual(len(merged_obs[0]["bssid_vectors"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
