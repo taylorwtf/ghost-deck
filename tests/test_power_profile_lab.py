@@ -230,6 +230,36 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             )
             self.assertFalse(status["available"])
             self.assertEqual(status["reason"], "sysfs_not_in_proc_mounts")
+            self.assertEqual(status["partial_mounts"], [])
+
+            # 4. Partial fallback mount (battery-only bind mount) -> rejected with clear diagnostic
+            bat_subpath = f"{pop_sys}/class/power_supply/battery"
+            (proc_dir / "mounts").write_text(
+                f"proc /proc proc rw,relatime 0 0\n"
+                f"sysfs {bat_subpath} sysfs rw,relatime 0 0\n",
+                encoding="utf-8",
+            )
+            partial_status = check_sysfs_available(
+                sys_root=str(pop_sys), proc_root=str(proc_dir)
+            )
+            self.assertFalse(partial_status["available"])
+            self.assertFalse(partial_status["proc_mounts_sysfs"])
+            self.assertEqual(partial_status["reason"], "sysfs_partial_mount_only")
+            self.assertEqual(partial_status["partial_mounts"], [bat_subpath])
+            self.assertIn(bat_subpath, partial_status["diagnostic"])
+
+            # 5. Full sysfs entry at exact sys_root -> available=True, reason="ok"
+            (proc_dir / "mounts").write_text(
+                f"proc /proc proc rw,relatime 0 0\n"
+                f"sysfs {pop_sys} sysfs rw,relatime 0 0\n",
+                encoding="utf-8",
+            )
+            full_status = check_sysfs_available(
+                sys_root=str(pop_sys), proc_root=str(proc_dir)
+            )
+            self.assertTrue(full_status["available"])
+            self.assertTrue(full_status["proc_mounts_sysfs"])
+            self.assertEqual(full_status["reason"], "ok")
 
     def test_capability_probe_inventory_and_deck_server_scaling_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
