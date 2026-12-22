@@ -1,0 +1,9 @@
+{
+  "android_api": 21,
+  "binary_file": "adb_bridge",
+  "binary_sha256": "040c72a26a5f667f3672239cce62b9e13a75cfcbe0b5d1eab2aa904c11372a48",
+  "bind_address": "127.0.0.1:43555",
+  "source_file": "adb_bridge.c",
+  "source_sha256": "83ae66e1777fc7fdb81f45fd3057195353e83b73aab17d71ae9554c1ec7b6194",
+  "target_arch": "aarch64"
+}

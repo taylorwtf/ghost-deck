@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
@@ -139,10 +139,30 @@ def resolve_lte_channel(ext_header_ver, chtype):
 RFDB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 STATE_F = "/data/adb/edge-core/decode_state.json"
+LOCK_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
 LOG_PCCH_V9 = 0xB0CB
+
+EXIT_OK = 0
+EXIT_ERR = 1
+EXIT_BUSY = 2
+
+
+def _decode_lock_path():
+    if LOCK_F is not None:
+        return LOCK_F
+    return os.path.abspath(STATE_F) + ".lock"
+
+
+def _exit_code_for_result(res):
+    if isinstance(res, dict):
+        if res.get("busy"):
+            return EXIT_BUSY
+        if not res.get("ok", True):
+            return EXIT_ERR
+    return EXIT_OK
 
 import copy
 _rspec = None
@@ -221,19 +241,29 @@ def parse_ext(payload):
         ev, rrc_rel, rrc_ver, nc_rel, bearer, phy = struct.unpack_from("<BBBHBH", payload, 0)
         off = 8
     fmt = "H" if ev < 8 else "I"
-    hs = "<" + fmt + "HBH"
-    hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz + 2:
+    base_hs = "<" + fmt + "HBH"
+    base_hsz = struct.calcsize(base_hs)
+    if len(payload) < off + base_hsz:
         return None
-    if struct.unpack_from("<H", payload, off + hsz - 2)[0] == len(payload) - (off + hsz):
-        pass
-    else:
-        hs = "<" + fmt + "HB4xH"
-        hsz = struct.calcsize(hs)
-    if len(payload) < off + hsz:
-        return None
+    sib_hs = "<" + fmt + "HB4xH"
+    sib_hsz = struct.calcsize(sib_hs)
+    base_len = struct.unpack_from("<H", payload, off + base_hsz - 2)[0]
+    avail_base = len(payload) - (off + base_hsz)
+    hs = base_hs
+    hsz = base_hsz
+    if base_len != avail_base and len(payload) >= off + sib_hsz:
+        sib_len = struct.unpack_from("<H", payload, off + sib_hsz - 2)[0]
+        avail_sib = len(payload) - (off + sib_hsz)
+        if sib_len == avail_sib or (
+            (base_len == 0 or base_len > avail_base)
+            and sib_len <= avail_sib
+        ):
+            hs = sib_hs
+            hsz = sib_hsz
     freq, sfn, chtype, ln = struct.unpack_from(hs, payload, off)
     if chtype in (254, 255):
+        return None
+    if len(payload) - (off + hsz) < ln:
         return None
     body = payload[off + hsz: off + hsz + ln]
     return phy, freq, sfn, chtype, body, ev
@@ -481,7 +511,31 @@ def db_upsert_obs(ts, sim, data):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data))])
 
 def decode_once():
+    lock_path = _decode_lock_path()
+    lock_parent = os.path.dirname(os.path.abspath(lock_path))
+    if lock_parent:
+        os.makedirs(lock_parent, exist_ok=True)
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if isinstance(e, BlockingIOError) or e.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                print("decode_busy", file=sys.stderr)
+                return {"ok": False, "busy": True, "err": "decode already in progress"}
+            raise
+        try:
+            return _decode_once_locked()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock_fh.close()
+
+
+def _decode_once_locked():
     latest = []
+    db_err = None
+    decode_err = None
     try:
         st = load_state()
         known = {}
@@ -646,9 +700,11 @@ def decode_once():
             if flushed and manifest_shas:
                 st.setdefault("sha", {}).update(manifest_shas)
         except Exception as e:
+            db_err = str(e)
             print("db_err", e, file=sys.stderr)
         save_state(st)
     except Exception as e:
+        decode_err = str(e)
         st = None
         cells = {}
         latest = []
@@ -676,16 +732,35 @@ def decode_once():
     atomic_update_json(LTE_STATE, _merge_lte_state, default=dict)
     print(json.dumps({"rrc_parsed": n_parsed, "cells": len(cells),
                       "mibs": len(mibs), "pages": pages}))
+    err_msg = None
+    if decode_err is not None:
+        err_msg = "decode_err: " + decode_err
+    elif db_err is not None:
+        err_msg = "db_err: " + db_err
+    return {
+        "ok": err_msg is None,
+        "busy": False,
+        "db_err": db_err,
+        "decode_err": decode_err,
+        "err": err_msg,
+        "rrc_parsed": n_parsed,
+        "cells": len(cells),
+        "mibs": len(mibs),
+        "pages": pages,
+    }
 
 def loop():
     print("pycrate_ready:", ensure_pycrate(), flush=True)
     while True:
-        decode_once()
+        try:
+            decode_once()
+        except Exception as e:
+            print("loop_err", e, file=sys.stderr, flush=True)
         time.sleep(120)
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
-        decode_once()
+        sys.exit(_exit_code_for_result(decode_once()))
     else:
         loop()

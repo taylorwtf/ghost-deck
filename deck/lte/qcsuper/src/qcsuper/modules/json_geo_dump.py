@@ -7,6 +7,7 @@ from base64 import b64encode
 from subprocess import run
 from threading import Lock
 from json import dumps
+from logging import warning
 from time import monotonic, time
 
 from ._enable_log_mixin import EnableLogMixin, TYPES_FOR_RAW_PACKET_LOGGING
@@ -81,24 +82,49 @@ class JsonGeoDumper(EnableLogMixin):
             ):
                 lat, lng = self.diag_input.get_gps_location()
 
-                if lat and lng and (lat, lng) != (self.lat, self.lng):
+                if (
+                    lat is not None
+                    and lng is not None
+                    and (lat, lng) != (self.lat, self.lng)
+                ):
                     json_record = dumps(
                         {'lat': lat, 'lng': lng, 'timestamp': time()},
                         sort_keys=True,
                     )
 
                     self._write_record(json_record + '\n')
+                    self.lat, self.lng = lat, lng
 
                 self.last_time_geolocation_was_checked = time()
 
         if log_type in TYPES_FOR_RAW_PACKET_LOGGING:
+            if len(log_header) != 12:
+                warning(
+                    'Dismissing log type 0x%04x, invalid header size %d (expected 12)'
+                    % (log_type, len(log_header))
+                )
+                return
+
+            expected_length = unpack('<H', log_header[:2])[0]
+            actual_length = len(log_header) + len(log_payload)
+            if expected_length != actual_length:
+                warning(
+                    'Dismissing log type 0x%04x, indicating size %d instead of %d'
+                    % (
+                        log_type,
+                        expected_length,
+                        actual_length,
+                    )
+                )
+                return
+
             json_record = dumps(
                 {
                     'log_type': log_type,
                     'log_frame': b64encode(log_header + log_payload).decode(
                         'ascii'
                     ),
-                    'timestamp': time(),
+                    'timestamp': timestamp if timestamp else time(),
                 },
                 sort_keys=True,
             )
