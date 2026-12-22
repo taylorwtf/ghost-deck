@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -17,6 +18,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -27,6 +29,7 @@ from deck.lab.net_mesh_probe import (
     capabilities,
     htb_qos,
     non_interference,
+    peer_server,
     probe,
     teardown,
     wireguard,
@@ -607,22 +610,211 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(parsed[1]["dropped"], 3)
         self.assertEqual(parsed[1]["overlimits"], 12)
 
-    def test_htb_u32_sport_filter_does_not_require_ip_tos(self) -> None:
+    def test_htb_u32_dport_and_sport_filters_require_ip_tos(self) -> None:
         cmds = htb_qos.build_htb_setup_commands("wg-lab0", tc_path="/sbin/tc", control_port=8400)
         dport_filters = [c for c in cmds if "dport" in c and "8400" in c]
         sport_filters = [c for c in cmds if "sport" in c and "8400" in c]
         self.assertEqual(len(dport_filters), 1)
         self.assertEqual(len(sport_filters), 1)
 
-        # Client requests (:8400 dport) still require IP_TOS 0x10.
-        self.assertIn("tos", dport_filters[0])
-        self.assertIn(hex(htb_qos.CONTROL_IP_TOS), dport_filters[0])
-        self.assertEqual(dport_filters[0][-2:], ["flowid", "1:10"])
+        expected_tos_clause = ["match", "ip", "tos", hex(htb_qos.CONTROL_IP_TOS), "0xfc"]
+        for label, filt in (("dport", dport_filters[0]), ("sport", sport_filters[0])):
+            joined = " ".join(filt)
+            self.assertIn(
+                " ".join(expected_tos_clause),
+                joined,
+                f"Expected {label} 8400 filter to require match ip tos 0x10 0xfc: {filt}",
+            )
+            self.assertEqual(filt[-2:], ["flowid", "1:10"])
 
-        # Server replies (:8400 sport) match class 1:10 without requiring IP_TOS.
-        self.assertNotIn("tos", sport_filters[0])
-        self.assertNotIn(hex(htb_qos.CONTROL_IP_TOS), sport_filters[0])
-        self.assertEqual(sport_filters[0][-2:], ["flowid", "1:10"])
+    def test_measure_single_http_get_sets_ip_tos_before_connect(self) -> None:
+        srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=16384)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        events: List[Tuple[str, Any]] = []
+        real_socket_cls = socket.socket
+
+        class _RecordingSocket(real_socket_cls):
+            def setsockopt(self, level: int, optname: int, value: Any, *args: Any) -> None:
+                if level == socket.IPPROTO_IP and optname == socket.IP_TOS:
+                    events.append(("setsockopt_ip_tos", value))
+                super().setsockopt(level, optname, value, *args)
+
+            def connect(self, address: Any) -> None:
+                events.append(("connect", address))
+                super().connect(address)
+
+        try:
+            with mock.patch("deck.lab.net_mesh_probe.htb_qos.socket.socket", _RecordingSocket):
+                rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+                    f"http://127.0.0.1:{port}/api/meta",
+                    timeout=2.0,
+                    ip_tos=htb_qos.CONTROL_IP_TOS,
+                )
+            self.assertIsNone(err)
+            self.assertEqual(status, 200)
+            self.assertIsNotNone(rtt)
+            self.assertGreater(nbytes, 0)
+
+            tos_indices = [
+                i for i, (ev, val) in enumerate(events)
+                if ev == "setsockopt_ip_tos" and val == htb_qos.CONTROL_IP_TOS
+            ]
+            connect_indices = [i for i, (ev, _val) in enumerate(events) if ev == "connect"]
+            self.assertTrue(tos_indices, f"Expected setsockopt(IP_TOS, 0x10) call, got {events}")
+            self.assertTrue(connect_indices, f"Expected connect() call, got {events}")
+            self.assertLess(
+                tos_indices[0],
+                connect_indices[0],
+                f"Expected IP_TOS to be set before connect(), got {events}",
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_peer_http_server_per_route_tos_and_concurrent_benchmark(self) -> None:
+        srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=65536)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            phase = htb_qos.measure_control_and_bulk_phase(
+                control_url=f"http://127.0.0.1:{port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
+                samples=6,
+            )
+            self.assertEqual(phase["status"], "OK")
+            self.assertEqual(phase["samples_ok"], 6)
+            self.assertIsNotNone(phase["rtt_ms"]["p95"])
+            self.assertLess(phase["rtt_ms"]["p95"], 100.0)
+            self.assertGreater(phase["bulk"]["bytes_transferred"], 0)
+            self.assertIsNotNone(phase["bulk"]["throughput_bps"])
+            self.assertEqual(srv.last_route_tos.get("/api/meta"), htb_qos.CONTROL_IP_TOS)
+            self.assertEqual(srv.last_route_tos.get("/ring/bench.bin"), peer_server.BULK_IP_TOS)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_resolve_bulk_url_defaults_in_loopback_mode(self) -> None:
+        cfg_loopback = probe.ProbeConfig(stage2_active=True)
+        self.assertEqual(
+            probe.resolve_bulk_url(cfg_loopback),
+            "http://10.99.77.2:8400/ring/bench.bin",
+        )
+
+        cfg_explicit = probe.ProbeConfig(
+            stage2_active=True,
+            bulk_url="http://10.99.77.2:8400/ring/custom.bin",
+        )
+        self.assertEqual(
+            probe.resolve_bulk_url(cfg_explicit),
+            "http://10.99.77.2:8400/ring/custom.bin",
+        )
+
+        cfg_disabled = probe.ProbeConfig(stage2_active=True, bulk_url="")
+        self.assertIsNone(probe.resolve_bulk_url(cfg_disabled))
+
+        cfg_remote = probe.ProbeConfig(
+            stage2_active=True,
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key="cHVibGlja2V5=",
+        )
+        self.assertIsNone(probe.resolve_bulk_url(cfg_remote))
+
+        cfg_rndis = probe.ProbeConfig(
+            stage2_active=True,
+            htb_iface="rndis0",
+            allow_rndis_qdisc=True,
+        )
+        self.assertIsNone(probe.resolve_bulk_url(cfg_rndis))
+
+    def test_run_probe_loopback_starts_peer_server_and_defaults_bulk_url(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+        seen_peer_server_args: Dict[str, Any] = {}
+        seen_htb_args: Dict[str, Any] = {}
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg(**kwargs: Any) -> Dict[str, Any]:
+            return {
+                "status": "VERIFIED",
+                "reason": "OK",
+                "peer_netns": kwargs.get("peer_netns"),
+            }
+
+        def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+            seen_peer_server_args.update(kwargs)
+            return {
+                "ok": True,
+                "pid": None,
+                "bind_host": kwargs["bind_host"],
+                "port": kwargs["port"],
+                "peer_netns": kwargs["peer_netns"],
+                "error": None,
+            }
+
+        def fake_htb(**kwargs: Any) -> Dict[str, Any]:
+            seen_htb_args.update(kwargs)
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg,
+            htb_runner=fake_htb,
+            peer_server_starter=fake_peer_server,
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(seen_peer_server_args.get("bind_host"), "10.99.77.2")
+        self.assertEqual(seen_peer_server_args.get("port"), 8400)
+        self.assertEqual(
+            seen_htb_args.get("control_url"),
+            "http://10.99.77.2:8400/api/meta",
+        )
+        self.assertEqual(
+            seen_htb_args.get("bulk_url"),
+            "http://10.99.77.2:8400/ring/bench.bin",
+        )
+        self.assertTrue(report["stage2"]["peer_server"]["ok"])
 
     def test_benchmark_route_validation_and_default_tunnel_url(self) -> None:
         # Default control_url in loopback WireGuard mode targets peer tunnel IP (10.99.77.2).
@@ -748,6 +940,20 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         res_ctrl_zero = htb_qos.run_htb_stage2(run_cmd=_make_runner(ctrl_zero), **common_kwargs)
         self.assertEqual(res_ctrl_zero["status"], "STANDBY")
         self.assertEqual(res_ctrl_zero["reason"], f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:10")
+
+        # When bulk_url is None and control probes mark SYN packets before connect(),
+        # zero packets leak into class 1:20 so counter verification fails with 1:20 zero.
+        no_bulk_kwargs = dict(common_kwargs)
+        no_bulk_kwargs["bulk_url"] = None
+        res_no_bulk = htb_qos.run_htb_stage2(run_cmd=_make_runner(bulk_zero), **no_bulk_kwargs)
+        self.assertEqual(res_no_bulk["status"], "STANDBY")
+        self.assertEqual(res_no_bulk["reason"], f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
+        ok_cnt, cnt_reason, cnt_summary = htb_qos.verify_htb_class_counters(
+            htb_qos.parse_tc_class_stats(bulk_zero)
+        )
+        self.assertFalse(ok_cnt)
+        self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
+        self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
 
 
 class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
@@ -1039,6 +1245,138 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             os.path.join(self.tmpdir, "extra.key"),
             observed_plan_before_htb_replace.get("ephemeral_files", []),
         )
+
+    def test_teardown_terminates_peer_server_before_netns_del_normal_and_watchdog(self) -> None:
+        script_path = str(REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "peer_server.py")
+
+        def _spawn_real_peer_server(tag: str) -> Tuple[subprocess.Popen[str], str, int]:
+            ready_file = os.path.join(self.tmpdir, f"ready_{tag}.json")
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    script_path,
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                    "--bulk-bytes",
+                    "8192",
+                    "--ready-file",
+                    ready_file,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(ready_file) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready_file), f"peer_server ({tag}) failed to start")
+            with open(ready_file, "r", encoding="utf-8") as fh:
+                info = json.load(fh)
+            return proc, ready_file, int(info["pid"])
+
+        # 1. Normal TeardownManager.teardown() terminates peer server BEFORE ip netns del.
+        proc1, ready1, pid1 = _spawn_real_peer_server("normal")
+        pid1_alive_at_netns_del: List[bool] = []
+        try:
+            plan1 = teardown.TeardownPlan(
+                wg_interfaces=["wg-lab0", "wg-lab1"],
+                wg_netns=["wg-lab-peer-normal"],
+                ephemeral_pids=[pid1],
+                ephemeral_files=[ready1],
+                ip_path="/sbin/ip",
+                tc_path="/sbin/tc",
+            )
+
+            def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                if cmd[1:3] == ["netns", "del"]:
+                    pid1_alive_at_netns_del.append(teardown._pid_alive(pid1))
+                if cmd[1:3] == ["link", "show"]:
+                    return 1, "", "does not exist"
+                if cmd[1:3] == ["netns", "list"]:
+                    return 0, "", ""
+                return 0, "", ""
+
+            mgr = teardown.TeardownManager(
+                plan1,
+                duration_s=10,
+                runtime_dir=self.tmpdir,
+                run_cmd=fake_run,
+                install_signals=False,
+                enable_watchdog=False,
+            )
+            res = mgr.teardown()
+            self.assertEqual(pid1_alive_at_netns_del, [False])
+            self.assertIn(pid1, res["terminated_pids"])
+            self.assertTrue(res["verification"]["clean"])
+            self.assertEqual(res["verification"]["stale_pids"], [])
+            self.assertFalse(teardown._pid_alive(pid1))
+            self.assertFalse(os.path.exists(ready1))
+        finally:
+            if proc1.poll() is None:
+                proc1.kill()
+                proc1.wait(timeout=2.0)
+
+        # 2. Simulated DeadmanWatchdog timeout terminates peer server BEFORE ip netns del.
+        proc2, ready2, pid2 = _spawn_real_peer_server("watchdog")
+        try:
+            shim_log = os.path.join(self.tmpdir, "wd_peer_shim.log")
+            shim_bin = os.path.join(self.tmpdir, "wd_peer_shim.sh")
+            with open(shim_bin, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/bin/sh\n"
+                    f"if kill -0 {pid2} 2>/dev/null && ! grep -q '^State:.*Z' /proc/{pid2}/status 2>/dev/null; then alive=1; else alive=0; fi\n"
+                    f"echo \"$alive:$*\" >> {shim_log}\n"
+                    "exit 0\n"
+                )
+            os.chmod(shim_bin, 0o755)
+
+            trigger_log = os.path.join(self.tmpdir, "wd_peer_triggered.json")
+            plan2 = teardown.TeardownPlan(
+                wg_interfaces=["wg-lab0", "wg-lab1"],
+                wg_netns=["wg-lab-peer-wd"],
+                ephemeral_pids=[],
+                ephemeral_files=[ready2],
+                ip_path=shim_bin,
+                tc_path=shim_bin,
+                trigger_log_path=trigger_log,
+            )
+            wd = teardown.DeadmanWatchdog(
+                plan2,
+                duration_s=0.35,
+                runtime_dir=self.tmpdir,
+                poll_interval_s=0.05,
+            )
+            wd.arm()
+            plan2.ephemeral_pids.append(pid2)
+            wd.sync_plan()
+
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(trigger_log) and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            self.assertTrue(os.path.exists(trigger_log), "deadman watchdog did not trigger")
+            # Reap child in parent so kernel removes zombie entry.
+            try:
+                proc2.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self.assertFalse(teardown._pid_alive(pid2))
+            self.assertFalse(os.path.exists(ready2))
+            with open(trigger_log, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            self.assertIn(pid2, payload["teardown"]["terminated_pids"])
+            with open(shim_log, "r", encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh.readlines()]
+            self.assertIn("0:netns del wg-lab-peer-wd", lines)
+            wd.disarm()
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=2.0)
 
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
