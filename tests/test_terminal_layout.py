@@ -440,6 +440,196 @@ class TestTerminalLayoutCore(unittest.TestCase):
                 f"35-col table overflowed width=60: {line!r}",
             )
 
+    def test_wrap_text_equal_indent_and_edge_cases(self) -> None:
+        # Equal indents at half the viewport must not double-subtract indent width
+        lines = tl.wrap_text(
+            "abcdefghijklmno",
+            10,
+            initial_indent="     ",
+            subsequent_indent="     ",
+        )
+        self.assertEqual(lines, ["     abcde", "     fghij", "     klmno"])
+
+        # Equal 4-col indent at width=20 leaves 16 content columns per line
+        wrapped_20 = tl.wrap_text(
+            "alpha beta gamma delta epsilon",
+            20,
+            initial_indent="    ",
+            subsequent_indent="    ",
+        )
+        self.assertEqual(wrapped_20[0], "    alpha beta gamma")
+        for line in wrapped_20:
+            self.assertLessEqual(tl.display_width(line), 20)
+
+        # Indents at or above width are clamped cleanly without collapsing
+        self.assertEqual(
+            tl.wrap_text("abcdef", 4, initial_indent="    ", subsequent_indent="    "),
+            ["abcd", "ef"],
+        )
+        self.assertEqual(
+            tl.wrap_text("abcdef", 4, initial_indent="      ", subsequent_indent="      "),
+            ["abcd", "ef"],
+        )
+
+        # Combining-mark indent with len(indent) >= w but display_width(indent) < w
+        comb_ind = "e\u0301e\u0301"  # len=4, display_width=2
+        comb_lines = tl.wrap_text(
+            "abcd",
+            4,
+            initial_indent=comb_ind,
+            subsequent_indent=comb_ind,
+        )
+        self.assertEqual(comb_lines, [comb_ind + "ab", comb_ind + "cd"])
+        for line in comb_lines:
+            self.assertLessEqual(tl.display_width(line), 4)
+
+        # Tab indents expand before width clamping
+        self.assertEqual(
+            tl.wrap_text("abcdef", 6, initial_indent="\t", subsequent_indent="\t"),
+            ["abcdef"],
+        )
+        tab_ind_lines = tl.wrap_text(
+            "abcdefgh",
+            12,
+            initial_indent="\t",
+            subsequent_indent="\t",
+        )
+        self.assertEqual(tab_ind_lines, ["        abcd", "        efgh"])
+        for line in tab_ind_lines:
+            self.assertNotIn("\t", line)
+            self.assertLessEqual(tl.display_width(line), 12)
+
+        # Narrow render_kv_section and render_kv_cards use full width after equal indents
+        kv_lines = tl.render_kv_section(
+            [("very_long_section_key_name", "alpha beta gamma delta")],
+            width=24,
+            indent="  ",
+        )
+        # Key line + wrapped value with 4-col indent (20 content cols available)
+        self.assertIn("    alpha beta gamma", kv_lines)
+        for line in kv_lines:
+            self.assertLessEqual(tl.display_width(line), 24)
+
+        card_lines = tl.render_kv_cards(
+            [("CARD", [("very_long_field_key_name", "alpha beta gamma delta")])],
+            width=24,
+        )
+        self.assertIn("    alpha beta gamma", card_lines)
+        for line in card_lines:
+            self.assertLessEqual(tl.display_width(line), 24)
+
+    def test_ansi_tab_expansion_in_boxes_panels_and_primitives(self) -> None:
+        # ANSI-styled box with tabs matches plain box width and visible alignment
+        plain_box = tl.render_box(["A\tB"], width=20, ascii_only=True)
+        ansi_box = tl.render_box(["\x1b[32mA\tB\x1b[0m"], width=20, ascii_only=True)
+        self.assertEqual([tl.strip_ansi(line) for line in ansi_box], plain_box)
+        for line in ansi_box:
+            self.assertNotIn("\t", line)
+            self.assertEqual(tl.display_width(line), 20)
+
+        # Multi-section panel with tabs in ANSI lines
+        plain_panel = tl.render_panel([["K\tV"], ["X\tY"]], width=20, ascii_only=True)
+        ansi_panel = tl.render_panel(
+            [["\x1b[36mK\tV\x1b[0m"], ["\x1b[33mX\tY\x1b[0m"]],
+            width=20,
+            ascii_only=True,
+        )
+        self.assertEqual([tl.strip_ansi(line) for line in ansi_panel], plain_panel)
+        for line in ansi_panel:
+            self.assertNotIn("\t", line)
+            self.assertEqual(tl.display_width(line), 20)
+
+        # truncate_text and pad_text expand tabs using visible columns
+        trunc_tab = tl.truncate_text("\x1b[32mA\tB\x1b[0m", 6)
+        self.assertNotIn("\t", trunc_tab)
+        self.assertEqual(tl.display_width(trunc_tab), 6)
+        self.assertEqual(tl.strip_ansi(trunc_tab), "A  ...")
+
+        pad_tab = tl.pad_text("\x1b[32mA\tB\x1b[0m", 12)
+        self.assertNotIn("\t", pad_tab)
+        self.assertEqual(tl.display_width(pad_tab), 12)
+        self.assertEqual(tl.strip_ansi(pad_tab), "A       B   ")
+
+    def test_sgr_reset_isolation_in_truncate_pad_box_titles_and_tables(self) -> None:
+        # Unclosed SGR in non-truncating truncate_text gets closed
+        unclosed = "\x1b[31mALERT"
+        self.assertEqual(tl.truncate_text(unclosed, 10), "\x1b[31mALERT\x1b[0m")
+
+        # Already-closed SGR must not gain duplicate resets
+        closed = "\x1b[32mPASS\x1b[0m"
+        self.assertEqual(tl.truncate_text(closed, 10), closed)
+        self.assertEqual(tl.pad_text(closed, 8, align="left"), closed + "    ")
+        self.assertEqual(tl.pad_text(closed, 8, align="right"), "    " + closed)
+
+        # pad_text closes unclosed SGR before padding spaces
+        self.assertEqual(
+            tl.pad_text(unclosed, 8, align="left"),
+            "\x1b[31mALERT\x1b[0m   ",
+        )
+        self.assertEqual(
+            tl.pad_text(unclosed, 8, align="right"),
+            "   \x1b[31mALERT\x1b[0m",
+        )
+        self.assertEqual(
+            tl.pad_text(unclosed, 9, align="center"),
+            "  \x1b[31mALERT\x1b[0m  ",
+        )
+
+        # Box and panel titles with unclosed SGR do not leak into border characters
+        for rendered in (
+            tl.render_box(["ok"], width=20, title="\x1b[31mALERT", ascii_only=True),
+            tl.render_panel([["ok"]], width=20, title="\x1b[31mALERT", ascii_only=True),
+        ):
+            top = rendered[0]
+            self.assertEqual(tl.display_width(top), 20)
+            self.assertIn("\x1b[31mALERT\x1b[0m", top)
+            active: list[str] = []
+            tl._advance_sgr_state(active, top)
+            self.assertEqual(active, [])
+
+        # Non-wrapped render_table cells with unclosed SGR do not leak into next column
+        cols = [
+            tl.TableColumn(key="status", header="STATUS", min_width=6, wrap=False),
+            tl.TableColumn(key="detail", header="DETAIL", min_width=6, wrap=False),
+        ]
+        rows = [{"status": "\x1b[31mFAIL", "detail": "plain"}]
+        table_lines = tl.render_table(cols, rows, width=80)
+        data_row = table_lines[2]
+        self.assertIn("\x1b[31mFAIL\x1b[0m", data_row)
+        prefix_before_detail = data_row.split("plain")[0]
+        active_before_detail: list[str] = []
+        tl._advance_sgr_state(active_before_detail, prefix_before_detail)
+        self.assertEqual(active_before_detail, [])
+
+    def test_zero_width_mn_me_marks_and_clustering(self) -> None:
+        marks = ("\ufe0e", "\ufe0f", "\u20dd", "\u034f")
+        for mark in marks:
+            self.assertEqual(tl.char_width(mark), 0)
+            cluster = "A" + mark
+            self.assertEqual(tl.display_width(cluster), 1)
+            self.assertEqual(tl.display_width("\x1b[32m" + cluster + "\x1b[0m"), 1)
+            # Mark stays attached to base glyph during tokenization and slicing
+            tokens = list(tl._iter_ansi_tokens(cluster + "B"))
+            self.assertEqual(tokens, [(False, cluster, 1), (False, "B", 1)])
+            self.assertEqual(tl.wrap_text(cluster + "B", 1), [cluster, "B"])
+            self.assertEqual(
+                tl.wrap_text("\x1b[32m" + cluster + "B\x1b[0m", 1),
+                ["\x1b[32m" + cluster + "\x1b[0m", "\x1b[32mB\x1b[0m"],
+            )
+            self.assertEqual(tl.pad_text(cluster, 4), cluster + "   ")
+            self.assertEqual(tl.display_width(tl.pad_text(cluster, 4)), 4)
+
+        # Leading combining marks with no base character emit as zero-width tokens safely
+        leading = "\ufe0f\u20ddA\ufe0e"
+        self.assertEqual(
+            list(tl._iter_ansi_tokens(leading)),
+            [(False, "\ufe0f", 0), (False, "\u20dd", 0), (False, "A\ufe0e", 1)],
+        )
+        self.assertEqual(tl.display_width(leading), 1)
+        self.assertEqual(tl.wrap_text(leading, 1), [leading])
+        self.assertEqual(tl.truncate_text(leading, 1), leading)
+        self.assertEqual(tl.pad_text(leading, 3), leading + "  ")
+
 
 class TestProbeFormatterWidthCompliance(unittest.TestCase):
     def _assert_all_lines_fit(self, output: str, max_width: int, label: str) -> None:
