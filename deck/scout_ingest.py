@@ -30,6 +30,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
@@ -43,6 +44,7 @@ from state_io import RotatingJsonlWriter
 CADENCE_S = 10.0
 MIN_CADENCE_S = 1.0
 MAX_CADENCE_S = 3600.0
+DEFAULT_ADB_PORT = 5555
 ADB_CONNECT_TIMEOUT_S = 10.0
 ADB_CMD_TIMEOUT_S = 15.0
 MAX_BACKOFF_S = 120.0
@@ -114,11 +116,20 @@ _PROVIDER_PRIORITY = {
 }
 
 _STOP_REQUESTED = False
+_STOP_EVENT = threading.Event()
 
 
 def _handle_stop_signal(_signum, _frame):
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
+    _STOP_EVENT.set()
+
+
+def _sleep_interruptible(seconds):
+    """Sleep up to `seconds`, waking immediately if a stop signal arrives."""
+    if seconds <= 0 or _STOP_REQUESTED:
+        return
+    _STOP_EVENT.wait(timeout=seconds)
 
 
 def _parse_positive_float(raw, default, min_val=0.1, max_val=None):
@@ -150,7 +161,8 @@ def validate_adb_target(raw):
         port = int(port_str)
         if not (1 <= port <= 65535):
             return None
-    return target
+        return target
+    return "%s:%d" % (target, DEFAULT_ADB_PORT)
 
 
 def resolve_adb_bin(configured=None):
@@ -650,26 +662,58 @@ def _adb_output_has_error(stdout, stderr):
     return False
 
 
-def adb_connect(target, adb_bin="adb", timeout_s=ADB_CONNECT_TIMEOUT_S):
-    """Connect to wireless adb target with bounded timeout. Returns (ok, detail)."""
+def _adb_output_has_already_connected(stdout, stderr):
+    combined = ((stdout or "") + "\n" + (stderr or "")).lower()
+    return "already connected to" in combined
+
+
+def adb_disconnect(target, adb_bin="adb", timeout_s=ADB_CONNECT_TIMEOUT_S):
+    """Disconnect a wireless adb target with bounded timeout. Returns (ok, detail)."""
     try:
         r = subprocess.run(
-            [adb_bin, "connect", target],
+            [adb_bin, "disconnect", target],
             capture_output=True,
             text=True,
             timeout=timeout_s,
             shell=False,
         )
     except subprocess.TimeoutExpired:
-        return False, "adb connect timed out after %.1fs" % timeout_s
+        return False, "adb disconnect timed out after %.1fs" % timeout_s
     except OSError as exc:
-        return False, "adb exec failed: %s" % exc
+        return False, "adb disconnect exec failed: %s" % exc
 
     out = (r.stdout or "").strip()
     err = (r.stderr or "").strip()
     if r.returncode != 0 or _adb_output_has_error(out, err):
-        return False, (err or out or ("adb connect rc=%d" % r.returncode))
-    return True, out or "connected"
+        return False, (err or out or ("adb disconnect rc=%d" % r.returncode))
+    return True, out or "disconnected"
+
+
+def adb_connect(target, adb_bin="adb", timeout_s=ADB_CONNECT_TIMEOUT_S):
+    """Connect to wireless adb target with bounded timeout. Returns (ok, detail)."""
+    for attempt in range(2):
+        try:
+            r = subprocess.run(
+                [adb_bin, "connect", target],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "adb connect timed out after %.1fs" % timeout_s
+        except OSError as exc:
+            return False, "adb exec failed: %s" % exc
+
+        out = (r.stdout or "").strip()
+        err = (r.stderr or "").strip()
+        if r.returncode != 0 or _adb_output_has_error(out, err):
+            return False, (err or out or ("adb connect rc=%d" % r.returncode))
+        if attempt == 0 and _adb_output_has_already_connected(out, err):
+            adb_disconnect(target, adb_bin=adb_bin, timeout_s=timeout_s)
+            continue
+        return True, out or "connected"
+    return False, "adb connect failed"
 
 
 def adb_shell(target, remote_args, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S):
@@ -735,6 +779,7 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
         target, ["dumpsys", "telephony.registry"], adb_bin=adb_bin, timeout_s=timeout_s
     )
     if not ok_tel:
+        adb_disconnect(target, adb_bin=adb_bin, timeout_s=connect_timeout_s)
         return {
             "ok": False,
             "connected": False,
@@ -751,6 +796,7 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
         target, ["dumpsys", "location"], adb_bin=adb_bin, timeout_s=timeout_s
     )
     if not ok_loc:
+        adb_disconnect(target, adb_bin=adb_bin, timeout_s=connect_timeout_s)
         return {
             "ok": False,
             "connected": False,
@@ -909,6 +955,7 @@ def _cell_signature(cells):
 def main():
     global _STOP_REQUESTED
     _STOP_REQUESTED = False
+    _STOP_EVENT.clear()
     try:
         signal.signal(signal.SIGTERM, _handle_stop_signal)
         signal.signal(signal.SIGINT, _handle_stop_signal)
@@ -1090,7 +1137,7 @@ def main():
 
             if _STOP_REQUESTED:
                 break
-            time.sleep(sleep_s)
+            _sleep_interruptible(sleep_s)
     finally:
         try:
             fh.close()

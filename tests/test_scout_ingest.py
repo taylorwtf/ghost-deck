@@ -4,11 +4,13 @@ import errno
 import fcntl
 import json
 import os
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -240,9 +242,39 @@ class TestTrustedConfig(unittest.TestCase):
         self.assertIn("trusted config rejected", cfg_sym["error"])
 
     def test_invalid_adb_targets_rejected(self):
-        for bad in ("", "   ", "-e", "192.168.1.1;rm -rf /", "192.168.1.1:99999", "host name:5555"):
+        for bad in (
+            "",
+            "   ",
+            "-e",
+            "192.168.1.1;rm -rf /",
+            "192.168.1.1:0",
+            "192.168.1.1:65536",
+            "192.168.1.1:99999",
+            "[fe80::1]:0",
+            "[fe80::1]:65536",
+            "host name:5555",
+        ):
             self.assertIsNone(scout_ingest.validate_adb_target(bad), f"expected None for {bad!r}")
         self.assertEqual(scout_ingest.validate_adb_target("192.168.43.1:5555"), "192.168.43.1:5555")
+
+    def test_bare_adb_targets_normalized_with_default_port(self):
+        self.assertEqual(scout_ingest.DEFAULT_ADB_PORT, 5555)
+        self.assertEqual(scout_ingest.validate_adb_target("192.168.43.1"), "192.168.43.1:5555")
+        self.assertEqual(scout_ingest.validate_adb_target("  10.0.0.5  "), "10.0.0.5:5555")
+        self.assertEqual(scout_ingest.validate_adb_target("scout.local"), "scout.local:5555")
+        self.assertEqual(scout_ingest.validate_adb_target("[fe80::1]"), "[fe80::1]:5555")
+        # Explicit valid ports remain unchanged
+        self.assertEqual(scout_ingest.validate_adb_target("192.168.43.1:5556"), "192.168.43.1:5556")
+        self.assertEqual(scout_ingest.validate_adb_target("scout.local:1"), "scout.local:1")
+        self.assertEqual(scout_ingest.validate_adb_target("[fe80::1]:65535"), "[fe80::1]:65535")
+
+        with mock.patch.dict(os.environ, {"SCOUT_ADB_TARGET": "192.168.43.1"}, clear=False):
+            cfg = scout_ingest.load_scout_config(
+                config_path=os.path.join(self.tmpdir.name, "missing.json"),
+                require_root_owner=False,
+            )
+        self.assertEqual(cfg["target"], "192.168.43.1:5555")
+        self.assertEqual(cfg["source"], "env")
 
 
 class TestAdbPollingAndTimeouts(unittest.TestCase):
@@ -289,6 +321,150 @@ class TestAdbPollingAndTimeouts(unittest.TestCase):
         self.assertEqual(scout_ingest.compute_backoff_s(10.0, 3), 40.0)
         self.assertEqual(scout_ingest.compute_backoff_s(10.0, 10), scout_ingest.MAX_BACKOFF_S)
 
+    def test_adb_disconnect_handles_success_timeout_and_oserror(self):
+        ok_proc = subprocess.CompletedProcess(
+            args=["adb", "disconnect", "10.0.0.2:5555"],
+            returncode=0,
+            stdout="disconnected 10.0.0.2:5555\n",
+            stderr="",
+        )
+        with mock.patch.object(scout_ingest.subprocess, "run", return_value=ok_proc) as run_mock:
+            ok, detail = scout_ingest.adb_disconnect("10.0.0.2:5555", timeout_s=4.0)
+        self.assertTrue(ok)
+        self.assertIn("disconnected", detail)
+        self.assertEqual(run_mock.call_args[0][0], ["adb", "disconnect", "10.0.0.2:5555"])
+        self.assertEqual(run_mock.call_args[1]["shell"], False)
+        self.assertEqual(run_mock.call_args[1]["timeout"], 4.0)
+
+        with mock.patch.object(
+            scout_ingest.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd=["adb", "disconnect", "10.0.0.2:5555"], timeout=4.0),
+        ):
+            ok, detail = scout_ingest.adb_disconnect("10.0.0.2:5555", timeout_s=4.0)
+        self.assertFalse(ok)
+        self.assertIn("timed out", detail)
+
+        with mock.patch.object(
+            scout_ingest.subprocess,
+            "run",
+            side_effect=OSError(errno.ENOENT, "adb not found"),
+        ):
+            ok, detail = scout_ingest.adb_disconnect("10.0.0.2:5555", timeout_s=4.0)
+        self.assertFalse(ok)
+        self.assertIn("exec failed", detail)
+
+    def test_adb_connect_already_connected_disconnects_and_retries_once(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="already connected to 10.0.0.2:5555\n", stderr=""
+                )
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="disconnected 10.0.0.2:5555\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="connected to 10.0.0.2:5555\n", stderr=""
+            )
+
+        with mock.patch.object(scout_ingest.subprocess, "run", side_effect=fake_run):
+            ok, detail = scout_ingest.adb_connect("10.0.0.2:5555", timeout_s=5.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(detail, "connected to 10.0.0.2:5555")
+        self.assertEqual(
+            calls,
+            [
+                ["adb", "connect", "10.0.0.2:5555"],
+                ["adb", "disconnect", "10.0.0.2:5555"],
+                ["adb", "connect", "10.0.0.2:5555"],
+            ],
+        )
+
+    def test_adb_connect_already_connected_retry_failure_propagates(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="already connected to 10.0.0.2:5555\n", stderr=""
+                )
+            if len(calls) == 2:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="disconnected 10.0.0.2:5555\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="cannot connect to 10.0.0.2:5555: Connection refused\n", stderr=""
+            )
+
+        with mock.patch.object(scout_ingest.subprocess, "run", side_effect=fake_run):
+            ok, detail = scout_ingest.adb_connect("10.0.0.2:5555", timeout_s=5.0)
+
+        self.assertFalse(ok)
+        self.assertIn("cannot connect", detail)
+        self.assertEqual(len(calls), 3)
+
+    def test_poll_scout_disconnects_on_telephony_shell_failure_without_masking_error(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[1:3] == ["-s", "10.0.0.2:5555"]:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout="", stderr="error: device offline\n"
+                )
+            raise OSError(errno.EIO, "disconnect io error")
+
+        with mock.patch.object(scout_ingest.subprocess, "run", side_effect=fake_run):
+            res = scout_ingest.poll_scout("10.0.0.2:5555", connected=True)
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["connected"])
+        self.assertEqual(res["error"], "error: device offline")
+        self.assertEqual(
+            calls,
+            [
+                ["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "telephony.registry"],
+                ["adb", "disconnect", "10.0.0.2:5555"],
+            ],
+        )
+
+    def test_poll_scout_disconnects_on_location_shell_failure_without_masking_error(self):
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if "telephony.registry" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=LINEAGEOS_22_TELEPHONY_B66, stderr=""
+                )
+            if "location" in cmd:
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout="", stderr="error: device offline\n"
+                )
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5.0)
+
+        with mock.patch.object(scout_ingest.subprocess, "run", side_effect=fake_run):
+            res = scout_ingest.poll_scout("10.0.0.2:5555", connected=True)
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["connected"])
+        self.assertEqual(res["error"], "error: device offline")
+        self.assertEqual(res["telephony_raw"], LINEAGEOS_22_TELEPHONY_B66)
+        self.assertEqual(
+            calls,
+            [
+                ["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "telephony.registry"],
+                ["adb", "-s", "10.0.0.2:5555", "shell", "dumpsys", "location"],
+                ["adb", "disconnect", "10.0.0.2:5555"],
+            ],
+        )
+
 
 class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
     def setUp(self):
@@ -327,7 +503,7 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
             mock.patch.object(scout_ingest, "load_scout_config", side_effect=fake_load_cfg),
             mock.patch.object(scout_ingest, "poll_scout", side_effect=fake_poll),
             mock.patch.object(scout_ingest.time, "time", side_effect=fake_time),
-            mock.patch.object(scout_ingest.time, "sleep", side_effect=fake_sleep),
+            mock.patch.object(scout_ingest, "_sleep_interruptible", side_effect=fake_sleep),
             self.assertRaises(_StopLoop),
         ):
             scout_ingest.main()
@@ -425,6 +601,64 @@ class TestDaemonLoopAndDeckServerIntegration(unittest.TestCase):
 
         # Loopback security preserved
         self.assertEqual(deck_server.DEFAULT_BIND_HOST, "127.0.0.1")
+
+    def test_sigterm_wakes_sleep_immediately_and_repeated_main_resets_stop_event(self):
+        cfg_long = {
+            "target": None,
+            "cadence_s": 60.0,
+            "adb_timeout_s": 10.0,
+            "adb_connect_timeout_s": 10.0,
+            "adb_bin": "adb",
+            "source": "unconfigured",
+            "error": None,
+        }
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+
+        def run_once_with_sigterm():
+            writer = _MemoryWriter()
+            lock_mock = mock.MagicMock()
+            entered_sleep = threading.Event()
+            real_sleep = scout_ingest._sleep_interruptible
+
+            def spy_sleep(seconds):
+                entered_sleep.set()
+                real_sleep(seconds)
+
+            def send_sigterm():
+                if entered_sleep.wait(timeout=2.0):
+                    time.sleep(0.02)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            killer = threading.Thread(target=send_sigterm, daemon=True)
+            killer.start()
+            t_start = time.monotonic()
+            with (
+                mock.patch.object(scout_ingest, "RFDB", self.db_path),
+                mock.patch.object(scout_ingest, "acquire_lock", return_value=lock_mock),
+                mock.patch.object(scout_ingest, "open_log_writer", return_value=writer),
+                mock.patch.object(scout_ingest, "load_scout_config", return_value=cfg_long),
+                mock.patch.object(scout_ingest, "_sleep_interruptible", side_effect=spy_sleep),
+            ):
+                scout_ingest.main()
+            elapsed = time.monotonic() - t_start
+            killer.join(timeout=2.0)
+            self.assertTrue(entered_sleep.is_set(), "main() never entered interruptible sleep")
+            self.assertLess(elapsed, 2.0, f"SIGTERM wakeup took too long: {elapsed:.2f}s")
+            lock_mock.close.assert_called_once()
+
+        try:
+            # First run exits promptly on SIGTERM
+            run_once_with_sigterm()
+            self.assertTrue(scout_ingest._STOP_REQUESTED)
+            self.assertTrue(scout_ingest._STOP_EVENT.is_set())
+            # Second run resets both _STOP_REQUESTED and _STOP_EVENT on entry and blocks until SIGTERM again
+            run_once_with_sigterm()
+        finally:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
+            scout_ingest._STOP_REQUESTED = False
+            scout_ingest._STOP_EVENT.clear()
 
 
 class TestLockfileAndSupervisorRegistration(unittest.TestCase):
