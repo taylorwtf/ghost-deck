@@ -25,6 +25,36 @@ READF_ALLOWED_FILENAMES = (
     "usb_pull_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+try:
+    from rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        TELEMETRY_TABLES,
+        USB_DIAG_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+        table_exists,
+        table_has_column,
+        upsert_fleet_node,
+        validate_node_id,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.rfdb_fleet import (
+        DEFAULT_NODE_ID,
+        TELEMETRY_TABLES,
+        USB_DIAG_NODE_ID,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+        table_exists,
+        table_has_column,
+        upsert_fleet_node,
+        validate_node_id,
+    )
+try:
+    from rf_collector import is_valid_wifi_row
+except ImportError:  # pragma: no cover - package import path
+    from deck.rf_collector import is_valid_wifi_row
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
@@ -2025,7 +2055,47 @@ def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
 
 def wr_db():
-    return sqlite3.connect(RFDB)
+    return sqlite3.connect(RFDB, timeout=15)
+
+
+_HISTS_FULL_NODE_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE node_id = ? AND ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT r.key, r.ts, r.v
+FROM top_keys tk
+JOIN rssi_hist r ON r.key = tk.key AND r.node_id = ? AND r.ts >= ?
+ORDER BY r.key, r.ts
+"""
+
+_HISTS_BUCKETED_NODE_SQL = """
+WITH bucketed AS (
+    SELECT
+        key,
+        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(ts) AS ts,
+        ROUND(AVG(v), 1) AS v,
+        MAX(ts) AS max_ts
+    FROM rssi_hist
+    WHERE node_id = ? AND ts >= ?
+    GROUP BY bkt, +key
+)
+SELECT key, ts, v
+FROM bucketed
+WHERE key IN (
+    SELECT key
+    FROM bucketed
+    GROUP BY key
+    ORDER BY MAX(max_ts) DESC
+    LIMIT ?
+)
+ORDER BY key, bkt
+"""
 
 
 HISTS_KEY_LIMIT = 60
@@ -2083,19 +2153,28 @@ def _hists_bucket_params(mins):
     return bucket_s, max_buckets
 
 
-def _hists_query_spec(mins, t0):
+def _hists_query_spec(mins, t0, node_id=None):
     """Return (sql, params) for a single indexed /api/hists query."""
     bucket_s, max_buckets = _hists_bucket_params(mins)
+    if node_id is not None:
+        if bucket_s <= 0:
+            return _HISTS_FULL_NODE_SQL, (node_id, t0, HISTS_KEY_LIMIT, node_id, t0)
+        return _HISTS_BUCKETED_NODE_SQL, (max_buckets - 1, t0, bucket_s, node_id, t0, HISTS_KEY_LIMIT)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
     return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
 
 
-def query_hists(conn, mins=40, now=None):
+def query_hists(conn, mins=40, now=None, node_id=None):
     """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
     mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
     t0 = (time.time() if now is None else float(now)) - mins * 60
-    sql, params = _hists_query_spec(mins, t0)
+    effective_node = node_id
+    if node_id is not None and not table_has_column(conn, "rssi_hist", "node_id"):
+        if node_id != get_local_node_id():
+            return {}
+        effective_node = None
+    sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
     out = {}
     for k, ts, v in conn.execute(sql, params):
         pts = out.get(k)
@@ -2105,15 +2184,46 @@ def query_hists(conn, mins=40, now=None):
             pts.append([round(ts), v])
     return out
 
-def wifi_rows(n=24, conn=None):
+def wifi_rows(n=24, conn=None, node_id=None):
     own = conn is None
     c = conn
     try:
         if own:
             c = s2_db()
-        return [dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last"), r))
-                for r in c.execute("select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
-                                   "from wifi order by last desc limit ?", (n,))]
+        has_node = table_has_column(c, "wifi", "node_id")
+        if has_node:
+            if node_id is not None:
+                cur = c.execute(
+                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
+                    "from wifi where node_id=? order by last desc limit ?",
+                    (node_id, n),
+                )
+            else:
+                cur = c.execute(
+                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
+                    "from wifi order by last desc limit ?",
+                    (n,),
+                )
+            return [
+                dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"), r))
+                for r in cur
+            ]
+        local_nid = get_local_node_id()
+        if node_id is not None and node_id != local_nid:
+            return []
+        return [
+            dict(
+                zip(
+                    ("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"),
+                    tuple(r) + (local_nid,),
+                )
+            )
+            for r in c.execute(
+                "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                "from wifi order by last desc limit ?",
+                (n,),
+            )
+        ]
     except Exception:
         return []
     finally:
@@ -2155,14 +2265,27 @@ def ring_files(usb_entries=None):
     out.sort(key=lambda r: r["name"])
     return out[-40:]
 
-def hist_bundle():
+def hist_bundle(node_id=None):
     import collections, time as _t
     nowS = _t.time()
     out = {"phy": [], "cellcounts": [], "events": []}
+    if node_id is not None:
+        out["node_id"] = node_id
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select ts,rssi from phy where ts>? order by ts",
-                             (nowS - 86400,)).fetchall()
+            local_nid = get_local_node_id()
+            if node_id is not None and table_has_column(c, "phy", "node_id"):
+                rows = c.execute(
+                    "select ts,rssi from phy where node_id=? and ts>? order by ts",
+                    (node_id, nowS - 86400),
+                ).fetchall()
+            elif node_id is not None and node_id != local_nid:
+                rows = []
+            else:
+                rows = c.execute(
+                    "select ts,rssi from phy where ts>? order by ts",
+                    (nowS - 86400,),
+                ).fetchall()
             n = len(rows)
             if n > 400:
                 last = n - 1
@@ -2171,8 +2294,19 @@ def hist_bundle():
                 sampled = rows
             out["phy"] = [[int(a), b] for a, b in sampled]
             seen_hours = collections.defaultdict(set)
-            for (ts, sim, data) in c.execute(
-                    "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
+            if node_id is not None and table_has_column(c, "cells", "node_id"):
+                cell_cur = c.execute(
+                    "select ts,sim,data from cells where node_id=? and ts>?",
+                    (node_id, nowS - 86400),
+                )
+            elif node_id is not None and node_id != local_nid:
+                cell_cur = ()
+            else:
+                cell_cur = c.execute(
+                    "select ts,sim,data from cells where ts>?",
+                    (nowS - 86400,),
+                )
+            for (ts, sim, data) in cell_cur:
                 lst = _parse_cells_payload(data)
                 if not lst:
                     continue
@@ -2185,29 +2319,503 @@ def hist_bundle():
     return out
 
 
-def s2_bundle():
+_FLEET_MIN_EPOCH = 1577836800.0  # 2020-01-01T00:00:00Z
+_FLEET_MAX_FUTURE_S = 300.0
+
+_FLEET_ENSURE_DDL = {
+    "wifi": (
+        f"CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
+        f"cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',"
+        f"PRIMARY KEY(node_id,bssid))"
+    ),
+    "events": (
+        f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "cells": (
+        f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "rssi_hist": (
+        f"CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "gnss": (
+        f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "sib1": (
+        f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "ring_manifest": (
+        f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))"
+    ),
+    "phy": (
+        f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "mib": (
+        f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+    "paging": (
+        f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,"
+        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
+    ),
+}
+
+
+def _parse_node_id_query(raw_path):
+    """Parse optional ?node_id= query param. Returns (node_id_or_None, is_valid)."""
+    q = parse_qs(urlparse(raw_path).query)
+    vals = q.get("node_id")
+    if not vals:
+        return None, True
+    raw = vals[0]
+    if raw == "":
+        return None, True
+    nid = validate_node_id(raw)
+    if nid is None:
+        return None, False
+    return nid, True
+
+
+def _valid_ingest_ts(val, now):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < _FLEET_MIN_EPOCH or f > now + _FLEET_MAX_FUTURE_S:
+        return None
+    return f
+
+
+def _valid_ingest_int(val, min_v=None, max_v=None):
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    if min_v is not None and val < min_v:
+        return None
+    if max_v is not None and val > max_v:
+        return None
+    return val
+
+
+def _valid_ingest_float(val, min_v=None, max_v=None):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        return None
+    if min_v is not None and f < min_v:
+        return None
+    if max_v is not None and f > max_v:
+        return None
+    return f
+
+
+def _serialize_ingest_json_field(val, field_name):
+    if isinstance(val, str):
+        if not val.strip():
+            raise ValueError(f"invalid_{field_name}")
+        return val
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, separators=(",", ":"))
+    raise ValueError(f"invalid_{field_name}")
+
+
+def fleet_status(usb_entries=None, state=None, conn=None, now=None):
+    """Build per-node fleet status map with heartbeat age, DIAG state, and record counts."""
+    now_ts = time.time() if now is None else float(now)
+    local_nid = get_local_node_id()
+    nodes = {}
+
+    def _ensure_node(nid, role="sensor"):
+        ent = nodes.get(nid)
+        if ent is None:
+            ent = {
+                "node_id": nid,
+                "role": role,
+                "last_seen": None,
+                "heartbeat_age_s": None,
+                "diag_state": "UNKNOWN",
+                "diag_bytes": 0,
+                "meta": {},
+                "counts": {},
+                "total_rows": 0,
+            }
+            nodes[nid] = ent
+        return ent
+
+    # 1. Local node state
+    local_state = state
+    state_mtime = None
+    if local_state is None:
+        try:
+            st_path = f"{SENT}/deck_state.json"
+            state_mtime = os.path.getmtime(st_path)
+            with open(st_path) as fh:
+                local_state = json.load(fh)
+        except Exception:
+            local_state = None
+    else:
+        try:
+            state_mtime = os.path.getmtime(f"{SENT}/deck_state.json")
+        except Exception:
+            state_mtime = None
+
+    local_ent = _ensure_node(local_nid, role="local")
+    if isinstance(local_state, dict):
+        local_ent["diag_state"] = str(local_state.get("lte") or "UNKNOWN")
+        try:
+            local_ent["diag_bytes"] = int(local_state.get("lte_diag_bytes") or 0)
+        except (TypeError, ValueError):
+            local_ent["diag_bytes"] = 0
+        if state_mtime is not None:
+            local_ent["last_seen"] = state_mtime
+
+    # 2. USB DIAG node (i9-com3) from USB_RING freshness
+    if usb_entries is None:
+        usb_entries = _scan_dir_entries(USB_RING)
+    fresh_bytes = 0
+    has_fresh = False
+    newest_usb_mtime = None
+    for _, st in usb_entries:
+        if newest_usb_mtime is None or st.st_mtime > newest_usb_mtime:
+            newest_usb_mtime = st.st_mtime
+        if now_ts - st.st_mtime < USB_FRESH_WINDOW:
+            has_fresh = True
+            fresh_bytes += st.st_size
+    if usb_entries:
+        usb_ent = _ensure_node(USB_DIAG_NODE_ID, role="usb_diag")
+        usb_ent["last_seen"] = newest_usb_mtime
+        usb_ent["diag_state"] = "DIAG_LIVE_VIA_USB" if has_fresh else "DIAG_STALE"
+        usb_ent["diag_bytes"] = fresh_bytes
+
+    # 3. fleet_nodes table + per-table record counts from rf.db
+    own = conn is None
+    c = conn
+    try:
+        if own:
+            try:
+                c = s2_db()
+            except Exception:
+                c = None
+        if c is not None:
+            if table_exists(c, "fleet_nodes"):
+                for nid, role, last_seen, diag_state, diag_bytes, meta_raw in c.execute(
+                    "SELECT node_id,role,last_seen,diag_state,diag_bytes,meta FROM fleet_nodes"
+                ):
+                    ent = _ensure_node(nid, role=role or "sensor")
+                    if role:
+                        ent["role"] = role
+                    if last_seen is not None:
+                        if ent["last_seen"] is None or float(last_seen) >= float(ent["last_seen"]):
+                            ent["last_seen"] = float(last_seen)
+                            if diag_state:
+                                ent["diag_state"] = diag_state
+                            ent["diag_bytes"] = int(diag_bytes or 0)
+                    if meta_raw:
+                        try:
+                            parsed_meta = json.loads(meta_raw)
+                            if isinstance(parsed_meta, dict):
+                                ent["meta"] = parsed_meta
+                        except Exception:
+                            pass
+            existing_tables = {
+                r[0]
+                for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in TELEMETRY_TABLES:
+                if tbl not in existing_tables:
+                    continue
+                if table_has_column(c, tbl, "node_id"):
+                    for nid, cnt in c.execute(
+                        f"SELECT node_id, COUNT(*) FROM {tbl} GROUP BY node_id"
+                    ):
+                        if not nid:
+                            nid = local_nid
+                        ent = _ensure_node(nid)
+                        ent["counts"][tbl] = cnt
+                else:
+                    cnt = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    if cnt:
+                        ent = _ensure_node(local_nid, role="local")
+                        ent["counts"][tbl] = cnt
+    except Exception:
+        pass
+    finally:
+        if own and c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+    for ent in nodes.values():
+        if ent["last_seen"] is not None:
+            ent["heartbeat_age_s"] = round(max(0.0, now_ts - float(ent["last_seen"])), 1)
+        ent["total_rows"] = sum(ent["counts"].values())
+    return nodes
+
+
+def fleet_ingest(payload, now=None):
+    """Validate and atomically ingest a remote node's telemetry batch into rf.db."""
+    if not isinstance(payload, dict):
+        raise ValueError("invalid_payload")
+    now_ts = time.time() if now is None else float(now)
+
+    node_id = validate_node_id(payload.get("node_id"))
+    if not node_id:
+        raise ValueError("invalid_node_id")
+
+    raw_ts = payload.get("last_seen", payload.get("ts"))
+    if raw_ts is None:
+        node_ts = now_ts
+    else:
+        node_ts = _valid_ingest_ts(raw_ts, now_ts)
+        if node_ts is None:
+            raise ValueError("invalid_timestamp")
+
+    role = payload.get("role", "sensor")
+    if not isinstance(role, str) or not role.strip() or len(role.strip()) > 32:
+        raise ValueError("invalid_role")
+    role = role.strip()
+
+    diag_state = payload.get("diag_state", "UNKNOWN")
+    if not isinstance(diag_state, str) or not diag_state.strip() or len(diag_state.strip()) > 64:
+        raise ValueError("invalid_diag_state")
+    diag_state = diag_state.strip()
+
+    diag_bytes = payload.get("diag_bytes", 0)
+    if _valid_ingest_int(diag_bytes, min_v=0) is None:
+        raise ValueError("invalid_diag_bytes")
+
+    meta = payload.get("meta", {})
+    if meta is None:
+        meta = {}
+    if not isinstance(meta, dict):
+        raise ValueError("invalid_meta")
+
+    # Collect table batches from top-level keys and/or nested "tables" dict
+    meta_keys = {"node_id", "role", "ts", "last_seen", "diag_state", "diag_bytes", "meta", "tables"}
+    raw_tables = {}
+    for k, v in payload.items():
+        if k in meta_keys:
+            continue
+        if k not in TELEMETRY_TABLES:
+            raise ValueError(f"unknown_table:{k}")
+        raw_tables[k] = v
+    if "tables" in payload:
+        nested = payload["tables"]
+        if not isinstance(nested, dict):
+            raise ValueError("invalid_tables")
+        for k, v in nested.items():
+            if k not in TELEMETRY_TABLES:
+                raise ValueError(f"unknown_table:{k}")
+            if k in raw_tables:
+                raise ValueError(f"duplicate_table:{k}")
+            raw_tables[k] = v
+
+    validated = {}
+    for tbl, rows in raw_tables.items():
+        if not isinstance(rows, list):
+            raise ValueError(f"invalid_table_rows:{tbl}")
+        out_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"invalid_row:{tbl}")
+            if tbl == "wifi":
+                bssid_raw = row.get("bssid")
+                mhz_raw = row.get("mhz")
+                rssi_raw = row.get("rssi")
+                ssid_raw = row.get("ssid", "<hidden>")
+                if isinstance(mhz_raw, bool) or isinstance(rssi_raw, bool):
+                    raise ValueError("invalid_wifi_row")
+                if not is_valid_wifi_row(bssid_raw, mhz_raw, rssi_raw, ssid=ssid_raw):
+                    raise ValueError("invalid_wifi_row")
+                bssid = bssid_raw.strip().lower()
+                mhz = int(mhz_raw)
+                rssi = int(rssi_raw)
+                ssid = (str(ssid_raw).strip() if ssid_raw is not None else "") or "<hidden>"
+                chan_raw = row.get("chan")
+                if chan_raw is None:
+                    chan = (14 if mhz == 2484 else (mhz - 2407) // 5) if mhz < 2500 else (mhz - 5000) // 5
+                else:
+                    chan = _valid_ingest_int(chan_raw, min_v=0, max_v=300)
+                    if chan is None:
+                        raise ValueError("invalid_wifi_chan")
+                cipher = str(row.get("cipher") or "?")[:64]
+                vendor = str(row.get("vendor") or "")[:128]
+                first_ts = _valid_ingest_ts(row.get("first", node_ts), now_ts)
+                last_ts = _valid_ingest_ts(row.get("last", node_ts), now_ts)
+                if first_ts is None or last_ts is None:
+                    raise ValueError("invalid_wifi_ts")
+                out_rows.append((bssid, ssid, chan, mhz, rssi, cipher, vendor, first_ts, last_ts, node_id))
+            elif tbl == "events":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                src = row.get("src")
+                kind = row.get("kind")
+                if ts_v is None or not isinstance(src, str) or not src.strip() or not isinstance(kind, str) or not kind.strip():
+                    raise ValueError("invalid_event_row")
+                data_raw = row.get("data", "")
+                data_v = data_raw if isinstance(data_raw, str) else json.dumps(data_raw, separators=(",", ":"))
+                out_rows.append((ts_v, src.strip(), kind.strip(), data_v, node_id))
+            elif tbl == "cells":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                if ts_v is None:
+                    raise ValueError("invalid_cells_ts")
+                sim = str(row.get("sim") or "UNKNOWN")[:32]
+                data_v = _serialize_ingest_json_field(row.get("data"), "cells_data")
+                out_rows.append((ts_v, sim, data_v, node_id))
+            elif tbl == "rssi_hist":
+                key = row.get("key")
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                val_v = _valid_ingest_float(row.get("v"))
+                if not isinstance(key, str) or not key.strip() or ts_v is None or val_v is None:
+                    raise ValueError("invalid_rssi_hist_row")
+                out_rows.append((key.strip(), ts_v, val_v, node_id))
+            elif tbl == "gnss":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                lat = _valid_ingest_float(row.get("lat"), min_v=-90.0, max_v=90.0)
+                lon = _valid_ingest_float(row.get("lon"), min_v=-180.0, max_v=180.0)
+                if ts_v is None or lat is None or lon is None:
+                    raise ValueError("invalid_gnss_row")
+                alt = row.get("alt")
+                if alt is not None:
+                    alt = _valid_ingest_float(alt)
+                    if alt is None:
+                        raise ValueError("invalid_gnss_alt")
+                sats = row.get("sats")
+                if sats is not None:
+                    sats = _valid_ingest_int(sats, min_v=0, max_v=200)
+                    if sats is None:
+                        raise ValueError("invalid_gnss_sats")
+                cn0 = row.get("cn0")
+                if cn0 is not None:
+                    cn0 = _valid_ingest_float(cn0, min_v=0.0, max_v=100.0)
+                    if cn0 is None:
+                        raise ValueError("invalid_gnss_cn0")
+                out_rows.append((ts_v, lat, lon, alt, sats, cn0, node_id))
+            elif tbl == "sib1":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                pci = _valid_ingest_int(row.get("pci"), min_v=0, max_v=503)
+                earfcn = _valid_ingest_int(row.get("earfcn"), min_v=0)
+                if ts_v is None or pci is None or earfcn is None:
+                    raise ValueError("invalid_sib1_row")
+                data_v = _serialize_ingest_json_field(row.get("data"), "sib1_data")
+                out_rows.append((ts_v, pci, earfcn, data_v, node_id))
+            elif tbl == "ring_manifest":
+                path = row.get("path")
+                size = _valid_ingest_int(row.get("size"), min_v=0)
+                sha = row.get("sha")
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                if (
+                    not isinstance(path, str)
+                    or not path.strip()
+                    or size is None
+                    or not isinstance(sha, str)
+                    or not sha.strip()
+                    or ts_v is None
+                ):
+                    raise ValueError("invalid_ring_manifest_row")
+                out_rows.append((path.strip(), size, sha.strip(), ts_v, node_id))
+            elif tbl == "phy":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                rssi = _valid_ingest_int(row.get("rssi"), min_v=-140, max_v=-20)
+                if ts_v is None or rssi is None:
+                    raise ValueError("invalid_phy_row")
+                out_rows.append((ts_v, rssi, node_id))
+            elif tbl == "mib":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                if ts_v is None:
+                    raise ValueError("invalid_mib_ts")
+                json_v = _serialize_ingest_json_field(row.get("json"), "mib_json")
+                out_rows.append((ts_v, json_v, node_id))
+            elif tbl == "paging":
+                ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
+                n_val = _valid_ingest_int(row.get("n"), min_v=0)
+                recs = _valid_ingest_int(row.get("recs"), min_v=0)
+                if ts_v is None or n_val is None or recs is None:
+                    raise ValueError("invalid_paging_row")
+                out_rows.append((ts_v, n_val, recs, node_id))
+        if out_rows:
+            validated[tbl] = out_rows
+
+    _INSERT_SQL = {
+        "wifi": (
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(node_id,bssid) DO UPDATE SET "
+            "ssid=excluded.ssid,chan=excluded.chan,mhz=excluded.mhz,rssi=excluded.rssi,"
+            "cipher=excluded.cipher,vendor=excluded.vendor,"
+            "first=MIN(wifi.first,excluded.first),last=MAX(wifi.last,excluded.last)"
+        ),
+        "events": "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+        "cells": "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+        "rssi_hist": "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
+        "gnss": "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+        "sib1": "INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)",
+        "ring_manifest": "INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)",
+        "phy": "INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)",
+        "mib": "INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)",
+        "paging": "INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)",
+    }
+
+    c = wr_db()
+    try:
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("BEGIN IMMEDIATE")
+        for tbl in validated:
+            c.execute(_FLEET_ENSURE_DDL[tbl])
+        migrate_rfdb_node_provenance(c)
+        for tbl, rows in validated.items():
+            c.executemany(_INSERT_SQL[tbl], rows)
+        upsert_fleet_node(
+            c,
+            node_id=node_id,
+            role=role,
+            last_seen=node_ts,
+            diag_state=diag_state,
+            diag_bytes=diag_bytes,
+            meta=meta,
+        )
+        c.execute("COMMIT")
+    except Exception:
+        if c.in_transaction:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+    finally:
+        c.close()
+
+    invalidate_s2_cache()
+    counts = {tbl: len(rows) for tbl, rows in validated.items()}
+    return {
+        "ok": True,
+        "node_id": node_id,
+        "last_seen": node_ts,
+        "ingested": counts,
+        "total": sum(counts.values()),
+    }
+
+
+def s2_bundle(node_id=None):
     b = {"ts": time.time()}
+    if node_id is not None:
+        b["node_id"] = node_id
     for k, f in (("state", f"{SENT}/deck_state.json"), ("watchdog", f"{SENT}/watchdog_state.json")):
         try:
             with open(f) as fh:
                 b[k] = json.load(fh)
         except Exception:
             b[k] = None
-    # honest LTE: if USB-diag artifacts fresh, diag stream is LIVE via i9/COM3
+    # honest LTE: scan USB-diag ring entries for per-node fleet status and backward-compatible state.lte
     usb_entries = _scan_dir_entries(USB_RING)
-    try:
-        now_usb = time.time()
-        fresh_bytes = 0
-        has_fresh = False
-        for _, st in usb_entries:
-            if now_usb - st.st_mtime < USB_FRESH_WINDOW:
-                has_fresh = True
-                fresh_bytes += st.st_size
-        if has_fresh and isinstance(b.get("state"), dict):
-            b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
-            b["state"]["lte_diag_bytes"] = fresh_bytes
-    except Exception:
-        pass
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
         with open(SENT + "/decoded_cells.json") as fh:
@@ -2258,10 +2866,28 @@ def s2_bundle():
             c = s2_db()
         except Exception:
             c = None
+        fleet_map = fleet_status(usb_entries=usb_entries, state=b.get("state"), conn=c)
+        b["fleet"] = fleet_map
+        usb_node = fleet_map.get(USB_DIAG_NODE_ID)
+        if usb_node and usb_node.get("diag_state") == "DIAG_LIVE_VIA_USB" and isinstance(b.get("state"), dict):
+            b["state"]["lte"] = "DIAG_LIVE_VIA_USB"
+            b["state"]["lte_diag_bytes"] = usb_node.get("diag_bytes", 0)
+        local_nid = get_local_node_id()
         if c is not None:
             try:  # SIB1 identity per PCI (ECI/TAC/PLMN) if decoded
                 sibs = {}
-                for pci, data in c.execute("SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"):
+                if node_id is not None and table_has_column(c, "sib1", "node_id"):
+                    sib_cur = c.execute(
+                        "SELECT pci, data FROM (SELECT pci,data FROM sib1 WHERE node_id=? ORDER BY ts DESC LIMIT 40)",
+                        (node_id,),
+                    )
+                elif node_id is not None and node_id != local_nid:
+                    sib_cur = ()
+                else:
+                    sib_cur = c.execute(
+                        "SELECT pci, data FROM (SELECT pci,data FROM sib1 ORDER BY ts DESC LIMIT 40)"
+                    )
+                for pci, data in sib_cur:
                     j = json.loads(data)
                     if pci not in sibs and (j.get("cell_id") is not None or j.get("tac") is not None):
                         sibs[pci] = j
@@ -2271,14 +2897,24 @@ def s2_bundle():
                         cc.update({k: v for k, v in j.items() if v is not None})
             except Exception:
                 pass
-            b["wifi"] = wifi_rows(conn=c)
+            b["wifi"] = wifi_rows(conn=c, node_id=node_id)
         else:
             b["wifi"] = []
         b["ring"] = ring_files(usb_entries=usb_entries)
         if c is not None:
             try:
-                b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
-                b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
+                if node_id is not None and table_has_column(c, "cells", "node_id"):
+                    b["cells_n"] = c.execute("select count(*) from cells where node_id=?", (node_id,)).fetchone()[0]
+                elif node_id is not None and node_id != local_nid:
+                    b["cells_n"] = 0
+                else:
+                    b["cells_n"] = c.execute("select count(*) from cells").fetchone()[0]
+                if node_id is not None and table_has_column(c, "gnss", "node_id"):
+                    b["gnss_n"] = c.execute("select count(*) from gnss where node_id=?", (node_id,)).fetchone()[0]
+                elif node_id is not None and node_id != local_nid:
+                    b["gnss_n"] = 0
+                else:
+                    b["gnss_n"] = c.execute("select count(*) from gnss").fetchone()[0]
             except Exception:
                 b["cells_n"] = 0; b["gnss_n"] = 0
         else:
@@ -2578,11 +3214,17 @@ def get_s2_snapshot():
     finally:
         flight["event"].set()
 
-def iter_csv_export(table, batch_size=None):
+def iter_csv_export(table, batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
-            cur = c.execute("select * from %s" % table)
+            has_node = table_has_column(c, table, "node_id")
+            if node_id is not None and has_node:
+                cur = c.execute("select * from %s where node_id=?" % table, (node_id,))
+            elif node_id is not None and node_id != get_local_node_id():
+                cur = c.execute("select * from %s where 1=0" % table)
+            else:
+                cur = c.execute("select * from %s" % table)
             cols = [d[0] for d in cur.description]
             yield ",".join(cols)
             while True:
@@ -2597,26 +3239,51 @@ def iter_csv_export(table, batch_size=None):
         yield "# export unavailable: %s" % e
 
 
-def csv_export(table):
-    return "".join(iter_csv_export(table))
+def csv_export(table, node_id=None):
+    return "".join(iter_csv_export(table, node_id=node_id))
 
 
-def iter_geojson_export(batch_size=None):
+def iter_geojson_export(batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
         with contextlib.closing(s2_db()) as c:
-            cur = c.execute("select * from gnss")
-            first_batch = cur.fetchmany(limit)
-            first_parts = [
-                json.dumps(
+            has_node = table_has_column(c, "gnss", "node_id")
+            local_nid = get_local_node_id()
+            if has_node:
+                if node_id is not None:
+                    cur = c.execute(
+                        "select ts,lat,lon,alt,sats,cn0,node_id from gnss where node_id=?",
+                        (node_id,),
+                    )
+                else:
+                    cur = c.execute("select ts,lat,lon,alt,sats,cn0,node_id from gnss")
+            elif node_id is not None and node_id != local_nid:
+                cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss where 1=0")
+            else:
+                cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss")
+
+            def _fmt_feature(row):
+                if has_node:
+                    ts, lat, lon, alt, sats, cn0, rnid = row
+                else:
+                    ts, lat, lon, alt, sats, cn0 = row
+                    rnid = local_nid
+                return json.dumps(
                     {
                         "type": "Feature",
                         "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                        "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
+                        "properties": {
+                            "ts": ts,
+                            "alt": alt,
+                            "sats": sats,
+                            "cn0": cn0,
+                            "node_id": rnid,
+                        },
                     }
                 )
-                for ts, lat, lon, alt, sats, cn0 in first_batch
-            ]
+
+            first_batch = cur.fetchmany(limit)
+            first_parts = [_fmt_feature(r) for r in first_batch]
             yield '{"type": "FeatureCollection", "features": ['
             first = True
             if first_parts:
@@ -2627,14 +3294,8 @@ def iter_geojson_export(batch_size=None):
                 if not batch:
                     break
                 parts = []
-                for ts, lat, lon, alt, sats, cn0 in batch:
-                    feat = json.dumps(
-                        {
-                            "type": "Feature",
-                            "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                            "properties": {"ts": ts, "alt": alt, "sats": sats, "cn0": cn0},
-                        }
-                    )
+                for row in batch:
+                    feat = _fmt_feature(row)
                     if first:
                         parts.append(feat)
                         first = False
@@ -2647,8 +3308,8 @@ def iter_geojson_export(batch_size=None):
         yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
 
 
-def geojson_export():
-    return "".join(iter_geojson_export())
+def geojson_export(node_id=None):
+    return "".join(iter_geojson_export(node_id=node_id))
 
 
 
@@ -3618,7 +4279,28 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
-            self._send(200, json.dumps(wifi_rows(40)))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(wifi_rows(40, node_id=node_id)))
+        elif path_only == "/api/fleet":
+            try:
+                nodes = fleet_status()
+                self._send(
+                    200,
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "ts": time.time(),
+                            "local_node_id": get_local_node_id(),
+                            "nodes": nodes,
+                        }
+                    ),
+                )
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/ring":
             self._send(200, json.dumps(ring_files()))
         elif path_only == "/api/estate":
@@ -3654,11 +4336,15 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"{}")
         elif path_only.startswith("/api/export/"):
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             kind = path_only.split("/")[-1]
             if kind == "geojson":
-                self._send_stream(200, iter_geojson_export(), "application/geo+json")
+                self._send_stream(200, iter_geojson_export(node_id=node_id), "application/geo+json")
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send_stream(200, iter_csv_export(kind), "text/csv")
+                self._send_stream(200, iter_csv_export(kind, node_id=node_id), "text/csv")
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -3673,8 +4359,15 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 self._send(404, b"")
         elif path_only == "/api/stage2":
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             try:
-                payload_bytes, _ = get_s2_snapshot()
+                if node_id is None:
+                    payload_bytes, _ = get_s2_snapshot()
+                else:
+                    payload_bytes, _ = _serialize_s2_bundle(s2_bundle(node_id=node_id))
                 self._send(200, payload_bytes)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
@@ -3744,8 +4437,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/meta":
             self.meta_api()
         elif path_only.startswith("/api/hist"):
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             try:
-                self._send(200, json.dumps(hist_bundle()))
+                self._send(200, json.dumps(hist_bundle(node_id=node_id)))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -3805,13 +4502,17 @@ class H(BaseHTTPRequestHandler):
 
     def hists_api(self, mins=40):
         import urllib.parse
+        node_id, ok_nid = _parse_node_id_query(self.path)
+        if not ok_nid:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         try:
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
         with contextlib.closing(s2_db()) as c:
-            out = query_hists(c, mins)
+            out = query_hists(c, mins, node_id=node_id)
         self._send(200, json.dumps(out, separators=(",", ":")))
 
     def meta_api(self):
@@ -3852,6 +4553,22 @@ class H(BaseHTTPRequestHandler):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
             self.ha_proxy(body=self.rfile.read(n) if n else None, authed_tok=authed_tok)
+            return
+        if path_only == "/api/fleet/ingest":
+            try:
+                raw = self.rfile.read(n) if n else b"{}"
+                p = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
+                return
+            try:
+                res = fleet_ingest(p)
+                self._send(200, json.dumps(res))
+            except ValueError as e:
+                self._send(400, json.dumps({"ok": False, "err": str(e)}))
+            except Exception:
+                LOGGER.exception("POST /api/fleet/ingest failed")
+                self._send(500, json.dumps({"ok": False, "err": "fleet_ingest_failed"}))
             return
         if path_only == '/api/operator/select':
             try:
