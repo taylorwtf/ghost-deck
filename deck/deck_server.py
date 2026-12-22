@@ -3059,6 +3059,12 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
+    def _touch_kiosk_liveness(self):
+        try:
+            return touch_kiosk_liveness(self.headers.get("User-Agent", ""))
+        except Exception:
+            return False
+
     def _configure_ws_keepalive(self, sock):
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -3107,6 +3113,7 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except OSError:
                 return
+            is_kiosk = self._touch_kiosk_liveness()
             self.close_connection = True
             release_slot = getattr(self.server, "release_http_slot", None)
             if callable(release_slot):
@@ -3139,6 +3146,8 @@ class H(BaseHTTPRequestHandler):
                         sock.sendall(hdr + msg)
                     except Exception:
                         return
+                    if is_kiosk:
+                        self._touch_kiosk_liveness()
                 r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
                 if r:
                     try:
@@ -3455,12 +3464,7 @@ class H(BaseHTTPRequestHandler):
                 authed_tok = self._require_auth(allow_query_token=False)
                 if not authed_tok:
                     return
-        try:
-            ua = self.headers.get("User-Agent", "") or ""
-            if "wv" in ua or "deckkiosk" in ua:
-                LAST_KIOSK_TS[0] = time.time()
-        except Exception:
-            pass
+        self._touch_kiosk_liveness()
         if path_only in ("/", "/index.html"):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
@@ -3703,6 +3707,7 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
+        self._touch_kiosk_liveness()
         raw_cl = self.headers.get("Content-Length")
         if raw_cl is None:
             n = 0
@@ -3850,35 +3855,132 @@ class H(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
+KIOSK_SILENCE_TIMEOUT = 300
+KIOSK_CMD_TIMEOUT = 10
+
+
+def is_kiosk_user_agent(ua):
+    if not isinstance(ua, str) or not ua:
+        return False
+    return "wv" in ua or "deckkiosk" in ua
+
+
+def touch_kiosk_liveness(ua, now=None):
+    if not is_kiosk_user_agent(ua):
+        return False
+    LAST_KIOSK_TS[0] = time.time() if now is None else now
+    return True
+
+
+def parse_display_awake(output):
+    """Return True if Android dumpsys power reports an awake display, False if asleep/off, None if unknown."""
+    if not isinstance(output, str) or not output.strip():
+        return None
+    wake_state = None
+    disp_state = None
+    m_wake = re.search(r"\bmWakefulness\s*=\s*([A-Za-z0-9_]+)", output, re.IGNORECASE)
+    if m_wake:
+        val = m_wake.group(1).lower()
+        if val == "awake":
+            wake_state = True
+        elif val in ("asleep", "dozing", "dreaming"):
+            wake_state = False
+    m_disp = re.search(r"Display\s+Power:\s*state\s*=\s*([A-Za-z0-9_]+)", output, re.IGNORECASE)
+    if m_disp:
+        val = m_disp.group(1).lower()
+        if val == "on":
+            disp_state = True
+        elif val in ("off", "doze", "doze_suspend", "on_suspend"):
+            disp_state = False
+    if disp_state is False or wake_state is False:
+        return False
+    if disp_state is True or wake_state is True:
+        return True
+    m_inter = re.search(r"\bm(?:Interactive|ScreenOn)\s*=\s*(true|false)\b", output, re.IGNORECASE)
+    if m_inter:
+        return m_inter.group(1).lower() == "true"
+    return None
+
+
+def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT):
+    """Query Android display wakefulness via dumpsys power with a bounded timeout."""
+    try:
+        res = subprocess.run(
+            ["/system/bin/dumpsys", "power"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        evt("KIOSK", f"display check timeout ({timeout}s)")
+        LOGGER.warning("dumpsys power timed out after %ss", timeout)
+        return None
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    return parse_display_awake(res.stdout or "")
+
+
+def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
+    try:
+        return subprocess.run(cmd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        evt("KIOSK", f"cmd timeout ({timeout}s): {' '.join(cmd)}")
+        LOGGER.warning("kiosk command timed out after %ss: %s (%s)", timeout, cmd, e)
+        return None
+
+
+def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+    if idx_path is None:
+        idx_path = f"{DECK_DIR}/index.html"
+    m = last_mtime
+    try:
+        m = os.path.getmtime(idx_path)
+        hot_reload = last_mtime is not None and m != last_mtime
+        cur_now = time.time() if now is None else now
+        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+
+        awake = None
+        if hot_reload or silent:
+            awake = is_display_awake(env=env)
+
+        need_restart = False
+        wake_screen = False
+        if hot_reload:
+            need_restart = True
+            wake_screen = awake is True
+            evt("KIOSK", "hot-reload (index changed)")
+        elif silent and awake is True:
+            need_restart = True
+            wake_screen = True
+            evt("KIOSK", "auto-restart (silent 5m)")
+
+        if need_restart:
+            _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
+            LAST_KIOSK_TS[0] = time.time() if now is None else now
+            sleep_fn(2)
+            if wake_screen:
+                _run_kiosk_cmd(["/system/bin/input", "keyevent", "224"], env=env)
+                _run_kiosk_cmd(["/system/bin/wm", "dismiss-keyguard"], env=env)
+            _run_kiosk_cmd(
+                ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                env=env,
+            )
+    except Exception as e:
+        evt("KIOSK", f"watch err: {e}")
+    return m
+
 
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
     env = dict(os.environ)
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:
-        try:
-            m = os.path.getmtime(idx)
-            need = False
-            if last is not None and m != last:
-                need = True
-                evt("KIOSK", "hot-reload (index changed)")
-            if LAST_KIOSK_TS[0] and time.time() - LAST_KIOSK_TS[0] > 300:
-                need = True
-                evt("KIOSK", "auto-restart (silent 5m)")
-            if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
-                LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
-        except Exception as e:
-            evt("KIOSK", f"watch err: {e}")
-        last = m
+        last = kiosk_watch_step(last, env, idx_path=idx)
         time.sleep(20)
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
