@@ -1,3 +1,16 @@
+## 2026.12.21.4 (2026-12-21 18:59 MST)
+- #590 Translate upstream HA auth errors and verify Deck auth realm 
+- #589 Unify spectrum projection with a shared ES5 band table 
+- #586 chronometer: switch ingest_gnss_stream_bytes to demux_gnss_stream 
+- #585 Harden vault_sentinel JSONL epoch rollover and symlink verification 
+- #584 Merge remote-tracking branch 'origin/main' into stitch/kiosk-ws-post-liveness-sleep-guard-
+- #582 Add QCSuper framing guards, snaplen enforcement, and instance-scoped SIB state 
+- #581 Guard proxy mode in RestBridge.saveLayout for local saves 
+- #580 Throttle fieldLoop cadence and repaint only 2px scanline when idle 
+- #579 Reconcile tray and chip DOM nodes in place 
+- #578 Harden sensor_probe offline APK build, bind-mount ownership, and bridge discovery 
+- #577 Validate DLF frames, preserve timestamps, and fix GPS caching in JSON-geo 
+
 ## 2026.12.21.3 (2026-12-21 15:42 MST)
 - #576 Prune prior RTL-SDR capture sessions and make signal shutdown interruptible 
 - #575 Validate DIAG log-mask replies and isolate per-equipment errors 
