@@ -41,6 +41,11 @@ DEFAULT_SMD_GLOBS: Tuple[str, ...] = (
     "/dev/smdcntl*",
     "/dev/at_usb*",
 )
+# Default MSM8953 /dev/smd* AT port basenames allowed for Stage 2 active AT probing.
+DEFAULT_SMD_AT_PORTS: Tuple[str, ...] = (
+    "smd0",
+    "smd7",
+)
 DEFAULT_QMUX_SOCKET_GLOBS: Tuple[str, ...] = (
     "/dev/socket/qmux_radio/*",
     "/var/run/qmux_radio/*",
@@ -107,6 +112,7 @@ __all__ = [
     "DEFAULT_QMI_TIMEOUT",
     "DEFAULT_QMUX_SOCKET_GLOBS",
     "DEFAULT_REPORT_PATH",
+    "DEFAULT_SMD_AT_PORTS",
     "DEFAULT_SMD_GLOBS",
     "ENV_OPT_IN",
     "GRADUATION_CRITERIA",

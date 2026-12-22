@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -212,6 +212,7 @@ DEFAULT_BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8400
 DEFAULT_REQUEST_TIMEOUT = 15.0
 DEFAULT_MAX_CONCURRENT_REQUESTS = 32
+DEFAULT_MAX_WS_CLIENTS = 32
 DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck_token"))
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
@@ -432,6 +433,19 @@ def get_max_concurrent_requests():
         return DEFAULT_MAX_CONCURRENT_REQUESTS
     if val <= 0:
         return DEFAULT_MAX_CONCURRENT_REQUESTS
+    return val
+
+
+def get_max_ws_clients():
+    raw = os.environ.get("DECK_MAX_WS_CLIENTS")
+    if raw is None:
+        return DEFAULT_MAX_WS_CLIENTS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_WS_CLIENTS
+    if val <= 0:
+        return DEFAULT_MAX_WS_CLIENTS
     return val
 
 
@@ -3047,6 +3061,16 @@ class H(BaseHTTPRequestHandler):
                 if 300 <= e.code < 400:
                     self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
                     return
+                if e.code in (401, 403):
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "err": "Home Assistant authentication failed",
+                            "upstream_status": e.code,
+                        }),
+                    )
+                    return
                 err_body = _read_bounded(e, HA_PROXY_MAX_ERROR_BYTES)
                 ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
                 self._send(e.code, err_body, ctype)
@@ -3062,6 +3086,30 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._send(502, json.dumps({"ok": False, "err": str(e)}))
     def log_message(self, *a): pass
+    def _touch_kiosk_liveness(self):
+        try:
+            return touch_kiosk_liveness(self.headers.get("User-Agent", ""))
+        except Exception:
+            return False
+
+    def _configure_ws_keepalive(self, sock):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except (AttributeError, OSError):
+            pass
+        for opt_name, val in (
+            ("TCP_KEEPIDLE", 30),
+            ("TCP_KEEPINTVL", 10),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 30000),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except (AttributeError, OSError):
+                    pass
+
     def _ws(self):
         if not self._check_origin_and_host():
             return
@@ -3070,47 +3118,74 @@ class H(BaseHTTPRequestHandler):
         key = self.headers.get("Sec-WebSocket-Key")
         if not key:
             self._send(400, "{}"); return
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        self.send_response(101)
-        self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
-        self.wfile.flush()
-        sock = self.connection
-        last_hash = None
-        last_sent_at = 0.0
-        while True:
-            now_mono = time.monotonic()
-            msg = None
+        ws_sem = getattr(self.server, "_ws_sem", None)
+        ws_acquired = False
+        if ws_sem is not None:
+            if not ws_sem.acquire(blocking=False):
+                self.close_connection = True
+                self._send(
+                    503,
+                    json.dumps({"ok": False, "err": "ws_busy"}),
+                    extra_headers={"Connection": "close"},
+                )
+                return
+            ws_acquired = True
+        try:
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
             try:
-                payload_bytes, content_hash = get_s2_snapshot()
-                if content_hash != last_hash:
-                    msg = payload_bytes
-                    last_hash = content_hash
-                    last_sent_at = now_mono
-                elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
-                    msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
-                    last_sent_at = now_mono
-            except Exception:
-                msg = b"{}"
-                last_sent_at = now_mono
-            if msg is not None:
-                n = len(msg)
-                if n < 126: hdr = b"\x81" + bytes([n])
-                elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-                else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                self.wfile.flush()
+            except OSError:
+                return
+            is_kiosk = self._touch_kiosk_liveness()
+            self.close_connection = True
+            release_slot = getattr(self.server, "release_http_slot", None)
+            if callable(release_slot):
+                release_slot()
+            sock = self.connection
+            self._configure_ws_keepalive(sock)
+            last_hash = None
+            last_sent_at = 0.0
+            while True:
+                now_mono = time.monotonic()
+                msg = None
                 try:
-                    sock.sendall(hdr + msg)
+                    payload_bytes, content_hash = get_s2_snapshot()
+                    if content_hash != last_hash:
+                        msg = payload_bytes
+                        last_hash = content_hash
+                        last_sent_at = now_mono
+                    elif now_mono - last_sent_at >= WS_HEARTBEAT_INTERVAL:
+                        msg = json.dumps({"hb": True, "ts": time.time()}).encode("utf-8")
+                        last_sent_at = now_mono
                 except Exception:
-                    return
-            r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
-            if r:
-                try:
-                    data = sock.recv(1024)
-                except Exception:
-                    return
-                if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
-                    return
+                    msg = b"{}"
+                    last_sent_at = now_mono
+                if msg is not None:
+                    n = len(msg)
+                    if n < 126: hdr = b"\x81" + bytes([n])
+                    elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
+                    else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
+                    try:
+                        sock.sendall(hdr + msg)
+                    except Exception:
+                        return
+                    if is_kiosk:
+                        self._touch_kiosk_liveness()
+                r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
+                if r:
+                    try:
+                        data = sock.recv(1024)
+                    except Exception:
+                        return
+                    if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
+                        return
+        finally:
+            if ws_acquired:
+                ws_sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
@@ -3416,12 +3491,7 @@ class H(BaseHTTPRequestHandler):
                 authed_tok = self._require_auth(allow_query_token=False)
                 if not authed_tok:
                     return
-        try:
-            ua = self.headers.get("User-Agent", "") or ""
-            if "wv" in ua or "deckkiosk" in ua:
-                LAST_KIOSK_TS[0] = time.time()
-        except Exception:
-            pass
+        self._touch_kiosk_liveness()
         if path_only in ("/", "/index.html"):
             try:
                 body = open(f"{DECK_DIR}/index.html", "rb").read()
@@ -3664,6 +3734,7 @@ class H(BaseHTTPRequestHandler):
         authed_tok = self._require_auth(allow_query_token=False)
         if not authed_tok:
             return
+        self._touch_kiosk_liveness()
         raw_cl = self.headers.get("Content-Length")
         if raw_cl is None:
             n = 0
@@ -3811,35 +3882,132 @@ class H(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
+KIOSK_SILENCE_TIMEOUT = 300
+KIOSK_CMD_TIMEOUT = 10
+
+
+def is_kiosk_user_agent(ua):
+    if not isinstance(ua, str) or not ua:
+        return False
+    return "wv" in ua or "deckkiosk" in ua
+
+
+def touch_kiosk_liveness(ua, now=None):
+    if not is_kiosk_user_agent(ua):
+        return False
+    LAST_KIOSK_TS[0] = time.time() if now is None else now
+    return True
+
+
+def parse_display_awake(output):
+    """Return True if Android dumpsys power reports an awake display, False if asleep/off, None if unknown."""
+    if not isinstance(output, str) or not output.strip():
+        return None
+    wake_state = None
+    disp_state = None
+    m_wake = re.search(r"\bmWakefulness\s*=\s*([A-Za-z0-9_]+)", output, re.IGNORECASE)
+    if m_wake:
+        val = m_wake.group(1).lower()
+        if val == "awake":
+            wake_state = True
+        elif val in ("asleep", "dozing", "dreaming"):
+            wake_state = False
+    m_disp = re.search(r"Display\s+Power:\s*state\s*=\s*([A-Za-z0-9_]+)", output, re.IGNORECASE)
+    if m_disp:
+        val = m_disp.group(1).lower()
+        if val == "on":
+            disp_state = True
+        elif val in ("off", "doze", "doze_suspend", "on_suspend"):
+            disp_state = False
+    if disp_state is False or wake_state is False:
+        return False
+    if disp_state is True or wake_state is True:
+        return True
+    m_inter = re.search(r"\bm(?:Interactive|ScreenOn)\s*=\s*(true|false)\b", output, re.IGNORECASE)
+    if m_inter:
+        return m_inter.group(1).lower() == "true"
+    return None
+
+
+def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT):
+    """Query Android display wakefulness via dumpsys power with a bounded timeout."""
+    try:
+        res = subprocess.run(
+            ["/system/bin/dumpsys", "power"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        evt("KIOSK", f"display check timeout ({timeout}s)")
+        LOGGER.warning("dumpsys power timed out after %ss", timeout)
+        return None
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    return parse_display_awake(res.stdout or "")
+
+
+def _run_kiosk_cmd(cmd, env, timeout=KIOSK_CMD_TIMEOUT):
+    try:
+        return subprocess.run(cmd, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        evt("KIOSK", f"cmd timeout ({timeout}s): {' '.join(cmd)}")
+        LOGGER.warning("kiosk command timed out after %ss: %s (%s)", timeout, cmd, e)
+        return None
+
+
+def kiosk_watch_step(last_mtime, env, idx_path=None, now=None, sleep_fn=time.sleep):
+    if idx_path is None:
+        idx_path = f"{DECK_DIR}/index.html"
+    m = last_mtime
+    try:
+        m = os.path.getmtime(idx_path)
+        hot_reload = last_mtime is not None and m != last_mtime
+        cur_now = time.time() if now is None else now
+        silent = bool(LAST_KIOSK_TS[0] and (cur_now - LAST_KIOSK_TS[0]) > KIOSK_SILENCE_TIMEOUT)
+
+        awake = None
+        if hot_reload or silent:
+            awake = is_display_awake(env=env)
+
+        need_restart = False
+        wake_screen = False
+        if hot_reload:
+            need_restart = True
+            wake_screen = awake is True
+            evt("KIOSK", "hot-reload (index changed)")
+        elif silent and awake is True:
+            need_restart = True
+            wake_screen = True
+            evt("KIOSK", "auto-restart (silent 5m)")
+
+        if need_restart:
+            _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
+            LAST_KIOSK_TS[0] = time.time() if now is None else now
+            sleep_fn(2)
+            if wake_screen:
+                _run_kiosk_cmd(["/system/bin/input", "keyevent", "224"], env=env)
+                _run_kiosk_cmd(["/system/bin/wm", "dismiss-keyguard"], env=env)
+            _run_kiosk_cmd(
+                ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                env=env,
+            )
+    except Exception as e:
+        evt("KIOSK", f"watch err: {e}")
+    return m
+
 
 def kiosk_watch_loop():
     # fixed: PATH for /system/bin tools; hot-reload on index change; freeze detect
-    import os
     env = dict(os.environ)
     env["PATH"] = "/system/bin:" + env.get("PATH", "")
     idx = f"{DECK_DIR}/index.html"
     last = None
     while True:
-        try:
-            m = os.path.getmtime(idx)
-            need = False
-            if last is not None and m != last:
-                need = True
-                evt("KIOSK", "hot-reload (index changed)")
-            if LAST_KIOSK_TS[0] and time.time() - LAST_KIOSK_TS[0] > 300:
-                need = True
-                evt("KIOSK", "auto-restart (silent 5m)")
-            if need:
-                subprocess.run(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
-                LAST_KIOSK_TS[0] = time.time()
-                time.sleep(2)
-                subprocess.run(["/system/bin/input", "keyevent", "224"], env=env)
-                subprocess.run(["/system/bin/wm", "dismiss-keyguard"], env=env)
-                subprocess.run(["/system/bin/am", "start", "-n",
-                                "com.local.deckkiosk/.MainActivity"], env=env)
-        except Exception as e:
-            evt("KIOSK", f"watch err: {e}")
-        last = m
+        last = kiosk_watch_step(last, env, idx_path=idx)
         time.sleep(20)
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -3855,14 +4023,28 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         + _OVERLOAD_BODY
     )
 
-    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None):
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None, max_ws_clients=None):
         if max_workers is None:
             max_workers = get_max_concurrent_requests()
         elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
             raise ValueError("max_workers must be a positive integer")
+        if max_ws_clients is None:
+            max_ws_clients = get_max_ws_clients()
+        elif not isinstance(max_ws_clients, int) or isinstance(max_ws_clients, bool) or max_ws_clients <= 0:
+            raise ValueError("max_ws_clients must be a positive integer")
         self.max_workers = max_workers
+        self.max_ws_clients = max_ws_clients
         self._sem = threading.BoundedSemaphore(max_workers)
+        self._ws_sem = threading.BoundedSemaphore(max_ws_clients)
+        self._thread_local = threading.local()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def release_http_slot(self):
+        if getattr(self._thread_local, "holds_http_slot", False):
+            self._thread_local.holds_http_slot = False
+            self._sem.release()
+            return True
+        return False
 
     def process_request(self, request, client_address):
         if not self._sem.acquire(blocking=False):
@@ -3881,10 +4063,11 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        self._thread_local.holds_http_slot = True
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._sem.release()
+            self.release_http_slot()
 
 
 if __name__ == "__main__":

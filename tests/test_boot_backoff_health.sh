@@ -97,6 +97,12 @@ else
   fail "boot/stage2-service.sh passes sh -n syntax check" "syntax error"
 fi
 
+if grep -nE '(^|[^A-Za-z0-9_])KMSG[_]PATH=|\$[{]?KMSG[_]PATH([^A-Za-z0-9_]|$)' "$SCRIPT_DIR/test_boot_backoff_health.sh" >/dev/null 2>&1; then
+  fail "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references" "found unbound KMSG_PATH reference"
+else
+  pass "tests/test_boot_backoff_health.sh has zero stray KMSG_PATH assignments or references"
+fi
+
 # Source boot/99-deck.sh library helpers
 DECK_BOOT_LIB_ONLY=1
 # shellcheck source=../boot/99-deck.sh
@@ -1256,7 +1262,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_V4" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1297,7 +1302,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_EMPTY" \
   PROC_NET_TCP6="$P8400_TCP_V6" \
@@ -1338,7 +1342,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1376,7 +1379,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1418,7 +1420,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_TCP_NON_LISTEN" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
@@ -1461,7 +1462,6 @@ S2_OUT=$(
   LOG_DIR="$LOG_DIR" \
   HOST_LOG="$HOST_LOG" \
   KMSG="$KMSG" \
-  KMSG_PATH="$KMSG_PATH" \
   PROC_MOUNTS="$PROC_MOUNTS" \
   PROC_NET_TCP="$P8400_NO_FILE" \
   PROC_NET_TCP6="$P8400_NO_FILE" \
