@@ -606,7 +606,7 @@ def prune_db(
             (table, TABLE_TS_COL.get(table, "ts"), window_s)
             for table, window_s in TABLE_RETENTION_S.items()
         ]
-        prune_sqlite_tables(
+        result = prune_sqlite_tables(
             db,
             specs,
             now=now,
@@ -620,7 +620,7 @@ def prune_db(
             table_tiers=TABLE_SIZE_CAP_TIER,
             table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
-        return True
+        return not result.get("skipped", False)
     except sqlite3.OperationalError as e:
         try:
             db.rollback()
@@ -634,7 +634,7 @@ def main():
     oui = load_oui()
     st = {"ts": None, "sources": {}}
     threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
-    last_prune = 0.0
+    last_prune = None
     while True:
         t0 = time.time()
         try:
@@ -642,9 +642,10 @@ def main():
             wifi_poll(db, oui, st)
             usb_poll(db, st)
             lte_poll(db, st)
-            if time.monotonic() - last_prune >= PRUNE_INTERVAL_S:
-                prune_db(db, time.time())
-                last_prune = time.monotonic()
+            now_mono = time.monotonic()
+            if last_prune is None or now_mono - last_prune >= PRUNE_INTERVAL_S:
+                if prune_db(db, time.time()):
+                    last_prune = time.monotonic()
             st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
             st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
             tmp = OUT + ".tmp"

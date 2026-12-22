@@ -89,7 +89,7 @@ class TestRfCollectorPruning(unittest.TestCase):
         self.db.commit()
 
         ok = rf_collector.prune_db(self.db, rf_collector.MIN_SYNCED_EPOCH_S - 1)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         count = self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
         self.assertEqual(count, 2)
 
