@@ -38,6 +38,7 @@ DEFAULT_BRIDGE_DIR = "/data/adb/edge-core/sensor_bridge"
 DEFAULT_BRIDGE_FILENAME = "sensor_bridge.json"
 MAX_BRIDGE_FILE_BYTES = 64 * 1024  # 64 KiB strict ceiling
 DEFAULT_BRIDGE_STALE_SEC = 5.0
+DEFAULT_BRIDGE_FUTURE_SKEW_SEC = 1.0
 
 SENSOR_TYPES = ("accel", "gyro", "mag", "baro")
 
