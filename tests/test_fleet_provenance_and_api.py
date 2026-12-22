@@ -577,6 +577,295 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(len(lines_scout), 2)
         self.assertIn("scout", lines_scout[1])
 
+    def test_stage2_remote_sidecar_isolation_and_rfdb_hydration(self):
+        # Seed every local sidecar file + local ring + usb ring with distinct local/i9-com3 values
+        with open(os.path.join(self.sent_dir, "deck_state.json"), "w") as fh:
+            json.dump(
+                {
+                    "wifi": "LIVE",
+                    "lte": "DIAG_LOCAL_ONLY",
+                    "lte_diag_bytes": 1111,
+                    "lte_cells": [{"pci": 999, "earfcn": 9999}],
+                },
+                fh,
+            )
+        with open(os.path.join(self.sent_dir, "watchdog_state.json"), "w") as fh:
+            json.dump({"alerts": [{"ts": "2026-01-01T00:00:00Z", "rule": "LOCAL_ONLY_ALERT"}]}, fh)
+        with open(os.path.join(self.sent_dir, "decoded_cells.json"), "w") as fh:
+            json.dump([{"pci": 888, "earfcn": 8888, "tac": 888}], fh)
+        with open(os.path.join(self.sent_dir, "phy_rssi.json"), "w") as fh:
+            json.dump({"ts": self.now, "vals": [-42, -41], "last_rssi": -41, "n": 2}, fh)
+        with open(os.path.join(self.sent_dir, "mib_obs.json"), "w") as fh:
+            json.dump({"ts": self.now, "last": {"bw": "LOCAL_BW"}, "fps": [{"bw": "LOCAL_BW"}]}, fh)
+        with open(os.path.join(self.sent_dir, "paging_obs.json"), "w") as fh:
+            json.dump({"ts": self.now, "pages": 77, "recs": 88}, fh)
+        with open(os.path.join(self.sent_dir, "ha_ok"), "w") as fh:
+            fh.write("ok")
+        with open(os.path.join(self.ring_dir, "local_only.dlf"), "wb") as fh:
+            fh.write(b"L" * 1024)
+        with open(os.path.join(self.usb_ring_dir, "usb_only.dlf"), "wb") as fh:
+            fh.write(b"U" * 4096)
+        deck_server.invalidate_s2_cache()
+
+        # Ingest full remote telemetry batch for scout
+        ingest_ts = self.now - 4
+        payload = {
+            "node_id": "scout",
+            "role": "mobile",
+            "ts": ingest_ts,
+            "diag_state": "DIAG_SIB_LIVE",
+            "diag_bytes": 4096,
+            "wifi": [
+                {
+                    "bssid": "aa:bb:cc:dd:ee:01",
+                    "ssid": "ScoutAP",
+                    "mhz": 5180,
+                    "rssi": -51,
+                    "cipher": "WPA3",
+                    "vendor": "ScoutVendor",
+                    "first": ingest_ts,
+                    "last": ingest_ts,
+                }
+            ],
+            "ring_manifest": [
+                {"path": "scout_01.dlf", "size": 9999, "sha": "abcd1234", "ts": ingest_ts}
+            ],
+            "phy": [{"ts": ingest_ts - 2, "rssi": -81}, {"ts": ingest_ts, "rssi": -79}],
+            "mib": [{"ts": ingest_ts, "json": {"bw": "SCOUT_BW"}}],
+            "paging": [{"ts": ingest_ts, "n": 3, "recs": 5}],
+            "cells": [{"ts": ingest_ts, "sim": "READY_SCOUT", "data": [{"pci": 303, "earfcn": 600}]}],
+            "sib1": [{"ts": ingest_ts, "pci": 303, "earfcn": 600, "data": {"cell_id": 5555, "tac": 77}}],
+        }
+        status, _ = self._req("POST", "/api/fleet/ingest", body=payload)
+        self.assertEqual(status, 200)
+
+        # Remote node_id=scout must NOT receive any local sidecars or i9-com3 USB state
+        status, raw = self._req("GET", "/api/stage2?node_id=scout")
+        self.assertEqual(status, 200)
+        s2_scout = json.loads(raw)
+        self.assertEqual(s2_scout["node_id"], "scout")
+        self.assertIsNone(s2_scout["watchdog"])
+        self.assertIsNone(s2_scout["ha_ts"])
+        self.assertEqual(s2_scout["phy"]["last_rssi"], -79)
+        self.assertEqual(s2_scout["phy"]["vals"], [-81, -79])
+        self.assertEqual(s2_scout["mib"]["last"], {"bw": "SCOUT_BW"})
+        self.assertEqual(s2_scout["paging"]["pages"], 3)
+        self.assertEqual(s2_scout["paging"]["recs"], 5)
+        self.assertEqual([r["name"] for r in s2_scout["ring"]], ["scout_01.dlf"])
+        self.assertEqual(s2_scout["state"]["lte"], "DIAG_SIB_LIVE")
+        self.assertEqual(s2_scout["state"]["lte_diag_bytes"], 4096)
+        self.assertEqual(s2_scout["state"]["sim"], "READY_SCOUT")
+        scout_pcis = [c["pci"] for c in s2_scout["state"]["lte_cells"]]
+        self.assertEqual(scout_pcis, [303])
+        self.assertEqual(s2_scout["state"]["lte_cells"][0]["cell_id"], 5555)
+        self.assertEqual(s2_scout["state"]["lte_cells"][0]["tac"], 77)
+        self.assertNotIn(999, scout_pcis)
+        self.assertNotIn(888, scout_pcis)
+
+        # Local node_id=tb-x704v must NOT be overwritten by i9-com3 USB DIAG state or usb__ ring files
+        status, raw_local = self._req("GET", "/api/stage2?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        s2_local = json.loads(raw_local)
+        self.assertEqual(s2_local["state"]["lte"], "DIAG_LOCAL_ONLY")
+        self.assertEqual(s2_local["state"]["lte_diag_bytes"], 1111)
+        self.assertTrue(all(not r["name"].startswith("usb__") for r in s2_local["ring"]))
+        self.assertEqual([r["name"] for r in s2_local["ring"]], ["local_only.dlf"])
+
+        # Unfiltered /api/stage2 preserves backward-compatible USB DIAG state + combined ring
+        status, raw_all = self._req("GET", "/api/stage2")
+        self.assertEqual(status, 200)
+        s2_all = json.loads(raw_all)
+        self.assertEqual(s2_all["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertTrue(any(r["name"].startswith("usb__") for r in s2_all["ring"]))
+
+    def test_lte_truth_contact_and_secondary_endpoints_node_isolation(self):
+        # Seed rich multi-node telemetry for scout colliding on aa:bb:cc:dd:ee:01 and adding distinct cells/history
+        t = self.now - 120
+        payload = {
+            "node_id": "scout",
+            "role": "mobile",
+            "ts": self.now - 5,
+            "diag_state": "DIAG_SIB_LIVE",
+            "diag_bytes": 4096,
+            "wifi": [
+                {
+                    "bssid": "aa:bb:cc:dd:ee:01",
+                    "ssid": "ScoutAP",
+                    "mhz": 5180,
+                    "rssi": -51,
+                    "cipher": "WPA3",
+                    "vendor": "ScoutVendor",
+                    "first": t,
+                    "last": self.now - 5,
+                }
+            ],
+            "rssi_hist": [
+                {"key": "w:aa:bb:cc:dd:ee:01", "ts": t - 240, "v": -60.0},
+                {"key": "w:aa:bb:cc:dd:ee:01", "ts": t - 180, "v": -59.0},
+                {"key": "w:aa:bb:cc:dd:ee:01", "ts": t - 120, "v": -57.0},
+                {"key": "w:aa:bb:cc:dd:ee:01", "ts": t - 60, "v": -54.0},
+                {"key": "w:aa:bb:cc:dd:ee:01", "ts": t, "v": -51.0},
+            ],
+            "cells": [
+                {"ts": t - 120, "sim": "SCOUT_SIM", "data": [{"pci": 303, "earfcn": 600}]},
+                {"ts": t - 60, "sim": "SCOUT_SIM", "data": [{"pci": 303, "earfcn": 600}]},
+                {"ts": t, "sim": "SCOUT_SIM", "data": [{"pci": 303, "earfcn": 600}]},
+            ],
+            "mib": [{"ts": t, "json": {"bw": "n100"}}],
+            "events": [
+                {"ts": t, "src": "scout", "kind": "NEW_BSSID", "data": "aa:bb:cc:dd:ee:99"},
+            ],
+        }
+        status, _ = self._req("POST", "/api/fleet/ingest", body=payload)
+        self.assertEqual(status, 200)
+
+        # 1. /api/lte_truth
+        status, raw = self._req("GET", "/api/lte_truth?node_id=scout")
+        self.assertEqual(status, 200)
+        lt_scout = json.loads(raw)
+        self.assertEqual(lt_scout["node_id"], "scout")
+        self.assertEqual(lt_scout["sim"], "SCOUT_SIM")
+        self.assertEqual([c["pci"] for c in lt_scout["cells"]], [303])
+        self.assertEqual(lt_scout["mib"], {"bw": "n100"})
+
+        status, raw = self._req("GET", "/api/lte_truth?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        lt_local = json.loads(raw)
+        self.assertEqual(lt_local["sim"], "ABSENT")
+        self.assertEqual([c["pci"] for c in lt_local["cells"]], [101])
+        self.assertEqual(lt_local["mib"], {"bw": 10})
+
+        status, raw = self._req("GET", "/api/lte_truth")
+        self.assertEqual(status, 200)
+        lt_all = json.loads(raw)
+        self.assertEqual({c["pci"] for c in lt_all["cells"]}, {101, 303})
+
+        # 2. /api/contact
+        status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:01&node_id=scout")
+        self.assertEqual(status, 200)
+        ct_scout = json.loads(raw)
+        self.assertEqual(ct_scout["node_id"], "scout")
+        self.assertEqual(ct_scout["facts"]["ssid"], "ScoutAP")
+        self.assertEqual(ct_scout["facts"]["node_id"], "scout")
+        self.assertEqual(len(ct_scout["hist"]), 5)
+        self.assertTrue(all(pt[1] >= -60.0 for pt in ct_scout["hist"]))
+
+        status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:01&node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        ct_local = json.loads(raw)
+        self.assertEqual(ct_local["facts"]["ssid"], "LegacyAP")
+        self.assertEqual(ct_local["facts"]["node_id"], "tb-x704v")
+        self.assertEqual(len(ct_local["hist"]), 1)
+        self.assertEqual(ct_local["hist"][0][1], -62.0)
+
+        status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:01")
+        self.assertEqual(status, 200)
+        ct_all = json.loads(raw)
+        self.assertIn("node_id", ct_all["facts"])
+        self.assertEqual(ct_all["nodes"], ["scout", "tb-x704v"])
+        self.assertEqual(len(ct_all["hist"]), 6)
+
+        # 3. /api/heat
+        status, raw = self._req("GET", "/api/heat?node_id=scout")
+        self.assertEqual(status, 200)
+        heat_scout = json.loads(raw)
+        self.assertEqual(heat_scout["node_id"], "scout")
+        self.assertEqual(heat_scout["chans"], [36])
+
+        status, raw = self._req("GET", "/api/heat?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        heat_local = json.loads(raw)
+        self.assertEqual(heat_local["chans"], [6])
+
+        # 4. /api/atlas (filtered + unfiltered node_id provenance)
+        status, raw = self._req("GET", "/api/atlas?node_id=scout")
+        self.assertEqual(status, 200)
+        atlas_scout = json.loads(raw)
+        self.assertTrue(len(atlas_scout) >= 1)
+        self.assertTrue(all(r["node_id"] == "scout" for r in atlas_scout))
+
+        status, raw = self._req("GET", "/api/atlas")
+        self.assertEqual(status, 200)
+        atlas_all = json.loads(raw)
+        self.assertEqual({r["node_id"] for r in atlas_all if r["bssid"] == "aa:bb:cc:dd:ee:01"}, {"scout", "tb-x704v"})
+
+        # 5. /api/insights
+        status, raw = self._req("GET", "/api/insights?node_id=scout")
+        self.assertEqual(status, 200)
+        ins_scout = json.loads(raw)
+        self.assertEqual(ins_scout["node_id"], "scout")
+        self.assertIn("w:aa:bb:cc:dd:ee:01", ins_scout["contacts"])
+        self.assertEqual(ins_scout["contacts"]["w:aa:bb:cc:dd:ee:01"]["n"], 5)
+
+        status, raw = self._req("GET", "/api/insights?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        ins_local = json.loads(raw)
+        self.assertEqual(ins_local["contacts"], {})
+
+        # 6. /api/field
+        status, raw = self._req("GET", "/api/field?node_id=scout")
+        self.assertEqual(status, 200)
+        fld_scout = json.loads(raw)
+        self.assertEqual(fld_scout["node_id"], "scout")
+        fld_scout_keys = {k["k"] for k in fld_scout["keys"]}
+        self.assertIn("w:aa:bb:cc:dd:ee:01", fld_scout_keys)
+        self.assertIn("L:303:600", fld_scout_keys)
+        self.assertNotIn("L:101:2100", fld_scout_keys)
+
+        # 7. /api/meta
+        status, raw = self._req("GET", "/api/meta?node_id=scout")
+        self.assertEqual(status, 200)
+        meta_scout = json.loads(raw)
+        self.assertEqual(meta_scout["node_id"], "scout")
+        self.assertEqual(meta_scout["occ"], {"5G": 1})
+        self.assertEqual(meta_scout["hist_rows"], 5)
+
+        status, raw = self._req("GET", "/api/meta?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        meta_local = json.loads(raw)
+        self.assertEqual(meta_local["occ"], {"2.4G": 1})
+        self.assertEqual(meta_local["hist_rows"], 1)
+
+        # 8. Invalid node_id -> HTTP 400 on every updated endpoint
+        for ep in (
+            "/api/stage2?node_id=../bad",
+            "/api/lte_truth?node_id=../bad",
+            "/api/contact?key=w:aa:bb:cc:dd:ee:01&node_id=../bad",
+            "/api/heat?node_id=../bad",
+            "/api/atlas?node_id=../bad",
+            "/api/insights?node_id=../bad",
+            "/api/field?node_id=../bad",
+            "/api/meta?node_id=../bad",
+        ):
+            status, raw = self._req("GET", ep)
+            self.assertEqual(status, 400, f"Expected 400 for {ep}, got {status}")
+            self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+    def test_index_html_fleet_selector_and_node_id_propagation(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn('id="fleetBar"', html)
+        self.assertIn('id="fleetNodes"', html)
+        self.assertIn('fetch("/api/fleet")', html)
+        self.assertIn("NODE SCOPED", html)
+        for ep in (
+            'apiUrl("/api/stage2")',
+            'apiUrl("/api/wifi")',
+            'apiUrl("/api/hist")',
+            'apiUrl("/api/hists?mins=1440")',
+            'apiUrl("/api/lte_truth")',
+            'apiUrl("/api/contact?key=',
+            'apiUrl("/api/field")',
+            'apiUrl("/api/insights")',
+            'apiUrl("/api/heat")',
+            'apiUrl("/api/atlas")',
+            'apiUrl("/api/meta")',
+        ):
+            self.assertIn(ep, html, f"Missing node_id propagation for {ep} in deck/index.html")
+        self.assertIn("if(ACTIVE_NODE){return;}", html)
+        self.assertIn("if(ACTIVE_NODE)return;", html)
+
 
 if __name__ == "__main__":
     unittest.main()
