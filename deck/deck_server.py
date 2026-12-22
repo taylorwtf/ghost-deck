@@ -2590,32 +2590,11 @@ def geojson_export():
 
 
 
-# 3GPP TS 36.101 Table 5.7.3-1 downlink EARFCN bands: (N_Offs_DL, N_DL_high, F_DL_low_MHz)
-_LTE_EARFCN_BANDS = (
-    (600, 1199, 1930.0),      # Band 2  (PCS 1900)
-    (1200, 1949, 1805.0),     # Band 3  (DCS 1800)
-    (1950, 2399, 2110.0),     # Band 4  (AWS-1)
-    (2400, 2649, 869.0),      # Band 5  (CLR 850)
-    (2750, 3449, 2620.0),     # Band 7  (IMT-E 2600)
-    (5010, 5179, 729.0),      # Band 12 (Lower SMH 700)
-    (5180, 5279, 746.0),      # Band 13 (Upper SMH 700)
-    (5730, 5849, 734.0),      # Band 17 (Lower SMH 700 B/C)
-    (8040, 8689, 1930.0),     # Band 25 (Extended PCS 1900)
-    (8690, 9039, 859.0),      # Band 26 (Extended CLR 850)
-    (9770, 9869, 2350.0),     # Band 30 (WCS 2300)
-    (39650, 41589, 2496.0),   # Band 41 (TDD BRS/EBS 2500)
-    (66436, 67335, 2110.0),   # Band 66 (Extended AWS)
-    (68586, 68935, 617.0),    # Band 71 (Digital Dividend 600)
-)
+if DECK_DIR not in sys.path:
+    sys.path.insert(0, DECK_DIR)
+from lte_bands import LTE_BANDS as _LTE_BANDS, earfcn_mhz  # noqa: E402
 
-
-def earfcn_mhz(e):
-    if isinstance(e, bool) or not isinstance(e, int):
-        return None
-    for lo, hi, f_low in _LTE_EARFCN_BANDS:
-        if lo <= e <= hi:
-            return round(f_low + 0.1 * (e - lo), 1)
-    return None
+_LTE_EARFCN_BANDS = tuple((lo, hi, f_low) for _b, lo, hi, f_low, _d in _LTE_BANDS)
 
 def mib_fp(mib):
     if not mib:
