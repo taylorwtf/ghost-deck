@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, errno, fcntl, hashlib, json, os, re, struct, subprocess, sys, threading, time
+import collections, errno, fcntl, hashlib, json, math, os, re, struct, subprocess, sys, threading, time
 import sqlite3
 
 for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
@@ -74,10 +74,26 @@ LOG_RRC_OTA = 0xB0C0
 LOG_PHY_SERING = 0xB112          # 212-byte serving/PHY measurement log
 PHY_RSSI_OFF = 17                # i8 antenna-level RX level, dBm (field-verified range -127..-75)
 PHY_F = "/data/adb/edge-core/phy_rssi.json"
-QC_EPOCH = 315964800             # 1980-01-06
+QC_EPOCH = 315964800             # 1980-01-06 00:00:00 UTC (GPS epoch)
+GPS_UTC_LEAP_SECONDS = 18        # GPS - UTC leap seconds since 2017-01-01 (offline default)
+ENV_GPS_UTC_LEAP_SECONDS = "DECK_GPS_UTC_LEAP_SECONDS"
 
-def qc_ts(q):
-    return (q >> 20) / 50.0 + QC_EPOCH + (q & 0xFFFFF) / (0x100000 * 50.0)
+
+def get_gps_utc_leap_seconds():
+    raw = os.environ.get(ENV_GPS_UTC_LEAP_SECONDS)
+    if raw is not None and raw.strip() != "":
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                return int(val) if val.is_integer() else val
+        except ValueError:
+            pass
+    return GPS_UTC_LEAP_SECONDS
+
+
+def qc_ts(q, leap_seconds=None):
+    leap = get_gps_utc_leap_seconds() if leap_seconds is None else leap_seconds
+    return (q >> 20) / 50.0 + QC_EPOCH - leap + (q & 0xFFFFF) / (0x100000 * 50.0)
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
 CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
@@ -694,9 +710,12 @@ def _decode_once_locked():
         if phy_samples:
             samples = list(phy_samples)
             try:
+                leap_s = get_gps_utc_leap_seconds()
                 st["qc_offset"] = round(
                     samples[-1][0] - os.path.getmtime(
                         os.path.join(RING, sorted(os.listdir(RING))[-1])), 1)
+                st["qc_timescale"] = "utc"
+                st["qc_leap_seconds"] = leap_s
             except Exception:
                 pass
             step = max(1, len(samples) // 240)
