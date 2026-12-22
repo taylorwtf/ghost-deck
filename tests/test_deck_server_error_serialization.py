@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -222,6 +223,187 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertEqual(parsed["evts"], [])
         self.assertEqual(parsed["watch"], [])
         self.assertEqual(parsed["mins"], 1440)
+
+    def _assert_empty_graph_responses(self):
+        key = "w:aa:bb:cc:dd:ee:ff"
+
+        status, body, headers = self._get(f"/api/contact?key={key}")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(
+            json.loads(body),
+            {
+                "key": key,
+                "hist": [],
+                "facts": None,
+                "note": "",
+                "watch": False,
+                "active_days_7d": 0,
+            },
+        )
+
+        for path in ("/api/hists", "/api/hists?mins=1440"):
+            status, body, headers = self._get(path)
+            self.assertEqual(status, 200)
+            self._assert_security_and_json_headers(headers)
+            self.assertEqual(json.loads(body), {})
+
+        status, body, headers = self._get("/api/meta")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(
+            json.loads(body),
+            {"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0},
+        )
+
+        status, body, headers = self._get("/api/field")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertEqual(parsed["keys"], [])
+        self.assertEqual(parsed["evts"], [])
+        self.assertEqual(parsed["watch"], [])
+        self.assertEqual(parsed["mins"], 1440)
+        self.assertIn("t0", parsed)
+        self.assertIn("t1", parsed)
+
+        status, body, headers = self._get("/api/insights")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        parsed = json.loads(body)
+        self.assertIn("now", parsed)
+        self.assertEqual(parsed["contacts"], {})
+        self.assertEqual(parsed["arrivals"], [])
+        self.assertEqual(parsed["approaching"], [])
+        self.assertEqual(parsed["receding"], [])
+
+    def test_graph_endpoints_missing_rfdb_return_200_empty_json(self):
+        """All five graph endpoints degrade cleanly to empty 200 JSON when rf.db is absent."""
+        orig_rfdb = deck_server.RFDB
+        try:
+            deck_server.RFDB = os.path.join(self.tmpdir, "does_not_exist_rf.db")
+            self._assert_empty_graph_responses()
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+    def test_graph_endpoints_empty_zero_byte_rfdb_return_200_empty_json(self):
+        """All five graph endpoints degrade cleanly to empty 200 JSON on a 0-byte rf.db."""
+        empty_db = os.path.join(self.tmpdir, "empty_rf.db")
+        open(empty_db, "wb").close()
+        orig_rfdb = deck_server.RFDB
+        try:
+            deck_server.RFDB = empty_db
+            self._assert_empty_graph_responses()
+        finally:
+            deck_server.RFDB = orig_rfdb
+
+    def test_graph_endpoints_skip_null_rssi_hist_rows(self):
+        """NULL key, ts, or v rows in rssi_hist are skipped without crashing any graph endpoint."""
+        now = int(time.time())
+        valid_key = "w:aa:bb:cc:dd:ee:ff"
+        null_only_key = "w:00:00:00:00:00:01"
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:ff", "NullTestAP", 1, "2412", -60, "WPA2", "Vendor", now - 900, now),
+        )
+        conn.execute(
+            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("00:00:00:00:00:01", "NullOnlyAP", 6, "2437", -70, "WPA2", "Vendor", now - 900, now),
+        )
+        valid_rows = [
+            (valid_key, float(now - 600 + i * 120), float(-70 + i * 2))
+            for i in range(6)
+        ]
+        null_rows = [
+            (valid_key, None, -65.0),
+            (valid_key, float(now - 30), None),
+            (valid_key, None, None),
+            (None, float(now - 30), -65.0),
+            (null_only_key, float(now - 120), None),
+            (null_only_key, None, -72.0),
+            (null_only_key, float(now - 60), None),
+        ]
+        conn.executemany("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", valid_rows + null_rows)
+        conn.commit()
+        conn.close()
+
+        status, body, headers = self._get(f"/api/contact?key={valid_key}")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        contact = json.loads(body)
+        self.assertEqual(len(contact["hist"]), 6)
+        self.assertTrue(all(pt[0] is not None and pt[1] is not None for pt in contact["hist"]))
+        self.assertGreaterEqual(contact["active_days_7d"], 1)
+
+        status, body, headers = self._get(f"/api/contact?key={null_only_key}")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        null_contact = json.loads(body)
+        self.assertEqual(null_contact["hist"], [])
+        self.assertEqual(null_contact["active_days_7d"], 0)
+
+        for path in ("/api/hists?mins=40", "/api/hists?mins=1440"):
+            status, body, headers = self._get(path)
+            self.assertEqual(status, 200)
+            self._assert_security_and_json_headers(headers)
+            hists = json.loads(body)
+            self.assertIn(valid_key, hists)
+            self.assertNotIn(null_only_key, hists)
+            self.assertTrue(all(pt[0] is not None and pt[1] is not None for pt in hists[valid_key]))
+
+        status, body, headers = self._get("/api/meta")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        meta = json.loads(body)
+        self.assertIsInstance(meta["presence_1h"], int)
+        self.assertEqual(meta["hist_rows"], len(valid_rows) + len(null_rows))
+
+        status, body, headers = self._get("/api/field")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        field = json.loads(body)
+        field_keys = {k["k"] for k in field["keys"]}
+        self.assertIn(valid_key, field_keys)
+        self.assertNotIn(null_only_key, field_keys)
+
+        status, body, headers = self._get("/api/insights")
+        self.assertEqual(status, 200)
+        self._assert_security_and_json_headers(headers)
+        insights = json.loads(body)
+        self.assertIn(valid_key, insights["contacts"])
+        self.assertEqual(insights["contacts"][valid_key]["n"], 6)
+        self.assertNotIn(null_only_key, insights["contacts"])
+
+    def test_graph_endpoints_unexpected_non_sqlite_errors_return_500_valid_json(self):
+        """Unexpected non-SQLite exceptions on all five graph endpoints return HTTP 500 JSON."""
+        malicious_exc = RuntimeError(
+            'boom "quote" \\backslash\\\nline2 ", "injected": true, "p": "/data/adb/edge-core/rf.db'
+        )
+        routes = [
+            ("/api/contact?key=w:aa:bb:cc:dd:ee:ff", "/api/contact"),
+            ("/api/hists", "/api/hists"),
+            ("/api/meta", "/api/meta"),
+            ("/api/field", "/api/field"),
+            ("/api/insights", "/api/insights"),
+        ]
+        for url_path, log_path in routes:
+            with self.subTest(path=url_path):
+                with mock.patch("deck_server.s2_db", side_effect=malicious_exc):
+                    with self.assertLogs("deck_server", level="ERROR") as cm:
+                        status, body, headers = self._get(url_path)
+
+                self.assertEqual(status, 500)
+                self._assert_security_and_json_headers(headers)
+                parsed = json.loads(body)
+                self.assertEqual(parsed, {"error": "internal server error"})
+                self.assertNotIn("injected", parsed)
+                self.assertNotIn("/data/adb/edge-core", body)
+                self.assertNotIn("backslash", body)
+                self.assertTrue(any(log_path in msg for msg in cm.output))
 
 
 if __name__ == "__main__":
