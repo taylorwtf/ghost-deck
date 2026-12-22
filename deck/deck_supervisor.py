@@ -87,6 +87,7 @@ CORE_DAEMON_REL = (
     "usb_pull.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
 )
 
@@ -94,6 +95,7 @@ SHED_DAEMON_REL = (
     "lte_decode.py",
     "modem_log.py",
     "gnss_log.py",
+    "scout_ingest.py",
     "talk_ptt.py",
     "lab/wifi_motion_lab.py",
 )
@@ -606,8 +608,10 @@ def daily_export():
             raw = resp.read()
         data = json.loads(raw.decode("utf-8", "replace"))
         if isinstance(data, dict) and data.get("ok") is True:
-            if data.get("errors"):
-                _log("daily_export partial errors: %s" % json.dumps(data.get("errors"))[:200])
+            errors = data.get("errors")
+            if errors or data.get("complete") is False:
+                _log("daily_export partial errors: %s" % json.dumps(errors or {})[:200])
+                return False
             return True
         _log("daily_export failed: %s" % raw.decode("utf-8", "replace")[:200])
         return False

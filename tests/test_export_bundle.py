@@ -97,6 +97,12 @@ class TestExportBundle(unittest.TestCase):
         self.assertTrue(r1["ok"])
         self.assertTrue(r2["ok"])
         self.assertTrue(r3["ok"])
+        self.assertTrue(r1["complete"])
+        self.assertTrue(r2["complete"])
+        self.assertTrue(r3["complete"])
+        self.assertFalse(r1["partial"])
+        self.assertFalse(r2["partial"])
+        self.assertFalse(r3["partial"])
         self.assertEqual(r1["tables"], 7)
         self.assertEqual(r2["tables"], 7)
         self.assertEqual(r3["tables"], 7)
@@ -303,10 +309,16 @@ class TestExportBundle(unittest.TestCase):
                 res = deck_server.do_action({"action": "export"}, auth_token=self.token)
 
         self.assertTrue(res["ok"])
+        self.assertFalse(res["complete"])
+        self.assertTrue(res["partial"])
         self.assertEqual(res["tables"], 6)
         self.assertIn("paging", res["errors"])
         self.assertEqual(len(res["errors"]), 1)
         self.assertEqual(closed_flags, [True])
+
+        # No hidden staging directories remain in EXPORT_DIR and failed table CSV is absent
+        self.assertEqual([d for d in os.listdir(self.export_dir) if d.startswith(".")], [])
+        self.assertFalse(os.path.exists(os.path.join(res["dir"], "paging.csv")))
 
         # No ResourceWarning from unclosed file handles
         resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
@@ -329,17 +341,78 @@ class TestExportBundle(unittest.TestCase):
         self.assertIn("paging", export_evts[-1]["msg"])
 
     def test_zero_tables_exported_returns_ok_false(self):
-        # Create an empty SQLite DB with none of the export tables
+        # Create an empty SQLite DB with none of the export tables and 2 existing valid bundles
         _create_export_db(self.db_path, tables=())
+        os.makedirs(self.export_dir, exist_ok=True)
+        self._make_bundle("20261217_100001", payload_bytes=64)
+        self._make_bundle("20261217_100002", payload_bytes=64)
+        deck_server.EXPORT_MAX_BUNDLES = 2
 
-        res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        with mock.patch.object(deck_server, "_prune_exports", wraps=deck_server._prune_exports) as m_prune:
+            res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
         self.assertFalse(res["ok"])
+        self.assertFalse(res["complete"])
+        self.assertFalse(res["partial"])
         self.assertEqual(res["tables"], 0)
+        self.assertNotIn("dir", res)
         self.assertEqual(set(res["errors"].keys()), set(EXPORT_TABLES))
         self.assertIn("err", res)
+        self.assertEqual(m_prune.call_count, 0)
+        # Zero new directories or hidden staging directories remain, and existing bundles are intact
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001", "20261217_100002"])
 
-        with open(os.path.join(res["dir"], "manifest.json"), "r", encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh), {})
+    def test_unexpected_export_error_cleans_up_staging_and_skips_prune(self):
+        _create_export_db(self.db_path)
+        os.makedirs(self.export_dir, exist_ok=True)
+        self._make_bundle("20261217_100001", payload_bytes=64)
+
+        with mock.patch.object(deck_server, "s2_db", side_effect=sqlite3.OperationalError("database is locked")), \
+             mock.patch.object(deck_server, "_prune_exports") as m_prune:
+            res = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertIn("errors", res)
+        self.assertIn("database is locked", res["err"])
+        self.assertEqual(m_prune.call_count, 0)
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
+
+        with mock.patch.object(deck_server.os, "replace", side_effect=OSError("disk full")), \
+             mock.patch.object(deck_server, "_prune_exports") as m_prune2:
+            res2 = deck_server.do_action({"action": "export"}, auth_token=self.token)
+
+        self.assertFalse(res2["ok"])
+        self.assertIn("errors", res2)
+        self.assertIn("disk full", res2["err"])
+        self.assertEqual(m_prune2.call_count, 0)
+        self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
+
+    def test_cleanup_stale_export_staging_removes_only_stale_staging_dirs(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        now = 1_700_000_000.0
+        stale_dir = os.path.join(self.export_dir, deck_server._EXPORT_STAGING_PREFIX + "stale")
+        fresh_dir = os.path.join(self.export_dir, deck_server._EXPORT_STAGING_PREFIX + "fresh")
+        other_hidden = os.path.join(self.export_dir, ".other_hidden")
+        valid_bundle = self._make_bundle("20261217_120000", payload_bytes=32)
+        external_dir = os.path.join(self.tmpdir, "external_target")
+        symlink_staging = os.path.join(self.export_dir, deck_server._EXPORT_STAGING_PREFIX + "link")
+
+        for p in (stale_dir, fresh_dir, other_hidden, external_dir):
+            os.makedirs(p, exist_ok=True)
+        os.utime(stale_dir, (now - 7200, now - 7200))
+        os.utime(fresh_dir, (now - 60, now - 60))
+        os.utime(other_hidden, (now - 7200, now - 7200))
+        os.symlink(external_dir, symlink_staging)
+
+        removed = deck_server._cleanup_stale_export_staging(self.export_dir, max_age_sec=3600, now=now)
+
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(stale_dir))
+        self.assertTrue(os.path.isdir(fresh_dir))
+        self.assertTrue(os.path.isdir(other_hidden))
+        self.assertTrue(os.path.isdir(valid_bundle))
+        self.assertTrue(os.path.islink(symlink_staging))
+        self.assertTrue(os.path.isdir(external_dir))
 
     def test_manifest_written_atomically_via_os_replace(self):
         _create_export_db(self.db_path)
@@ -361,14 +434,20 @@ class TestExportBundle(unittest.TestCase):
             res = deck_server.do_action({"action": "export"}, auth_token=self.token)
 
         self.assertTrue(res["ok"])
+        self.assertTrue(res["complete"])
+        self.assertFalse(res["partial"])
         self.assertEqual(len(replace_calls), 1)
         src, dst = replace_calls[0]
         self.assertNotEqual(src, dst)
         self.assertEqual(os.path.basename(dst), "manifest.json")
+        # Manifest was staged inside a hidden staging directory under EXPORT_DIR
+        self.assertEqual(os.path.dirname(os.path.dirname(dst)), self.export_dir)
+        self.assertTrue(os.path.basename(os.path.dirname(dst)).startswith("."))
         self.assertFalse(os.path.exists(src))
-        # No leftover temp files in export dir
+        # No leftover temp files in published export dir and no hidden staging dirs in EXPORT_DIR
         leftovers = [f for f in os.listdir(res["dir"]) if ".tmp." in f]
         self.assertEqual(leftovers, [])
+        self.assertEqual([d for d in os.listdir(self.export_dir) if d.startswith(".")], [])
 
     def _make_bundle(self, name, payload_bytes=64):
         d = os.path.join(self.export_dir, name)
@@ -585,6 +664,37 @@ class TestExportBundle(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_api_exports_ignores_hidden_staging_and_legacy_empty_bundles(self):
+        os.makedirs(self.export_dir, exist_ok=True)
+        self._make_bundle("20261217_120001", payload_bytes=32)
+        self._make_bundle("20261217_120002", payload_bytes=32)
+        # Hidden staging directory with populated manifest must be ignored
+        self._make_bundle(deck_server._EXPORT_STAGING_PREFIX + "inflight", payload_bytes=32)
+        # Legacy empty-manifest directory must be excluded
+        empty_dir = os.path.join(self.export_dir, "20261217_120003")
+        os.makedirs(empty_dir, exist_ok=True)
+        with open(os.path.join(empty_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({}, fh)
+        # Legacy directory without manifest.json must be excluded
+        os.makedirs(os.path.join(self.export_dir, "20261217_120004"), exist_ok=True)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/exports", headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body["total"], 2)
+            self.assertEqual(body["returned"], 2)
+            self.assertEqual([item["dir"] for item in body["exports"]], ["20261217_120002", "20261217_120001"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
 
 class TestSupervisorDailyExport(unittest.TestCase):
     def setUp(self):
@@ -698,6 +808,94 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertFalse(deck_supervisor.maybe_daily_export(now=2000.0))
             self.assertEqual(m_exp.call_count, 0)
             self.assertIsNone(deck_supervisor.last_export_day)
+
+    def test_daily_export_returns_false_on_partial_errors_or_incomplete_flag(self):
+        partial_payload = json.dumps({
+            "ok": True,
+            "tables": 6,
+            "errors": {"paging": "no such table: paging"},
+            "complete": False,
+            "partial": True,
+        }).encode("utf-8")
+        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 return_value=self._mock_response(partial_payload),
+             ):
+            self.assertFalse(deck_supervisor.daily_export())
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("[SUP] daily_export partial errors:", log_text)
+        self.assertIn("paging", log_text)
+
+        incomplete_only = b'{"ok": true, "tables": 6, "errors": {}, "complete": false, "partial": true}'
+        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 return_value=self._mock_response(incomplete_only),
+             ):
+            self.assertFalse(deck_supervisor.daily_export())
+
+        complete_payload = b'{"ok": true, "tables": 7, "errors": {}, "complete": true, "partial": false}'
+        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 return_value=self._mock_response(complete_payload),
+             ):
+            self.assertTrue(deck_supervisor.daily_export())
+
+    def test_maybe_daily_export_retries_partial_export_after_cooldown_until_complete(self):
+        def fake_strftime(fmt):
+            if fmt == "%Y%m%d":
+                return "20261217"
+            if fmt == "%H%M":
+                return "0003"
+            return ""
+
+        partial_resp = self._mock_response(json.dumps({
+            "ok": True,
+            "tables": 6,
+            "errors": {"paging": "database table is locked"},
+            "complete": False,
+            "partial": True,
+        }).encode("utf-8"))
+        complete_resp = self._mock_response(json.dumps({
+            "ok": True,
+            "tables": 7,
+            "errors": {},
+            "complete": True,
+            "partial": False,
+        }).encode("utf-8"))
+
+        with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+             mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+             mock.patch.object(
+                 deck_supervisor.urllib.request,
+                 "urlopen",
+                 side_effect=[partial_resp, complete_resp],
+             ) as m_open:
+            # 1st attempt is partial (6 of 7): must NOT advance last_export_day
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1000.0))
+            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertEqual(m_open.call_count, 1)
+
+            # 30s later: within 60s cooldown, must NOT retry yet
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1030.0))
+            self.assertIsNone(deck_supervisor.last_export_day)
+            self.assertEqual(m_open.call_count, 1)
+
+            # 60s later: retries and gets full 7-table export -> advances last_export_day
+            self.assertTrue(deck_supervisor.maybe_daily_export(now=1060.0))
+            self.assertEqual(deck_supervisor.last_export_day, "20261217")
+            self.assertEqual(m_open.call_count, 2)
+
+            # Another 60s later: already completed for today, no further retries
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
+            self.assertEqual(m_open.call_count, 2)
 
 
 if __name__ == "__main__":

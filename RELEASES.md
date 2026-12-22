@@ -1,3 +1,21 @@
+## 2026.12.22.1 (2026-12-22 00:32 MST)
+- #622 Preserve persisted baseline snapshot and add CLI --restore mode 
+- #621 fix(battery_guard): restore charge_value on exit and surface restore failures 
+- #619 Add pull-based wireless adb Scout cellular and GNSS collector 
+- #617 Modernize fleet census daemon and tether diagnostics 
+- #613 Add dedicated context-managed live WPA sampler for rfmap 
+
+## 2026.12.21.6 (2026-12-21 21:16 MST)
+- #606 Stage exports atomically with partial status and supervisor retries 
+- #605 Bind-mount dedicated USB pull token directory read-only into chroot 
+- #603 Implement tiered size-cap pruning with recency floor and incremental vacuum 
+- #599 Merge branch 'main' into stitch/sweep-orphan-part-files-and-sync-errors-jm0-ce9f0e19-a87a-
+
+## 2026.12.21.5 (2026-12-21 20:06 MST)
+- #595 Enrich LTE event payloads and add field_bundle key resolution 
+- #594 fix(vault_sentinel): fix trace_pipe reads, split-line buffering, and OOM delta reporting 
+- #593 Unify RF canvas charts with shared strict-ES5 time-series renderer 
+
 ## 2026.12.21.4 (2026-12-21 18:59 MST)
 - #590 Translate upstream HA auth errors and verify Deck auth realm 
 - #589 Unify spectrum projection with a shared ES5 band table 
