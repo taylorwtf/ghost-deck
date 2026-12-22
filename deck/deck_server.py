@@ -28,7 +28,48 @@ DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
-HEARTBEAT_TARGET = ("192.168.0.103", 18080)   # SUNSETSTATION brain via Mac tunnel
+def parse_heartbeat_target(raw=None):
+    """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
+    if raw is None:
+        raw = os.environ.get("DECK_HEARTBEAT_TARGET")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        LOGGER.warning("Ignoring invalid DECK_HEARTBEAT_TARGET=%r: expected host:port string", raw)
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+    if val.startswith("["):
+        close = val.find("]")
+        if close == -1 or close + 1 >= len(val) or val[close + 1] != ":":
+            LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: expected [host]:port", raw)
+            return None
+        host = val[1:close].strip()
+        port_str = val[close + 2:].strip()
+    else:
+        if val.count(":") != 1:
+            LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: expected host:port", raw)
+            return None
+        host, port_str = val.split(":", 1)
+        host = host.strip()
+        port_str = port_str.strip()
+    if not host or any(c.isspace() for c in host) or "[" in host or "]" in host:
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: invalid host", raw)
+        return None
+    if not port_str or not all("0" <= c <= "9" for c in port_str):
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: invalid port", raw)
+        return None
+    port = int(port_str)
+    if port < 1 or port > 65535:
+        LOGGER.warning("Ignoring malformed DECK_HEARTBEAT_TARGET=%r: port %d out of range 1-65535", raw, port)
+        return None
+    return (host, port)
+
+
+HEARTBEAT_TARGET = parse_heartbeat_target()
+HEARTBEAT_INTERVAL = 10.0
+HEARTBEAT_TIMEOUT = 2.0
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_MAP_PATH = "/map/?kiosk=1"
@@ -1368,13 +1409,32 @@ def evt(src, msg):
     with LOCK:
         STATE["last_evt"].append({"t": time.strftime("%H:%M:%S", time.gmtime()), "src": src, "msg": msg})
 
-def heartbeat_loop():
-    import socket
+def heartbeat_loop(interval=HEARTBEAT_INTERVAL, stop_event=None, target=None, active_window=None):
+    hb_target = HEARTBEAT_TARGET if target is None else target
+    if not hb_target:
+        return
+    win = TELEMETRY_ACTIVE_WINDOW if active_window is None else active_window
+    wait_slice = min(interval, 0.05) if interval > 0 else 0.05
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if not _telemetry_is_active(win):
+            _TELEMETRY_WAKE.clear()
+            if _telemetry_is_active(win):
+                continue
+            if stop_event is not None:
+                while not stop_event.is_set():
+                    if _TELEMETRY_WAKE.wait(timeout=wait_slice):
+                        break
+                if stop_event.is_set():
+                    return
+            else:
+                _TELEMETRY_WAKE.wait()
+            continue
         try:
-            s = socket.socket(); s.settimeout(2); t0 = time.time()
-            s.connect(HEARTBEAT_TARGET); s.close()
-            hb_ms = round((time.time() - t0) * 1000, 1)
+            t0 = time.monotonic()
+            with socket.create_connection(hb_target, timeout=HEARTBEAT_TIMEOUT):
+                hb_ms = round((time.monotonic() - t0) * 1000, 1)
             with LOCK:
                 STATE["hb_ms"] = hb_ms
                 STATE["hb_ok"] = True
@@ -1382,7 +1442,11 @@ def heartbeat_loop():
             with LOCK:
                 STATE["hb_ok"] = False
                 STATE["hb_ms"] = None
-        time.sleep(10)
+        if stop_event is not None:
+            if stop_event.wait(interval):
+                return
+        else:
+            time.sleep(interval)
 
 def tail_logs():
     lines = []
@@ -4179,7 +4243,8 @@ if __name__ == "__main__":
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
     threading.Thread(target=telemetry_loop, daemon=True).start()
-    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    if HEARTBEAT_TARGET is not None:
+        threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
     print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
     BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
