@@ -30,9 +30,13 @@ class TestAckEndpoint(unittest.TestCase):
         self._orig_acks_file = deck_server.ACKS_FILE
         self._orig_auth_token = deck_server.AUTH_TOKEN
         self._orig_max_entries = deck_server.ACKS_MAX_ENTRIES
+        self._orig_sent = deck_server.SENT
+        self._orig_actlog = deck_server.ACTLOG_JSONL
 
         deck_server.ACKS_FILE = self.acks_file
         deck_server.AUTH_TOKEN = self.token
+        deck_server.SENT = self.tmpdir
+        deck_server.ACTLOG_JSONL = os.path.join(self.tmpdir, "actlog.jsonl")
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
         self.port = self.httpd.server_address[1]
@@ -46,6 +50,8 @@ class TestAckEndpoint(unittest.TestCase):
         deck_server.ACKS_FILE = self._orig_acks_file
         deck_server.AUTH_TOKEN = self._orig_auth_token
         deck_server.ACKS_MAX_ENTRIES = self._orig_max_entries
+        deck_server.SENT = self._orig_sent
+        deck_server.ACTLOG_JSONL = self._orig_actlog
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _post_ack_raw(self, raw_bytes, content_type="application/json"):
@@ -164,26 +170,98 @@ class TestAckEndpoint(unittest.TestCase):
         self.assertFalse(body.get("ok"))
         self.assertEqual(body.get("err"), "invalid_json")
 
-    def test_max_entries_cap_rejects_new_keys_but_allows_existing_updates(self):
+    def test_max_entries_evicts_oldest_and_refreshes_updated_key_recency(self):
         deck_server.ACKS_MAX_ENTRIES = 5
         for i in range(5):
             status, body = self._post_ack({"id": f"cap-{i}", "state": "ACK"})
             self.assertEqual(status, 200)
             self.assertTrue(body.get("ok"))
 
-        # New key beyond cap is rejected with HTTP 400
-        status, body = self._post_ack({"id": "cap-overflow", "state": "ACK"})
-        self.assertEqual(status, 400)
-        self.assertFalse(body.get("ok"))
-        self.assertEqual(body.get("err"), "ack_limit_exceeded")
-
-        # Updating an existing key while at capacity still succeeds
-        status, body = self._post_ack({"id": "cap-2", "state": "DIS"})
+        # Updating oldest key (cap-0) moves it to most-recent position
+        status, body = self._post_ack({"id": "cap-0", "state": "DIS"})
         self.assertEqual(status, 200)
         self.assertTrue(body.get("ok"))
-        self.assertEqual(body["acks"]["cap-2"], "DIS")
+        self.assertEqual(body["acks"]["cap-0"], "DIS")
+        self.assertEqual(list(body["acks"].keys()), ["cap-1", "cap-2", "cap-3", "cap-4", "cap-0"])
+
+        # Inserting a new key at capacity evicts the least-recently updated entry (cap-1)
+        status, body = self._post_ack({"id": "cap-5", "state": "ACK"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body.get("ok"))
         self.assertEqual(len(body["acks"]), 5)
-        self.assertNotIn("cap-overflow", body["acks"])
+        self.assertNotIn("cap-1", body["acks"])
+        self.assertIn("cap-0", body["acks"])
+        self.assertEqual(body["acks"]["cap-0"], "DIS")
+        self.assertEqual(list(body["acks"].keys()), ["cap-2", "cap-3", "cap-4", "cap-0", "cap-5"])
+
+        # Posting additional distinct keys beyond capacity keeps returning 200 and bounded count
+        for i in range(6, 12):
+            status, body = self._post_ack({"id": f"cap-{i}", "state": "ACK"})
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("ok"))
+            self.assertEqual(len(body["acks"]), 5)
+
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(list(acks.keys()), ["cap-7", "cap-8", "cap-9", "cap-10", "cap-11"])
+
+    def test_oversized_existing_acks_file_trimmed_to_capacity_on_insert(self):
+        deck_server.ACKS_MAX_ENTRIES = 3
+        with open(self.acks_file, "w", encoding="utf-8") as fh:
+            json.dump({f"pre-{i}": "ACK" for i in range(6)}, fh)
+
+        status, body = self._post_ack({"id": "new-1", "state": "DIS"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body.get("ok"))
+        self.assertEqual(len(body["acks"]), 3)
+        self.assertEqual(list(body["acks"].keys()), ["pre-4", "pre-5", "new-1"])
+        self.assertEqual(body["acks"]["new-1"], "DIS")
+
+    def test_concurrent_bursts_at_capacity_evict_safely_with_no_errors(self):
+        deck_server.ACKS_MAX_ENTRIES = 8
+        for i in range(8):
+            status, body = self._post_ack({"id": f"seed-{i}", "state": "ACK"})
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("ok"))
+
+        for round_idx in range(4):
+            batch = [f"burst-{round_idx}-{slot}" for slot in range(6)]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [
+                    pool.submit(self._post_ack, {"id": aid, "state": "DIS" if slot % 2 else "ACK"})
+                    for slot, aid in enumerate(batch)
+                ]
+                results = [f.result() for f in futures]
+            for status, body in results:
+                self.assertEqual(status, 200)
+                self.assertTrue(body.get("ok"))
+                self.assertEqual(len(body["acks"]), 8)
+
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(len(acks), 8)
+        for i in range(8):
+            self.assertNotIn(f"seed-{i}", acks)
+        leftover = [f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")]
+        self.assertEqual(leftover, [])
+
+    def test_baseline_action_clears_acks_file_and_writes_wd_reset(self):
+        for i in range(3):
+            status, body = self._post_ack({"id": f"pre-base-{i}", "state": "ACK"})
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("ok"))
+
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(len(acks), 3)
+
+        res = deck_server.do_action({"action": "baseline"}, auth_token=self.token)
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmpdir, "wd_reset")))
+
+        status, acks = self._get_acks()
+        self.assertEqual(status, 200)
+        self.assertEqual(acks, {})
 
     def test_missing_parent_dir_and_corrupted_acks_file_handled_safely(self):
         nested_acks = os.path.join(self.tmpdir, "nested", "subdir", "acks.json")
@@ -232,6 +310,178 @@ class TestAckEndpoint(unittest.TestCase):
         # Temp file must be cleaned up on failure
         leftover = [f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")]
         self.assertEqual(leftover, [])
+
+
+class TestAckUiBehavior(unittest.TestCase):
+    """Browser tests for postAck error toasts and baseline ACKS refresh."""
+
+    def test_post_ack_errors_show_toast_and_preserve_acks_and_baseline_refreshes(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not installed")
+
+        import http.server
+        import socketserver
+
+        class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=DECK_DIR, **kwargs)
+
+            def log_message(self, format, *args):
+                pass
+
+        class _ReusableTCPServer(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        srv = _ReusableTCPServer(("127.0.0.1", 0), _QuietHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        alert_ts = "2026-12-21T17:00:00Z"
+        alert_rule = "NEW_BSSID"
+        alert_id = f"{alert_ts}|{alert_rule}"
+        state_acks = {}
+        ack_mode = {"kind": "http400"}
+        fetch_acks_calls = {"count": 0}
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page(viewport={"width": 1280, "height": 800})
+
+                def _route_api(route):
+                    url = route.request.url
+                    if "/api/acks" in url:
+                        fetch_acks_calls["count"] += 1
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps(state_acks),
+                        )
+                        return
+                    if "/api/ack" in url:
+                        kind = ack_mode["kind"]
+                        if kind == "http400":
+                            route.fulfill(
+                                status=400,
+                                content_type="application/json",
+                                body=json.dumps({"ok": False, "err": "invalid_id"}),
+                            )
+                            return
+                        if kind == "http500":
+                            route.fulfill(
+                                status=500,
+                                content_type="application/json",
+                                body=json.dumps({"ok": False, "err": "ack_write_failed"}),
+                            )
+                            return
+                        if kind == "ok_false":
+                            route.fulfill(
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({"ok": False, "err": "custom_reject"}),
+                            )
+                            return
+                        if kind == "network":
+                            route.abort("failed")
+                            return
+                        payload = json.loads(route.request.post_data or "{}")
+                        state_acks[payload["id"]] = payload.get("state", "ACK")
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"ok": True, "acks": dict(state_acks)}),
+                        )
+                        return
+                    if "/api/action" in url:
+                        payload = json.loads(route.request.post_data or "{}")
+                        if payload.get("action") == "baseline":
+                            state_acks.clear()
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"ok": True}),
+                        )
+                        return
+                    if "/api/state" in url:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "state": {"wifi": "SCANNING", "lte": "STANDBY", "ts": alert_ts},
+                                "wifi": [],
+                                "watchdog": {
+                                    "alerts": [{
+                                        "ts": alert_ts,
+                                        "rule": alert_rule,
+                                        "sev": "HIGH",
+                                        "data": "Test alert row",
+                                    }],
+                                    "rules_active": ["NEW_BSSID"],
+                                },
+                                "phy": {"vals": []},
+                                "ring": [],
+                            }),
+                        )
+                        return
+                    route.fulfill(status=200, content_type="application/json", body="{}")
+
+                page.route("**/api/**", _route_api)
+                page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+                page.wait_for_function("() => typeof postAck === 'function' && typeof reconcileAlrBox === 'function'")
+
+                # Render a single alert row directly
+                page.evaluate(
+                    """(alr) => {
+                        window.M = {
+                            state: { wifi: "SCANNING", lte: "STANDBY", ts: alr.ts },
+                            wifi: [],
+                            watchdog: { alerts: [alr], rules_active: ["NEW_BSSID"] },
+                            phy: { vals: [] },
+                            ring: []
+                        };
+                        window.ACKS = {};
+                        reconcileAlrBox([alr]);
+                    }""",
+                    {"ts": alert_ts, "rule": alert_rule, "sev": "HIGH", "data": "Test alert row"},
+                )
+
+                for mode, expected_substr in (
+                    ("http400", "invalid_id"),
+                    ("http500", "ack_write_failed"),
+                    ("ok_false", "custom_reject"),
+                    ("network", "network error"),
+                ):
+                    ack_mode["kind"] = mode
+                    page.evaluate("() => { const t = document.getElementById('toast'); t.textContent = ''; t.style.display = 'none'; }")
+                    page.evaluate("(aid) => postAck(aid, 'ACK')", alert_id)
+                    page.wait_for_function("() => document.getElementById('toast').style.display === 'block'")
+                    toast_text = page.locator("#toast").text_content()
+                    self.assertIn(expected_substr, toast_text, f"mode={mode} toast={toast_text!r}")
+                    acks_now = page.evaluate("() => window.ACKS")
+                    self.assertNotIn(alert_id, acks_now, f"mode={mode} should not mutate window.ACKS")
+                    row_state = page.locator("#alrBox .alr-state").first.text_content()
+                    self.assertEqual((row_state or "").strip(), "", f"mode={mode} should leave row unacknowledged")
+
+                # Now succeed with ACK
+                ack_mode["kind"] = "ok"
+                page.evaluate("(aid) => postAck(aid, 'ACK')", alert_id)
+                page.wait_for_function("(aid) => window.ACKS && window.ACKS[aid] === 'ACK'", arg=alert_id)
+                row_state = page.locator("#alrBox .alr-state").first.text_content()
+                self.assertEqual((row_state or "").strip(), "ACK")
+
+                # Trigger baseline action and verify fetchACKS() clears window.ACKS
+                before_calls = fetch_acks_calls["count"]
+                page.evaluate("() => act('baseline', 'BASELINE')")
+                page.wait_for_function("() => window.ACKS && Object.keys(window.ACKS).length === 0")
+                self.assertGreater(fetch_acks_calls["count"], before_calls)
+
+                browser.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

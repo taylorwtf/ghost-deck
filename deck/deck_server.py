@@ -717,11 +717,18 @@ def acks_get():
 def acks_set(aid, st):
     with _ACKS_LOCK:
         d = _acks_read_unlocked()
-        if aid not in d and len(d) >= ACKS_MAX_ENTRIES:
-            raise ValueError("ack_limit_exceeded")
+        d.pop(aid, None)
+        max_entries = max(1, int(ACKS_MAX_ENTRIES))
+        while len(d) >= max_entries:
+            del d[next(iter(d))]
         d[aid] = st
         _acks_write_unlocked(d)
         return d
+
+def acks_clear():
+    with _ACKS_LOCK:
+        _acks_write_unlocked({})
+        return {}
 
 
 class _JsonlTailer:
@@ -1681,6 +1688,7 @@ def do_action(p, auth_token=None):
     if a == "baseline":
         try:
             with open(f"{SENT}/wd_reset", "w") as f: f.write(str(time.time()))
+            acks_clear()
             evt("WATCHDOG", "baseline reset requested"); return {"ok": True}
         except Exception as e:
             return {"ok": False, "err": str(e)}

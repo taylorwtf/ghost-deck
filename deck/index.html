@@ -1955,6 +1955,7 @@ function act(a,label){
   toast(label+": "+msg);
   if(typeof drawACTLog==="function")drawACTLog();
   if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
+  if(a==="baseline"&&ok&&typeof fetchACKS==="function")fetchACKS();
  }).catch(function(e){finish();toast(label+": network error "+e);});}
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  setTimeout(function(){el.style.display="none";},4200);}
@@ -2319,7 +2320,7 @@ function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").
 setInterval(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},3500);
 window.ACKS={};
 function fetchACKS(){fetch("/api/acks").then(function(r){return r.json()}).then(function(d){window.ACKS=d||{};if(window.M)render();}).catch(function(){})}
-function postAck(id,st){fetch("/api/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,state:st})}).then(function(r){return r.json()}).then(function(d){if(d.ok){window.ACKS=d.acks||window.ACKS;if(window.M)render();}}).catch(function(){})}
+function postAck(id,st){var tag=(st==="DIS")?"DIS":"ACK";fetch("/api/ack",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,state:st})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){if(!r.ok||!d||!d.ok){var err=(d&&d.err)?String(d.err):("HTTP "+r.status);toast(tag+" ERR: "+err);return;}window.ACKS=d.acks||window.ACKS;if(window.M)render();});}).catch(function(e){toast(tag+" ERR: network error"+(e&&e.message?(" ("+e.message+")"):""));});}
 (function(){var ab=document.getElementById("alrBox");if(ab)ab.addEventListener("click",function(ev){var t=ev.target;var cn=t.className||"";if(cn.indexOf("alr-act")<0)return;postAck(t.getAttribute("data-id"),t.getAttribute("data-st"));});})();
 setTimeout(fetchACKS,1500);
 function drawVault(){fetch("/api/vault").then(function(r){return r.json()}).then(function(rows){
