@@ -94,6 +94,10 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         compare_non_interference,
         snapshot_deck_server,
     )
+    from deck.lab.net_mesh_probe.peer_server import (
+        DEFAULT_BULK_PATH,
+        start_peer_http_server,
+    )
     from deck.lab.net_mesh_probe.teardown import TeardownManager, TeardownPlan
     from deck.lab.net_mesh_probe.wireguard import default_peer_netns_name, run_wireguard_stage2
 else:
@@ -146,6 +150,7 @@ else:
         compare_non_interference,
         snapshot_deck_server,
     )
+    from .peer_server import DEFAULT_BULK_PATH, start_peer_http_server
     from .teardown import TeardownManager, TeardownPlan
     from .wireguard import default_peer_netns_name, run_wireguard_stage2
 
@@ -235,6 +240,23 @@ def resolve_control_url(config: ProbeConfig) -> str:
     return f"http://{config.deck_host}:{config.deck_port}/api/meta"
 
 
+def resolve_bulk_url(config: ProbeConfig) -> Optional[str]:
+    """Resolve effective Stage 2B bulk download URL for the target interface.
+
+    When ``config.bulk_url`` is omitted in local loopback mode targeting
+    ``config.wg_iface``, default to ``http://<wg-peer-ip>:<deck_port>/ring/bench.bin``
+    served by the ephemeral loopback peer HTTP server inside ``wg-lab-peer-<pid>``.
+    """
+    if config.bulk_url is not None:
+        return config.bulk_url or None
+    loopback_mode = not (config.peer_endpoint and config.peer_public_key)
+    htb_target = config.htb_iface or config.wg_iface
+    if loopback_mode and htb_target == config.wg_iface:
+        peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+        return f"http://{peer_ip}:{config.deck_port}{DEFAULT_BULK_PATH}"
+    return None
+
+
 def _runner_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -281,6 +303,7 @@ def run_probe(
     htb_phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     wg_runner: Callable[..., Dict[str, Any]] = run_wireguard_stage2,
     htb_runner: Callable[..., Dict[str, Any]] = run_htb_stage2,
+    peer_server_starter: Callable[..., Dict[str, Any]] = start_peer_http_server,
 ) -> Dict[str, Any]:
     """Execute Stage 1 (always read-only) and optionally gated Stage 2."""
     paths = config.resolved_paths(env=env)
@@ -439,6 +462,7 @@ def run_probe(
         )
 
         wg_result: Optional[Dict[str, Any]] = None
+        peer_server_result: Optional[Dict[str, Any]] = None
         htb_result: Optional[Dict[str, Any]] = None
         watchdog_pid: Optional[int] = None
 
@@ -466,8 +490,29 @@ def run_probe(
             )
             teardown_mgr.sync_plan()
 
+            # In local loopback mode, start the ephemeral TOS-marked peer HTTP server
+            # inside wg-lab-peer-<pid> so Stage 2B has a real :8400 control + bulk target.
+            if (
+                loopback_mode
+                and isinstance(wg_result, dict)
+                and wg_result.get("status") == "VERIFIED"
+                and wg_result.get("peer_netns")
+            ):
+                peer_ip = config.wg_peer_cidr.split("/", 1)[0].strip()
+                peer_server_result = peer_server_starter(
+                    ip_path=ip_path or "ip",
+                    peer_netns=str(wg_result["peer_netns"]),
+                    bind_host=peer_ip,
+                    port=config.deck_port,
+                    runtime_dir=paths["runtime_dir"],
+                    registered_pids=teardown_plan.ephemeral_pids,
+                    registered_files=teardown_plan.ephemeral_files,
+                )
+                teardown_mgr.sync_plan()
+
             # Stage 2B: HTB QoS verification.
             effective_control_url = resolve_control_url(config)
+            effective_bulk_url = resolve_bulk_url(config)
 
             def _on_pre_qdisc(pre_qdisc: Dict[str, Any]) -> None:
                 teardown_plan.htb_restore_kind = pre_qdisc.get("root_kind")
@@ -477,7 +522,7 @@ def run_probe(
                 "target_iface": htb_target,
                 "allow_rndis_qdisc": config.allow_rndis_qdisc,
                 "control_url": effective_control_url,
-                "bulk_url": config.bulk_url,
+                "bulk_url": effective_bulk_url,
                 "samples": config.benchmark_samples,
                 "which_fn": which_fn,
                 "run_cmd": run_cmd,
@@ -537,6 +582,7 @@ def run_probe(
             "executed": True,
             "watchdog_pid": watchdog_pid,
             "wireguard": wg_result,
+            "peer_server": peer_server_result,
             "htb_qos": htb_result,
         }
         base_report["non_interference"] = ni_report
@@ -631,9 +677,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bulk-url",
         default=None,
         help=(
-            "Optional bulk download URL routed over the target interface "
-            "(e.g. http://10.99.77.2:8401/bulk; use a separate port from :8400 so "
-            "bulk replies stay in class 1:20)."
+            "Optional bulk download URL routed over the target interface. "
+            "Defaults to http://<wg-peer-ip>:8400/ring/bench.bin in local loopback "
+            "mode (served unmarked with IP_TOS=0x00 so bulk traffic stays in class 1:20)."
         ),
     )
     parser.add_argument(

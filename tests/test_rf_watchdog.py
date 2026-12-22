@@ -1148,6 +1148,142 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("No space left on device", stderr_buf.getvalue())
         self.assertIn("temporary write failure", stderr_buf.getvalue())
 
+    def test_new_cell_enriches_event_with_canonical_lte_key_while_preserving_pci_tac_baseline(self):
+        now_ts = time.time()
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "cells": [
+                        {"pci": 101, "tac": 202, "earfcn": 1950, "t": now_ts},
+                        {"pci": 102, "tac": None, "earfcn": None, "t": now_ts},
+                        {"pci": 103, "tac": 303, "earfcn": 5180, "t": now_ts},
+                    ]
+                },
+                f,
+            )
+
+        # Pre-seed existing watchdog.json baseline containing 103:303 to verify no duplicate flood on upgrade.
+        base = {
+            "bssids": {},
+            "ssid_bss": {},
+            "cells": {"103:303": now_ts - 3600},
+        }
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+
+        # Baseline cells keys remain pci:tac / pci:?
+        self.assertIn("101:202", base["cells"])
+        self.assertIn("102:?", base["cells"])
+        self.assertIn("103:303", base["cells"])
+
+        # Only 101 and 102 emit NEW_CELL (103 was already in legacy baseline).
+        new_cell_events = self._fetch_events("NEW_CELL")
+        self.assertEqual(len(new_cell_events), 2)
+        event_data = [row[3] for row in new_cell_events]
+        self.assertEqual(event_data, ["L:101:1950", "102:?"])
+
+        # Second cycle against persisted base must not emit duplicate NEW_CELL rows.
+        base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote2)
+        self.assertEqual(len(self._fetch_events("NEW_CELL")), 2)
+
+    def test_cell_reconfig_enriches_json_with_pci_and_earfcn_from_cells_and_mib_obs(self):
+        now_ts = time.time()
+        old_fp = {
+            "dl_bw": "n50",
+            "phich": "oneSixth",
+            "sched_br": 0,
+            "siunchanged": None,
+            "part_earfcn": "1",
+        }
+        new_fp = {
+            "dl_bw": "n100",
+            "phich": "half",
+            "sched_br": 0,
+            "siunchanged": None,
+            "part_earfcn": "2",
+        }
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"cells": [{"pci": 101, "tac": 202, "earfcn": 5180, "t": now_ts}]},
+                f,
+            )
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": new_fp}, f)
+
+        base = {"bssids": {}, "ssid_bss": {}, "cells": {"101:202": now_ts - 100}, "mib": dict(old_fp)}
+        base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertTrue(wrote)
+        # base["mib"] must stay un-enriched for baseline diff compatibility.
+        self.assertEqual(base["mib"], new_fp)
+
+        reconfigs = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(reconfigs), 1)
+        payload = json.loads(reconfigs[0][3])
+        for k, v in new_fp.items():
+            self.assertEqual(payload[k], v)
+        self.assertEqual(payload["pci"], 101)
+        self.assertEqual(payload["earfcn"], 5180)
+
+        # Now verify MIB_OBS top-level pci/earfcn takes precedence when present.
+        fp3 = dict(new_fp, dl_bw="n75")
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump({"last": fp3, "pci": 202, "earfcn": 1950}, f)
+        base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote2)
+        self.assertEqual(base["mib"], fp3)
+        reconfigs2 = self._fetch_events("CELL_RECONFIG")
+        self.assertEqual(len(reconfigs2), 2)
+        payload2 = json.loads(reconfigs2[1][3])
+        self.assertEqual(payload2["pci"], 202)
+        self.assertEqual(payload2["earfcn"], 1950)
+        self.assertEqual(payload2["part_earfcn"], "2")
+
+    def test_watchlist_seen_emits_lte_and_wifi_keys_with_frequency_bearing_payloads(self):
+        t0 = 1_700_000_000.0
+        bssid = "de:ad:be:ef:11:22"
+        self._insert_wifi([
+            (bssid, "WatchWifi", 6, 2437, -55, "WPA2", "V", t0 - 5000, t0 - 15),
+        ])
+        with open(self.lte_state_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "cells": [
+                        {"pci": 101, "tac": 202, "earfcn": 1950, "t": t0 - 10},
+                        {"pci": 202, "tac": 303, "earfcn": 5180, "t": t0 - 12},
+                    ]
+                },
+                f,
+            )
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:" + bssid, t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("L:101:1950", t0 - 5000))
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("c:202", t0 - 5000))
+        conn.commit()
+        conn.close()
+
+        base = {
+            "bssids": {bssid: {"ssid": "WatchWifi", "first": t0 - 5000}},
+            "ssid_bss": {"WatchWifi": {bssid: 2437}},
+            "cells": {"101:202": t0 - 5000, "202:303": t0 - 5000},
+            "watch_state": {
+                "w:" + bssid: {"last": t0 - 2500},
+                "L:101:1950": {"last": t0 - 2500},
+                "c:202": {"last": t0 - 2500},
+            },
+        }
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+
+        self.assertTrue(wrote)
+        wl_events = self._fetch_events("WATCHLIST_SEEN")
+        self.assertEqual(len(wl_events), 3)
+        ev_data = {row[3] for row in wl_events}
+        self.assertEqual(ev_data, {"w:" + bssid, "L:101:1950", "L:202:5180"})
+        # watch_state retains original watched keys
+        self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
+        self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
