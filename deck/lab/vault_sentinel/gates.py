@@ -142,7 +142,9 @@ def evaluate_gate_3(
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
     key_path = out_dir / DEFAULT_KEY_PATH.name
-    if not ledger_path.is_file() or not key_path.is_file():
+    if (not ledger_path.is_file() and not ledger_path.is_symlink()) or (
+        not key_path.is_file() and not key_path.is_symlink()
+    ):
         return {
             "gate": 3,
             "name": "offline_vault_verification",
