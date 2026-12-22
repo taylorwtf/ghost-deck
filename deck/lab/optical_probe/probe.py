@@ -380,7 +380,10 @@ def classify_camera_ownership(
         if n.get("open_ok")
         and isinstance(n.get("v4l2_caps"), dict)
         and n["v4l2_caps"].get("supports_single_plane_capture")
-        and n["v4l2_caps"].get("supports_readwrite")
+        and (
+            n["v4l2_caps"].get("supports_readwrite")
+            or n["v4l2_caps"].get("supports_streaming")
+        )
     ]
     busy_nodes = [n for n in video_nodes if n.get("open_error") == "EBUSY"]
     denied_nodes = [

@@ -211,7 +211,11 @@ class OpticalWitnessWorker:
                     stale_sec=self.stale_sec,
                 )
             )
-            tailer = WatchdogAlertTailer(self.watchdog_state_path)
+            tailer = WatchdogAlertTailer(
+                self.watchdog_state_path,
+                seed_on_init=True,
+                min_epoch_ts=ts_start - self.window_sec,
+            )
             correlator = OpticalWitnessCorrelator(window_sec=self.window_sec)
 
             cycles = 0

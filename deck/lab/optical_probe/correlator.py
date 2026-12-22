@@ -86,14 +86,42 @@ class WatchdogAlertTailer:
         *,
         target_rules: Sequence[str] = TARGET_ALERT_RULES,
         max_seen: int = DEFAULT_SEEN_ALERTS_MAX,
+        seed_on_init: bool = False,
+        min_epoch_ts: Optional[float] = None,
     ) -> None:
         self.path = path
         self.target_rules: Set[str] = set(target_rules)
         self.max_seen = max(64, int(max_seen))
+        self.min_epoch_ts: Optional[float] = (
+            float(min_epoch_ts) if min_epoch_ts is not None else None
+        )
         self._seen_order: Deque[str] = collections.deque()
         self._seen_set: Set[str] = set()
         self.last_status: str = "UNPOLLED"
         self.last_error: Optional[str] = None
+        if seed_on_init:
+            self._seed_existing_alerts()
+
+    def _seed_existing_alerts(self) -> None:
+        if not os.path.isfile(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return
+        if not isinstance(doc, dict):
+            return
+        raw_alerts = doc.get("alerts")
+        if not isinstance(raw_alerts, list):
+            return
+        for item in raw_alerts:
+            if not isinstance(item, dict):
+                continue
+            rule = str(item.get("rule") or "")
+            if rule not in self.target_rules:
+                continue
+            self._remember(alert_fingerprint(item))
 
     def _remember(self, fp: str) -> None:
         if fp in self._seen_set:
@@ -142,10 +170,17 @@ class WatchdogAlertTailer:
             fp = alert_fingerprint(item)
             if fp in self._seen_set:
                 continue
+            epoch_ts = parse_alert_timestamp(item.get("ts"))
             self._remember(fp)
+            if (
+                self.min_epoch_ts is not None
+                and epoch_ts is not None
+                and epoch_ts < self.min_epoch_ts
+            ):
+                continue
             enriched = dict(item)
             enriched["_fingerprint"] = fp
-            enriched["_epoch_ts"] = parse_alert_timestamp(item.get("ts"))
+            enriched["_epoch_ts"] = epoch_ts
             fresh_alerts.append(enriched)
         return fresh_alerts
 
