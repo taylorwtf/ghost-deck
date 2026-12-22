@@ -161,7 +161,7 @@ chmod 700 "$E2E_EDGE" "$E2E_CH" "$E2E_DECK" "$E2E_DECK/lte" "$E2E_DECK/logs"
 : > "$E2E_KMSG"
 : > "$E2E_DECK/logs/deck.log"
 chmod 600 "$E2E_DECK/logs/deck.log"
-for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py launch_keep.sh; do
+for _f in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py rndis_keep.py; do
   printf '#!/bin/sh\n' > "$E2E_DECK/$_f"
   chmod 700 "$E2E_DECK/$_f"
 done

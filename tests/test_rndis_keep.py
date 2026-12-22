@@ -29,23 +29,23 @@ def _wait_for_pid_file(path, expected_pid, timeout=5.0):
     return False
 
 
-class TestLaunchKeepScript(unittest.TestCase):
-    def test_launch_keep_removes_mkdir_lock_and_preserves_launch_contract(self):
-        script_path = os.path.join(DECK_DIR, "launch_keep.sh")
-        with open(script_path, "r", encoding="utf-8") as fh:
+class TestStage2RndisKeepLaunchContract(unittest.TestCase):
+    def test_stage2_launches_rndis_keep_directly_and_retires_launch_keep_sh(self):
+        legacy_script = os.path.join(DECK_DIR, "launch_keep.sh")
+        self.assertFalse(
+            os.path.exists(legacy_script),
+            "deck/launch_keep.sh should be retired in favor of direct Stage 2 _s2_launch_py launch",
+        )
+
+        stage2_path = os.path.join(REPO_ROOT, "boot", "stage2-service.sh")
+        with open(stage2_path, "r", encoding="utf-8") as fh:
             content = fh.read()
 
-        self.assertNotIn("/tmp/rndis_keep.lock", content)
-        self.assertNotIn("rndis_keep.lock", content)
-        self.assertIn('LOG_DIR="/root/deck/logs"', content)
-        self.assertIn('LOG="$LOG_DIR/deck.log"', content)
-        self.assertIn(
-            'setsid /usr/bin/python3 -u /root/deck/rndis_keep.py >> "$LOG" 2>&1 < /dev/null &',
-            content,
-        )
-        self.assertIn("echo LAUNCH-KEEP-DONE", content)
+        self.assertNotIn("launch_keep.sh", content)
+        self.assertIn("pgrep -f rndis_keep.py", content)
+        self.assertIn('_s2_launch_py "rndis_keep" "/root/deck/rndis_keep.py" 1', content)
 
-        syntax = subprocess.run(["sh", "-n", script_path], capture_output=True, text=True)
+        syntax = subprocess.run(["sh", "-n", stage2_path], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
 

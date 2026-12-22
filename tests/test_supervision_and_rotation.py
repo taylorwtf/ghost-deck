@@ -36,6 +36,7 @@ class TestSupervisionAndRotation(unittest.TestCase):
             "/root/deck/usb_pull.py",
             "/root/deck/modem_log.py",
             "/root/deck/gnss_log.py",
+            "/root/deck/rndis_keep.py",
         }
         self.assertTrue(expected.issubset(set(deck_supervisor.DAEMONS)), deck_supervisor.DAEMONS)
 

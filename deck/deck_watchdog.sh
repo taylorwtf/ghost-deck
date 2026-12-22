@@ -7,7 +7,7 @@ LOG="${LOG:-$LOG_DIR/deck.log}"
 KMSG="${KMSG:-/dev/kmsg}"
 LOG_MAX_BYTES="${LOG_MAX_BYTES:-2097152}"
 LOG_MAX_BACKUPS="${LOG_MAX_BACKUPS:-3}"
-FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
+FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt rndis_keep"
 TRUST_ERR=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).

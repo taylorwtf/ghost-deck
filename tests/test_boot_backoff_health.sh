@@ -527,7 +527,7 @@ setup_stage2_case() {
     "$DECK_DIR/usb_pull.py" \
     "$DECK_DIR/lte_decode.py" \
     "$DECK_DIR/deck_supervisor.py" \
-    "$DECK_DIR/launch_keep.sh"; do
+    "$DECK_DIR/rndis_keep.py"; do
     printf '#!/bin/sh\n' > "$_s2_script"
     chmod 700 "$_s2_script"
   done
@@ -709,7 +709,7 @@ assert_not_contains "stage2 skips launching duplicate deck_supervisor.py" "deck_
 assert_eq "stage2 launches only the 6 missing chroot commands" "6" "$(wc -l < "$STATE_DIR/chroot.log" | tr -d ' ')"
 assert_contains "stage2 still launches missing lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches missing rf_collector.py" "rf_collector.py" "$CHROOT_LOG_CONTENT"
-assert_contains "stage2 still launches missing launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 still launches missing rndis_keep.py" "rndis_keep.py" "$CHROOT_LOG_CONTENT"
 teardown_case
 
 # ==============================================================================
@@ -717,7 +717,7 @@ teardown_case
 # ==============================================================================
 # 10a. Stage 1 recovery after Stage 2 DEGRADED leaves stage2-health.state intact
 setup_stage2_case "cross_stage1_recovery_preserves_stage2"
-write_boot_health "stage2_daemons" "DEGRADED" 2 "REFUSED stage2 daemons: rf_watchdog,launch_keep.sh" 0 "$STAGE2_HEALTH_FILE"
+write_boot_health "stage2_daemons" "DEGRADED" 2 "REFUSED stage2 daemons: rf_watchdog,rndis_keep" 0 "$STAGE2_HEALTH_FILE"
 
 cat > "$MOCK_BIN/chroot" <<EOF
 #!/bin/sh
@@ -827,7 +827,7 @@ chmod 777 \
   "$DECK_DIR/rf_watchdog.py" \
   "$DECK_DIR/usb_pull.py" \
   "$DECK_DIR/lte_decode.py" \
-  "$DECK_DIR/launch_keep.sh"
+  "$DECK_DIR/rndis_keep.py"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -853,9 +853,46 @@ S2_ALL_ERR=$(get_health_field "$STAGE2_HEALTH_FILE" last_error)
 assert_eq "all refused daemons writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
 assert_eq "all refused daemons writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
 assert_eq "all refused daemons records consecutive_failures=6" "6" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
-for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode launch_keep.sh; do
+for _t in lte_watch rf_collector rf_watchdog usb_pull lte_decode rndis_keep; do
   assert_contains "all refused daemons last_error includes $_t" "$_t" "$S2_ALL_ERR"
 done
+teardown_case
+
+# 11c. Single refused daemon (symlinked rndis_keep.py)
+setup_stage2_case "stage2_refuse_symlinked_rndis_keep"
+rm -f "$DECK_DIR/rndis_keep.py"
+printf '#!/bin/sh\n' > "$CASE_DIR/rndis_decoy.py"
+chmod 700 "$CASE_DIR/rndis_decoy.py"
+ln -s "$CASE_DIR/rndis_decoy.py" "$DECK_DIR/rndis_keep.py"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_CYCLES=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$EDGE_CORE_DIR" \
+  STAGE2_HEALTH_FILE="$STAGE2_HEALTH_FILE" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  KMSG="$KMSG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+
+assert_contains "symlinked rndis_keep logs REFUSED rndis_keep: TRUST_ERR=" "REFUSED rndis_keep: TRUST_ERR=" "$S2_OUT"
+assert_not_contains "symlinked rndis_keep is skipped from chroot launch" "rndis_keep.py" "$CHROOT_LOG_CONTENT"
+assert_eq "symlinked rndis_keep writes phase=stage2_daemons" "stage2_daemons" "$(get_health_field "$STAGE2_HEALTH_FILE" phase)"
+assert_eq "symlinked rndis_keep writes status=DEGRADED" "DEGRADED" "$(get_health_field "$STAGE2_HEALTH_FILE" status)"
+assert_eq "symlinked rndis_keep records consecutive_failures=1" "1" "$(get_health_field "$STAGE2_HEALTH_FILE" consecutive_failures)"
+assert_contains "symlinked rndis_keep records rndis_keep in last_error" "rndis_keep" "$(get_health_field "$STAGE2_HEALTH_FILE" last_error)"
 teardown_case
 
 # ==============================================================================

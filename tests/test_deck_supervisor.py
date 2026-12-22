@@ -985,6 +985,105 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
 
+    def test_rndis_keep_supervised_refuses_untrusted_and_exempt_from_battery_shedding(self):
+        self.assertIn("rndis_keep.py", deck_supervisor.CORE_DAEMON_REL)
+        self.assertNotIn("rndis_keep.py", deck_supervisor.SHED_DAEMON_REL)
+
+        rndis_script = os.path.join(self.deck, "rndis_keep.py")
+
+        # 1. Relaunches rndis_keep.py when missing
+        self._populate_procs(exclude_rels=("rndis_keep.py",), include_kiosk=True)
+        self._set_capacity("80\n")
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs))
+            m = mock.MagicMock()
+            m.pid = 9300 + len(spawned)
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once({}, {})
+        self.assertEqual(
+            [cmd for cmd, _ in spawned],
+            [["/usr/bin/python3", "-u", rndis_script]],
+        )
+
+        # 2. Refuses untrusted (symlinked or group-writable) rndis_keep.py
+        refusal_state = {}
+        os.chmod(rndis_script, 0o770)
+        spawned.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once(refusal_state, {})
+        self.assertEqual(spawned, [])
+        self.assertIn(rndis_script, refusal_state)
+        self.assertIn("group/world-writable", refusal_state[rndis_script])
+
+        decoy = os.path.join(self.tmpdir.name, "rndis_decoy.py")
+        _make_script(decoy, 0o700, content="#!/usr/bin/env python3\n")
+        os.unlink(rndis_script)
+        os.symlink(decoy, rndis_script)
+        refusal_state.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once(refusal_state, {})
+        self.assertEqual(spawned, [])
+        self.assertIn(rndis_script, refusal_state)
+        self.assertIn("symlink", refusal_state[rndis_script])
+
+        # Restore trusted rndis_keep.py
+        os.unlink(rndis_script)
+        _make_script(rndis_script, 0o700, content="#!/usr/bin/env python3\n")
+
+        # 3. Untrusted deck.log falls back to /dev/null when relaunching rndis_keep.py
+        sym_log = os.path.join(self.log_dir, "sym_rndis_deck.log")
+        decoy_log = os.path.join(self.tmpdir.name, "rndis_log_decoy.txt")
+        with open(decoy_log, "w", encoding="utf-8") as fh:
+            fh.write("untouched\n")
+        os.symlink(decoy_log, sym_log)
+        spawned.clear()
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            self._run_once({}, {}, log_path=sym_log)
+        self.assertEqual(
+            [cmd for cmd, _ in spawned],
+            [["/usr/bin/python3", "-u", rndis_script]],
+        )
+        self.assertEqual(spawned[0][1]["stdout"], subprocess.DEVNULL)
+        with open(decoy_log, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "untouched\n")
+
+        # 4. Below 8% battery (7%), rndis_keep.py is NOT shed and IS relaunched if dead
+        pid_by_rel = self._populate_procs(include_kiosk=True)
+        self._set_capacity("7\n")
+        shed_state = {}
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, shed_state)
+
+        self.assertTrue(shed_state["shed_daemons"])
+        self.assertNotIn((pid_by_rel["rndis_keep.py"], signal.SIGTERM), killed)
+        self.assertEqual(m_popen.call_count, 0)
+
+        # If rndis_keep.py crashes while shed at 7%, supervisor still relaunches it
+        self._populate_procs(
+            exclude_rels=tuple(deck_supervisor.SHED_DAEMON_REL) + ("rndis_keep.py",),
+            include_kiosk=False,
+        )
+        spawned.clear()
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
+            self._run_once({}, shed_state)
+        self.assertEqual(
+            [cmd for cmd, _ in spawned],
+            [["/usr/bin/python3", "-u", rndis_script]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

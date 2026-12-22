@@ -996,12 +996,11 @@ stage2_main() {
 
   # deck_supervisor.py is launched and supervised solely by boot/99-deck.sh.
 
-  if verify_trusted_script "$CH/root/deck/launch_keep.sh" 0; then
-    chroot "$CH" /bin/sh -c 'export PATH=/usr/bin:/bin:/usr/sbin:/sbin; exec /bin/sh /root/deck/launch_keep.sh'
-  else
-    _s2_log "[STAGE2] REFUSED launch_keep.sh: TRUST_ERR=${TRUST_ERR:-untrusted script}"
-    _s2_refused_count=$((_s2_refused_count + 1))
-    _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}launch_keep.sh"
+  if ! pgrep -f rndis_keep.py >/dev/null; then
+    if ! _s2_launch_py "rndis_keep" "/root/deck/rndis_keep.py" 1; then
+      _s2_refused_count=$((_s2_refused_count + 1))
+      _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}rndis_keep"
+    fi
   fi
   pgrep -f com.local.deckkiosk >/dev/null 2>&1 || am start -n com.local.deckkiosk/.MainActivity
   if [ "$_s2_refused_count" -gt 0 ]; then

@@ -537,7 +537,7 @@ setup_stage2_full_case() {
     "$DECK_DIR/usb_pull.py" \
     "$DECK_DIR/lte_decode.py" \
     "$DECK_DIR/deck_supervisor.py" \
-    "$DECK_DIR/launch_keep.sh"; do
+    "$DECK_DIR/rndis_keep.py"; do
     printf '#!/bin/sh\n' > "$_s2_script"
     chmod 700 "$_s2_script"
   done
@@ -778,13 +778,13 @@ assert_eq "stage2 group-writable \$CH/root/deck invokes pkill 0 times" "0" "$PKI
 assert_eq "stage2 group-writable \$CH/root/deck invokes chroot 0 times" "0" "$CHROOT_CALLS"
 teardown_case
 
-# 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable launch_keep.sh
+# 11e. Untrusted individual scripts: symlinked rf_watchdog.py + group-writable rndis_keep.py
 setup_stage2_full_case "stage2_untrusted_scripts"
 rm -f "$DECK_DIR/rf_watchdog.py"
 printf '#!/bin/sh\n' > "$CASE_DIR/decoy.py"
 chmod 700 "$CASE_DIR/decoy.py"
 ln -s "$CASE_DIR/decoy.py" "$DECK_DIR/rf_watchdog.py"
-chmod 770 "$DECK_DIR/launch_keep.sh"
+chmod 770 "$DECK_DIR/rndis_keep.py"
 
 S2_OUT=$(
   STAGE2_NO_EXEC_LOG=1 \
@@ -804,9 +804,9 @@ S2_OUT=$(
 wait_for_lines "$STATE_DIR/chroot.log" 4 || true
 CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
 assert_contains "stage2 logs TRUST_ERR for symlinked rf_watchdog.py" "REFUSED rf_watchdog: TRUST_ERR=" "$S2_OUT"
-assert_contains "stage2 logs TRUST_ERR for group-writable launch_keep.sh" "REFUSED launch_keep.sh: TRUST_ERR=" "$S2_OUT"
+assert_contains "stage2 logs TRUST_ERR for group-writable rndis_keep.py" "REFUSED rndis_keep: TRUST_ERR=" "$S2_OUT"
 assert_not_contains "stage2 skips symlinked rf_watchdog.py" "rf_watchdog.py" "$CHROOT_LOG_CONTENT"
-assert_not_contains "stage2 skips group-writable launch_keep.sh" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_not_contains "stage2 skips group-writable rndis_keep.py" "rndis_keep.py" "$CHROOT_LOG_CONTENT"
 assert_contains "stage2 still launches trusted lte_watch.py" "lte_watch.py" "$CHROOT_LOG_CONTENT"
 assert_not_contains "stage2 does not launch duplicate deck_supervisor.py" "deck_supervisor.py" "$CHROOT_LOG_CONTENT"
 teardown_case
@@ -848,14 +848,11 @@ for _s2_expected in \
   "/root/deck/rf_watchdog.py" \
   "/root/deck/usb_pull.py" \
   "/root/deck/lte_decode.py" \
-  "/root/deck/launch_keep.sh"; do
+  "/root/deck/rndis_keep.py"; do
   _s2_line=$(grep -- "$_s2_expected" "$STATE_DIR/chroot.log" | head -n 1)
   assert_contains "stage2 chroot launches $_s2_expected using \$CH" "$CH /bin/sh -c" "$_s2_line"
   assert_contains "stage2 chroot exports Linux PATH for $_s2_expected" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin;" "$_s2_line"
 done
-
-LAUNCH_KEEP_CONTENT=$(cat "$REPO_ROOT/deck/launch_keep.sh")
-assert_contains "deck/launch_keep.sh exports Linux PATH" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" "$LAUNCH_KEEP_CONTENT"
 teardown_case
 
 # ==============================================================================

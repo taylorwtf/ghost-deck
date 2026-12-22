@@ -575,7 +575,7 @@ for _s2_script in \
   "$S2_CH/root/deck/usb_pull.py" \
   "$S2_CH/root/deck/lte_decode.py" \
   "$S2_CH/root/deck/deck_supervisor.py" \
-  "$S2_CH/root/deck/launch_keep.sh"; do
+  "$S2_CH/root/deck/rndis_keep.py"; do
   printf '#!/bin/sh\n' > "$_s2_script"
   chmod 700 "$_s2_script"
 done
@@ -783,7 +783,6 @@ for _target in \
   boot/stage2-service.sh \
   deck/deck_supervisor.py \
   deck/launch_loggers.sh \
-  deck/launch_keep.sh \
   deck/deck_server.py \
   README.md; do
   if grep -F "/data/local/deck.log" "$REPO_ROOT/$_target" >/dev/null 2>&1; then
