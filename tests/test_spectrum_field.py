@@ -682,6 +682,58 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
         self.assertIn('typeof d.fix_n!=="number"', prov_js)
         self.assertIn("_LAST_FETCH.fpProv=0;", prov_js)
 
+    def test_field_watch_sync_and_hidden_layer_filter_static(self):
+        # 1. Hidden-layer guards must precede F_WATCH_PTS.push in buildField()
+        bf_start = self.field_js.index("function buildField(){")
+        bf_end = self.field_js.index("function fieldLoop(ts){", bf_start)
+        bf_body = self.field_js[bf_start:bf_end]
+        layer_guard = 'if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;'
+        watch_push = "if(watchSet[ke.k])F_WATCH_PTS.push("
+        self.assertIn(layer_guard, bf_body)
+        self.assertIn(watch_push, bf_body)
+        self.assertLess(
+            bf_body.index(layer_guard),
+            bf_body.index(watch_push),
+            "FL.wifi/FL.lte visibility guards must run before F_WATCH_PTS.push",
+        )
+
+        # 2. syncFieldWatch helper exists in Spectrum Field JS and guards F / VIEW
+        self.assertIn("function syncFieldWatch(", self.field_js)
+        sw_start = self.field_js.index("function syncFieldWatch(")
+        sw_end = self.field_js.index("function scheduleFieldRetry(", sw_start)
+        sw_body = self.field_js[sw_start:sw_end]
+        self.assertIn("if(!F)return;", sw_body)
+        self.assertIn("if(!Array.isArray(F.watch))F.watch=[];", sw_body)
+        self.assertIn("buildField();", sw_body)
+        self.assertIn('if(VIEW==="field")startFieldLoop();', sw_body)
+
+        # 3. $("dwS").onclick calls syncFieldWatch(targetKey, nextWatch) on success
+        #    outside the DW.key === targetKey check so closed drawers still sync FIELD
+        dws_start = self.html.index('$("dwS").onclick=function(){')
+        dws_end = self.html.index('$("dwNB").onclick=function(){', dws_start)
+        dws_body = self.html[dws_start:dws_end]
+        self.assertIn(
+            'if(typeof syncFieldWatch==="function")syncFieldWatch(targetKey,nextWatch);',
+            dws_body,
+        )
+        self.assertLess(
+            dws_body.index("clearFieldError(inp,errEl);"),
+            dws_body.index("syncFieldWatch(targetKey,nextWatch);"),
+        )
+        self.assertLess(
+            dws_body.index("syncFieldWatch(targetKey,nextWatch);"),
+            dws_body.index("fm();"),
+        )
+
+        # 4. fm() reconciles F.watch from /api/meta
+        fm_start = self.html.index("function fm(){")
+        fm_end = self.html.index("setTimeout(function(){if(!document.hidden", fm_start)
+        fm_body = self.html[fm_start:fm_end]
+        self.assertIn(
+            'if(typeof syncFieldWatch==="function")syncFieldWatch(wl);',
+            fm_body,
+        )
+
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
 class TestSpectrumFieldBrowser(unittest.TestCase):
@@ -1681,6 +1733,326 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(idle_and_ctrl["afterTmLiveFull"], 1)
             self.assertEqual(idle_and_ctrl["directFull"], 1)
 
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_drawer_watch_toggle_and_fm_sync_field_immediately(self):
+        field_data = _make_mock_field()
+        # Add 12 high-activity dummy emitters so w:aa:bb:cc:dd:ee:01 is NOT in top-12 LABMAX
+        # and its label is drawn on FIMG only when watched.
+        for idx in range(12):
+            field_data["keys"].append(
+                {
+                    "k": f"w:dd:ee:ff:00:00:{idx:02x}",
+                    "kind": "wifi",
+                    "mhz": 5200.0 + idx * 20.0,
+                    "label": f"BUSY-{idx:02d}",
+                    "row": "W" * 1440,
+                }
+            )
+        # Shorten target emitter row so it ranks below the 12 busy emitters
+        for item in field_data["keys"]:
+            if item["k"] == "w:aa:bb:cc:dd:ee:01":
+                item["row"] = " " * 1400 + "S" * 40
+        field_data["watch"] = ["c:202"]
+
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        state = {
+            "field_reqs": 0,
+            "meta_watch": ["c:202"],
+            "action_ok": True,
+            "action_delay_ms": 0,
+        }
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                state["field_reqs"] += 1
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_data),
+                )
+            elif "/api/action" in url:
+                if state["action_delay_ms"] > 0:
+                    time.sleep(state["action_delay_ms"] / 1000.0)
+                body = json.loads(route.request.post_data or "{}")
+                if not state["action_ok"]:
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body=json.dumps({"ok": False, "err": "db locked"}),
+                    )
+                    return
+                act = body.get("action")
+                key = body.get("key")
+                if act == "watch_add" and key not in state["meta_watch"]:
+                    state["meta_watch"].append(key)
+                elif act == "watch_del" and key in state["meta_watch"]:
+                    state["meta_watch"].remove(key)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True}),
+                )
+            elif "/api/meta" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {"watch": list(state["meta_watch"]), "occ": {}, "presence_1h": 1}
+                    ),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && FIMG !== null"
+            )
+            page.wait_for_timeout(120)
+            self.assertEqual(state["field_reqs"], 1)
+
+            # Helper to inspect watched labels drawn by buildField()
+            def _capture_labels():
+                return page.evaluate(
+                    """() => {
+                        var labels = [];
+                        var orig = CanvasRenderingContext2D.prototype.fillText;
+                        CanvasRenderingContext2D.prototype.fillText = function(t) {
+                            labels.push(String(t));
+                            return orig.apply(this, arguments);
+                        };
+                        try { buildField(); } finally {
+                            CanvasRenderingContext2D.prototype.fillText = orig;
+                        }
+                        return labels;
+                    }"""
+                )
+
+            # Initially w:aa:bb:cc:dd:ee:01 (HOME-2G) is not watched and not in LABMAX
+            self.assertNotIn("HOME-2G", _capture_labels())
+            self.assertEqual(page.evaluate("F.watch"), ["c:202"])
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 1)
+
+            # 1. Watch toggle via drawer #dwS updates F.watch, F_WATCH_PTS, label, and canvas immediately
+            page.evaluate(
+                """() => {
+                    DW = { key: 'w:aa:bb:cc:dd:ee:01', watch: false };
+                    DRAWK = DW.key;
+                    document.getElementById('drawer').style.display = 'block';
+                    document.getElementById('dwS').textContent = 'WATCH *';
+                    document.getElementById('dwS').click();
+                }"""
+            )
+            page.wait_for_function(
+                "F && F.watch && F.watch.indexOf('w:aa:bb:cc:dd:ee:01') >= 0"
+            )
+            page.wait_for_timeout(120)
+            self.assertEqual(state["field_reqs"], 1, "Must not bypass FNEXT 60s cache")
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 2)
+            self.assertIn("HOME-2G", _capture_labels())
+
+            # Verify cyan watch ring stroke is drawn around w:aa:bb:cc:dd:ee:01 on #field
+            ring_strokes = page.evaluate(
+                """() => {
+                    var origArc = CanvasRenderingContext2D.prototype.arc;
+                    var arcs = [];
+                    CanvasRenderingContext2D.prototype.arc = function(x, y, r) {
+                        if (String(this.strokeStyle).indexOf('45, 204, 211') >= 0 || String(this.strokeStyle).indexOf('45,204,211') >= 0) {
+                            arcs.push({x: x, y: y, r: r});
+                        }
+                        return origArc.apply(this, arguments);
+                    };
+                    try { fieldLoop(); } finally {
+                        CanvasRenderingContext2D.prototype.arc = origArc;
+                    }
+                    return { arcs: arcs, targetX: fX(2437.0) };
+                }"""
+            )
+            self.assertTrue(
+                any(abs(a["x"] - ring_strokes["targetX"]) < 1.0 for a in ring_strokes["arcs"]),
+                f"Expected cyan watch ring at x={ring_strokes['targetX']}, got {ring_strokes['arcs']}",
+            )
+
+            # 2. Unwatch when drawer closes BEFORE /api/action resolves still syncs FIELD
+            state["action_delay_ms"] = 80
+            page.evaluate(
+                """() => {
+                    DW = { key: 'w:aa:bb:cc:dd:ee:01', watch: true };
+                    DRAWK = DW.key;
+                    document.getElementById('drawer').style.display = 'block';
+                    document.getElementById('dwS').click();
+                    closeDrawer();
+                }"""
+            )
+            page.wait_for_function(
+                "F && F.watch && F.watch.indexOf('w:aa:bb:cc:dd:ee:01') < 0"
+            )
+            state["action_delay_ms"] = 0
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 1)
+            self.assertNotIn("HOME-2G", _capture_labels())
+            self.assertEqual(state["field_reqs"], 1)
+
+            # 3. Failed /api/action must NOT mutate F.watch
+            state["action_ok"] = False
+            page.evaluate(
+                """() => {
+                    DW = { key: 'w:aa:bb:cc:dd:ee:01', watch: false };
+                    DRAWK = DW.key;
+                    document.getElementById('drawer').style.display = 'block';
+                    document.getElementById('dwS').click();
+                }"""
+            )
+            page.wait_for_timeout(120)
+            self.assertEqual(page.evaluate("F.watch"), ["c:202"])
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 1)
+            state["action_ok"] = True
+
+            # 4. fm() reconciles F.watch when /api/meta returns a different watch list
+            state["meta_watch"] = ["c:101", "w:aa:bb:cc:dd:ee:01"]
+            page.evaluate("fm();")
+            page.wait_for_function(
+                "F && F.watch && F.watch.length === 2 && F.watch.indexOf('c:101') >= 0"
+            )
+            self.assertEqual(page.evaluate("F_WATCH_PTS.length"), 2)
+            self.assertIn("HOME-2G", _capture_labels())
+            self.assertEqual(state["field_reqs"], 1)
+
+            # 5. Edge cases: missing F.watch initialized to [], and F === null is a safe no-op
+            edge = page.evaluate(
+                """() => {
+                    delete F.watch;
+                    syncFieldWatch('c:101', true);
+                    var afterInit = F.watch.slice();
+                    var savedF = F;
+                    F = null;
+                    syncFieldWatch(['c:202']);
+                    syncFieldWatch('c:202', true);
+                    F = savedF;
+                    return { afterInit: afterInit };
+                }"""
+            )
+            self.assertEqual(edge["afterInit"], ["c:101"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_hidden_layer_drops_watch_pts_and_restores_idle_2px_scanline(self):
+        field_data = _make_mock_field()
+        field_data["watch"] = ["c:202", "w:aa:bb:cc:dd:ee:01"]
+        page, errors = self._open_field_page(field_data)
+        try:
+            res = page.evaluate(
+                """() => {
+                    stopFieldLoop();
+                    var origRaf = window.requestAnimationFrame;
+                    var origCaf = window.cancelAnimationFrame;
+                    window.requestAnimationFrame = function() { return 1; };
+                    window.cancelAnimationFrame = function() {};
+                    var c = document.getElementById('field');
+                    var ctx = c.getContext('2d');
+                    var origDraw = ctx.drawImage;
+                    var origArc = ctx.arc;
+                    var draws = [];
+                    var watchArcs = 0;
+                    ctx.drawImage = function() {
+                        draws.push({argc: arguments.length, args: Array.prototype.slice.call(arguments, 1)});
+                        return origDraw.apply(this, arguments);
+                    };
+                    ctx.arc = function() {
+                        if (String(this.strokeStyle).indexOf('45, 204, 211') >= 0 || String(this.strokeStyle).indexOf('45,204,211') >= 0) {
+                            watchArcs++;
+                        }
+                        return origArc.apply(this, arguments);
+                    };
+                    var out = {};
+                    try {
+                        // Disable events layer so only watched emitters can drive hasPulse
+                        FL.evt = 0; FL.watch = 1; FL.lte = 1; FL.wifi = 1;
+                        buildField();
+                        out.bothWatchPts = F_WATCH_PTS.length;
+
+                        // Hide Wi-Fi via #fbar button -> drops Wi-Fi watch point, keeps LTE
+                        document.querySelector('#fbar .tb[data-l="wifi"]').click();
+                        out.afterHideWifiWatchPts = F_WATCH_PTS.length;
+
+                        // Hide LTE via #fbar button -> drops remaining watch point
+                        document.querySelector('#fbar .tb[data-l="lte"]').click();
+                        out.afterHideBothWatchPts = F_WATCH_PTS.length;
+
+                        // Initial dirty composite clears hidden rings without drawing any watch arcs
+                        draws = []; watchArcs = 0;
+                        F_LAST_TS = 0;
+                        fieldLoop(3000);
+                        out.dirtyFullDraws = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.dirtyWatchArcs = watchArcs;
+
+                        // Subsequent 30 frames over 500ms must take 2px idle scanline fast path (125ms)
+                        draws = []; watchArcs = 0;
+                        for (var f = 1; f <= 30; f++) {
+                            fieldLoop(3000 + f * (1000 / 60));
+                        }
+                        out.idleTotal = draws.length;
+                        out.idleFull = draws.filter(function(d) { return d.argc === 3; }).length;
+                        out.idleStrip = draws.filter(function(d) { return d.argc === 9; }).length;
+                        out.idleFirstStripArgs = draws.length ? draws[0].args : null;
+                        out.idleWatchArcs = watchArcs;
+
+                        // Re-enabling Wi-Fi restores Wi-Fi watch point and active pulsing
+                        document.querySelector('#fbar .tb[data-l="wifi"]').click();
+                        out.afterRestoreWifiWatchPts = F_WATCH_PTS.length;
+                        draws = []; watchArcs = 0;
+                        F_LAST_TS = 0;
+                        fieldLoop(4000);
+                        out.restoredWatchArcs = watchArcs;
+                        out.restoredFullDraws = draws.filter(function(d) { return d.argc === 3; }).length;
+                    } finally {
+                        ctx.drawImage = origDraw;
+                        ctx.arc = origArc;
+                        window.requestAnimationFrame = origRaf;
+                        window.cancelAnimationFrame = origCaf;
+                        FL.evt = 1; FL.watch = 1; FL.lte = 1; FL.wifi = 1;
+                    }
+                    return out;
+                }"""
+            )
+            fw = page.evaluate("FW")
+            self.assertEqual(res["bothWatchPts"], 2)
+            self.assertEqual(res["afterHideWifiWatchPts"], 1)
+            self.assertEqual(res["afterHideBothWatchPts"], 0)
+            self.assertEqual(res["dirtyFullDraws"], 1)
+            self.assertEqual(res["dirtyWatchArcs"], 0)
+            self.assertGreaterEqual(res["idleTotal"], 3)
+            self.assertLessEqual(res["idleTotal"], 5)
+            self.assertEqual(res["idleFull"], 0)
+            self.assertEqual(res["idleStrip"], res["idleTotal"])
+            self.assertEqual(res["idleFirstStripArgs"][:4], [0, 0, fw, 2])
+            self.assertEqual(res["idleFirstStripArgs"][4:], [0, 0, fw, 2])
+            self.assertEqual(res["idleWatchArcs"], 0)
+            self.assertEqual(res["afterRestoreWifiWatchPts"], 1)
+            self.assertEqual(res["restoredWatchArcs"], 1)
+            self.assertEqual(res["restoredFullDraws"], 1)
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
             page.close()
