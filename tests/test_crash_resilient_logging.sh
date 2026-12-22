@@ -555,6 +555,62 @@ log_msg "[SUP] REFUSED untrusted test" "$CURRENT_UID" 2>/dev/null
 assert_file_contains "deck_watchdog.sh untrusted log dir falls back to kmsg" "$KMSG" "[ghost-deck] [SUP] REFUSED untrusted test"
 chmod 700 "$LOG_DIR"
 
+# 2b. deck_watchdog.sh .rotate.lock contention: fresh active lock is respected and log is not truncated
+WD_LOCK_CASE="$TMPDIR_ROOT/wd_lock_case"
+mkdir -p "$WD_LOCK_CASE"
+chmod 700 "$WD_LOCK_CASE"
+WD_CONTEND_LOG="$WD_LOCK_CASE/contend.log"
+printf 'WD_CONTEND_PAYLOAD_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n' > "$WD_CONTEND_LOG"
+chmod 600 "$WD_CONTEND_LOG"
+mkdir -p "${WD_CONTEND_LOG}.rotate.lock"
+chmod 700 "${WD_CONTEND_LOG}.rotate.lock"
+printf '%s %s\n' "$$" "$(date +%s)" > "${WD_CONTEND_LOG}.rotate.lock/owner"
+_wd_contend_sz=$(get_size "$WD_CONTEND_LOG")
+rotate_log "$WD_CONTEND_LOG" 32 3 30 0
+assert_eq "deck_watchdog.sh fresh .rotate.lock contention returns 0" "0" "$?"
+assert_eq "deck_watchdog.sh fresh .rotate.lock contention preserves active log" "$_wd_contend_sz" "$(get_size "$WD_CONTEND_LOG")"
+if [ -d "${WD_CONTEND_LOG}.rotate.lock" ] && [ -f "${WD_CONTEND_LOG}.rotate.lock/owner" ]; then
+  pass "deck_watchdog.sh does not reclaim fresh active .rotate.lock"
+else
+  fail "deck_watchdog.sh unexpectedly reclaimed fresh active .rotate.lock"
+fi
+rm -rf "${WD_CONTEND_LOG}.rotate.lock"
+
+# 2c. deck_watchdog.sh stale .rotate.lock reclamation rotates cleanly and releases lock
+WD_STALE_LOG="$WD_LOCK_CASE/stale.log"
+printf 'WD_STALE_PAYLOAD_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n' > "$WD_STALE_LOG"
+chmod 600 "$WD_STALE_LOG"
+mkdir -p "${WD_STALE_LOG}.rotate.lock"
+chmod 700 "${WD_STALE_LOG}.rotate.lock"
+printf '999999 1\n' > "${WD_STALE_LOG}.rotate.lock/owner"
+rotate_log "$WD_STALE_LOG" 32 3 1 1
+assert_eq "deck_watchdog.sh stale .rotate.lock reclamation returns 0" "0" "$?"
+assert_file_contains "deck_watchdog.sh stale .rotate.lock reclamation creates .1 backup" "${WD_STALE_LOG}.1" "WD_STALE_PAYLOAD_"
+assert_eq "deck_watchdog.sh stale .rotate.lock reclamation truncates active log" "0" "$(get_size "$WD_STALE_LOG")"
+if [ ! -e "${WD_STALE_LOG}.rotate.lock" ]; then
+  pass "deck_watchdog.sh stale .rotate.lock reclamation cleans up lock"
+else
+  fail "deck_watchdog.sh stale .rotate.lock reclamation left lock behind"
+fi
+
+# 2d. deck_watchdog.sh rejects symlinked .1.tmp.$$ without touching canary or truncating log
+WD_SYMTMP_LOG="$WD_LOCK_CASE/symtmp.log"
+WD_SYMTMP_CANARY="$WD_LOCK_CASE/symtmp_canary.txt"
+printf 'CANARY_TMP_UNTOUCHED\n' > "$WD_SYMTMP_CANARY"
+printf 'WD_SYMTMP_PAYLOAD_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n' > "$WD_SYMTMP_LOG"
+chmod 600 "$WD_SYMTMP_LOG" "$WD_SYMTMP_CANARY"
+_wd_symtmp_sz=$(get_size "$WD_SYMTMP_LOG")
+sh -c 'DECK_WATCHDOG_LIB_ONLY=1; . "$1"; ln -s "$3" "${2}.1.tmp.$$"; rotate_log "$2" 32 3' _ \
+  "$REPO_ROOT/deck/deck_watchdog.sh" "$WD_SYMTMP_LOG" "$WD_SYMTMP_CANARY"
+assert_eq "deck_watchdog.sh symlinked .1.tmp returns non-zero" "1" "$?"
+assert_eq "deck_watchdog.sh symlinked .1.tmp leaves active log untruncated" "$_wd_symtmp_sz" "$(get_size "$WD_SYMTMP_LOG")"
+assert_eq "deck_watchdog.sh symlinked .1.tmp leaves canary untouched" "CANARY_TMP_UNTOUCHED" "$(cat "$WD_SYMTMP_CANARY")"
+if [ ! -e "${WD_SYMTMP_LOG}.rotate.lock" ]; then
+  pass "deck_watchdog.sh symlinked .1.tmp cleans up rotate lock"
+else
+  fail "deck_watchdog.sh symlinked .1.tmp left rotate lock behind"
+fi
+
 # ============================================================================
 # 3. boot/stage2-service.sh end-to-end test with mock tools
 # ============================================================================
@@ -715,14 +771,16 @@ exit 1
 EOF
 chmod 755 "$FAIL_CP_BIN/cp" "$FAIL_CHMOD_BIN/chmod"
 
-for _rot_script_name in 99-deck stage2-service; do
+for _rot_script_name in 99-deck stage2-service deck-watchdog; do
   _rot_case="$TMPDIR_ROOT/rot_fail_${_rot_script_name}"
   mkdir -p "$_rot_case"
   chmod 700 "$_rot_case"
   if [ "$_rot_script_name" = "99-deck" ]; then
     _rot_src="DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
-  else
+  elif [ "$_rot_script_name" = "stage2-service" ]; then
     _rot_src="DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+  else
+    _rot_src="DECK_WATCHDOG_LIB_ONLY=1; . \"$REPO_ROOT/deck/deck_watchdog.sh\""
   fi
 
   # Simulated ENOSPC during cp leaves live deck.log untruncated and existing .1 intact
@@ -902,6 +960,7 @@ _run_boot_rotate_case() {
 _run_boot_rotate_case "99_deck" "DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
 _run_boot_rotate_case "stage2_service" "DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
 _run_boot_rotate_case "bcb_hygiene" "BCB_HYGIENE_LIB_ONLY=1; BCB_BOOT_LIB=/nonexistent; . \"$REPO_ROOT/boot/bcb_hygiene.sh\""
+_run_boot_rotate_case "deck_watchdog" "DECK_WATCHDOG_LIB_ONLY=1; . \"$REPO_ROOT/deck/deck_watchdog.sh\""
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

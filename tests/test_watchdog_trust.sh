@@ -384,7 +384,7 @@ assert_fail "group-writable lte/ subdir is rejected" \
   verify_trusted_script "$LTE_SCRIPT" "$CURRENT_UID"
 chmod 700 "$LTE_SUBDIR"
 
-# 14. Mode-matrix regression tests for boot/99-deck.sh (mksh-safe POSIX case checks)
+# 14. Mode-matrix regression tests for boot/99-deck.sh and deck/deck_watchdog.sh (mksh-safe POSIX case checks)
 MODE_MOCK_BIN="$TMPDIR_ROOT/mode_mock_bin"
 mkdir -p "$MODE_MOCK_BIN"
 cat > "$MODE_MOCK_BIN/stat" <<'EOF'
@@ -418,74 +418,259 @@ chmod 600 "$MODE_TEST_LOG"
 SAFE_MODES="0755 0750 0700 0644 0640 0600 2755"
 UNSAFE_MODES="0777 0776 0775 0770 0720 0664 0602 0020 0002"
 
-PATH="$MODE_MOCK_BIN:$ORIG_PATH"
-MOCK_STAT_UID="0"
-MOCK_STAT_DEFAULT_MODE="0700"
-export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+run_mode_matrix_suite() {
+  _mm_label="$1"
 
-for _m in $SAFE_MODES; do
-  MOCK_STAT_MODE="$_m"
-  export MOCK_STAT_MODE
+  PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+  MOCK_STAT_UID="0"
+  MOCK_STAT_DEFAULT_MODE="0700"
+  export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
 
-  MOCK_STAT_TARGET="$MODE_TEST_DIR"
-  export MOCK_STAT_TARGET
-  assert_pass "boot/99-deck.sh verify_trusted_dir accepts safe mode $_m" \
-    verify_trusted_dir "$MODE_TEST_DIR" 0
+  for _m in $SAFE_MODES; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
 
-  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
-  export MOCK_STAT_TARGET
-  assert_pass "boot/99-deck.sh verify_trusted_script accepts safe mode $_m" \
-    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+    MOCK_STAT_TARGET="$MODE_TEST_DIR"
+    export MOCK_STAT_TARGET
+    assert_pass "$_mm_label verify_trusted_dir accepts safe mode $_m" \
+      verify_trusted_dir "$MODE_TEST_DIR" 0
 
-  MOCK_STAT_TARGET="$MODE_TEST_LOG"
-  export MOCK_STAT_TARGET
-  assert_pass "boot/99-deck.sh verify_trusted_log accepts safe mode $_m" \
-    verify_trusted_log "$MODE_TEST_LOG" 0
-done
+    MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+    export MOCK_STAT_TARGET
+    assert_pass "$_mm_label verify_trusted_script accepts safe mode $_m" \
+      verify_trusted_script "$MODE_TEST_SCRIPT" 0
 
-for _m in $UNSAFE_MODES; do
-  MOCK_STAT_MODE="$_m"
-  export MOCK_STAT_MODE
+    MOCK_STAT_TARGET="$MODE_TEST_LOG"
+    export MOCK_STAT_TARGET
+    assert_pass "$_mm_label verify_trusted_log accepts safe mode $_m" \
+      verify_trusted_log "$MODE_TEST_LOG" 0
+  done
 
-  MOCK_STAT_TARGET="$MODE_TEST_DIR"
-  export MOCK_STAT_TARGET
-  assert_fail "boot/99-deck.sh verify_trusted_dir rejects unsafe mode $_m" \
-    verify_trusted_dir "$MODE_TEST_DIR" 0
-  assert_err_contains "boot/99-deck.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+  for _m in $UNSAFE_MODES; do
+    MOCK_STAT_MODE="$_m"
+    export MOCK_STAT_MODE
 
-  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
-  export MOCK_STAT_TARGET
-  assert_fail "boot/99-deck.sh verify_trusted_script rejects unsafe mode $_m" \
-    verify_trusted_script "$MODE_TEST_SCRIPT" 0
-  assert_err_contains "boot/99-deck.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+    MOCK_STAT_TARGET="$MODE_TEST_DIR"
+    export MOCK_STAT_TARGET
+    assert_fail "$_mm_label verify_trusted_dir rejects unsafe mode $_m" \
+      verify_trusted_dir "$MODE_TEST_DIR" 0
+    assert_err_contains "$_mm_label verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
 
-  MOCK_STAT_TARGET="$MODE_TEST_LOG"
-  export MOCK_STAT_TARGET
-  assert_fail "boot/99-deck.sh verify_trusted_log rejects unsafe mode $_m" \
-    verify_trusted_log "$MODE_TEST_LOG" 0
-  assert_err_contains "boot/99-deck.sh verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
-done
+    MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+    export MOCK_STAT_TARGET
+    assert_fail "$_mm_label verify_trusted_script rejects unsafe mode $_m" \
+      verify_trusted_script "$MODE_TEST_SCRIPT" 0
+    assert_err_contains "$_mm_label verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
 
-for _bad in "" "0888" "rwxr-xr-x"; do
-  MOCK_STAT_MODE="$_bad"
-  export MOCK_STAT_MODE
-  MOCK_STAT_TARGET="$MODE_TEST_DIR"
-  export MOCK_STAT_TARGET
-  assert_fail "boot/99-deck.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
-    verify_trusted_dir "$MODE_TEST_DIR" 0
-done
+    MOCK_STAT_TARGET="$MODE_TEST_LOG"
+    export MOCK_STAT_TARGET
+    assert_fail "$_mm_label verify_trusted_log rejects unsafe mode $_m" \
+      verify_trusted_log "$MODE_TEST_LOG" 0
+    assert_err_contains "$_mm_label verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+  done
 
-unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
-PATH="$ORIG_PATH"
+  for _bad in "" "0888" "rwxr-xr-x"; do
+    MOCK_STAT_MODE="$_bad"
+    export MOCK_STAT_MODE
+    MOCK_STAT_TARGET="$MODE_TEST_DIR"
+    export MOCK_STAT_TARGET
+    assert_fail "$_mm_label verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+      verify_trusted_dir "$MODE_TEST_DIR" 0
+  done
 
-# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh
-OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh || true)
+  unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+  PATH="$ORIG_PATH"
+}
+
+run_mode_matrix_suite "boot/99-deck.sh"
+
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+run_mode_matrix_suite "deck/deck_watchdog.sh"
+
+# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh and deck/*.sh
+OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh "$REPO_ROOT"/deck/*.sh || true)
 if [ -z "$OCTAL_ARITH_HITS" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh\n'
+  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh and deck/*.sh\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh or deck/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+fi
+
+# 16. /proc cmdline matching and sh -c wrapper immunity in deck/deck_watchdog.sh
+FAKE_PROC="$TMPDIR_ROOT/fake_proc"
+mkdir -p "$FAKE_PROC/101" "$FAKE_PROC/102" "$FAKE_PROC/103" "$FAKE_PROC/104" "$FAKE_PROC/105" "$FAKE_PROC/106"
+
+# PID 101: lingering sh -c wrapper for dead python daemon (must NOT count as alive)
+printf '/system/bin/sh\0-c\0/usr/bin/python3 -u /root/deck/deck_server.py\0' > "$FAKE_PROC/101/cmdline"
+# PID 102: real python3 -u daemon (MUST count as alive)
+printf '/usr/bin/python3\0-u\0/root/deck/rf_collector.py\0' > "$FAKE_PROC/102/cmdline"
+# PID 103: lingering sh -c wrapper for ble_poll.sh (must NOT count as alive)
+printf '/bin/sh\0-c\0/system/bin/sh /root/deck/ble_poll.sh\0' > "$FAKE_PROC/103/cmdline"
+# PID 104: real shell interpreter running ble_poll.sh (MUST count as alive)
+printf '/system/bin/sh\0/root/deck/ble_poll_live.sh\0' > "$FAKE_PROC/104/cmdline"
+# PID 105: sh -c wrapper mentioning kiosk package (must NOT count as alive)
+printf '/system/bin/sh\0-c\0am start com.local.deckkiosk\0' > "$FAKE_PROC/105/cmdline"
+# PID 106: real kiosk process (MUST count as alive)
+printf 'com.local.deckkiosk\0\0\0' > "$FAKE_PROC/106/cmdline"
+
+assert_fail "sh -c wrapper does not mask dead python daemon" \
+  is_python_daemon_alive "/root/deck/deck_server.py" "$FAKE_PROC"
+assert_pass "real /usr/bin/python3 -u daemon is detected as alive" \
+  is_python_daemon_alive "/root/deck/rf_collector.py" "$FAKE_PROC"
+assert_fail "sh -c wrapper does not mask dead ble_poll.sh" \
+  is_shell_daemon_alive "/root/deck/ble_poll.sh" "$FAKE_PROC"
+assert_pass "real /system/bin/sh ble_poll_live.sh is detected as alive" \
+  is_shell_daemon_alive "/root/deck/ble_poll_live.sh" "$FAKE_PROC"
+assert_pass "real kiosk package argv[0] is detected as alive" \
+  is_kiosk_alive "com.local.deckkiosk" "$FAKE_PROC"
+_kpid=$(find_kiosk_pid "com.local.deckkiosk" "$FAKE_PROC")
+if [ "$_kpid" = "106" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: find_kiosk_pid returns real kiosk pid 106 (not sh -c wrapper 105)\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: find_kiosk_pid expected 106, got "%s"\n' "$_kpid" >&2
+fi
+
+# Verify supervise_once relaunches dead daemon even when a lingering sh -c wrapper exists in /proc
+SUP_DIR="$TMPDIR_ROOT/sup_relaunch"
+SUP_BIN="$SUP_DIR/bin"
+SUP_DECK="$SUP_DIR/deck"
+SUP_PROC="$SUP_DIR/proc"
+SUP_CALLS="$SUP_DIR/launched.log"
+mkdir -p "$SUP_BIN" "$SUP_DECK/logs" "$SUP_PROC/201" "$SUP_PROC/202" "$SUP_PROC/203"
+chmod 700 "$SUP_DECK" "$SUP_DECK/logs"
+printf '#!/usr/bin/python3\nprint("ok")\n' > "$SUP_DECK/demo_daemon.py"
+printf '#!/bin/sh\necho ble\n' > "$SUP_DECK/ble_poll.sh"
+chmod 700 "$SUP_DECK/demo_daemon.py" "$SUP_DECK/ble_poll.sh"
+: > "$SUP_CALLS"
+
+cat > "$SUP_BIN/mock_python3" <<EOF
+#!/bin/sh
+printf 'PY:%s\n' "\$*" >> "$SUP_CALLS"
+EOF
+cat > "$SUP_BIN/mock_sh" <<EOF
+#!/bin/sh
+printf 'SH:%s\n' "\$*" >> "$SUP_CALLS"
+EOF
+cat > "$SUP_BIN/mock_am" <<EOF
+#!/bin/sh
+printf 'AM:%s\n' "\$*" >> "$SUP_CALLS"
+EOF
+cat > "$SUP_BIN/setsid" <<'EOF'
+#!/bin/sh
+exec "$@"
+EOF
+chmod 755 "$SUP_BIN/mock_python3" "$SUP_BIN/mock_sh" "$SUP_BIN/mock_am" "$SUP_BIN/setsid"
+
+# Seed lingering sh -c wrappers for demo_daemon.py and ble_poll.sh, plus a live kiosk
+printf '/bin/sh\0-c\0%s -u %s\0' "$SUP_BIN/mock_python3" "$SUP_DECK/demo_daemon.py" > "$SUP_PROC/201/cmdline"
+printf '/bin/sh\0-c\0%s %s\0' "$SUP_BIN/mock_sh" "$SUP_DECK/ble_poll.sh" > "$SUP_PROC/202/cmdline"
+printf 'com.local.deckkiosk\0' > "$SUP_PROC/203/cmdline"
+
+DECK="$SUP_DECK"
+LOG_DIR="$SUP_DECK/logs"
+LOG="$LOG_DIR/deck.log"
+KMSG="$SUP_DIR/kmsg"
+: > "$KMSG"
+FILES="demo_daemon"
+PYTHON_BIN="$SUP_BIN/mock_python3"
+SH_BIN="$SUP_BIN/mock_sh"
+AM_BIN="$SUP_BIN/mock_am"
+PROC_ROOT="$SUP_PROC"
+LEGACY_BLE_POLL="$SUP_DIR/no_legacy_ble.sh"
+WATCHDOG_KIOSK_DELAY=0
+
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+sleep 1
+
+if grep -Fq "PY:-u $SUP_DECK/demo_daemon.py" "$SUP_CALLS"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: supervise_once relaunches dead python daemon despite lingering sh -c wrapper\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: supervise_once failed to relaunch dead python daemon (calls: %s)\n' "$(cat "$SUP_CALLS")" >&2
+fi
+if grep -Fq "SH:$SUP_DECK/ble_poll.sh" "$SUP_CALLS"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: supervise_once relaunches dead ble_poll.sh despite lingering sh -c wrapper\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: supervise_once failed to relaunch dead ble_poll.sh (calls: %s)\n' "$(cat "$SUP_CALLS")" >&2
+fi
+
+# 17. Refusal throttling in supervise_once / main_loop (log only on state or reason transitions)
+REF_DIR="$TMPDIR_ROOT/sup_refusal"
+REF_DECK="$REF_DIR/deck"
+REF_PROC="$REF_DIR/proc"
+mkdir -p "$REF_DECK/logs" "$REF_PROC/301"
+chmod 700 "$REF_DECK" "$REF_DECK/logs"
+printf 'com.local.deckkiosk\0' > "$REF_PROC/301/cmdline"
+
+DECK="$REF_DECK"
+LOG_DIR="$REF_DECK/logs"
+LOG="$LOG_DIR/deck.log"
+KMSG="$REF_DIR/kmsg"
+: > "$KMSG"
+: > "$LOG"
+chmod 600 "$LOG"
+FILES="missing_daemon"
+PROC_ROOT="$REF_PROC"
+LEGACY_BLE_POLL="$REF_DIR/no_legacy_ble.sh"
+WATCHDOG_KIOSK_DELAY=0
+
+# 3 identical refusal cycles -> exactly 1 REFUSED log per target (missing_daemon + ble_poll)
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+
+_ref_py_count=$(grep -c "\\[SUP\\] REFUSED $REF_DECK/missing_daemon.py:" "$LOG" || true)
+_ref_ble_count=$(grep -c "\\[SUP\\] REFUSED $REF_DECK/ble_poll.sh:" "$LOG" || true)
+if [ "$_ref_py_count" -eq 1 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: repeated identical python daemon refusals emit only 1 REFUSED log\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: expected 1 python daemon REFUSED log across 3 cycles, got %s\n' "$_ref_py_count" >&2
+fi
+if [ "$_ref_ble_count" -eq 1 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: repeated identical ble_poll.sh refusals emit only 1 REFUSED log\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: expected 1 ble_poll.sh REFUSED log across 3 cycles, got %s\n' "$_ref_ble_count" >&2
+fi
+
+# Changing refusal reason (missing -> world-writable) emits 1 new REFUSED log, then suppresses repeats
+printf '#!/usr/bin/python3\nprint("unsafe")\n' > "$REF_DECK/missing_daemon.py"
+chmod 777 "$REF_DECK/missing_daemon.py"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+
+_ref_py_count2=$(grep -c "\\[SUP\\] REFUSED $REF_DECK/missing_daemon.py:" "$LOG" || true)
+if [ "$_ref_py_count2" -eq 2 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: refusal reason change emits 1 new REFUSED log and suppresses subsequent repeats\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: expected 2 python daemon REFUSED logs after reason change, got %s\n' "$_ref_py_count2" >&2
+fi
+
+# Recovering (0700) clears refusal state so a subsequent fault logs again
+chmod 700 "$REF_DECK/missing_daemon.py"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+chmod 777 "$REF_DECK/missing_daemon.py"
+PATH="$SUP_BIN:$ORIG_PATH" supervise_once "$CURRENT_UID"
+_ref_py_count3=$(grep -c "\\[SUP\\] REFUSED $REF_DECK/missing_daemon.py:" "$LOG" || true)
+if [ "$_ref_py_count3" -eq 3 ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: recovery clears refusal state so a later fault logs REFUSED again\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: expected 3 python daemon REFUSED logs after recovery and re-fault, got %s\n' "$_ref_py_count3" >&2
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
