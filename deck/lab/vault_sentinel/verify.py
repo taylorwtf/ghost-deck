@@ -13,6 +13,7 @@ Zero outbound network calls; Python 3 standard library only.
 from __future__ import annotations
 
 import argparse
+import errno
 import hmac
 import json
 import shutil
@@ -39,7 +40,11 @@ from deck.lab.vault_sentinel import (
     LEDGER_GENESIS_HASH,
     VAULT_MAX_FILE_BYTES,
 )
-from deck.lab.vault_sentinel.io_utils import load_json_opt, utc_iso, write_json_atomic
+from deck.lab.vault_sentinel.io_utils import (
+    open_regular_readonly,
+    utc_iso,
+    write_json_atomic,
+)
 from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_CORE_FIELDS,
     CHECKPOINT_ROW_TYPE,
@@ -50,6 +55,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     compute_entry_signature,
     compute_key_id,
     discover_ledger_epochs,
+    discover_ledger_epochs_strict,
     hash_confined_ring_file,
 )
 
@@ -67,10 +73,22 @@ CORE_FIELDS = (
 
 
 def _load_key(key_path: Path) -> tuple[Optional[bytes], Optional[str], Optional[str]]:
-    if not key_path.is_file():
+    if key_path.is_symlink():
+        return None, None, f"symlink_rejected: refusing symlink signing key at {key_path}"
+    try:
+        fh = open_regular_readonly(key_path)
+    except FileNotFoundError:
         return None, None, f"missing signing key at {key_path}"
-    meta = load_json_opt(key_path)
-    if not meta:
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, None, f"symlink_rejected: refusing symlink signing key at {key_path}"
+        return None, None, f"invalid signing key file at {key_path}: {exc}"
+    try:
+        with fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return None, None, f"malformed signing key JSON at {key_path}"
+    if not isinstance(meta, dict) or not meta:
         return None, None, f"malformed signing key JSON at {key_path}"
     if meta.get("algorithm") != KEY_ALGORITHM:
         return None, None, f"unsupported key algorithm: {meta.get('algorithm')}"
@@ -94,10 +112,18 @@ def _load_evicted_usb_files(
     if not usb_state_path:
         return frozenset()
     target = Path(usb_state_path)
-    if target.is_symlink() or not target.is_file():
+    if target.is_symlink():
         return frozenset()
-    meta = load_json_opt(target)
-    if not meta:
+    try:
+        fh = open_regular_readonly(target)
+    except OSError:
+        return frozenset()
+    try:
+        with fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(meta, dict) or not meta:
         return frozenset()
     evicted_raw = meta.get("evicted")
     if not isinstance(evicted_raw, list):
@@ -124,8 +150,40 @@ def verify_ledger_and_files(
 
     key_bytes, key_id, key_err = _load_key(k_path)
     if key_err or key_bytes is None or key_id is None:
+        err_code = (
+            "symlink_rejected"
+            if (key_err and key_err.startswith("symlink_rejected:"))
+            else "key_error"
+        )
         errors.append(
-            {"line": 0, "err": "key_error", "detail": key_err or "invalid key"}
+            {
+                "file": k_path.name,
+                "line": 0,
+                "err": err_code,
+                "detail": key_err or "invalid key",
+            }
+        )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    if l_path.is_symlink():
+        errors.append(
+            {
+                "file": l_path.name,
+                "line": 0,
+                "err": "symlink_rejected",
+                "detail": f"refusing symlink ledger at {l_path}",
+            }
         )
         return {
             "ts": utc_iso(),
@@ -155,10 +213,48 @@ def verify_ledger_and_files(
             "synthetic_records": 0,
         }
 
+    epoch_paths, symlink_paths = discover_ledger_epochs_strict(l_path)
+    if symlink_paths:
+        for sym in symlink_paths:
+            errors.append(
+                {
+                    "file": sym.name,
+                    "line": 0,
+                    "err": "symlink_rejected",
+                    "detail": f"refusing symlink ledger epoch at {sym}",
+                }
+            )
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
+    if not epoch_paths or epoch_paths[-1] != l_path:
+        errors.append({"line": 0, "err": "ledger_missing", "detail": str(l_path)})
+        return {
+            "ts": utc_iso(),
+            "passed": False,
+            "verified_count": 0,
+            "live_verified_count": 0,
+            "evicted_count": 0,
+            "total_rows": 0,
+            "key_id": key_id,
+            "head_chain_hash": LEDGER_GENESIS_HASH,
+            "errors": errors,
+            "synthetic_records": 0,
+        }
+
     evicted_usb_files = (
         _load_evicted_usb_files(usb_state_path) if check_files else frozenset()
     )
-    epoch_paths = discover_ledger_epochs(l_path)
     expected_seq = 1
     expected_prev = LEDGER_GENESIS_HASH
     verified_count = 0
@@ -171,7 +267,33 @@ def verify_ledger_and_files(
 
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
-        with open(epoch_path, "r", encoding="utf-8") as fh:
+        try:
+            fh = open_regular_readonly(epoch_path)
+        except OSError as exc:
+            err_code = "symlink_rejected" if exc.errno == errno.ELOOP else "invalid_ledger_file"
+            errors.append(
+                {
+                    "file": epoch_path.name,
+                    "line": 0,
+                    "err": err_code,
+                    "detail": f"{exc}",
+                }
+            )
+            return {
+                "ts": utc_iso(),
+                "passed": False,
+                "verified_count": verified_count,
+                "live_verified_count": live_verified_count,
+                "evicted_count": evicted_count,
+                "verified_checkpoints": verified_checkpoints,
+                "epochs_verified": epoch_idx,
+                "total_rows": total_rows,
+                "key_id": key_id,
+                "head_chain_hash": expected_prev,
+                "errors": errors,
+                "synthetic_records": 0,
+            }
+        with fh:
             for line_no, raw in enumerate(fh, start=1):
                 text = raw.strip()
                 if not text:
