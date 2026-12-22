@@ -161,6 +161,59 @@ class TestHistBundleDownsamplingAndEvents(unittest.TestCase):
         parsed = json.loads(json.dumps(out))
         self.assertEqual(set(parsed.keys()), {"phy", "cellcounts", "events"})
 
+    def test_hist_bundle_returns_cellcounts_when_phy_empty_or_absent(self):
+        import rf_collector
+
+        now_ts = time.time()
+        hour_ts = now_ts - 1800
+        expected_hb = int(hour_ts // 3600) * 3600
+        cells_payload = json.dumps([
+            {"pci": 101, "earfcn": 600},
+            {"pci": 202, "earfcn": 600},
+        ])
+
+        # Case 1: Fresh db_init() database with empty phy table and populated cells
+        fresh_db = os.path.join(self.tmpdir, "fresh_empty_phy.db")
+        orig_collector_db = rf_collector.DB
+        try:
+            rf_collector.DB = fresh_db
+            conn = rf_collector.db_init()
+            conn.execute("INSERT INTO cells VALUES (?, ?, ?)", (hour_ts, "sim0", cells_payload))
+            conn.commit()
+            conn.close()
+        finally:
+            rf_collector.DB = orig_collector_db
+
+        deck_server.RFDB = fresh_db
+        out_empty = deck_server.hist_bundle()
+        self.assertEqual(out_empty["phy"], [])
+        self.assertEqual(out_empty["cellcounts"], [[expected_hb, 2]])
+        self.assertEqual(out_empty["events"], [])
+
+        # Case 2: Legacy database where phy table does not exist at all
+        legacy_db = os.path.join(self.tmpdir, "legacy_no_phy.db")
+        conn = sqlite3.connect(legacy_db)
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("INSERT INTO cells VALUES (?, ?, ?)", (hour_ts, "sim0", cells_payload))
+        conn.commit()
+        conn.close()
+
+        deck_server.RFDB = legacy_db
+        spy_conns = []
+        orig_s2_db = self._orig_s2_db
+
+        def tracked_s2_db():
+            spy = _QuerySpyConn(orig_s2_db())
+            spy_conns.append(spy)
+            return spy
+
+        deck_server.s2_db = tracked_s2_db
+        out_absent = deck_server.hist_bundle()
+        self.assertEqual(len(spy_conns), 1)
+        self.assertEqual(out_absent["phy"], [])
+        self.assertEqual(out_absent["cellcounts"], [[expected_hb, 2]])
+        self.assertEqual(out_absent["events"], [])
+
 
 def _sample_stage2(phy_vals):
     now = time.time()

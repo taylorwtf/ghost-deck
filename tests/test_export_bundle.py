@@ -894,6 +894,119 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertFalse(deck_supervisor.maybe_daily_export(now=1120.0))
             self.assertEqual(m_open.call_count, 2)
 
+    def test_fresh_rf_collector_db_exports_all_7_tables_and_two_nights_evict_zero_bundles(self):
+        import rf_collector
+
+        db_path = os.path.join(self.tmpdir, "fresh_rf.db")
+        export_dir = os.path.join(self.tmpdir, "fresh_exports")
+        os.makedirs(export_dir, exist_ok=True)
+
+        # Pre-seed 15 existing complete bundles (within the 20-bundle cap)
+        pre_existing = []
+        for i in range(1, 16):
+            bname = f"202612{i:02d}_000001"
+            bdir = os.path.join(export_dir, bname)
+            os.makedirs(bdir, exist_ok=True)
+            with open(os.path.join(bdir, "manifest.json"), "w", encoding="utf-8") as fh:
+                json.dump({"cells": [0, "0" * 32]}, fh)
+            pre_existing.append(bname)
+
+        orig_collector_db = rf_collector.DB
+        orig_server_rfdb = deck_server.RFDB
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_max_bundles = deck_server.EXPORT_MAX_BUNDLES
+        orig_max_bytes = deck_server.EXPORT_MAX_BYTES
+        orig_token = deck_server.AUTH_TOKEN
+        try:
+            rf_collector.DB = db_path
+            conn = rf_collector.db_init()
+            conn.execute(
+                "INSERT INTO wifi VALUES(?,?,?,?,?,?,?,?,?)",
+                ("aa:bb:cc:dd:ee:ff", "WifiOnlyAP", 6, 2437, -58, "WPA2", "Vendor", 100.0, 200.0),
+            )
+            conn.commit()
+            conn.close()
+
+            deck_server.RFDB = db_path
+            deck_server.EXPORT_DIR = export_dir
+            deck_server.EXPORT_MAX_BUNDLES = 20
+            deck_server.EXPORT_MAX_BYTES = 200 * 1024 * 1024
+            deck_server.AUTH_TOKEN = "tok123"
+
+            # Direct do_action("export") check on fresh Wi-Fi-only DB
+            export_results = []
+            current_day = ["20261217"]
+            current_hm = ["0000"]
+
+            def fake_strftime(fmt):
+                if fmt == "%Y%m%d":
+                    return current_day[0]
+                if fmt == "%H%M":
+                    return current_hm[0]
+                if fmt == "%Y%m%d_%H%M%S":
+                    return f"{current_day[0]}_{current_hm[0]}00"
+                return ""
+
+            def fake_urlopen(req, timeout=60):
+                res = deck_server.do_action({"action": "export"}, auth_token="tok123")
+                export_results.append(res)
+                return self._mock_response(json.dumps(res).encode("utf-8"))
+
+            with mock.patch.object(deck_supervisor.time, "strftime", side_effect=fake_strftime), \
+                 mock.patch.object(deck_server.time, "strftime", side_effect=fake_strftime), \
+                 mock.patch.object(deck_supervisor, "_read_deck_token", return_value="tok123"), \
+                 mock.patch.object(deck_supervisor.urllib.request, "urlopen", side_effect=fake_urlopen):
+                # Night 1: simulate 10 polls (00:00..00:09, 60s apart)
+                t = 10_000.0
+                for minute in range(10):
+                    current_hm[0] = f"00{minute:02d}"
+                    ran = deck_supervisor.maybe_daily_export(now=t + minute * 60.0)
+                    self.assertEqual(ran, minute == 0)
+                self.assertEqual(deck_supervisor.last_export_day, "20261217")
+                self.assertEqual(len(export_results), 1)
+
+                # Night 2: simulate 10 polls (00:00..00:09, 60s apart)
+                current_day[0] = "20261218"
+                t2 = t + 86400.0
+                for minute in range(10):
+                    current_hm[0] = f"00{minute:02d}"
+                    ran = deck_supervisor.maybe_daily_export(now=t2 + minute * 60.0)
+                    self.assertEqual(ran, minute == 0)
+                self.assertEqual(deck_supervisor.last_export_day, "20261218")
+                self.assertEqual(len(export_results), 2)
+
+            for res in export_results:
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["tables"], 7)
+                self.assertTrue(res["complete"])
+                self.assertFalse(res["partial"])
+                self.assertEqual(res["errors"], {})
+                self.assertEqual(res["pruned"], 0)
+                # Empty LTE tables produce valid header-only CSV files
+                for tbl, expected_hdr in (
+                    ("phy", "ts,rssi"),
+                    ("mib", "ts,json"),
+                    ("paging", "ts,n,recs"),
+                ):
+                    csv_path = os.path.join(res["dir"], f"{tbl}.csv")
+                    self.assertTrue(os.path.isfile(csv_path))
+                    with open(csv_path, "r", encoding="utf-8") as fh:
+                        lines = [ln.strip() for ln in fh.readlines()]
+                    self.assertEqual(lines, [expected_hdr])
+
+            # Zero pre-existing bundles evicted (15 pre-existing + 2 new = 17 <= 20)
+            remaining = set(os.listdir(export_dir))
+            for bname in pre_existing:
+                self.assertIn(bname, remaining)
+            self.assertEqual(len(remaining), 17)
+        finally:
+            rf_collector.DB = orig_collector_db
+            deck_server.RFDB = orig_server_rfdb
+            deck_server.EXPORT_DIR = orig_export_dir
+            deck_server.EXPORT_MAX_BUNDLES = orig_max_bundles
+            deck_server.EXPORT_MAX_BYTES = orig_max_bytes
+            deck_server.AUTH_TOKEN = orig_token
+
 
 if __name__ == "__main__":
     unittest.main()

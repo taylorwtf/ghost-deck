@@ -149,11 +149,13 @@ class TestRfCollectorRetention(unittest.TestCase):
 
     def test_prune_db_skips_missing_lte_tables(self):
         now = 1_700_000_000.0
+        for table in ("phy", "sib1", "mib", "paging", "ring_manifest"):
+            self.db.execute(f"DROP TABLE IF EXISTS {table}")
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 9 * DAY, -70.0))
         self.db.execute("INSERT INTO rssi_hist VALUES(?, ?, ?)", ("w:11", now - 1 * DAY, -65.0))
         self.db.commit()
 
-        # None of phy, sib1, mib, paging, ring_manifest exist yet
+        # Simulate a pre-upgrade DB where none of phy, sib1, mib, paging, ring_manifest exist yet
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0], 1)
@@ -218,7 +220,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
         from lab import runtime as lab_runtime
 
-        ceiling = 131072
+        ceiling = 196608
         before = lab_runtime.sqlite_db_bytes(self.db_path)
         self.assertGreater(before, ceiling)
 
@@ -394,7 +396,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 131072
+        ceiling = 196608
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         traced_sql = []
@@ -497,7 +499,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 131072
+        ceiling = 196608
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         ok = rf_collector.prune_db(
@@ -544,6 +546,114 @@ class TestRfCollectorRetention(unittest.TestCase):
                 f"expected index idx_{tbl}_{col} in recency-floor size-cap plan for {tbl}: {plan}",
             )
             self.assertNotIn("USE TEMP B-TREE", plan.upper())
+
+    def test_db_init_creates_all_12_tables_and_timestamp_indexes_idempotently(self):
+        expected_tables = {
+            "wifi", "events", "cells", "rssi_hist", "watch", "notes", "gnss",
+            "phy", "sib1", "mib", "paging", "ring_manifest",
+        }
+        expected_indexes = {
+            "idx_rssi_hist_ts", "idx_rssi_hist_key_ts", "idx_events_ts",
+            "idx_cells_ts", "idx_gnss_ts", "idx_wifi_last",
+            "idx_phy_ts", "idx_sib1_ts", "idx_mib_ts",
+            "idx_paging_ts", "idx_ring_manifest_ts",
+        }
+        tables = {
+            row[0]
+            for row in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        self.assertTrue(expected_tables.issubset(tables))
+        self.assertTrue(expected_indexes.issubset(self._index_names()))
+
+        # Insert rows and re-run db_init() to verify idempotency preserves data
+        self.db.execute("INSERT INTO cells VALUES(?, ?, ?)", (1_750_000_000.0, "sim0", "[]"))
+        self.db.execute("INSERT INTO phy VALUES(?, ?)", (1_750_000_000.0, -75))
+        self.db.commit()
+
+        second = rf_collector.db_init()
+        try:
+            tables_again = {
+                row[0]
+                for row in second.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertTrue(expected_tables.issubset(tables_again))
+            self.assertEqual(second.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+            self.assertEqual(second.execute("SELECT COUNT(*) FROM phy").fetchone()[0], 1)
+        finally:
+            second.close()
+
+    def test_db_init_upgrades_legacy_db_without_modifying_existing_rows(self):
+        legacy_path = os.path.join(self.tmpdir, "legacy_rf.db")
+        conn = sqlite3.connect(legacy_path)
+        conn.executescript(
+            """
+            CREATE TABLE wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
+              cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
+            CREATE TABLE events(ts REAL,src TEXT,kind TEXT,data TEXT);
+            CREATE TABLE cells(ts REAL,sim TEXT,data TEXT);
+            CREATE TABLE rssi_hist(key TEXT,ts REAL,v REAL);
+            CREATE TABLE watch(key TEXT,ts REAL,PRIMARY KEY(key));
+            CREATE TABLE notes(key TEXT,txt TEXT,PRIMARY KEY(key));
+            CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
+            INSERT INTO wifi VALUES('aa:bb:cc:dd:ee:ff','KeepAP',6,2437,-60,'WPA2','V',100.0,200.0);
+            INSERT INTO cells VALUES(1750000000.0,'sim0','[{"pci":1,"earfcn":100}]');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        with mock.patch.object(rf_collector, "DB", legacy_path):
+            upgraded = rf_collector.db_init()
+        try:
+            tables = {
+                row[0]
+                for row in upgraded.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in ("phy", "sib1", "mib", "paging", "ring_manifest"):
+                self.assertIn(tbl, tables)
+            self.assertEqual(
+                upgraded.execute("SELECT ssid FROM wifi WHERE bssid='aa:bb:cc:dd:ee:ff'").fetchone()[0],
+                "KeepAP",
+            )
+            self.assertEqual(upgraded.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+        finally:
+            upgraded.close()
+
+    def test_lte_decode_shares_canonical_schema_with_rf_collector(self):
+        import lte_decode
+        import rfdb_schema
+
+        self.assertEqual(lte_decode._RFDB_SCHEMA, rfdb_schema.LTE_FLUSH_DDL)
+        standalone_db = os.path.join(self.tmpdir, "standalone_lte.db")
+        with mock.patch.object(lte_decode, "RFDB", standalone_db):
+            flushed = lte_decode._flush_rfdb(phy_rows=[(1_750_000_000.0, -72)])
+        self.assertTrue(flushed)
+
+        conn = sqlite3.connect(standalone_db)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            for tbl in ("phy", "sib1", "mib", "paging", "ring_manifest", "cells"):
+                self.assertIn(tbl, tables)
+                self.assertIn(f"idx_{tbl}_ts", indexes)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

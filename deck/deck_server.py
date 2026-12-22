@@ -2161,25 +2161,31 @@ def hist_bundle():
     out = {"phy": [], "cellcounts": [], "events": []}
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select ts,rssi from phy where ts>? order by ts",
-                             (nowS - 86400,)).fetchall()
-            n = len(rows)
-            if n > 400:
-                last = n - 1
-                sampled = [rows[(i * last) // 399] for i in range(400)]
-            else:
-                sampled = rows
-            out["phy"] = [[int(a), b] for a, b in sampled]
-            seen_hours = collections.defaultdict(set)
-            for (ts, sim, data) in c.execute(
-                    "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
-                lst = _parse_cells_payload(data)
-                if not lst:
-                    continue
-                hb = int(ts // 3600) * 3600
-                for r in lst:
-                    seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
-            out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
+            try:
+                rows = c.execute("select ts,rssi from phy where ts>? order by ts",
+                                 (nowS - 86400,)).fetchall()
+                n = len(rows)
+                if n > 400:
+                    last = n - 1
+                    sampled = [rows[(i * last) // 399] for i in range(400)]
+                else:
+                    sampled = rows
+                out["phy"] = [[int(a), b] for a, b in sampled]
+            except Exception:
+                pass
+            try:
+                seen_hours = collections.defaultdict(set)
+                for (ts, sim, data) in c.execute(
+                        "select ts,sim,data from cells where ts>?", (nowS - 86400,)):
+                    lst = _parse_cells_payload(data)
+                    if not lst:
+                        continue
+                    hb = int(ts // 3600) * 3600
+                    for r in lst:
+                        seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
+                out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
+            except Exception:
+                pass
     except Exception:
         pass
     return out

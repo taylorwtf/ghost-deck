@@ -10,6 +10,10 @@ for p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck/pylibs"):
         sys.path.insert(0, p)
 
 from state_io import atomic_update_json, atomic_write_json
+try:
+    from deck.rfdb_schema import LTE_FLUSH_DDL, ensure_lte_schema
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    from rfdb_schema import LTE_FLUSH_DDL, ensure_lte_schema
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
@@ -454,15 +458,7 @@ def _sha256_file(path, chunk_size=65536):
             h.update(chunk)
     return h.hexdigest()[:32]
 
-_RFDB_SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
-    "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
-    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
-    "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
-    "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
-    "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
-    "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
-)
+_RFDB_SCHEMA = LTE_FLUSH_DDL
 
 def _open_rfdb():
     c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
@@ -490,8 +486,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     c = _open_rfdb()
     try:
         c.execute("BEGIN IMMEDIATE")
-        for ddl in _RFDB_SCHEMA:
-            c.execute(ddl)
+        ensure_lte_schema(c)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)

@@ -22,6 +22,10 @@ try:
     from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 except ImportError:  # pragma: no cover - package import path
     from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
+try:
+    from deck.rfdb_schema import LTE_TABLES, ensure_full_schema
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    from rfdb_schema import LTE_TABLES, ensure_full_schema
 
 SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
 DB = "/root/deck/rf.db"
@@ -80,7 +84,7 @@ TABLE_SIZE_CAP_TIER = {
 TABLE_MIN_RECENCY_S = {
     "wifi": WIFI_MIN_RECENCY_S,
 }
-LAZY_LTE_TABLES = ("phy", "sib1", "mib", "paging", "ring_manifest")
+LAZY_LTE_TABLES = LTE_TABLES
 
 def log(*a): print("[collector]", *a, flush=True)
 
@@ -141,22 +145,8 @@ def db_init():
     c = sqlite3.connect(DB, timeout=15)
     c.execute("PRAGMA auto_vacuum=INCREMENTAL")
     c.execute("PRAGMA journal_mode=WAL")
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,PRIMARY KEY(bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT);
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL);
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL);
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
-    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
-    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
-    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
-    """)
+    ensure_full_schema(c)
+    c.commit()
     _migrate_watch_and_notes_uniqueness(c)
     c.commit()
     return c
