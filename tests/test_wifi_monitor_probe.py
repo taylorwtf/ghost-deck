@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
 import os
 import shutil
@@ -674,6 +676,391 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             wmp.run_capture(allow_monitor_mode=True, duration_s=0.0)
         with self.assertRaises(ValueError):
             wmp.run_capture(allow_monitor_mode=True, duration_s=wmp.MAX_DURATION_S + 1.0)
+
+
+class TestRawPacketSourceAndHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_monitor_probe_harden_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        self.lockfile = os.path.join(self.tmpdir, "probe.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(self.sys_net_dir, exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_sysfs(self, val: str) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write(val)
+
+    def _read_sysfs(self) -> str:
+        with open(self.con_mode, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    def _set_iface_type(self, iface: str, type_str: str) -> None:
+        iface_dir = os.path.join(self.sys_net_dir, iface)
+        os.makedirs(iface_dir, exist_ok=True)
+        with open(os.path.join(iface_dir, "type"), "w", encoding="utf-8") as fh:
+            fh.write(type_str)
+
+    def test_open_polls_missing_and_non_radiotap_then_sets_iff_up_before_bind(self) -> None:
+        call_order: list[str] = []
+        poll_count = {"n": 0}
+
+        def _fake_sleep(_s: float) -> None:
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                self._set_iface_type("wlan0", "1\n")
+            elif poll_count["n"] == 2:
+                self._set_iface_type("wlan0", "803\n")
+
+        fake_sock = mock.MagicMock()
+        fake_sock.fileno.return_value = 42
+        fake_sock.bind.side_effect = lambda addr: call_order.append(f"bind:{addr}")
+        fake_sock.setblocking.side_effect = lambda flag: call_order.append(f"setblocking:{flag}")
+
+        seen_ioctls: list[tuple[int, int]] = []
+
+        def _fake_ioctl(fd: int, req: int, arg: bytes) -> bytes:
+            self.assertEqual(fd, 42)
+            if req == wmp.SIOCGIFFLAGS:
+                call_order.append("SIOCGIFFLAGS")
+                seen_ioctls.append((req, 0))
+                return struct.pack("16sH22x", b"wlan0", 0x1002)  # IFF_UP not set
+            if req == wmp.SIOCSIFFLAGS:
+                (flags,) = struct.unpack_from("H", arg, 16)
+                call_order.append(f"SIOCSIFFLAGS:{flags:#x}")
+                seen_ioctls.append((req, flags))
+                return arg
+            raise AssertionError(f"Unexpected ioctl request: {req:#x}")
+
+        src = wmp.RawPacketSource(
+            iface="wlan0",
+            settle_timeout_s=1.0,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        with (
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+            mock.patch.object(wmp.socket, "socket", return_value=fake_sock),
+            mock.patch.object(wmp.fcntl, "ioctl", side_effect=_fake_ioctl),
+        ):
+            src.open()
+
+        self.assertEqual(poll_count["n"], 2)
+        self.assertEqual(seen_ioctls, [(wmp.SIOCGIFFLAGS, 0), (wmp.SIOCSIFFLAGS, 0x1003)])
+        self.assertEqual(
+            call_order,
+            ["SIOCGIFFLAGS", "SIOCSIFFLAGS:0x1003", "bind:('wlan0', 0)", "setblocking:False"],
+        )
+        src.close()
+        fake_sock.close.assert_called_once()
+
+    def test_open_skips_siocsifflags_when_already_up(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        fake_sock = mock.MagicMock()
+        fake_sock.fileno.return_value = 7
+
+        def _fake_ioctl(fd: int, req: int, arg: bytes) -> bytes:
+            self.assertEqual(req, wmp.SIOCGIFFLAGS)
+            return struct.pack("16sH22x", b"wlan0", 0x1003)  # IFF_UP already set
+
+        src = wmp.RawPacketSource(
+            iface="wlan0",
+            settle_timeout_s=0.2,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        with (
+            mock.patch.object(wmp.socket, "socket", return_value=fake_sock),
+            mock.patch.object(wmp.fcntl, "ioctl", side_effect=_fake_ioctl) as ioctl_mock,
+        ):
+            src.open()
+
+        ioctl_mock.assert_called_once()
+        fake_sock.bind.assert_called_once_with(("wlan0", 0))
+        fake_sock.setblocking.assert_called_once_with(False)
+
+    def test_open_times_out_when_non_radiotap_or_missing(self) -> None:
+        # Missing interface retries until timeout
+        src_missing = wmp.RawPacketSource(
+            iface="wlan0",
+            settle_timeout_s=0.03,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        with self.assertRaises(OSError) as ctx_missing:
+            src_missing.open()
+        self.assertEqual(ctx_missing.exception.errno, errno.ETIMEDOUT)
+
+        # Interface stuck in Ethernet/STA type 1 times out
+        self._set_iface_type("wlan0", "1\n")
+        src_sta = wmp.RawPacketSource(
+            iface="wlan0",
+            settle_timeout_s=0.03,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        with self.assertRaises(OSError) as ctx_sta:
+            src_sta.open()
+        self.assertEqual(ctx_sta.exception.errno, errno.ETIMEDOUT)
+
+    def test_open_ioctl_failure_closes_socket_and_degrades_run_capture_to_standby(self) -> None:
+        self._write_sysfs("0\n")
+        self._set_iface_type("wlan0", "803\n")
+        fake_sock = mock.MagicMock()
+        fake_sock.fileno.return_value = 9
+
+        src = wmp.RawPacketSource(
+            iface="wlan0",
+            settle_timeout_s=0.2,
+            settle_poll_s=0.01,
+            sys_net_dir=self.sys_net_dir,
+        )
+        with (
+            mock.patch.object(wmp.socket, "socket", return_value=fake_sock),
+            mock.patch.object(
+                wmp.fcntl,
+                "ioctl",
+                side_effect=OSError(errno.EPERM, "Operation not permitted"),
+            ),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.2,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=src,
+            )
+
+        fake_sock.close.assert_called_once()
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertTrue(res["restore"]["restored"])
+
+    def test_raw_packet_source_recv_propagates_enetdown_and_enxio(self) -> None:
+        src = wmp.RawPacketSource(iface="wlan0")
+        fake_sock = mock.MagicMock()
+        src._sock = fake_sock
+
+        # InterruptedError on select and BlockingIOError/InterruptedError on recv return None
+        with mock.patch.object(wmp.select, "select", side_effect=InterruptedError):
+            self.assertIsNone(src.recv(0.01))
+
+        with mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])):
+            fake_sock.recv.side_effect = BlockingIOError
+            self.assertIsNone(src.recv(0.01))
+            fake_sock.recv.side_effect = InterruptedError
+            self.assertIsNone(src.recv(0.01))
+
+            for err_no in (errno.ENETDOWN, errno.ENXIO):
+                fake_sock.recv.side_effect = OSError(err_no, os.strerror(err_no))
+                with self.assertRaises(OSError) as ctx:
+                    src.recv(0.01)
+                self.assertEqual(ctx.exception.errno, err_no)
+
+    def test_run_capture_handles_enetdown_and_enxio_during_recv(self) -> None:
+        for err_no in (errno.ENETDOWN, errno.ENXIO):
+            self._write_sysfs("0\n")
+            jsonl = os.path.join(self.tmpdir, f"capture_{err_no}.jsonl")
+            pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55)
+
+            def _raise_on_second(idx: int, _err_no: int = err_no) -> None:
+                if idx >= 1:
+                    raise OSError(_err_no, os.strerror(_err_no))
+
+            source = _FakePacketSource(
+                [(1750000000.01, pkt)],
+                on_recv=_raise_on_second,
+            )
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=1.0,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl,
+                packet_source=source,
+                poll_timeout_s=0.01,
+            )
+            self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+            self.assertEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+            self.assertIn(str(err_no), res["detail"])
+            self.assertEqual(res["frames_parsed"], 1)
+            self.assertEqual(res["records_written"], 1)  # flushed partial bin
+            self.assertTrue(source.closed)
+            self.assertEqual(self._read_sysfs(), "0")
+            self.assertTrue(res["restore"]["restored"])
+            self.assertFalse(os.path.exists(self.state_file))
+
+            records = runtime.load_jsonl(jsonl)
+            self.assertTrue(any(r.get("kind") == "rssi_bin" for r in records))
+            self.assertTrue(any(r.get("kind") == "summary" for r in records))
+
+    def test_restore_write_failure_preserves_state_and_allows_retry(self) -> None:
+        self._write_sysfs("0\n")
+        ctrl = wmp.ConModeController(con_mode_path=self.con_mode, state_path=self.state_file)
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+        self.assertEqual(self._read_sysfs(), "4")
+        self.assertTrue(os.path.exists(self.state_file))
+
+        with mock.patch.object(wmp, "_write_con_mode_value", return_value="os_error:5"):
+            failed = ctrl.restore()
+
+        self.assertFalse(failed["restored"])
+        self.assertEqual(failed["error"], "os_error:5")
+        self.assertEqual(failed["verified_con_mode"], 4)
+        self.assertTrue(ctrl.in_monitor_mode)
+        self.assertEqual(ctrl.original_mode, 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Retry succeeds (e.g., via _atexit_restore)
+        retried = ctrl.restore()
+        self.assertTrue(retried["restored"])
+        self.assertIsNone(retried["error"])
+        self.assertEqual(retried["verified_con_mode"], 0)
+        self.assertFalse(ctrl.in_monitor_mode)
+        self.assertIsNone(ctrl.original_mode)
+        self.assertFalse(os.path.exists(self.state_file))
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_restore_readback_mismatch_preserves_state(self) -> None:
+        self._write_sysfs("0\n")
+        ctrl = wmp.ConModeController(con_mode_path=self.con_mode, state_path=self.state_file)
+        entered, _ = ctrl.enter_monitor_mode()
+        self.assertTrue(entered)
+
+        # Simulate driver ignoring write: write returns None but sysfs still reads 4
+        with mock.patch.object(wmp, "_write_con_mode_value", return_value=None):
+            res = ctrl.restore()
+
+        self.assertFalse(res["restored"])
+        self.assertEqual(res["verified_con_mode"], 4)
+        self.assertIsNotNone(res["error"])
+        self.assertIn("readback_mismatch", res["error"])
+        self.assertTrue(ctrl.in_monitor_mode)
+        self.assertEqual(ctrl.original_mode, 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_watchdog_restore_fails_closed_on_write_error_and_readback_mismatch(self) -> None:
+        self._write_sysfs("4\n")
+        runtime.write_json_atomic(
+            self.state_file,
+            {
+                "active": True,
+                "pid": 123456,
+                "con_mode_path": self.con_mode,
+                "original_con_mode": 0,
+                "target_con_mode": 4,
+            },
+        )
+        ctrl = wmp.ConModeController(con_mode_path=self.con_mode, state_path=self.state_file)
+
+        with mock.patch.object(wmp, "_write_con_mode_value", return_value="permission_denied"):
+            res_err = ctrl.watchdog_restore()
+        self.assertEqual(res_err["status"], wmp.STATUS_STANDBY)
+        self.assertFalse(res_err["restored"])
+        self.assertEqual(res_err["detail"], "permission_denied")
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Write returns None but sysfs still reads 4
+        with mock.patch.object(wmp, "_write_con_mode_value", return_value=None):
+            res_mismatch = ctrl.watchdog_restore()
+        self.assertEqual(res_mismatch["status"], wmp.STATUS_STANDBY)
+        self.assertFalse(res_mismatch["restored"])
+        self.assertIn("readback_mismatch", res_mismatch["detail"])
+        self.assertEqual(res_mismatch["restored_con_mode"], 4)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_main_exit_codes_for_restore_watchdog_and_oserror(self) -> None:
+        self._write_sysfs("0\n")
+        base_args = [
+            "--con-mode-path",
+            self.con_mode,
+            "--lockfile",
+            self.lockfile,
+            "--state-file",
+            self.state_file,
+            "--jsonl",
+            self.jsonl_file,
+            "--json",
+        ]
+
+        # Opt-in standby keeps exit code 0
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            rc_optin = wmp.main(base_args)
+        self.assertEqual(rc_optin, 0)
+
+        # Lock contention keeps exit code 0
+        holder = runtime.LabInstanceLock(self.lockfile)
+        holder.acquire()
+        try:
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                rc_lock = wmp.main(["--allow-monitor-mode", "--duration-s", "0.1", *base_args])
+            self.assertEqual(rc_lock, 0)
+        finally:
+            holder.release()
+
+        # Unexpected OSError in main prints clean error to stderr and exits 1
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(wmp, "run_capture", side_effect=OSError(errno.ENETDOWN, "Network is down")),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            rc_oserr = wmp.main(base_args)
+        self.assertEqual(rc_oserr, 1)
+        self.assertIn("[wifi_monitor_probe] error=", stderr_buf.getvalue())
+
+        # Capture with failed restore exits 1
+        failed_restore_summary = {
+            "kind": "summary",
+            "status": wmp.STATUS_STANDBY,
+            "reason": wmp.REASON_RAW_SOCKET_UNAVAILABLE,
+            "frames_parsed": 0,
+            "bssid_count": 0,
+            "records_written": 0,
+            "restore": {
+                "restored": False,
+                "target": 0,
+                "verified_con_mode": 4,
+                "error": "readback_mismatch:expected=0,actual=4",
+            },
+        }
+        with (
+            mock.patch.object(wmp, "run_capture", return_value=failed_restore_summary),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            rc_restore_fail = wmp.main(["--allow-monitor-mode", "--duration-s", "0.1", *base_args])
+        self.assertEqual(rc_restore_fail, 1)
+
+        # --watchdog-restore returning STATUS_STANDBY (readback mismatch) exits 1
+        self._write_sysfs("4\n")
+        runtime.write_json_atomic(
+            self.state_file,
+            {"active": True, "pid": 42, "original_con_mode": 0, "target_con_mode": 4},
+        )
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", return_value=None),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            rc_wd_fail = wmp.main(["--watchdog-restore", *base_args])
+        self.assertEqual(rc_wd_fail, 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # --watchdog-restore succeeding (STATUS_LIVE) exits 0
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            rc_wd_ok = wmp.main(["--watchdog-restore", *base_args])
+        self.assertEqual(rc_wd_ok, 0)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertFalse(os.path.exists(self.state_file))
 
 
 if __name__ == "__main__":
